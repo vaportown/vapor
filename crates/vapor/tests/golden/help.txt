@@ -144,6 +144,8 @@ USAGE:
       Write an editable copy of the built-in session namer into
       ~/.config/vapor/plugins/session-namer/. See docs/extensions.md.
   vapor rex status
+  vapor rex arrange --stdin
+      Apply the local Sessions grid order to verified panes in each Rex window.
   vapor rex recovery on [--continue]
       Reopen saved conversations when Rex restarts. Add the printed rule to Rex's init.lua.
       With --continue, ask a client to finish a turn interrupted while it was working.

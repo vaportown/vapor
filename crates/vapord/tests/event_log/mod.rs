@@ -299,6 +299,7 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
         vapor_proto::chapters::REPLY_EXCERPT_FEATURE,
         vapor_proto::chapters::ORIGINAL_FEATURE,
         "history-auto-summaries-v1",
+        vapor_proto::rex_grid::FEATURE,
         vapor_proto::panel::FEATURE,
         "notes-v1",
         "notes-library-v1",

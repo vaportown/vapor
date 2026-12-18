@@ -139,6 +139,57 @@ pub(crate) fn is_gemini_group(g: &QuotaGroup) -> bool {
         || lower.starts_with("gemini_")
 }
 
+pub(crate) fn is_third_party_group(g: &QuotaGroup) -> bool {
+    matches!(
+        g.name.trim().to_ascii_lowercase().as_str(),
+        "3p" | "claude and gpt models"
+    )
+}
+
+/// Whether `account`'s fresh Antigravity meter puts the quota limit on third-party (`3p`)
+/// models alone while both the five-hour and weekly Gemini windows still have room.
+pub fn only_third_party_limit(account: &AccountRecord, now_secs: u64) -> bool {
+    if account.provider != ProviderKind::Antigravity
+        || vapor_core::ranking::account_limit(account, now_secs)
+    {
+        return false;
+    }
+    let Some(usage) = account.usage.as_ref() else {
+        return false;
+    };
+    const FRESH_SECS: u64 = 15 * 60;
+    if !now_secs
+        .checked_sub(usage.observed_at_secs)
+        .is_some_and(|age| age <= FRESH_SECS)
+    {
+        return false;
+    }
+    let window_open = |window: Option<&QuotaWindow>| {
+        window.is_some_and(|w| {
+            w.used < BasisPoints::FULL && w.resets_at_secs.is_none_or(|reset| reset > now_secs)
+        })
+    };
+    if !window_open(usage.five_hour.as_ref()) || !window_open(usage.weekly.as_ref()) {
+        return false;
+    }
+    if usage.groups.len() != 2 {
+        return false;
+    }
+    let Some(gemini) = usage.groups.iter().find(|g| is_gemini_group(g)) else {
+        return false;
+    };
+    let Some(third_party) = usage.groups.iter().find(|g| is_third_party_group(g)) else {
+        return false;
+    };
+    window_open(gemini.five_hour.as_ref())
+        && window_open(gemini.weekly.as_ref())
+        && third_party
+            .five_hour
+            .iter()
+            .chain(&third_party.weekly)
+            .any(|w| vapor_core::ranking::window_limited(w, usage.observed_at_secs, now_secs))
+}
+
 /// Parses `agy usage --json` output into a canonical [`UsageSnapshot`].
 ///
 /// Unwraps `{"command": {"data": ...}}` and `{"data": ...}` envelopes when
@@ -2132,5 +2183,145 @@ mod tests {
         }"#;
         let fallback = parse_agy_usage_json(non_gemini, 1_796_400_000).expect("fallback usage");
         assert_eq!(fallback.five_hour.as_ref().unwrap().used, BasisPoints::FULL);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn only_third_party_limit_requires_open_gemini_and_exhausted_third_party() {
+        let now = 1_797_613_200_u64;
+        let make_account = |json: &str, observed: u64| AccountRecord {
+            facets: Default::default(),
+            id: vapor_proto::AccountId("antigravity:local".into()),
+            label: "AGY".into(),
+            provider: ProviderKind::Antigravity,
+            host_id: None,
+            pinned_host: Some(vapor_proto::HostId("local".into())),
+            config_dir: None,
+            readiness: vapor_proto::AccountReadiness::Ready,
+            usage: Some(parse_agy_usage_json(json, observed).unwrap()),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: false,
+        };
+
+        // Nested response matching live `agy usage --json` when 3p weekly is at 0% (with
+        // 3p-5h disabled) and both Gemini windows still have room.
+        let nested_3p_weekly_full = serde_json::json!({
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "remaining_fraction": 0.71, "reset_time": now + 6 * 86400},
+                                {"id": "gemini-5h", "remaining_fraction": 0.92, "reset_time": now + 4 * 3600}
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "remaining_fraction": 0.0, "reset_time": now + 6 * 86400},
+                                {"id": "3p-5h", "disabled": true, "remaining_fraction": 1.0}
+                            ]
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let live = make_account(&nested_3p_weekly_full, now - 60);
+        assert!(only_third_party_limit(&live, now));
+
+        // 3p five-hour full while weekly still has room also qualifies.
+        let third_party_5h_full = serde_json::json!({
+            "buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 0.8, "reset_time": now + 3600},
+                {"id": "gemini-weekly", "remaining_fraction": 0.6, "reset_time": now + 5 * 86400},
+                {"id": "3p-5h", "remaining_fraction": 0.0, "reset_time": now + 1800},
+                {"id": "3p-weekly", "remaining_fraction": 0.4, "reset_time": now + 5 * 86400}
+            ]
+        })
+        .to_string();
+        assert!(only_third_party_limit(
+            &make_account(&third_party_5h_full, now),
+            now
+        ));
+
+        // Both groups open: refusal is unexplained, must return false.
+        let both_open = serde_json::json!({
+            "buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 1.0, "reset_time": now + 3600},
+                {"id": "gemini-weekly", "remaining_fraction": 0.75, "reset_time": now + 5 * 86400},
+                {"id": "3p-5h", "remaining_fraction": 0.25, "reset_time": now + 900},
+                {"id": "3p-weekly", "remaining_fraction": 0.16, "reset_time": now + 5 * 86400}
+            ]
+        })
+        .to_string();
+        assert!(!only_third_party_limit(&make_account(&both_open, now), now));
+
+        // Gemini full while 3p is open, or both full, or missing a Gemini window.
+        for case in [
+            serde_json::json!({"buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 0.0, "reset_time": now + 3600},
+                {"id": "gemini-weekly", "remaining_fraction": 0.6, "reset_time": now + 5 * 86400},
+                {"id": "3p-5h", "remaining_fraction": 0.5, "reset_time": now + 3600},
+                {"id": "3p-weekly", "remaining_fraction": 0.5, "reset_time": now + 5 * 86400}
+            ]}),
+            serde_json::json!({"buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 0.8, "reset_time": now + 3600},
+                {"id": "gemini-weekly", "remaining_fraction": 0.0, "reset_time": now + 5 * 86400},
+                {"id": "3p-5h", "remaining_fraction": 0.0, "reset_time": now + 3600},
+                {"id": "3p-weekly", "remaining_fraction": 0.0, "reset_time": now + 5 * 86400}
+            ]}),
+            serde_json::json!({"buckets": [
+                {"id": "gemini-weekly", "remaining_fraction": 0.6, "reset_time": now + 5 * 86400},
+                {"id": "3p-weekly", "remaining_fraction": 0.0, "reset_time": now + 5 * 86400}
+            ]}),
+            // Expired Gemini window or expired 3p window.
+            serde_json::json!({"buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 0.8, "reset_time": now},
+                {"id": "gemini-weekly", "remaining_fraction": 0.6, "reset_time": now + 5 * 86400},
+                {"id": "3p-weekly", "remaining_fraction": 0.0, "reset_time": now + 5 * 86400}
+            ]}),
+            serde_json::json!({"buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 0.8, "reset_time": now + 3600},
+                {"id": "gemini-weekly", "remaining_fraction": 0.6, "reset_time": now + 5 * 86400},
+                {"id": "3p-weekly", "remaining_fraction": 0.0, "reset_time": now}
+            ]}),
+            // Unknown or extra group is rejected conservatively.
+            serde_json::json!({"buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 0.8, "reset_time": now + 3600},
+                {"id": "gemini-weekly", "remaining_fraction": 0.6, "reset_time": now + 5 * 86400},
+                {"id": "unknown-weekly", "remaining_fraction": 0.0, "reset_time": now + 5 * 86400}
+            ]}),
+            serde_json::json!({"buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 0.8, "reset_time": now + 3600},
+                {"id": "gemini-weekly", "remaining_fraction": 0.6, "reset_time": now + 5 * 86400},
+                {"id": "3p-weekly", "remaining_fraction": 0.0, "reset_time": now + 5 * 86400},
+                {"id": "extra-weekly", "remaining_fraction": 0.5, "reset_time": now + 5 * 86400}
+            ]}),
+        ] {
+            assert!(
+                !only_third_party_limit(&make_account(&case.to_string(), now), now),
+                "unexpectedly matched {case}"
+            );
+        }
+
+        // Stale, future, missing usage, or non-Antigravity provider.
+        assert!(!only_third_party_limit(
+            &make_account(&nested_3p_weekly_full, now - 15 * 60 - 1),
+            now
+        ));
+        assert!(!only_third_party_limit(
+            &make_account(&nested_3p_weekly_full, now + 1),
+            now
+        ));
+        let mut no_usage = live.clone();
+        no_usage.usage = None;
+        assert!(!only_third_party_limit(&no_usage, now));
+        let mut wrong_provider = live;
+        wrong_provider.provider = ProviderKind::Claude;
+        assert!(!only_third_party_limit(&wrong_provider, now));
     }
 }

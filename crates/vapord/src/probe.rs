@@ -472,6 +472,25 @@ pub(crate) fn claude_model_only_session_limit(
         && vapor_providers::claude_usage::only_model_limit(fresh, now_secs)
 }
 
+/// Whether `current` carries an active session limit (`LIMIT_SEEN`, possibly underneath a
+/// timed hold) that `fresh`'s native meter (observed strictly after the limit was noted)
+/// puts on Antigravity's third-party (`3p`) models alone while Gemini still has room.
+// spec[impl session.rotation.at-limit]
+pub(crate) fn antigravity_third_party_only_session_limit(
+    current: &AccountRecord,
+    fresh: &AccountRecord,
+    now_secs: u64,
+) -> bool {
+    let Some(noted_at) = vapor_core::lease::session_limit_noted_at(current, now_secs) else {
+        return false;
+    };
+    fresh
+        .usage
+        .as_ref()
+        .is_some_and(|u| noted_at.is_none_or(|noted| u.observed_at_secs > noted))
+        && vapor_providers::antigravity::only_third_party_limit(fresh, now_secs)
+}
+
 /// A single custom enrollment can launch through the native client. Only
 /// a named active slot or the imported local profile can claim its meter.
 pub(crate) fn antigravity_meter_owner<'a>(
@@ -2384,6 +2403,98 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         assert!(!antigravity_windows_renewed(
             ledger.get_account(&id).unwrap(),
             &open,
+            now
+        ));
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn antigravity_third_party_only_session_limit_requires_post_limit_meter() {
+        let now = 1_797_613_200_u64;
+        let noted = now - 600;
+        let mut ledger = vapor_core::PoolLedger::default();
+        let account = sample_account("antigravity:local", "local", ProviderKind::Antigravity);
+        let id = account.id.clone();
+        ledger.upsert_account(account);
+        let limited = ledger
+            .note_account_limit(&id, now + 150_000, noted)
+            .unwrap();
+
+        let make_fresh = |observed: u64, third_party_weekly_rem: f64, gemini_5h_rem: f64| {
+            let mut row = limited.clone();
+            row.usage = Some(
+                parse_agy_usage_json(
+                    &serde_json::json!({
+                        "buckets": [
+                            {"id": "gemini-5h", "remaining_fraction": gemini_5h_rem, "reset_time": now + 3600},
+                            {"id": "gemini-weekly", "remaining_fraction": 0.71, "reset_time": now + 6 * 86400},
+                            {"id": "3p-5h", "disabled": true, "remaining_fraction": 1.0},
+                            {"id": "3p-weekly", "remaining_fraction": third_party_weekly_rem, "reset_time": now + 6 * 86400}
+                        ]
+                    })
+                    .to_string(),
+                    observed,
+                )
+                .unwrap(),
+            );
+            row
+        };
+
+        // Pre-limit and same-second meters do not lift the session limit.
+        assert!(!antigravity_third_party_only_session_limit(
+            &limited,
+            &make_fresh(noted - 1, 0.0, 0.92),
+            now
+        ));
+        assert!(!antigravity_third_party_only_session_limit(
+            &limited,
+            &make_fresh(noted, 0.0, 0.92),
+            now
+        ));
+
+        // Post-limit meter with only 3p full lifts it; both open or Gemini full do not.
+        let post_limit = make_fresh(noted + 1, 0.0, 0.92);
+        assert!(antigravity_third_party_only_session_limit(
+            &limited,
+            &post_limit,
+            now
+        ));
+        assert!(!antigravity_third_party_only_session_limit(
+            &limited,
+            &make_fresh(noted + 1, 0.25, 0.92),
+            now
+        ));
+        assert!(!antigravity_third_party_only_session_limit(
+            &limited,
+            &make_fresh(noted + 1, 0.0, 0.0),
+            now
+        ));
+
+        // Underneath an operator timed hold, the predicate still fires so
+        // `confirm_account_quota_reset` clears the saved session limit while keeping the hold.
+        let held = ledger
+            .set_account_readiness(
+                &id,
+                vapor_core::ranking::hold_readiness("manual".into(), Some(now + 1800)),
+            )
+            .unwrap();
+        assert!(antigravity_third_party_only_session_limit(
+            &held,
+            &post_limit,
+            now
+        ));
+        let cleared = ledger.confirm_account_quota_reset(&id).unwrap();
+        assert!(vapor_core::ranking::timed_hold(&cleared.readiness));
+        assert_eq!(
+            vapor_core::lease::session_limit_noted_at(&cleared, now),
+            None
+        );
+
+        // No active session limit (ready or missing facet) returns false.
+        let ready = sample_account("antigravity:local", "local", ProviderKind::Antigravity);
+        assert!(!antigravity_third_party_only_session_limit(
+            &ready,
+            &post_limit,
             now
         ));
     }

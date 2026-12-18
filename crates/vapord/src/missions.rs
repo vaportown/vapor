@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! The installation that owns a Mission admits and reconciles its passes.
-use crate::DaemonState;
+use crate::{DaemonState, http::PrivateJson};
 mod capacity;
 pub(crate) mod forum_wake;
 use crate::scoped_settings::Snapshot;
@@ -88,7 +88,7 @@ async fn pool(
 
 async fn set_pool(
     State(state): State<DaemonState>,
-    Json(cmd): Json<MissionPoolCommand>,
+    PrivateJson(cmd): PrivateJson<MissionPoolCommand>,
 ) -> Result<Json<MissionFuelPool>, ApiError> {
     let db = store(&state)?;
     let host = state.host_id().0.clone();
@@ -289,7 +289,7 @@ struct CommandOptions {
 async fn command(
     State(state): State<DaemonState>,
     Query(options): Query<CommandOptions>,
-    Json(cmd): Json<MissionCommand>,
+    PrivateJson(cmd): PrivateJson<MissionCommand>,
 ) -> Result<Json<Mission>, ApiError> {
     if cmd.host != state.host_id().0 {
         return Err(failure(
@@ -431,7 +431,7 @@ struct ForumClaimBody {
 async fn forum_claim(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    Json(body): Json<ForumClaimBody>,
+    PrivateJson(body): PrivateJson<ForumClaimBody>,
 ) -> Result<Json<vapor_proto::forum_claim::ClaimReceipt>, ApiError> {
     authorize(&state, &id, &body.capability)?;
     crate::forum_claims::apply(state, Some(id), body.command)
@@ -450,7 +450,7 @@ struct ForumClaimLookup {
 async fn forum_claim_show(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    Json(body): Json<ForumClaimLookup>,
+    PrivateJson(body): PrivateJson<ForumClaimLookup>,
 ) -> Result<Json<vapor_proto::forum_claim::ClaimView>, ApiError> {
     authorize(&state, &id, &body.capability)?;
     crate::forum_claims::read(state, Some(id), body.lookup)
@@ -462,7 +462,7 @@ async fn forum_claim_show(
 async fn ask(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    Json(body): Json<Ask>,
+    PrivateJson(body): PrivateJson<Ask>,
 ) -> Result<Json<vapor_proto::ForumQuestion>, ApiError> {
     authorize(&state, &id, &body.capability)?;
     let question = store(&state)?
@@ -480,7 +480,7 @@ async fn ask(
 async fn checkpoint(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    Json(body): Json<CheckpointBody>,
+    PrivateJson(body): PrivateJson<CheckpointBody>,
 ) -> Result<Json<Mission>, ApiError> {
     if id != body.checkpoint.run_id {
         return Err(failure(StatusCode::BAD_REQUEST, "Mission pass IDs differ"));
@@ -520,7 +520,7 @@ async fn context(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
     Query(support): Query<ContextSupport>,
-    Json(body): Json<ContextBody>,
+    PrivateJson(body): PrivateJson<ContextBody>,
 ) -> Result<Json<MissionLaunchContext>, ApiError> {
     crate::blocking::run(move || {
         let run = authorize(&state, &id, &body.capability)?;

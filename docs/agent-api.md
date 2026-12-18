@@ -113,13 +113,63 @@ Create `LocalCodingWorkspace(root:)` once for a project folder selected by the p
 
 The workspace can read an explicitly named relative source file or look up a symbol before asking the model. When a one-file proposal has malformed syntax, the workspace asks for one correction on the same local model using the original file and question. It discards the malformed output. A stale file or a failed content check requires a new request. For other questions it offers `list_files`, `read_file`, and `find_text`. The edit mode adds `propose_edit`. Observe reads and searches with `onActivity`. Requests use the local backend and the latest four supplied `LocalCodingExchange` values. Each run has at most five generations of 1,024 tokens, ten tool calls, and 24 KiB of source observations. A search examines at most 128 entries through four levels of subfolders and returns up to 16 matching lines.
 
-Select a narrow folder. Avoid projects with sensitive data. The [file policy](../swift/VaporAgents/WorkspaceFiles.swift) filters hidden entries, known sensitive names, links, special files, and unsupported extensions. It cannot identify every secret in source code. Source files must be resident UTF-8 text on a local volume, at most 16 KiB each. A selection is tied to the original folder identity.
+Select a narrow, trusted local folder. Avoid projects with sensitive data. The [file policy](../swift/VaporAgents/WorkspaceFiles.swift) filters hidden entries, known sensitive names, links, special files, and unsupported extensions. It cannot identify every secret in source code. Source files must be resident UTF-8 text on a local volume, at most 16 KiB each. The workspace checks the original folder identity. It cannot prevent another process from moving a directory during a filesystem operation.
 
-Each proposal replaces one exact, unique span in a file read during this run. The default limit is one file. Set `maxFiles` up to four for related edits. The workspace rejects duplicate targets, empty files, conflict markers, and malformed JSON edits. To run a local parser, supply a side-effect-free `validate` closure when constructing the workspace. Throw to reject an edit or return short notes. These checks do not compile or run the project.
+Each edit replaces one exact, unique span in a file read during this run. The default limit is one file. Set `maxFiles` up to four for related edits. The workspace rejects duplicate targets, empty files, conflict markers, and malformed JSON edits. To run a local parser, supply a side-effect-free `validate` closure when constructing the workspace. Throw to reject an edit or return short notes. These checks do not compile or run the project.
 
 Show each proposal’s `path`, `diff`, and `validation`. Make the full `before` and `after` available. Only after approval, call `try await workspace.apply(proposal.id)` for that file. Decline one with `await workspace.discard(proposal.id)` or all with `await workspace.discard()`. Starting a new run invalidates pending proposals. Cancel an in-flight request when changing projects.
 
-Each apply rechecks the file’s identity and bytes, stages the replacement in the same directory, and swaps it atomically. Each file has its own approval and outcome. A failed apply consumes that proposal. Other proposals stay pending. A stale file requires a fresh review. `undoPaths.last` identifies the latest of up to 16 session changes. Call `try await workspace.undo()` to restore it if unchanged. If another writer has edited that file, undo refuses to overwrite it. `discardUndo()` forgets the last record without writing. In a recovery error, inspect the file and the hidden `.vapor-edit-` copy before continuing.
+Applying an edit rechecks the file’s identity and bytes, stages the replacement in the same directory, and swaps it atomically. Each file has its own approval and outcome. A failed apply consumes that proposal. Other proposals stay pending. A stale file requires a fresh review. `undoPaths.last` identifies the latest of up to 16 session changes. Call `try await workspace.undo()` to restore an edited file if unchanged. If another writer has edited that file, undo refuses to overwrite it. `discardUndo()` forgets the last record without writing.
+
+If you receive `LocalCodingError.recoveryNeeded`, the final state is uncertain. Stop automatic retries. Inspect the destination and any hidden `.vapor-edit-` copy in the folder. Keep both copies until the person has checked their contents.
+
+### Answer a question after Apply or Undo
+
+<!-- watch[agents.sdk] -->
+Use a [reviewed revision](agents-swift.md#set-up-by-hand) that includes `LocalCodingAction`. After a successful Apply or Undo, show `workspace.lastAction` with its `path` and `isUndo` state. Offer a follow-up about that file. Pass the displayed action only when the person chooses that follow-up.
+
+```swift
+import VaporAgents
+
+func checkFile(
+    _ question: String, after action: LocalCodingAction,
+    in workspace: LocalCodingWorkspace, client: AgentClient
+) async throws -> String {
+    let reply = try await workspace.run(
+        question, client: client, following: action, mode: .readOnly
+    )
+    return reply.answer
+}
+```
+
+The workspace accepts only its latest action. It reads the file again and checks its identity and bytes before and after asking the local model. The prompt puts earlier exchanges before the current source and question. If the file changed, show `LocalCodingError.staleFile` and ask the person to select the current file. Check the model’s explanation against the source. The host verifies the saved bytes without running the code or its tests.
+
+The next turn consumes the action, even if the person cancels. An explicit file or symbol takes precedence. Omit `following` to start another topic. In `.chatOnly`, the workspace ignores the action and reads no files. A new Apply or Undo attempt, `discard()`, and `discardUndo()` also clear the previous action. Use `undoEntries.last` to show which change Undo would reverse.
+
+### Propose a new file
+
+<!-- watch[agents.sdk] -->
+Use a [reviewed revision](agents-swift.md#set-up-by-hand) with `proposeNewFile`. Keep **New file** separate from suggesting edits. Ask the person to choose a relative path in an existing folder and describe the contents. The model receives only the instruction and file type. It cannot choose the destination or inspect the project during this request.
+
+```swift
+import VaporAgents
+
+func draftConstant(
+    in workspace: LocalCodingWorkspace, client: AgentClient
+) async throws -> LocalCodingProposal {
+    try await workspace.proposeNewFile(
+        at: "Sources/Duration.swift",
+        instruction: "Declare one Swift constant named secondsPerMinute with the integer value 60. Nothing else.",
+        client: client
+    )
+}
+```
+
+The path can use up to 1,024 UTF-8 bytes and 16 existing directory levels. Each name can use up to 255 bytes. The same [file policy](../swift/VaporAgents/WorkspaceFiles.swift) applies to every component. The instruction has a 4,096-byte limit. One local request allows up to 1,024 generated tokens. The backend should return one JSON object with a single `content` string containing the full UTF-8 file, up to 16 KiB. The workspace applies its text and JSON checks and calls the host validator.
+
+For `proposal.kind == .created`, show the relative `path`, the complete `after` text, and `validation`. The preview creates no placeholder. Call `apply(proposal.id)` only after approval or `discard(proposal.id)` to decline. An existing destination raises `fileExists`. If the folder changes or another writer takes the name during review, request a new proposal. An exclusive save cannot overwrite an existing entry.
+
+When `undoEntries.last?.kind == .created`, show the path and ask whether to remove that file. Only after confirmation, call `try await workspace.undoCreatedFile(entry.id)` with that entry’s ID. Calling `undo()` alone returns `confirmRemoval`. A changed file stays in place. Successful removal clears `lastAction`, so a follow-up cannot reread the deleted text.
 
 ## Host an offline model
 

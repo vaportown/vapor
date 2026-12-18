@@ -2,8 +2,8 @@
   "agents.sdk": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "VaporAgents 0.7.72, protocol 1. An external Swift 6 app resolved the exact release tag, ran the clip fixture, and declined a hosted request. The signed CLI rejected all three wrapped routes before input. The use-agent-sdk replay compiled the four guide snippets and passed 34 tests with a disposable daemon and scripted clients. It checked changed consent, provider and protocol mismatches, per-turn review, cancellation, and slot release. The executable rehearsed setup and cancellation, rejected piped approval, declined a file proposal, and restored the original bytes after apply and undo. Workspace tests reject links and stale edits. These checks do not use live subscriptions or download a model.",
-    "fingerprint": "1044ac2fd5b035e047fba66bd790ba6338d669c176cc61266994d70f35945b5c"
+    "evidence": "Protocol 1, VaporAgents tree fd0155b9. The use-agent-sdk replay compiled the Swift guide and passed 50 tests with the signed 0.7.72 CLI and a disposable daemon. Scripted providers checked consent, cancellation, protocol and provider mismatches, and two-turn tool calls. Competing creations saved one file. A replaced parent received no file. An isolated in-process run with networking blocked used Gemma 4 E2B and VaporML from Mac 0.14.89. After Apply it returned 120. After Undo it read the restored source and returned 32 despite the earlier answer. A named creation needed separate approval for removal. No live subscriptions or signed app connection were used.",
+    "fingerprint": "8335c2cbb31bc0ea5a4e15880bd04ec29beb7fad563aaddb94a23b8dac45227c"
   },
   "apps.terminal": {
     "assessment": "supported",
@@ -206,8 +206,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Reviewed private_file.rs cef0ce18 and swap.rs 378ed019. The Unix reader still opens relative to the checked directory. Windows now checks each ancestor and the opened file. The Mac replay covered a cleared editor, handoff without an answer, a retried decision and a late receipt. The 59 local health tests kept the original attempt across retries, excluded unconfirmed changes from the rate and compared only compatible samples with both clocks.",
-    "fingerprint": "8b1625725687a7ce8cab66a3736ba5ca7c2283bd9b3703c891b0a5042be2c2db"
+    "evidence": "crates/vapor-vt/src/codex_screen.rs on fix/codex-limit-after-tool-summary (based on c9c186817): limit_notice_above skips four-space-indented collapsed command summary rows directly under a Codex usage-limit refusal without altering history_bottom, waiting_above, quota_meter, or health counters; all health.recovery passages remain accurate. Verified with cargo test -p vapor-vt (196 unit tests plus proptest and integration suites), cargo clippy -p vapor-vt --all-targets -- -D warnings, cargo fmt --all -- --check, verify-repo.sh, and vapor-spec ci-check.sh.",
+    "fingerprint": "492b5a4b422c5edb9d7621add37204a8f9923c729e016ccf63d1bbb02f8f6290"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -218,14 +218,14 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The 0.7.72 synthetic digest, automatic and 33-prompt Mission probes used the same verified Trail 0.6.14 reader. Checked future-only consent, both sessions waiting for sign-in, repeated settings, two chapters, interruption, oversized prompts, single recovery and withdrawal during measured work. The late usage settled without publishing a revoked summary. The new Windows archive inventory check preserves the reader and these boundaries.",
-    "fingerprint": "008545b5541033476482d3fa539d0c74285f729f3645036cb4dee0571a42ede1"
+    "evidence": "On merge tree 1433b34783 with Trail 0.6.14, the automatic replay excluded earlier turns, handled sign-in and repeated settings, and settled in-flight use after withdrawal. The workspace tests covered allowance rechecks and interrupted charges. mission_digest.rs updates pane titles only after an applied commit.",
+    "fingerprint": "dfce0450b772c3ccd359e21c7b8f2466541f5ef15d78a5ce2541e39fd7ab5c5b"
   },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Verified the archive still packages the pinned Trail 0.6.14 reader. Its import fixture returned human prompts only. A bad hash, old 0.6.13 executable and session caller failed before import. A temporary index reloaded exactly the two unavailable IDs after rewriting a source. Its ledger hash stayed unchanged. A separate 65-prompt fixture produced pages of 64 and one. test-prompt-history-limits.py covered interruption, retry, duplicates and escaped payloads over 5 MiB.",
-    "fingerprint": "397a9f7b142cd8fef0676860018b65fda4db78ead4f0fd24f95e1f07da19ee48"
+    "evidence": "On merge tree 1433b34783 with Trail 0.6.14, the packaged reader returned human prompts and refused session imports. The fixture rejected a bad checksum and version, planned twice without writing, applied once, and retried only the changed source. backfill-prompt-history.py limits each page to 64 exchanges and each request to 5 MiB.",
+    "fingerprint": "92719433acb44e4bd3ab8ba423d65c6d1badf5b43f96e98ca3ed283f35e92955"
   },
   "history.original": {
     "assessment": "supported",
@@ -338,8 +338,8 @@
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The private Mission used the three distinct documented tab IDs. Only the active pass could edit its panel. An unrelated project could not answer. The paused Mission stayed idle until resume, then delivered the answer to one new pass. Store tests kept competing answers, restart and replayed cursor events from launching duplicate passes.",
-    "fingerprint": "391f76c097eb37bd6292250c162ddab2db8eb61be5f3f46d8229778e60e435b9"
+    "evidence": "With missions.rs 645add3e the question, checkpoint, and context requests keep the same pass and capability checks. The lifecycle replay delivered the Forum answer after a pause. The Forum event and cursor tests covered competing answers, a missed event, and restart without a duplicate wake. The private mailbox replay kept a paused reply through restart for one successor.",
+    "fingerprint": "6666797622c53971bfe2bfc7552d8e3013042bd1e2cbd6c43e5be06f3ac6d8f8"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -410,8 +410,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Reviewed the b051d4b7 guide and private-approval branch against the earlier mailbox evidence in #659. The entire match from cause selection through FixedRule and the Off arm now has one exact text check. The range check still covers its rationale. Fifteen 0.7.72 workspace fixtures on 1afc234d passed for the CLI, store and daemon, including approval mode, redaction, expiry, withdrawal, resume and wrapper delivery. The approval code and mailbox test are identical on both revisions. The priority, judgment and decision mutations still break this claim.",
-    "fingerprint": "e4ab76ba43e7a49693655e38333cb998ea0697dfb9ec5a4c229f4f09f4dd6734"
+    "evidence": "With missions.rs 8e100f5c the decoder retains the capability and run checks. In a private fixture, ask --no-wait accepted text and rejected one choice. The checkpoint kept its wake and blocked an early launch. We paused the Mission, restarted the host, and answered while paused. One pass received the reply after resume. Store and approval tests covered expiry, removal, changes to the brief, private delivery, and redaction. The selector on 5acf496f covers the same private override through FixedRule and Off in approvals.rs.",
+    "fingerprint": "db1d04c9ee7ad4a925ff629a1b765718484aeea3fcf3717047aa75bb6bc81a8b"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -433,9 +433,9 @@
   },
   "mission.retry": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "On f0b06fde with this change, the CLI replayed a pause after resuming and restarting temporary hosts built from 0.7.39 and local source. Each host returned the recorded pause and retained the newer active revision. A changed command under that ID, a stale revision under a fresh ID, and a different host failed. The terminal kept the same request after a lost reply.",
-    "fingerprint": "250dc98139c61a135a59229040a203d79837886c1b74bdc38d9daf1cd0cf4d27"
+    "date": "2026-12-18",
+    "evidence": "With the Mission input decoder in missions.rs 8e100f5c, a temporary host recorded a pause. After resume and a restart, vapor mission command --json-stdin and a second POST returned the original pause. Changing the command under its request ID, targeting a different host, or sending the stale revision under a new ID returned 409. The newer active revision survived and no pass started.",
+    "fingerprint": "7a3ef1e59c23ae1e11c8df2d5e9f7b8875db866ca1d5d413c930752ad4806cba"
   },
   "mission.sessions": {
     "assessment": "supported",
@@ -536,14 +536,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "In CI run 50323360083 the GNU x86-64 runtime and plugin host totaled 29,887,528 bytes in standard mode and 29,887,656 in official mode. The budget sync raised only their combined ceiling to 28.75 MiB. I checked all four release rows and the separate 6.25 MiB Trail limit against the guide and traced both archive calls through runtime-sizes.py. In both modes on every target the check accepted hard-linked command names at the exact caps and rejected one extra byte separately for the runtime, combined size and Trail. Four workspace comparisons matched odd and even link savings. All 12 sync tests passed.",
-    "fingerprint": "c255dcc897303615a5c09a11d6253f1a7b76a5034417fea644e3bbcf1e2371f1"
+    "evidence": "CI run 50364860212 measured 23,347,496 GNU and 24,671,296 musl runtime bytes on x86-64. The sync helper raised only those runtime caps to 22.5 and 23.75 MiB. Both release_limits tests passed. Both archive modes call runtime-sizes.py. Hard-linked command fixtures with a separate plugin host passed at all four targets’ caps and failed one byte over each runtime, combined, and Trail limit.",
+    "fingerprint": "6e89f34cee555109d54ecd62fb550a2c9bff976d3a47f648809840b15293deeb"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Checked the Linux workspace budget step in run 50345248911. Standalone sizes of 12,401,856 and 15,233,920 bytes and a shared image of 23,349,920 saved 4,285,856 bytes. Replaying those sizes produced shares of 10,258,928 and 13,090,992 bytes. Eight more odd and even fixtures matched rounding each share up. The guide and budgets agree on 10 MiB for the CLI and 12.5 MiB for the daemon.",
-    "fingerprint": "bd91641454b0bab5c4a2e7b29f9bbc96516cd813b75adcfe36e084a80304e672"
+    "evidence": "Linux Fast at 125aff4 measured 12,427,648 CLI bytes, 15,265,696 daemon bytes, and a 23,389,600-byte runtime. Replaying runtime-sizes.py gave shares of 10,275,776 and 13,113,824 bytes. Adding one daemon byte kept the CLI share and raised the daemon share one byte. The guide and budgets agree on 10 and 12.75 MiB.",
+    "fingerprint": "d61501dde57b01182a0492e9aabc0e6173d7529521b1d581bc76c2f0bab3e683"
   },
   "reset.background": {
     "assessment": "supported",
@@ -571,9 +571,9 @@
   },
   "rex.recovery": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "On base 9a593e89, the full parse_rex_args selector covers on, off and the explicit --continue choice. The recovery path still defaults continuation off and checks for interrupted work without a pending user request. The Links option is parsed in the separate dispatch command.",
-    "fingerprint": "a4d6ad1259c15cf1561440e94949a265bc879f626916892332a321d47dc13823"
+    "date": "2026-12-18",
+    "evidence": "With recorder.rs f479e872 the isolated recovery replay saved all three server identities after a dropped first reply. A wrapper crash moved the same conversation into a background tab. The old shell retained its draft and focus, and the recorder verified the label fingerprint before marking the move. Only working sessions received a continuation. A lost layout and interrupted launch recovered each session once. Explicit close, opt-out, and the upgrade replay from 0.7.35 passed.",
+    "fingerprint": "dc2d8987bfb3b8296a3182cb55f9c4ded67d467306c4c43b2d2cca487a0f9617"
   },
   "rotation.handoff": {
     "assessment": "supported",

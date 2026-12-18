@@ -26,11 +26,23 @@ public struct LocalCodingReply: Sendable, Equatable {
     public var proposal: LocalCodingProposal? { proposals.first }
 }
 
+/// A completed file operation. Show the path with Apply or Undo before
+/// passing the action to the same workspace for the next question.
+public struct LocalCodingAction: Sendable, Equatable, Identifiable {
+    public enum Kind: Sendable, Equatable { case edited, created }
+
+    public let id: String = UUID().uuidString
+    public let path: String
+    public let kind: Kind
+    public let isUndo: Bool
+}
+
 /// Show this review before accepting its identifier. The diff includes two
 /// context lines. Both line ranges start at one and include their end points.
 public struct LocalCodingProposal: Sendable, Equatable, Identifiable {
     public let id: String
     public let path: String
+    public let kind: LocalCodingAction.Kind
     public let before: String
     public let after: String
     public let diff: String
@@ -40,8 +52,9 @@ public struct LocalCodingProposal: Sendable, Equatable, Identifiable {
     /// In-memory checks performed on this candidate. No build or test was run.
     public internal(set) var validation: [String]
 
-    init(path: String, before: String, after: String, validation: [String]) {
+    init(path: String, before: String, after: String, validation: [String], kind: LocalCodingAction.Kind = .edited) {
         self.id = UUID().uuidString
+        self.kind = kind
         self.validation = validation
         self.path = path
         self.before = before
@@ -67,7 +80,7 @@ public struct LocalCodingProposal: Sendable, Equatable, Identifiable {
             }
         }
         add(" ", old, max(0, start - 2)..<start)
-        add("-", old, start..<(old.count - end))
+        if kind == .edited { add("-", old, start..<(old.count - end)) }
         add("+", new, start..<(new.count - end))
         add(" ", new, (new.count - end)..<min(new.count, new.count - end + 2))
         diff = rows.joined(separator: "\n")
@@ -77,6 +90,7 @@ public struct LocalCodingProposal: Sendable, Equatable, Identifiable {
 public enum LocalCodingError: Error, Sendable, Equatable, LocalizedError {
     case folderUnavailable, pathNotAllowed, fileTooLarge, notText, staleFile
     case invalidEdit, noProposal, noUndo, busy, writeFailed, recoveryNeeded, budgetExceeded
+    case fileExists, invalidCreation, confirmRemoval
 
     public var errorDescription: String? {
         switch self {
@@ -86,11 +100,14 @@ public enum LocalCodingError: Error, Sendable, Equatable, LocalizedError {
         case .notText: "Choose a UTF-8 text file without hidden controls."
         case .staleFile: "The file changed. Review its contents and ask for a new edit."
         case .invalidEdit: "Ask for one replacement in a file the model has read."
+        case .fileExists: "That name is already in use. Choose a new file name."
+        case .invalidCreation: "Ask for a single file with complete, valid text."
+        case .confirmRemoval: "Confirm removal of the file you created to undo this change."
         case .noProposal: "Request a new edit before applying it."
         case .noUndo: "There is no change to undo."
         case .busy: "Wait for this project’s current request to finish."
         case .writeFailed: "Check file permissions and free space before trying again."
-        case .recoveryNeeded: "Check the source and the hidden .vapor-edit file in its folder before continuing."
+        case .recoveryNeeded: "Check the file and any hidden .vapor-edit- copy in its folder before continuing."
         case .budgetExceeded: "Narrow the request to a smaller file or fewer steps."
         }
     }

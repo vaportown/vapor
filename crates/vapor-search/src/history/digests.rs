@@ -527,6 +527,26 @@ impl SearchIndex {
             .map_err(SearchError::from_index)
     }
 
+    /// Invalidation key for a verified local chapter. Revisions come from the
+    /// index's monotonic digest clock. Don't read any retained prose to decide
+    /// whether the host needs another verification.
+    pub fn digest_tip(&self, host: &str, session: &str) -> Result<Option<u64>, SearchError> {
+        if !initialized(&self.conn).map_err(SearchError::from_index)?
+            || self.history_session_has_exclusions(host, session)?
+        {
+            return Ok(None);
+        }
+        self.conn
+            .query_cached(
+                "SELECT digest_revision FROM digest_source
+             WHERE host=?1 AND session=?2 AND digest_revision IS NOT NULL
+             ORDER BY turn DESC LIMIT 1",
+                &[host.into(), session.into()],
+            )
+            .map(|rows| rows.first().map(|row| row.get_u64(0)))
+            .map_err(SearchError::from_index)
+    }
+
     pub fn digest_lane(
         &self,
         host: &str,
@@ -809,6 +829,22 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].short_turn, "First turn");
         assert_eq!(turns[1].chapter_so_far, "Two observations");
+    }
+
+    #[test]
+    fn the_title_revision_changes_with_the_lane_and_disappears_on_withdrawal() {
+        let db = SearchIndex::open_in_memory().unwrap();
+        assert_eq!(db.digest_tip(HOST, SESSION).unwrap(), None);
+        let first = publish(&db, &source(1), true, "First topic", "First observation");
+        assert_eq!(db.digest_tip(HOST, SESSION).unwrap(), Some(first));
+        assert_eq!(db.digest_tip("other", SESSION).unwrap(), None);
+        let next = publish(&db, &source(2), false, "Second topic", "Second observation");
+        assert_ne!(first, next);
+        assert_eq!(db.digest_tip(HOST, SESSION).unwrap(), Some(next));
+        apply(&db, Change::Suppress { exchange_id: id(2) });
+        assert_eq!(db.digest_tip(HOST, SESSION).unwrap(), None);
+        db.history_forget(HOST, SESSION).unwrap();
+        assert_eq!(db.digest_tip(HOST, SESSION).unwrap(), None);
     }
 
     #[test]

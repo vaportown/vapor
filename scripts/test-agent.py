@@ -145,7 +145,15 @@ def check_example(home):
         assert re.search(r"(?m)^- 2 +return minutes \* 16$", review)
         assert re.search(r"(?m)^\+ 2 +return minutes \* 60$", review)
         assert ("Applied" in review) == ("Undo" in review) == (answer == "apply\n")
+        assert ("The multiplier is 16." in review) == (answer == "apply\n")
+        assert review.count("Read Sources/Harbor.swift") == (2 if answer == "apply\n" else 1)
         assert not list(sample.rglob("Harbor.swift")), "The sample left a project behind"
+    for answer in ("\n", "create\n\n", "create\nremove\n"):
+        output = run("create", "demo", reply=answer)
+        assert "let secondsPerMinute: Int = 60" in output
+        assert ("Created Duration.swift" in output) == answer.startswith("create")
+        assert ("Undo removed Duration.swift" in output) == ("remove" in answer)
+        assert not list(sample.rglob("Duration.swift")), "The sample left a project behind"
     for provider, label in (("claude", "Claude Code"), ("codex", "Codex"), ("agy", "Antigravity")):
         for mode in ("ask", "clip"):
             # Neither EOF nor a piped word may approve a hosted request.
@@ -157,9 +165,10 @@ def check_example(home):
             assert [t["function"]["name"] for t in preview.get("tools", [])] == (
                 ["duration"] if mode == "clip" else []
             )
-        denied = subprocess.run([example, "review", provider], cwd=sample, env=env, timeout=12,
-                                stdin=subprocess.DEVNULL, text=True, capture_output=True)
-        assert denied.returncode != 0 and "Harbor.swift" not in denied.stdout
+        for operation in ("review", "create"):
+            denied = subprocess.run([example, operation, provider], cwd=sample, env=env, timeout=12,
+                                    stdin=subprocess.DEVNULL, text=True, capture_output=True)
+            assert denied.returncode != 0 and "Harbor.swift" not in denied.stdout and "Duration.swift" not in denied.stdout
     print("The example exercised setup, cancellation, provider previews, file review, and undo.")
 
 

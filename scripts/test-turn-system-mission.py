@@ -5,6 +5,7 @@
 import hashlib
 import json
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -127,7 +128,12 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
     meta=trail(["summary-input"],{"session_id":sid,"exchange_id":eid,"metadata_only":True})
     assert meta["action"]=="ready",meta
     if automatic:
-        return verify_automatic(api, home, host, source, native, events, trail, eventually, sign_in, grouped_prompts)
+        # A child of the test client keeps a private wrapper identity alive.
+        # Closing its input at context exit also covers a failed assertion.
+        with subprocess.Popen([sys.executable, "-I", "-c", "import sys;sys.stdin.read()"],
+                              env=env, stdin=subprocess.PIPE) as child:
+            return verify_automatic(api, home, host, source, native, events, trail, eventually,
+                                    sign_in, grouped_prompts, child.pid)
 
     mission=api("POST","/v2/missions",{"request_id":"chapter-journey","start":{"prompt":{"text":"Summarize the sample."}}})["mission"]
     commands=f"/v2/missions/{mission}/commands"
@@ -399,7 +405,7 @@ def verify_terminal_summary(api, ready, expanded):
 
 
 # spec[verify summary.turn.automatic]
-def verify_automatic(api, home, host, source, native, events, trail, eventually, sign_in, grouped_prompts):
+def verify_automatic(api, home, host, source, native, events, trail, eventually, sign_in, grouped_prompts, pid):
     """Use a real daemon with default kernel settings and a synthetic subscription."""
     from contextlib import closing
     from datetime import datetime, timezone
@@ -413,10 +419,17 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     assert policy["enabled"] and policy["used_microfuel"] == 0
     assert policy["daily_microfuel"] == 5_000_000 and policy["per_turn_microfuel"] == 1_000_000
 
+    grid = "rex-session-grid-v1" in {entry["name"] for entry in api("GET", "/v2/meta")["features"]}
+    presented = home / "presented.json"
+
     def bind(wrapper, conversation, provider="claude"):
-        task = api("POST", "/v1/sessions/adopt", {"pid":0, "host_id":host, "session_id":wrapper,
+        pane = {"pid": pid, "rex_block": "block:automatic"} if grid and wrapper == "automatic" else {"pid": 0}
+        task = api("POST", "/v1/sessions/adopt", {**pane, "host_id":host, "session_id":wrapper,
             "account_id":provider+":fixture", "provider":provider, "native_session_id":conversation, "cwd":str(home)})
         if wrapper == "automatic":
+            if grid:
+                row = {"task_id":task["id"], "session_id":wrapper, "block_id":pane["rex_block"], "pid":pid}
+                api("POST", "/v1/rex/session-grid", {"host_id":host, "rows":[row]}, expected_status=204)
             verify_panel(api, host, "session", task["id"])
             import runpy
             from pathlib import Path
@@ -526,6 +539,12 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     assert [t["summary"] for t in first["turns"]] == ["Checked the sample.", "The second sample passed."]
     assert second["turns"] == [ready["latest_turn"]]
     verify_terminal_summary(api, ready, expanded)
+    if grid:
+        # spec[verify session.title.generated+2]
+        title = ready["chapters"][-1]["title"]
+        label = {"block":"block:automatic", "pid":pid, "rank":0, "title":title}
+        eventually(lambda: presented.exists() and json.loads(presented.read_text()) == label,
+                   "The pane missed the generated title and grid position")
     assert api("GET", path)["used_microfuel"] == 1_350_000
     report("automatic", "duplicate")
     assert calls.read_text().splitlines() == ["1", "2", "3"]
@@ -577,6 +596,12 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     assert "Sample verification" not in json.dumps(api("GET", queued))
     assert calls.read_text().splitlines() == ["1", "2", "3", "1", "2", "1"]
     assert api("GET", route)["chapters"] == ready["chapters"]
+    if grid:
+        api("POST", "/v1/history/forget", {"session_id":ready["trail_session_id"]})
+        eventually(lambda: json.loads(presented.read_text())["title"] != title,
+                   "The pane kept the title of forgotten history")
+        assert len(calls.read_text().splitlines()) == 6
+        print("Verified the pane rank, generated chapter title, and withdrawal without extra model calls.")
     reset = api("POST", path, settings | {"daily_fuel":2})
     assert reset["used_microfuel"] == 2_700_000
     api("POST", path, {"action":"off"})

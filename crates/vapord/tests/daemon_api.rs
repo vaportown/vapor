@@ -2061,13 +2061,18 @@ impl RexClient for MockRexClient {
         }))
     }
 
-    fn rename_block(&self, _session_id: &str, block_id: &str, label: &str) -> Result<(), String> {
-        self.inner
-            .lock()
-            .unwrap()
-            .renames
-            .push((block_id.to_string(), label.to_string()));
-        Ok(())
+    fn present_panes<'a>(
+        &'a self,
+        panes: &'a [vapord::rex_client::RexPane],
+    ) -> vapord::rex_client::PaneUpdate<'a> {
+        Box::pin(async move {
+            self.inner.lock().unwrap().renames.extend(
+                panes
+                    .iter()
+                    .map(|pane| (pane.block.clone(), pane.title.clone())),
+            );
+            (0..panes.len()).collect()
+        })
     }
 
     fn block_root_pid(&self, _session: &str, _block: &str) -> Result<Option<u32>, String> {
@@ -4956,6 +4961,7 @@ async fn automatic_titles_follow_the_newest_terminal_topic() {
     // A real title renames the task, and the pane's label follows.
     report_title(&state, "sess-rename", "Router lint cleanup");
     wait_for_title(&state, &task.id, "Router lint cleanup").await;
+    let panes = state.spawn_pane_sync();
     for _ in 0..200 {
         if !mock.inner.lock().unwrap().renames.is_empty() {
             break;
@@ -4964,8 +4970,9 @@ async fn automatic_titles_follow_the_newest_terminal_topic() {
     }
     assert_eq!(
         mock.inner.lock().unwrap().renames,
-        vec![("rex-blk-1".to_string(), "router-lint-cleanup".to_string())]
+        vec![("rex-blk-1".to_string(), "Router lint cleanup".to_string())]
     );
+    panes.abort();
     assert_eq!(
         mock.inner.lock().unwrap().sessions[0].windows[0]
             .label

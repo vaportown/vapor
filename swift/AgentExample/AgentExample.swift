@@ -41,12 +41,14 @@ struct AgentExample {
             try await verify(example)
         case "verify" where args.count == 1:
             try await verify(client)
-        case "review":
-            guard args == ["review", "demo"] || args == ["review", "local"] else {
-                print("Review uses only demo or local. It never sends code to a provider.")
+        case "review", "create":
+            guard args.count == 2, args[1] == "demo" || args[1] == "local" else {
+                print("File examples use only demo or local. They never send code to a provider.")
                 throw AgentError.invalidRequest
             }
-            try await review(args.last == "demo" ? AgentClient(local: ScriptedModel()) : client)
+            let local = args.last == "demo" ? AgentClient(local: ScriptedModel()) : client
+            if args.first == "create" { try await create(local) }
+            else { try await review(local) }
         case "ask", "clip":
             guard args.count <= 2, let provider = AgentProvider(rawValue: args.dropFirst().first ?? "local")
             else { throw AgentError.invalidRequest }
@@ -72,6 +74,7 @@ struct AgentExample {
             swift run agent-example ask [local|claude|codex|agy]
             swift run agent-example clip [local|claude|codex|agy]
             swift run agent-example review demo|local
+            swift run agent-example create demo|local
             """)
         }
     }
@@ -129,13 +132,58 @@ struct AgentExample {
         show(answer.text)
     }
 
-    /// Use a private fixture for both demos. A host app uses a folder selected by the person.
-    static func review(_ client: AgentClient) async throws {
+    /// The examples work only in a private fixture. An app uses a folder selected by the person.
+    static func temporaryFolder() throws -> URL {
         let manager = FileManager.default
         let folder = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try manager.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? manager.removeItem(at: folder) }
-        try manager.createDirectory(at: folder.appendingPathComponent("Sources"), withIntermediateDirectories: false)
+        return folder
+    }
+
+    static func create(_ client: AgentClient) async throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let name = "Duration.swift"
+        let file = folder.appendingPathComponent(name)
+        let workspace = try LocalCodingWorkspace(root: folder) { proposal in
+            let allowed = ["let secondsPerMinute = 60", "let secondsPerMinute: Int = 60"]
+            guard proposal.kind == .created, proposal.path == name,
+                  allowed.contains(where: { proposal.after == $0 || proposal.after == $0 + "\n" })
+            else { throw LocalCodingError.invalidCreation }
+            return ["Only the secondsPerMinute constant."]
+        }
+        let proposal = try await workspace.proposeNewFile(
+            at: name, instruction: "Declare one Swift constant named secondsPerMinute with the integer value 60. Nothing else.",
+            client: client
+        )
+        print("Create \(proposal.path) in a temporary folder")
+        show(proposal.after)
+        for note in proposal.validation { show(note) }
+        print("This example cleans up its folder on exit. Type create to save or press Return to decline.")
+        guard readLine() == "create" else {
+            await workspace.discard(proposal.id)
+            print("Declined. No file was created.")
+            return
+        }
+        try await workspace.apply(proposal.id)
+        guard try Data(contentsOf: file) == Data(proposal.after.utf8),
+              let entry = await workspace.undoEntries.last, entry.kind == .created, entry.path == name else {
+            throw LocalCodingError.staleFile
+        }
+        print("Created \(entry.path). Type remove to confirm Undo or press Return to skip Undo.")
+        guard readLine() == "remove" else {
+            print("Skipped Undo.")
+            return
+        }
+        try await workspace.undoCreatedFile(entry.id)
+        guard !FileManager.default.fileExists(atPath: file.path) else { throw LocalCodingError.staleFile }
+        print("Undo removed \(entry.path).")
+    }
+
+    static func review(_ client: AgentClient) async throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("Sources"), withIntermediateDirectories: false)
         let file = folder.appendingPathComponent("Sources/Harbor.swift")
         let before = "func seconds(_ minutes: Int) -> Int {\n    return minutes * 16\n}\n"
         let expected = before.replacingOccurrences(of: "* 16", with: "* 60")
@@ -155,7 +203,7 @@ struct AgentExample {
         guard try Data(contentsOf: file) == Data(before.utf8) else { throw LocalCodingError.staleFile }
         print(proposal.diff)
         for note in proposal.validation { print(note) }
-        print("Type apply to change this temporary file and then undo. Press Return to decline.")
+        print("Type apply to change this file, undo and ask the local model to check it. Press Return to decline.")
         guard readLine() == "apply" else {
             await workspace.discard(proposal.id)
             print("Declined. The sample stayed unchanged.")
@@ -167,6 +215,15 @@ struct AgentExample {
         try await workspace.undo()
         guard try Data(contentsOf: file) == Data(before.utf8) else { throw LocalCodingError.staleFile }
         print("Undo restored the original bytes.")
+        guard let restored = await workspace.lastAction, restored.isUndo, restored.path == proposal.path else {
+            throw LocalCodingError.staleFile
+        }
+        print("Checking the multiplier in \(restored.path) after Undo.")
+        let check = try await workspace.run(
+            "What multiplier is in the file now?", client: client, following: restored,
+            mode: .readOnly, onActivity: { show($0) }
+        )
+        show(check.answer)
     }
 }
 
@@ -199,6 +256,13 @@ private actor ScriptedModel: LocalAgentBackend {
         try prompt.validate()
         guard ready else { throw AgentError.setupRequired }
         if prompt.user == "Say ready." { return "Ready" }
+        if prompt.user.contains("secondsPerMinute") { return #"{"content":"let secondsPerMinute: Int = 60\n"}"# }
+        if prompt.user.hasSuffix("What multiplier is in the file now?") {
+            guard prompt.user.contains("return minutes * 16"), !prompt.user.contains("return minutes * 60") else {
+                throw AgentError.invalidRequest
+            }
+            return "The multiplier is 16."
+        }
         if prompt.user.contains("Sources/Harbor.swift") { return #"{"old":"* 16","new":"* 60"}"# }
         guard let input = try JSONSerialization.jsonObject(with: Data(prompt.user.utf8)) as? [String: Any],
               let messages = input["messages"] as? [[String: Any]] else { throw AgentError.invalidRequest }

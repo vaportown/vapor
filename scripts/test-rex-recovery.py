@@ -11,6 +11,7 @@ while Rex is closed.
 
 import ast
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -126,13 +127,21 @@ def exercise(root):
                VAPOR_AGY_BIN=str(tools / "agy"), VAPOR_CLAUDE_BIN=str(tools / "claude"),
                DO_NOT_TRACK="1", VAPOR_DISABLE_UPDATES="1")
     (root / ".zshenv").write_text("export PATH=" + shlex.quote(env["PATH"]) + "\n")
-    # Stop one reserved launch at the boundary between Vapor and Rex.
+    # Inspect the private reservation before its single-use file is consumed.
+    # Stop the next launch at the boundary between Vapor and Rex.
     guard = """#!/bin/sh
-if [ -f "$HOME/withhold" ]; then
-    case "$*" in
-        *idempotency_key*) touch "$HOME/withheld"; exit 1 ;;
-    esac
-fi
+case "$*" in
+    *"args.moved"*)
+        if [ -f "$HOME/drop-view" ] && mkdir "$HOME/view-dropped" 2>/dev/null; then
+            echo "$PPID" > "$HOME/view-dropped/observer"
+            exit 1
+        fi ;;
+    *idempotency_key*)
+        if [ -f "$HOME/withhold" ]; then touch "$HOME/withheld"; exit 1; fi
+        if [ -d "$HOME/reserved" ]; then
+            cp "$HOME"/.local/state/vapor/rex-recovery/????????-????-????-????-???????????? "$HOME/reserved/"
+        fi ;;
+esac
 exec """
     (tools / "rex").write_text(guard + shlex.join([REX, "-S", server, "--autostart=false"]) + ' "$@"\n')
     (tools / "rex").chmod(0o700)
@@ -225,6 +234,10 @@ exec """
         rule, = [line for line in setup.splitlines() if line.startswith("rex.set(")]
         init.write_text(rule + "\n")
         start_rex()
+        # Drop one wrapper's initial server lookup. Its checkpoint must gain
+        # the verified server before a restart, even without further activity.
+        if not PREVIOUS:
+            (root / "drop-view").touch()
         for name in CLIENTS:
             profile = root / profiles[name]
             profile.mkdir(parents=True)
@@ -248,6 +261,10 @@ exec """
                 *(args if name == "codex" else []))
 
         first = ready(3)
+        if not PREVIOUS:
+            observer = int((root / "view-dropped/observer").read_text())
+            assert observer in {visit["wrapper"] for visit in first.values()}
+            print("The wrapper recovered its server identity after a missed first lookup.")
         original = rows()
         assert len(original) == 3
         wait_for(lambda: all(map(trusted, first.values())), "Rex did not choose the fixed restore command")
@@ -319,6 +336,8 @@ exec """
 
         old = current["codex"]
         block = old["block"]
+        reserved = root / "reserved"
+        reserved.mkdir(mode=0o700)
         meta = rex("block", "inspect", block, "--json")
         session = meta["session_id"]
         shell = process(block)["child"]["pid"]
@@ -330,13 +349,17 @@ exec """
         new = visits()[-1]
         assert new["id"] == old["id"] and new["block"] != block and new["resume"]
         assert new["prompts"] == 1 and not new["replayed"]
+        saved = [json.loads(path.read_text()) for path in reserved.iterdir()]
+        previous, = [item["replacement"] for item in saved if item["block"] == block]
+        assert previous["block"] == block and previous["session"] == session
+        assert previous["previous"] == list(hashlib.sha256(meta["block"]["label"].encode()).digest())
         wait_for(lambda: rex("block", "inspect", block, "--json")["block"]["label"].startswith("Moved to"),
                  "original pane did not show the move")
         assert "DRAFT TEXT TO KEEP" in rex("capture", "-b", block, "--trim")
         assert rex("block", "inspect", new["block"], "--json")["session_id"] == session
         assert rex("session", "inspect", session, "--json")["active_window_id"] == meta["block"]["window_id"]
         assert len(visits()) == 10 and rows() == original
-        print("Wrapper crash preserved the old shell, draft, focus, and record.")
+        print("Recovery verified the label fingerprint and preserved the old shell, draft, focus, and record.")
 
         (root / "withhold").touch()
         interrupt(current["agy"])

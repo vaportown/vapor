@@ -14,11 +14,32 @@ pub fn capture(
     max_bytes: usize,
     expired: impl FnMut() -> bool,
 ) -> io::Result<Output> {
+    capture_with_input(command, &[], max_bytes, expired)
+}
+
+/// Give a short private request to a helper without exposing it in argv.
+/// Reject a request that cannot fit in the socket before starting the child.
+pub fn capture_with_input(
+    command: &mut Command,
+    input: &[u8],
+    max_bytes: usize,
+    expired: impl FnMut() -> bool,
+) -> io::Result<Output> {
     #[cfg(unix)]
     {
+        use std::io::Write;
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
         use std::process::Stdio;
+        let stdin = if input.is_empty() {
+            Stdio::null()
+        } else {
+            let (reader, mut writer) = UnixStream::pair()?;
+            writer.set_nonblocking(true)?;
+            writer.write_all(input)?;
+            Stdio::from(OwnedFd::from(reader))
+        };
         let mut child = command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -34,7 +55,7 @@ pub fn capture(
     }
     #[cfg(not(unix))]
     {
-        let _ = (command, max_bytes, expired);
+        let _ = (command, input, max_bytes, expired);
         Err(crate::unsupported("bounded command output"))
     }
 }
@@ -127,6 +148,20 @@ fn collect(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_private_request_arrives_on_stdin_with_eof_and_the_same_output_limit() {
+        let mut child = Command::new("cat");
+        let start = Instant::now();
+        let expired = || start.elapsed() >= Duration::from_secs(10);
+        let request = "café\nsecond line".as_bytes();
+        let result = capture_with_input(&mut child, request, request.len(), expired).unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, request);
+        assert!(child.get_args().next().is_none());
+        let error = capture_with_input(&mut child, request, 1, expired).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn both_streams_are_drained_before_accepting_a_reply() {

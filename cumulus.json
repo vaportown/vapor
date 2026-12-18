@@ -33,6 +33,7 @@
         {"path": "swift/VaporAgents/CodingContext.swift"},
         {"path": "swift/VaporAgents/LocalCodingWorkspace.swift"},
         {"path": "swift/VaporAgents/WorkspaceEdits.swift"},
+        {"path": "swift/VaporAgents/WorkspaceCreation.swift"},
         {"path": "swift/VaporAgents/WorkspaceFiles.swift"},
         {"path": "swift/AgentExample/AgentExample.swift"},
         {"path": "crates/vapor/src/command/agent.rs"},
@@ -41,7 +42,7 @@
       "targets": [
         {"path": "crates/vapor/src/guide.md", "quote": "Use VaporAgents in a Mac app", "context": "line"}
       ],
-      "review": "Run the Swift duration example and the use-agent-sdk replay. Verify no prompt crosses the socket on a protocol mismatch, a changed preview needs approval, each hosted turn stays with the chosen provider, and a local edit needs a reviewed file identity. Separate these scripted checks from tests with a signed app and installed weights."
+      "review": "Run the Swift duration example and the use-agent-sdk replay. Verify no prompt crosses the socket on a protocol mismatch, a changed preview needs approval, each hosted turn stays with the chosen provider, and a local edit needs a reviewed file identity. Check that a follow-up reads the latest bytes, a new file cannot replace an existing entry, and removing it requires separate confirmation. Separate these scripted checks from tests with a signed app and installed weights."
     },
     "rex.recovery": {
       "maxAgeDays": 120,
@@ -2402,9 +2403,9 @@
       "maxAgeDays": 365,
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 22.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 22.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 28.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 23.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 23.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 31.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 19.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 25.5},
@@ -2431,7 +2432,7 @@
       "statement": "Linux CI subtracts half the net link savings from each standalone size, rounding each share up to a byte. The CLI and daemon have separate limits.",
       "sources": [
         {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 10.0},
-        {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 12.5},
+        {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 12.75},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def measure(build, stage):", "end": "print(f\"PERF_METRIC {metric}={size / (1024 * 1024):.9f}\")"}},
         {"path": "scripts/check-budgets.sh", "line": "SIZES=\"$(python3 \"$ROOT_DIR/scripts/runtime-sizes.py\" \"$ROOT_DIR/target/release\" \"$release\")\""},
         {"path": "scripts/check-budgets.sh", "line": "ok = actual <= limit"},

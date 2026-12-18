@@ -233,7 +233,7 @@ pub fn valid_trail_id(value: &str) -> bool {
     })
 }
 
-fn id(value: &str) -> bool {
+pub(crate) fn id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && value
