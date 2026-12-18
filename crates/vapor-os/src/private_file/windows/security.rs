@@ -217,6 +217,7 @@ pub(super) fn create_directory(path: &Path) -> io::Result<()> {
 pub(super) fn create_file(path: &Path, access: u32) -> io::Result<File> {
     let desc = descriptor()?;
     // SAFETY: All arguments live through the call. CREATE_NEW cannot open an existing entry.
+    // Without the reparse flag it would create the target of a dangling link at this name.
     let raw = unsafe {
         CreateFileW(
             wide(path).as_ptr(),
@@ -224,7 +225,7 @@ pub(super) fn create_file(path: &Path, access: u32) -> io::Result<File> {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             &attributes(&desc),
             CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             null_mut(),
         )
     };

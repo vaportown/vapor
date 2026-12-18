@@ -116,10 +116,11 @@ async fn read_frame(mut client: NamedPipeClient, limit: u64) -> io::Result<Vec<u
     client.read_exact(&mut frame).await?;
     client.write_u8(ACK).await?;
     client.flush().await?;
-    // A second frame or a trailing byte invalidates the entire reply.
+    // A second frame or a trailing byte invalidates the entire reply. The server
+    // disconnects after the acknowledgement, which a client reads as an unconnected pipe.
     match client.read(&mut [0]).await {
         Ok(0) => Ok(frame),
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(frame),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe || disconnected(&e) => Ok(frame),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }
