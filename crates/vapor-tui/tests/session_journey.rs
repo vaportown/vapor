@@ -18,6 +18,8 @@ mod generated_summary;
 mod kept_mission;
 #[path = "documents/keyboard.rs"]
 mod keyboard;
+#[path = "documents/link_edit.rs"]
+mod link_edit;
 #[path = "documents/meeting_transcript.rs"]
 mod meeting_transcript;
 #[path = "documents/mission_edit.rs"]

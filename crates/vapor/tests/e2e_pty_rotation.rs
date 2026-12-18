@@ -3157,23 +3157,37 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
         let dir = unique_temp_dir("rotation-credits");
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
-        let enter = if after_enter { READ_ENTER } else { "" };
         let script_b = dir.join("mock_claude_b.sh");
-        // Inspect all queued keys after Vapor reports the paid menu to the person.
+        // A process launch between reading the handoff and painting the menu
+        // can leave the idle screen visible through the no-echo window.
+        // Preload both frames and let one process read and draw. The second
+        // case consumes exactly one Enter before showing the same menu.
         write_executable_script(
             &script_b,
             &format!(
-                "#!/bin/sh\n\
-                 {WATCHDOG}\n\
-                 stty raw -echo\n\
-                 cat '{idle}'\n\
-                 {READ_HANDOFF}\n\
-                 {enter}\n\
-                 cat '{limit}'\n\
-                 {KEYS_AFTER_HOLD}\n\
-                 stty sane\n\
-                 printf \"\\r\\nAFTER_MENU=[%s]\\r\\n\" \"$more\"\n\
-                 exit 0\n"
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+perl -Mstrict -we '
+  $| = 1;
+  sub frame {{ open my $f, "<", shift or die; local $/; return scalar <$f> }}
+  my ($idle, $limit) = map {{ frame($_) }} @ARGV[0, 1];
+  print $idle;
+  sysread(STDIN, my $handoff, 65536) or exit 4;
+  exit 3 if $handoff =~ /\r/;
+  exit 4 unless $handoff =~ /\AYou are continuing /;
+  if ($ARGV[2]) {{
+    sysread(STDIN, my $key, 1) == 1 or exit 4;
+    exit 4 unless $key eq "\r";
+  }}
+  print $limit;
+' '{idle}' '{limit}' {} || exit $?
+{KEYS_AFTER_HOLD}
+stty sane
+printf "\r\nAFTER_MENU=[%s]\r\n" "$more"
+exit 0
+"#,
+                u8::from(after_enter)
             ),
         );
 

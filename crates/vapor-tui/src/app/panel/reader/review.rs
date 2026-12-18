@@ -14,21 +14,21 @@ use std::sync::Arc;
 use vapor_proto::surface;
 
 #[derive(Deserialize, Clone, PartialEq, Eq)]
-struct Link {
-    id: String,
-    revision: u64,
-    url: String,
-    title: String,
-    summary: String,
-    markdown: String,
-    format: String,
+pub(super) struct Link {
+    pub(super) id: String,
+    pub(super) revision: u64,
+    pub(super) url: String,
+    pub(super) title: String,
+    pub(super) summary: String,
+    pub(super) markdown: String,
+    pub(super) format: String,
     kept: bool,
     proposal_for: Option<String>,
     proposal_revision: Option<u64>,
 }
 
 impl Link {
-    fn read(value: &Value, kept: bool) -> Option<Arc<Self>> {
+    pub(super) fn read(value: &Value, kept: bool) -> Option<Arc<Self>> {
         let link = Self::deserialize(value).ok()?;
         let valid = |id: &str| {
             id.len() == 32
@@ -218,6 +218,7 @@ impl Review {
             pages,
             note: None,
             review: Some(Box::new(self.clone())),
+            source: None,
         })
     }
 

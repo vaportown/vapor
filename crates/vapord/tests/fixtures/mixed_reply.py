@@ -2,7 +2,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-"""Read the same mixed reply in the extracted Linux terminal and the Windows fixture."""
+"""Read the same synthetic mixed reply in the Linux and Windows packages."""
 
 import base64
 import codecs
@@ -30,31 +30,12 @@ PDF = b"%PDF-1.7\n%%EOF\n"
 
 
 def transcript(home):
-    def data(mime, payload):
-        return {"mimeType": mime, "data": base64.b64encode(payload).decode()}
-
-    cue = "Take two. " + "Count four beats. " * 14 + "[Cue](https://example.org) Final bar."
-    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-    parts = [
-        {"type": "text", "text": "Published.\n" + "Check the cue.\n" * 12},
-        {"type": "text", "thought": True, "text": SECRET},
-        {"inlineData": data("audio/wav", b"RIFF\x24\x00\x00\x00WAVE"), "caption": cue},
-        {"inlineData": data("application/pdf", PDF), "caption": "Page 4"},
-        {"inlineData": data("video/mp4", b"\x00\x00\x00\x10ftypisom0000"), "caption": "Rehearsal"},
-        {"type": "output_text", "text": "```mermaid\ngraph LR\nA-->B\n```"},
-        {"type": "image_url", "image_url": "data:image/png;base64," + png, "alt": "Poster"},
-        {"type": "output_text", "text": "Finish here."},
-    ]
     path = home / ".claude" / "projects" / "sample" / (NATIVE + ".jsonl")
     path.parent.mkdir(parents=True)
-    with path.open("x") as file:
-        for index, role in enumerate(("user", "assistant")):
-            message = {"role": role, "content": "Publish the report."}
-            if role == "assistant":
-                message.update(id="reply", model="claude-sonnet-4-6", stop_reason="end_turn", content=parts)
-            line = dict(type=role, timestamp=f"2026-12-17T12:00:0{index}.000Z",
-                        sessionId=NATIVE, uuid="item" + str(index), message=message)
-            file.write(json.dumps(line) + "\n")
+    source = Path(__file__).with_name("mixed-reply-source.jsonl").read_text(encoding="utf-8")
+    assert SECRET in source
+    with path.open("xb") as file:
+        file.write(source.encode())
     return path
 
 
@@ -184,10 +165,49 @@ def terminal(vapor, home, env):
             child.wait(timeout=5)
 
 
+def recover(api, path, sync, turn, original):
+    # Withdraw just the first inline source. No stale preview may become the next one.
+    prompt, answer = map(json.loads, path.read_text().splitlines())
+    blocks = answer["message"]["content"]
+    assert blocks.pop(2)["inlineData"]["mimeType"] == "audio/wav"
+    path.write_text("".join(json.dumps(row) + "\n" for row in (prompt, answer)))
+    sync()
+
+    def attachment(revision, item):
+        query = dict(turn, attachment_id=item["id"], expected_revision=revision)
+        return api("/v1/history/attachment?" + urlencode(query))
+
+    audio, *survivors = original["attachments"]
+    old = original["source_revision"]
+    stale = attachment(old, survivors[0])
+    assert stale["state"] == "unavailable" and "base64" not in stale
+    refreshed = api("/v1/history/turn?" + urlencode(turn))
+    revision = refreshed["source_revision"]
+    assert revision != old and refreshed == dict(original, source_revision=revision, attachments=survivors)
+    missing = attachment(revision, audio)
+    assert missing["state"] == "unavailable" and "base64" not in missing
+    payloads = [blocks[2]["inlineData"]["data"], blocks[3]["inlineData"]["data"],
+                base64.b64encode(b"graph LR\nA-->B\n").decode(), blocks[5]["image_url"].split(",", 1)[1]]
+    assert len(survivors) == len(payloads)
+    for item, payload in zip(survivors, payloads):
+        reply = attachment(revision, item)
+        assert (reply["state"], reply["source_revision"], reply["id"], reply["kind"], reply["base64"]) == (
+            "ready", revision, item["id"], item["kind"], payload)
+    path.unlink()
+    withheld = api("/v1/history/turn?" + urlencode(turn))
+    assert withheld["state"] == "unavailable" and "response" not in withheld and "attachments" not in withheld
+    print("Withdrew audio, reopened the exact PDF, video, diagram and image, then withdrew the reply.")
+
+
 def verify(vapor, home, env, account, frame, request, running, person):
     trail, = vapor.parent.glob("vapor-trail-*")
-    subprocess.run([trail, "sync", "--claude", transcript(home)], env=env, cwd=home,
-                   check=True, stdout=subprocess.DEVNULL, timeout=15)
+    path = transcript(home)
+
+    def sync():
+        subprocess.run([trail, "sync", "--claude", path], env=env, cwd=home,
+                       check=True, stdout=subprocess.DEVNULL, timeout=15)
+
+    sync()
 
     def api(path, body=None):
         status, data = request(path, body, True)
@@ -211,6 +231,7 @@ def verify(vapor, home, env, account, frame, request, running, person):
     observed = dict(overview=overview, turn=full, compact=compact, media=media)
     expected = json.loads(Path(__file__).with_name("mixed-reply.json").read_text())
     assert observed == expected, "packaged reader and Windows reply fixture disagree"
+    recover(api, path, sync, turn, full)
 
 
 def main(binaries, parent_namespace):

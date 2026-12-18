@@ -4,6 +4,7 @@
     "exclude": ["STYLE.md", "WRITING.md"]
   },
   "evidence": {
+    "view.browser.embedded": [{"kind": "journey", "file": "vlint.journeys.json", "key": "verify-embedded-browser"}],
     "view.browser.pin": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "pin-browser-session"},
       {"kind": "journey", "file": "vlint.journeys.json", "key": "pin-browser-tab"}

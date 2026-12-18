@@ -29,14 +29,15 @@ if [[ -z "${VAPOR_UNIFFI_BINDGEN:-}" ]]; then
   VAPOR_UNIFFI_BINDGEN=$out/uniffi/bin/uniffi-bindgen
 fi
 args=(--locked --target "$target" -p vapor-app-core --no-default-features --features surface)
-cargo tree "${args[@]}" --edges normal --format '{p}' > "$out/dependencies"
-if grep -E '(rquickjs|wasmi|oxc_[a-z_]+) v[0-9]' "$out/dependencies"; then
-  echo "The Android surface unexpectedly includes a plugin engine." >&2
+cargo tree "${args[@]}" --edges normal,build --format '{p}' > "$out/dependencies"
+if grep -E '(vapor-core|rquickjs|wasmi|oxc_[a-z_]+) v[0-9]' "$out/dependencies"; then
+  echo "The Android surface unexpectedly includes routing or a plugin engine." >&2
   exit 1
 fi
 # UniFFI 0.33 reads the ELF symbol table. Keep it until the bindings have been generated.
 # NDK r27 needs both flags for phones with 16 KiB pages, including the RELRO boundary.
 CARGO_PROFILE_RELEASE_STRIP=none cargo rustc "${args[@]}" --release --lib --crate-type cdylib -- \
+  -Dunused-crate-dependencies \
   -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384
 library="${CARGO_TARGET_DIR:-target}/$target/release/libvapor_app_core.so"
 "$bin/llvm-readelf" --file-header "$library" > "$out/header"

@@ -240,16 +240,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
-name = "base64-simd"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "339abbe78e73178762e23bea9dfd08e697eb3f3301cd4be981c0f78ba5859195"
-dependencies = [
- "outref",
- "vsimd",
-]
-
-[[package]]
 name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1044,12 +1034,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "escape-simd"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0440157235aa4badd45ea073af8de2ba44ffead74bf8a7833b215533c36f08e"
-
-[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1739,15 +1723,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "json-escape-simd"
-version = "3.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d302fe9761f19c4123edfe82b66be55a08e54012403cd7e27f8a176538737954"
-dependencies = [
- "escape-simd",
-]
-
-[[package]]
 name = "keccak"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2080,12 +2055,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "outref"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
-
-[[package]]
 name = "oxc-browserslist"
 version = "5.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2168,7 +2137,6 @@ dependencies = [
  "oxc_ecmascript",
  "oxc_index",
  "oxc_semantic",
- "oxc_sourcemap",
  "oxc_span",
  "oxc_str",
  "oxc_syntax",
@@ -2310,19 +2278,6 @@ dependencies = [
  "rustc-hash",
  "self_cell",
  "smallvec",
-]
-
-[[package]]
-name = "oxc_sourcemap"
-version = "8.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b415102a94b483bbd76d13e850fe87961197e5795c79a8523ebec5d82025f94f"
-dependencies = [
- "base64-simd",
- "json-escape-simd",
- "rustc-hash",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4395,7 +4350,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "vapor"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -4433,10 +4388,9 @@ dependencies = [
 
 [[package]]
 name = "vapor-app-core"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "axum",
- "base64 0.22.1",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -4449,6 +4403,7 @@ dependencies = [
  "oxc_span",
  "oxc_transformer",
  "percent-encoding",
+ "png",
  "proptest",
  "pulldown-cmark",
  "ring",
@@ -4477,7 +4432,6 @@ dependencies = [
  "vapor-tls",
  "vapor-view",
  "wasmi",
- "webpki-roots 0.26.11",
  "zeroize",
 ]
 
@@ -4496,7 +4450,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-core"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "proptest",
  "serde",
@@ -4506,7 +4460,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-device"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "base64 0.22.1",
  "proptest",
@@ -4517,7 +4471,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-events"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "proptest",
  "serde",
@@ -4527,7 +4481,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-files"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "ring",
  "serde",
@@ -4541,7 +4495,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-kernel"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "proptest",
  "serde",
@@ -4551,7 +4505,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-library"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "percent-encoding",
  "proptest",
@@ -4561,7 +4515,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-notify"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "proptest",
  "serde",
@@ -4571,7 +4525,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-os"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -4593,7 +4547,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-program"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "cc",
  "proptest",
@@ -4605,7 +4559,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-proto"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "serde",
  "serde_json",
@@ -4613,7 +4567,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-providers"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "libc",
  "proptest",
@@ -4629,7 +4583,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-relay-verifier"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "getrandom 0.2.17",
  "vapor-device",
@@ -4637,7 +4591,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-runtime"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "vapor",
  "vapor-os",
@@ -4646,7 +4600,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-search"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "proptest",
  "serde",
@@ -4661,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-sim"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "crossterm",
  "rand 0.9.5",
@@ -4682,7 +4636,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-store"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "base64 0.22.1",
  "fips204",
@@ -4707,7 +4661,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-telemetry"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "proptest",
  "serde",
@@ -4718,7 +4672,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-test-support"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "libc",
  "serde",
@@ -4727,7 +4681,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-tls"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "fips203",
  "ring",
@@ -4738,7 +4692,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-triggers"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "proptest",
  "serde_json",
@@ -4747,7 +4701,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-tui"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -4776,7 +4730,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-update"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "base64 0.22.1",
  "fips204",
@@ -4790,7 +4744,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-view"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "base64 0.22.1",
  "proptest",
@@ -4810,7 +4764,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-view-peers"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "proptest",
  "rand 0.9.5",
@@ -4836,14 +4790,14 @@ dependencies = [
 
 [[package]]
 name = "vapor-vt"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "vapord"
-version = "0.7.72"
+version = "0.7.73"
 dependencies = [
  "aho-corasick",
  "axum",
@@ -4898,12 +4852,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "vsimd"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "wait-timeout"

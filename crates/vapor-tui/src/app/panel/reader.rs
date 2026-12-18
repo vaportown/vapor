@@ -4,6 +4,7 @@
 //! Session and mission reading tabs. Save a transcript only on an explicit
 //! confirmation. No note contents or private URLs belong in shared tab titles.
 
+mod article;
 mod chip;
 mod microphone;
 mod notes;
@@ -50,6 +51,8 @@ enum Action {
     Saving(Option<Saving>),
     SaveLink(String, bool),
     Review(review::Command),
+    EditArticle(Arc<article::Change>),
+    CheckArticle(Arc<article::Change>),
     SaveNote(Arc<Note>),
 }
 
@@ -125,6 +128,8 @@ impl Query {
             ),
             Action::SaveLink(url, false) => ("/v1/links/save", json!({"subject":s,"url":url})),
             Action::Review(change) => change.post(s)?,
+            Action::EditArticle(change) => change.post(s, false),
+            Action::CheckArticle(change) => change.post(s, true),
             Action::SaveNote(note) if note.personal => (
                 "/v1/notes/save",
                 json!({"subject":s,"id":note.id,"title":note.title,"source":"terminal","body":note.transcript}),
@@ -296,6 +301,12 @@ impl Query {
             Action::FindAddress(url) => return chip::match_address(v, url),
             Action::ReadAddress { id, url } if v["url"] == *url => (App::Links, Some(id), 0),
             Action::Open(app, asked, page) => (*app, Some(asked), *page),
+            Action::EditArticle(change) | Action::CheckArticle(change) => {
+                match change.answer(v, matches!(self.action, Action::CheckArticle(_)))? {
+                    Ok(page) => (App::Links, None, page),
+                    Err(retry) => return Some(Data::Retry(retry)),
+                }
+            }
             Action::Review(change) => match change.answer(v)? {
                 review::Reply::Original(page) => return Some(Data::Page(page)),
                 review::Reply::Removed => return Some(Data::Removed),
@@ -382,6 +393,11 @@ impl Query {
             pages,
             note,
             review: None,
+            source: if app == App::Links {
+                article::Source::read(v, page, pages)
+            } else {
+                None
+            },
         }))
     }
 }
@@ -419,6 +435,7 @@ enum Data {
     Address(String, String),
     Rows(Vec<Row>),
     Page(Page),
+    Retry(article::Retry),
     Removed,
     Saving(Saving),
 }
@@ -442,6 +459,7 @@ struct Page {
     pages: usize,
     note: Option<Box<notes::Details>>,
     review: Option<Box<review::Review>>,
+    source: Option<article::Source>,
 }
 
 // The panel belongs to the current session even while the person is reading
@@ -496,6 +514,7 @@ impl std::fmt::Debug for Reader {
 
 #[derive(Clone)]
 enum Edit {
+    Article(Box<article::Draft>),
     Search(String),
     Meeting {
         note: Arc<Note>,
@@ -581,7 +600,12 @@ impl Shared {
         }
         if matches!(
             action,
-            Action::SaveNote(_) | Action::SaveLink(..) | Action::Review(_) | Action::Saving(_)
+            Action::SaveNote(_)
+                | Action::SaveLink(..)
+                | Action::Review(_)
+                | Action::Saving(_)
+                | Action::EditArticle(_)
+                | Action::CheckArticle(_)
         ) && self.reader.busy
         {
             return;
@@ -764,10 +788,15 @@ impl Shared {
                 }
                 r.rows = rows;
             }
+            Some(Data::Retry(retry)) => {
+                if let Some(Edit::Article(draft)) = &mut r.editing {
+                    r.notice = draft.recover(retry);
+                }
+            }
             Some(Data::Page(mut page)) => {
                 let id = page.id.clone();
-                if let Action::Review(change) = &q.action
-                    && change.keeping()
+                if matches!(&q.action, Action::Review(change) if change.keeping())
+                    || matches!(q.action, Action::EditArticle(_) | Action::CheckArticle(_))
                 {
                     page.title = format!("Saved · {}", page.title);
                 }
@@ -781,6 +810,8 @@ impl Shared {
                         && prior.id == id
                         && prior.page == page.page
                         && prior.doc.text() == page.doc.text()
+                        && prior.source.as_ref().map(|s| &s.item)
+                            == page.source.as_ref().map(|s| &s.item)
                         && prior.note.as_ref().map(|note| note.doc.text())
                             == page.note.as_ref().map(|note| note.doc.text())
                 }) {
@@ -827,6 +858,12 @@ impl Shared {
                     Action::Review(change) => {
                         r.retry = Some(change.refresh());
                         "Unconfirmed · r refresh · Esc list"
+                    }
+                    Action::EditArticle(_) | Action::CheckArticle(_) => {
+                        if let Some(Edit::Article(draft)) = &mut r.editing {
+                            draft.await_check();
+                        }
+                        "Save unconfirmed"
                     }
                     Action::SaveNote(_) => "Save unconfirmed",
                     Action::Library(_) => {
@@ -1043,6 +1080,10 @@ impl Shared {
 
     // spec[impl app.notes.save]
     fn edit_key(&mut self, key: Key, mods: Mods) {
+        if matches!(self.reader.editing, Some(Edit::Article(_))) {
+            self.link_edit_key(key, mods);
+            return;
+        }
         let r = &mut self.reader;
         if r.busy {
             return;
@@ -1200,6 +1241,7 @@ impl TuiState {
             return Some(&[]);
         }
         Some(match &reader.editing {
+            Some(Edit::Article(draft)) => draft.shortcuts(),
             Some(Edit::Meeting { frozen: false, .. }) => {
                 &["Tab field", "Ctrl+U clear", "Backspace delete"]
             }
@@ -1214,6 +1256,7 @@ impl TuiState {
             return matches!(control, Control::TitleKey(_));
         }
         let required = match (&self.panel.reader.editing, control) {
+            (Some(Edit::Article(draft)), Control::ReadKey(key)) => draft.bound(*key),
             (Some(Edit::Discard { token, .. }), Control::ReadKey(Key::Char('d'))) => Some(token),
             (
                 Some(Edit::Confirm { token, .. } | Edit::Saving { token, .. }),
@@ -1296,6 +1339,10 @@ impl Reader {
     }
 
     fn append(&mut self, text: &str) {
+        if let Some(Edit::Article(draft)) = &mut self.editing {
+            self.notice = draft.insert(text);
+            return;
+        }
         let search = matches!(self.editing, Some(Edit::Search(_)));
         let body = matches!(self.editing, Some(Edit::Meeting { body: true, .. }));
         let Some(field) = self.field() else { return };

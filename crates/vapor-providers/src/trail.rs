@@ -11,15 +11,18 @@ use std::{
 use vapor_proto::ProviderKind;
 
 /// The `trail` binary from the pinned vapor-trail release, staged beside `vapor` and `vapord`.
-pub const EXECUTABLE: &str = "vapor-trail-0.6.13";
+pub const EXECUTABLE: &str = "vapor-trail-0.6.14";
 
 pub fn executable_path() -> io::Result<PathBuf> {
-    let path = vapor_os::update::running_program()?.with_file_name(EXECUTABLE);
+    let mut name = std::ffi::OsString::from(EXECUTABLE);
+    name.push(std::env::consts::EXE_SUFFIX);
+    let path = vapor_os::update::running_program()?.with_file_name(&name);
     if !path.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
-                "missing {EXECUTABLE} beside the executable; install the complete Vapor release"
+                "missing {} beside the executable; install the complete Vapor release",
+                name.to_string_lossy()
             ),
         ));
     }
@@ -196,6 +199,7 @@ fn bundled_trail_uses_one_release() {
         std::collections::BTreeSet::from([
             "trail-aarch64-apple-darwin",
             "trail-aarch64-unknown-linux-musl",
+            "trail-x86_64-pc-windows-msvc.exe",
             "trail-x86_64-unknown-linux-gnu",
             "trail-x86_64-unknown-linux-musl",
         ])

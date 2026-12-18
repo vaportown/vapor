@@ -1457,7 +1457,7 @@ fn any_activity() -> impl Strategy<Value = ChildActivity> {
 fn any_text() -> impl Strategy<Value = String> {
     prop_oneof![
         "[a-z ?.]{0,20}",
-        "\\PC{0,100}",
+        proptest::string::string_regex("\\PC{0,100}").unwrap(),
         ".{0,40}",
         Just("é".repeat(300)),
         Just("a\u{0301}👩\u{200D}💻🇩🇪\u{202E}".repeat(20)),

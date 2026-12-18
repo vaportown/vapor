@@ -95,6 +95,7 @@ pub(crate) enum Control {
     Proposal(Box<(Subject, u64, Tab)>, bool),
     ReadKey(Key),
     NoteDetails,
+    EditLink,
     ReadRow(usize),
     File(String),
     SaveFile,
@@ -819,6 +820,10 @@ impl TuiState {
             }
             return None;
         }
+        if control == Control::EditLink {
+            self.begin_link_edit();
+            return None;
+        }
         if control == Control::NoteDetails {
             self.toggle_note_details();
             return None;
@@ -1019,6 +1024,10 @@ impl TuiState {
         }
         let panel = &mut self.panel;
         if !panel.focused || panel.collapsed {
+            return None;
+        }
+        if key == Key::Char('e') && panel.active().is_some_and(|tab| tab.app == App::Links) {
+            self.begin_link_edit();
             return None;
         }
         if matches!(key, Key::Char('l') | Key::F(7))

@@ -41,6 +41,39 @@ def check_revision(root, env, receipt, event):
     assert not re.search(r"(?m)^\s*VAPOR_BUILD_COMMIT:", WORKFLOW), "step overrides checkout revision"
 
 
+def windows_reader():
+    with tempfile.TemporaryDirectory(prefix="Vapor terminal ") as root:
+        folder = Path(root)
+        stage = folder / "stage-trail.sh"
+        shutil.copy(ROOT / "scripts/stage-trail.sh", stage)
+        version, = re.findall(r"(?m)^version=([0-9.]+)$", stage.read_text())
+        target = "x86_64-pc-windows-msvc"
+        asset = f"trail-{target}.exe"
+        installed = folder / f"vapor-trail-{version}.exe"
+        installed.write_bytes(b"previous verified file")
+        manifest = folder / "trail-release.sha256"
+        digest = hashlib.sha256(PAYLOAD).hexdigest()
+        curl = folder / "curl"
+        curl.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > request\nprintf %s "fixture helper" > "${!#}"\n')
+        curl.chmod(0o755)
+        env = dict(PATH=f"{folder}:{os.defpath}", HOME=root)
+        for pins, success in [("", False), ("0" * 64, False), (digest, True)]:
+            manifest.write_text(f"{pins}  {asset}\n" if pins else "")
+            result = subprocess.run(["sh", stage, folder, target], env=env, cwd=root,
+                                    capture_output=True, timeout=12)
+            assert (result.returncode == 0) == success, result.stderr
+            assert installed.read_bytes() == (PAYLOAD if success else b"previous verified file")
+            assert not list(folder.glob(".trail-stage.*"))
+            assert not installed.with_suffix("").exists()
+            if not pins:
+                assert not (folder / "request").exists()
+        args = (folder / "request").read_text().splitlines()
+        assert f"https://github.com/vaportown/vapor-trail/releases/download/v{version}/{asset}" in args
+
+
+windows_reader()
+
+
 def exercise(version, change="", digest=None, event="pull_request"):
     with tempfile.TemporaryDirectory(prefix="vapor-package-") as directory:
         root = Path(directory)
