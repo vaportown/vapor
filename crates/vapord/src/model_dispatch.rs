@@ -231,14 +231,7 @@ pub(crate) async fn admit(
 ) -> Result<(Vec<ModelFamily>, ProviderKind), DispatchError> {
     let home = state.effective_home_dir();
     let prefs = scoped.map(|s| s.preferences.clone());
-    let now = DaemonState::now_secs();
-    let accounts = state
-        .snapshot()
-        .await
-        .accounts
-        .into_iter()
-        .filter(|a| crate::trail::local_ready(a, state.host_id(), now))
-        .collect::<Vec<_>>();
+    let accounts = state.ready_catalog_accounts().await;
     let policy = state.policy().clone();
     let refuse = |reason: &str| DispatchError::BadRequest(reason.into());
     crate::blocking::run(move || {

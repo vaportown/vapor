@@ -437,33 +437,14 @@ pub(crate) fn claude_model_only_session_limit(
         && vapor_providers::claude_usage::only_model_limit(fresh, now_secs)
 }
 
-/// The native meter describes one host-wide login. Check ownership both
-/// before starting the client and before applying the asynchronous reply.
-// spec[impl harness.slot.exclusive-switching]
+/// A single custom enrollment can launch through the native client. Only
+/// a named active slot or the imported local profile can claim its meter.
 pub(crate) fn antigravity_meter_owner<'a>(
     local: impl Iterator<Item = &'a AccountRecord>,
 ) -> Option<&'a vapor_proto::AccountId> {
-    use vapor_proto::{EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState};
-    let mut legacy = None;
-    let mut count = 0;
-    let mut owner = None;
-    for row in local.filter(|a| a.provider == ProviderKind::Antigravity) {
-        count += 1;
-        // Import can add a legacy row alongside a named active slot.
-        // Only a missing facet is legacy. A malformed facet vetoes the reading.
-        if !row.facets.contains_key(EXCLUSIVE_SLOT_FACET) {
-            if row.id.0 == "antigravity:local" {
-                legacy = Some(&row.id);
-            }
-            continue;
-        }
-        match ExclusiveSlotMeta::from_record(row)?.state {
-            ExclusiveSlotState::Parked => {}
-            ExclusiveSlotState::Active if owner.is_none() => owner = Some(&row.id),
-            ExclusiveSlotState::Active | ExclusiveSlotState::Switching => return None,
-        }
-    }
-    owner.or(if count == 1 { legacy } else { None })
+    let row = vapor_providers::antigravity::native_owner(local)?;
+    (row.id.0 == "antigravity:local" || row.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET))
+        .then_some(&row.id)
 }
 
 /// Antigravity does not identify the refused group in every session.

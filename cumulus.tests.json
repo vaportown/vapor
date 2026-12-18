@@ -10860,11 +10860,11 @@
       "expectBroken": []
     },
     "mission.local-ready": {
-      "path": "crates/vapord/src/missions.rs",
-      "before": "crate::trail::local_ready(a, host, now)",
+      "path": "crates/vapord/src/scoped_settings.rs",
+      "before": "crate::trail::local_ready(a, self.host_id(), now)",
       "after": "true",
-      "expect": ["mission.start"],
-      "expectBroken": []
+      "expect": ["mission.start", "mission.families"],
+      "expectBroken": ["mission.start"]
     },
     "mission.draft-flag": {
       "path": "crates/vapor/src/mission.rs",
@@ -13048,10 +13048,45 @@
     },
     "mission.offer-limit": {
       "path": "crates/vapor-providers/src/mission_routing.rs",
-      "before": "if order.contains(&o.family) && !limited && seen.insert(o.family) {",
-      "after": "if order.contains(&o.family) && seen.insert(o.family) {",
+      "before": "if !account_limited && window.is_none() {",
+      "after": "if window.is_none() {",
       "expect": ["mission.families"],
       "expectBroken": ["mission.families"]
+    },
+    "mission.preview-hold": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "&& resets_at_secs.is_none_or(|at| at > now)",
+      "after": "|| resets_at_secs.is_none_or(|at| at > now)",
+      "expect": ["mission.families"],
+      "expectBroken": ["mission.families"]
+    },
+    "mission.preview-retry": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "Some(window) => deadline.max(Some(window.resets_at_secs?)),",
+      "after": "Some(_) => deadline,",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.preview-hidden-provider": {
+      "path": "crates/vapord/src/scoped_settings.rs",
+      "before": "&self.accounts().await,",
+      "after": "&self.snapshot().await.accounts,",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.preview-owner": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "let owner = antigravity::native_owner(local.iter().copied()).map(|row| &row.id);",
+      "after": "let owner = None;",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.preview-priority": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "ranked.sort_by_cached_key(|a| waiting_only(a));",
+      "after": "ranked.sort_by_cached_key(|a| !waiting_only(a));",
+      "expect": ["mission.families"],
+      "expectBroken": []
     },
     "mission.offer-choice": {
       "path": "crates/vapor-providers/src/mission_routing.rs",
@@ -13300,8 +13335,8 @@
     },
     "mission.family-fable": {
       "path": "crates/vapor-providers/src/mission_routing.rs",
-      "before": "claude_usage::model_limit(a, Some(\"fable\"), now)",
-      "after": "false",
+      "before": "ModelFamily::Fable => \"fable\",",
+      "after": "ModelFamily::Fable => return None,",
       "expect": ["mission.families"],
       "expectBroken": []
     },

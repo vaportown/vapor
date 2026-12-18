@@ -3644,6 +3644,7 @@ impl From<MissionFailure> for String {
 
 const MISSION_COMMANDS: &str = "/v1/missions/commands";
 const REVIEWED_MISSION_COMMANDS: &str = "/v1/missions/commands?reviewed_cwd=true";
+const ROUTING_PREVIEW: &str = "/v1/routing/preview";
 
 // spec[impl mission.compat.earlier-apps]
 // Older hosts return a sentence for a rejected directory. Match known replies
@@ -3654,7 +3655,10 @@ fn mission_project_hint(
     response: &HttpResponse,
 ) -> Option<&'static str> {
     if method != "POST"
-        || !matches!(resource, MISSION_COMMANDS | REVIEWED_MISSION_COMMANDS)
+        || !matches!(
+            resource,
+            MISSION_COMMANDS | REVIEWED_MISSION_COMMANDS | ROUTING_PREVIEW
+        )
         || !matches!(response.status, 400 | 412)
     {
         return None;
@@ -3662,6 +3666,28 @@ fn mission_project_hint(
     #[derive(serde::Deserialize)]
     struct Rejection<'a> {
         error: &'a str,
+    }
+    if resource == ROUTING_PREVIEW {
+        // Earlier hosts answer a rejected preview directory with this plain text.
+        let error = match serde_json::from_slice::<Rejection<'_>>(&response.body) {
+            Ok(rejection) => rejection.error,
+            Err(_) if response.body == b"Select a project on this host" => {
+                "Select a project and its matching directory on this host."
+            }
+            Err(_) => return None,
+        };
+        return match (response.status, error) {
+            (400, "Select a project and its matching directory on this host.") => Some(
+                "Run `vapor routing preview taste` from a Git project directly under ~/src or a folder open in Rex, or pass `--project NAME --cwd PATH` for one.",
+            ),
+            (400, "Choose an absolute project directory.") => {
+                Some("Pass `--project NAME --cwd PATH` with an absolute folder path on the host.")
+            }
+            (400, "The project directory is unavailable." | "Choose a project directory.") => {
+                Some("The project folder is unavailable. Check the `--cwd` path on the host.")
+            }
+            _ => None,
+        };
     }
     let rejection: Rejection<'_> = serde_json::from_slice(&response.body).ok()?;
     match (response.status, rejection.error) {
@@ -4876,6 +4902,7 @@ exit 1
             VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
         let command = "/v1/missions/commands";
         let reviewed = "/v1/missions/commands?reviewed_cwd=true";
+        let preview = "/v1/routing/preview";
         let mismatch = r#"{"error":"Select a project and its matching directory on this host."}"#;
         let changed = r#"{"error":"The Mission project directory changed."}"#;
         let generic = "The host could not complete the Mission request.";
@@ -4917,6 +4944,32 @@ exit 1
             (command, 412, mismatch, generic),
             ("/v1/fuel-pools/commands", 400, mismatch, generic),
             (command, 409, mismatch, "Read its current state"),
+            (preview, 400, mismatch, "--project NAME --cwd PATH"),
+            (
+                preview,
+                400,
+                "Select a project on this host",
+                "--project NAME --cwd PATH",
+            ),
+            (
+                preview,
+                400,
+                r#"{"error":"Choose an absolute project directory."}"#,
+                "absolute",
+            ),
+            (
+                preview,
+                400,
+                r#"{"error":"The project directory is unavailable."}"#,
+                "--cwd",
+            ),
+            (
+                preview,
+                400,
+                "Select a project on this host /private/untrusted",
+                generic,
+            ),
+            (preview, 412, mismatch, generic),
         ] {
             let serve = async {
                 let mut stream = accept_tcp_bounded(&listener).await;

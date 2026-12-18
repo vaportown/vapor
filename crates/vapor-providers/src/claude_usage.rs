@@ -96,20 +96,28 @@ pub fn account_limit(account: &AccountRecord, now_secs: u64) -> bool {
 /// Claude will select its own default. Older probes used "fable" for several
 /// models and left the model list empty, so they cannot exclude a named model.
 pub fn model_limit(account: &AccountRecord, family: Option<&str>, now_secs: u64) -> bool {
+    model_limit_window(account, family, now_secs).is_some()
+}
+
+pub(crate) fn model_limit_window<'a>(
+    account: &'a AccountRecord,
+    family: Option<&str>,
+    now_secs: u64,
+) -> Option<&'a QuotaWindow> {
     if account.provider != ProviderKind::Claude {
-        return false;
+        return None;
     }
-    let Some(usage) = account.usage.as_ref() else {
-        return false;
-    };
-    usage.groups.iter().any(|group| {
-        matches!(group.name.as_str(), "fable" | "opus" | "sonnet")
-            && family.is_none_or(|model| group.models.iter().any(|m| m == model))
-            && group
-                .weekly
-                .as_ref()
-                .is_some_and(|window| window_limited(window, usage.observed_at_secs, now_secs))
-    })
+    let usage = account.usage.as_ref()?;
+    usage
+        .groups
+        .iter()
+        .filter(|group| {
+            matches!(group.name.as_str(), "fable" | "opus" | "sonnet")
+                && family.is_none_or(|model| group.models.iter().any(|m| m == model))
+        })
+        .filter_map(|group| group.weekly.as_ref())
+        .filter(|window| window_limited(window, usage.observed_at_secs, now_secs))
+        .max_by_key(|window| (window.resets_at_secs.is_none(), window.resets_at_secs))
 }
 
 /// Whether this Claude harness's meters put its usage limit on some models alone: the

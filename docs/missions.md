@@ -117,7 +117,7 @@ On Mac, select a Mission and choose **Discuss routing** under **Routing**. The i
 | Complex reasoning and engineering | Astra, Fable, Carbon, Opus, Neon, Sol |
 | Routine work | Opus, Neon, Sol |
 
-Run `vapor routing preview taste` in the project to see the models available through that host's harnesses. At launch, Vapor asks eligible harnesses which models they offer. From those models, it selects the newest supported release in the first available family. A new goal can use a different work class. When Vapor switches harnesses, it follows your family order.
+Run `vapor routing preview taste` in the project to see models for creative work, or use `vapor routing preview complex` for engineering. The `routes` list shows eligible models. The `waiting` list shows models the host found behind a usage limit. For example, a Claude harness can list Opus under `routes` and Fable under `waiting`. Each waiting entry gives the next retry time in Unix seconds as `retry_at_secs`, or `null` when unknown. Held and signed-out harnesses appear in neither list. At launch, Vapor asks eligible harnesses which models they offer. From those models, it selects the newest supported release in the first available family. A new goal can use a different work class. When Vapor switches harnesses, it follows your family order.
 
 <!-- claim[mission.effort] -->
 For Astra, Vapor requests `persistent` whenever Codex offers it, even alongside `max` or `ultra`. If Astra lacks `persistent`, Vapor follows the same rule as for other models. It requests the highest effort level it recognizes in the model’s advertised list.
