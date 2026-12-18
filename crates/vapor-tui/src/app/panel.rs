@@ -4,6 +4,7 @@
 //! Per-conversation tabs. The host owns the order and titles. Selecting,
 //! resizing or folding a tab is personal and must never overwrite host edits.
 
+pub mod browser;
 mod citations;
 pub(crate) use citations::Citations;
 pub mod files;
@@ -42,6 +43,7 @@ use vapor_proto::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    Browser(Box<browser::Query>),
     ForumImage(Box<illustration::Query>),
     Files(files::Request),
     Reader(reader::Query),
@@ -61,6 +63,7 @@ pub enum Request {
 }
 
 pub enum Answer {
+    Browser(Box<browser::Answer>),
     ForumImage(illustration::Answer),
     Files(files::Answer),
     Reader(reader::Answer),
@@ -132,6 +135,7 @@ pub(crate) struct Shared {
     visible: Cell<usize>,
     content_offset: Cell<usize>,
     error: Option<&'static str>,
+    browser: browser::View,
     forum: Forum,
     files: files::Files,
     reader: reader::Reader,
@@ -260,6 +264,7 @@ impl Shared {
     }
 
     fn show(&mut self, index: usize) {
+        self.close_browser();
         self.proposal = None;
         self.picker = None;
         self.title = None;
@@ -338,6 +343,9 @@ impl Shared {
     }
 
     fn receive(&mut self, panel: Panel, after_edit: bool, replying: bool) {
+        if self.browser.changed(&panel) {
+            self.close_browser();
+        }
         let previous = self.active().cloned();
         let focus = if after_edit
             || (!self.focused
@@ -564,6 +572,7 @@ impl TuiState {
     }
 
     pub fn panel_request(&mut self, now: Instant, allowed: bool) -> Option<Arc<Request>> {
+        self.panel.expire_browser(now);
         self.recheck_result_link();
         let owner = allowed.then(|| self.panel_owner()).flatten();
         let panel = &mut self.panel;
@@ -594,6 +603,8 @@ impl TuiState {
         }
         let request = if let Some(next) = panel.next.take() {
             next
+        } else if let Some(check) = panel.browser.recheck(now) {
+            check
         } else if panel.title.is_some() {
             return None;
         } else if let Some(refresh) = panel.take_link_refresh() {
@@ -651,6 +662,13 @@ impl TuiState {
         panel.pending = None;
         let owner = panel.owner.as_ref().unwrap();
         match (&**request, response) {
+            (Request::Browser(query), reply) => {
+                let answer = match reply {
+                    Some(Answer::Browser(data)) => Some(*data),
+                    _ => None,
+                };
+                panel.browser.receive(query, answer, &self.tasks);
+            }
             (Request::ForumImage(query), result) => self.finish_forum_image(query, result),
             (Request::Search(_) | Request::Post { .. }, result) => {
                 panel.forum.find.finish(request, result)
@@ -991,6 +1009,9 @@ impl TuiState {
 
     fn panel_input(&mut self, key: Key, wheel: bool) -> Option<TuiAction> {
         if !self.owns_panel() {
+            return None;
+        }
+        if self.browser_key(key) {
             return None;
         }
         if self.proposal_input(key) {
@@ -1475,6 +1496,7 @@ impl TuiState {
                     self.record(body, WidgetId::Panel(Control::Custom));
                 } else {
                     let hint = match tab.app {
+                        App::Browser if self.can_expand_browser() => browser::EXPAND,
                         App::Browser => "Continue in Vapor Browser.",
                         _ => "Open this app on its host.",
                     };
@@ -1483,6 +1505,9 @@ impl TuiState {
                         lines.push(Line::raw(target.as_str()));
                     }
                     panel.draw_content(frame, body, lines);
+                    if hint == browser::EXPAND && panel.content_offset.get() == 0 {
+                        self.browser_trigger(frame, body);
+                    }
                 }
             }
         }

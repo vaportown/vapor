@@ -139,6 +139,9 @@ impl Guide {
             return guide;
         }
         guide.section(state.workspace.label());
+        if state.showing_sessions() && state.can_manage_sessions() {
+            guide.action(state.archive_shortcut());
+        }
         let folded_link = state.temporary_reader();
         if folded_link {
             guide.action("b/v return from Links");

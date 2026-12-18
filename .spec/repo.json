@@ -5,11 +5,18 @@
   },
   "evidence": {
     "view.browser.embedded": [{"kind": "journey", "file": "vlint.journeys.json", "key": "verify-embedded-browser"}],
+    "view.browser.expand": [{"kind": "journey", "file": "vlint.journeys.json", "key": "expand-browser-tab"}],
     "view.browser.pin": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "pin-browser-session"},
       {"kind": "journey", "file": "vlint.journeys.json", "key": "pin-browser-tab"}
     ],
-    "platform.launch.mvp": [{"kind": "journey", "file": "vlint.journeys.json", "key": "launch-terminal"}],
+    "platform.launch.mvp": [
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "launch-terminal"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}
+    ],
+    "ui.terminal.parity": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
+    "session.archive.stop-before-close": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
+    "session.archive.close-owned-pane": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "files.preview.from-paired-host": [{"kind": "journey", "file": "vlint.journeys.json", "key": "preview-paired-file"}],
     "forum.page.rich": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "publish-forum-page"},

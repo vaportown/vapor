@@ -205,7 +205,7 @@ fn draw_surface(frame: &mut Frame, state: &TuiState) {
         Block::default().style(Style::default().bg(BG_SURFACE)),
         area,
     );
-    if state.draw_full_forum(frame) {
+    if state.draw_browser(frame) || state.draw_full_forum(frame) {
         return;
     }
 
@@ -241,6 +241,10 @@ pub(crate) fn kitty_overlay(state: &TuiState, area: Rect) -> Overlay {
         || state.apps.is_some()
         || area.height < 6
     {
+        return out;
+    }
+    if state.browser_expanded() {
+        state.browser_overlay(&mut out);
         return out;
     }
     if state.reading_full_forum() {
@@ -313,15 +317,19 @@ fn session_shortcuts(frame: &mut Frame, area: Rect, state: &TuiState, keyboard: 
         }
         _ => return,
     };
-    let actions = if state.rex_target().is_some() {
-        &[prompt, rex, search][..]
-    } else {
-        &[prompt, search][..]
-    };
-    let lines = shortcut_rows_with_targets(row.width, 1, actions, |index, hit| {
+    let mut actions = vec![prompt];
+    if state.rex_target().is_some() {
+        actions.push(rex);
+    }
+    actions.push(search);
+    if state.can_manage_sessions() && matches!(keyboard, KeyboardOwner::Workspace) {
+        actions.push(state.archive_shortcut());
+    }
+    let lines = shortcut_rows_with_targets(row.width, 1, &actions, |index, hit| {
         let target = match actions[index] {
             label if label == prompt => WidgetId::NewPrompt,
             label if label == rex => WidgetId::RexPane,
+            label if label == state.archive_shortcut() => WidgetId::Archive,
             _ => WidgetId::Search,
         };
         state.record(Rect::new(row.x + hit.x, row.y, hit.width, 1), target);
@@ -340,7 +348,9 @@ fn draw_header(
         let combined = state.workspace == WorkspaceTab::Sessions && state.has_work_missions();
         let mut text = format!(
             " VAPOR   {}",
-            if combined && area.width >= 44 {
+            if state.workspace == WorkspaceTab::Sessions && state.showing_archive() {
+                "Archive"
+            } else if combined && area.width >= 44 {
                 "Sessions and Missions"
             } else {
                 state.workspace.label()
@@ -367,9 +377,12 @@ fn draw_header(
             }
         }
         if state.workspace == WorkspaceTab::Sessions && (!state.tasks.is_empty() || combined) {
-            let total = state.tasks.len()
-                + state.missions.len()
-                + state.work.kept.as_ref().map_or(0, |p| p.missions.len());
+            let total = state.session_count()
+                + if combined {
+                    state.missions.len() + state.work.kept.as_ref().map_or(0, |p| p.missions.len())
+                } else {
+                    0
+                };
             let count = if state.sessions.query.is_empty() {
                 format!(" ({total})")
             } else {
@@ -1045,9 +1058,21 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
         } else {
             "p pin"
         };
-        let actions = if tab.is_some_and(|tab| tab.app == vapor_proto::panel::App::Browser) {
-            // A pin identifies a tab. It gives this terminal no input channel.
-            [
+        let actions: &[&str] = if state.can_expand_browser() {
+            &[
+                "e expand",
+                "Esc back",
+                switch,
+                pin,
+                "[] move",
+                "Del close",
+                "F2 rename",
+                "Space collapse",
+                "- = resize",
+            ]
+        } else if tab.is_some_and(|tab| tab.app == vapor_proto::panel::App::Browser) {
+            // Inspect a pinned tab only on an explicit key press.
+            &[
                 "Esc back",
                 switch,
                 pin,
@@ -1058,7 +1083,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
                 "- = resize",
             ]
         } else {
-            [
+            &[
                 "Esc back",
                 switch,
                 if compact { "↑↓" } else { "↑↓ select" },
@@ -1069,7 +1094,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
                 "- = resize",
             ]
         };
-        frame.render_widget(shortcuts(area.width, &actions), area);
+        frame.render_widget(shortcuts(area.width, actions), area);
         return;
     }
     let tab_height = tab_rows(state, frame.area());

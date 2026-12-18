@@ -982,7 +982,9 @@ sleep 0.7
 touch matched
 echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$session"
 cat '{idle}'
-sleep 2
+# The original stays idle until Vapor retires it. Input or EOF here fails
+# the handoff. The watchdog above still bounds a stuck replacement.
+IFS= read -r unexpected || :
 exit 8
 "#
             ),

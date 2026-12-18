@@ -20,8 +20,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "I ran scripts/test-cumulus-field.sh and checked d0690836 with cumulus spec check. The Field store requires one to eight evidence entries. AGENTS.md and the justfile pin vlint 0.10.0. Their filter selected 26 terminal journeys across three commands. All passed. Two mutation cases reject a missing --no-fail-fast flag or an extra --release. The integrated find-session replay passed 254 session and 45 rendering tests, including the 30-column withdrawal message.",
-    "fingerprint": "8726fdc905f3d8b3f12a1dc41bf8bc4c59bbf54d699e18162b75c034c1b5477a"
+    "evidence": "I ran scripts/test-cumulus-field.sh and both pinned specification checks. The field example verified evidence invalidation, citation lookup and reusable keys. The guide and justfile both pin vlint 0.10.0. I compared the justfile filter with the replay log and verified that it ran all 27 terminal journeys, covering 679 steps across four commands. All ran, including 272 session cases and 45 rendering cases. I checked that both specification verifiers reject an index inconsistent with the pinned revision. Locked metadata resolves 28 workspace packages at the host release version and the two standalone 0.1.0 packages.",
+    "fingerprint": "ba957a8d676f7a35ce123cced92c731f035492e2292ba7355f51e832f89e3fcc"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -542,8 +542,8 @@
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On the merge of 3866611b into 82bf004c, the Linux release job builds both roles separately. The CLI and daemon limits match budgets.json at 9.75 and 12.5 MiB. Eight odd and even savings fixtures confirmed that each share subtracts the integer half of the savings. Both reports agree on each byte count.",
-    "fingerprint": "4cd9f69ac892f5858f07e3dbe5cd499826ad495971b1477b35e572a22170b52b"
+    "evidence": "Checked the Linux workspace budget step in run 50345248911. Standalone sizes of 12,401,856 and 15,233,920 bytes and a shared image of 23,349,920 saved 4,285,856 bytes. Replaying those sizes produced shares of 10,258,928 and 13,090,992 bytes. Eight more odd and even fixtures matched rounding each share up. The guide and budgets agree on 10 MiB for the CLI and 12.5 MiB for the daemon.",
+    "fingerprint": "bd91641454b0bab5c4a2e7b29f9bbc96516cd813b75adcfe36e084a80304e672"
   },
   "reset.background": {
     "assessment": "supported",
@@ -674,8 +674,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "I ran the 26 terminal journeys with vlint 0.10.0 and checked the four find-session SVGs. At 110 columns, Search receipts needs approval above the working Review sidebar. At 54 columns, the prompt and headline remain visible. Empty search hides both rows and Escape restores them. A separate run produced identical files. The Links checkpoints show the selected PDF page through review, a lost reply, and a conflicting edit. On the updated reader I checked the complete 30-column message and the 110-column result. One withdrawn original preserved the other session headline. Losing host permission cleared both headlines.",
-    "fingerprint": "ccc2eeb1ff598011c5857c7699daacd56c9e4a23e67b4674d763284a11e6197b"
+    "evidence": "I replayed all 27 terminal journeys with vlint 0.10.0. The legacy and current output directories held four byte-identical search SVGs. I inspected the 110-column list, the 54-column view with Approval and its public report, the empty search and the restored list. I compared the invoice checkpoints with the Mac session-work-windows path. A reopened finished session shows Ended and preserves the result. A matching chapter and turn show one body with separate controls and a reply prompt. The 24-column click tests still distinguish the two controls. The Browser journey covers expansion, panning and the selected visit. The archive controls were also exercised through a real PTY against the signed 0.7.71 host.",
+    "fingerprint": "0a4f96d4c00c7bdb088e2b7a0cedb80f4103931335a3fdbfa60902b94f58506c"
   },
   "trail.approvals": {
     "assessment": "supported",

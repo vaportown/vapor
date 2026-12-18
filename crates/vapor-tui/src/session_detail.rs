@@ -28,6 +28,7 @@ pub(crate) const SUMMARY_ROWS: u16 = 5;
 
 pub(crate) struct Sections {
     pub pending: bool,
+    pub same_digest: bool,
     pub confirmed: Option<[Line<'static>; 2]>,
     pub chapter: (&'static str, Line<'static>),
     pub latest: (&'static str, Line<'static>),
@@ -101,6 +102,7 @@ struct Part<'a> {
     paragraph: Wrapped<'a>,
     rows: usize,
     preview: usize,
+    turn_label_x: Option<u16>,
 }
 
 impl<'a> Part<'a> {
@@ -110,13 +112,48 @@ impl<'a> Part<'a> {
             paragraph,
             rows,
             preview: rows,
+            turn_label_x: None,
         }
     }
 }
 
 // Preserve a line of each text in the initial view. On short terminals keep
 // the summary marker inline if it fits without wrapping the text.
-fn pair(lines: [(&'static str, Line<'static>); 2], width: u16, space: usize) -> [Part<'static>; 2] {
+fn pair(
+    lines: [(&'static str, Line<'static>); 2],
+    width: u16,
+    space: usize,
+    same_digest: bool,
+) -> [Part<'static>; 2] {
+    if same_digest {
+        // The two labels have separate actions even when they share a line.
+        // On very narrow terminals move the turn label beside its text.
+        let [(_, line), (turn, _)] = lines;
+        let prefix = if line.spans.first().is_some_and(|s| generated(&s.content)) {
+            "✦ "
+        } else {
+            ""
+        };
+        let turn = turn.trim_start_matches("✦ ");
+        let style = Style::new().fg(color(surface::MUTED));
+        let mut title = Line::styled(format!("{prefix}Chapter"), style);
+        let mut text = Text::default();
+        let mut turn_label_x = None;
+        if title.width() + 3 + turn.len() <= usize::from(width) {
+            title.push_span(Span::styled(" · ", style));
+            turn_label_x = Some(title.width() as u16);
+            title.push_span(Span::styled(turn, style));
+        } else if space == 0 || space >= 3 {
+            text.push_line(Line::styled(turn, style));
+        }
+        text.push_line(line);
+        let mut chapter = Part::new(Wrapped::new(Text::from(title), width));
+        chapter.turn_label_x = turn_label_x;
+        let mut latest = Part::new(Wrapped::new(text, width));
+        chapter.preview = chapter.rows.min(space.saturating_sub(1));
+        latest.preview = latest.rows.min(space - chapter.preview);
+        return [chapter, latest];
+    }
     let [mut first, mut second] = lines.map(|(label, mut line)| {
         let label = if line.spans.first().is_some_and(|s| !generated(&s.content)) {
             label.strip_prefix("✦ ").unwrap_or(label)
@@ -162,12 +199,18 @@ fn parts(body: Wrapped<'_>, sections: Option<Sections>, area: Rect) -> Vec<Part<
             [("✦ Chapter", chapter), ("✦ Latest turn", latest)],
             area.width,
             prior,
+            sections.same_digest,
         ) {
             space -= part.preview;
             parts.push(part);
         }
     }
-    for part in pair([sections.chapter, sections.latest], area.width, space) {
+    for part in pair(
+        [sections.chapter, sections.latest],
+        area.width,
+        space,
+        !sections.pending && sections.same_digest,
+    ) {
         space -= part.preview;
         parts.push(part);
     }
@@ -253,11 +296,19 @@ pub(crate) fn draw(
             if idx != 0 && state.detail_buttons() {
                 if idx + 1 == count && state.current_turn().is_some() {
                     state.record(rect, WidgetId::DetailPage(KeyCode::Char('x')));
-                } else if idx == 1
-                    && (count == 5 || pending == Some(false))
-                    && state.may_read_chapters()
-                {
-                    state.record(rect, WidgetId::Chapter);
+                } else if idx == 1 && (count == 5 || pending == Some(false)) {
+                    let mut chapter = rect;
+                    if let Some(x) = part.turn_label_x {
+                        chapter.width = x;
+                        // An older confirmed turn must not open the pending reply.
+                        if pending == Some(false) && state.current_turn().is_some() {
+                            let turn = Rect::new(rect.x + x, y, rect.width - x, 1);
+                            state.record(turn, WidgetId::DetailPage(KeyCode::Char('x')));
+                        }
+                    }
+                    if state.may_read_chapters() {
+                        state.record(chapter, WidgetId::Chapter);
+                    }
                 }
             }
             y += visible;
@@ -321,6 +372,7 @@ mod tests {
         };
         let detail = Sections {
             pending,
+            same_digest: false,
             confirmed,
             chapter: ("Chapter", Line::from(chapter)),
             latest: ("Latest turn", Line::from(latest)),
@@ -366,6 +418,7 @@ mod tests {
                     6,
                     Sections {
                         pending: true,
+                        same_digest: false,
                         confirmed: Some([Line::from("Saved chapter"), Line::from("Saved reply")]),
                         chapter: ("Chapter", Line::from("Latest question")),
                         latest: ("Latest turn", Line::from("Latest answer")),

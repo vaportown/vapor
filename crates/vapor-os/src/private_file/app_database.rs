@@ -47,11 +47,7 @@ fn current_sidecar(path: &Path, meta: io::Result<fs::Metadata>) -> io::Result<bo
     present(meta)
 }
 
-/// Prepare SQLite's file and check any pending journal before SQLite opens it.
-/// The host supplies a dedicated folder under its data directory. Never change
-/// an enclosing folder's permissions or open an active database descriptor here.
-/// On Unix closing another descriptor can release the process's SQLite locks.
-pub fn prepare_app_database(directory: &Path) -> io::Result<(PathBuf, bool)> {
+fn app_folder(directory: &Path) -> io::Result<PathBuf> {
     if !directory.is_absolute()
         || directory.file_name().is_none()
         || directory
@@ -60,7 +56,46 @@ pub fn prepare_app_database(directory: &Path) -> io::Result<(PathBuf, bool)> {
     {
         return Err(refused());
     }
-    let folder = platform::folder(directory)?;
+    platform::folder(directory)
+}
+
+/// Open a private, non-database record for reading or an advisory lock.
+/// Windows inherits the person's ACL only beneath their local app data root.
+/// Never open a live SQLite database or sidecar through this helper.
+pub fn open_app_record(path: &Path, create: bool) -> io::Result<Option<fs::File>> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(refused)?;
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err(refused());
+    }
+    let folder = app_folder(path.parent().ok_or_else(refused)?)?;
+    let record = folder.join(name);
+    if !present(fs::symlink_metadata(&record))? {
+        if !create {
+            return Ok(None);
+        }
+        if let Err(error) = platform::create(&record)
+            && error.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(error);
+        }
+    }
+    let file = super::open_regular(&record)?;
+    present(file.metadata())?;
+    Ok(Some(file))
+}
+
+/// Prepare SQLite's file and check any pending journal before SQLite opens it.
+/// The host supplies a dedicated folder under its data directory. Never change
+/// an enclosing folder's permissions or open an active database descriptor here.
+/// On Unix closing another descriptor can release the process's SQLite locks.
+pub fn prepare_app_database(directory: &Path) -> io::Result<(PathBuf, bool)> {
+    let folder = app_folder(directory)?;
     let path = folder.join("apps.db");
     let exists = present(fs::symlink_metadata(&path))?;
     for name in ["apps.db-wal", "apps.db-shm", "apps.db-journal"] {
@@ -237,8 +272,28 @@ mod tests {
         assert_eq!(mode(&folder), 0o700);
         assert_eq!(mode(&db), 0o600);
         assert_eq!(prepare_app_database(&folder).unwrap(), (db.clone(), false));
+        let marks = folder.join("session.json");
+        assert!(open_app_record(&marks, false).unwrap().is_none());
+        assert!(!marks.exists());
+        let created = open_app_record(&marks, true).unwrap().unwrap();
+        assert_eq!(mode(&marks), 0o600);
+        assert_eq!(created.metadata().unwrap().len(), 0);
+        drop(created);
+        set(&marks, 0o644);
+        assert!(open_app_record(&marks, true).is_err());
+        set(&marks, 0o600);
+        let alias = folder.join("linked.json");
+        fs::hard_link(&marks, &alias).unwrap();
+        assert!(open_app_record(&marks, false).is_err());
+        fs::remove_file(&alias).unwrap();
+        symlink(&marks, &alias).unwrap();
+        assert!(open_app_record(&alias, false).is_err());
+        assert!(open_app_record(&alias, true).is_err());
+        fs::remove_file(&alias).unwrap();
         set(&folder, 0o755);
         assert!(prepare_app_database(&folder).is_err());
+        assert!(open_app_record(&marks, false).is_err());
+        assert_eq!(mode(&folder), 0o755);
         set(&folder, 0o700);
         set(&db, 0o644);
         assert!(prepare_app_database(&folder).is_err());
