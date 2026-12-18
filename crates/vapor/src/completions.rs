@@ -114,6 +114,12 @@ const COMMANDS: &[CommandSpec] = &[
         flags: PROVIDER_FLAGS,
     },
     CommandSpec {
+        name: "opencode",
+        description: "Start OpenCode with OpenRouter and manual tool review",
+        subcommands: &["install", "login", "logout", "models", "usage"],
+        flags: &["--model", "-h", "--help"],
+    },
+    CommandSpec {
         name: "agent",
         description: "Answer one app request on the selected provider",
         subcommands: &["claude", "codex", "agy"],
@@ -748,6 +754,7 @@ mod tests {
         "claude",
         "codex",
         "agy",
+        "opencode",
         "agent",
         "dispatch",
         "guide",

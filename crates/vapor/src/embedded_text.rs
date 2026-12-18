@@ -12,7 +12,8 @@ fn decode(bytes: &[u8], size: usize) -> Result<String, String> {
 }
 
 pub(crate) fn guide() -> Result<String, String> {
-    const SIZE: usize = include_bytes!("guide.md").len();
+    const SIZE: usize =
+        include_bytes!("guide.md").len() + 1 + include_bytes!("guide-supervision.md").len();
     decode(include_bytes!(concat!(env!("OUT_DIR"), "/guide.z")), SIZE)
 }
 
@@ -27,7 +28,14 @@ mod tests {
 
     #[test]
     fn embedded_text_matches_both_sources_byte_for_byte() {
-        assert_eq!(guide().unwrap(), include_str!("guide.md"));
+        assert_eq!(
+            guide().unwrap(),
+            concat!(
+                include_str!("guide.md"),
+                "\n",
+                include_str!("guide-supervision.md")
+            )
+        );
         assert_eq!(
             importer().unwrap(),
             include_str!("../../../scripts/backfill-prompt-history.py")

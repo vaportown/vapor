@@ -248,8 +248,8 @@
   "install.first-run": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The installer on 3a0ecd37 matched vapor.town/install.sh on December 18, 2026 (SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533). The installer tests covered --open, no terminal, a failed download, and a competing executable. The CLI and first-run tests verified consent for setup, import, and summaries, both local Antigravity ID forms, recovery after a lost import reply, and original replies at 30 columns.",
-    "fingerprint": "8fbe5a8e4a7d121025af416b722b178481084699ecbf06c3178f5387bd046396"
+    "evidence": "The published vapor.town/install.sh and version 0.7.75 source shared SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533. scripts/test-install-release-choice.py passed with --open, no terminal, failed download, and a different vapor on PATH. The first-run replay at 30 and 100 columns showed the service and import prompts awaiting consent and the separate OpenCode choice. CLI tests passed for a lost import response, retry, and a configured pool. A fresh terminal canceled the OpenCode offer without installing either program.",
+    "fingerprint": "44f158b61b6a33b895d72b69c14e9776cc316c56e1b4d38f0773e4f8c893975b"
   },
   "install.glibc": {
     "assessment": "supported",
@@ -485,6 +485,12 @@
     "evidence": "In test-session-approval.py the 0.7.56 CLI, isolated host and synthetic wrapper verified expiry, Allow once, interruption and Reject once with distinct host and session bound records. An altered version failed with 409, the interrupted call left no typed input, and a later verdict did not create a second request. The compatibility run against 0.7.54 accepted the same form. Only Allow once returns 0.",
     "fingerprint": "310488ffaedaaae657362baa61e33939c7c3253679d0047ad06b78cf920fadab"
   },
+  "opencode.supervised": {
+    "assessment": "supported",
+    "date": "2026-12-18",
+    "evidence": "OpenCode 2.6.4 on macOS arm64, 2026-12-18. Compared seven published release digests with the archive and executable pins. With outbound traffic restricted to loopback, scripts/opencode-onboarding.py exercised cancellation, synthetic sign-in, model changes, seven-day usage, and logout at 60 and 120 columns. The protocol replay counted four requests without an extra title call and required a one-time tool decision despite project allow rules. Fresh 30- and 120-column terminals handed o to the installer and declined without downloading. Paid inference and native Linux execution were not tested.",
+    "fingerprint": "027595abb2efbeb35f00570b813b79af3587a1c59599990364fda58468d4463f"
+  },
   "panel.tabs": {
     "assessment": "supported",
     "date": "2026-12-18",
@@ -619,9 +625,9 @@
   },
   "session.continuation": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "In tree 0525e1fa on 7f76facb, the interrupted policy, autopilot, and client flag tests passed. The wait grows from 15 seconds to 30 minutes. The thirteenth failure in six hours and a usage limit leave the prompt alone. An edit before Enter prevents submission. The guide and trigger settings match the flag and environment opt-outs.",
-    "fingerprint": "c534bb465d6f75772424800edec42ba0e1f6c699467111eb4de8caa0b5358aa0"
+    "date": "2026-12-18",
+    "evidence": "Verified against command.rs, interrupted.rs, swap.rs, and autopilot.rs. The VAPOR_AUTO_CONTINUE opt-out reaches the wrapper, which checks the idle prompt and matching draft before Enter. The interruption and autopilot tests cover the 15-second wait, doubling to 30 minutes, the thirteenth failure in six hours, quota, typing, and changed text. The assembled guide matches the original opt-out wording byte for byte after moving it to guide-supervision.md.",
+    "fingerprint": "1ef2fdb1d40939859cbe6108bf7e73b05fc56d90dcbe7bba888fde68865dd732"
   },
   "spaces.terminal": {
     "assessment": "supported",

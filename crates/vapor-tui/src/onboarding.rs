@@ -60,11 +60,13 @@ pub enum Step {
     Review(SummarySetup),
     Unconfirmed,
     Workspace,
+    OpenCode,
     Quit,
 }
 
 pub struct Panel {
     step: Step,
+    offer_opencode: bool,
     details: bool,
     offset: u16,
     last: u16,
@@ -76,6 +78,7 @@ impl Panel {
     pub fn new(step: Step) -> Self {
         Self {
             step,
+            offer_opencode: false,
             details: false,
             offset: 0,
             last: 0,
@@ -84,11 +87,33 @@ impl Panel {
         }
     }
 
+    /// Show the separate OpenCode launch only when the caller can handle it.
+    pub fn with_opencode(mut self, available: bool) -> Self {
+        self.offer_opencode = available;
+        self
+    }
+
     pub fn update(&mut self, step: Step) {
         // A worker may finish between the last keypress and the next poll.
-        if !matches!(self.step, Step::Quit | Step::Workspace) {
-            *self = Self::new(step);
+        if !matches!(self.step, Step::Quit | Step::Workspace | Step::OpenCode) {
+            *self = Self::new(step).with_opencode(self.offer_opencode);
         }
+    }
+
+    fn can_start_opencode(&self) -> bool {
+        // The separate launch needs neither a running service nor an import.
+        self.offer_opencode
+            && matches!(
+                self.step,
+                Step::Install
+                    | Step::ResumeInstall
+                    | Step::Start
+                    | Step::Retry(_)
+                    | Step::Foreground(_)
+                    | Step::AddHarnesses
+                    | Step::SignIn
+                    | Step::Unavailable
+            )
     }
 
     pub fn key(&mut self, key: KeyCode) -> Option<Action> {
@@ -133,6 +158,7 @@ impl Panel {
                 | Step::Unavailable,
                 Char('r'),
             ) => Action::Retry,
+            (_, Char('o')) if self.can_start_opencode() => return self.finish(Step::OpenCode),
             (Step::AddHarnesses | Step::SignIn | Step::Unavailable, Char('f')) => Action::Import,
             (_, Up | PageUp | Down | PageDown | Home | End) => {
                 self.offset = crate::scroll::position(
@@ -277,7 +303,7 @@ impl Panel {
                 "Vapor couldn’t confirm your choice. Retry to read the host’s settings, or continue without changes.".into(),
                 "Use vapor history auto-summaries status to check this host.".into(),
             ]),
-            Step::Workspace | Step::Quit => ("", Vec::new()),
+            Step::Workspace | Step::Quit | Step::OpenCode => ("", Vec::new()),
         }
     }
 
@@ -325,6 +351,9 @@ impl Panel {
             Step::Unconfirmed => vec![("r Retry", Char('r')), ("Enter Continue", Enter)],
             _ => Vec::new(),
         };
+        if self.can_start_opencode() {
+            keys.push(("o OpenCode with OpenRouter", Char('o')));
+        }
         if matches!(self.step, Step::Routing { .. }) && !self.details {
             keys.push(("d Details", Char('d')));
         }
@@ -402,8 +431,9 @@ pub(super) fn run(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     signals: &crate::ExitSignals,
     request: Request,
-) -> io::Result<bool> {
-    let mut panel = Panel::new(Step::Waiting(Action::Check));
+    offer_opencode: bool,
+) -> io::Result<Option<crate::TuiExit>> {
+    let mut panel = Panel::new(Step::Waiting(Action::Check)).with_opencode(offer_opencode);
     let no_color = crate::graphics::no_color();
     let mut pending = Some(request(Action::Check));
     let mut redraw = true;
@@ -421,7 +451,8 @@ pub(super) fn run(
             redraw = true;
         }
         match panel.step {
-            Step::Workspace => return Ok(true),
+            Step::Workspace => return Ok(None),
+            Step::OpenCode => return Ok(Some(crate::TuiExit::OpenCode)),
             Step::Quit => break,
             _ => {}
         }
@@ -454,7 +485,7 @@ pub(super) fn run(
         }
         redraw = true;
     }
-    Ok(false)
+    Ok(Some(crate::TuiExit::Quit))
 }
 
 #[cfg(test)]
@@ -473,6 +504,45 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect()
+    }
+
+    // spec[verify onboarding.harness.first]
+    #[test]
+    fn first_run_offers_opencode_only_when_the_cli_can_launch_it() {
+        for (width, height) in [(30, 14), (100, 24)] {
+            let mut fresh = Panel::new(Step::Install).with_opencode(true);
+            let service = screen(&mut fresh, width, height);
+            assert!(service.contains("o OpenCode with OpenRouter"), "{service}");
+            assert_eq!(fresh.key(KeyCode::Char('o')), None);
+            assert_eq!(fresh.step, Step::OpenCode);
+            let mut panel = Panel::new(Step::AddHarnesses);
+            assert!(!screen(&mut panel, width, height).contains("OpenCode"));
+            assert_eq!(panel.key(KeyCode::Char('o')), None);
+            assert_eq!(panel.step, Step::AddHarnesses);
+            let mut panel = panel.with_opencode(true);
+            let visible = screen(&mut panel, width, height);
+            assert!(visible.contains("o OpenCode with OpenRouter"), "{visible}");
+            assert!(visible.contains("f Find and import"), "{visible}");
+            assert_eq!(panel.key(KeyCode::Char('f')), Some(Action::Import));
+            assert_eq!(panel.key(KeyCode::Char('o')), None);
+            assert_eq!(panel.step, Step::Waiting(Action::Import));
+            panel.update(Step::SignIn);
+            assert!(screen(&mut panel, width, height).contains("o OpenCode"));
+            let &(rect, _) = panel
+                .targets
+                .iter()
+                .find(|(_, key)| *key == KeyCode::Char('o'))
+                .unwrap();
+            let click = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert_eq!(panel.mouse(click), None);
+            panel.update(Step::AddHarnesses);
+            assert_eq!(panel.step, Step::OpenCode);
+        }
     }
 
     #[test]

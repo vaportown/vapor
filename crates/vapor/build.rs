@@ -11,7 +11,12 @@ fn main() {
         ("../../scripts/backfill-prompt-history.py", "import.z"),
     ] {
         println!("cargo:rerun-if-changed={source}");
-        let text = fs::read_to_string(source).unwrap();
+        let mut text = fs::read_to_string(source).unwrap();
+        if source == "src/guide.md" {
+            println!("cargo:rerun-if-changed=src/guide-supervision.md");
+            text.push('\n');
+            text.push_str(include_str!("src/guide-supervision.md"));
+        }
         let bytes = miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 9);
         fs::write(out.join(asset), bytes).unwrap();
     }

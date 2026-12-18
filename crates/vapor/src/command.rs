@@ -27,7 +27,9 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetStatus, DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
 };
-use vapor_tui::{TuiAction, TuiConfig, app::workspace_read::Destination, run_tui_with_feed};
+use vapor_tui::{
+    TuiAction, TuiConfig, TuiExit, app::workspace_read::Destination, run_tui_with_launch,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -41,6 +43,7 @@ fn personal_workspace() -> bool {
 use crate::mission_panel;
 mod agent;
 mod conversation;
+mod opencode;
 mod session_marks;
 mod work_list;
 
@@ -57,6 +60,7 @@ pub(crate) async fn active_offer(
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Agent(ProviderKind),
+    OpenCode(opencode::Action),
     Trail(Vec<String>),
     Panel(Vec<String>),
     Notes(Vec<String>),
@@ -242,6 +246,7 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
+        "opencode" => opencode::parse(iter.collect()).map(Command::OpenCode),
         "agent" => match (iter.next().as_deref(), iter.next().as_deref(), iter.next()) {
             (Some(name @ ("claude" | "codex" | "agy")), Some("--stdio"), None) => {
                 Ok(Command::Agent(parse_provider(name)?))
@@ -1380,6 +1385,8 @@ USAGE:
       asks you without a judge. Under --approvals auto, Vapor can also inspect a finished
       response at an idle prompt and send a follow-up when reasonable requested work
       remains. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
+  vapor opencode [--model <organization/model>]   Start OpenCode with OpenRouter and manual tool review
+  vapor opencode install | login | logout | models | usage   Manage OpenCode and check usage estimates
   vapor agent <claude|codex|agy> --stdio   Answer one app request on the selected provider
   vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--request-id <id> [--check-receipt]] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch --provider <claude|codex|agy> --host <host-id> --request-id <id> [--check-receipt] --prompt-stdin [--json] [--project <p>] [--cwd <dir>]
@@ -1541,6 +1548,7 @@ pub async fn run_from_env() -> ExitCode {
         && !matches!(
             cmd,
             Command::Agent(_)
+                | Command::OpenCode(_)
                 | Command::Update(_)
                 | Command::Backup(_)
                 | Command::Sync(_)
@@ -1630,6 +1638,7 @@ fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
 
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
+        Command::OpenCode(action) => opencode::run(action),
         Command::Agent(provider) => agent::run(provider).await,
         Command::Panel(args) => crate::panel::run(&args).await,
         Command::Notes(args) => crate::panel::library("notes", &args).await,
@@ -1746,7 +1755,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
 
             let manual_missions = mission_panel::can_create(&client, personal);
             let handle = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
+            let exit = tokio::task::spawn_blocking(move || {
                 let status = std::cell::Cell::new(if feed.is_some() {
                     FeedStatus::Active
                 } else {
@@ -1767,8 +1776,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let summary_panel =
                     std::cell::RefCell::new(crate::summary_panel::SummaryPanel::new());
                 let slot_host = env::var("VAPOR_HOST_ID").ok().filter(|s| !s.is_empty());
-                let result = run_tui_with_feed(
+                let result = run_tui_with_launch(
                     config,
+                    first_run && opencode::available(),
                     |action, state| match action {
                         _ if status.get() == FeedStatus::Denied => {}
                         Some(action @ (TuiAction::NextMissions | TuiAction::PreviousMissions))
@@ -1944,7 +1954,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             .await
             .map_err(|e| format!("TUI task panicked: {e}"))??;
 
-            Ok(0)
+            match exit {
+                TuiExit::Quit => Ok(0),
+                TuiExit::OpenCode => opencode::run(opencode::Action::Start(None)),
+            }
         }
         Command::RexStatus => {
             println!("{}", rex_status_summary());
@@ -4442,6 +4455,29 @@ mod tests {
                 extra_args: vec_s(&["--fast"]),
             }
         );
+    }
+
+    #[test]
+    fn parses_opencode_without_client_argument_passthrough() {
+        for action in ["install", "login", "logout", "models", "usage", "--help"] {
+            assert!(matches!(
+                parse_args(vec_s(&["opencode", action])),
+                Ok(Command::OpenCode(_))
+            ));
+        }
+        assert_eq!(
+            parse_args(vec_s(&["opencode", "--model", "qwen/coder:free"])).unwrap(),
+            Command::OpenCode(opencode::Action::Start(Some("qwen/coder:free".into())))
+        );
+        for args in [
+            vec!["--auto"],
+            vec!["login", "--answer"],
+            vec!["--model", "--auto"],
+            vec!["--model", "a/b", "--auto"],
+            vec!["--prompt", "hello"],
+        ] {
+            assert!(parse_args(vec_s(&[vec!["opencode"], args].concat())).is_err());
+        }
     }
 
     #[test]
