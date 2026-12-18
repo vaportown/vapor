@@ -121,7 +121,6 @@ fn no_extra_or_ambiguous_data_can_confirm_a_close() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn an_inherited_descriptor_does_not_extend_a_terminal_write() {
     let temp = fixture();

@@ -542,8 +542,8 @@
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On the merge of 3866611b into 82bf004c, the Linux release job builds both roles separately. The CLI and daemon limits match budgets.json at 9.75 and 12.5 MiB. Eight odd and even savings fixtures confirmed that each share subtracts the integer half of the savings. Both reports agree on each byte count.",
-    "fingerprint": "4cd9f69ac892f5858f07e3dbe5cd499826ad495971b1477b35e572a22170b52b"
+    "evidence": "Checked the Linux workspace budget step in run 50345248911. Standalone sizes of 12,401,856 and 15,233,920 bytes and a shared image of 23,349,920 saved 4,285,856 bytes. Replaying those sizes produced shares of 10,258,928 and 13,090,992 bytes. Eight more odd and even fixtures matched rounding each share up. The guide and budgets agree on 10 MiB for the CLI and 12.5 MiB for the daemon.",
+    "fingerprint": "bd91641454b0bab5c4a2e7b29f9bbc96516cd813b75adcfe36e084a80304e672"
   },
   "reset.background": {
     "assessment": "supported",
