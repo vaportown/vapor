@@ -103,9 +103,9 @@
   },
   "field.management": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "session_views.rs blob 9df3c9369a4e renews the paired sign-in counter on a mismatched stamp and preserves the Field grant reset. Workspace tests covered person and pass routes, revocation, replay, and restored history. An old write stayed unavailable and a new observation succeeded.",
-    "fingerprint": "f4d9406bb9a05af79baa1cbcfde460a36048fc6c9baf1cb60abd55a407f19bcf"
+    "date": "2026-12-18",
+    "evidence": "Reviewed session_views.rs blob 4166dd2a9f2c. The witness SQL moved to shared constants. Production still checks VALID_EPOCH and resets grants on a missing or mismatched witness. Fresh test copies each get an independent stamp and trigger. All 603 store cases passed including restored_primary_without_its_witness_quarantines_history_and_fences_old_writes. Both daemon field_memory tests passed, including the local pass capability and grant check.",
+    "fingerprint": "565adb9705dcd8d31a77ba5712c5e2e32f3b25512beeeb6f9d65412bc85c4586"
   },
   "field.portable-app": {
     "assessment": "supported",
