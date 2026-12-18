@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "I compared the 0.7.63 passages with the workspace version and crates tree d5065efc305b. FailureReader::watch_first_writer looks for the Codex log while a spinner is present. PendingHandoff::verify checks a late answer without a second submission. The Health and continuity tests covered a cleared draft, a late confirmation counted once, unanswered panels, missing text, and the 15 ms WriteKind::SessionOpen retry. I checked retry counts, attribution, elapsed time, and build comparisons. The 67- and 128-column replays used the same wrapper code at 939f1443.",
-    "fingerprint": "a9df69edb77316e01c3e33eb8839c9d6ed6b8fa4bbe3007d123d669ce4967541"
+    "evidence": "Compared swap/prompt.rs, swap/health.rs, limit_input.rs, terminal_replies.rs, and the Codex screen on 3866611b with the changes. The 196 PTY cases included a cleared editor without work and handoff redraws. Health, review, and recovery tests covered unanswered panels, retried decisions, and delayed receipts, kept unconfirmed work out of the rate, and required both clocks for the comparison.",
+    "fingerprint": "810e0451a9457581f958656acae57144535fa9698c34f2823a00a456dca6c743"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -385,9 +385,9 @@
   },
   "mission.idle": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Traced the empty prompt and pending receipt through the status tracker on the combined branch. The first launch time survives a switch. A saved bundle alone permits the idle warning. An unresolved delivery, an active job, a permission panel or a queued question stops the idle clock. The supplied-clock tests checked the two-hour pass, five continuous idle minutes, a checkpoint after 30 idle minutes and withdrawal after a reset. The terminal tests cover the switch from Antigravity through a question and draft in Codex.",
-    "fingerprint": "d2488618d3f5106dfdeefb253780fffd5aba491879e2eb0b262aac388b6a2f34"
+    "date": "2026-12-18",
+    "evidence": "On 3866611b with the Codex screen changes, traced the two Mission idle thresholds in autopilot.rs. The clock tests covered checkpoint timing, work, waits, and approvals. The Antigravity to Codex Mission PTY kept questions and drafts open and exited on confirmation with an empty editor.",
+    "fingerprint": "a82999d9aeed60fb959fc3bfc11d21e931c6512aab3bc2a59e1dc34c9fdf212c"
   },
   "mission.keep": {
     "assessment": "supported",
@@ -583,9 +583,9 @@
   },
   "rotation.order": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Traced admission and CheckOriginalBeforeStop in 50e28a1f. Both checks require a visible idle frame for a log-based refusal. The terminal regression reproduced a switch during a blank redraw before the guard. With the guard the original kept its question. The progress test cancelled admission, an unfamiliar visible layout admitted the switch, and the rotation properties passed.",
-    "fingerprint": "1fc29fb0a057767d3343846c1dfdfc6f31e107b72462d7543c24ab0be137ac44"
+    "date": "2026-12-18",
+    "evidence": "On 3866611b with the handoff changes, traced admission and the last original progress check in swap.rs and interrupted.rs. The original progress PTY cancelled the replacement, and the arbitrary rotation sequence and stale stop tests preserved queued prompts. Late command exits skip only the matching failed turn.",
+    "fingerprint": "4780891af8161ca0d6878347fac0476cf6a7065f5740290e1b9054e77f8611ec"
   },
   "rotation.pane": {
     "assessment": "supported",

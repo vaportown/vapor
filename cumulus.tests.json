@@ -450,9 +450,23 @@
       "expect": ["health.recovery"],
       "expectBroken": []
     },
+    "mission.idle-interrupt-hint": {
+      "path": "crates/vapor-vt/src/codex_screen.rs",
+      "before": "|| clipped_interrupt(status)",
+      "after": "|| false",
+      "expect": ["mission.idle"],
+      "expectBroken": []
+    },
+    "health.recovery-terminal-row": {
+      "path": "crates/vapor-vt/src/terminal_replies.rs",
+      "before": "Some(2..=65535)",
+      "after": "Some(1..=65535)",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
     "health.recovery-weekly-meter": {
       "path": "crates/vapor-vt/src/codex_screen.rs",
-      "before": "if weekly_meter(&lines[row]) {",
+      "before": "if !saw_meter && quota_meter(line) {",
       "after": "if false {",
       "expect": ["health.recovery"],
       "expectBroken": []
