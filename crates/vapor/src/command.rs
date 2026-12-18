@@ -39,6 +39,7 @@ fn personal_workspace() -> bool {
 }
 
 use crate::mission_panel;
+mod agent;
 mod conversation;
 mod work_list;
 
@@ -54,6 +55,7 @@ pub(crate) async fn active_offer(
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
+    Agent(ProviderKind),
     Trail(Vec<String>),
     Panel(Vec<String>),
     Notes(Vec<String>),
@@ -238,6 +240,12 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
+        "agent" => match (iter.next().as_deref(), iter.next().as_deref(), iter.next()) {
+            (Some(name @ ("claude" | "codex" | "agy")), Some("--stdio"), None) => {
+                Ok(Command::Agent(parse_provider(name)?))
+            }
+            _ => Err("usage: vapor agent <claude|codex|agy> --stdio".into()),
+        },
         "panel" => Ok(Command::Panel(iter.collect())),
         "notes" => Ok(Command::Notes(iter.collect())),
         "links" => Ok(Command::Links(iter.collect())),
@@ -1355,6 +1363,7 @@ USAGE:
       asks you without a judge. Under --approvals auto, Vapor can also inspect a finished
       response at an idle prompt and send a follow-up when reasonable requested work
       remains. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
+  vapor agent <claude|codex|agy> --stdio   Answer one app request on the selected provider
   vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--request-id <id> [--check-receipt]] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch --provider <claude|codex|agy> --host <host-id> --request-id <id> [--check-receipt] --prompt-stdin [--json] [--project <p>] [--cwd <dir>]
       --person-prompt marks a new prompt you wrote. Requires --host and --prompt-stdin.
@@ -1512,7 +1521,8 @@ pub async fn run_from_env() -> ExitCode {
     if !telemetry.is_trail_wait_report()
         && !matches!(
             cmd,
-            Command::Update(_)
+            Command::Agent(_)
+                | Command::Update(_)
                 | Command::Backup(_)
                 | Command::Sync(_)
                 | Command::Version
@@ -1601,6 +1611,7 @@ fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
 
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
+        Command::Agent(provider) => agent::run(provider).await,
         Command::Panel(args) => crate::panel::run(&args).await,
         Command::Notes(args) => crate::panel::library("notes", &args).await,
         Command::Links(args) => crate::panel::library("links", &args).await,

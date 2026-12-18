@@ -286,6 +286,18 @@ class IntegrationScopes(unittest.TestCase):
         self.add("crates/vapor-store/Cargo.toml", "[package]")
         self.assertTrue({"apple_sdk", "release"} <= self.scopes(*self.integrate()))
 
+    def test_swift_agent_sources_use_the_existing_mac_job(self):
+        self.add("swift/VaporAgents/Client.swift", "agent change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "macos"})
+
+    def test_swift_agent_package_uses_the_existing_mac_job(self):
+        self.add("Package.swift", "agent package")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "macos"})
+
+    def test_swift_agent_fixture_uses_the_existing_mac_job(self):
+        self.add("scripts/test-agent.py", "agent fixture")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "macos"})
+
     def test_embedded_history_importer_qualifies_the_release_archives(self):
         self.add("scripts/backfill-prompt-history.py", "importer change")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})

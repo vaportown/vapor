@@ -1,4 +1,10 @@
 {
+  "agents.sdk": {
+    "assessment": "supported",
+    "date": "2026-12-18",
+    "evidence": "Vapor 0.7.72 source, Swift 6 package and protocol 1. The use-agent-sdk replay completed two approved turns per provider on a private daemon with scripted clients and verified cancellation and slot release. The 34 Swift tests cover changed approval, an unsafe executable, session markers, structured tool output across the socket, per-model probe limits, blank answers, untrusted sockets, bounded format correction, stale edits, and undo. The external Swift app ran the clip example and declined its hosted request. Compiled all four guide examples with a main actor caller. A separate local model fixture preserved the source before review and restored its bytes on undo. Hosted provider credentials and signed model setup require separate qualification.",
+    "fingerprint": "caf379fdd848b2f2e61cfb4cfa33ab9065065abee29a5a469fdbac5bac82d38c"
+  },
   "apps.terminal": {
     "assessment": "supported",
     "date": "2026-12-18",
@@ -13,9 +19,9 @@
   },
   "development.checks": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Cumulus 0.18.0 traced field.evidence to docs/field-memory.md and verified the one-to-eight limit in vapor-store/src/field_memory.rs. The one-trail wording and accepted status match .spec/index.json. Substituting dc685c7 in a disposable copy passed the local scan and failed both --verify-pin and the historical gate. Both agent guides and justfile use vlint 0.10.0. Ran the Bash recipe body for all 22 terminal goals, for two named goals and with an invalid goal. Verified the four search and recovery screens.",
-    "fingerprint": "1bdd3474465c9914f4a5a81c27689027d652b7ab8282702ac303db898be12b6a"
+    "date": "2026-12-18",
+    "evidence": "Cumulus traced field.evidence to docs/field-memory.md. The guide and vapor-store require one to eight observations. The accepted trail identity matches the pinned text. A disposable dc685c7 lock passed the local scan and failed both --verify-pin and the historical gate. Both agent guides and the Bash recipe pin vlint 0.10.0. The 26 terminal goals use three commands. The workspace binaries passed 289 tests and rendered all 649 expected images. Inspected wide, compact, empty and restored session views. The named pair mapped to one --no-fail-fast command. An unknown goal failed. Both claims reject a missing flag or an added --release.",
+    "fingerprint": "685e000f72f6e87a049021b30d755e304db88022b4e071b6b218337772252828"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -404,8 +410,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared the guide with the mailbox and approval paths on 948e0113 plus the shared MissionWake predicate. In an isolated pass, ask --no-wait accepted text, rejected one choice, and returned the request from the host response. A manual wake failed while a reply was pending. After pause, restart, answer, and resume, one wrapper received the reply. Store and wrapper tests cover expiry, edits, withdrawal, redaction, owner approval, and clients without private delivery.",
-    "fingerprint": "1df4a1bad520516492c161a4c99a77b067cc6a856a1c3eec66f40b13489c6d1d"
+    "evidence": "Reviewed the b051d4b7 guide and private-approval branch against the earlier mailbox evidence in #659. The entire match from cause selection through FixedRule and the Off arm now has one exact text check. The range check still covers its rationale. Fifteen 0.7.72 workspace fixtures on 1afc234d passed for the CLI, store and daemon, including approval mode, redaction, expiry, withdrawal, resume and wrapper delivery. The approval code and mailbox test are identical on both revisions. The priority, judgment and decision mutations still break this claim.",
+    "fingerprint": "e4ab76ba43e7a49693655e38333cb998ea0697dfb9ec5a4c229f4f09f4dd6734"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -655,9 +661,9 @@
   },
   "telemetry.events": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Checked the event table and notice against the CLI classifier, envelope, and panic filters. The passive command test includes sync and backup. A synthetic isolated worker panic and two main thread panics produced three filtered exceptions and one command_run on the first main panic. The relative file and line remained. A synthetic absolute path, address, and credential were removed. The message cap and enumeration tests passed.",
-    "fingerprint": "f1c95d9e1569b61c0b253606c3ebb098c4fb5a6f6bc122f76bec13b8eaba081d"
+    "date": "2026-12-18",
+    "evidence": "Vapor 0.7.72 source, crates/vapor/src/telemetry.rs. The passive command match skips setup and completion for agent. The name map returns only agent. Checked the README event list against the command match, completion filter, telemetry fields, and consent notice. The scripted provider replay passed in a private home.",
+    "fingerprint": "362b187167b4ab16092538bf9b0b8ad9d6b197d08eef7151f717eeabe241e314"
   },
   "telemetry.identity": {
     "assessment": "supported",

@@ -22,6 +22,7 @@ pub mod host_identity;
 pub mod import;
 pub mod interrupted;
 pub mod judge;
+pub use judge::agent;
 pub mod mission_receipts;
 pub mod mission_routing;
 pub mod native_codex_display;

@@ -114,6 +114,12 @@ const COMMANDS: &[CommandSpec] = &[
         flags: PROVIDER_FLAGS,
     },
     CommandSpec {
+        name: "agent",
+        description: "Answer one app request on the selected provider",
+        subcommands: &["claude", "codex", "agy"],
+        flags: &["--stdio"],
+    },
+    CommandSpec {
         name: "dispatch",
         description: "Dispatch a prompt to a session",
         subcommands: &[],
@@ -722,6 +728,7 @@ mod tests {
         "claude",
         "codex",
         "agy",
+        "agent",
         "dispatch",
         "guide",
         "harness",
