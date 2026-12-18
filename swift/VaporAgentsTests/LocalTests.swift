@@ -1,0 +1,244 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+import Darwin
+import Foundation
+import Testing
+@testable import VaporAgents
+
+private let ready = LocalAgentStatus(modelID: "model", displayName: "Test", bytes: 123, state: .ready)
+
+@Test func everySessionMarkerPreventsASharedHostLaunch() throws {
+    #expect(Set(AgentLaunchContext.markers).count == 6)
+    for marker in AgentLaunchContext.markers {
+        let environment = [marker: ""]
+        #expect(throws: AgentError.vaporUnavailable) {
+            try AgentLaunchContext.requirePerson { environment.keys.contains($0) }
+        }
+    }
+    try AgentLaunchContext.requirePerson { _ in false }
+}
+
+private actor Model: LocalAgentBackend {
+    var calls = 0
+    var preparations = 0
+    var lastPrompt: LocalAgentPrompt?
+    let reply: String
+    let state: LocalAgentStatus
+    let pause: Bool
+    let (started, begin) = AsyncStream<Void>.makeStream()
+    let (finished, end) = AsyncStream<Void>.makeStream()
+
+    init(_ reply: String = "Rain on water", state: LocalAgentStatus = ready, pause: Bool = false) {
+        self.reply = reply
+        self.state = state
+        self.pause = pause
+    }
+
+    func status() -> LocalAgentStatus { state }
+
+    func prepare(progress: @escaping @Sendable (Double) -> Void) {
+        preparations += 1
+        progress(1)
+    }
+
+    func generate(_ prompt: LocalAgentPrompt, onText: @escaping @Sendable (String) -> Void) async throws -> String {
+        try prompt.validate()
+        lastPrompt = prompt
+        calls += 1
+        begin.yield()
+        defer { end.yield() }
+        if pause { try await Task.sleep(for: .seconds(15)) }
+        for part in reply { onText(String(part)) }
+        return reply
+    }
+}
+
+@Test func readinessRequiresVisibleTextWithinTheModelBudget() async throws {
+    for (id, limit) in [("gemma-4-e2b", 16), ("inkling-2-mini", 96)] {
+        let status = LocalAgentStatus(modelID: id, displayName: id, bytes: 1, state: .ready)
+        let model = Model("ready", state: status)
+        #expect(try await AgentClient(local: model).verifyLocal() == status)
+        let prompt = try #require(await model.lastPrompt)
+        #expect(prompt.maxTokens == limit)
+        #expect(prompt.temperature == 0)
+        let empty = Model(" \n ", state: status)
+        await #expect(throws: AgentError.invalidResponse) { try await AgentClient(local: empty).verifyLocal() }
+        #expect(await empty.calls == 1)
+    }
+}
+
+private final class Deltas: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks = [String]()
+    var text: String { lock.withLock { chunks.joined() } }
+    func append(_ chunk: String) { lock.withLock { chunks.append(chunk) } }
+}
+
+private struct Fixture {
+    let directory: URL
+    let endpoint: LocalEndpoint
+    let server: LocalAgentServer
+    let client: AgentClient
+
+    init(_ model: Model) throws {
+        directory = URL(fileURLWithPath: "/tmp/agents-" + UUID().uuidString)
+        endpoint = LocalEndpoint(path: directory.appendingPathComponent("test.sock").path, accepts: { _ in true })
+        server = LocalAgentServer(backend: model, endpoint: endpoint)
+        client = AgentClient(local: LocalConnection(endpoint: endpoint))
+        try server.start()
+    }
+
+    func close() {
+        server.stop()
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+private func signal(_ events: AsyncStream<Void>) async throws {
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        group.addTask {
+            var events = events.makeAsyncIterator()
+            _ = await events.next()
+        }
+        group.addTask {
+            try await Task.sleep(for: .seconds(4))
+            throw AgentError.timeout
+        }
+        defer { group.cancelAll() }
+        try await group.next()
+    }
+}
+
+@Test func streamingViaPrivateSocketAndExclusiveStart() async throws {
+    let model = Model("雨 💧")
+    let fixture = try Fixture(model)
+    defer { fixture.close() }
+    let other = LocalAgentServer(backend: model, endpoint: fixture.endpoint)
+    #expect(throws: AgentError.busy) { try other.start() }
+    let chunks = Deltas()
+    let preview = try fixture.client.preview(text: "Describe the weather")
+    let reply = try await fixture.client.complete(preview, onText: chunks.append)
+    #expect(reply.text == "雨 💧")
+    #expect(chunks.text == reply.text)
+    #expect(await model.calls == 1)
+    #expect(await model.preparations == 0)
+    #expect(try await fixture.client.verifyLocal() == ready)
+    fixture.server.stop()
+    try other.start()
+    other.stop()
+}
+
+@Test func disconnectStopsInferenceAndPreventsIdleExitDuringUse() async throws {
+    let model = Model(pause: true)
+    let fixture = try Fixture(model)
+    defer { fixture.close() }
+    let request = Task { try await fixture.client.complete(fixture.client.preview(text: "Wait")) }
+    defer { request.cancel() }
+    try await signal(model.started)
+    #expect(!fixture.server.stopIfIdle(for: 0))
+    request.cancel()
+    await #expect(throws: CancellationError.self) { try await request.value }
+    try await signal(model.finished)
+}
+
+@Test func untrustedEndpointReceivesNoPrompt() async throws {
+    let model = Model()
+    let fixture = try Fixture(model)
+    defer { fixture.close() }
+    let untrusted = LocalEndpoint(path: fixture.endpoint.path, accepts: LocalHost.isSignedPeer)
+    let client = AgentClient(local: LocalConnection(endpoint: untrusted))
+    await #expect(throws: AgentError.vaporUnavailable) { try await client.complete(client.preview(text: "Private")) }
+    #expect(await model.calls == 0)
+}
+
+@Test func noModelInstallOverTheSocket() async throws {
+    let available = LocalAgentStatus(modelID: "small", displayName: "Test", bytes: 123, state: .available)
+    let model = Model(state: available)
+    let fixture = try Fixture(model)
+    defer { fixture.close() }
+    #expect(try await fixture.client.localStatus() == available)
+    await #expect(throws: AgentError.setupRequired) { try await fixture.client.prepare() }
+    await #expect(throws: AgentError.setupRequired) { try await fixture.client.complete(fixture.client.preview(text: "A")) }
+    #expect(await model.calls == 0)
+    #expect(await model.preparations == 0)
+    try await AgentClient(local: model).prepare()
+    #expect(await model.preparations == 1)
+}
+
+private let sample = Data(#"""
+{"messages":[{"role":"user","content":"Move the title"}],"tools":[{"type":"function","function":{"name":"move","description":"Set the title position","parameters":{"type":"object","properties":{"x":{"type":"integer","minimum":1,"maximum":20},"id":{"type":["number","string"]},"values":{"type":"array","items":{"type":"boolean"}}},"required":["x"],"additionalProperties":false}}}]}
+"""#.utf8)
+
+@Test func structuredTextCrossesTheSocketWithoutLosingTheSchema() async throws {
+    let model = Model(#"{"text":"","tool_calls":[{"name":"move","arguments":{"x":2}}]}"#)
+    let fixture = try Fixture(model)
+    defer { fixture.close() }
+    let native = try fixture.client.preview(sample)
+    let text = try fixture.client.preview(sample, using: .local, localToolFormat: .structuredText)
+    #expect(native.id != text.id)
+    #expect(native.text == text.text)
+    #expect(native.request.prompt.nativeSystem != nil)
+    let reply = try await fixture.client.complete(text)
+    #expect(reply.toolCalls.first?.name == "move")
+    let prompt = try #require(await model.lastPrompt)
+    #expect(prompt.nativeSystem == nil)
+    #expect(prompt.system == native.request.prompt.system)
+    #expect(prompt.user == native.request.prompt.user)
+    #expect(throws: AgentError.invalidResponse) {
+        try text.validateResponse(#"{"text":"","tool_calls":[{"name":"move","arguments":{"x":0}}]}"#)
+    }
+    #expect(throws: AgentError.invalidRequest) {
+        try LocalAgentPrompt(
+            system: prompt.system, user: #"{"messages":[],"tools":[]}"#,
+            maxTokens: 64, localToolFormat: .structuredText
+        ).validate()
+    }
+    #expect(throws: AgentError.invalidRequest) {
+        try fixture.client.preview(sample, using: .codex, localToolFormat: .structuredText)
+    }
+}
+
+@Test func acceptOnlyCompleteValidatedProposals() async throws {
+    let model = Model(#"{"text":"Review this edit","tool_calls":[{"name":"move","arguments":{"x":2,"id":"abc","values":[true]}}]}"#)
+    let client = AgentClient(local: model)
+    let chunks = Deltas()
+    let reply = try await client.complete(client.preview(sample), onText: chunks.append)
+    #expect(reply.text == "Review this edit")
+    #expect(chunks.text == reply.text)
+    let proposal = try #require(reply.toolCalls.first)
+    struct Position: Decodable { let x: Int }
+    #expect(try proposal.decode(Position.self).x == 2)
+    #expect(proposal.name == "move")
+
+    for bad in [
+        #"{"name":"move","arguments":{"x":0}}"#,
+        #"{"name":"move","arguments":{"x":true}}"#,
+        #"{"name":"move","arguments":{"x":2.2}}"#,
+        #"{"name":"move","arguments":{"x":1,"x":3}}"#,
+        #"{"name":"move","arguments":{"x":1,"values":[1]}}"#,
+        #"{"name":"move","arguments":{"x":1,"file":"x"}}"#,
+        #"{"name":"delete","arguments":{}}"#,
+        #"{"name":"move","arguments":{}}"#,
+    ] {
+        let response = #"{"text":"No partial edits","tool_calls":[{"name":"move","arguments":{"x":3}},\#(bad)]}"#
+        let client = AgentClient(local: Model(response))
+        let chunks = Deltas()
+        await #expect(throws: AgentError.invalidResponse) {
+            try await client.complete(client.preview(sample), onText: chunks.append)
+        }
+        #expect(chunks.text.isEmpty)
+    }
+}
+
+@Test func consentBeforeProviderDiscovery() async throws {
+    let model = Model()
+    let client = AgentClient(local: model, remote: RemoteAgent(directories: []))
+    let first = try client.preview(text: "A", using: .codex)
+    for other in [try client.preview(text: "B", using: .codex), try client.preview(text: "A", using: .agy)] {
+        await #expect(throws: AgentError.consentRequired) { try await client.complete(other, consentID: first.id) }
+    }
+    await #expect(throws: AgentError.consentRequired) { try await client.complete(first) }
+    await #expect(throws: AgentError.vaporUnavailable) { try await client.complete(first, consentID: first.id) }
+    #expect(await model.calls == 0)
+}

@@ -1,6 +1,17 @@
 {
   "version": 1,
   "journeys": {
+    "use-agent-sdk": {
+      "title": "Ask about a clip in Swift",
+      "start": "A private daemon uses scripted providers.",
+      "steps": [
+        {"action":"Approve a question and its tool result.","expect":"The selected provider returns a duration."},
+        {"action":"Change the question.","expect":"The earlier approval fails."},
+        {"action":"Cancel a slow reply.","expect":"The host releases the slot."}
+      ],
+      "run":["python3","scripts/test-agent.py","--swift"],
+      "sources":["scripts/test-agent.py","swift/VaporAgentsTests/RemoteTests.swift","crates/vapor/src/command/agent.rs"]
+    },
     "pin-browser-session": {
       "title": "Pin a new Browser tab after another edit to the session panel",
       "start": "An enrolled session in a disposable home uses the built Vapor Browser client. A synthetic browser_open reply names a tab.",

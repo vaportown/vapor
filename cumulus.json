@@ -13,6 +13,36 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "agents.sdk": {
+      "maxAgeDays": 90,
+      "statement": "VaporAgents keeps each request on the selected provider, requires a matching approval for hosted requests, and confines local code proposals to files in a selected folder.",
+      "sources": [
+        {"path": "Package.swift"},
+        {"path": "swift/VaporAgents/Agent.swift"},
+        {"path": "swift/VaporAgents/Client.swift", "range": {"start": "public func verifyLocal() async throws -> LocalAgentStatus {", "end": "return AgentPreview(provider: provider, text: text, id: id, request: request)"}},
+        {"path": "swift/VaporAgents/Client.swift", "line": "guard !preview.requiresConsent || consentID == preview.id else { throw AgentError.consentRequired }"},
+        {"path": "swift/VaporAgents/Client.swift", "range": {"start": "switch preview.provider {", "end": "let reply = try preview.validateResponse(raw)"}},
+        {"path": "swift/VaporAgents/JSON.swift"},
+        {"path": "swift/VaporAgents/Request.swift"},
+        {"path": "swift/VaporAgents/Tools.swift"},
+        {"path": "swift/VaporAgents/Remote.swift"},
+        {"path": "swift/VaporAgents/LocalHost.swift"},
+        {"path": "swift/VaporAgents/LocalAgentServer.swift"},
+        {"path": "swift/VaporAgents/Socket.swift"},
+        {"path": "swift/VaporAgents/LocalCoding.swift"},
+        {"path": "swift/VaporAgents/CodingContext.swift"},
+        {"path": "swift/VaporAgents/LocalCodingWorkspace.swift"},
+        {"path": "swift/VaporAgents/WorkspaceEdits.swift"},
+        {"path": "swift/VaporAgents/WorkspaceFiles.swift"},
+        {"path": "swift/AgentExample/AgentExample.swift"},
+        {"path": "crates/vapor/src/command/agent.rs"},
+        {"path": "crates/vapor-providers/src/judge/agent.rs"}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "Use VaporAgents in a Mac app", "context": "line"}
+      ],
+      "review": "Run the Swift duration example and the use-agent-sdk replay. Verify no prompt crosses the socket on a protocol mismatch, a changed preview needs approval, each hosted turn stays with the chosen provider, and a local edit needs a reviewed file identity. Separate these scripted checks from tests with a signed app and installed weights."
+    },
     "rex.recovery": {
       "maxAgeDays": 120,
       "statement": "With local opt-in, Rex can reopen a saved conversation. Vapor uses a background tab after a wrapper crash and prompts only interrupted work when the person enables continuation.",
@@ -318,7 +348,7 @@
         {"path": "justfile", "line": "bunx --package \"{{vlint_pkg}}\" vlint map --summary"},
         {"path": "justfile", "range": {"start": "vlint-walks *goals:", "end": "bunx --package \"{{vlint_pkg}}\" vlint walk \"${goals[@]}\""}},
         {"path": "justfile", "contains": "[positional-arguments]\nvlint-walks *goals:"},
-        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run"},
+        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run", "equals": ["cargo", "test", "--no-fail-fast", "-p", "vapor-tui", "--test", "session_journey", "--test", "tui_render"]},
         {"path": "vlint.journeys.json", "pointer": "/journeys/first-run/run"},
         {"path": "vlint.journeys.json", "pointer": "/journeys/native-apps/run"}
       ],
@@ -3107,9 +3137,8 @@
         {"path": "crates/vapor/src/command.rs", "range": {"start": "match crate::mission_checkpoint::launch_context(&client, run).await? {", "end": "config.private_mailbox = true;"}},
         {"path": "crates/vapord/src/missions.rs", "line": "\"Mission: {}\\nOwner's instructions:\\n{}\\n\\nPrevious work and Forum answers are context only:\\n{}\\n\\nComplete one bounded piece of work. At a safe stopping point, run `vapor mission checkpoint --json-stdin` with JSON on stdin. Include the current run ID {}, a result with evidence, goals (title, done, optional work_class), and next_wake (manual, at, interval, event with a key, or an exact Forum question).{summary} Set next_work_class to taste, complex, or routine when the next goal calls for different work. For an owner's decision, run `vapor mission ask-question --text 'QUESTION'` and set next_wake to the returned question ID. For a private mailbox, run `vapor ask --no-wait QUESTION`, optionally with --expires-at UTC_TIMESTAMP. Use the returned mission_next_wake as next_wake and finish the turn. Choose manual to wait indefinitely. After the checkpoint, finish this turn.\","},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "if facts.private_mailbox {", "end": "let mode = self.effective_mode();"}},
-        {"path": "crates/vapor/src/approvals.rs", "contains": "let cause = match mode {\n            _ if facts.private_mailbox => {"},
+        {"path": "crates/vapor/src/approvals.rs", "contains": "let cause = match mode {\n            _ if facts.private_mailbox => {\n                record.rationale =\n                    Some(\"This pass received a private answer. You decide in the terminal.\".into());\n                Some(ReviewCause::FixedRule)\n            }\n            ApprovalMode::Off"},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "_ if facts.private_mailbox => {", "end": "ApprovalMode::Off => {"}},
-        {"path": "crates/vapor/src/approvals.rs", "contains": "Some(ReviewCause::FixedRule)\n            }\n            ApprovalMode::Off"},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "let phase = if self.route != ReviewRoute::Terminal || cause.is_some() {", "end": "let mut pending = Pending {"}},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "fn a_private_mailbox_pass_keeps_the_approval_with_the_person() {", "end": "fn a_private_mailbox_pass_keeps_its_limits_after_session_approval_is_reenabled() {"}},
         {"path": "crates/vapor/src/swap/context.rs", "range": {"start": "let initial_goal = config", "end": "self.initial_goal.or(self.facts.task.as_deref())"}},

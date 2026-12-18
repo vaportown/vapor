@@ -7,6 +7,7 @@ from pathlib import Path
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -59,25 +60,38 @@ class MacSmokeProfile(unittest.TestCase):
 
 
 class IntegrationScopes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Share only the immutable history. Every case still makes its own
+        # commit and actual merge, with private refs, index and working files.
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        seed = cls()
+        cls.history = seed.root = Path(temp.name)
+        seed.git("init", "-q", "-b", "main")
+        seed.git("config", "user.name", "Fixture")
+        seed.git("config", "user.email", "fixture@example.invalid")
+        seed.add("docs/note.md", "old")
+        seed.add("specs/unchanged.cfg", "stays in this directory")
+        seed.add("specs/RemovalFixture.cfg", "model")
+        seed.add("proofs/fixture.lean", "proof")
+        cls.original = seed.commit()
+        seed.git("branch", "topic")
+        seed.add("specs/GroupChainOther.cfg", "base-only")
+        seed.add("crates/vapor-vt/src/base.rs", "base-only")
+        cls.base = seed.commit("independent base")
+        seed.git("switch", "-q", "topic")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        shutil.copytree(self.history, self.root, dirs_exist_ok=True)
         self.output = self.root / ".git/scopes"
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.name", "Fixture")
-        self.git("config", "user.email", "fixture@example.invalid")
-        self.add("docs/note.md", "old")
-        self.add("specs/unchanged.cfg", "stays in this directory")
-        self.add("specs/RemovalFixture.cfg", "model")
-        self.add("proofs/fixture.lean", "proof")
-        self.commit()
-        self.original = self.git("rev-parse", "HEAD")
-        self.git("switch", "-qc", "topic")
 
     def git(self, *args):
         env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-        return subprocess.check_output(["git", *args], cwd=self.root, env=env, text=True).strip()
+        return subprocess.check_output(["git", *args], cwd=self.root, env=env, text=True, timeout=15).strip()
 
     def add(self, name, text):
         path = self.root / name
@@ -92,11 +106,8 @@ class IntegrationScopes(unittest.TestCase):
     def integrate(self):
         head = self.commit()
         self.git("switch", "-q", "main")
-        self.add("specs/GroupChainOther.cfg", "base-only")
-        self.add("crates/vapor-vt/src/base.rs", "base-only")
-        base = self.commit("independent base")
         self.git("merge", "-q", "--no-ff", "--no-edit", "topic")
-        return base, head
+        return self.base, head
 
     def scopes(self, base, head, *, event="pull_request", integration=None):
         self.output.write_text("")
@@ -275,12 +286,44 @@ class IntegrationScopes(unittest.TestCase):
         self.add("crates/vapor-store/Cargo.toml", "[package]")
         self.assertTrue({"apple_sdk", "release"} <= self.scopes(*self.integrate()))
 
+    def test_swift_agent_sources_use_the_existing_mac_job(self):
+        self.add("swift/VaporAgents/Client.swift", "agent change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "macos"})
+
+    def test_swift_agent_package_uses_the_existing_mac_job(self):
+        self.add("Package.swift", "agent package")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "macos"})
+
+    def test_swift_agent_fixture_uses_the_existing_mac_job(self):
+        self.add("scripts/test-agent.py", "agent fixture")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "macos"})
+
     def test_embedded_history_importer_qualifies_the_release_archives(self):
         self.add("scripts/backfill-prompt-history.py", "importer change")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
 
     def test_restart_guard_fixture_alone_qualifies_the_release_archives(self):
         self.add("scripts/test-daemon-restart-guard.py", "fixture change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
+    def test_mission_edit_alone_qualifies_the_release_archives(self):
+        self.add("scripts/test-mission-edit.py", "fixture change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
+    def test_runtime_suite_plan_qualifies_the_release_archives(self):
+        self.add("scripts/runtime-suites.py", "runtime suite change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
+    def test_host_health_record_alone_qualifies_the_release_archives(self):
+        self.add("scripts/test-host-health-record.py", "fixture change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
+    def test_nested_host_health_fixture_alone_qualifies_the_release_archives(self):
+        self.add("scripts/test-passive-host-health.py", "fixture change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
+    def test_automatic_mission_panel_readers_alone_qualify_the_release_archives(self):
+        self.add("scripts/test-panel-readers.py", "fixture change")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
 
     def test_selection_disclosure_fixture_alone_qualifies_the_release_archives(self):

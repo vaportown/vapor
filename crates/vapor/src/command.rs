@@ -39,6 +39,7 @@ fn personal_workspace() -> bool {
 }
 
 use crate::mission_panel;
+mod agent;
 mod conversation;
 mod work_list;
 
@@ -54,6 +55,7 @@ pub(crate) async fn active_offer(
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
+    Agent(ProviderKind),
     Trail(Vec<String>),
     Panel(Vec<String>),
     Notes(Vec<String>),
@@ -239,6 +241,12 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
+        "agent" => match (iter.next().as_deref(), iter.next().as_deref(), iter.next()) {
+            (Some(name @ ("claude" | "codex" | "agy")), Some("--stdio"), None) => {
+                Ok(Command::Agent(parse_provider(name)?))
+            }
+            _ => Err("usage: vapor agent <claude|codex|agy> --stdio".into()),
+        },
         "panel" => Ok(Command::Panel(iter.collect())),
         "notes" => Ok(Command::Notes(iter.collect())),
         "links" => Ok(Command::Links(iter.collect())),
@@ -1360,6 +1368,7 @@ USAGE:
       asks you without a judge. Under --approvals auto, Vapor can also inspect a finished
       response at an idle prompt and send a follow-up when reasonable requested work
       remains. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
+  vapor agent <claude|codex|agy> --stdio   Answer one app request on the selected provider
   vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--request-id <id> [--check-receipt]] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch --provider <claude|codex|agy> --host <host-id> --request-id <id> [--check-receipt] --prompt-stdin [--json] [--project <p>] [--cwd <dir>]
       --person-prompt marks a new prompt you wrote. Requires --host and --prompt-stdin.
@@ -1519,7 +1528,8 @@ pub async fn run_from_env() -> ExitCode {
     if !telemetry.is_trail_wait_report()
         && !matches!(
             cmd,
-            Command::Update(_)
+            Command::Agent(_)
+                | Command::Update(_)
                 | Command::Backup(_)
                 | Command::Sync(_)
                 | Command::Version
@@ -1608,6 +1618,7 @@ fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
 
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
+        Command::Agent(provider) => agent::run(provider).await,
         Command::Panel(args) => crate::panel::run(&args).await,
         Command::Notes(args) => crate::panel::library("notes", &args).await,
         Command::Links(args) => crate::panel::library("links", &args).await,
@@ -2819,10 +2830,14 @@ async fn run_provider(
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
     let input = Arc::new(std::sync::Mutex::new(InputPoll::default()));
     let settling = Arc::clone(&input);
+    let (finish, mut receipt) = mission_run
+        .map(|_| tokio::sync::oneshot::channel::<()>())
+        .unzip();
     let event_sender = spawn_session_task(&handle, async move {
         while let Some(message) = event_rx.recv().await {
             match message {
                 ToDaemon::Event(event, settled) => {
+                    wait_for_wrapper(&event, &mut receipt).await;
                     let _ = event_client.emit_event(&event).await;
                     if let Some(settled) = settled {
                         let _ = settled.send(());
@@ -3252,15 +3267,19 @@ async fn run_provider(
             let _ = poller.await;
         }
     }
-    if let Some(run) = mission_run {
+    let recorded = mission_run.map(|run| {
         crate::mission_checkpoint::wrapper_finished(
             run,
             outcome.as_ref().is_ok_and(|s| s.exit_code == 0),
-        )?;
+        )
+    });
+    if let Some(finish) = finish {
+        let _ = finish.send(());
     }
 
     // Let pending lifecycle events reach the daemon even when the runner exits with an error.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), event_sender).await;
+    recorded.transpose()?;
     Ok(outcome?.exit_code)
 }
 
@@ -3303,6 +3322,20 @@ fn names_a_session(args: &[String]) -> Option<&str> {
                 "--resume" | "-r" | "--continue" | "-c" | "--fork-session" | "--session-id"
             )
         })
+}
+
+// SessionEnded wakes Mission recovery. Let the wrapper finish publishing its
+// receipt first. A failed write or cancellation must also release the event.
+// The daemon checks the receipt itself before it settles the pass.
+async fn wait_for_wrapper(
+    event: &vapor_proto::PoolEvent,
+    receipt: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+) {
+    if matches!(event, vapor_proto::PoolEvent::SessionEnded { .. })
+        && let Some(ready) = receipt.take()
+    {
+        let _ = ready.await;
+    }
 }
 
 /// One thing a running session tells the daemon.
@@ -3929,6 +3962,49 @@ mod tests {
             args(&["--resume-later"]),
         ] {
             assert_eq!(names_a_session(&line), None, "{line:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_mission_exit_waits_for_the_wrapper_receipt() {
+        use futures_util::FutureExt;
+        use vapor_proto::{AccountId, PoolEvent, SessionId};
+        let started = PoolEvent::SessionStarted {
+            session_id: SessionId("session".into()),
+            account_id: AccountId("account".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work".into(),
+            started_at_secs: 0,
+        };
+        let ended = PoolEvent::SessionEnded {
+            session_id: SessionId("session".into()),
+            account_id: AccountId("account".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work".into(),
+            exit_code: 1,
+            transcript_path: None,
+            duration_secs: 1,
+        };
+        assert!(wait_for_wrapper(&ended, &mut None).now_or_never().is_some());
+        for cancelled in [false, true] {
+            let (finish, rx) = tokio::sync::oneshot::channel();
+            let mut receipt = Some(rx);
+            assert!(
+                wait_for_wrapper(&started, &mut receipt)
+                    .now_or_never()
+                    .is_some()
+            );
+            let mut exit = std::pin::pin!(wait_for_wrapper(&ended, &mut receipt));
+            assert!(
+                futures_util::poll!(&mut exit).is_pending(),
+                "exit raced the receipt"
+            );
+            if cancelled {
+                drop(finish);
+            } else {
+                finish.send(()).unwrap();
+            }
+            assert!(futures_util::poll!(&mut exit).is_ready());
         }
     }
 

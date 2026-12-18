@@ -30,6 +30,9 @@ use vapor_proto::{
     LeaseToken, ModelTier, ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
 };
 
+#[path = "lean_oracle/meter.rs"]
+mod meter;
+
 struct OracleClient {
     _child: Child,
     stdin: BufWriter<ChildStdin>,
@@ -164,7 +167,7 @@ fn format_upsert_cmd(acc: &AccountRecord) -> String {
     let observed = acc.usage.as_ref().map_or(0, |u| u.observed_at_secs);
     let five = acc.usage.as_ref().and_then(|u| u.five_hour.as_ref());
     let week = acc.usage.as_ref().and_then(|u| u.weekly.as_ref());
-    format!(
+    let mut cmd = format!(
         "UPSERT\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         acc.id.0,
         encode_provider(acc.provider),
@@ -174,7 +177,23 @@ fn format_upsert_cmd(acc: &AccountRecord) -> String {
         observed,
         encode_window(five),
         encode_window(week),
-    )
+    );
+    if let Some(usage) = &acc.usage
+        && !usage.groups.is_empty()
+    {
+        use std::fmt::Write as _;
+        write!(cmd, "\t{}", usage.groups.len()).unwrap();
+        for group in &usage.groups {
+            write!(
+                cmd,
+                "\t{}\t{}",
+                encode_window(group.five_hour.as_ref()),
+                encode_window(group.weekly.as_ref())
+            )
+            .unwrap();
+        }
+    }
+    cmd
 }
 
 fn format_acquire_cmd(now_secs: u64, req: &AcquireLeaseRequest, policy: &RoutingPolicy) -> String {
@@ -249,6 +268,7 @@ fn check_lease_state(
 struct LedgerComparison<'a> {
     ledger: PoolLedger,
     oracle: &'a mut OracleClient,
+    meter_checks: usize,
 }
 
 impl<'a> LedgerComparison<'a> {
@@ -257,6 +277,7 @@ impl<'a> LedgerComparison<'a> {
         let mut pair = Self {
             ledger: PoolLedger::new(),
             oracle,
+            meter_checks: 0,
         };
         pair.check_state()?;
         Ok(pair)
@@ -281,6 +302,7 @@ impl<'a> LedgerComparison<'a> {
                 stored.active_sessions, stored.active_frontier_sessions
             )
         );
+        meter::compare(self.oracle, stored, &mut self.meter_checks)?;
         self.check_state()
     }
 
@@ -428,6 +450,13 @@ fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
             0u64..=1_500_000u64,
             prop::option::of(window_strategy()),
             prop::option::of(window_strategy()),
+            prop::collection::vec(
+                (
+                    prop::option::of(window_strategy()),
+                    prop::option::of(window_strategy()),
+                ),
+                0..=4,
+            ),
         )),
     )
         .prop_map(
@@ -439,13 +468,19 @@ fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
                         reason: "operator hold".to_string(),
                     }
                 };
-                let usage = usage_opt.map(|(observed_at_secs, five_hour, weekly)| UsageSnapshot {
-                    observed_at_secs,
-                    five_hour,
-                    weekly,
-                    groups: Vec::new(),
-                    earned_reset_available: false,
-                });
+                let usage =
+                    usage_opt.map(
+                        |(observed_at_secs, five_hour, weekly, groups)| UsageSnapshot {
+                            observed_at_secs,
+                            five_hour,
+                            weekly,
+                            groups: groups
+                                .into_iter()
+                                .map(|(five, week)| meter::group(five, week))
+                                .collect(),
+                            earned_reset_available: false,
+                        },
+                    );
                 AccountRecord {
                     facets: Default::default(),
                     id: AccountId(id.clone()),

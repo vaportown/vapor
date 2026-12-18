@@ -1,0 +1,211 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""Run the app protocol against a private daemon and three scripted clients."""
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import runpy
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+HOST = runpy.run_path(str(Path(__file__).with_name("test-session-approval.py")))
+
+CLIENT = r'''
+import json, os, pathlib, sys, time
+
+home = pathlib.Path(os.environ["HOME"])
+provider = pathlib.Path(__file__).name
+args = sys.argv[1:]
+assert "private message" not in " ".join(args)
+assert pathlib.Path.cwd().name == "work"
+assert not any(pathlib.Path.cwd().iterdir())
+assert not any(key in os.environ for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"))
+prompt = sys.stdin.read()
+assert "private message" in prompt
+assert not os.isatty(0)
+if provider == "claude":
+    assert "--tools" in args and args[args.index("--tools") + 1] == ""
+    assert "--strict-mcp-config" in args
+    assert "--no-session-persistence" in args
+elif provider == "codex":
+    assert args[0] == "exec" and "--ephemeral" in args and "read-only" in args
+    assert "--ignore-user-config" in args and "shell_tool" in args
+    assert "mcp_servers={}" in args and 'web_search="disabled"' in args
+else:
+    assert "--sandbox" in args and "--no-server" in args
+    assert json.loads(prompt)["event"] == "user"
+    assert "command(*)" in json.loads(args[args.index("--settings")+1])["permissions"]["deny"]
+with (home / "calls").open("a") as output:
+    print(provider, file=output)
+answer = provider
+if "about a clip" in prompt:
+    if "SAMPLE_RESULT_9" in prompt:
+        answer = json.dumps(dict(text=provider + " received 9", tool_calls=[]))
+    else:
+        answer = json.dumps(dict(text="", tool_calls=[dict(name="duration", arguments={})]))
+if "interrupt" in prompt:
+    (home / "pid").write_text(str(os.getpid()))
+    time.sleep(20)
+elif "malformed" in prompt:
+    print('{"type":"result","is_error":true,"result":"bad input"}')
+elif provider == "claude":
+    print(json.dumps(dict(type="result", subtype="success", num_turns=1, is_error=False, result=answer)))
+elif provider == "codex":
+    print(json.dumps(dict(type="item.completed",item=dict(type="agent_message",text=answer))))
+    print('{"type":"turn.completed"}')
+else:
+    print(json.dumps(dict(event="result",result=dict(status="SUCCESS",num_turns=1,response=answer))))
+'''
+
+
+def read(stream):
+    deadline = time.monotonic() + 8
+
+    def take(size):
+        data = bytearray()
+        while len(data) < size:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0 and select.select([stream], [], [], remaining)[0], "app reply timed out"
+            part = os.read(stream.fileno(), size - len(data))
+            assert part, "app reply ended early"
+            data.extend(part)
+        return data
+
+    size, = struct.unpack(">I", take(4))
+    assert 0 < size <= 800 * 1024
+    return json.loads(take(size))
+
+
+def send(stream, user):
+    prompt = dict(system="Name the provider", user="private message " + user, maxTokens=32, temperature=0.2)
+    data = json.dumps(dict(version=1, prompt=prompt)).encode()
+    stream.write(struct.pack(">I", len(data)) + data)
+    stream.flush()
+
+
+def check_guide(home):
+    # Compiling the declarations alone misses Swift 6 isolation errors at
+    # the call site. Emit intermediate code and never run the guide.
+    snippets = []
+    for name in ("agents-swift.md", "agent-api.md"):
+        text = (Path(__file__).resolve().parents[1] / "docs" / name).read_text()
+        snippets.extend(
+            block for block in re.findall(r"```swift\n(.*?)\n```", text, re.S) if "import VaporAgents" in block
+        )
+    assert len(snippets) >= 4, "Missing Swift guide examples"
+    source = home / "Guide.swift"
+    source.write_text("\n\n".join(snippets) + """
+
+@main
+private struct ExampleApp {
+    static func main() async throws {
+        let client = AgentClient()
+        _ = try await title("Sample", client: client) { _, _ in false }
+    }
+}
+""")
+    output = Path(options.scratch_path or ".build") / "debug"
+    subprocess.run(
+        ["xcrun", "swiftc", "-swift-version", "6", "-target", f"{platform.machine()}-apple-macosx14.0",
+         "-parse-as-library", "-emit-sil",
+         "-I", output, "-I", output / "Modules", "-o", os.devnull, source],
+        timeout=60, check=True,
+    )
+
+
+def replay(vapor, home, env, account, _frame, request, _running, _person):
+    assert env["VAPOR_DAEMON_URL"] == "unix://" + str(home / "host.sock")
+
+    @contextlib.contextmanager
+    def start(name, **changes):
+        child = subprocess.Popen([vapor, "agent", name, "--stdio"], cwd=home,
+                                 env=dict(env, **changes), stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            yield child
+            child.stdin.close()
+            assert child.wait(timeout=5) == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=3)
+            child.stdout.close()
+            child.stdin.close()
+        assert not request("/v1/snapshot")[1]["leases"]
+
+    for name in ["claude", "codex", "agy"]:
+        shim = home / "bin" / name
+        shim.write_text("#!" + sys.executable + "\n" + CLIENT)
+        shim.chmod(0o700)
+        provider = "antigravity" if name == "agy" else name
+        fixture = dict(account, id=f"{provider}:fixture", provider=provider)
+        assert request("/v1/accounts", fixture)[0] // 100 == 2
+
+    with start("codex", VAPOR_SESSION_ID="session") as child:
+        assert read(child.stdout)["ready"] is False
+    with start("claude") as child:
+        assert read(child.stdout)["ready"] is True
+    assert not (home / "calls").exists()
+    for name in ["claude", "codex", "agy"]:
+        with start(name) as child:
+            hello = read(child.stdout)
+            assert hello["version"] == 1 and hello["provider"] == name and hello["ready"], hello
+            send(child.stdin, "run")
+            reply = read(child.stdout)
+            assert reply == {"text": name}, (name, reply)
+    with start("claude") as child:
+        assert read(child.stdout)["ready"]
+        send(child.stdin, "malformed")
+        assert read(child.stdout) == {"issue": "invalidResponse"}
+    with start("codex") as child:
+        assert read(child.stdout)["ready"]
+        send(child.stdin, "interrupt")
+        HOST["wait_for"]((home / "pid").is_file, "provider did not start", seconds=5)
+    try:
+        os.kill(int((home / "pid").read_text()), 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError("cancelled provider is running")
+    assert (home / "calls").read_text().splitlines() == ["claude", "codex", "agy", "claude", "codex"]
+    print("One call per approved request. Readiness, malformed replies, cancellation, and release passed.")
+    if options.swift:
+        # The test adapter supplies a disposable home and socket to the built
+        # command. No app API accepts a home directory or endpoint override.
+        adapter = home / "bin" / "vapor"
+        adapter.write_text(
+            f"#!{sys.executable}\nimport os, sys\n"
+            f"os.execve({str(vapor)!r}, sys.argv, {env!r})\n"
+        )
+        adapter.chmod(0o700)
+        command = ["swift", "test"]
+        if options.scratch_path:
+            command.extend(["--scratch-path", options.scratch_path])
+        if options.jobs:
+            command.extend(["-j", options.jobs])
+        subprocess.run(command, check=True, timeout=180,
+                       env=dict(os.environ, VAPOR_AGENT_TEST_BIN=str(home / "bin")))
+        check_guide(home)
+        assert (home / "calls").read_text().splitlines()[5:] == ["claude"] * 2 + ["codex"] * 2 + ["agy"] * 2
+        assert not request("/v1/snapshot")[1]["leases"]
+        print("The Swift app completed a two-turn tool call on each provider.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binaries", type=Path, default=Path("target/debug"))
+    parser.add_argument("--swift", action="store_true", help="Run Swift tests against the disposable daemon")
+    parser.add_argument("--scratch-path")
+    parser.add_argument("--jobs")
+    options = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="agent-", dir="/tmp") as folder:
+        HOST["exercise"](options.binaries.resolve(), Path(folder).resolve(), None, False, steering=replay)
