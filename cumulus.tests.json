@@ -11026,6 +11026,12 @@
       "expect": ["mission.answers"],
       "expectBroken": ["mission.answers"]
     },
+    "mission.prompt-panel": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": "\"id\": run.run.mission_id,",
+      "after": "\"id\": run.run.id,",
+      "expect": ["mission.sessions"]
+    },
     "mission.prompt-context": {
       "path": "crates/vapord/src/missions.rs",
       "before": "\"forum_answer\":question",

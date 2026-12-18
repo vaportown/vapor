@@ -4,7 +4,6 @@
 //! The compiled CLI and the production TCP router, using only a disposable home and task.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -13,11 +12,20 @@ use vapor_proto::{AccountId, AdoptSessionRequest, HostId, ProviderKind, SessionI
 use vapord::http::serve_tcp_with_auth_and_shutdown;
 use vapord::state::DaemonState;
 
-fn main() {
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
     let mut args = std::env::args_os().skip(1);
-    let cli_path = PathBuf::from(args.next().expect("pass the compiled vapor CLI path"))
+    let cli_path = args
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let binaries = std::env::var_os("VAPOR_TERMINAL_BINARIES")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("target/debug"));
+            binaries.join(format!("vapor{}", std::env::consts::EXE_SUFFIX))
+        })
         .canonicalize()
-        .unwrap();
+        .expect("build vapor and vapor-plugin-host or pass a staged CLI");
     let helper =
         cli_path.with_file_name(format!("vapor-plugin-host{}", std::env::consts::EXE_SUFFIX));
     assert!(helper.is_file(), "the packaged network helper is required");
@@ -28,11 +36,11 @@ fn main() {
             Path::new(&home).canonicalize().unwrap(),
             std::env::current_dir().unwrap().canonicalize().unwrap()
         );
-        exercise(&cli_path);
+        exercise(&cli_path).await;
     } else {
         // Isolate daemon discovery as well as the CLI's local fallback and telemetry.
         let home = tempfile::tempdir().unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap());
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
         child.env_clear();
         for key in ["SystemRoot", "WINDIR", "PATH"] {
             if let Some(value) = std::env::var_os(key) {
@@ -50,12 +58,15 @@ fn main() {
         ] {
             child.env(key, home.path());
         }
-        let status = child
+        child
+            .kill_on_drop(true)
             .current_dir(home.path())
             .env("VAPOR_TELEMETRY_DISABLED", "1")
             .arg(cli_path)
-            .arg(home.path())
-            .status()
+            .arg(home.path());
+        let status = tokio::time::timeout(Duration::from_secs(120), child.status())
+            .await
+            .expect("terminal qualification timed out")
             .unwrap();
         assert!(status.success(), "isolated session reader fixture failed");
     }
@@ -110,7 +121,6 @@ async fn check_history_profile(cli_path: &Path) {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
 async fn exercise(cli_path: &Path) {
     check_history_profile(cli_path).await;
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
@@ -183,6 +193,7 @@ async fn exercise(cli_path: &Path) {
 }
 
 // spec[ref ui.terminal.parity]
+// spec[verify platform.launch.mvp]
 // Native PTYs catch platform input and raw-mode failures that rendering
 // to an in-memory buffer cannot detect. The parent clears the environment
 // and points profile folders at a temporary directory.

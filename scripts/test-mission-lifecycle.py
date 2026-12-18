@@ -80,6 +80,64 @@ sys.exit(subprocess.run(args, input=payload, timeout=10).returncode)
     return stage
 
 
+def check_panel(run, prompt, after_checkpoint=False):
+    """Exercise the guide as an enrolled synthetic Mission agent."""
+    import re
+
+    def cli(*args, body=None, denied=None):
+        cmd = ["vapor", *args]
+        if body is not None:
+            cmd.append("--json-stdin")
+        result = subprocess.run(cmd, timeout=6, capture_output=True,
+                                input=json.dumps(body).encode() if body is not None else b"")
+        if denied:
+            assert result.returncode and not result.stdout and denied in result.stderr, (args, result.stderr[-160:])
+            return
+        assert result.returncode == 0, (args, result.stderr[-160:])
+        return json.loads(result.stdout)
+
+    context = prompt.split("Previous work and Forum answers are context only:\n", 1)[1].splitlines()[0]
+    mission = json.loads(context)["mission_panel"]
+    assert mission == dict(host_id=(Path.home() / "panel-host").read_text(), kind="mission", id="sample")
+    assert run == os.environ["VAPOR_SESSION_ID"] and run != mission["id"]
+    if after_checkpoint:
+        cli("panel", "read", body=mission, denied=b"HTTP 403")
+        (Path.home() / "panel-closed").touch()
+        return
+
+    session = cli("panel", "read")
+    subject = {key: session[key] for key in ("host_id", "kind", "id")}
+    assert subject == dict(host_id=mission["host_id"], kind="session", id=run)
+    draft = cli("panel", "read", body=mission)
+    assert draft == dict(mission, tabs=[], revision=0)
+    cli("panel", "read", body=dict(mission, id=run), denied=b"HTTP 403")
+    page = cli("forum", "post", body=dict(subject=subject, project="sample", request_id="c" * 32,
+               title="Sample repair", body_md="**Repaired** the sample. See the saved guide."))
+    link = cli("links", "save", body=dict(subject=subject, url="https://example.org/sample",
+               title="Repair guide", format="article", markdown="## Repair"))
+    guide = subprocess.check_output(["vapor", "guide"], timeout=6, text=True)
+
+    def example(app, target):
+        tabs = [json.loads(value) for value in re.findall(r"`({[^\n`]+})`", guide) if '"app":"' + app + '"' in value]
+        tab, = tabs
+        assert tab["pinned"] is True
+        return dict(tab, target=target)
+
+    forum = example("forum", page["thread_id"])
+    reading = example("links", link["id"])
+    first = dict(draft, tabs=[forum], focus=forum["id"])
+    saved = cli("panel", "set", body=first)
+    assert saved == dict(first, revision=1)
+    cli("panel", "set", body=dict(first, id=run), denied=b"HTTP 403")
+    cli("panel", "set", body=dict(draft, tabs=[reading]), denied=b"HTTP 409")
+    fresh = cli("panel", "read", body=mission)
+    assert fresh == saved
+    updated = dict(fresh, tabs=[*fresh["tabs"], reading], focus=reading["id"])
+    assert cli("panel", "set", body=updated) == dict(updated, revision=2)
+    assert cli("panel", "read", body=mission) == dict(updated, revision=2)
+    assert cli("panel", "read") == session
+
+
 def replay(directory, spare=False, digest=False, automatic=False, grouped_prompts=None, keep=False,
            limits=False, edit=False, edit_namespace=None):
     if edit_namespace is not None:
@@ -199,6 +257,10 @@ else:
     (project/(ident+".jsonl")).write_text("".join(json.dumps(row)+chr(10) for row in rows))
     run=os.environ["VAPOR_TASK_ID"]
     if first:
+        if (home/"panel-script").is_file():
+            import runpy
+            check_panel = runpy.run_path((home/"panel-script").read_text())["check_panel"]
+            check_panel(run, args[args.index("--")+1])
         (home/"native-run").write_text(run)
     elif second:
         assert "Favor paper white" in args[args.index("--")+1], "owner answer missing from next prompt"
@@ -221,6 +283,8 @@ else:
     subprocess.run(["vapor","mission","checkpoint","--json-stdin"],text=True,input=json.dumps({
       "run_id":run,"result":"Repaired fixture with one priced response.","goals":[{"title":"Repair sample","done":True}],
       "next_wake":wake,"next_work_class":"complex" if first else None}),check=True,timeout=12)
+    if first and (home/"panel-script").is_file():
+        check_panel(run, args[args.index("--")+1], after_checkpoint=True)
 """)
         env = {
             "HOME": str(home),
@@ -233,7 +297,10 @@ else:
             env["VAPOR_KERNEL"] = "on"
         if limits:
             env["VAPOR_MISSION_LIMIT_PREVIEW"] = "1"
-        state = home / ".local/share/vapor" if keep or edit else home
+        # A Mission agent needs a real session credential to edit its own tabs.
+        # Enroll the wrapper against the disposable home's usual private store.
+        lifecycle = not (spare or digest or automatic or keep or edit)
+        state = home / ".local/share/vapor" if keep or edit or lifecycle else home
         state.mkdir(parents=True, exist_ok=True)
         daemon_args = [directory / "vapord", "--socket", sock, "--state", state / "pool.json", "--probe-interval-secs", "0"]
         if edit_namespace is not None:
@@ -291,6 +358,8 @@ else:
                     replay_spare(directory, home, env, sock, host, brief, profile)
                     return
                 brief.update(daily_microfuel=0, capacity_microfuel=400_000_000, estimate_microfuel=200_000_000)
+                (home / "panel-script").write_text(str(Path(__file__).resolve()))
+                (home / "panel-host").write_text(host)
                 created = command({"kind":"create","brief":brief}, 0, "create")
                 command({"kind":"wake"}, created["revision"], "wake")
                 command({"kind":"wake"}, created["revision"], "wake")
@@ -318,6 +387,7 @@ else:
                     return passes[0] if passes and passes[0]["actual_microfuel"] is not None else None
                 completed=eventually(settled, "terminal wrapper and complete receipts did not settle", 75)
                 assert completed["state"] == "measured" and completed["actual_microfuel"] > 0
+                assert (home / "panel-closed").is_file(), "paused pass retained access to Mission tabs"
                 assert completed["price_basis"] == "models.dev/2026-12-13/standard-text-v1", completed
                 assert completed["checkpoint"]["goals"][0]["done"]
                 assert completed["routes"][0]["requested_model"] == "claude-fable-5"
@@ -360,7 +430,7 @@ else:
                 assert waiting["pending_wake"] and waiting["active_run_id"] is None
                 # A zero refill leaves no affordable start time. Check the saved
                 # schedule after the wake instead of racing the scheduler thread.
-                with closing(sqlite3.connect((home / "vapor.db").as_uri() + "?mode=ro", uri=True)) as db:
+                with closing(sqlite3.connect((state / "vapor.db").as_uri() + "?mode=ro", uri=True)) as db:
                     eligibility = db.execute(
                         "SELECT due, affordable_at FROM mission_records WHERE host=? AND id=?",
                         (host, waiting["id"]),

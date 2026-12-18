@@ -332,8 +332,8 @@
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared the Mission supervisor and both wake paths with the store restart and replay fixtures. A replayed cursor started no second pass. A private lifecycle run kept an unrelated project out of the answer, retained a paused pass, and delivered the decision to one new pass after resume. The scheduler keeps the same supervisor body and shutdown behavior.",
-    "fingerprint": "2104030528d9ac8f72cd25245e236f7b5669ca16ef0b1fb582e608ae71b0531d"
+    "evidence": "Traced the matching project and question through the Forum cursor and wake. An unrelated project could neither read nor answer. The paused Mission stayed idle after an answer. Resuming put the exact text in one new pass. Store checks cover replay, competing answers and restart.",
+    "fingerprint": "539766323acc61a2c9a1ef292e1e856ac2e1512db2e48508d827c6b6a8654bcb"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -373,9 +373,9 @@
   },
   "mission.fuel": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor fae2294 and the v0.7.3 to v0.7.4 host projection change. The example starts at 90 and reserves 30. From a balance of 30 a cost of 42 leaves -12. At 60 per day the next 30 becomes available after 60480 seconds. With zero refill the local CLI showed waiting for fuel in list and show. Retrying the grant funded one pass. Store tests cover late receipts, caps, and grants.",
-    "fingerprint": "dae104ecb9de57f70990359af2c3632966c2c6e540c4a06eafe471f83c110e36"
+    "date": "2026-12-18",
+    "evidence": "Matched measured passes to their receipts. The zero-refill overrun had no due or affordable date. Granting the estimate minus the negative balance twice with one request ID admitted exactly one pass. The final balance equaled its reservation minus its actual cost. Checked delayed receipt convergence across reopen.",
+    "fingerprint": "e769f515674453e4673bbcb0481fac1794e7a87c5c8f9f1033e8a4d98d987c13"
   },
   "mission.history": {
     "assessment": "supported",
@@ -433,9 +433,9 @@
   },
   "mission.sessions": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Read the pinned glossary and the lifecycle fixture at 2e44e386. A harness switch preserves the session. Separate passes use separate wrappers and share the Mission brief. The store test compared the checkpoint with the stored run. The local preview did not enter either the checkpoint or the next prompt.",
-    "fingerprint": "ede4a6c911345bb258318583ee81341fe193928c916aa4b55be867ad0e0c6b22"
+    "date": "2026-12-18",
+    "evidence": "Compared the pass identity with its own session and the stable Mission ID in the live launch context. The guide’s tabs survived a conflicting edit. Replayed one active wrapper through a keep, a separate named child and two recovered replies. Trail and the journal retained the same original session.",
+    "fingerprint": "d6c84f27f9e2aab23e5b0a20fa836a4c86e7933c920202fad5869daadb25effe"
   },
   "mission.shares": {
     "assessment": "supported",
@@ -463,9 +463,9 @@
   },
   "mission.wakes": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor fae2294, mission.rs and missions.rs. In a temporary host a manual save did not launch, a zero interval failed, and 14400 scheduled the first visit four hours out. A wrong event key failed. Four signals across two release IDs while paused kept the latest distinct ID through restart. Store tests cover interval jumps and phase. The lifecycle replay forwarded the event to one later pass.",
-    "fingerprint": "74c7e2b566070ce9a069f85cd3b08545e6f892d2a23d2f9c3ba1ef1d4a379d06"
+    "date": "2026-12-18",
+    "evidence": "Checked creation intervals, skipped periods and event idempotency in the store. In the private lifecycle a pass waited for review.published, the exact event reached the next prompt and a repeated wake did not add another wrapper. An unfunded wake remained pending.",
+    "fingerprint": "9e6807bfd8d61ba3c3436c526cc4f2c4860457836bb6ca4be5296b6ac13b9139"
   },
   "notes.private": {
     "assessment": "supported",

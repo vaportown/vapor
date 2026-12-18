@@ -34,6 +34,57 @@ mod tests {
         );
     }
 
+    // spec[verify field.agent.instructed+2]
+    #[test]
+    fn guide_uses_session_authorship_and_a_separate_mission_panel() {
+        use vapor_proto::panel::{App, Kind, Panel, Publication, Subject, Tab};
+
+        let guide = guide().unwrap();
+        let mut inline = guide.split('`');
+        let subject: Subject = inline
+            .find_map(|s| serde_json::from_str(s).ok())
+            .expect("Mission subject");
+        assert_eq!(subject.kind, Kind::Mission);
+        let mut panel = Panel::initial(subject);
+        panel.tabs = guide
+            .split('`')
+            .filter_map(|s| serde_json::from_str::<Tab>(s).ok())
+            .collect();
+        assert_eq!(panel.tabs.len(), 2);
+        assert_eq!(panel.tabs[0].app, App::Forum);
+        assert_eq!(panel.tabs[0].target.as_deref(), Some("THREAD_ID"));
+        assert_eq!(panel.tabs[1].app, App::Links);
+        assert_eq!(panel.tabs[1].target.as_deref(), Some("ITEM_ID"));
+        panel.focus = Some(panel.tabs[1].id.clone());
+        assert!(panel.valid() && panel.tabs.iter().all(|tab| tab.pinned));
+
+        let sketch = guide
+            .split("```vapor-sketch\n")
+            .nth(1)
+            .unwrap()
+            .split("\n```")
+            .next()
+            .unwrap();
+        let drawing: serde_json::Value = serde_json::from_str(sketch).unwrap();
+        assert!(drawing["ariaLabel"].as_str().is_some_and(|s| !s.is_empty()));
+        let article = guide
+            .lines()
+            .find(|line| line.trim().starts_with("{\"subject\":"))
+            .unwrap();
+        let link: serde_json::Value = serde_json::from_str(article).unwrap();
+        let mut post = Publication {
+            subject: serde_json::from_value(link["subject"].clone()).unwrap(),
+            project: "garden".into(),
+            request_id: "a".repeat(32),
+            title: Some("Plan".into()),
+            thread_id: None,
+            body_md: format!("```vapor-sketch\n{sketch}\n```"),
+        };
+        assert!(post.valid());
+        post.subject = panel.subject;
+        assert!(!post.valid(), "a Mission pin cannot authorize publication");
+    }
+
     #[test]
     fn reject_truncation_invalid_utf8_and_either_size_mismatch() {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/import.z"));
