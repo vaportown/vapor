@@ -4649,7 +4649,7 @@ impl DaemonState {
         let home = home_dir.to_path_buf();
         let scan = {
             let ledger = self.inner.ledger.read().await;
-            vapor_providers::onboarding::EnrollmentScan::new(&ledger)
+            vapor_providers::onboarding::EnrollmentScan::for_host(&ledger, self.host_id().clone())
         };
         let discovered = crate::blocking::run(move || scan.discover(&home))
             .await
@@ -5253,6 +5253,17 @@ impl DaemonState {
             self.maybe_auto_switch_exclusive_slot(now).await;
         }
 
+        if !needs_seat_comparison {
+            let ledger = self.inner.ledger.read().await;
+            needs_seat_comparison = ledger.accounts().any(|row| {
+                row.provider == ProviderKind::Codex
+                    && crate::trail::local_enrollment(row, self.host_id())
+                    && vapor_providers::onboarding::rechecking_seat(
+                        &vapor_core::lease::provider_readiness(row),
+                    )
+            });
+        }
+
         if needs_seat_comparison {
             self.reconcile_local_accounts(
                 home_dir,
@@ -5552,7 +5563,7 @@ impl DaemonState {
                         // comparison must not turn success into a second claim.
                         let _ = self
                             .reconcile_local_accounts(
-                                &default_home_dir(),
+                                &self.effective_home_dir(),
                                 vapor_providers::onboarding::Reconcile::Enrolled,
                             )
                             .await;
