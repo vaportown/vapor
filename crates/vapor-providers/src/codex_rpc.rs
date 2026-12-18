@@ -406,6 +406,7 @@ fn read_usage(
     Ok(reading)
 }
 
+#[derive(Clone)]
 pub struct OnboardingLogin {
     pub email: String,
     pub plan: Option<String>,
