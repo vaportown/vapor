@@ -206,8 +206,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared swap/prompt.rs, swap/health.rs, limit_input.rs, terminal_replies.rs, and the Codex screen on 3866611b with the changes. The 196 PTY cases included a cleared editor without work and handoff redraws. Health, review, and recovery tests covered unanswered panels, retried decisions, and delayed receipts, kept unconfirmed work out of the rate, and required both clocks for the comparison. At 790ac6d2 all 197 terminal cases passed, including editor clearing and redraws. Rechecked the review retry, matching late receipt, and recovery rate tests. The new Kani witnesses only exercise the parser with a complete reply and with Return, line feed or cancel after it. The parser and Health accounting are unchanged. Reviewed the six-byte reply proof with an arbitrary consumed index and the inbox mock that paints the turn before formatting Enter. Neither changes the shipped code.",
-    "fingerprint": "b618222573d291fc2794b5dba354eb183e05af95b034b93c6a6775ee44513c2c"
+    "evidence": "crates/vapor-vt/src/codex_screen.rs on fix/codex-limit-after-tool-summary (based on c9c186817): limit_notice_above skips four-space-indented collapsed command summary rows directly under a Codex usage-limit refusal without altering history_bottom, waiting_above, quota_meter, or health counters; all health.recovery passages remain accurate. Verified with cargo test -p vapor-vt (196 unit tests plus proptest and integration suites), cargo clippy -p vapor-vt --all-targets -- -D warnings, cargo fmt --all -- --check, verify-repo.sh, and vapor-spec ci-check.sh.",
+    "fingerprint": "492b5a4b422c5edb9d7621add37204a8f9923c729e016ccf63d1bbb02f8f6290"
   },
   "health.screen-labels": {
     "assessment": "supported",

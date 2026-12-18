@@ -869,19 +869,57 @@ pub(crate) fn queued_question(lines: &[String]) -> bool {
         && editor(lines).is_some_and(|e| waiting_above(lines, e.row))
 }
 
+/// `    ▸ Ran …` or `    ▸ N tool calls · Ran …`: Codex appends a collapsed command summary
+/// indented four spaces when an in-flight command completes after the usage-limit refusal.
+fn completed_command_summary(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("    ▸ ") else {
+        return false;
+    };
+    let rest = rest.trim_end();
+    let after_ran = if let Some(cmd) = rest.strip_prefix("Ran ") {
+        Some(cmd)
+    } else if let Some((count, tail)) = rest.split_once(" tool calls ") {
+        let valid_count = !count.is_empty()
+            && !count.starts_with('0')
+            && count != "1"
+            && count.bytes().all(|b| b.is_ascii_digit());
+        valid_count
+            .then_some(tail)
+            .and_then(|t| {
+                t.chars()
+                    .next()
+                    .filter(|c| is_hint_separator(*c))
+                    .map(|c| &t[c.len_utf8()..])
+            })
+            .map(str::trim_start)
+            .and_then(|t| t.strip_prefix("Ran "))
+    } else {
+        None
+    };
+    after_ran.is_some_and(|cmd| !cmd.trim().is_empty())
+}
+
 /// Whether the block directly above the editor is Codex's notice that the account hit its
 /// usage limit: `■ You've hit your usage limit. …` from the first column, wrapped onto rows
-/// that also start in the first column, with only blank rows, rules, the quota meter
-/// and the client's live background-terminal strip between it and the editor.
+/// that also start in the first column, with only blank rows, rules, the quota meter,
+/// collapsed command summaries from commands that finished after the refusal, and the
+/// client's live background-terminal strip between it and the editor.
 ///
 /// That is the history fence. Codex appends to its history, so a newer message, a turn's
 /// status or a finished turn's separator would sit between an old notice and the editor,
 /// and a notice with any of them under it is conversation. Rows the client indents in
 /// history (quoted output, a message's later rows) are never the notice and never part of it.
+// spec[impl session.rotation.at-limit]
 fn limit_notice_above(lines: &[String], editor: usize) -> bool {
-    let Some(bottom) = history_bottom(lines, editor) else {
+    let Some(mut bottom) = history_bottom(lines, editor) else {
         return false;
     };
+    while completed_command_summary(&lines[bottom]) {
+        if bottom == 0 {
+            return false;
+        }
+        bottom -= 1;
+    }
     let mut top = bottom;
     while !lines[top].starts_with("■ ") {
         let line = &lines[top];
@@ -1794,6 +1832,27 @@ mod tests {
             ] {
                 let rows = format!("{NOTICE}\n\n{status_bar}");
                 assert_eq!(above(&rows, editor), Reading::UsageLimit, "{status_bar}");
+            }
+            // In-flight commands can finish after Codex prints its usage-limit refusal and
+            // append a collapsed command summary directly under the notice.
+            for summary in [
+                "    ▸ Ran set -e; cargo test -p vapor-vt",
+                "    ▸ Ran 2 commands",
+                "    ▸ 15 tool calls · Ran set -eu; umask 077",
+                "    ▸ Ran first\n    ▸ Ran second",
+            ] {
+                let rows = format!("{NOTICE}\n{summary}");
+                assert_eq!(above(&rows, editor), Reading::UsageLimit, "{summary}");
+            }
+            // A later turn or non-summary indented row still fences off the notice.
+            for fenced in [
+                format!("{NOTICE}\n› continue\n    ▸ Ran 2 commands"),
+                format!("{NOTICE}\n• Done.\n    ▸ Ran 2 commands"),
+                format!("{NOTICE}\n  ▸ Ran 2 commands"),
+                format!("{NOTICE}\n    ▸ 1 tool calls · Ran echo hi"),
+                format!("{NOTICE}\n    ▸ Ran "),
+            ] {
+                assert_ne!(above(&fenced, editor), Reading::UsageLimit, "{fenced}");
             }
             // The history fence: anything the client drew after the notice makes it
             // conversation.
