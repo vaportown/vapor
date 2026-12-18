@@ -1041,6 +1041,15 @@ exit 8
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_antigravity_continues_after_a_dated_pro_quota_notice() {
+        agy_notice_to_codex(
+            AgyTurn::Interrupted,
+            b"go\r",
+            &samples::ANTIGRAVITY_PRO_LIMIT.replace("9:05 PM", "Nov 18 at 6:04 PM"),
+        );
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_antigravity_rotates_without_answering_the_pro_quota_picker() {
         agy_notice_to_codex(
             AgyTurn::Interrupted,
@@ -8919,6 +8928,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
         real_pty_antigravity_quota_hands_the_visible_work_to_codex,
         real_pty_antigravity_pro_quota_continues_once_on_codex,
+        real_pty_antigravity_continues_after_a_dated_pro_quota_notice,
         real_pty_antigravity_rotates_without_answering_the_pro_quota_picker,
         real_pty_antigravity_pro_quota_leaves_menu_navigation_with_the_original,
         real_pty_antigravity_pro_quota_keeps_a_command_sent_during_the_notice,
