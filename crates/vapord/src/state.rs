@@ -6128,10 +6128,20 @@ impl DaemonState {
 
     /// Renews a live, non-expired lease until `now + ttl_secs`.
     pub async fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> io::Result<bool> {
-        let now = Self::now_secs();
+        self.renew_lease_with_clock(token, ttl_secs, Self::now_secs)
+            .await
+    }
+
+    async fn renew_lease_with_clock(
+        &self,
+        token: LeaseToken,
+        ttl_secs: u64,
+        clock: impl FnOnce() -> u64,
+    ) -> io::Result<bool> {
         let renewed = {
             let mut ledger = self.inner.ledger.write().await;
-            let renewed = ledger.renew(token, now, ttl_secs);
+            // A switch ahead of us can already have seen this lease expire.
+            let renewed = ledger.renew(token, clock(), ttl_secs);
             if renewed && let Some(lease) = ledger.get_lease(token) {
                 self.local_leases().renewed(lease);
             }
@@ -6822,6 +6832,26 @@ mod tests {
             acquired_at_secs: now,
             expires_at_secs: now + 60,
         }
+    }
+
+    #[tokio::test]
+    async fn a_queued_renewal_cannot_revive_a_lease_that_expired_while_waiting() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let account = metered_mission_account(&state, "work", 40).await;
+        let lease = mission_lease(&state, &account, 40);
+        let mut ledger = state.ledger().write().await;
+        ledger.restore_leases(vec![lease.clone()], 40);
+        let now = std::cell::Cell::new(lease.expires_at_secs - 1);
+        let mut renewal =
+            std::pin::pin!(state.renew_lease_with_clock(lease.token, 60, || now.get()));
+        assert!(futures_util::poll!(&mut renewal).is_pending());
+        now.set(lease.expires_at_secs);
+        drop(ledger);
+        assert!(!renewal.await.unwrap());
+        assert_eq!(
+            state.ledger().read().await.get_lease(lease.token),
+            Some(&lease)
+        );
     }
 
     /// A daemon with one harness and one session adopted from wrapper `wrapper`.

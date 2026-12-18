@@ -1093,8 +1093,12 @@ mod tests {
             ExclusiveSlotState::Parked,
             0,
         );
-        let a = state.upsert_account(a).await.unwrap();
-        let b = state.upsert_account(b).await.unwrap();
+        // Seed the ledger once. The operations under test do the disk writes.
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger.upsert_account(a.clone());
+            ledger.upsert_account(b.clone());
+        }
         (state, a.id, b.id)
     }
 
@@ -1347,17 +1351,19 @@ mod tests {
     ) -> (DaemonState, AccountId, AccountId, AccountRecord) {
         let (state, a, b) = switch_fixture(dir).await;
         // Adding B with --host local can miss A without a pin.
-        let mut first = state.ledger().read().await.get_account(&a).unwrap().clone();
+        let mut ledger = state.ledger().write().await;
+        let mut first = ledger.get_account(&a).unwrap().clone();
         first.host_id = None;
         first.pinned_host = None;
-        state.upsert_account(first.clone()).await.unwrap();
-        let mut second = state.ledger().read().await.get_account(&b).unwrap().clone();
+        ledger.upsert_account(first.clone());
+        let mut second = ledger.get_account(&b).unwrap().clone();
         second.host_id = None;
         second.pinned_host = Some(HostId("local".into()));
         let mut meta = slot_meta(&second);
         meta.state = ExclusiveSlotState::Active;
         meta.apply_to_record(&mut second);
-        state.upsert_account(second).await.unwrap();
+        ledger.upsert_account(second);
+        drop(ledger);
         // A previous import can also address this login without slot metadata.
         let mut legacy = first;
         legacy.id = AccountId("antigravity:local".into());
