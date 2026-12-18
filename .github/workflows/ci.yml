@@ -143,7 +143,7 @@ jobs:
           RELEASE="$RELEASE"'|scripts/(test-install-containers\.sh|check-static-binary\.sh|check-static-perf\.sh|pull-image\.sh)$'
           RELEASE="$RELEASE"'|scripts/(test-runtime-footprint\.py|test-trail\.py|runtime-suites\.py|test-(host-health-record|passive-host-health)\.py|runtime-footprint-child\.c)$'
           RELEASE="$RELEASE"'|scripts/(test-field-feedback-package|eval-field-retrieval)\.py$'
-          RELEASE="$RELEASE"'|scripts/test-(daemon-restart-guard|prompt-history-package|chapter-reader|mission-lifecycle|mission-keep|mission-edit|turn-system-mission|selection-disclosure|session-approval)\.py$'
+          RELEASE="$RELEASE"'|scripts/test-(daemon-restart-guard|prompt-history-package|chapter-reader|mission-lifecycle|mission-keep|mission-edit|turn-system-mission|panel-readers|selection-disclosure|session-approval)\.py$'
           RELEASE="$RELEASE"'|\.github/workflows/(ci|release|release-build)\.yml$)'
           grep -Eq "$RELEASE" <<< "$DIFF" && echo "release=true" >> "$GITHUB_OUTPUT" || echo "release=false" >> "$GITHUB_OUTPUT"
 

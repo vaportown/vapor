@@ -7,6 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import unittest
@@ -16,6 +17,26 @@ runner = runpy.run_path(str(Path(__file__).with_name("runtime-suites.py")))
 
 
 class RuntimeSuites(unittest.TestCase):
+    def test_nested_archive_fixtures_match_the_release_filter(self):
+        # Follow references from the largest archive plan. The standalone
+        # limits preview runs only with --case limits, outside this plan.
+        scripts = Path(__file__).resolve().parent
+        entries = runner["plan"](Path("/fixture"), "x86_64-unknown-linux-gnu")
+        pending = [Path(cmd[1]).name for cmd, _ in entries] + ["test-release-archive.py"]
+        seen = set()
+        while pending:
+            name = pending.pop()
+            if name in seen or name == "test-mission-limits.py":
+                continue
+            seen.add(name)
+            pending.extend(re.findall(r"\b(test-[\w-]+\.py)\b", (scripts / name).read_text()))
+        workflow = (scripts.parent / ".github/workflows/ci.yml").read_text()
+        release = [line.strip() for line in workflow.splitlines() if line.strip().startswith("RELEASE=")]
+        inputs = "".join(f"scripts/{name}\n" for name in sorted(seen))
+        unmatched = subprocess.run(["bash", "-eu", "-c", "\n".join([*release, 'grep -Ev "$RELEASE"'])],
+                                   input=inputs, text=True, capture_output=True, timeout=10)
+        self.assertEqual(unmatched.returncode, 1, unmatched.stdout + unmatched.stderr)
+
     def test_plan(self):
         consumer = ["daemon-restart-guard", "install", "prompt-history-package",
                     "session-approval", "chapter-reader", "trail"]
