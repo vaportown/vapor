@@ -619,6 +619,120 @@ fn filtering_out_mission_debits_cannot_turn_a_summary_into_all_spending() {
     }
 }
 
+// spec[verify health.development.local] spec[verify health.sample.evidence]
+#[test]
+fn session_observer_retries_only_temporary_contention_before_capture() {
+    use crate::sqlite_ffi::{Fault, error_for_tests};
+    use std::cell::Cell;
+    use std::time::Duration;
+    let fixture = Fixture::new();
+    let health = fixture.health();
+    health.configure(true).unwrap();
+    let elapsed = Cell::new(Duration::ZERO);
+    let mut attempts = 0;
+    let writer = observer::open_for_session(
+        || {
+            attempts += 1;
+            if attempts < 3 {
+                return Err(error_for_tests(Fault::Busy));
+            }
+            health.writer()
+        },
+        || elapsed.get(),
+        |step| elapsed.set(elapsed.get() + step),
+    )
+    .unwrap();
+    assert_eq!(attempts, 3);
+    assert_eq!(elapsed.get(), Duration::from_millis(3));
+    assert!(
+        writer
+            .append(
+                context(),
+                &switch(SwitchOutcome::Continued, 5),
+                None,
+                "v",
+                10
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        health
+            .read(context(), "v", 11)
+            .unwrap()
+            .current
+            .switches
+            .continued,
+        1
+    );
+
+    // The successful open still belongs to one opt-in interval.
+    health.configure(false).unwrap();
+    health.configure(true).unwrap();
+    assert!(
+        !writer
+            .append(context(), &switch(SwitchOutcome::Failed, 4), None, "v", 12)
+            .unwrap()
+    );
+    let mut opening = true;
+    let revoked = observer::open_for_session(
+        || {
+            if std::mem::take(&mut opening) {
+                return Err(error_for_tests(Fault::Busy));
+            }
+            health.writer()
+        },
+        || Duration::ZERO,
+        |_| health.configure(false).unwrap(),
+    );
+    assert!(revoked.is_none());
+    assert!(
+        observer::open_for_session(|| health.writer(), || Duration::ZERO, |_| panic!("opt-out"))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_missing_or_busy_health_store_cannot_hold_a_session_open() {
+    use crate::sqlite_ffi::{Fault, error_for_tests};
+    use std::cell::Cell;
+    use std::time::Duration;
+    let elapsed = Cell::new(Duration::ZERO);
+    let result = observer::open_for_session::<()>(
+        || Err(error_for_tests(Fault::Busy)),
+        || elapsed.get(),
+        |step| {
+            assert!(step > Duration::ZERO && elapsed.get() < Duration::from_millis(15));
+            elapsed.set(elapsed.get() + step);
+        },
+    );
+    assert!(result.is_none());
+    assert_eq!(elapsed.get(), Duration::from_millis(15));
+    for fault in [
+        Fault::Io,
+        Fault::ReadOnly,
+        Fault::Locked,
+        Fault::CannotOpen,
+        Fault::Corrupt,
+    ] {
+        assert!(
+            observer::open_for_session::<()>(
+                || Err(error_for_tests(fault)),
+                || Duration::ZERO,
+                |_| panic!("non-busy error")
+            )
+            .is_none()
+        );
+    }
+    assert!(
+        observer::open_for_session::<()>(
+            || Err("database is locked".into()),
+            || Duration::ZERO,
+            |_| panic!("message alone")
+        )
+        .is_none()
+    );
+}
+
 // spec[verify health.sample.evidence]
 #[test]
 fn concurrent_starts_share_one_opt_in_without_losing_a_permit_on_last_close() {

@@ -73,6 +73,8 @@ pub mod secrets;
 pub mod service;
 pub mod unix_http;
 pub mod update;
+#[cfg(feature = "vapor-view")]
+pub mod watch;
 
 /// Runs a descriptor ownership fixture without other tests forking while it owns
 /// a socket or a lock. A child can inherit both until exec closes its descriptors.

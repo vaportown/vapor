@@ -1,6 +1,78 @@
 {
   "version": 1,
   "cases": {
+    "messaging.ready-again": {
+      "path": "crates/vapor/src/swap/inbox_recipient.rs",
+      "before": "pub(crate) fn host_hint(&self) {",
+      "after": "pub(crate) fn ignore_hint(&self) {",
+      "expect": ["messaging.fallback"],
+      "expectBroken": ["messaging.fallback"]
+    },
+    "messaging.ready-control": {
+      "path": "crates/vapor/src/swap/inbox_recipient.rs",
+      "before": "Remember the hint until the poller can check the inbox.",
+      "after": "Keep the hint until the inbox poll.",
+      "expect": []
+    },
+    "messaging.expiration": {
+      "path": "crates/vapor-proto/src/lib.rs",
+      "before": "pub const LIVE_SECS: u64 = 120;",
+      "after": "pub const LIVE_SECS: u64 = 600;",
+      "expect": ["messaging.fallback"],
+      "expectBroken": ["messaging.fallback"]
+    },
+    "messaging.expiration-control": {
+      "path": "crates/vapor-proto/src/lib.rs",
+      "before": "One delivery window, including time spent waiting for a free editor.",
+      "after": "One delivery window.",
+      "expect": []
+    },
+    "messaging.expiration-guide": {
+      "kind": "document",
+      "path": "docs/session-messaging-and-pr-shepherd.md",
+      "before": "The two minutes start when the host queues the message",
+      "after": "The two minutes start when the wrapper types the message",
+      "expect": ["messaging.fallback"]
+    },
+    "messaging.reset-waiter": {
+      "path": "crates/vapord/src/landing.rs",
+      "before": ".find(|reader| reader.current_record() == Some(record_id))",
+      "after": ".next()",
+      "expect": ["messaging.reset"],
+      "expectBroken": ["messaging.reset"]
+    },
+    "messaging.reset-waiter-owner": {
+      "path": "crates/vapord/src/landing.rs",
+      "before": "Arc::ptr_eq(reader, &notice.recipient)",
+      "after": "true",
+      "expect": ["messaging.reset"]
+    },
+    "messaging.reset-waiter-control": {
+      "path": "crates/vapord/src/landing.rs",
+      "before": "struct WaitSignal(tokio::sync::watch::Sender<u64>);",
+      "after": "struct WaitSignal(tokio::sync::watch::Sender<u32>);",
+      "expect": []
+    },
+    "messaging.reset-register": {
+      "path": "crates/vapor-store/src/landings.rs",
+      "before": "WHERE excluded.muted = 0",
+      "after": "WHERE 1",
+      "expect": ["land.forges", "messaging.reset"],
+      "expectBroken": []
+    },
+    "messaging.reset-unsupported": {
+      "path": "crates/vapor/src/client.rs",
+      "before": "404 | 405 => Ok(InboxReset::Unsupported),",
+      "after": "404 | 405 => Ok(InboxReset::Cleared),",
+      "expect": ["messaging.reset"],
+      "expectBroken": ["messaging.reset"]
+    },
+    "messaging.reset-control": {
+      "path": "crates/vapor/src/client.rs",
+      "before": "fn reset_session_inbox_distinguishes_an_older_host_from_a_cleared_queue()",
+      "after": "fn reset_session_inbox_outcomes()",
+      "expect": []
+    },
     "notification.permission-refusal": {
       "path": "crates/vapor/src/notification_cli/permission.rs",
       "before": "Some(\"reject_once\") => Ok(6),",
@@ -105,6 +177,40 @@
       "before": "pub struct TerminalAnswers {",
       "after": "pub struct WrittenAnswers {",
       "expect": []
+    },
+    "health.recovery-new-conversation": {
+      "path": "crates/vapor/src/swap/context.rs",
+      "before": "self.initial_goal = None;",
+      "after": "self.initial_goal = self.initial_goal;",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-goal-control": {
+      "path": "crates/vapor/src/swap/context.rs",
+      "before": "The launch goal belongs to the first conversation, even if the",
+      "after": "The first conversation keeps its goal, even if the",
+      "expect": []
+    },
+    "health.recovery-goal-manual": {
+      "kind": "document",
+      "path": "docs/health.md",
+      "before": "retires the goal and pending decisions",
+      "after": "keeps the goal and pending decisions",
+      "expect": ["health.recovery"]
+    },
+    "health.recovery-retry-sibling": {
+      "path": "crates/vapor-providers/src/completed_turn/antigravity.rs",
+      "before": "primary.unchanged() && sibling_revision(&sibling).is_some_and(|after| after == before)",
+      "after": "primary.unchanged()",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-writer-gap": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "self.agy_scan_blocked || self.agy_pending_full.borrow().is_some()",
+      "after": "false",
+      "expect": ["health.recovery"],
+      "expectBroken": []
     },
     "health.recovery-keeps-retried-attempt": {
       "path": "crates/vapor-store/src/local_health/report.rs",
@@ -316,6 +422,48 @@
       "expect": ["rotation.handoff"],
       "expectBroken": []
     },
+    "rotation.resume-form-instructions": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "self.request_records += 1;",
+      "after": "self.request_records = 1;",
+      "expect": ["health.recovery", "rotation.handoff"],
+      "expectBroken": []
+    },
+    "health.recovery-full-answer-first": {
+      "path": "crates/vapor-providers/src/completed_turn/antigravity.rs",
+      "before": "if finished(full) {",
+      "after": "if true {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-whole-current-request": {
+      "path": "crates/vapor-core/src/followup.rs",
+      "before": "left.checked_sub(text.chars().count())",
+      "after": "Some(left.saturating_sub(text.chars().count()))",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-collapsed-question": {
+      "path": "crates/vapor-vt/src/codex_screen.rs",
+      "before": "valid && !working_above(lines, editor)",
+      "after": "valid",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-weekly-meter": {
+      "path": "crates/vapor-vt/src/codex_screen.rs",
+      "before": "if weekly_meter(&lines[row]) {",
+      "after": "if false {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-keep-earlier-instructions": {
+      "path": "crates/vapor-core/src/followup.rs",
+      "before": "remaining = remaining.checked_sub(redacted.chars().count())?;",
+      "after": "remaining = remaining.saturating_sub(redacted.chars().count());",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
     "health.recovery-reserve-choices": {
       "path": "crates/vapor-core/src/followup.rs",
       "before": "remaining = remaining.checked_sub(text.chars().count())?;",
@@ -425,6 +573,41 @@
       "path": "crates/vapor/src/swap/delivery.rs",
       "before": "Err(mpsc::TryRecvError::Empty) => return CompletedTurnRead::Pending,",
       "after": "Err(mpsc::TryRecvError::Empty) => return CompletedTurnRead::NotCompleted,",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-match-shortened-answer": {
+      "path": "crates/vapor-providers/src/completed_turn/antigravity.rs",
+      "before": "!candidate.starts_with(prefix)",
+      "after": "false",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-delayed-full-reply": {
+      "path": "crates/vapor/src/swap/delivery.rs",
+      "before": "self.full == full",
+      "after": "true",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-busy-start": {
+      "path": "crates/vapor-store/src/local_health/observer.rs",
+      "before": "WriteKind::SessionOpen => Duration::from_millis(15),",
+      "after": "WriteKind::SessionOpen => Duration::ZERO,",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-silent-receipt": {
+      "path": "crates/vapor/src/swap/delivery.rs",
+      "before": "overdue && check.updates.changed(reader, active.last_change, now, pace)",
+      "after": "false",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-silent-review": {
+      "path": "crates/vapor/src/followup.rs",
+      "before": "*check_at = now;",
+      "after": "*check_at = now + self.pace.idle_recheck;",
       "expect": ["health.recovery"],
       "expectBroken": []
     },
@@ -2230,13 +2413,13 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 18.5 | 25.25 |",
+      "before": "| Linux ARM64 (musl) | 18.75 | 25.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.5",
+      "before": "\"imageMiB\": 18.75",
       "after": "\"imageMiB\": 15.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -3018,10 +3201,10 @@
     },
     "mission.effort-adapter": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "&extra,\n        )?;",
-      "after": "&[],\n        )?;",
-      "expect": ["mission.effort"],
-      "expectBroken": []
+      "before": "&self.config.cwd, model, &extra)?;",
+      "after": "&self.config.cwd, model, &[])?;",
+      "expect": ["mission.effort", "rotation.pane"],
+      "expectBroken": ["rotation.pane"]
     },
     "mission.effort-adapter-test": {
       "path": "crates/vapor/src/swap.rs",
@@ -4284,6 +4467,19 @@
       "expect": ["rotation.pane"],
       "expectBroken": []
     },
+    "rotation.signals-approval-shortcut": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "limit_turns.finish_approval(frame, &view, &router);",
+      "after": "let _ = frame;",
+      "expect": ["rotation.signals"],
+      "expectBroken": ["rotation.signals"]
+    },
+    "rotation.signals-approval-control": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "Input before this frame belongs to the request being replaced.",
+      "after": "Earlier input belongs to the previous request.",
+      "expect": []
+    },
     "rotation.signals-editor": {
       "path": "crates/vapor/src/swap/limit_input.rs",
       "before": "if submit <= previous || submit > before.generation || !editor() {",
@@ -4356,8 +4552,8 @@
     },
     "rotation.pane-directory": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "let mut spec = adapter.build_spawn_spec(\n            account,\n            &self.config.cwd,",
-      "after": "let mut spec = adapter.build_spawn_spec(\n            account,\n            \"/\",",
+      "before": "let mut spec = adapter.build_spawn_spec(account, &self.config.cwd, model, &extra)?;",
+      "after": "let mut spec = adapter.build_spawn_spec(account, \"/\", model, &extra)?;",
       "expect": ["mission.effort", "rotation.pane"],
       "expectBroken": ["rotation.pane"]
     },
@@ -4426,6 +4622,13 @@
       "before": "if status.signal().is_some() || !(1..=125).contains(&status.exit_code()) {",
       "after": "if false {",
       "expect": ["rotation.order", "rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.order-erase": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "&& active.transcript_limit_frame()",
+      "after": "&& true",
+      "expect": ["rotation.order"],
       "expectBroken": []
     },
     "rotation.order-rewrite": {
@@ -5257,7 +5460,7 @@
       "path": "crates/vapor-providers/src/interrupted.rs",
       "before": "Some(start..start.checked_add(width)?)",
       "after": "Some(start..start.checked_add(1)?)",
-      "expect": ["rotation.order"]
+      "expect": ["health.recovery", "rotation.order"]
     },
     "rotation.agy-message": {
       "path": "crates/vapor-providers/src/antigravity.rs",
@@ -5337,7 +5540,7 @@
     },
     "release.daemon-share": {
       "path": "budgets.json",
-      "before": "\"vapord_bin_mb\": {\n      \"max\": 12.25",
+      "before": "\"vapord_bin_mb\": {\n      \"max\": 12.5",
       "after": "\"vapord_bin_mb\": {\n      \"max\": 10.25",
       "expect": [
         "release.shares"
@@ -5598,8 +5801,8 @@
     },
     "continue.echo": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "== Some(vapor_vt::PromptEcho::Complete)",
-      "after": "!= Some(vapor_vt::PromptEcho::Missing)",
+      "before": "vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)\n                        == Some(vapor_vt::PromptEcho::Complete)",
+      "after": "vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)\n                        != Some(vapor_vt::PromptEcho::Missing)",
       "expect": ["session.continuation"]
     },
     "continue.tail": {
@@ -8762,7 +8965,7 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 21.75",
+      "before": "\"imageMiB\": 22.0",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8783,7 +8986,7 @@
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 30.5",
+      "before": "\"executablesMiB\": 30.75",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8811,14 +9014,14 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 18.5 | 25.25 |",
+      "before": "| Linux ARM64 (musl) | 18.75 | 25.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.5",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.75",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]
@@ -8839,7 +9042,7 @@
     },
     "release.rewrite-share": {
       "path": "docs/mission-delivery.md",
-      "before": "12.25 MiB for the daemon share",
+      "before": "12.5 MiB for the daemon share",
       "after": "4 MiB for the daemon share",
       "expect": ["release.shares"],
       "kind": "document"
@@ -11106,11 +11309,18 @@
       "expect": ["mission.private", "trail.approvals"],
       "expectBroken": []
     },
+    "mission.private-launch-goal": {
+      "path": "crates/vapor/src/swap/context.rs",
+      "before": "!config.private_mailbox && !p.trim().is_empty()",
+      "after": "!p.trim().is_empty()",
+      "expect": ["health.recovery", "mission.private"],
+      "expectBroken": []
+    },
     "mission.private-title": {
-      "path": "crates/vapor/src/swap.rs",
-      "before": "titles.take_last().filter(|_| !self.config.private_mailbox)",
-      "after": "titles.take_last()",
-      "expect": ["mission.private"],
+      "path": "crates/vapor/src/swap/context.rs",
+      "before": "title.filter(|_| !self.facts.private_mailbox)",
+      "after": "title",
+      "expect": ["health.recovery", "mission.private"],
       "expectBroken": ["mission.private"]
     },
     "mission.private-health": {

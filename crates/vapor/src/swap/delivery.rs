@@ -8,7 +8,9 @@ use super::{
     CompletedTurnRead, FailureReader, LivePty, Pace, PendingHandoff, PromptDelivery, ProviderKind,
     PtyEvent, RecoveryOutcome, ScreenView, SessionActivity, at_work, codex, codex_completed_turn,
     health::{RecoveryWatch, Switch, SwitchReceipt},
-    is_limit_state, offers_paid_usage, read_turn_tail, typed_input, unix_ms,
+    is_limit_state, offers_paid_usage, read_turn_tail,
+    stage::TranscriptRevision,
+    typed_input, unix_ms,
 };
 use std::path::Path;
 use std::sync::mpsc;
@@ -24,10 +26,107 @@ pub(super) enum Notice {
 pub(super) struct DeliveryCheck {
     watch: RecoveryWatch,
     next: Instant,
+    updates: TranscriptWatch,
     notify: Instant,
     expires: Option<Instant>,
     receipt: Option<SwitchReceipt>,
     warned: bool,
+}
+
+impl FailureReader {
+    // A negative writer scan normally lasts five seconds. A replacement
+    // can open its first log, finish and close it within that interval.
+    // Only accelerate discovery for an outstanding submission, and only
+    // until the first verified writer. Never reset the clock on a redraw.
+    pub(super) fn watch_first_writer(&mut self, submitted: bool, output: Instant, now: Instant) {
+        if !submitted || self.provider != ProviderKind::Codex || self.last_verified_codex.is_some()
+        {
+            self.waiting_for_writer = None;
+            return;
+        }
+        let started = *self.waiting_for_writer.get_or_insert(now);
+        // A spinner can confirm delivery before the log opens. Look for
+        // the writer even while the screen is busy. Reuse the same single
+        // in-flight probe and discard results from superseded frames.
+        let current_probe = self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| probe.output == output);
+        if current_probe
+            || (now.saturating_duration_since(started) < Self::WRITER_WINDOW
+                && self.probe_finished.is_none_or(|at| {
+                    now.saturating_duration_since(at) >= self.writer_retry_after(now)
+                }))
+        {
+            let _ = self.conversation_for_completed_turn(output);
+        }
+    }
+
+    const WRITER_WINDOW: Duration = Duration::from_secs(120);
+
+    pub(super) fn writer_retry_after(&self, now: Instant) -> Duration {
+        if self.last_verified_codex.is_none()
+            && let Some(started) = self.waiting_for_writer
+        {
+            let elapsed = now.saturating_duration_since(started);
+            if elapsed < Duration::from_secs(12) {
+                return Duration::from_millis(200);
+            }
+            if elapsed < Self::WRITER_WINDOW {
+                return Duration::from_secs(1);
+            }
+        }
+        Duration::from_secs(5)
+    }
+}
+
+fn sample_interval(pace: Pace) -> Duration {
+    (pace.output_quiet * 5).max(Duration::from_millis(50))
+}
+
+/// One low-cost sample per interval, even across rapid redraws. The
+/// idle reader may have seen an append before this check, and some
+/// clients finish without emitting a single new terminal byte.
+#[derive(Default)]
+pub(super) struct TranscriptWatch {
+    next: Option<Instant>,
+    revision: Option<TranscriptRevision>,
+    full: Option<TranscriptRevision>,
+}
+
+impl TranscriptWatch {
+    pub(super) fn changed(
+        &mut self,
+        reader: &mut FailureReader,
+        output: Instant,
+        now: Instant,
+        pace: Pace,
+    ) -> bool {
+        if self.next.is_some_and(|due| now < due) {
+            return false;
+        }
+        self.next = Some(now + sample_interval(pace));
+        // Use the same verified path as a completed-turn read. The last
+        // verified writer may have flushed and closed its file since the
+        // idle failure check. A metadata change only schedules a recheck.
+        let Some(revision) = reader
+            .conversation_for_completed_turn(output)
+            .and_then(|path| TranscriptRevision::read(&path).ok())
+        else {
+            return false;
+        };
+        let full = if reader.provider == ProviderKind::Antigravity {
+            TranscriptRevision::read(&revision.path().with_file_name("transcript_full.jsonl")).ok()
+        } else {
+            None
+        };
+        if self.revision.as_ref() == Some(&revision) && self.full == full {
+            return false;
+        }
+        self.revision = Some(revision);
+        self.full = full;
+        true
+    }
 }
 
 // spec[impl session.rotation.at-limit] spec[impl health.sample.evidence]
@@ -65,6 +164,7 @@ impl DeliveryCheck {
                     return Some(Box::new(Self {
                         watch,
                         next: now,
+                        updates: TranscriptWatch::default(),
                         notify,
                         expires: Some(notify + pace.idle_recheck * 4),
                         receipt: timing.await_receipt(),
@@ -170,19 +270,23 @@ impl PendingHandoff {
             check.expires = None;
         }
         // After the ordinary window a spinner alone may belong to a later
-        // turn. Keep checking the exact receipt at idle cadence, without
-        // resubmitting anything or delaying a new limit or person input.
+        // turn. Only a matching transcript can confirm delivery. Keep
+        // a full idle recheck even when no revision change was visible.
         let overdue = check.expires.is_none();
         let mut outcome = screen_outcome(active, view)
             .filter(|seen| !overdue || *seen != RecoveryOutcome::Started);
         // The client can repaint a stale copy of the draft even after
         // logging the answer. An exact receipt is sufficient to close this
         // observation. The independent editor checks still govern all input.
-        if outcome.is_none() && now >= check.next && active.output_current() {
+        if outcome.is_none()
+            && active.output_current()
+            && ((overdue && check.updates.changed(reader, active.last_change, now, pace))
+                || now >= check.next)
+        {
             let delay = if overdue {
                 pace.idle_recheck
             } else if warned {
-                pace.output_quiet * 5
+                sample_interval(pace)
             } else {
                 pace.output_quiet
             };
@@ -194,6 +298,7 @@ impl PendingHandoff {
             if let CompletedTurnRead::Found(turn) = read
                 && turn.at_ms >= unix_ms(active.started_at)
                 && !turn.assistant_response.trim().is_empty()
+                && turn.earlier_requests.is_empty()
                 && turn.user_prompt.as_deref()
                     == Some(typed_input::join_lines(&self.bundle.continuation_prompt).as_str())
             {

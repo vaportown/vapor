@@ -199,9 +199,9 @@
   },
   "health.recovery": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Compared delivery.rs and the Health manual on the branch integrating 066d32a4. The new predicate reads only the open delivery check. The terminal replays kept a cleared editor unconfirmed and accepted a late receipt without a second paste. The health tests held an unanswered panel apart from work, attributed retries to the original review, and compared 21 matching attempts per build. The fixture reports 27 attempts, 21 retries, a 21/21 problem rate, and a previous p95 of 125 ms.",
-    "fingerprint": "2727b9d42aa9862114074a394391dcc5be18eaaffd330bf3ee03b436920a3837"
+    "date": "2026-12-18",
+    "evidence": "I compared the 0.7.63 passages with the workspace version and crates tree d5065efc305b. FailureReader::watch_first_writer looks for the Codex log while a spinner is present. PendingHandoff::verify checks a late answer without a second submission. The Health and continuity tests covered a cleared draft, a late confirmation counted once, unanswered panels, missing text, and the 15 ms WriteKind::SessionOpen retry. I checked retry counts, attribution, elapsed time, and build comparisons. The 67- and 128-column replays used the same wrapper code at 939f1443.",
+    "fingerprint": "a9df69edb77316e01c3e33eb8839c9d6ed6b8fa4bbe3007d123d669ce4967541"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -259,9 +259,9 @@
   },
   "land.cancel": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Read ended and cancelled in crates/vapor/src/land_cli.rs, poll and step in crates/vapor-core/src/landing.rs, and cancel_landing and recall in crates/vapord/src/landing.rs. Confirmed the 45-second deadline check before each 500 ms poll sleep, external auto_merge handling without duplicate merge requests, persistent cancel_requested recovery across restarts, and separate GitHub merge queue semantics. Ran land_cli and daemon_api cancellation tests; all passed.",
-    "fingerprint": "626eee346d460289d2e3135390ab2651a96d57feea6d6fc62ba83ae883b67f55"
+    "date": "2026-12-17",
+    "evidence": "Traced ended and cancelled, the landing state machine, and the daemon recall in 50e28a1f. The CLI checks its 45-second deadline before the 500 ms sleep and request, so a final poll can finish later. The GitHub command disables auto-merge without removing a merge queue entry. The CLI and loopback landing tests cover a pending read, queued merge, failed recall, and recovery across restart. Muting a notice leaves the cancellation state intact.",
+    "fingerprint": "8773512c6e2772521999bbb969e0acbff3fe9a9789cc74cc5509c5300a0d7892"
   },
   "land.checks": {
     "assessment": "supported",
@@ -277,9 +277,9 @@
   },
   "land.forges": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Verified landing_join_checked in crates/vapor-store/src/landings.rs after adding landing_sessions.muted = 0 on registration/join: the (host, repo, pr) store key, all ten forge families, seven merge-capable adapters, three recall-capable adapters (GitHub, GitLab, and Azure Repos), and three watch-only adapters remain unchanged. Ran full cargo test --workspace including vapor-core, vapor-store, vapor-sim, land_cli, and vapord daemon_api landing tests; all passed.",
-    "fingerprint": "48b6ab738ca2892a27f2dca2dc5001d1290513a281e494f0f01daaf1c2ed87d1"
+    "date": "2026-12-18",
+    "evidence": "I compared both CLI tables and their JSON with the guide on 939f1443. The adapters and command output match the crates tree 80032ad6c0ea. The offline tests covered ten forges, seven merge targets, and three recall targets. I traced credential selection, discovery, CI results, log access, merge methods, and branch deletion. The registration, approval, and cancellation checks preserved the host, repository, and number as the watch key. Recovery kept the same watch and sent a new failure to the reattached wrapper.",
+    "fingerprint": "ba85375b8146b8cf45ab699a52f79bf19444d951520417aa8bb921cedcccd8d0"
   },
   "land.head": {
     "assessment": "supported",
@@ -290,8 +290,8 @@
   "land.wait": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On 027437fd with borrowed wrapper lookup, explicit session IDs still take precedence. Wrapper matches use the same update, creation and ID order. The landing guide matches the CLI exit codes and the daemon join logic. Workspace loopback tests covered both exit codes, outside-session waits, a draft, cancellation, a concurrent merge, a disconnected caller, conflicts and waiting for a new head after failed checks.",
-    "fingerprint": "f7955beaca7375e31932625fd3b799cb0028c66138c3ac7a617c796131593ad8"
+    "evidence": "Traced register_waiting_landing, wait_landing, and the CLI exits in 0e3284ec. The loopback tests covered a draft, a disconnected caller, waiting outside a session, an active merge, a failed check and new head, conflict, and cancellation. A waiter whose read crossed a reset returned exit 1 and acknowledged the failure. The fresh conversation received the notice once, either immediately or when its own waiter expired. Acknowledgment within one conversation suppressed the duplicate.",
+    "fingerprint": "94f9b8eba11ff15fd167a0f03980cc3a0a77de3ad89d2ae003bff4a86d55d267"
   },
   "land.watch": {
     "assessment": "supported",
@@ -307,9 +307,15 @@
   },
   "messaging.fallback": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "Read can_deliver, the wrapper capability, and the inbox fallback to main_turn. The messaging tests passed for side questions, free prompts, and human activity. Compared both command help texts with the agent guide.",
-    "fingerprint": "a306652c7f4555c77a5620d605cb53852bdd24d1782a1bf9438d5a2c05612a1f"
+    "date": "2026-12-17",
+    "evidence": "At e00460de, the isolated host and wrapper delivered one side question 26 ms after the editor became free. During redraws, a side question and an urgent message reached the editor in 309 and 335 ms from the send command. An occupied editor received no input. Host, client, and autopilot tests covered partial echoes, expiry, and older hosts. A fallback to the main prompt retains the original deadline. Compared both modes with the guide and CLI help.",
+    "fingerprint": "d57a2a6e655dedb0932d8677739bbe053cbbf7d8f7a2ba2e67b59fa2fff595fd"
+  },
+  "messaging.reset": {
+    "assessment": "supported",
+    "date": "2026-12-18",
+    "evidence": "A claim made before /new settled as stale on HTTP 204, 404, and 405 with 939f1443. Only 204 admitted new traffic. The wrapper reset code matches the crates tree 80032ad6c0ea. I ran 56 landing, store, and recovery tests. Registration, acknowledgment, and enqueue respected resets. Another reader received one held failure after lease expiry. A recovered wrapper received a new failure and rejected a notice published before recovery.",
+    "fingerprint": "0ae3aa86c90a6eabbb05d3bf02dbbc3a39c028a2fd105cb97d95254d5b3341a5"
   },
   "mission.admission": {
     "assessment": "supported",
@@ -349,9 +355,9 @@
   },
   "mission.effort": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "In the 0.7.44 source, mission_routing.rs exposes the effort order and bounded catalog reader within the crate. The 17 mission_routing tests passed, including Astra with persistent and max, the highest listed fallback, and native launch arguments. routing_setup_reports_requested_effort_from_the_preview and routed_pty_preserves_the_work_class_across_provider_limits passed in the workspace suite.",
-    "fingerprint": "ef7f60c1f0287c06f449b96439e04a7c1df948a5a2ae93e39a94e9e9187732d6"
+    "date": "2026-12-17",
+    "evidence": "Read codex_default_effort, the setup interview, and bind_spawn in 50e28a1f. The provider tests cover Astra preferring persistent, the highest recognized fallback, and native arguments. The setup test checks the requested effort in the preview and the empty result. The routed terminal test followed the work class across a switch. The local model binding passes the same model and extra arguments to the adapter.",
+    "fingerprint": "0e917d31ef031a2143b427d4bd7232a739a926b9218721edc44679b58226b0a6"
   },
   "mission.families": {
     "assessment": "supported",
@@ -374,8 +380,8 @@
   "mission.idle": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared the Mission manual to the observer, current prompt and delivery state after integrating 066d32a4. The regression reproduced the missing alert after a confirmed switch. The corrected check permits a saved bundle and blocks a pending receipt. Supplied-clock tests cover both thresholds, stale idle status, redraw, reset, permission, capacity wait, and resumption. The long terminal test switched an Antigravity Mission to Codex, waited for a question and draft, and exited at the empty prompt. All four terminal parser proofs passed.",
-    "fingerprint": "ab04e28a799439887e21c6ba3273e327d82ccad0dd718828d6757a71834af6e1"
+    "evidence": "Traced the empty prompt and pending receipt through the status tracker on the combined branch. The first launch time survives a switch. A saved bundle alone permits the idle warning. An unresolved delivery, an active job, a permission panel or a queued question stops the idle clock. The supplied-clock tests checked the two-hour pass, five continuous idle minutes, a checkpoint after 30 idle minutes and withdrawal after a reset. The terminal tests cover the switch from Antigravity through a question and draft in Codex.",
+    "fingerprint": "d2488618d3f5106dfdeefb253780fffd5aba491879e2eb0b262aac388b6a2f34"
   },
   "mission.keep": {
     "assessment": "supported",
@@ -392,8 +398,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "At 10165c3d the same six passages cover private delivery, with both guide phrases required. The daemon and store checks recorded at 2e44e386 cover redaction, withdrawal, expiry, forgotten text, and one eligible successor. Both private approval tests and the prewarm guard passed. The one-time permission command excludes Mission run identities.",
-    "fingerprint": "121b56b1deb1b11cd15e53f98fcea6de4c438c348976e067a764907f17e0f1ed"
+    "evidence": "Compared the guide, pass_prompt, the private wrapper claim, and approval routing in 50e28a1f. The mailbox, withdrawal, and expiry cases cover one eligible successor, a forgotten reply, an edited brief, and unrelated signals. The wrapper withholds the private goal and title and leaves approval with the person. The one-time permission command excludes Mission identities. The record and terminal tests on fc866206 covered redaction and rejection of a stale claim.",
+    "fingerprint": "d4e6151782e5203acb3d804f25a9bf8c9e639489a126c8f85ba7cd1bdf9bf96b"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -518,14 +524,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "CI 50196727235 measured the Fast runtime at 21.656258 MiB and the installation at 28.016670 MiB. Runtime and installed bytes were 22,701,416 and 29,364,336 on GNU, 24,007,744 and 31,949,184 on x86-64 musl, 19,366,232 and 26,278,832 on ARM64 musl, and 17,342,784 and 23,090,240 on Apple silicon. The two release_limits tests passed with all four guide rows and the separate Trail ceiling. Both archive modes invoke runtime-sizes.py. Hard links for the command names and a distinct plugin host passed each exact limit. One extra byte on the runtime, installation or Trail failed on every target.",
-    "fingerprint": "e7f0d2eac653b856604da2a18f3191a73f7768847e6b70124c737eaf5205af5d"
+    "evidence": "CI 50214096495 on 44ccdaf1 measured 22,818,312 runtime and 29,488,944 installed bytes on GNU. A fixture with those sizes reproduced the 11,784-byte runtime excess and passed at the 22 MiB ceiling. ARM64 musl measured 19,431,768 runtime bytes. The x86-64 musl installation limit matches 0.7.62. Both release_limits tests passed. I checked all four guide rows and the 6.25 MiB Trail limit against budgets.json at 67e7f29b and traced both archive modes to runtime-sizes.py. With hard links and a distinct plugin host, each target accepted the exact limits and rejected each one-byte excess.",
+    "fingerprint": "a7f91afeb3387ee298406a57be36d2e2740cfa069d79920abe9be1ead4cb80f2"
   },
   "release.shares": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "CI 50172711319 measured 9.383216858 MiB for the CLI and 12.094497681 MiB for the daemon. The guide matches the limits of 9.5 and 12.25 MiB. Traced the Linux release step through check-budgets.sh and runtime-sizes.py. Both shares matched the standalone sizes minus half the link savings rounded up to the byte at 0, 3, 4, and 99 bytes saved.",
-    "fingerprint": "9216d8eac51f6683e5f8b15fff46ae9c4ff7eaae2fd6f7c1cba392b5df4e857e"
+    "date": "2026-12-18",
+    "evidence": "CI run 50208455237 on 7b6f8656 reported 9.501930 MiB for the CLI, 12.253075 MiB for the daemon, and 21.755005 MiB for the runtime. I traced the Fast job through check-budgets.sh and runtime-sizes.py. Standalone sizes of 200 and 310 bytes with 90 or 91 bytes saved gave shares of 155 and 265 bytes. The guide matches budgets.json at 366fc78b.",
+    "fingerprint": "14cb18d78456b6b1afa23bae4c727eb4fa4e5c859bc8dcaaab7967ebfb595d28"
   },
   "reset.background": {
     "assessment": "supported",
@@ -560,26 +566,26 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Read both 20-message history readers, the 2 MiB Codex record filter, the original watermark and target-specific staging in codex.rs and claude.rs, the 80-line screen tail in swap.rs, and the Antigravity continuation branch. Compared README, guide, and JSON. cargo test --workspace passed the oversized record, same-client stage, non-Codex target, watermark, and saved-screen tests. bash scripts/long-tests.sh passed the short request, recap and changed-draft terminal cases.",
-    "fingerprint": "4f17f987e4cf4e02e1246329772fdb2ebc5a81052955486d97d5c8b310e2dbef"
+    "evidence": "Verified native and asynchronous forms, 24 choices, conflicting answers and delayed messages. Replayed 32768 later completions. A cancelled turn remains closed. Explicit resubmission under a new ID can proceed, even with identical text. An old tagged request cannot replace the current one. Checked the staged Codex copy and public-only Claude Code and Antigravity transfers. Fourteen completed-answer cases sent one review and one follow-up for the right request, including after a cancelled form and across a large result. The terminal journey preserved the recap with a shortened Antigravity answer followed by the native quota error, without transferring the private answer. Tested full and compact disagreement, delayed questions, mismatched sources and new user requests. A title change retained the launch condition. The large-goal test saved the answer without sending follow-up input. The steering cases covered alternating user record types and repeated messages, a request repeated after a different request, eight intervening corrections and the 19,000 character review limit. In a simulated pool of two harnesses, six of eleven clients reached a limit. All six switched once. Five kept their original editors and saw no input. Checked the merged Codex handoff path with a reference to the saved file and a wrapped model footer. The receipt still requires the original submitted text and no extra instructions. Reproduced a matched form answer on the next turn losing the first instruction. The regression covers both forms of Codex input, a later correction, adjacent duplicate entries, repeated nonadjacent requests, a new request and a missing start marker. Only records owned by the resumed exchange are required input. The prior implementation sent a second Enter after a brief menu and a delayed first echo. Verified one Enter in that case and two only for a fresh client with the genuinely delayed first echo. The same menu or a native question before the paste or Enter stopped input. Replayed a delayed echo, a cleared echo followed by the same draft, a native question and working, idle and menu redraws delivered before the retry. A second Enter required continuous evidence of the first draft. A menu before a new synchronized update or a cursor-home and erase pair withdrew both admission and the pending input. A split echo originally stranded the draft. The terminal parser test replayed the input one byte at a time. A short prefix on its own cannot authorize a retry. A complete echo or a sufficiently long matching prefix that reaches the editor edge can. A growing matching prefix reached the same result as one write. An incomplete, cleared or different prefix got no second Enter. The real terminal regression reproduced a clipped Claude echo. All six terminal checks for a delayed handoff and human menu input passed. The menu fixture sends the key on the first visible option instead of starting the timeout before spawning the client. Reproduced a complete echo followed by a shorter matching edge. The old code sent two Enters. Retested shrinking during the wait and during the final drain, with a restored draft queued behind the shrink. Both wrote once. The unchanged clipped first echo can still retry.",
+    "fingerprint": "5331139efe3dd41c07d2d50d5f35c87ecb7064857516bc7a287db202126e625f"
   },
   "rotation.opus": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Antigravity CLI 1.5.32 exposed two usage groups, both windows, and Claude Opus in agy models. The CLI reference describes a single-turn /model command. In the 0.7.44 source, three provider tests and 21 Gemini PTY cases passed, including full windows, a missing offer, redraws, a changed draft, and interrupted lookups. In an isolated CLI with a simulated provider and a temporary vapord, a 54-column refusal sent one Opus turn. A second refusal handed off once. With an unreachable local socket, client/session_approval.rs keeps the switch disabled and the CLI skipped the model lookup in the same fixture.",
-    "fingerprint": "d4f7fb6ae827ebbb56c7a13b13b95e7fad3b5fa7f240fc6570394d03dad6926a"
+    "date": "2026-12-17",
+    "evidence": "Reviewed the Opus retry after merging the replacement recheck. The client verifies both logs, including the initial absence of the full log, when the quota appears and before typing or sending Enter. A completed answer in the full log blocked replay. A newer private request waited for the preview. Ran the Gemini PTY suite with the Antigravity handoffs. The tests cover a 54-column command, both windows, missing or changed offers, exhaustion, draft and input changes, approvals, progress during lookup, a retry refused again and a clean handoff. A full-log writer with a stale native ID resolved to the current conversation. Missing or ambiguous previews never fell back to the old ID. Rechecked a full writer after closure and after replacing its inode. The late preview allowed only a recap. A replacement file at the old path did not inherit authority.",
+    "fingerprint": "e9d1cafba7610d20093fc149b1b4310d67eb2a466c6b87c71f75641f96d338ca"
   },
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Replayed the real PTY warning with a live terminal title and the changed editor handoff. Title updates trigger at most three fresh checks per replacement. Each pass rechecks the transcript, input and both terminals. A conflicting complete frame rejects the handoff even if an idle editor follows it.",
-    "fingerprint": "a7f0942a37f41ebef143fda300c16db42bec0fe17f69d4999acb92b0010dcfb7"
+    "evidence": "Traced admission and CheckOriginalBeforeStop in 50e28a1f. Both checks require a visible idle frame for a log-based refusal. The terminal regression reproduced a switch during a blank redraw before the guard. With the guard the original kept its question. The progress test cancelled admission, an unfamiliar visible layout admitted the switch, and the rotation properties passed.",
+    "fingerprint": "1fc29fb0a057767d3343846c1dfdfc6f31e107b72462d7543c24ab0be137ac44"
   },
   "rotation.pane": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Each of eight simultaneous sessions in one pool transferred its own request and previous answer once. Four resumed and four recapped. Hard refusals and pickers each recovered from one failed launch instead of announcing a 30-minute wait. A second crash kept the regular wait. Work, typed input, choices, drafts and refusals stopped a quick retry, even after a redraw. Checked working directories for all three providers and capacity arriving before and after the wait notice. Twelve edits around a failed replacement on three limit screens sent no prompt and displayed a request to check the original.",
-    "fingerprint": "5a1a71e36c7c05e210be4f3e5c3f27066cefa347e67fb79cbd1021894c79bb89"
+    "evidence": "Traced build_spawn_spec and the terminal switch in 50e28a1f. Each adapter receives the session directory. Provider and terminal tests cover the launch directory, a handoff, a repeated offer, capacity arriving while waiting, and an exhausted pool. The pool tests check output from the original while waiting. The blank redraw test kept the original pane and its question through admission.",
+    "fingerprint": "ce1721afd2d7b3399d54f0eae33a3fde3433c655ecaf8031d3ca3080b6de5d1f"
   },
   "rotation.reset": {
     "assessment": "supported",
@@ -590,8 +596,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Inspected the refusal, menu, and swap readers at 4dad61ba with the moved selection guard. All 263 vapor-vt tests, 32 Antigravity provider tests, and 16 Antigravity PTY cases passed. A matching notice and unedited menu allow one switch with zero menu bytes. A draft, navigation, a live agent, or a transcript entry alone cannot initiate the switch.",
-    "fingerprint": "c020be46114f7a9d9898925aa05825876060479e7217beab9d54dc7da8faa63b"
+    "evidence": "On the crates tree 105851456482 I traced the screen and log readers for all three clients. The PTY tests switched Codex once after a single approval key and a refusal. The redraw tests covered a queued frame, a clipped command, and a wrapped shortcut. Antigravity switched on both the individual and Google AI Pro refusals with a reset time, an error ID, and an empty editor. A log entry, a draft, or navigation in the picker could not start the switch.",
+    "fingerprint": "b6f1c4b1f0f1f5399b11bd7dfc41d19f3d2a7200a49b4dfa5c0ed1e01d88e266"
   },
   "routing.threshold": {
     "assessment": "supported",
@@ -602,8 +608,8 @@
   "session.continuation": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.48 recovery patch interruption tests verified the first 15 seconds, the 30-minute cap and the thirteenth failure in six hours. Autopilot and terminal tests covered the opt-out, a usage limit, a changed request, an unresolved question, an incomplete turn and an edit before Enter. The wrapper rechecks the failure before submitting. I compared the guide, client flags, trigger settings and retry prompt.",
-    "fingerprint": "04f02156aa15630e669f9afe7ffd066acf2b06b2b4fca734744ddf695580a13d"
+    "evidence": "In tree 0525e1fa on 7f76facb, the interrupted policy, autopilot, and client flag tests passed. The wait grows from 15 seconds to 30 minutes. The thirteenth failure in six hours and a usage limit leave the prompt alone. An edit before Enter prevents submission. The guide and trigger settings match the flag and environment opt-outs.",
+    "fingerprint": "c534bb465d6f75772424800edec42ba0e1f6c699467111eb4de8caa0b5358aa0"
   },
   "spaces.terminal": {
     "assessment": "supported",

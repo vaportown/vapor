@@ -266,6 +266,22 @@ pub enum PromptEcho {
 /// start with a prompt mark, and a paragraph break need not end the draft.
 #[must_use]
 pub fn prompt_echo(provider: ProviderKind, screen: &VtScreen, prompt: &str) -> Option<PromptEcho> {
+    prompt_progress(provider, screen, prompt).and_then(|draft| draft.echo)
+}
+
+/// A matching draft can arrive across several terminal reads. A partial
+/// prefix permits waiting for more text, never sending a key.
+pub struct PromptProgress {
+    pub visible: usize,
+    pub echo: Option<PromptEcho>,
+}
+
+#[must_use]
+pub fn prompt_progress(
+    provider: ProviderKind,
+    screen: &VtScreen,
+    prompt: &str,
+) -> Option<PromptProgress> {
     prompt_echo_inner(provider, screen, prompt, false)
 }
 
@@ -278,7 +294,7 @@ pub fn prompt_echo_while_working(
     screen: &VtScreen,
     prompt: &str,
 ) -> Option<PromptEcho> {
-    prompt_echo_inner(provider, screen, prompt, true)
+    prompt_echo_inner(provider, screen, prompt, true).and_then(|draft| draft.echo)
 }
 
 /// Whether `screen` shows an active turn in progress with an empty focused composer
@@ -333,7 +349,7 @@ fn prompt_echo_inner(
     screen: &VtScreen,
     prompt: &str,
     allow_working: bool,
-) -> Option<PromptEcho> {
+) -> Option<PromptProgress> {
     if !settled(screen) {
         return None;
     }
@@ -407,7 +423,10 @@ fn prompt_echo_inner(
         return None;
     }
     if remaining.trim_start().is_empty() {
-        return Some(PromptEcho::Complete);
+        return Some(PromptProgress {
+            visible,
+            echo: Some(PromptEcho::Complete),
+        });
     }
     // An arbitrary prefix can be a different message, even when long. For
     // clients that clip a paste, the last draft row must run to the edge.
@@ -417,7 +436,10 @@ fn prompt_echo_inner(
         .chars()
         .map(crate::rows::display_width)
         .sum();
-    (visible >= 24 && used >= width.min(screen.cols())).then_some(PromptEcho::AtEdge)
+    Some(PromptProgress {
+        visible,
+        echo: (visible >= 24 && used >= width.min(screen.cols())).then_some(PromptEcho::AtEdge),
+    })
 }
 
 /// Whether `screen` shows rows its client finished drawing for the current width. Inside a
@@ -1357,6 +1379,31 @@ mod tests {
         s.feed(format!("\x1b[2J\x1b[H{}", narrow.join("\r\n")).as_bytes());
         assert_eq!(classify_claude_code(&s), ClaudeCodeState::EmptyInputBox);
     }
+    #[test]
+    fn a_growing_prefix_can_extend_the_wait_without_authorizing_a_key() {
+        let provider = ProviderKind::ClaudeCode;
+        let mut screen = feed_screen(12, 80, crate::samples::CLAUDE_IDLE);
+        let line = "Resume the guide check";
+        screen.feed(b"\x1b[4;3H");
+        assert!(prompt_progress(provider, &screen, line).is_none());
+        for (index, byte) in line.bytes().enumerate() {
+            screen.feed_byte(byte);
+            let matched = prompt_progress(provider, &screen, line).unwrap();
+            assert_eq!(
+                matched.visible,
+                line[..=index]
+                    .split_whitespace()
+                    .map(str::len)
+                    .sum::<usize>()
+            );
+            let expected = (index + 1 == line.len()).then_some(PromptEcho::Complete);
+            assert_eq!(matched.echo, expected);
+            assert_eq!(prompt_echo(provider, &screen, line), expected);
+        }
+        screen.feed(b"!");
+        assert!(prompt_progress(provider, &screen, line).is_none());
+    }
+
     #[test]
     fn a_typed_prompt_waiting_for_enter_shows_as_a_draft() {
         use crate::samples::*;

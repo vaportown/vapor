@@ -8,17 +8,13 @@
 //! ended on an error, a usage limit, an aborted turn, an unfinished JSON line, a pending
 //! tool call, or a user message with no assistant reply yet.
 
-use std::fs;
 use std::path::Path;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vapor_proto::{ProviderKind, PublicTurn};
 
-use crate::interrupted::{
-    DEFAULT_TAIL_BYTES, antigravity_turn_failure, claude_turn_failure, codex_turn_failure,
-    read_tail, record_ms,
-};
+use crate::interrupted::{DEFAULT_TAIL_BYTES, claude_turn_failure, codex_turn_failure, record_ms};
 
 /// Read more only when a large tool result can have pushed a request or
 /// turn boundary past [`DEFAULT_TAIL_BYTES`].
@@ -34,7 +30,10 @@ pub struct CompletedTurn {
     pub id: String,
     /// When the response was recorded, in Unix milliseconds (`0` when absent).
     pub at_ms: u64,
-    /// The user prompt that started this turn, when visible in the tail.
+    /// Earlier requests and corrections within this same turn, oldest first.
+    /// They are required review input, even if prior history must be clipped.
+    pub earlier_requests: Vec<String>,
+    /// The latest request in this turn, kept separate to match the handoff.
     pub user_prompt: Option<String>,
     /// The assistant's final text response.
     pub assistant_response: String,
@@ -192,6 +191,7 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
     Some(CompletedTurn {
         id,
         at_ms,
+        earlier_requests: Vec::new(),
         user_prompt,
         assistant_response,
         recent_turns: prior_rev,
@@ -214,7 +214,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     {
         return None;
     }
-    let (status, answers, resumed_request, replayed) = crate::codex::turn_context(rollout_tail);
+    let (status, answers, mut resumed_inputs, replayed) = crate::codex::turn_context(rollout_tail);
     if status.disputed_completion {
         return None;
     }
@@ -289,6 +289,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     // `task_complete`, then find `user_prompt` and prior turns.
     let mut user_prompt: Option<String> = None;
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
+    let mut earlier_requests: Vec<String> = Vec::new();
     let mut in_current_turn = true;
     let prior = &events[idx + 1..];
     for (i, (_, row)) in prior.iter().enumerate() {
@@ -329,8 +330,24 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 if vapor_core::followup::is_question_reply(text) {
                     continue;
                 }
-                if user_prompt.is_none() && in_current_turn {
-                    user_prompt = Some(text.to_owned());
+                // An answer submitted on a later turn resumes the entire
+                // request behind that form. Count physical input records
+                // before coalescing duplicates. A later correction still
+                // belongs after the instructions that opened the form.
+                if in_current_turn || resumed_inputs > 0 {
+                    resumed_inputs = resumed_inputs.saturating_sub(1);
+                    // Steering a running turn does not supersede every earlier
+                    // condition. Only fold adjacent copies of the same input
+                    // (response_item and event_msg), never an A, B, A sequence.
+                    if user_prompt.is_none() {
+                        user_prompt = Some(text.to_owned());
+                    } else if earlier_requests
+                        .last()
+                        .or(user_prompt.as_ref())
+                        .is_some_and(|last| last != text)
+                    {
+                        earlier_requests.push(text.to_owned());
+                    }
                 } else if user_prompt.as_deref() != Some(text)
                     && prior_rev.len() < MAX_PRIOR_TURNS
                     && prior_rev
@@ -405,7 +422,11 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
             }
             _ => {}
         }
-        if !in_current_turn && user_prompt.is_some() && prior_rev.len() >= MAX_PRIOR_TURNS {
+        if !in_current_turn
+            && resumed_inputs == 0
+            && user_prompt.is_some()
+            && prior_rev.len() >= MAX_PRIOR_TURNS
+        {
             break;
         }
     }
@@ -423,22 +444,18 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
         (None, None) => String::new(),
     };
     let id = turn_id("codex", &key, complete_line);
-    if user_prompt.is_none()
-        && let Some(request) = resumed_request
-    {
-        if prior_rev
-            .last()
-            .is_some_and(|turn| turn.role == "user" && turn.text == request)
-        {
-            prior_rev.pop();
-        }
-        user_prompt = Some(request);
+    // The forward reader saw more of this exchange than the reverse
+    // scan could prove. Never review a suffix as a complete request.
+    if resumed_inputs != 0 {
+        return None;
     }
+    earlier_requests.reverse();
     prior_rev.extend(answers);
 
     Some(CompletedTurn {
         id,
         at_ms,
+        earlier_requests,
         user_prompt,
         assistant_response,
         recent_turns: prior_rev,
@@ -447,160 +464,11 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     })
 }
 
-fn agy_is_checkpoint(step: &Value) -> bool {
-    step["type"] == "CHECKPOINT" && step["source"] == "SYSTEM" && step["status"] == "DONE"
-}
-
-pub(crate) fn agy_has_tool_calls(step: &Value) -> bool {
-    for key in ["tool_calls", "function_calls"] {
-        if step[key].as_array().is_some_and(|arr| !arr.is_empty()) {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn agy_content_truncated(step: &Value) -> bool {
-    step["truncated_fields"]
-        .as_array()
-        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("content")))
-}
-
-pub(crate) fn agy_step_text(step: &Value) -> Option<&str> {
-    step["content"]
-        .as_str()
-        .or_else(|| step["text"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-fn agy_full_content_for_step(full_steps_text: &str, target_index: u64) -> Option<String> {
-    for line in full_steps_text
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-    {
-        let Ok(step) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if step["step_index"].as_u64() == Some(target_index)
-            && step["type"] == "PLANNER_RESPONSE"
-            && let Some(text) = agy_step_text(&step)
-        {
-            return Some(text.to_owned());
-        }
-    }
-    None
-}
-
-/// Extracts the latest completed assistant turn from an Antigravity `transcript.jsonl` tail.
-///
-/// When the final `PLANNER_RESPONSE` marks `"content"` in `truncated_fields` and
-/// `full_steps_text` (from sibling `transcript_full.jsonl`) is supplied, recovers the
-/// complete content for that exact `step_index`.
-#[must_use]
-pub fn antigravity_completed_turn(
-    steps_text: &str,
-    full_steps_text: Option<&str>,
-) -> Option<CompletedTurn> {
-    if antigravity_turn_failure(steps_text).is_some() {
-        return None;
-    }
-    let mut lines = steps_text
-        .lines()
-        .rev()
-        .filter(|line| !line.trim().is_empty());
-    let (final_line, final_step) = loop {
-        let line = lines.next()?;
-        let step: Value = serde_json::from_str(line).ok()?;
-        if !step.is_object() {
-            return None;
-        }
-        if agy_is_checkpoint(&step) {
-            continue;
-        }
-        break (line, step);
-    };
-    if final_step["type"] != "PLANNER_RESPONSE"
-        || final_step["source"] != "MODEL"
-        || final_step["status"] != "DONE"
-        || !final_step["error"].is_null()
-        || agy_has_tool_calls(&final_step)
-    {
-        return None;
-    }
-    let step_index = final_step["step_index"].as_u64();
-    let assistant_response = if agy_content_truncated(&final_step)
-        && let (Some(full), Some(index)) = (full_steps_text, step_index)
-        && let Some(untruncated) = agy_full_content_for_step(full, index)
-    {
-        untruncated
-    } else {
-        agy_step_text(&final_step)?.to_owned()
-    };
-
-    let at_ms = record_ms(&final_step["created_at"]).unwrap_or(0);
-    let key = match (
-        final_step["created_at"].as_str().filter(|s| !s.is_empty()),
-        step_index,
-    ) {
-        (Some(ts), Some(idx)) => format!("{ts}:{idx}"),
-        (Some(ts), None) => ts.to_owned(),
-        (None, Some(idx)) => format!("step:{idx}"),
-        (None, None) => String::new(),
-    };
-    let id = turn_id("antigravity", &key, final_line);
-
-    let mut user_prompt: Option<String> = None;
-    let mut prior_rev: Vec<PublicTurn> = Vec::new();
-    for line in lines {
-        let Ok(step) = serde_json::from_str::<Value>(line) else {
-            break;
-        };
-        let is_user = step["type"] == "USER_INPUT"
-            && matches!(step["source"].as_str(), Some("USER_EXPLICIT" | "USER"))
-            && step["status"].as_str().is_none_or(|s| s == "DONE");
-        if is_user {
-            let Some(text) = agy_step_text(&step) else {
-                continue;
-            };
-            if user_prompt.is_none() {
-                user_prompt = Some(text.to_owned());
-            } else if prior_rev.len() < MAX_PRIOR_TURNS {
-                prior_rev.push(PublicTurn {
-                    role: "user".into(),
-                    text: text.to_owned(),
-                });
-            }
-        } else if user_prompt.is_some()
-            && step["type"] == "PLANNER_RESPONSE"
-            && step["source"] == "MODEL"
-            && step["status"] == "DONE"
-            && !agy_has_tool_calls(&step)
-            && prior_rev.len() < MAX_PRIOR_TURNS
-            && let Some(text) = agy_step_text(&step)
-        {
-            prior_rev.push(PublicTurn {
-                role: "assistant".into(),
-                text: text.to_owned(),
-            });
-        }
-        if user_prompt.is_some() && prior_rev.len() >= MAX_PRIOR_TURNS {
-            break;
-        }
-    }
-    prior_rev.reverse();
-
-    Some(CompletedTurn {
-        id,
-        at_ms,
-        user_prompt,
-        assistant_response,
-        recent_turns: prior_rev,
-        has_active_background: false,
-        has_pending_question: false,
-    })
-}
+mod antigravity;
+pub use antigravity::{
+    AntigravityLimitSnapshot, antigravity_completed_turn, antigravity_retry_current,
+};
+pub(crate) use antigravity::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
 
 /// A terminal refusal can remain visible after a long result pushes the
 /// request, open questions and earlier work beyond both read windows.
@@ -699,9 +567,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
             None
         };
         let (records, from_start) = read_tail_window(path, size)?;
-        let start_known = provider == ProviderKind::Antigravity
-            || from_start
-            || tail_has_boundary(provider, &records);
+        let start_known = from_start || tail_has_boundary(provider, &records);
         if let Some(revision) = &original
             && crate::stage::TranscriptRevision::read(path)? != *revision
         {
@@ -744,6 +610,13 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
 }
 
 fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
+    if provider == ProviderKind::Antigravity {
+        return tail.lines().rev().any(|line| {
+            line.contains("USER_INPUT")
+                && serde_json::from_str::<Value>(line)
+                    .is_ok_and(|step| step["type"] == "USER_INPUT")
+        });
+    }
     if provider == ProviderKind::Claude {
         return tail.lines().rev().any(|line| {
             line.contains("user")
@@ -798,37 +671,13 @@ fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
 /// Reads the latest completed turn from a verified conversation file `path` on disk.
 #[must_use]
 pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<CompletedTurn> {
+    let parse = match provider {
+        ProviderKind::Claude => claude_completed_turn,
+        ProviderKind::Codex => codex_completed_turn,
+        ProviderKind::Antigravity => return antigravity::read(path),
+    };
     let window = read_turn_tail(provider, path).ok()?;
-    let tail = window.for_automation()?;
-    match provider {
-        ProviderKind::Claude => claude_completed_turn(tail),
-        ProviderKind::Codex => codex_completed_turn(tail),
-        ProviderKind::Antigravity => {
-            let needs_full = tail
-                .lines()
-                .rev()
-                .filter(|l| !l.trim().is_empty())
-                .find_map(|line| {
-                    let step = serde_json::from_str::<Value>(line).ok()?;
-                    if agy_is_checkpoint(&step) {
-                        None
-                    } else {
-                        Some(agy_content_truncated(&step))
-                    }
-                })
-                .unwrap_or(false);
-            let full_tail = if needs_full {
-                let sibling = path.with_file_name("transcript_full.jsonl");
-                fs::symlink_metadata(&sibling)
-                    .ok()
-                    .filter(|m| m.file_type().is_file())
-                    .and_then(|_| read_tail(&sibling, DEFAULT_TAIL_BYTES).ok())
-            } else {
-                None
-            };
-            antigravity_completed_turn(tail, full_tail.as_deref())
-        }
-    }
+    parse(window.for_automation()?)
 }
 
 #[cfg(test)]
@@ -836,6 +685,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+    use std::fs;
 
     fn lines(rows: &[Value]) -> String {
         let mut out = String::new();
@@ -1242,6 +1092,77 @@ mod tests {
             let text = context.iter().map(|t| t.text.as_str()).collect::<String>();
             for i in 0..24 {
                 assert_eq!(text.matches(&format!("Build {i}.")).count(), 1);
+            }
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn an_async_answer_preserves_the_instructions_that_opened_the_form() {
+        let start =
+            |id: &str| json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}});
+        let finish = |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Ready."}});
+        let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"choose","arguments":{"questions":[{"title":"Which target?"}]}}});
+        let user =
+            |msg: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":msg}});
+        let input = |msg: &str| json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":msg}]}});
+        let reply = format!(
+            "<send_user_message_question_reply>{}</send_user_message_question_reply>",
+            json!([{"questionItemId":json!(["request_user_input_async","choose",0]).to_string(),"question":"Which target?","answer":"Desktop"}])
+        );
+        for starts in [true, false] {
+            let mut records = vec![
+                start("old"),
+                user("Unrelated."),
+                finish("old"),
+                start("a"),
+                user("Do not publish."),
+                input("Do not publish."),
+                input("Check 1."),
+                user("Check 2."),
+                user("Check 1."),
+                user("Check both builds."),
+                ask.clone(),
+                finish("a"),
+            ];
+            if starts {
+                records.push(start("b"));
+            }
+            let mut fresh = records.clone();
+            fresh.extend([user("New task."), finish("b")]);
+            let independent = codex_completed_turn(&lines(&fresh)).unwrap();
+            assert_eq!(independent.user_prompt.as_deref(), Some("New task."));
+            assert!(independent.earlier_requests.is_empty());
+
+            records.extend([input(&reply), user(&reply)]);
+            for steer in [false, true] {
+                let mut exchange = records.clone();
+                let mut expected = vec!["Do not publish.", "Check 1.", "Check 2.", "Check 1."];
+                let latest = if steer {
+                    expected.push("Check both builds.");
+                    exchange.push(user("Report the results."));
+                    "Report the results."
+                } else {
+                    "Check both builds."
+                };
+                exchange.push(finish("b"));
+                let turn = codex_completed_turn(&lines(&exchange)).unwrap();
+                assert!(!turn.has_pending_question);
+                assert_eq!(turn.user_prompt.as_deref(), Some(latest));
+                assert_eq!(turn.earlier_requests, expected);
+                assert!(
+                    !turn
+                        .recent_turns
+                        .iter()
+                        .any(|t| expected.contains(&t.text.as_str()))
+                );
+                assert_eq!(
+                    turn.recent_turns
+                        .iter()
+                        .filter(|t| t.text.contains("Desktop"))
+                        .count(),
+                    1
+                );
             }
         }
     }
@@ -2295,31 +2216,41 @@ mod tests {
         assert_eq!(recovered.assistant_response, "Part 1 done. Continue?");
     }
 
-    #[test]
-    fn antigravity_completed_turn_recovers_truncated_content_and_skips_checkpoints() {
-        let compact = lines(&[
-            json!({"step_index":1,"created_at":"2026-12-15T10:00:00Z","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Finish steps 1 through 3."}),
-            json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Step 1 done...[truncated]","truncated_fields":["content"]}),
-            json!({"step_index":3,"created_at":"2026-12-15T10:00:11Z","type":"CHECKPOINT","source":"SYSTEM","status":"DONE"}),
-        ]);
-        let full = lines(&[
-            json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Step 1 done. Remaining: steps 2 and 3. Would you like me to continue?"}),
-        ]);
-        let turn = antigravity_completed_turn(&compact, Some(&full)).unwrap();
-        assert_eq!(
-            turn.user_prompt.as_deref(),
-            Some("Finish steps 1 through 3.")
-        );
-        assert_eq!(
-            turn.assistant_response,
-            "Step 1 done. Remaining: steps 2 and 3. Would you like me to continue?"
-        );
+    mod antigravity;
 
-        // Final step with tool_calls is still running a tool -> None.
-        let with_tools = lines(&[
-            json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Running cargo test","tool_calls":[{"name":"run_command"}]}),
-        ]);
-        assert_eq!(antigravity_completed_turn(&with_tools, None), None);
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn corrections_retain_the_current_requests_in_order_outside_the_history_limit() {
+        let start =
+            |id: &str| json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}});
+        let end = |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Build passed."}});
+        let event = |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+        let item = |text: &str| json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+        let mut rows = vec![
+            start("past"),
+            event("Old request."),
+            end("past"),
+            start("live"),
+        ];
+        let mut expected = vec![
+            "Build.".to_owned(),
+            "Do not publish.".to_owned(),
+            "Build.".to_owned(),
+        ];
+        expected.extend((0..8).map(|n| format!("Check {n}.")));
+        for (i, input) in expected.iter().enumerate() {
+            if i % 2 == 0 {
+                rows.extend([event(input), item(input)]);
+            } else {
+                rows.extend([item(input), event(input)]);
+            }
+        }
+        rows.extend([event("Also check the report."), end("live")]);
+        let turn = codex_completed_turn(&lines(&rows)).unwrap();
+        assert_eq!(turn.user_prompt.as_deref(), Some("Also check the report."));
+        assert_eq!(turn.earlier_requests, expected);
+        assert!(turn.recent_turns.iter().any(|t| t.text == "Old request."));
+        assert!(!turn.recent_turns.iter().any(|t| expected.contains(&t.text)));
     }
 
     proptest! {

@@ -44,6 +44,7 @@ use crate::rex_client::{
 };
 use crate::tasks::TaskStore;
 use vapor_store::VaporStore;
+use vapor_store::landings::{LandingReaders, LandingRow};
 
 use crate::spawn_background;
 
@@ -1171,6 +1172,25 @@ impl DaemonState {
     /// The landing supervisor's in-memory notes.
     pub(crate) fn landing_notes(&self) -> &crate::landing::LandingNotes {
         &self.inner.runtime.landing
+    }
+
+    /// A recovered session can have a new wrapper on the same record. Capture
+    /// the wrapper that owns each notice before publishing it. Lock tasks
+    /// before the store, in the same order as session recovery.
+    // spec[impl session.commands.durable+2]
+    pub(crate) fn landing_with_readers(
+        &self,
+        db: &VaporStore,
+        id: &str,
+    ) -> Result<Option<(LandingRow, LandingReaders)>, String> {
+        let tasks = self
+            .inner
+            .tasks
+            .read()
+            .map_err(|_| "task store lock poisoned")?;
+        db.landing_with_readers(id, |record| {
+            Some(tasks.by_id(record)?.session_id.as_ref()?.0.as_str())
+        })
     }
 
     /// Sets one facet of a session record and publishes the change. Returns whether
@@ -3406,6 +3426,29 @@ impl DaemonState {
         .map_err(io::Error::other)?
     }
 
+    // spec[impl session.switch.same-session]
+    // A switch can leave two live leases for one session during registration.
+    // Use the one for the client the wrapper actually registered.
+    async fn registration_route(
+        &self,
+        session: &vapor_proto::SessionId,
+        account: &AccountId,
+        now: u64,
+    ) -> Option<(ProviderKind, vapor_proto::ModelTier)> {
+        self.inner
+            .ledger
+            .read()
+            .await
+            .leases()
+            .filter(|lease| {
+                &lease.session_id == session
+                    && &lease.account_id == account
+                    && lease.expires_at_secs > now
+            })
+            .max_by_key(|lease| lease.token.0)
+            .map(|lease| (lease.provider, lease.tier))
+    }
+
     /// Attaches a live `vapor` PTY process and session to a dispatched task.
     pub async fn attach_task(
         &self,
@@ -3413,15 +3456,9 @@ impl DaemonState {
         req: AttachTaskRequest,
     ) -> io::Result<Option<TaskRecord>> {
         let now = Self::now_secs();
-        let active_tier = {
-            let ledger = self.inner.ledger.read().await;
-            ledger
-                .snapshot(now)
-                .leases
-                .into_iter()
-                .find(|l| l.session_id == req.session_id)
-                .map(|l| l.tier)
-        };
+        let route = self
+            .registration_route(&req.session_id, &req.account_id, now)
+            .await;
         let state = self.clone();
         let id = id.to_owned();
         let updated = crate::blocking::run(move || -> io::Result<Option<TaskRecord>> {
@@ -3444,7 +3481,7 @@ impl DaemonState {
             if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
             }
-            let attached = store.attach(&id, &req, Some(state.host_id()), active_tier, now);
+            let attached = store.attach_registered(&id, &req, Some(state.host_id()), route, now);
             let invalidated = attached.as_ref().is_some_and(|task| {
                 state
                     .inner
@@ -3477,15 +3514,11 @@ impl DaemonState {
     /// Registers a session a person started in their own terminal as a tracked task.
     pub async fn adopt_session(&self, req: AdoptSessionRequest) -> io::Result<TaskRecord> {
         let now = Self::now_secs();
-        let active_tier = {
-            let ledger = self.inner.ledger.read().await;
-            ledger
-                .snapshot(now)
-                .leases
-                .into_iter()
-                .find(|l| l.session_id == req.session_id)
-                .map(|l| l.tier)
-        };
+        let active_tier = self
+            .registration_route(&req.session_id, &req.account_id, now)
+            .await
+            .filter(|(provider, _)| *provider == req.provider)
+            .map(|(_, tier)| tier);
         let (task, invalidated) = loop {
             let title = self
                 .inner

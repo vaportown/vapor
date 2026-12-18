@@ -42,20 +42,20 @@ while IFS= read -r line; do
     case "$line" in
     *'"method":"initialize"'*) out='{}' ;;
     *'"method":"account/read","params":{"refreshToken":false}}')
-        out=$(cat "$CODEX_HOME/account.json" 2>/dev/null) || exit 1 ;;
+        IFS= read -r out < "$CODEX_HOME/account.json" || exit 1 ;;
     *'"method":"account/rateLimits/read"'*)
         echo read >> "$CODEX_HOME/reads"
         if [ -f "$CODEX_HOME/claimed" ] && [ -f "$CODEX_HOME/limits-after.json" ]; then
-            out=$(cat "$CODEX_HOME/limits-after.json")
+            IFS= read -r out < "$CODEX_HOME/limits-after.json" || exit 1
         else
-            out=$(cat "$CODEX_HOME/limits.json" 2>/dev/null) || exit 1
+            IFS= read -r out < "$CODEX_HOME/limits.json" || exit 1
         fi ;;
     *'"method":"account/rateLimitResetCredit/consume"'*)
         : > "$CODEX_HOME/claimed"
         out='{"outcome":"reset"}' ;;
     *) exit 1 ;;
     esac
-    echo "{\"id\":$id,\"result\":$out}"
+    printf '{"id":%s,"result":%s}\n' "$id" "$out"
 done
 "#,
             0o700,
@@ -117,16 +117,9 @@ echo '{"loggedIn":false}'
                     }
                 }
             });
-            fs::write(
-                dir.join("account.json"),
-                serde_json::to_string(&account).unwrap(),
-            )
-            .unwrap();
-            fs::write(
-                dir.join("limits.json"),
-                serde_json::to_string(&limits).unwrap(),
-            )
-            .unwrap();
+            // One line per reply lets the helper read it without another process.
+            fs::write(dir.join("account.json"), format!("{account}\n")).unwrap();
+            fs::write(dir.join("limits.json"), format!("{limits}\n")).unwrap();
         };
 
     fs::write(default_dir.join("config.toml"), "").unwrap();
@@ -313,6 +306,7 @@ echo '{"loggedIn":false}'
 
         let snap = state.probe_local_usage_with_home(&home).await.unwrap();
         assert!(home.join("claude-status-read").exists());
+        fs::rename(other_dir, home.join("claude-tested")).unwrap();
         let upgraded = snap
             .accounts
             .iter()
@@ -561,12 +555,12 @@ echo '{"loggedIn":false}'
         });
         fs::write(
             codex_5_2_dir.join("limits.json"),
-            serde_json::to_string(&limits_before).unwrap(),
+            format!("{limits_before}\n"),
         )
         .unwrap();
         fs::write(
             codex_5_2_dir.join("limits-after.json"),
-            serde_json::to_string(&limits_after).unwrap(),
+            format!("{limits_after}\n"),
         )
         .unwrap();
         let mut reset_seed = PoolLedger::new();

@@ -4,22 +4,25 @@
 //! The wrapper and host agree on one uninterrupted prompt or working turn.
 
 use super::{InputProgress, InputRouter, LivePty, ScreenView};
+use crate::client::{InboxReset, VaporClient};
 use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-use vapor_proto::ProviderKind;
+use vapor_proto::{ProviderKind, SessionDeliveryState};
 
 #[derive(Default)]
 pub(crate) struct InboxWatch {
     steering_frame: Mutex<Option<SteeringFrame>>,
     pub(super) recipient: Mutex<InboxRecipient>,
     pub(crate) wake: Arc<tokio::sync::Notify>,
+    notice_pending: AtomicBool,
     reset_epoch: AtomicU64,
-    synced_reset: AtomicU64,
+    handled_reset: AtomicU64,
+    cleared_reset: AtomicU64,
 }
 
 struct SteeringFrame {
@@ -30,6 +33,24 @@ struct SteeringFrame {
 }
 
 impl InboxWatch {
+    // Host hints can arrive while the person is typing or between frames of
+    // a redraw. Remember the hint until the poller can check the inbox.
+    // spec[impl session.commands.durable+2]
+    pub(crate) fn host_hint(&self) {
+        self.notice_pending.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    pub(super) fn retry_on_open(
+        &self,
+        before: SessionDeliveryState,
+        after: SessionDeliveryState,
+    ) -> bool {
+        before == SessionDeliveryState::HumanActive
+            && after != SessionDeliveryState::HumanActive
+            && self.notice_pending.load(Ordering::Acquire)
+    }
+
     pub(crate) fn steering_current(&self, seen: &InboxRecipient) -> bool {
         let current = self.recipient.lock().unwrap_or_else(|e| e.into_inner());
         if current.steering.is_none() || *current != *seen {
@@ -59,11 +80,44 @@ impl InboxWatch {
 
     pub(crate) fn pending_reset(&self) -> Option<u64> {
         let desired = self.reset_epoch.load(Ordering::Acquire);
-        (desired > self.synced_reset.load(Ordering::Acquire)).then_some(desired)
+        (desired > self.handled_reset.load(Ordering::Acquire)).then_some(desired)
     }
 
-    pub(crate) fn complete_reset(&self, epoch: u64) {
-        self.synced_reset.fetch_max(epoch, Ordering::Release);
+    pub(crate) fn complete_reset(&self, epoch: u64, outcome: InboxReset) {
+        if outcome == InboxReset::Cleared {
+            self.cleared_reset.fetch_max(epoch, Ordering::Release);
+        }
+        // An unsupported reset stops the retry loop without granting
+        // access to the previous conversation's queue.
+        self.handled_reset.fetch_max(epoch, Ordering::Release);
+    }
+
+    pub(crate) fn accepts_notices(&self, epoch: u64) -> bool {
+        self.cleared_reset.load(Ordering::Acquire) == epoch && self.current_reset_epoch() == epoch
+    }
+
+    pub(super) fn unsupported_reset(&self) -> Option<u64> {
+        let epoch = self.handled_reset.load(Ordering::Acquire);
+        (epoch == self.current_reset_epoch() && !self.accepts_notices(epoch)).then_some(epoch)
+    }
+
+    // spec[impl session.commands.durable+2]
+    pub(crate) async fn claim_notice(
+        &self,
+        client: &VaporClient,
+        session: &str,
+        epoch: u64,
+        readiness: vapor_proto::SessionDeliveryState,
+        btw: bool,
+    ) -> Result<Option<vapor_proto::InboxMessage>, String> {
+        // A concurrent enqueue after this point sets its own hint.
+        self.notice_pending.store(false, Ordering::Release);
+        if !self.accepts_notices(epoch) {
+            return Ok(None);
+        }
+        client
+            .session_inbox_with_readiness(session, readiness, btw)
+            .await
     }
 
     pub(crate) fn accept_claim(&self, seen: &InboxRecipient, id: &str) -> bool {
