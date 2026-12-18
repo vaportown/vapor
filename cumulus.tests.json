@@ -11766,9 +11766,9 @@
       "expectBroken": []
     },
     "mission.fuel-status": {
-      "path": "crates/vapor/src/mission.rs",
-      "before": "\"waiting for fuel\".into()",
-      "after": "\"ready\".into()",
+      "path": "crates/vapor-tui/src/app/work_list.rs",
+      "before": "\"waiting for fuel\"",
+      "after": "\"ready\"",
       "expect": ["mission.fuel", "mission.history"],
       "expectBroken": ["mission.fuel"]
     },
@@ -12444,6 +12444,25 @@
       "expect": [],
       "expectBroken": []
     },
+    "mission.wrapper-exit": {
+      "path": "crates/vapor-providers/src/mission_receipts.rs",
+      "before": "if vapor_os::process::is_alive(pid) != Some(false) {",
+      "after": "if vapor_os::process::is_alive(pid) == Some(true) {",
+      "expect": ["mission.result"]
+    },
+    "mission.wrapper-control": {
+      "path": "crates/vapor-providers/src/mission_receipts.rs",
+      "before": "pub fn rex_identity(home: &Path, run: &str)",
+      "after": "pub fn recorded_rex(home: &Path, run: &str)",
+      "expect": []
+    },
+    "mission.private-wake": {
+      "path": "crates/vapor-proto/src/missions.rs",
+      "before": "key.starts_with(Self::MAILBOX_PREFIX)",
+      "after": "key == Self::MAILBOX_PREFIX",
+      "expect": ["mission.private"],
+      "expectBroken": ["mission.private"]
+    },
     "mission.exit-result": {
       "path": "crates/vapord/src/missions.rs",
       "before": "The session exited before recording its checkpoint.",
@@ -12614,8 +12633,8 @@
     },
     "mission.next-wake": {
       "path": "crates/vapor/src/mission.rs",
-      "before": "\"waiting for fuel\".into()",
-      "after": "\"no wake\".into()",
+      "before": "Some(status) => status.to_owned(),",
+      "after": "Some(_) => \"no wake\".to_owned(),",
       "expect": ["mission.fuel", "mission.history"],
       "expectBroken": ["mission.fuel"]
     },

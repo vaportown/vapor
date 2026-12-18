@@ -58,6 +58,16 @@ pub enum MissionWake {
     Manual,
 }
 
+impl MissionWake {
+    // The slash is outside the grammar of ordinary event keys, including
+    // those saved before the host supported private replies.
+    pub const MAILBOX_PREFIX: &'static str = "vapor.request.v1/";
+
+    pub fn is_mailbox(&self) -> bool {
+        matches!(self, Self::Event { key } if key.starts_with(Self::MAILBOX_PREFIX))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MissionBrief {

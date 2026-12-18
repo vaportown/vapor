@@ -155,6 +155,56 @@ fn kept_session_requires_the_visible_wrapper_even_when_its_title_matches() {
     assert_eq!(s.selected_task().unwrap().id, "shared");
 }
 
+// spec[verify list.one] spec[verify mission.reader.latest]
+#[test]
+fn only_ended_missions_with_a_closed_pass_move_to_the_archive() {
+    for width in [30, 128] {
+        let mut s = compact_sessions(vec![]);
+        s.set_terminal_width(width);
+        let mut old = scheduled("studio", "Old guide", 4);
+        old.status = vapor_proto::missions::MissionStatus::Ended;
+        old.id = "archived-guide".into();
+        let mut open = old.clone();
+        open.id = "draft".into();
+        open.brief.title = "Finishing up".into();
+        open.active_run_id = Some("last".into());
+        let current = scheduled("studio", "Current guide", 5);
+        let page = vec![old.clone(), open.clone(), current.clone()];
+        s.replace_mission_page(page.clone(), vec![], true);
+        let list = screen(&s, width, 22);
+        let (active, archive) = list
+            .split_once("Archived Missions")
+            .unwrap_or_else(|| panic!("{list}"));
+        assert!(
+            active.contains("Finishing up") && active.contains("Current guide"),
+            "{list}"
+        );
+        assert!(
+            archive.contains("Old guide") && !active.contains("Old guide"),
+            "{list}"
+        );
+        assert_eq!(s.missions, page);
+        s.handle_key(Key::Char('/'));
+        for c in "archived".chars() {
+            s.handle_key(Key::Char(c));
+        }
+        s.handle_key(Key::Enter);
+        let filtered = screen(&s, width, 22);
+        assert!(
+            filtered.contains("Old guide") && !filtered.contains("Finishing up"),
+            "{filtered}"
+        );
+        assert_eq!(
+            s.handle_key(Key::Enter),
+            Some(TuiAction::MissionHistory {
+                id: old.id,
+                host: old.host
+            })
+        );
+        assert_eq!(s.handle_key(Key::Char('w')), None);
+    }
+}
+
 #[test]
 fn mission_search_handles_duplicate_titles_refresh_and_a_sessionless_list() {
     let mut s = compact_sessions(vec![]);
