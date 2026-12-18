@@ -89,6 +89,9 @@ jobs:
               throw "Expected all three app library cases in round $round."
             }
           }
+      - name: Stage the pinned Trail reader for Windows
+        shell: bash
+        run: sh scripts/stage-trail.sh target/windows-trail x86_64-pc-windows-msvc
       - name: Stage and extract the Windows terminal preview
         shell: pwsh
         run: |
@@ -100,10 +103,18 @@ jobs:
             "./target/debug/vapor.exe", "./target/debug/vapord.exe",
             "./target/debug/vapor-plugin-host.exe", "./LICENSE"
           )
+          $reader = @(Get-ChildItem -LiteralPath ./target/windows-trail -File -Filter 'vapor-trail-*.exe')
+          if ($reader.Count -ne 1) { throw "Expected a single versioned Windows Trail reader." }
+          $files += $reader[0].FullName
           $env:GITHUB_SHA | Set-Content -Encoding ascii ./SOURCE_COMMIT
           $files += "./SOURCE_COMMIT"
           Compress-Archive -LiteralPath $files -DestinationPath $archive -CompressionLevel Fastest
           Expand-Archive -LiteralPath $archive -DestinationPath $preview
+          $pin = @(Get-Content -LiteralPath scripts/trail-release.sha256 | Where-Object { $_ -cmatch '^[0-9a-f]{64}  trail-x86_64-pc-windows-msvc\.exe$' })
+          $installed = Join-Path $preview $reader[0].Name
+          if ($pin.Count -ne 1 -or (Get-FileHash -Algorithm SHA256 -LiteralPath $installed).Hash -ne $pin[0].Substring(0, 64)) {
+            throw "The extracted Windows Trail reader differs from the release pin."
+          }
           $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($name in @('vapor', 'vapord')) {
@@ -125,8 +136,15 @@ jobs:
           python scripts/test-host-health-record.py "$env:PREVIEW_CLI"
       - name: Read an authenticated session and drive the extracted terminal in ConPTY
         run: cargo run --locked -p vapord --example qualify_session_reader -- "$env:PREVIEW_CLI" --mixed-reply
-      # A short-lived debug build for terminal testing. Only a trusted main
-      # build can upload it. Signed releases also require a pinned Trail binary.
+      - name: Open and withdraw a real indexed reply through the packaged Trail reader
+        shell: pwsh
+        run: |
+          # Keep the qualifier outside the ZIP. Run beside the reader after extraction.
+          $qualifier = Join-Path (Split-Path -Parent $env:PREVIEW_CLI) "qualify_session_reader.exe"
+          Copy-Item -LiteralPath ./target/debug/examples/qualify_session_reader.exe -Destination $qualifier
+          & $qualifier "$env:PREVIEW_CLI" --native-mixed
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Only trusted main builds can upload the short-lived debug preview.
       - name: Keep the tested Windows terminal preview
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

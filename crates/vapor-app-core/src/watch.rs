@@ -303,7 +303,7 @@ mod tests {
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
     }
 
-    fn endpoints() -> (Watch, Watch) {
+    pub(super) fn endpoints() -> (Watch, Watch) {
         let local = socket();
         let remote = socket();
         local.connect(remote.local_addr().unwrap()).unwrap();
@@ -315,6 +315,10 @@ mod tests {
     }
 
     pub(super) fn negotiate(viewer: &mut Watch, host: &mut Watch) -> Vec<u8> {
+        negotiate_with_key(viewer, host, b"abc")
+    }
+
+    pub(super) fn negotiate_with_key(viewer: &mut Watch, host: &mut Watch, key: &[u8]) -> Vec<u8> {
         let offer = viewer.step(1, &[]).unwrap();
         let answer = host.step(2, &offer[32..]).unwrap();
         assert_eq!(offer[..32], answer[..32]);
@@ -323,7 +327,8 @@ mod tests {
             "view": "v7", "seq": 1,
             "body": {
                 "kind": "open", "answer": std::str::from_utf8(&answer[64..]).unwrap(),
-                "host_view_key": "YWJj", "limits": {"idle_ms": 8000, "absolute_ms": 120000}
+                "host_view_key": vapor_view::wire::B64(key.to_vec()),
+                "limits": {"idle_ms": 8000, "absolute_ms": 120000}
             }
         }))
         .unwrap();

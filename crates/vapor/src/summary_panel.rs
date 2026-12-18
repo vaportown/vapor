@@ -3,6 +3,8 @@
 
 //! Read visible rows together, away from the terminal paint loop.
 
+mod original;
+
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient, local_history_home};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -165,6 +167,7 @@ struct PendingSummary {
 #[derive(Default)]
 pub(crate) struct SummaryPanel {
     local: Option<(PathBuf, String)>,
+    original: Option<original::Check>,
     chapters: Option<ChapterRead>,
     pending: Option<PendingSummary>,
     // The last accepted read and when an identical query can run again.
@@ -301,6 +304,7 @@ impl SummaryPanel {
         }
         self.collect_at(state, Instant::now());
         self.collect_chapters(state);
+        self.collect_original(state, handle);
         if self.chapters.is_none() && state.pending_chapters().is_some() {
             self.read_chapters(state, handle);
         }
@@ -376,6 +380,7 @@ impl SummaryPanel {
     }
 
     fn clear(&mut self, state: &mut TuiState) {
+        self.original = None;
         self.chapters = None;
         self.pending = None;
         self.preview_until = None;

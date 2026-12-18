@@ -78,7 +78,8 @@ fn reopen_a_generated_turn_and_its_diagrams_after_a_lost_read() {
         "{pending}"
     );
     let first_diagram = full.attachments[0].id.clone();
-    state.finish_original(&next, Some(full));
+    state.finish_original(&next, Some(full.clone()));
+    check_original_lifetime(&state, &full);
     let opened = checkpoint(&state, 30, "generated-original.svg");
     let words = opened.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
@@ -177,10 +178,14 @@ fn reopen_a_generated_turn_and_its_diagrams_after_a_lost_read() {
     assert!(chart.pixel(120, 30).unwrap().alpha() > 0);
     assert_eq!(chart.pixel(40, 30).unwrap().alpha(), 0);
     let mut withdrawn = state.clone();
-    withdrawn.clear_session_summaries();
+    let due = std::time::Instant::now() + vapor_tui::app::SummaryRead::REFRESH_INTERVAL;
+    let check = withdrawn.original_check(due).unwrap();
+    withdrawn.finish_original_check(&check, None, due);
+    withdrawn.finish_original_check(&check, Some(full), due);
     assert!(ui::render_kitty_overlay(&withdrawn, bounds).is_none());
     withdrawn.finish_attachment(&fresh, preview_attachment(&fresh, &media).unwrap());
     let private = checkpoint(&withdrawn, 30, "generated-diagram-withdrawn.svg");
+    assert!(private.contains("Original closed. Reopen."), "{private}");
     assert!(
         !private.contains("S32") && !private.contains("Private") && !private.contains("Mermaid"),
         "{private}"
@@ -256,4 +261,144 @@ fn reopen_a_generated_turn_and_its_diagrams_after_a_lost_read() {
         state.handle_key(Key::Char('x')),
         Some(TuiAction::ReadOriginal(first))
     );
+}
+
+fn check_original_lifetime(state: &vapor_tui::TuiState, reply: &vapor_proto::chapters::TurnReport) {
+    use std::time::{Duration, Instant};
+    use vapor_tui::app::SummaryRead;
+    let now = Instant::now();
+    let due = now + SummaryRead::REFRESH_INTERVAL;
+    let mut open = state.clone();
+    assert!(open.original_check(now).is_none());
+    let first = open.original_check(due).unwrap();
+    assert!(Arc::ptr_eq(&first, &open.original_check(due).unwrap()));
+    open.finish_original_check(&first, Some(reply.clone()), due);
+    assert!(open.original_check(due).is_none());
+    let later = due + SummaryRead::REFRESH_INTERVAL;
+    let second = open.original_check(later).unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    open.finish_original_check(&first, None, later);
+    assert!(Arc::ptr_eq(&second, &open.original_check(later).unwrap()));
+
+    // An unchanged summary and exchange are not permission to redisplay
+    // a corrected original, caption or attachment.
+    for change in 0..5 {
+        let mut altered = reply.clone();
+        match change {
+            0 => altered.source_revision = "b".repeat(64),
+            1 => altered.response = "Replacement".into(),
+            2 => altered.attachments[0].label = "Replacement".into(),
+            3 => altered.attachments.swap(0, 1),
+            _ => altered.host_id = "other".into(),
+        }
+        let mut copy = open.clone();
+        copy.finish_original_check(&second, Some(altered), later);
+        copy.finish_original_check(&second, Some(reply.clone()), later);
+        assert!(copy.original_check(later).is_none());
+        assert!(copy.handle_key(Key::Char('x')).is_none());
+        assert_eq!(
+            copy.status_message.as_deref(),
+            Some("Original closed. Reopen.")
+        );
+    }
+    let mut stalled = open.clone();
+    let expired = later + Duration::from_secs(4);
+    assert!(stalled.original_check(expired).is_none());
+    stalled.finish_original_check(&second, Some(reply.clone()), expired);
+    assert!(stalled.handle_key(Key::Char('x')).is_none());
+    assert!(
+        stalled
+            .status_message
+            .as_deref()
+            .unwrap()
+            .starts_with("Original closed")
+    );
+
+    // Collapse with a check in flight. Reopening the same exchange and
+    // manually retrying each need fresh authorization.
+    open.handle_key(Key::Esc);
+    assert!(open.original_check(later).is_none());
+    let Some(TuiAction::ReadOriginal(reopened)) = open.handle_key(Key::Char('x')) else {
+        panic!()
+    };
+    assert_eq!(second, reopened);
+    assert!(!Arc::ptr_eq(&second, &reopened));
+    open.finish_original_check(&second, Some(reply.clone()), later);
+    open.finish_original(&reopened, None);
+    let Some(TuiAction::ReadOriginal(retry)) = open.handle_key(Key::Char('r')) else {
+        panic!()
+    };
+    assert!(!Arc::ptr_eq(&retry, &reopened));
+    open.finish_original_check(&second, Some(reply.clone()), later);
+    assert!(open.original_check(later).is_none());
+    open.finish_original(&retry, Some(reply.clone()));
+    let fresh = open
+        .original_check(Instant::now() + SummaryRead::REFRESH_INTERVAL)
+        .unwrap();
+    open.finish_original_check(&second, None, later);
+    assert!(!Arc::ptr_eq(&fresh, &second));
+    assert!(Arc::ptr_eq(
+        &fresh,
+        &open
+            .original_check(Instant::now() + SummaryRead::REFRESH_INTERVAL)
+            .unwrap()
+    ));
+}
+
+#[test]
+fn withdrawing_one_original_preserves_other_headlines_and_rejects_a_late_batch() {
+    use std::time::Instant;
+    use vapor_tui::app::SummaryRead;
+    let mut tasks = Vec::new();
+    let mut rows = vapor_proto::chapters::SessionSummaries {
+        host_id: "studio".into(),
+        sessions: Vec::new(),
+    };
+    for id in ["north", "south"] {
+        let mut sample = task(id, "Original request", "idle");
+        super::bind_summary(&mut sample);
+        sample.host_id = Some(HostId("studio".into()));
+        sample.session_id = Some(SessionId(id.into()));
+        tasks.push(sample);
+        rows.sessions.push(from_value(json!({
+            "task_id":id,"session_id":id,"source":"supplied_digests",
+            "trail_session_id":"codex:22635b11502532f4bbc60355",
+            "chapter":{"first_turn":1,"last_turn":1,"title":format!("Tablet {id}"),"summary":"Review both sizes."},
+            "latest_turn":{"turn":1,"exchange_id":"e_1234567890abcdef12345678","summary":"Checked layout."}
+        })).unwrap());
+    }
+    let mut state = compact_sessions(tasks);
+    state.set_terminal_width(110);
+    let visible = ["north".into(), "south".into()];
+    let read = state.summary_query("studio", &visible).unwrap();
+    assert!(state.apply_session_summaries(&read, Some(rows.clone())));
+    let Some(TuiAction::ReadOriginal(query)) = state.handle_key(Key::Char('x')) else {
+        panic!()
+    };
+    let mut reply = serde_json::to_value(&*query).unwrap();
+    reply["state"] = json!("ready");
+    reply["response"] = json!("Original body");
+    reply["attachments"] = json!([]);
+    reply["source_revision"] = json!("a".repeat(64));
+    state.finish_original(&query, Some(from_value(reply).unwrap()));
+    let due = Instant::now() + SummaryRead::REFRESH_INTERVAL;
+    let check = state.original_check(due).unwrap();
+    state.finish_original_check(&check, None, due);
+    assert!(!state.apply_session_summaries(&read, Some(rows)));
+    let frame = checkpoint(&state, 110, "generated-withdraw-one.svg");
+    let other = if query.task_id == "north" {
+        "south"
+    } else {
+        "north"
+    };
+    assert!(
+        !frame.contains(&format!("Tablet {}", query.task_id))
+            && frame.contains(&format!("Tablet {other}"))
+            && !frame.contains("Original body"),
+        "{frame}"
+    );
+    let current = state.summary_query("studio", &visible).unwrap();
+    assert!(!current.same_scope(&read));
+    state.clear_session_summaries();
+    assert!(!checkpoint(&state, 110, "generated-withdraw-host.svg").contains("Tablet"));
 }

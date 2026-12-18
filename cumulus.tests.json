@@ -1898,7 +1898,7 @@
     },
     "history.reader-version": {
       "path": "scripts/backfill-prompt-history.py",
-      "before": "!= b\"vapor-trail 0.6.13\"",
+      "before": "!= b\"vapor-trail 0.6.14\"",
       "after": "!= b\"vapor-trail 0.6.5\"",
       "expect": ["history.import"],
       "expectBroken": []
@@ -1906,7 +1906,7 @@
     "trail.package-guide": {
       "kind": "document",
       "path": "docs/prompt-history.md",
-      "before": "Vapor ships with Trail 0.6.13",
+      "before": "Vapor ships with Trail 0.6.14",
       "after": "Vapor ships with Trail 0.6.5",
       "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"]
     },
@@ -6075,21 +6075,35 @@
     },
     "trail.stage": {
       "path": "scripts/stage-trail.sh",
-      "before": "version=0.6.13",
+      "before": "version=0.6.14",
       "after": "version=0.6.6",
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
+      "expectBroken": ["trail.bundle"]
+    },
+    "trail.windows-verification": {
+      "path": ".github/workflows/windows-host-qualification.yml",
+      "before": "Get-FileHash -Algorithm SHA256 -LiteralPath $installed",
+      "after": "Get-FileHash -Algorithm SHA256 -LiteralPath $reader[0].FullName",
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
+      "expectBroken": []
+    },
+    "trail.windows-target": {
+      "path": "scripts/stage-trail.sh",
+      "before": "x86_64-pc-windows-msvc) suffix=.exe ;;",
+      "after": "x86_64-pc-windows-msvc) suffix= ;;",
       "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": ["trail.bundle"]
     },
     "trail.digest": {
       "path": "scripts/trail-release.sha256",
-      "before": "8c8634d1c66d8e9e",
-      "after": "0c8634d1c66d8e9e",
+      "before": "5a857b11382e2f13",
+      "after": "0a857b11382e2f13",
       "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "trail.path": {
       "path": "crates/vapor-providers/src/trail.rs",
-      "before": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.13\";",
+      "before": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.14\";",
       "after": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.6\";",
       "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []

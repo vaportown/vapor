@@ -114,6 +114,9 @@ impl Reader {
             let mut preview = None;
             let mut meeting_button = None;
             let (key, label, extra) = match edit {
+                Edit::Article(draft) => {
+                    return draft.draw(state, frame, body, self.busy, self.notice);
+                }
                 Edit::Search(q) => {
                     rows.push(format!(
                         "{} › {}▏",
@@ -415,13 +418,26 @@ impl Reader {
             if body.height < 2 {
                 return;
             }
+            let counter = format!("p{}/{}", p.page + 1, p.pages);
+            let edit = p.source.as_ref().filter(|_| {
+                body.height >= 3
+                    && body.width >= 24
+                    && (p.pages <= 1 || usize::from(body.width) >= 20 + counter.len())
+            });
             let mut back = line(body.bottom() - 1);
-            back.width = back.width.min(11);
+            back.width = back.width.min(if edit.is_some() { 9 } else { 11 });
             button(
                 frame,
                 back,
                 Key::Esc,
-                state.panel_hint("‹ Esc list", "‹ List"),
+                state.panel_hint(
+                    if edit.is_some() {
+                        "Esc list"
+                    } else {
+                        "‹ Esc list"
+                    },
+                    "‹ List",
+                ),
             );
             if let Some(details) = &p.note {
                 details.button(
@@ -431,24 +447,27 @@ impl Reader {
                 );
             } else if p.pages > 1 && body.width >= 22 {
                 let mut prev = back;
-                prev.x += 11;
-                prev.width = 3;
-                button(frame, prev, Key::Char('<'), " < ");
+                prev.x = back.right();
+                prev.width = if edit.is_some() { 2 } else { 3 };
+                button(frame, prev, Key::Char('<'), "<");
                 let mut next = prev;
-                next.x += 3;
-                button(frame, next, Key::Char('>'), " > ");
+                next.x = prev.right();
+                button(frame, next, Key::Char('>'), ">");
                 let mut page = next;
-                page.x += 3;
-                page.width = body.width - 17;
-                frame.render_widget(
-                    Line::styled(format!("p{}/{}", p.page + 1, p.pages), muted),
-                    page,
-                );
-            } else if body.width > 22 && state.panel_shortcuts() {
+                page.x = next.right();
+                page.width = body.right() - page.x;
+                frame.render_widget(Line::styled(counter, muted), page);
+            } else if body.width > 22
+                && state.panel_shortcuts()
+                && (edit.is_none() || body.width >= 33)
+            {
                 let mut hint = back;
                 hint.x += 11;
                 hint.width = body.width - 11;
                 frame.render_widget(Line::styled("PgUp PgDn · End", muted), hint);
+            }
+            if let Some(source) = edit {
+                source.button(state, frame, Rect::new(body.right() - 6, back.y, 6, 1));
             }
             body.y += 1;
             body.height -= 2;

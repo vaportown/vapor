@@ -2694,14 +2694,17 @@
     "trail.bundle": {
       "statement": "Vapor stages a versioned Trail reader beside the CLI. The staging script and history importer use the release checksums for the selected target.",
       "sources": [
-        {"path": "scripts/stage-trail.sh", "range": {"start": "name=vapor-trail-$version", "end": "mv -f \"$stage\" \"$dest/$name\""}},
-        {"path": "scripts/test-release-archive.py", "line": "assert subprocess.check_output([str(extracted / \"vapor\"), \"trail\", \"--version\"], text=True, timeout=10).strip() == \"vapor-trail 0.6.13\""},
-        {"path": "scripts/stage-trail.sh", "line": "version=0.6.13"},
+        {"path": "scripts/stage-trail.sh", "range": {"start": "x86_64-pc-windows-msvc) suffix=.exe ;;", "end": "mv -f \"$stage\" \"$dest/$name\""}},
+        {"path": "scripts/test-release-archive.py", "line": "assert subprocess.check_output([str(extracted / \"vapor\"), \"trail\", \"--version\"], text=True, timeout=10).strip() == \"vapor-trail 0.6.14\""},
+        {"path": "scripts/stage-trail.sh", "line": "version=0.6.14"},
+        {"path": "scripts/stage-trail.sh", "line": "name=vapor-trail-$version$suffix"},
+        {"path": ".github/workflows/windows-host-qualification.yml", "line": "run: sh scripts/stage-trail.sh target/windows-trail x86_64-pc-windows-msvc"},
+        {"path": ".github/workflows/windows-host-qualification.yml", "range": {"start": "$files += $reader[0].FullName", "end": "throw \"The extracted Windows Trail reader differs from the release pin.\""}},
         {"path": "scripts/trail-release.sha256"},
         {"path": "crates/vapor-providers/src/trail.rs", "range": {"start": "/// The `trail` binary from the pinned vapor-trail release, staged beside `vapor` and `vapord`.", "end": "if !path.is_file() {"}}
       ],
       "maxAgeDays": 120,
-      "review": "Compare the four release digests with the signed GitHub assets. Match the installer, provider path, history reader, and archive test to the same version. Try the staged binary beside the CLI and a mismatched pin in an isolated home."
+      "review": "Compare the five digests with the immutable GitHub assets. Check the Windows reader inside the extracted preview. Match the installer, provider path, history reader, and archive test to the same version. Try the staged binary beside the CLI and a mismatched pin in an isolated home."
     },
     "routing.threshold": {
       "maxAgeDays": 365,

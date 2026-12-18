@@ -1,0 +1,3 @@
+# Git Bash executes these files from the Windows checkout.
+stage-trail.sh text eol=lf
+trail-release.sha256 text eol=lf

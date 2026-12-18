@@ -227,6 +227,15 @@ impl ComposerEdit {
         self.cursor
     }
 
+    /// Leave literal Markdown visible, including URLs that the prompt folds into chips.
+    pub(crate) fn literal(body: &str) -> Self {
+        Self {
+            cursor: body.len(),
+            known_len: body.len(),
+            ..Self::default()
+        }
+    }
+
     pub fn reset(&mut self, body: &str) {
         *self = Self {
             revision: self.revision.wrapping_add(1),

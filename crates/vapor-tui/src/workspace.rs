@@ -509,7 +509,11 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
 }
 
 /// Use the logical block's tone on every wrapped row, with its Markdown markers still visible.
-fn composer_line(text: String, tone: crate::compose::LineTone, starts_line: bool) -> Line<'static> {
+pub(crate) fn composer_line(
+    text: String,
+    tone: crate::compose::LineTone,
+    starts_line: bool,
+) -> Line<'static> {
     use crate::compose::LineTone;
     let dim = Style::default().fg(MUTED).add_modifier(Modifier::DIM);
     match tone {
