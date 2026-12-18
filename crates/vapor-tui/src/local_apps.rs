@@ -20,6 +20,10 @@ use vapor_app_core::local_apps::{
     AppProperty, AppReview, AppReviewKind as Kind, AppsCommand as Command, AppsReply, AppsRequest,
     LocalApp, execute,
 };
+use vapor_proto::panel::{
+    Subject, Tab,
+    design::{Design, PREFIX, installation_id},
+};
 use vapor_proto::portable_app::{AppDefinition, AppField, AppLayout};
 
 use crate::scroll::ListOffset;
@@ -168,6 +172,39 @@ impl AppsPage {
         Some((self.revision?, &self.library))
     }
 
+    pub(crate) fn create_from_tab(&mut self, subject: Subject, tab: &Tab, worker: &mut Worker) {
+        let Some(target) = tab.target.clone() else {
+            return;
+        };
+        self.notice = None;
+        worker.submit(
+            self,
+            Operation::Run(Command::CreateFromTab {
+                subject,
+                tab_id: tab.id.clone(),
+                title: tab.title.clone(),
+                target,
+            }),
+        );
+    }
+
+    pub(crate) fn saved_tab(&self, directory: &std::path::Path) -> Option<(u64, String)> {
+        if self.directory != directory
+            || !matches!(self.screen, Screen::Items)
+            || matches!(self.notice, Some(Err(_)))
+        {
+            return None;
+        }
+        let app = self.library.get(self.app).filter(|app| app.mine)?;
+        Some((self.revision?, app.id.clone()))
+    }
+
+    pub(crate) fn design_lines(design: &Design<'_>) -> String {
+        let mut parts = vec![view::layout_name(design.layout), "Title"];
+        parts.extend(design.fields.iter().copied().map(form::field_name));
+        parts.join(" · ")
+    }
+
     fn select_target(&mut self, target: &str) -> Result<(), String> {
         let index = self
             .library
@@ -176,11 +213,7 @@ impl AppsPage {
             .or_else(|| {
                 // Installation IDs are 16 random bytes encoded as lowercase hex.
                 // Never rebind a deleted installation to an imported design.
-                if target.len() == 32
-                    && target
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-                {
+                if installation_id(target) || target.starts_with(PREFIX) {
                     return None;
                 }
                 let mut matches = self
@@ -259,10 +292,18 @@ impl AppsPage {
 
     fn run(&mut self, command: Command) -> Result<(), String> {
         let list = matches!(command, Command::List);
+        let proposal = matches!(command, Command::CreateFromTab { .. });
         let remove = matches!(command, Command::DeleteApp { .. });
         let new_item = matches!(command, Command::SaveItem { id: None, .. });
         let revision = if list { None } else { self.revision };
         let reply = execute(&self.directory, AppsRequest { revision, command })?;
+        if proposal
+            && !reply.focus.as_ref().is_some_and(|id| {
+                installation_id(id) && reply.apps.iter().any(|app| &app.id == id && app.mine)
+            })
+        {
+            return Err("Could not confirm the new app. Reload your apps.".into());
+        }
         self.adopt(reply, new_item);
         self.screen = if list || remove || self.library.is_empty() {
             Screen::Library

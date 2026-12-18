@@ -50,12 +50,22 @@ mod tests {
             .split('`')
             .filter_map(|s| serde_json::from_str::<Tab>(s).ok())
             .collect();
-        assert_eq!(panel.tabs.len(), 2);
-        assert_eq!(panel.tabs[0].app, App::Forum);
-        assert_eq!(panel.tabs[0].target.as_deref(), Some("THREAD_ID"));
-        assert_eq!(panel.tabs[1].app, App::Links);
-        assert_eq!(panel.tabs[1].target.as_deref(), Some("ITEM_ID"));
-        panel.focus = Some(panel.tabs[1].id.clone());
+        let [forum, proposal, links] = panel.tabs.as_slice() else {
+            panic!("expected one Forum tab, app proposal and Link tab");
+        };
+        assert_eq!(forum.app, App::Forum);
+        assert_eq!(forum.target.as_deref(), Some("THREAD_ID"));
+        assert_eq!(proposal.app, App::Custom);
+        assert!(
+            vapor_proto::panel::design::Design::parse(
+                &proposal.title,
+                proposal.target.as_deref().unwrap()
+            )
+            .is_some()
+        );
+        assert_eq!(links.app, App::Links);
+        assert_eq!(links.target.as_deref(), Some("ITEM_ID"));
+        panel.focus = Some(links.id.clone());
         assert!(panel.valid() && panel.tabs.iter().all(|tab| tab.pinned));
 
         let sketch = guide

@@ -22,6 +22,14 @@ pub enum AppsCommand {
     Create {
         name: String,
     },
+    /// The local person reviewed this exact tab proposal. The shared
+    /// panel must still be saved separately at its own revision.
+    CreateFromTab {
+        subject: crate::panel::Subject,
+        tab_id: String,
+        title: String,
+        target: String,
+    },
     Edit {
         app: String,
         source: String,

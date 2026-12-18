@@ -4,7 +4,7 @@
 //! The library has its own database. Its signer and items never enter a sync
 //! queue. The version floor survives removal of the last copy of a design.
 
-use super::{Library, Result, Stored};
+use super::{Change, Library, Result, Stored};
 use crate::sqlite_ffi::SqliteConn;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -219,11 +219,11 @@ pub fn execute(directory: &Path, request: AppsRequest) -> Result<AppsReply> {
         review: None,
         file: None,
     };
-    library.run(&tx, request.command, &mut reply)?;
-    if reply.review.is_some() {
+    let change = library.run(&tx, request.command, &mut reply)?;
+    if matches!(change, Change::Review) {
         tx.execute("UPDATE library SET review=?1 WHERE id=1", [library.review])
             .map_err(|_| SAVE)?;
-    } else if !list {
+    } else if matches!(change, Change::Library) {
         let data = serde_json::to_vec(&library.apps).map_err(|_| SAVE)?;
         if data.len() > MAX_DATA {
             return Err("Your app library is full. Remove an item before adding more.");

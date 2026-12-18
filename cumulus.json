@@ -509,19 +509,28 @@
     },
     "panel.tabs": {
       "maxAgeDays": 120,
-      "statement": "A session can read its own tabs and conditionally replace their order, titles, references and focus request. A pin grants no content access.",
+      "statement": "A session can read and conditionally edit its own tabs. Only an enrolled session or its active Mission pass can suggest an app. Only the person can install it and replace that exact proposal with the local reference. A pin grants no content access.",
       "sources": [
         {"path": "crates/vapor-store/src/panel.rs"},
         {"path": "crates/vapor-proto/src/panel.rs"},
+        {"path": "crates/vapor-proto/src/panel/design.rs"},
+        {"path": "crates/vapor-proto/src/local_apps.rs", "range": {"start": "CreateFromTab {", "end": "Edit {"}},
+        {"path": "crates/vapor-store/src/local_apps/design.rs"},
+        {"path": "crates/vapor-tui/src/app/panel/proposal.rs"},
+        {"path": "scripts/test-app-proposal.py"},
+        {"path": "scripts/test-mission-lifecycle.py", "range": {"start": "def check_panel(run, prompt, after_checkpoint=False):", "end": "def replay(directory, spare=False, digest=False, automatic=False, grouped_prompts=None, keep=False,"}},
+        {"path": "crates/vapor-tui/tests/documents/app_proposal.rs"},
+        {"path": "crates/vapor-tui/tests/documents/app-proposal.json"},
         {"path": "crates/vapord/src/panel.rs"},
         {"path": "crates/vapord/src/panel/context.rs"},
         {"path": "crates/vapor/src/panel.rs"}
       ],
       "targets": [
         {"path": "crates/vapor/src/guide.md", "quote": "Run `vapor panel read` in a session"},
+        {"path": "crates/vapor/src/guide.md", "quote": "To suggest a private app in this session"},
         {"path": "crates/vapor/src/guide.md", "quote": "Run `vapor panel context` inside a session"}
       ],
-      "review": "Check panel tests for restart, stale revision, session isolation and duplicate delivery. Verify the local client sends its session identity and changes cannot supply URLs as content targets."
+      "review": "Check panel tests for restart, stale revision, session isolation and duplicate delivery. Verify the local client sends its session identity and changes cannot supply URLs as content targets. Replay a canceled proposal, a stale pin, and a repeated acceptance. Confirm changed designs and closed Mission passes cannot install an app."
     },
     "history.timeline": {
       "dependsOn": ["trail.bundle"],
@@ -2973,7 +2982,7 @@
         {"path": "scripts/test-mission-lifecycle.py", "range": {"start": "question=completed[\"checkpoint\"][\"next_wake\"][\"question_id\"]", "end": "eventually((home/\"second-native\").exists,\"answered question did not wake the resumed Mission\")"}},
         {"path": "crates/vapor/src/notification_cli.rs", "range": {"start": "if let Plan::Forum(question) = &plan {", "end": "let asked = crate::mission_checkpoint::ask(&client, question).await?;"}},
         {"path": "crates/vapor/src/mission.rs", "line": "let question = crate::mission_checkpoint::ask(&client, question).await?;"},
-        {"path": "vlint.journeys.json", "pointer": "/journeys/mission-lifecycle/steps/3"},
+        {"path": "vlint.journeys.json", "pointer": "/journeys/mission-lifecycle/steps/4"},
         {"path": "crates/vapor/src/command.rs", "line": "\"ask\" => Ok(Command::Ask(iter.collect())),"},
         {"path": "crates/vapor/src/command.rs", "line": "Command::Ask(args) => crate::notification_cli::run_ask(&args).await,"},
         {"path": "crates/vapor/src/notification_cli.rs", "line": "execute(ask(args)?).await"},

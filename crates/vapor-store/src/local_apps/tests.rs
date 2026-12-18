@@ -562,6 +562,122 @@ fn restoring_a_view_keeps_the_signed_base_items_and_favorites() {
 }
 
 #[test]
+fn proposal_receipt_is_atomic_and_never_reassigned() {
+    use vapor_proto::panel::{Kind, Subject};
+    let mut client = Client::new();
+    let subject = Subject {
+        host_id: "host_a".into(),
+        kind: Kind::Session,
+        id: "task_a".into(),
+    };
+    let target = "draft-v1.0123456789abcdef0123456789abcdef.date.note-date";
+    let propose = |subject: Subject, tab: &str, title: &str, target: &str| CreateFromTab {
+        subject,
+        tab_id: tab.into(),
+        title: title.into(),
+        target: target.into(),
+    };
+    let original = || propose(subject.clone(), "reading", "Reading", target);
+    let mission = Subject {
+        kind: Kind::Mission,
+        ..subject.clone()
+    };
+    client.refused(propose(subject.clone(), "bad:tab", "Reading", target));
+    client.refused(propose(
+        subject.clone(),
+        "reading",
+        "Reading",
+        "app-without-a-nonce",
+    ));
+    let (path, _) = vapor_os::private_file::prepare_app_database(&client.root).unwrap();
+    let sql = |statement: &str| {
+        crate::sqlite_ffi::SqliteConn::open_observer(&path)
+            .unwrap()
+            .exec_batch(statement)
+            .unwrap()
+    };
+    sql("CREATE TRIGGER interrupt BEFORE UPDATE ON library BEGIN SELECT RAISE(ABORT,'stop'); END");
+    client.refused(original());
+    sql("DROP TRIGGER interrupt");
+    let id = client.send(original()).focus.clone().unwrap();
+    let first = client.seen.clone();
+    for invalid in [
+        propose(mission.clone(), "reading", "Reading", target),
+        propose(
+            Subject {
+                host_id: "host_b".into(),
+                ..subject.clone()
+            },
+            "reading",
+            "Reading",
+            target,
+        ),
+        propose(
+            Subject {
+                id: "task_b".into(),
+                ..subject.clone()
+            },
+            "reading",
+            "Reading",
+            target,
+        ),
+        propose(subject.clone(), "other", "Reading", target),
+        propose(subject.clone(), "reading", "Other", target),
+        propose(
+            subject.clone(),
+            "reading",
+            "Reading",
+            &target.replace(".date.", ".list."),
+        ),
+    ] {
+        client.refused(invalid);
+    }
+    let review = client
+        .send(PreviewShare {
+            app: id.clone(),
+            selection: None,
+        })
+        .review
+        .clone()
+        .unwrap();
+    let retry = execute(
+        &client.root,
+        AppsRequest {
+            revision: Some(first.revision),
+            command: original(),
+        },
+    )
+    .unwrap();
+    assert_eq!(retry, first);
+    // A retry that merely returns focus preserves a pending local review.
+    let shared = client
+        .send(Share {
+            app: id.clone(),
+            selection: None,
+        })
+        .file
+        .as_ref()
+        .unwrap();
+    assert!(shared.contains(&review.digest));
+    for private in ["task_a", "host_a", "0123456789abcdef0123456789abcdef", &id] {
+        assert!(!shared.contains(private));
+    }
+    client.edit(|view| view.layout = AppLayout::List);
+    client.refused(original());
+    client.send(DeleteApp { app: id });
+    client.refused(original());
+    assert!(client.seen.apps.is_empty());
+    let distinct = target.replace("01234567", "81234567");
+    let other = client.send(propose(mission, "reading", "Reading", &distinct));
+    assert!(
+        other
+            .focus
+            .as_ref()
+            .is_some_and(|installed| !installed.is_empty())
+    );
+}
+
+#[test]
 fn damaged_data_or_an_unknown_schema_is_never_replaced() {
     let mut client = Client::new();
     client.create();

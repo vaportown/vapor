@@ -3,6 +3,8 @@
 
 //! Ordered references for a shared conversation panel. Resolving content
 //! always requires the corresponding application's own access check.
+pub mod design;
+
 use serde::{Deserialize, Serialize};
 
 pub const FEATURE: &str = "conversation-panel-v1";
@@ -123,10 +125,12 @@ impl Subject {
     }
 }
 impl Tab {
+    pub fn valid_id(id: &str) -> bool {
+        reference(id) && id.len() <= 128 && !id.contains(':')
+    }
+
     pub fn valid(&self) -> bool {
-        reference(&self.id)
-            && self.id.len() <= 128
-            && !self.id.contains(':')
+        Self::valid_id(&self.id)
             && !self.title.is_empty()
             && self.title == self.title.trim()
             && self.title.chars().count() <= 64

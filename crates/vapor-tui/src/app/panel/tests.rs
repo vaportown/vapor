@@ -301,6 +301,162 @@ fn pin_confirmation_stays_with_its_current_visit_and_panel_revision() {
     close_library(s, dir);
 }
 
+fn suggested_app() -> (TuiState, Instant, tempfile::TempDir) {
+    let dir = tempfile::tempdir_in(vapor_os::private_file::app_test_parent().unwrap()).unwrap();
+    let (mut s, now) = session(App::Custom);
+    s.apps_directory = Some(dir.path().join("apps"));
+    let tab = &mut s.panel.panel.as_mut().unwrap().tabs[0];
+    tab.title = "Reading".into();
+    tab.target = Some("draft-v1.0123456789abcdef0123456789abcdef.cards.note-url".into());
+    assert!(s.panel_request(now, true).is_none());
+    assert!(!s.apps_directory.as_ref().unwrap().exists());
+    assert!(paint(&s, 16).contains("Review app"));
+    s.handle_key(Key::Enter);
+    s.wait_for_apps();
+    (s, now, dir)
+}
+
+fn approve(s: &mut TuiState, now: Instant) -> Arc<Request> {
+    s.handle_key(Key::End);
+    let screen = paint(s, 16);
+    assert!(screen.contains("Save and pin"), "{screen}");
+    s.handle_key(Key::Char('a'));
+    let request = s.panel_request(now, true).unwrap();
+    assert!(matches!(&*request, Request::Read(_)));
+    request
+}
+
+#[test]
+fn a_proposal_requires_visible_approval_and_fresh_library_and_session() {
+    let (mut s, now, dir) = suggested_app();
+    s.handle_key(Key::Char('a'));
+    assert!(s.panel_request(now, true).is_none());
+    assert!(library(&s, AppsCommand::List).apps.is_empty());
+    let request = approve(&mut s, now);
+    let mut changed = s.panel.panel.clone().unwrap();
+    changed.tabs[0].title = "Replacement".into();
+    changed.revision += 1;
+    s.finish_panel(&request, Some(Answer::Panel(changed.clone())));
+    s.wait_for_apps();
+    assert!(library(&s, AppsCommand::List).apps.is_empty());
+    assert!(s.panel_request(now, true).is_none());
+    assert!(paint(&s, 16).contains("Review app"));
+    s.handle_key(Key::Enter);
+    s.wait_for_apps();
+    let request = approve(&mut s, now);
+    library(
+        &s,
+        AppsCommand::Create {
+            name: "Another window".into(),
+        },
+    );
+    s.finish_panel(&request, Some(Answer::Panel(changed)));
+    s.wait_for_apps();
+    assert!(paint(&s, 16).contains("unavailable"));
+    assert!(s.panel_request(now, true).is_none());
+    assert_eq!(library(&s, AppsCommand::List).apps.len(), 1);
+    close_library(s, dir);
+}
+
+#[test]
+fn a_removed_installation_between_save_and_receipt_cannot_be_pinned() {
+    let (mut s, now, dir) = suggested_app();
+    let check = approve(&mut s, now);
+    let panel = s.panel.panel.clone().unwrap();
+    s.finish_panel(&check, Some(Answer::Panel(panel)));
+    // The write has committed, but this visit has not processed its reply.
+    s.apps_worker
+        .finish_library(s.apps_directory.clone().unwrap());
+    let id = library(&s, AppsCommand::List).apps[0].id.clone();
+    library(&s, AppsCommand::DeleteApp { app: id });
+    library(
+        &s,
+        AppsCommand::Create {
+            name: "Reading".into(),
+        },
+    );
+    s.wait_for_apps();
+    assert!(s.panel_request(now, true).is_none());
+    assert!(paint(&s, 16).contains("unavailable"));
+    close_library(s, dir);
+}
+
+#[test]
+fn a_replaced_wrapper_or_denied_read_cannot_approve_a_proposal() {
+    for replaced in [true, false] {
+        let (mut s, now, dir) = suggested_app();
+        let request = approve(&mut s, now);
+        let page = s.panel.panel.clone().unwrap();
+        if replaced {
+            let mut task = s.selected_task().unwrap().clone();
+            task.session_id = Some(vapor_proto::SessionId("other".into()));
+            s.update_tasks(vec![task]);
+        } else {
+            s.finish_panel(&request, None);
+        }
+        s.finish_panel(&request, Some(Answer::Panel(page)));
+        s.wait_for_apps();
+        assert!(library(&s, AppsCommand::List).apps.is_empty());
+        assert!(!s.panel.changing_tabs());
+        close_library(s, dir);
+    }
+}
+
+#[test]
+fn a_short_review_cannot_skip_fields_or_repin_a_deliberately_unpinned_tab() {
+    let (mut s, now, dir) = suggested_app();
+    s.handle_key(Key::Esc);
+    let initial = s.panel.panel.as_mut().unwrap();
+    initial.tabs[0].pinned = false;
+    initial.revision += 1;
+    let original = initial.clone();
+    assert!(paint(&s, 16).contains("Review app"));
+    s.handle_key(Key::Enter);
+    s.wait_for_apps();
+    s.panel.height = Some(4);
+    s.handle_key(Key::End);
+    let first = paint(&s, 16);
+    assert!(
+        first.contains("New app") && !first.contains("Save and link"),
+        "{first}"
+    );
+    s.handle_key(Key::Char('a'));
+    assert!(s.panel_request(now, true).is_none());
+    let mut seen = false;
+    for _ in 0..12 {
+        s.handle_key(Key::End);
+        let screen = paint(&s, 16);
+        if screen.contains("Save and link") {
+            seen = true;
+            break;
+        }
+        assert!(!screen.contains("Save and pin"));
+    }
+    assert!(seen);
+    s.handle_key(Key::Char('a'));
+    let check = s.panel_request(now, true).unwrap();
+    s.finish_panel(&check, Some(Answer::Panel(original.clone())));
+    s.wait_for_apps();
+    let save = s.panel_request(now, true).unwrap();
+    let Request::Set(edit) = &*save else { panic!() };
+    assert!(!edit.tabs[0].pinned && edit.focus == original.focus);
+    close_library(s, dir);
+}
+
+#[test]
+fn a_canceled_proposal_disarms_a_buffered_save_and_late_reply() {
+    let (mut s, now, dir) = suggested_app();
+    let check = approve(&mut s, now);
+    let original = s.panel.panel.clone().unwrap();
+    s.handle_key(Key::Esc);
+    s.handle_key(Key::Char('a'));
+    s.finish_panel(&check, Some(Answer::Panel(original)));
+    s.wait_for_apps();
+    assert!(library(&s, AppsCommand::List).apps.is_empty());
+    assert!(s.panel_request(now, true).is_none());
+    close_library(s, dir);
+}
+
 #[test]
 fn forum_and_two_line_results_scroll_independently_and_keep_their_targets() {
     let (mut s, now) = session(App::Forum);

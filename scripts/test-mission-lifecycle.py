@@ -104,6 +104,8 @@ def check_panel(run, prompt, after_checkpoint=False):
         cli("panel", "context", denied=b"HTTP 403")
         cli("panel", "read", body=mission, denied=b"HTTP 403")
         cli("panel", "set", body=dict(mission, tabs=[], revision=0), denied=b"HTTP 403")
+        late = json.loads((Path.home() / "panel-proposal").read_text())
+        cli("panel", "set", body=late, denied=b"HTTP 403")
         (Path.home() / "panel-closed").touch()
         return
 
@@ -122,25 +124,34 @@ def check_panel(run, prompt, after_checkpoint=False):
                title="Repair guide", format="article", markdown="## Repair"))
     guide = subprocess.check_output(["vapor", "guide"], timeout=6, text=True)
 
-    def example(app, target):
+    def example(app, target=None):
         tabs = [json.loads(value) for value in re.findall(r"`({[^\n`]+})`", guide) if '"app":"' + app + '"' in value]
         tab, = tabs
         assert tab["pinned"] is True
-        return dict(tab, target=target)
+        return tab if target is None else dict(tab, target=target)
 
     forum = example("forum", page["thread_id"])
-    reading = example("links", link["id"])
+    sources = example("links", link["id"])
     first = dict(draft, tabs=[forum], focus=forum["id"])
     saved = cli("panel", "set", body=first)
     assert saved == dict(first, revision=1)
     cli("panel", "set", body=dict(first, id=run), denied=b"HTTP 403")
-    cli("panel", "set", body=dict(draft, tabs=[reading]), denied=b"HTTP 409")
+    cli("panel", "set", body=dict(draft, tabs=[sources]), denied=b"HTTP 409")
     fresh = cli("panel", "read", body=mission)
     assert fresh == saved
-    updated = dict(fresh, tabs=[*fresh["tabs"], reading], focus=reading["id"])
+    updated = dict(fresh, tabs=[*fresh["tabs"], sources], focus=sources["id"])
     assert cli("panel", "set", body=updated) == dict(updated, revision=2)
-    assert cli("panel", "read", body=mission) == dict(updated, revision=2)
-    assert cli("panel", "read") == session
+    current = cli("panel", "read", body=mission)
+    assert current == dict(updated, revision=2)
+    proposal = example("custom")
+    offer = dict(current, tabs=[*current["tabs"], proposal])
+    cli("panel", "set", body=dict(offer, id=run), denied=b"HTTP 403")
+    saved = cli("panel", "set", body=offer)
+    assert saved == dict(offer, revision=3) and cli("panel", "set", body=offer) == saved
+    forged = dict(proposal, title="Custom app", target="0"*32)
+    cli("panel", "set", body=dict(saved, tabs=[forum, sources, forged]), denied=b"HTTP 403")
+    assert cli("panel", "read", body=mission) == saved and cli("panel", "read") == session
+    (Path.home() / "panel-proposal").write_text(json.dumps(dict(saved, focus=proposal["id"])))
 
 
 def replay(directory, spare=False, digest=False, automatic=False, grouped_prompts=None, keep=False,

@@ -4,6 +4,7 @@
 //! Native app designs and private items. Only Share returns a signed file.
 //! No definition can request execution, network access, or a device resource.
 
+mod design;
 mod files;
 mod records;
 mod review;
@@ -31,6 +32,12 @@ pub fn execute(directory: &Path, request: AppsRequest) -> std::result::Result<Ap
     storage::execute(directory, request).map_err(String::from)
 }
 
+enum Change {
+    None,
+    Library,
+    Review,
+}
+
 struct Library {
     revision: u64,
     key: Ed25519KeyPair,
@@ -56,10 +63,23 @@ impl Library {
         Ok(())
     }
 
-    fn run(&mut self, db: &Connection, command: AppsCommand, reply: &mut AppsReply) -> Result<()> {
+    fn run(
+        &mut self,
+        db: &Connection,
+        command: AppsCommand,
+        reply: &mut AppsReply,
+    ) -> Result<Change> {
         use AppsCommand::*;
         match command {
-            List => Ok(()),
+            List => return Ok(Change::None),
+            CreateFromTab {
+                subject,
+                tab_id,
+                title,
+                target,
+            } => {
+                return self.create_from_tab(db, &subject, &tab_id, &title, &target, reply);
+            }
             Create { name } => {
                 if !crate::portable_app::label(&name, 80) {
                     return Err("Enter an app name of up to 80 characters.");
@@ -98,7 +118,12 @@ impl Library {
             }
             DeleteItem { app, id } => self.focus(app, reply)?.remove(&id),
             Restore { app, index } => self.focus(app, reply)?.restore(index),
-        }
+        }?;
+        Ok(if reply.review.is_some() {
+            Change::Review
+        } else {
+            Change::Library
+        })
     }
 
     fn focus(&mut self, app: String, reply: &mut AppsReply) -> Result<&mut Stored> {

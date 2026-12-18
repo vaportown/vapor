@@ -11,6 +11,7 @@ pub mod find;
 pub mod illustration;
 pub mod music;
 mod picker;
+mod proposal;
 pub mod reader;
 #[cfg(test)]
 mod tests;
@@ -91,6 +92,7 @@ pub(crate) enum Control {
     FindKey(Key),
     Docs,
     Custom,
+    Proposal(Box<(Subject, u64, Tab)>, bool),
     ReadKey(Key),
     NoteDetails,
     ReadRow(usize),
@@ -121,6 +123,7 @@ pub(crate) struct Shared {
     selected: usize,
     title: Option<Box<title::Title>>,
     picker: Option<picker::Picker>,
+    proposal: Option<Box<proposal::Proposal>>,
     picker_list: PanelList,
     focused: bool,
     collapsed: bool,
@@ -255,6 +258,7 @@ impl Shared {
     }
 
     fn show(&mut self, index: usize) {
+        self.proposal = None;
         self.picker = None;
         self.title = None;
         self.selected = index;
@@ -472,6 +476,7 @@ impl TuiState {
 
     fn can_suspend_panel(&self) -> bool {
         self.panel_ready_for_reference()
+            && self.panel.proposal.is_none()
             && self.panel.picker.is_none()
             && matches!(self.panel.pending.as_deref(), None | Some(Request::Read(_)))
             && self.panel.next.is_none()
@@ -544,6 +549,7 @@ impl TuiState {
         if !panel.collapsed
             && panel.picker.is_none()
             && let Some(dir) = &self.apps_directory
+            && panel.draft().is_none()
             && let Some(tab) = panel.active().filter(|tab| tab.app == App::Custom)
             && let Some(target) = &tab.target
         {
@@ -598,6 +604,9 @@ impl TuiState {
                 .is_some_and(|q| Arc::ptr_eq(q, request))
         {
             return;
+        }
+        if let (Request::Read(_), Some(Answer::Panel(page))) = (&**request, &response) {
+            self.check_proposal(page);
         }
         let panel = &mut self.panel;
         panel.pending = None;
@@ -685,16 +694,29 @@ impl TuiState {
                 }
             }
             (_, _) => {
-                panel.error = Some(if matches!(&**request, Request::Set(_)) {
-                    "Edit unconfirmed · r refresh"
-                } else {
-                    "Tabs unavailable · r refresh"
+                panel.error = Some(match &**request {
+                    Request::Set(next)
+                        if panel.draft().is_some_and(|tab| {
+                            next.tabs.iter().any(|t| {
+                                t.id == tab.id
+                                    && t.app == App::Custom
+                                    && t.target
+                                        .as_deref()
+                                        .is_some_and(vapor_proto::panel::design::installation_id)
+                            })
+                        }) =>
+                    {
+                        "Saved here · r refresh"
+                    }
+                    Request::Set(_) => "Edit unconfirmed · r refresh",
+                    _ => "Tabs unavailable · r refresh",
                 });
                 // A queued continuation has no current tab after a failed
                 // refresh. Drop it together with the previously displayed page.
                 panel.next = None;
                 panel.forum = Forum::default();
                 panel.picker = None;
+                panel.proposal = None;
                 panel.panel = None;
                 panel.title = None;
                 panel.reader = reader::Reader::default();
@@ -734,6 +756,17 @@ impl TuiState {
     pub(crate) fn panel_control(&mut self, control: Control) -> Option<TuiAction> {
         if !self.owns_panel() {
             return None;
+        }
+        if let Control::Proposal(_, save) = &control {
+            if !self.panel.collapsed && Some(&control) == self.frame.borrow().app_choice.as_ref() {
+                self.panel.focused = true;
+                self.proposal_input(if *save { Key::Char('a') } else { Key::Enter });
+            }
+            return None;
+        }
+        if self.panel.proposal.is_some() && !matches!(control, Control::Taller | Control::Shorter) {
+            self.panel.proposal = None;
+            self.frame.borrow_mut().clear();
         }
         if let Control::TitleKey(key) = control {
             self.title_key(key, crossterm::event::KeyModifiers::empty());
@@ -913,6 +946,9 @@ impl TuiState {
 
     fn panel_input(&mut self, key: Key, wheel: bool) -> Option<TuiAction> {
         if !self.owns_panel() {
+            return None;
+        }
+        if self.proposal_input(key) {
             return None;
         }
         if key == Key::Char('f') && self.panel.active().is_some_and(|tab| tab.app == App::Forum) {
@@ -1357,6 +1393,8 @@ impl TuiState {
                     panel.draw_music(self, frame, body);
                 } else if tab.app == App::Files {
                     panel.files.draw(self, frame, body);
+                } else if panel.draft().is_some() {
+                    self.draw_proposal(frame, body);
                 } else if tab.app == App::Custom && self.apps_directory.is_some() {
                     let lines = panel.custom.as_ref().map_or_else(
                         || {

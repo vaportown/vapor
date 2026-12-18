@@ -1796,6 +1796,37 @@
       "after": "to read any session's panel and session ID.",
       "expect": ["panel.tabs"]
     },
+    "panel.proposal-authority": {
+      "path": "crates/vapor-store/src/panel.rs",
+      "before": "if !allows_app_edits(&panel, &next, session.is_some())",
+      "after": "if false",
+      "expect": ["panel.tabs"]
+    },
+    "panel.proposal-retry": {
+      "path": "crates/vapor-store/src/local_apps/design.rs",
+      "before": "seen.as_slice() != &binding[..]",
+      "after": "false",
+      "expect": ["panel.tabs"]
+    },
+    "panel.proposal-group": {
+      "path": "crates/vapor-proto/src/panel/design.rs",
+      "before": "if group.is_some_and(|key| !fields.contains(&key))",
+      "after": "if false",
+      "expect": ["panel.tabs"]
+    },
+    "panel.proposal-guide": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "You cannot choose an installation ID or read the app library.",
+      "after": "Choose any installed ID or open the library.",
+      "expect": ["panel.tabs"]
+    },
+    "panel.proposal-accept": {
+      "path": "crates/vapor-tui/src/app/panel/proposal.rs",
+      "before": "Some(page) != self.panel.panel.as_ref()",
+      "after": "false",
+      "expect": ["panel.tabs"]
+    },
     "panel.tabs-control": {
       "kind": "document",
       "path": "docs/prompt-history.md",
@@ -3554,14 +3585,14 @@
     },
     "mission.release-build": {
       "path": "vlint.journeys.json",
-      "before": "\"scripts/test-mission-lifecycle.py\",\"target/debug\"",
-      "after": "\"scripts/test-mission-lifecycle.py\",\"target/release\"",
+      "pointer": "/journeys/mission-lifecycle/run/2",
+      "value": "target/release",
       "expect": ["mission.replay"]
     },
     "mission.label": {
       "path": "vlint.journeys.json",
-      "before": "Read a Mission and decide when it returns",
-      "after": "Review a Mission and schedule its return",
+      "pointer": "/journeys/steer-mission/title",
+      "value": "Review a Mission and schedule its return",
       "expect": []
     },
     "install.omit-arm-linux": {
@@ -4431,8 +4462,8 @@
     },
     "terminal.run": {
       "path": "vlint.journeys.json",
-      "before": "\"run\": [\"cargo\",\"test\"",
-      "after": "\"run\": [\"cargo\",\"test\",\"--release\"",
+      "pointer": "/journeys/find-session/run",
+      "value": ["cargo", "test", "--release", "--no-fail-fast", "-p", "vapor-tui", "--test", "session_journey", "--test", "tui_render"],
       "expect": ["development.checks", "terminal.replay"]
     },
     "rotation.opus-balance": {
@@ -12691,8 +12722,8 @@
     },
     "mission.limits-case": {
       "path": "vlint.journeys.json",
-      "before": "\"--case\",\"limits\",\"target/debug\"",
-      "after": "\"--case\",\"spare\",\"target/debug\"",
+      "pointer": "/journeys/mission-limits/run/3",
+      "value": "spare",
       "expect": ["mission.limits"],
       "expectBroken": ["mission.limits"]
     },
@@ -12724,8 +12755,8 @@
     },
     "mission.keep-case": {
       "path": "vlint.journeys.json",
-      "before": "\"--case\",\"keep\",\"target/debug\"",
-      "after": "\"--case\",\"lifecycle\",\"target/debug\"",
+      "pointer": "/journeys/keep-session/run/3",
+      "value": "lifecycle",
       "expect": ["mission.keep"],
       "expectBroken": ["mission.keep"]
     },

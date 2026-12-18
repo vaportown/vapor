@@ -332,8 +332,8 @@
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Traced the Forum cursor and both answer paths through the current Mission supervisor. The private lifecycle kept another project from the answer. Context, read and edit all stopped after checkpoint. The paused Mission waited for resume, then delivered the exact answer to one new pass. Competing answers, restart and replayed cursors produced no duplicate wake in the store checks.",
-    "fingerprint": "8fa56248665917d6c1aa901e209b3e7b3dbb5cdbb2b1505b5dd5529e5d1201ec"
+    "evidence": "The private Mission used the three distinct documented tab IDs. Only the active pass could edit its panel. An unrelated project could not answer. The paused Mission stayed idle until resume, then delivered the answer to one new pass. Store tests kept competing answers, restart and replayed cursor events from launching duplicate passes.",
+    "fingerprint": "391f76c097eb37bd6292250c162ddab2db8eb61be5f3f46d8229778e60e435b9"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -482,8 +482,8 @@
   "panel.tabs": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The active wrapper received its session panel and a distinct Mission subject through panel context. It recovered both ordered pins after a stale revision. Checkpointing closed context, read and set. A separately enrolled session could not read or edit that live Mission even after adopting the pass ID. A regular Browser session had no Mission subject, kept Forum and Sources during a concurrent edit and respected a manual unpin.",
-    "fingerprint": "c11ff2a8ca2ef671834a96eba1000198f68fa896fa267522c920c83312a9036a"
+    "evidence": "The enrolled session and active Mission pass proposed an app on separate panels. After checkpoint, the host refused context, read, stale edit and the saved proposal. The guide examples have distinct IDs. A real terminal review left no copy on cancel, then saved one private copy and linked its exact ID. The wrapper could unpin but not substitute another installation. Store tests cover rollback and replay. A delayed reply cannot link a deleted or replaced copy.",
+    "fingerprint": "1951b52eb09a0aeb5f001ac71f7a9f3f624211beeef28a008dd1da4be3772e66"
   },
   "plugin.output": {
     "assessment": "supported",
