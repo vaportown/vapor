@@ -128,7 +128,7 @@ pub fn save_preferences(home: &Path, prefs: &MissionRoutingPreferences) -> Resul
         file.write_all(b"\n")?;
         file.sync_all()?;
         fs::rename(&tmp, &path)?;
-        File::open(dir)?.sync_all()
+        private_file::sync_dir(dir)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);

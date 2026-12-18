@@ -696,6 +696,10 @@ pub struct CliAgyLogin {
 impl CliAgyLogin {
     /// Starts an isolated `agy` PTY session with `$BROWSER` redirected to a private capture helper.
     pub fn start(bin: &str, home_dir: &Path) -> Result<Self, String> {
+        // The browser helper below is a POSIX shell script. Refuse before creating
+        // a folder where no shell can run it.
+        let shell = vapor_os::process::posix_shell()
+            .map_err(|e| format!("Vapor could not start the sign-in: {e}"))?;
         let dir = std::env::temp_dir().join(format!(
             "vapor-agy-login-{}-{}-{:016x}",
             std::process::id(),
@@ -721,7 +725,7 @@ impl CliAgyLogin {
             part = quoted(&login.dir.join("url.part")),
             url = quoted(&url_file),
         );
-        write_helper(&helper, &script)?;
+        write_helper(shell, &helper, &script)?;
 
         let mut command = Command::new("python3");
         command
@@ -840,10 +844,10 @@ impl SlotAuthDriver for AgySlotAuthDriver {
     }
 }
 
-fn write_helper(path: &Path, script: &str) -> Result<(), String> {
+fn write_helper(shell: &Path, path: &Path, script: &str) -> Result<(), String> {
     let failed =
         |e: &dyn std::fmt::Display| format!("Vapor could not write the sign-in helper: {e}");
-    let mut child = Command::new("/bin/sh")
+    let mut child = Command::new(shell)
         .args([
             "-c",
             "umask 077 && set -C && cat > \"$1\" && chmod 700 \"$1\"",

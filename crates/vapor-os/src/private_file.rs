@@ -149,6 +149,20 @@ pub enum Create {
     Append,
 }
 
+/// Syncs a folder, so the names in it survive a power loss. Windows cannot
+/// sync a folder opened this way and records the rename in its own journal.
+pub fn sync_dir(dir: &std::path::Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
 /// Supply this mode when a caller chooses the directory name through a temporary-file builder.
 pub fn directory_permissions() -> io::Result<std::fs::Permissions> {
     #[cfg(unix)]

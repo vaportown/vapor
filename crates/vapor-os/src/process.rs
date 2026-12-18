@@ -212,6 +212,18 @@ pub fn kill_group(group: u32) -> io::Result<()> {
     }
 }
 
+/// The shell that runs a POSIX helper script, where this system has one.
+pub fn posix_shell() -> io::Result<&'static std::path::Path> {
+    #[cfg(unix)]
+    {
+        Ok(std::path::Path::new("/bin/sh"))
+    }
+    #[cfg(not(unix))]
+    {
+        Err(crate::unsupported("running a shell helper"))
+    }
+}
+
 /// Waits for output or pipe closure. A zero timeout checks readiness
 /// immediately and reports an interruption as an error. For positive
 /// waits, a timeout or interruption lets the caller check its deadline.

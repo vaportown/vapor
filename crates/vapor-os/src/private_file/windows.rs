@@ -84,9 +84,11 @@ fn local_path(path: &Path) -> io::Result<PathBuf> {
 
 /// Open one component only after its parent is pinned. Classify the handle,
 /// never the target of a name that might be a junction or another reparse point.
+/// Windows applies share modes only between handles that hold a data, execute or
+/// delete right, so ask to traverse. An attribute-only handle would not stop a rename.
 fn component(path: &Path) -> io::Result<(File, fs::Metadata)> {
     let entry = File::options()
-        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(path)?;
