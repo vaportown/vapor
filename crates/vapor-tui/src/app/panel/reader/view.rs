@@ -112,6 +112,7 @@ impl Reader {
         if let Some(edit) = &self.editing {
             let mut rows = Vec::new();
             let mut preview = None;
+            let mut meeting_button = None;
             let (key, label, extra) = match edit {
                 Edit::Search(q) => {
                     rows.push(format!(
@@ -125,6 +126,24 @@ impl Reader {
                     ));
                     (Key::Enter, "Enter search", " · Esc cancel")
                 }
+                Edit::Meeting { .. } if self.mic.confirmation.is_some() => {
+                    if body.height < 3 || body.width < 26 {
+                        frame.render_widget(
+                            Line::styled("Esc cancel · Enlarge panel", muted),
+                            line(body.y),
+                        );
+                        return;
+                    }
+                    if let Some(token) = &self.mic.confirmation {
+                        state.frame.borrow_mut().reader_confirmation = Arc::downgrade(token);
+                    }
+                    rows.push("Start meeting on this Mac?".into());
+                    rows.push("Up to 4 hours · F3 finish".into());
+                    if body.height >= 4 {
+                        rows.push("Review before saving".into());
+                    }
+                    (Key::Enter, "Enter start", " · Esc cancel")
+                }
                 Edit::Meeting {
                     note,
                     body: editing_text,
@@ -135,16 +154,25 @@ impl Reader {
                         if *editing_text { " " } else { "›" },
                         tail(&note.title, body.width.saturating_sub(9))
                     ));
-                    rows.push(format!(
-                        "{} {} · {} B",
-                        if *editing_text { "›" } else { " " },
-                        if note.personal {
-                            "Personal note"
-                        } else {
-                            "Transcript"
-                        },
-                        note.transcript.len()
-                    ));
+                    let prefix = if *editing_text { "›" } else { " " };
+                    let field = if note.personal {
+                        "Personal note"
+                    } else {
+                        "Transcript"
+                    };
+                    let mut summary = format!("{prefix} {field} · {} B", note.transcript.len());
+                    if !note.personal && !*frozen && !self.mic.active() && self.notice.is_none() {
+                        let label = "F3 meeting";
+                        if summary.width() + 3 + label.width() > usize::from(body.width) {
+                            summary = format!("{prefix} {field}");
+                        }
+                        summary.push_str(" · ");
+                        if summary.width() + label.width() <= usize::from(body.width) {
+                            meeting_button = Some((rows.len(), summary.width() as u16, label));
+                            summary.push_str(label);
+                        }
+                    }
+                    rows.push(summary);
                     rows.push(if let Some(live) = self.mic.preview() {
                         tail(live, body.width)
                     } else if note.transcript.is_empty() {
@@ -158,14 +186,18 @@ impl Reader {
                         preview = Some((rows.len(), note.transcript.as_str(), true));
                         String::new()
                     });
-                    if !*frozen && self.notice.is_none() && body.height >= 5 {
-                        rows.push(if note.personal {
-                            "Only you can read this note".into()
-                        } else {
-                            self.mic.status()
-                        });
-                    }
                     if self.mic.active() {
+                        rows.push(self.mic.status());
+                    } else if !*frozen && self.notice.is_none() && body.height >= 5 {
+                        if note.personal {
+                            rows.push("Only you can read this note".into());
+                        } else {
+                            rows.push(self.mic.status());
+                        }
+                    }
+                    if self.mic.long() {
+                        (Key::F(3), "F3 finish", " · Esc keep")
+                    } else if self.mic.active() {
                         (Key::F(2), "F2 stop", " · Esc stop")
                     } else if *frozen {
                         (Key::Char('s'), "Ctrl-S retry", " · Esc cancel")
@@ -270,7 +302,22 @@ impl Reader {
             if let Some(notice) = self.notice
                 && !matches!(edit, Edit::Discard { .. })
             {
+                if let Some(offset) = notice.find("F3 ")
+                    && notice.width() <= usize::from(body.width)
+                    && matches!(edit, Edit::Meeting { frozen: false, note, .. } if !note.personal)
+                {
+                    let (prefix, label) = notice.split_at(offset);
+                    meeting_button = Some((rows.len(), prefix.width() as u16, label));
+                }
                 rows.push(notice.into())
+            }
+            if body.height == 1 && self.mic.long() {
+                let status = self.mic.status();
+                let short = status
+                    .split_once(" · ")
+                    .map_or(status.as_str(), |(_, time)| time);
+                button(frame, body, Key::F(3), &format!("F3 finish · {short}"));
+                return;
             }
             let count = body.height.saturating_sub(1) as usize;
             let skip = rows.len().saturating_sub(count);
@@ -299,6 +346,16 @@ impl Reader {
                     ),
                     line(next),
                 );
+                if let Some((index, offset, label)) = meeting_button
+                    && index == i + skip
+                {
+                    button(
+                        frame,
+                        Rect::new(body.x + offset, next, label.width() as u16, 1),
+                        Key::F(3),
+                        label,
+                    );
+                }
                 next += 1;
             }
             if self.busy {

@@ -10,8 +10,8 @@ fn probe_recovers_upgraded_codex_harness_with_external_peer_and_retries_stuck_re
     use vapor_core::contracts::RoutingPolicy;
     use vapor_core::lease::provider_readiness;
     use vapor_proto::{
-        AccountId, AccountReadiness, AccountRecord, BasisPoints, HostId, PoolSnapshot,
-        ProviderKind, QuotaWindow, UsageSnapshot,
+        AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, BasisPoints, HostId,
+        ModelTier, PoolSnapshot, ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
     };
     use vapord::state::DaemonState;
 
@@ -24,6 +24,7 @@ fn probe_recovers_upgraded_codex_harness_with_external_peer_and_retries_stuck_re
         let home = tempdir.path().to_path_buf();
         for rel in [
             ".codex",
+            ".config/vapor/profiles/claude/other",
             ".config/vapor/profiles/codex/codex-5",
             ".config/vapor/profiles/codex/codex-5-2",
             ".local/state/custom/codex-ext/home",
@@ -41,20 +42,30 @@ while IFS= read -r line; do
     case "$line" in
     *'"method":"initialize"'*) out='{}' ;;
     *'"method":"account/read","params":{"refreshToken":false}}')
-        out=$(cat "$CODEX_HOME/account.json" 2>/dev/null) || exit 1 ;;
+        IFS= read -r out < "$CODEX_HOME/account.json" || exit 1 ;;
     *'"method":"account/rateLimits/read"'*)
+        echo read >> "$CODEX_HOME/reads"
         if [ -f "$CODEX_HOME/claimed" ] && [ -f "$CODEX_HOME/limits-after.json" ]; then
-            out=$(cat "$CODEX_HOME/limits-after.json")
+            IFS= read -r out < "$CODEX_HOME/limits-after.json" || exit 1
         else
-            out=$(cat "$CODEX_HOME/limits.json" 2>/dev/null) || exit 1
+            IFS= read -r out < "$CODEX_HOME/limits.json" || exit 1
         fi ;;
     *'"method":"account/rateLimitResetCredit/consume"'*)
         : > "$CODEX_HOME/claimed"
         out='{"outcome":"reset"}' ;;
     *) exit 1 ;;
     esac
-    echo "{\"id\":$id,\"result\":$out}"
+    printf '{"id":%s,"result":%s}\n' "$id" "$out"
 done
+"#,
+            0o700,
+        );
+        let claude = home.join("mock-claude");
+        vapor_test_support::write_executable(
+            &claude,
+            r#"#!/bin/sh
+: > "$HOME/claude-status-read"
+echo '{"loggedIn":false}'
 "#,
             0o700,
         );
@@ -70,7 +81,7 @@ done
             .env(CHILD, &home)
             .env("VAPOR_CODEX_BIN", bin)
             .env("VAPOR_AGY_BIN", "/nonexistent/agy")
-            .env("VAPOR_CLAUDE_BIN", "/nonexistent/claude")
+            .env("VAPOR_CLAUDE_BIN", claude)
             .status()
             .unwrap();
         drop(tempdir);
@@ -106,16 +117,9 @@ done
                     }
                 }
             });
-            fs::write(
-                dir.join("account.json"),
-                serde_json::to_string(&account).unwrap(),
-            )
-            .unwrap();
-            fs::write(
-                dir.join("limits.json"),
-                serde_json::to_string(&limits).unwrap(),
-            )
-            .unwrap();
+            // One line per reply lets the helper read it without another process.
+            fs::write(dir.join("account.json"), format!("{account}\n")).unwrap();
+            fs::write(dir.join("limits.json"), format!("{limits}\n")).unwrap();
         };
 
     fs::write(default_dir.join("config.toml"), "").unwrap();
@@ -221,14 +225,76 @@ done
     ));
     seed.note_account_limit(&AccountId("codex:ext".into()), now + 420_000, now - 60)
         .unwrap();
-    fs::write(
-        &state_path,
-        serde_json::to_vec(&seed.snapshot(now)).unwrap(),
-    )
-    .unwrap();
+    let initial = serde_json::to_vec(&seed.snapshot(now)).unwrap();
+    fs::write(&state_path, &initial).unwrap();
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
+        // spec[verify session.rotation.at-limit]
+        // The wrapper still holds the original lease. Only Claude appears
+        // ready, but another Codex profile has already regained capacity.
+        let rotation_path = home.join(".config/vapor/rotation.json");
+        fs::write(&rotation_path, &initial).unwrap();
+        let rotating = DaemonState::load_for_host(
+            RoutingPolicy::default(),
+            Some(rotation_path),
+            None,
+            HostId("local".into()),
+        )
+        .unwrap()
+        .with_home_dir(home.clone());
+        let other_dir = home.join(".config/vapor/profiles/claude/other");
+        let mut other = make_row(
+            "claude:other",
+            &other_dir,
+            AccountReadiness::Ready,
+            10,
+            now + 600,
+        );
+        other.provider = ProviderKind::Claude;
+        rotating
+            .ledger()
+            .write()
+            .await
+            .upsert_account(other.clone());
+        let mut request = AcquireLeaseRequest {
+            session_id: SessionId("rotating".into()),
+            host_id: HostId("local".into()),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: true,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 300,
+        };
+        let source = rotating
+            .acquire_lease(request.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.account_id.0, "codex:default");
+        assert!(!codex_5_2_dir.join("reads").exists());
+        rotating
+            .ledger()
+            .write()
+            .await
+            .note_account_limit(&source.account_id, now + 450_000, now)
+            .unwrap();
+        request.exclude_accounts.push(source.account_id);
+        let next = rotating.acquire_lease(request).await.unwrap().unwrap();
+        assert_eq!(next.account_id.0, "codex:codex-5-2");
+        assert!(!home.join("claude-status-read").exists());
+        let pool = rotating.ledger().read().await;
+        let retained = pool.get_account(&other.id).unwrap();
+        assert_eq!(retained.readiness, other.readiness);
+        assert_eq!(retained.usage, other.usage);
+        drop(pool);
+        assert!(codex_5_2_dir.join("reads").exists());
+        assert!(!codex_5_2_dir.join("claimed").exists());
+        assert_eq!(rotating.snapshot().await.leases.len(), 2);
+        rotating.ledger().read().await.verify_invariants().unwrap();
+
         let state = DaemonState::load_for_host(
             RoutingPolicy::default(),
             Some(state_path.clone()),
@@ -239,6 +305,8 @@ done
         .with_home_dir(home.clone());
 
         let snap = state.probe_local_usage_with_home(&home).await.unwrap();
+        assert!(home.join("claude-status-read").exists());
+        fs::rename(other_dir, home.join("claude-tested")).unwrap();
         let upgraded = snap
             .accounts
             .iter()
@@ -487,12 +555,12 @@ done
         });
         fs::write(
             codex_5_2_dir.join("limits.json"),
-            serde_json::to_string(&limits_before).unwrap(),
+            format!("{limits_before}\n"),
         )
         .unwrap();
         fs::write(
             codex_5_2_dir.join("limits-after.json"),
-            serde_json::to_string(&limits_after).unwrap(),
+            format!("{limits_after}\n"),
         )
         .unwrap();
         let mut reset_seed = PoolLedger::new();

@@ -293,6 +293,7 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
         "local-forum-quotes-v1",
         "local-forum-quotes-origin-session-v1",
         vapor_proto::chapters::FEATURE,
+        vapor_proto::chapters::TIMELINE_FEATURE,
         vapor_proto::chapters::SUMMARIES_FEATURE,
         vapor_proto::chapters::BOUND_SUMMARIES_FEATURE,
         vapor_proto::chapters::REPLY_EXCERPT_FEATURE,

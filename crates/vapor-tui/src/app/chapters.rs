@@ -3,6 +3,8 @@
 
 //! Read one selected conversation. Only an open reader can request its history.
 
+mod timeline;
+
 use super::{SessionSource, TuiAction, TuiState};
 use crate::{
     document::{Document, row_starts, source_text},
@@ -32,6 +34,8 @@ struct Chapter {
     #[serde(flatten)]
     info: ChapterSummary,
     turns: Option<Vec<TurnSummary>>,
+    #[serde(skip)]
+    prior: Option<timeline::Prior>,
 }
 
 // Pending originals belong to the short-lived grid preview. Never keep them in the reader.
@@ -93,7 +97,9 @@ impl History {
         source: &SessionSource,
         confirmed_trail: Option<&str>,
     ) -> Option<Self> {
-        let history: Self = serde_json::from_value(value).ok()?;
+        let mut value = value;
+        let earlier = value.as_object_mut()?.remove("earlier");
+        let mut history: Self = serde_json::from_value(value).ok()?;
         let provider = source.provider.as_str();
         let trail = &history.trail_session_id;
         if let Some(previous) = confirmed_trail {
@@ -113,7 +119,8 @@ impl History {
                 return None;
             }
         }
-        history.accepts(query).then_some(history)
+        history.join(query, earlier)?;
+        Some(history)
     }
 
     // A receipt-only host can omit the compact Trail binding. An explicit
@@ -135,10 +142,12 @@ impl History {
             return false;
         }
         let Some(row) = batch.sessions.iter().find(|r| r.task_id == self.task_id) else {
-            return self.source == "indexed_activity" || self.chapters.is_empty();
+            return self.source == "indexed_activity"
+                || self.chapters.last().is_none_or(|c| c.prior.is_some());
         };
         self.chapters.last().is_some_and(|current| {
-            self.same_source(row)
+            current.prior.is_none()
+                && self.same_source(row)
                 && row.chapter == current.info
                 && Some(&row.latest_turn)
                     == current
@@ -153,7 +162,21 @@ impl History {
         let Some(mut turns) = self.chapters.get_mut(index).and_then(|c| c.turns.take()) else {
             return false;
         };
-        if index + 1 == self.chapters.len() {
+        let last = self.chapters.len() == index + 1;
+        if let Some(prior) = &self.chapters[index].prior {
+            if last
+                || self.chapters[index + 1]
+                    .prior
+                    .as_ref()
+                    .is_none_or(|next| next.trail != prior.trail)
+            {
+                self.chapters[index]
+                    .prior
+                    .as_mut()
+                    .expect("previous source")
+                    .latest = turns.pop();
+            }
+        } else if last {
             self.latest_turn = turns.pop();
         }
         true
@@ -217,6 +240,7 @@ struct TurnLink {
 #[derive(Clone)]
 pub(crate) struct Reader {
     selected: SessionSource,
+    scope: [u8; 32],
     pending: Option<Arc<ChapterQuery>>,
     recheck: Option<Arc<ChapterQuery>>,
     confirmed: Option<Arc<ChapterQuery>>,
@@ -255,12 +279,25 @@ impl TuiState {
         self.chapter_source().is_some()
     }
 
+    fn chapter_scope(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        serde_json::to_writer(
+            &mut digest,
+            &vapor_proto::chapters::visit_scope(self.selected_task()?),
+        )
+        .ok()?;
+        Some(digest.finalize().into())
+    }
+
     pub(crate) fn open_chapters(&mut self) -> Option<TuiAction> {
         let selected = self.chapter_source()?.clone();
+        let scope = self.chapter_scope()?;
         self.close_original();
         self.editor = vapor_app_core::InputMode::Normal;
         self.chapters = Some(Box::new(Reader {
             selected,
+            scope,
             pending: None,
             recheck: None,
             confirmed: None,
@@ -286,7 +323,8 @@ impl TuiState {
 
     pub(super) fn check_chapters(&mut self) {
         if let Some(open) = &self.chapters
-            && Some(&open.selected) != self.chapter_source()
+            && (Some(&open.selected) != self.chapter_source()
+                || self.chapter_scope() != Some(open.scope))
         {
             self.close_chapters();
         }
@@ -305,7 +343,9 @@ impl TuiState {
         // A local collapse keeps the identity of the outstanding read. The
         // next recheck need not fetch turns the person has since hidden.
         if query.expand.is_some() && !h.chapters.iter().any(|c| c.turns.is_some()) {
-            Arc::make_mut(query).expand = None;
+            let next = Arc::make_mut(query);
+            next.expand = None;
+            next.earlier = None;
         }
         Some(query.clone())
     }
@@ -315,6 +355,26 @@ impl TuiState {
         read: &super::SummaryRead,
         rows: SessionSummaries,
         check: Option<(Arc<ChapterQuery>, serde_json::Value)>,
+    ) -> bool {
+        self.apply_checked_summaries(read, rows, check, false)
+    }
+
+    pub fn apply_timeline_summaries(
+        &mut self,
+        read: &super::SummaryRead,
+        rows: SessionSummaries,
+        query: Arc<ChapterQuery>,
+        value: serde_json::Value,
+    ) -> bool {
+        self.apply_checked_summaries(read, rows, Some((query, value)), true)
+    }
+
+    fn apply_checked_summaries(
+        &mut self,
+        read: &super::SummaryRead,
+        rows: SessionSummaries,
+        check: Option<(Arc<ChapterQuery>, serde_json::Value)>,
+        covers_native: bool,
     ) -> bool {
         if !read.is_current(self) {
             return false;
@@ -330,7 +390,7 @@ impl TuiState {
         {
             self.close_chapters();
         }
-        self.apply_batch(read, Some(rows), false)
+        self.apply_batch(read, Some(rows), covers_native)
     }
 
     // spec[impl session.timeline.live-history]
@@ -383,7 +443,16 @@ impl TuiState {
         if !Arc::ptr_eq(pending, request) {
             return false;
         }
-        open.confirmed = open.pending.take();
+        // Keep the exact earlier target only for a lost or temporarily
+        // unavailable read. A revoked or stale source needs a fresh overview.
+        let retry_earlier = request.earlier.is_some()
+            && reply.as_ref().is_none_or(|body| {
+                body["state"] == "unavailable"
+                    && matches!(
+                        body["reason"].as_str(),
+                        Some("reader_busy" | "host_unavailable")
+                    )
+            });
         open.history = reply.and_then(|body| {
             History::read(
                 body,
@@ -392,6 +461,10 @@ impl TuiState {
                 open.confirmed_trail.as_deref(),
             )
         });
+        open.confirmed = open
+            .pending
+            .take()
+            .filter(|_| open.history.is_some() || retry_earlier);
         open.index = 0;
         if let Some(history) = &open.history {
             if open.saw_batch
@@ -402,6 +475,12 @@ impl TuiState {
             {
                 self.close_chapters();
                 return false;
+            }
+            if !history.has_earlier()
+                && request.timeline.is_some()
+                && let Some(query) = &mut open.confirmed
+            {
+                Arc::make_mut(query).timeline = None;
             }
             open.confirmed_trail
                 .get_or_insert_with(|| history.trail_session_id.clone());
@@ -533,11 +612,9 @@ impl Reader {
             return false;
         };
         let mut query = query.clone();
-        query.expand = history
-            .chapters
-            .iter()
-            .find(|c| c.turns.is_some())
-            .map(|c| c.info.first_turn);
+        let expanded = history.chapters.iter().find(|c| c.turns.is_some());
+        query.expand = expanded.map(|c| c.info.first_turn);
+        query.earlier = expanded.and_then(|c| c.prior.as_ref().map(|p| p.trail.clone()));
         self.recheck = Some(Arc::new(query));
         true
     }
@@ -573,6 +650,7 @@ impl Reader {
         // Keep the exact displayed prefix and require a strictly later tail.
         // A correction, denial, withdrawal, or different source closes it.
         if self.index + 1 >= old.chapters.len()
+            || !next.same_prior_chapters(old)
             || next.source != old.source
             || next.chapters.get(..=self.index) != old.chapters.get(..=self.index)
             || next.chapters.last().map(|c| c.info.last_turn)
@@ -589,21 +667,47 @@ impl Reader {
 
     fn toggle(&mut self) {
         let mut expand = None;
+        let mut earlier = None;
         if let Some(h) = &mut self.history {
             if h.collapse(self.index) {
                 return;
             }
-            expand = h.chapters.get(self.index).map(|c| c.info.first_turn);
+            if let Some(chapter) = h.chapters.get(self.index) {
+                expand = Some(chapter.info.first_turn);
+                earlier = chapter.prior.as_ref().map(|p| p.trail.clone());
+            }
         }
-        let s = &self.selected;
         self.recheck = None;
         self.saw_batch = false;
+        if self.history.is_none()
+            && let Some(retry) = self.confirmed.as_deref().filter(|q| q.earlier.is_some())
+        {
+            // A delayed response belongs to the previous attempt. Retry
+            // the exact source and chapter with a fresh request identity.
+            self.pending = Some(Arc::new(retry.clone()));
+            return;
+        }
+        let s = &self.selected;
+        let timeline = if s
+            .wrapper
+            .as_ref()
+            .is_some_and(|w| !w.0.starts_with("mission-"))
+            && self.history.as_ref().is_none_or(History::has_earlier)
+        {
+            s.native.as_ref().and_then(|n| {
+                vapor_app_core::presenter::trail_session_id(s.provider.as_str(), n["id"].as_str()?)
+            })
+        } else {
+            None
+        };
         self.pending = Some(Arc::new(ChapterQuery {
             host_id: s.host.as_ref().map(|h| h.0.clone()).unwrap_or_default(),
             task_id: s.task_id.clone(),
             session_id: s.wrapper.as_ref().map(|w| w.0.clone()),
             expand,
             completion_only: false,
+            timeline,
+            earlier,
         }));
     }
 
@@ -627,11 +731,16 @@ impl Reader {
         };
         let number = self.index + 1;
         let count = history.chapters.len();
-        let current = number == count;
+        let prior = chapter.prior.as_ref();
+        let current = number == count && prior.is_none();
         let role = if current { " · Current" } else { "" };
         self.page
             .push(&format!("Chapter {number} of {count}{role}\n"), accent);
-        if history.source == "indexed_activity" {
+        if let Some(prior) = prior {
+            let (_, name, _) = crate::ui::provider(prior.provider);
+            self.page.push(&format!("Earlier · {name}\n"), accent);
+        }
+        if prior.map_or(&history.source, |p| &p.source) == "indexed_activity" {
             self.page.push("Indexed activity\n", accent);
         }
         if let Some(title) = &chapter.info.title {
@@ -640,7 +749,9 @@ impl Reader {
         }
         self.page
             .push(&source_text(&chapter.info.summary), Style::default());
-        let latest = if current {
+        let latest = if let Some(prior) = prior {
+            prior.latest.as_slice()
+        } else if current {
             history.latest_turn.as_slice()
         } else {
             &[]
@@ -657,7 +768,9 @@ impl Reader {
             self.page.push(&format!("{label} {}\n", turn.turn), accent);
             self.page
                 .push(&source_text(&turn.summary), Style::default());
-            if let Some(query) = history.original(turn) {
+            if prior.is_none()
+                && let Some(query) = history.original(turn)
+            {
                 self.links.push(TurnLink {
                     bytes: start..self.page.text().len(),
                     query,

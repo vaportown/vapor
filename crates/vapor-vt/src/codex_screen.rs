@@ -180,7 +180,7 @@ pub(crate) enum Reading {
 }
 
 /// Rows searched upward from the screen's last row for the editor.
-const EDITOR_REACH: usize = 31;
+const EDITOR_REACH: usize = 48;
 /// Rows the status block above the editor can take: its marker, its details, a tip and the
 /// messages queued behind the turn.
 const ACTIVITY_REACH: usize = 12;
@@ -306,17 +306,20 @@ fn status_footer(text: &str, after_model: bool) -> bool {
         })
 }
 
-/// Codex can wrap the session title or Main's badge onto a second row
-/// between the model and shortcuts. Require the editor rule and both status rows.
+/// A title or directory can wrap below the model even without the shortcut
+/// row. An isolated badge or ellipsis needs the rule and shortcuts as well.
 // spec[impl session.rotation.at-limit]
 fn wrapped_model_footer(below: &[String], index: usize, model_at: Option<usize>) -> bool {
     let Some(model) = model_at else { return false };
-    if index != model + 1
-        || model == 0
-        || !is_decorative(&below[model - 1])
-        || !below.get(index + 1).is_some_and(|line| {
+    if model == 0 || index != model + 1 {
+        return false;
+    }
+    let ruled = is_decorative(&below[model - 1]);
+    let next = below.get(index + 1);
+    if (!ruled && !is_blank(&below[model - 1]))
+        || next.is_some_and(|line| {
             let row = strip_box_frame(line);
-            shortcut_footer(row, false) || warning_footer(row)
+            !shortcut_footer(row, false) && !warning_footer(row)
         })
     {
         return false;
@@ -324,14 +327,42 @@ fn wrapped_model_footer(below: &[String], index: usize, model_at: Option<usize>)
     let Some(title) = below[index].strip_prefix(INDENT) else {
         return false;
     };
+    let title = title.trim_end();
+    let anchored = ruled && next.is_some();
     // A badge with extra text is not a truncated title, even if it ends in an ellipsis.
     if title.trim_start().starts_with("[default]") {
-        return title.trim_end() == "[default]" && below[model].trim_end().ends_with(" · Main");
+        return anchored && title == "[default]" && below[model].trim_end().ends_with(" · Main");
     }
-    title.trim_end().ends_with('…')
-        && !title.trim_start().starts_with(PROMPTS)
-        && menu_option(title.trim()).is_none()
-        && !is_dialog_hint(title)
+    if title.trim_start().starts_with(PROMPTS)
+        || menu_option(title).is_some()
+        || is_dialog_hint(title)
+    {
+        return false;
+    }
+    if anchored && title.ends_with('…') {
+        return true;
+    }
+    let mut clauses = crate::rows::hint_clauses(strip_box_frame(&below[model]));
+    let Some(path) = clauses.nth(1) else {
+        return false;
+    };
+    if !path.starts_with(['~', '/']) {
+        return false;
+    }
+    if clauses.next().is_some() {
+        return title
+            .strip_suffix(" · Main [default]")
+            .or_else(|| title.strip_suffix(" · Main"))
+            .is_some_and(|prefix| !prefix.trim().is_empty());
+    }
+    path.ends_with('/')
+        && !title.contains(char::is_whitespace)
+        && title
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".."))
+        && title
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
 }
 
 /// The editor at the bottom of a Codex screen.
@@ -414,6 +445,49 @@ fn editor(lines: &[String]) -> Option<Editor> {
         empty: !drafted && empty_prompt(&lines[row]),
         model_footer: model,
     })
+}
+
+/// A single Codex editor with an animated dot pattern above it. Only
+/// adjacent Braille cells above the editor can change without changing
+/// the result. A single spinning glyph keeps its original value.
+/// The caller must separately check focus, admission, and the draft.
+// spec[impl session.rotation.at-limit]
+#[must_use]
+pub fn codex_logo_frame(screen: &crate::VtScreen) -> Option<Vec<String>> {
+    let dot = |ch: char| matches!(ch, '\u{2800}'..='\u{28ff}');
+    if !screen.frame_complete()
+        || !screen.drawn_since_resize()
+        || !screen.grid().iter().flatten().any(|&ch| dot(ch))
+    {
+        return None;
+    }
+    let mut lines = screen.visible_lines();
+    let input = editor(&lines)?;
+    if !input.model_footer
+        || split_side_panes(&lines).is_some()
+        || working_above(&lines, input.row)
+        || limit_notice_above(&lines, input.row)
+        || pane_has_dialog(&lines)
+    {
+        return None;
+    }
+    let mut found = false;
+    for row in &mut lines[..input.row] {
+        if !row.contains(dot) {
+            continue;
+        }
+        let mut normalized = String::with_capacity(row.len());
+        let mut previous = false;
+        let mut cells = row.chars().peekable();
+        while let Some(ch) = cells.next() {
+            let run = dot(ch) && (previous || cells.peek().copied().is_some_and(dot));
+            found |= run;
+            normalized.push(if run { '\u{2800}' } else { ch });
+            previous = dot(ch);
+        }
+        *row = normalized;
+    }
+    found.then_some(lines)
 }
 
 /// The editor holds a draft and no turn is in progress.
@@ -571,6 +645,7 @@ fn working_marker(line: &str) -> bool {
     let status = line.split('│').next().unwrap_or_default().trim_end();
     status.starts_with(['•', '◦'])
         && (strip_suffix_norm(status, "esc to interrupt)").is_some()
+            || clipped_interrupt(status)
             || split_once_norm(status, "esc to interrupt)").is_some_and(|(_, after)| {
                 after
                     .trim_start()
@@ -578,6 +653,27 @@ fn working_marker(line: &str) -> bool {
                     .next()
                     .is_some_and(is_hint_separator)
             }))
+}
+
+/// Codex cuts the key hint at the pane edge when a step has a long name.
+/// Require a timer and the beginning of the interrupt key hint together.
+fn clipped_interrupt(status: &str) -> bool {
+    let Some((step, hint)) = status
+        .strip_suffix('…')
+        .and_then(|s| s.rsplit_once(['•', '·']))
+    else {
+        return false;
+    };
+    let hint = hint.trim();
+    hint.starts_with("esc to int")
+        && "esc to interrupt)".starts_with(hint)
+        && step.rsplit_once(" (").is_some_and(|(_, elapsed)| {
+            !elapsed.trim().is_empty()
+                && elapsed.split_whitespace().all(|part| {
+                    part.strip_suffix(['h', 'm', 's'])
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                })
+        })
 }
 
 /// Whether the block the client draws directly above its editor is a turn in progress. The
@@ -631,11 +727,14 @@ fn background_terminals_bar(line: &str) -> bool {
 
 /// Codex pins this meter above the editor, with room for the shortcut
 /// only in wider panes. The meter is never itself a refusal.
-fn weekly_meter(line: &str) -> bool {
+fn quota_meter(line: &str) -> bool {
     let Some(text) = line
         .strip_prefix(INDENT)
         .map(|rest| rest.trim_matches(' '))
-        .and_then(|rest| rest.strip_prefix("⚠ weekly limit: "))
+        .and_then(|rest| {
+            rest.strip_prefix("⚠ weekly limit: ")
+                .or_else(|| rest.strip_prefix("⚠ 5h limit: "))
+        })
     else {
         return false;
     };
@@ -647,22 +746,38 @@ fn weekly_meter(line: &str) -> bool {
     };
     matches!(
         percent.as_bytes(),
-        [b'0'..=b'9'] | [b'1'..=b'9', b'0'..=b'9'] | b"100"
+        [b'0'..=b'9'] | [b'1'..=b'9', b'0'..=b'9'] | b"100" | b"<1"
     )
 }
 
 /// The last non-status row above the editor or the suggestion.
 fn history_bottom(lines: &[String], editor: usize) -> Option<usize> {
-    let mut history = (0..editor).rev().filter(|row| {
-        let line = &lines[*row];
-        !(is_blank(line) || is_decorative(line) || background_terminals_bar(line))
-    });
-    let row = history.next()?;
-    if weekly_meter(&lines[row]) {
-        history.next()
-    } else {
-        Some(row)
+    let mut history = (0..editor).rev();
+    let mut saw_meter = false;
+    while let Some(row) = history.next() {
+        let line = &lines[row];
+        if is_blank(line) || is_decorative(line) || background_terminals_bar(line) {
+            continue;
+        }
+        if !saw_meter && quota_meter(line) {
+            saw_meter = true;
+            continue;
+        }
+        // A wrapped strip must occupy two adjacent, indented rows.
+        if row > 0 && line.starts_with(INDENT) {
+            let first = &lines[row - 1];
+            if first.starts_with(INDENT)
+                && first.contains("background terminal")
+                && first.len() + line.len() <= 192
+                && background_terminals_bar(&format!("{} {}", first.trim_end(), line.trim_start()))
+            {
+                history.next();
+                continue;
+            }
+        }
+        return Some(row);
     }
+    None
 }
 
 /// A collapsed question is a wait only when work has stopped. Require
@@ -716,7 +831,7 @@ pub(crate) fn queued_question(lines: &[String]) -> bool {
 
 /// Whether the block directly above the editor is Codex's notice that the account hit its
 /// usage limit: `■ You've hit your usage limit. …` from the first column, wrapped onto rows
-/// that also start in the first column, with only blank rows, rules, the weekly meter
+/// that also start in the first column, with only blank rows, rules, the quota meter
 /// and the client's live background-terminal strip between it and the editor.
 ///
 /// That is the history fence. Codex appends to its history, so a newer message, a turn's
@@ -1552,6 +1667,8 @@ mod tests {
                 "• Working (3m • esc to interrupt)\n  └ Tip: Use /mcp to list configured MCP tools.",
                 "• Working (1h 38m 22s • esc to interrupt)\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer",
                 "• Working (9s • esc to interrupt) · 1 background terminal running",
+                "• Verifying the final build (2h 27m 47s • esc to interrup…\n  └ Tip: Use /hooks",
+                "◦ Running a command (12s · esc to int…",
             ] {
                 assert_eq!(above(status, editor), Reading::Working, "{status}");
             }
@@ -1570,6 +1687,9 @@ mod tests {
                 "• The status row read:\n  • Working (9s • esc to interrupt)",
                 "• Worked (12s)",
                 "• Working on it",
+                "• The text read esc to interrup…",
+                "• Working (12s • esc to inspect…",
+                "• Working (3s • esc to interrup…\n─ Worked for 3m ─",
             ] {
                 assert_ne!(above(history, editor), Reading::Working, "{history}");
             }
@@ -1655,6 +1775,9 @@ mod tests {
                 "                  ⚠ weekly limit: 11% left · /status",
                 "                            ⚠ weekly limit: only 5% left",
                 "                            ⚠ weekly limit: only 0% left · /status",
+                "                   ⚠ weekly limit: <1% left · /status",
+                "                   ⚠ 5h limit: only <1% left",
+                "                   ⚠ 5h limit: 0% left · /status",
             ] {
                 let shown = format!("{NOTICE}\n\n{meter}");
                 assert_eq!(above(&shown, editor), Reading::UsageLimit, "{shown}");
@@ -1684,10 +1807,44 @@ mod tests {
                 "   ⚠ weekly limit: 8% left to use",
                 "   ⚠ weekly limit: only 01% left",
                 "   ⚠ weekly limit: only 5% left today",
+                "   ⚠ 5h limit: <2% left",
+                "   ⚠ 5h limit: only <1% left · /reset",
+                "   ⚠ 5h limit: 12.5% left",
+                "   ⚠ 6h limit: 0% left",
             ] {
                 let shown = format!("{NOTICE}\n\n{text}");
                 assert_ne!(above(&shown, editor), Reading::UsageLimit, "{shown}");
             }
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_wrapped_background_bar_is_status_only_when_complete() {
+        let bar = "  2 background terminals running · /ps to view\n  · /stop to close";
+        for valid in [
+            bar.to_owned(),
+            bar.replace("view\n  ·", "view ·\n  "),
+            bar.replace("running · /ps to view\n  ·", "running\n  · /ps to view ·"),
+        ] {
+            let shown = format!("{NOTICE}\n\n{valid}");
+            assert_eq!(above(&shown, PLAIN), Reading::UsageLimit, "{shown}");
+            assert_eq!(above(&valid, PLAIN), Reading::Idle);
+            assert_eq!(above(&format!("{shown}\n• Done"), PLAIN), Reading::Idle);
+        }
+        for bad in [
+            bar.replace("/ps", "/edit"),
+            bar.replace("/stop", "/quit"),
+            bar.replace("\n  ·", "\n·"),
+            bar.replace("\n  ·", "\n  › draft\n  ·"),
+            bar.replace("2 background", "many background"),
+            format!("{bar} pending"),
+        ] {
+            assert_ne!(
+                above(&format!("{NOTICE}\n{bad}"), PLAIN),
+                Reading::UsageLimit,
+                "{bad}"
+            );
         }
     }
 
@@ -1858,6 +2015,97 @@ mod tests {
         ] {
             assert_ne!(read(&lines(&changed)), Reading::UsageLimit, "{changed}");
         }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn logo_motion_preserves_every_cell_in_the_composer() {
+        let frame = |text: &str| {
+            let mut screen = crate::VtScreen::new(24, 90, 0);
+            screen.feed(text.replace('\n', "\r\n").as_bytes());
+            codex_logo_frame(&screen)
+        };
+        let prompt = PLAIN.replace("Ask Codex to do anything", "Investigate ⣶");
+        let shown = format!("  ⣀⣤⣶⣿\n\n{prompt}");
+        let first = frame(&shown);
+        assert!(first.is_some());
+        assert_eq!(first, frame(&shown.replace("⣀⣤⣶⣿", "⣿⠿⠋⠉")));
+        for changed in [
+            shown.replace("Investigate ⣶", "Investigate ⣿"),
+            shown.replace("⣀", "x"),
+            shown.replace("ultra", "medium"),
+            format!("\n{shown}"),
+        ] {
+            assert_ne!(first, frame(&changed));
+        }
+        assert!(frame(&prompt).is_none());
+        // An unrelated spinner must keep the screen moving even when
+        // a logo is also present.
+        let spinner = format!("⠋ Running a tool\n{shown}");
+        assert_ne!(frame(&spinner), frame(&spinner.replace('⠋', "⠙")));
+        assert!(frame(&format!("⠋ Running a tool\n{prompt}")).is_none());
+        assert!(frame(&format!("⣿⠿⠋⠉\n{NOTICE}\n\n{PLAIN}")).is_none());
+        assert!(
+            frame(&format!(
+                "⣿⠿⠋⠉\n• Working (9s • esc to interrupt)\n\n{PLAIN}"
+            ))
+            .is_none()
+        );
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn wrapped_paths_and_session_titles_keep_the_whole_codex_editor() {
+        use crate::{PromptEcho, ProviderKind, VtScreen, prompt_echo};
+        let idle = "› Ask Codex to do anything";
+        let title = "  GPT-6.3-Astra persistent · ~/work · Resume the\n  interrupted build · Main [default]";
+        let path = "  gpt-5.4 default · /workspace/projects/\n  demo/core";
+        let keys = "  ← for agents · ? for shortcuts";
+        let rule = "─".repeat(66);
+        for footer in [title, path] {
+            for border in ["", &rule] {
+                for hints in ["", keys] {
+                    let frame = format!("{idle}\n{border}\n{footer}\n{hints}");
+                    assert_eq!(read(&lines(&frame)), Reading::Idle, "{frame}");
+                    assert_eq!(above(NOTICE, &frame), Reading::UsageLimit);
+                    let text = frame.replace(idle, "› Complete the\n  interrupted build");
+                    let mut screen = VtScreen::new(16, 70, 0);
+                    screen.feed(text.replace('\n', "\r\n").as_bytes());
+                    assert_eq!(
+                        prompt_echo(
+                            ProviderKind::Codex,
+                            &screen,
+                            "Complete the interrupted build"
+                        ),
+                        Some(PromptEcho::Complete),
+                        "{text}"
+                    );
+                }
+            }
+        }
+        for bad in [
+            title.replace("Main", "Side"),
+            title.replace("interrupted build", "› my draft"),
+            title.replace("interrupted build", "1. Approve"),
+            title.replace(" · Resume the", ""),
+            title.replace(" [default]", " [default] proceed"),
+            path.replace("demo/core", "unrelated prose"),
+            path.replace("demo/core", "../"),
+            path.replace("demo/core", "› yes"),
+            path.replace("projects/", "projects"),
+            format!("{path}\n  Enter to confirm"),
+            format!("{title}\n  1. Allow"),
+        ] {
+            assert_eq!(
+                read(&lines(&format!("{idle}\n\n{bad}"))),
+                Reading::Unknown,
+                "{bad}"
+            );
+        }
+        let mut long = vec!["› The first line".to_string()];
+        long.extend((1..=38).map(|n| format!("  line {n}")));
+        long.extend(lines(&format!("\n{path}")));
+        assert!(shows_draft(&long));
     }
 
     #[test]

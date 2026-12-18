@@ -99,6 +99,8 @@ pub(crate) async fn current(state: &DaemonState, approval: &Approval) -> bool {
         session_id: approval.binding.wrapper.clone(),
         expand: None,
         completion_only: false,
+        timeline: None,
+        earlier: None,
     };
     matches!(chapters::binding(state,&q).await,Ok(Some((row,sid))) if row==approval.binding && sid==approval.session)
         && admitted(state, &approval.session).await == Ok(true)
@@ -139,6 +141,8 @@ async fn advance(
         session_id: None,
         expand: None,
         completion_only: false,
+        timeline: None,
+        earlier: None,
     };
     let (binding, sid) = chapters::binding(state, &q).await.ok()??;
     if binding.wrapper.is_none()
