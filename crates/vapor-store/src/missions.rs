@@ -191,7 +191,7 @@ fn validate_brief(brief: &MissionBrief) -> Result<(), String> {
     {
         return Err("invalid Mission brief".into());
     }
-    if matches!(&brief.wake, MissionWake::Event { key } if key.starts_with(request_wait::PREFIX)) {
+    if brief.wake.is_mailbox() {
         return Err("only the originating pass can checkpoint a Mission mailbox wait".into());
     }
     validate_wake(&brief.wake)
@@ -500,7 +500,7 @@ fn apply_command(
             }
             MissionAction::DisableSpareCapacity => mission.brief.spare_capacity = None,
             MissionAction::Resume => mission.status = MissionStatus::Active,
-            MissionAction::Wake if request_wait::is_wait(&mission.brief.wake) => {
+            MissionAction::Wake if mission.brief.wake.is_mailbox() => {
                 return Err(
                     "this Mission is waiting for its mailbox; edit the brief to retire the request"
                         .into(),
@@ -1267,7 +1267,7 @@ impl VaporStore {
                 .as_deref()
                 .and_then(|s| usable_summary(s, &checkpoint.result))
                 && !run.waits_for_mailbox()
-                && !request_wait::is_wait(&checkpoint.next_wake)
+                && !checkpoint.next_wake.is_mailbox()
                 && crate::mission_effects::automatic::mission_permitted(
                     db,
                     host,

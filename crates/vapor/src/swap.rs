@@ -6220,10 +6220,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // bytes are available in either client's event channel.
                     let replacement_current =
                         pending_pty.as_ref().is_some_and(LivePty::output_current);
+                    // The launcher can exit before the reader publishes EOF.
+                    // Only a confirmed failure at this refusal may outlive it.
                     let still_limited = still_limited
                         && pending_pty.is_some()
                         && router.input_current(evidence.input_at_detection)
-                        && (failed_exit || active.output_current());
+                        && (failed_exit
+                            || (matches!(active.child.try_wait(), Ok(None))
+                                && active.output_current()));
                     // Recovery or a person's input takes priority over trying another
                     // harness. Otherwise retire only this unavailable replacement.
                     if still_limited
@@ -10816,6 +10820,7 @@ mod tests {
     #[derive(Clone, Debug, Default)]
     struct FakeChild {
         killed: Arc<AtomicBool>,
+        exited: Arc<AtomicBool>,
     }
 
     impl portable_pty::ChildKiller for FakeChild {
@@ -10831,7 +10836,10 @@ mod tests {
 
     impl Child for FakeChild {
         fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
-            Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
+            Ok(
+                (self.exited.load(Ordering::Relaxed) || self.killed.load(Ordering::Relaxed))
+                    .then(|| portable_pty::ExitStatus::with_exit_code(0)),
+            )
         }
 
         fn wait(&mut self) -> io::Result<portable_pty::ExitStatus> {
@@ -13109,6 +13117,7 @@ mod tests {
         for progress in [
             "none",
             "before enqueue",
+            "clean exit before EOF",
             "end of output",
             "host input",
             "host input before detection",
@@ -13154,6 +13163,7 @@ mod tests {
             let (mut rep, next, _, _) = idle_handoff_client();
             rep.account.id = AccountId("claude:next".into());
             let current = FakeChild::default();
+            let exited = Arc::clone(&current.exited);
             active.child = Box::new(current.clone());
             let candidate = FakeChild::default();
             rep.child = Box::new(candidate.clone());
@@ -13175,6 +13185,10 @@ mod tests {
                 }
                 if progress == "before enqueue" {
                     redraw.reads.fetch_add(1, Ordering::Release);
+                }
+                // The child exited while the reader still holds the PTY open.
+                if progress == "clean exit before EOF" {
+                    exited.store(true, Ordering::Relaxed);
                 }
                 if progress == "end of output" {
                     redraw.send(PtyEvent::Eof).unwrap();
@@ -13341,6 +13355,7 @@ mod tests {
                 "transcript"
                     | "Antigravity transcript"
                     | "before enqueue"
+                    | "clean exit before EOF"
                     | "host input"
                     | "host input before detection"
             ) {

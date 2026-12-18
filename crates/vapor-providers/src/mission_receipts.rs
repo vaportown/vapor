@@ -4,7 +4,7 @@
 //! Private host files join a wrapper's verified transcript identity to one Mission pass.
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use vapor_os::private_file::{self, Create};
 use vapor_proto::LeaseToken;
@@ -30,7 +30,6 @@ pub fn run_dir(home: &Path, run: &str) -> io::Result<PathBuf> {
 }
 
 fn private_directory(path: &Path) -> io::Result<()> {
-    private_file::create_dir(path, true)?;
     let metadata = path.symlink_metadata()?;
     if !metadata.is_dir() || private_file::is_private(&metadata) != Some(true) {
         return Err(io::Error::new(
@@ -46,6 +45,7 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing receipt directory"))?;
+    private_directory(parent)?;
     let temporary = parent.join(format!(".write-{:032x}", rand::random::<u128>()));
     let mut file = private_file::open(&temporary, Create::New)?;
     let result = (|| {
@@ -60,7 +60,7 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 pub fn prepare(home: &Path, run: &str) -> io::Result<()> {
     let dir = run_dir(home, run)?;
-    private_directory(&dir)?;
+    private_file::create_dir(&dir, true)?;
     let token = format!(
         "{:032x}{:032x}",
         rand::random::<u128>(),
@@ -152,9 +152,7 @@ pub fn sources(home: &Path, run: &str) -> io::Result<Option<Vec<(LeaseToken, Sou
 }
 
 pub fn claim_wrapper(home: &Path, run: &str, pid: u32) -> io::Result<()> {
-    if pid == 0 {
-        return Err(io::Error::other("missing wrapper process"));
-    }
+    validate_pid(pid)?;
     publish(
         &run_dir(home, run)?.join("wrapper"),
         pid.to_string().as_bytes(),
@@ -163,34 +161,85 @@ pub fn claim_wrapper(home: &Path, run: &str, pid: u32) -> io::Result<()> {
 
 const FENCED: &[u8] = b"fenced-before-start";
 
-pub fn wrapper_claimed(home: &Path, run: &str) -> io::Result<bool> {
-    match fs::read(run_dir(home, run)?.join("wrapper")) {
-        Ok(receipt) => Ok(receipt != FENCED),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
+// is_alive reports an impossible process number as absent. Never let a bad
+// claim count as evidence that the wrapper died.
+fn validate_pid(pid: u32) -> io::Result<u32> {
+    if pid == 0 || i32::try_from(pid).is_err() {
+        return Err(io::ErrorKind::InvalidData.into());
     }
+    Ok(pid)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Claim {
+    Vacant,
+    Fenced,
+    Owner(u32),
+}
+
+fn parse_claim(bytes: &[u8]) -> io::Result<Claim> {
+    if bytes == FENCED {
+        return Ok(Claim::Fenced);
+    }
+    let pid = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|pid| pid.to_string().as_bytes() == bytes)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    validate_pid(pid).map(Claim::Owner)
+}
+
+fn read_marker(dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    // The configured root may be an alias. The pass and its marker may not.
+    let (root, pass) = dir
+        .parent()
+        .zip(dir.file_name())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let file = match private_file::open_regular_below(root, &Path::new(pass).join(name)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !private_file::owned_private_regular(&file)? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // FENCED is the longest marker. Keep one extra byte to reject a prefix.
+    let mut bytes = Vec::with_capacity(FENCED.len() + 1);
+    file.take(FENCED.len() as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn claim(dir: &Path) -> io::Result<Claim> {
+    match read_marker(dir, "wrapper")? {
+        Some(bytes) => parse_claim(&bytes),
+        None => Ok(Claim::Vacant),
+    }
+}
+
+pub fn wrapper_claimed(home: &Path, run: &str) -> io::Result<bool> {
+    Ok(matches!(claim(&run_dir(home, run)?)?, Claim::Owner(_)))
 }
 
 /// Win the same immutable gate as /context, or recognize an earlier recovery
 /// that won it and crashed before refunding SQLite. A recorded PID, including
 /// a dead or reused one, always belongs to the original wrapper.
 pub fn fence_unstarted_wrapper(home: &Path, run: &str) -> io::Result<bool> {
-    let path = run_dir(home, run)?.join("wrapper");
-    match fs::read(&path) {
-        Ok(receipt) => return Ok(receipt == FENCED),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+    let dir = run_dir(home, run)?;
+    match claim(&dir)? {
+        Claim::Fenced => return Ok(true),
+        Claim::Owner(_) => return Ok(false),
+        Claim::Vacant => {}
     }
-    match publish(&path, FENCED) {
+    match publish(&dir.join("wrapper"), FENCED) {
         Ok(()) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(fs::read(path)? == FENCED),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(claim(&dir)? == Claim::Fenced),
         Err(err) => Err(err),
     }
 }
 
 pub fn finish_wrapper(home: &Path, run: &str, pid: u32, success: bool) -> io::Result<()> {
     let dir = run_dir(home, run)?;
-    if fs::read_to_string(dir.join("wrapper"))? != pid.to_string() {
+    if claim(&dir)? != Claim::Owner(pid) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Mission pass has another wrapper",
@@ -202,14 +251,48 @@ pub fn finish_wrapper(home: &Path, run: &str, pid: u32, success: bool) -> io::Re
     )
 }
 
+fn completion(dir: &Path) -> io::Result<Option<bool>> {
+    match read_marker(dir, "finished")?.as_deref() {
+        None => Ok(None),
+        Some(b"ok") => Ok(Some(true)),
+        Some(b"failed") => Ok(Some(false)),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
 pub fn finished(home: &Path, run: &str) -> Option<bool> {
-    match fs::read(run_dir(home, run).ok()?.join("finished"))
-        .ok()?
-        .as_slice()
-    {
-        b"ok" => Some(true),
-        b"failed" => Some(false),
-        _ => None,
+    completion(&run_dir(home, run).ok()?).ok()?
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WrapperState {
+    Unclaimed,
+    InFlight,
+    Finished,
+}
+
+/// Only the owning host can observe its wrapper. A different program may
+/// occupy the same terminal or PID. A live or unknown PID keeps the claim.
+// spec[impl mission.supervision.lost-observed]
+pub fn reconcile_wrapper(home: &Path, run: &str) -> io::Result<WrapperState> {
+    let dir = run_dir(home, run)?;
+    if completion(&dir)?.is_some() {
+        return Ok(WrapperState::Finished);
+    }
+    let Claim::Owner(pid) = claim(&dir)? else {
+        return Ok(WrapperState::Unclaimed);
+    };
+    if vapor_os::process::is_alive(pid) != Some(false) {
+        return Ok(WrapperState::InFlight);
+    }
+    // Remember the observed failure across a host crash or later PID reuse.
+    // The wrapper may have published its own outcome immediately before exit.
+    match finish_wrapper(home, run, pid, false) {
+        Ok(()) => Ok(WrapperState::Finished),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && completion(&dir)?.is_some() => {
+            Ok(WrapperState::Finished)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -234,12 +317,7 @@ pub fn claim_checkpoint_reminder(
     ended_at_ms: u64,
 ) -> io::Result<bool> {
     let dir = run_dir(home, run)?;
-    let mut owner = String::new();
-    use std::io::Read;
-    private_file::open_regular_below(&dir, Path::new("wrapper"))?
-        .take(24)
-        .read_to_string(&mut owner)?;
-    if owner != pid.to_string()
+    if claim(&dir)? != Claim::Owner(pid)
         || dir.join("checkpoint").try_exists()?
         || dir.join("finished").try_exists()?
     {
@@ -269,8 +347,101 @@ pub fn checkpoint_reminder_state(home: &Path, run: &str) -> Option<&'static str>
 }
 
 #[cfg(test)]
-mod reminder_tests {
+mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn a_claim_has_one_encoding(pid in 1..=i32::MAX as u32, bytes in prop::collection::vec(any::<u8>(), 0..40)) {
+            let canonical = pid.to_string();
+            prop_assert_eq!(parse_claim(canonical.as_bytes()).unwrap(), Claim::Owner(pid));
+            match parse_claim(&bytes) {
+                Ok(Claim::Owner(n)) => {
+                    prop_assert!((1..=i32::MAX as u32).contains(&n));
+                    prop_assert_eq!(n.to_string().into_bytes(), bytes);
+                }
+                Ok(Claim::Fenced) => prop_assert_eq!(bytes, FENCED),
+                Ok(Claim::Vacant) => prop_assert!(false),
+                Err(_) => {}
+            }
+        }
+    }
+
+    // spec[verify mission.supervision.lost-observed]
+    #[test]
+    fn recovery_preserves_the_first_outcome_and_refuses_broken_claims() {
+        let home =
+            std::env::temp_dir().join(format!("vapor-recovery-{:032x}", rand::random::<u128>()));
+        let run = "mission-0123456789abcdef0123456789abcdef";
+        prepare(&home, run).unwrap();
+        let pid = std::process::id();
+        assert_eq!(
+            reconcile_wrapper(&home, run).unwrap(),
+            WrapperState::Unclaimed
+        );
+        claim_wrapper(&home, run, pid).unwrap();
+        assert_eq!(
+            reconcile_wrapper(&home, run).unwrap(),
+            WrapperState::InFlight
+        );
+        assert_eq!(finished(&home, run), None);
+        finish_wrapper(&home, run, pid, true).unwrap();
+        assert_eq!(
+            reconcile_wrapper(&home, run).unwrap(),
+            WrapperState::Finished
+        );
+        assert_eq!(finished(&home, run), Some(true));
+        for (n, bad) in [
+            "",
+            "0",
+            "-1",
+            "+1",
+            "00042",
+            "4294967295",
+            "3\n",
+            "fenced-before-startx",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = format!("mission-{n:032x}");
+            prepare(&home, &id).unwrap();
+            let dir = run_dir(&home, &id).unwrap();
+            publish(&dir.join("wrapper"), bad.as_bytes()).unwrap();
+            assert!(reconcile_wrapper(&home, &id).is_err());
+            assert!(fence_unstarted_wrapper(&home, &id).is_err());
+            assert!(!dir.join("finished").exists());
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn an_alias_cannot_borrow_another_pass_or_complete_it() {
+        let home =
+            std::env::temp_dir().join(format!("vapor-alias-{:032x}", rand::random::<u128>()));
+        let run = "mission-0123456789abcdef0123456789abcdef";
+        let alias = "mission-00000000000000000000000000000001";
+        prepare(&home, run).unwrap();
+        claim_wrapper(&home, run, i32::MAX as u32).unwrap();
+        let dir = run_dir(&home, run).unwrap();
+        vapor_os::update::symlink(&dir, &run_dir(&home, alias).unwrap()).unwrap();
+        let result = reconcile_wrapper(&home, alias);
+        let wrote = dir.join("finished").exists();
+        fs::remove_dir_all(&home).unwrap();
+        assert!(result.is_err() && !wrote);
+    }
+
+    #[test]
+    fn invalid_process_numbers_cannot_claim_a_pass() {
+        let home =
+            std::env::temp_dir().join(format!("vapor-claim-{:032x}", rand::random::<u128>()));
+        let run = "mission-0123456789abcdef0123456789abcdef";
+        prepare(&home, run).unwrap();
+        let invalid = [0, u32::MAX].map(|pid| claim_wrapper(&home, run, pid).is_err());
+        fs::remove_dir_all(home).unwrap();
+        assert_eq!(invalid, [true, true]);
+    }
 
     #[test]
     fn only_the_same_live_pass_can_claim_one_reminder_and_publish_its_write_state() {

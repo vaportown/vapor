@@ -1180,10 +1180,17 @@ impl<'a> SessionLayout<'a> {
         let mut bands = Vec::new();
         let mut selected = usize::MAX;
         let mut needed = 0;
+        let mut section = None;
         for (index, mission) in state.work_rows().enumerate() {
+            use crate::app::work_list::{ARCHIVE_TITLE, archived};
             bands.push((index, y));
-            if index == 0 {
-                positions.push((y, inner.x, inner.width, SessionLine::Section("Missions")));
+            let title = match mission {
+                MissionRow::Scheduled(m) if archived(m) => ARCHIVE_TITLE,
+                _ => "Missions",
+            };
+            if section != Some(title) {
+                positions.push((y, inner.x, inner.width, SessionLine::Section(title)));
+                section = Some(title);
                 y += 1;
             }
             positions.push((y, inner.x, inner.width, SessionLine::Mission(mission)));
@@ -1609,19 +1616,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
 }
 
 pub(crate) fn mission_status(m: &vapor_proto::missions::Mission) -> &'static str {
-    use vapor_proto::missions::MissionStatus;
-    match m.status {
-        MissionStatus::Ended => "ended",
-        MissionStatus::Paused => "paused",
-        MissionStatus::Active if m.active_run_id.is_some() => "pass reserved",
-        MissionStatus::Active
-            if m.pending_wake && m.balance_microfuel < m.brief.estimate_microfuel =>
-        {
-            "waiting for fuel"
-        }
-        MissionStatus::Active if m.pending_wake => "wake pending",
-        MissionStatus::Active => "waiting",
-    }
+    crate::app::work_list::scheduled_status(m).unwrap_or("waiting")
 }
 
 fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {

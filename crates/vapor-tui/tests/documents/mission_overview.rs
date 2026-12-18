@@ -130,3 +130,64 @@ fn exhaustion_and_ended_work_never_promise_another_pass() {
     }
     assert_eq!(s.handle_key(Key::Char('w')), None);
 }
+
+// spec[verify mission.reader.latest]
+#[test]
+fn an_open_pass_is_visible_until_the_host_releases_it() {
+    for width in [30, 128] {
+        let mut s = report();
+        s.set_terminal_width(width);
+        let mut m = s.missions[0].clone();
+        s.handle_key(Key::Enter);
+        m.active_run_id = Some("last".into());
+        for status in [MissionStatus::Paused, MissionStatus::Ended] {
+            m.revision += 1;
+            m.status = status;
+            s.replace_mission_page(vec![m.clone()], vec![], false);
+            let open = screen(&s, width, 22);
+            assert!(open.contains("pass open"), "{open}");
+            assert!(!open.contains("w wake"));
+        }
+        m.active_run_id = None;
+        m.revision += 1;
+        s.replace_mission_page(vec![m], vec![], false);
+        let ended = screen(&s, width, 22);
+        assert!(
+            ended.contains("ended") && !ended.contains("pass open"),
+            "{ended}"
+        );
+    }
+}
+
+// spec[verify mission.reader.latest]
+#[test]
+fn a_private_reply_wait_hides_the_event_key_and_disables_manual_wake() {
+    for width in [30, 128] {
+        let mut s = report();
+        s.set_terminal_width(width);
+        let mut m = s.missions[0].clone();
+        m.brief.wake = MissionWake::Event {
+            key: "vapor.request.v1/ntf_0123456789abcdef.123".into(),
+        };
+        s.replace_mission_page(vec![m.clone()], vec![], false);
+        s.handle_key(Key::Enter);
+        let waiting = screen(&s, width, 22);
+        assert!(
+            waiting.contains("private reply") && !waiting.contains("vapor.request"),
+            "{waiting}"
+        );
+        assert!(!waiting.contains("w wake"));
+        assert_eq!(s.handle_key(Key::Char('w')), None);
+        m.revision += 1;
+        m.brief.wake = MissionWake::Event {
+            key: "publish".into(),
+        };
+        s.replace_mission_page(vec![m], vec![], false);
+        let ordinary = screen(&s, width, 22);
+        assert!(
+            ordinary.contains("publish") && !ordinary.contains("private reply"),
+            "{ordinary}"
+        );
+        assert!(s.handle_key(Key::Char('w')).is_some());
+    }
+}

@@ -1597,13 +1597,19 @@ impl TuiState {
         &self,
     ) -> &'static [(char, &'static str, vapor_proto::missions::MissionAction)] {
         use vapor_proto::missions::{MissionAction, MissionStatus};
-        match self.missions.get(self.mission_selection).map(|m| &m.status) {
-            Some(MissionStatus::Active) => &[
+        let Some(m) = self.missions.get(self.mission_selection) else {
+            return &[];
+        };
+        match m.status {
+            MissionStatus::Active if m.brief.wake.is_mailbox() => {
+                &[('p', "p pause", MissionAction::Pause)]
+            }
+            MissionStatus::Active => &[
                 ('p', "p pause", MissionAction::Pause),
                 ('w', "w wake", MissionAction::Wake),
             ],
-            Some(MissionStatus::Paused) => &[('p', "p resume", MissionAction::Resume)],
-            _ => &[],
+            MissionStatus::Paused => &[('p', "p resume", MissionAction::Resume)],
+            MissionStatus::Ended => &[],
         }
     }
 
