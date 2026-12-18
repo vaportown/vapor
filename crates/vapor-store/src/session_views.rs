@@ -33,6 +33,32 @@ fn fresh_file_witness(conn: &SqliteConn) -> Result<bool, String> {
     }
 }
 
+const INITIALIZE_WITNESS: &str = "PRAGMA view_witness.application_id=1448302130;
+              CREATE TABLE view_witness.session_view_witness_v1(slot INTEGER PRIMARY KEY CHECK(slot=1),stamp TEXT NOT NULL);";
+const RESET_EPOCH: &str = "INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));
+                INSERT OR REPLACE INTO view_witness.session_view_witness_v1 SELECT * FROM _vapor_view_epoch;";
+const ADVANCE_WITNESS: &str = "CREATE TEMP TRIGGER vapor_session_view_witness AFTER UPDATE OF stamp ON main._vapor_view_epoch BEGIN
+             UPDATE session_view_witness_v1 SET stamp=NEW.stamp WHERE slot=1 AND stamp=OLD.stamp;
+          END;";
+const REPLAY_TABLES: &str = "CREATE TABLE IF NOT EXISTS view_witness.spent_launch_v1(
+                       digest TEXT PRIMARY KEY) WITHOUT ROWID;
+                       CREATE TABLE IF NOT EXISTS view_witness.sync_denials_v1(
+                       key TEXT PRIMARY KEY) WITHOUT ROWID;";
+
+// The in-memory test template already migrated both sets of paired tables.
+// Every copy still needs its own empty witness, fresh epoch and update trigger.
+// Existing databases always run the complete recovery path below.
+#[cfg(any(test, feature = "test-template"))]
+pub(super) fn fresh_template_witness(conn: &SqliteConn) -> Result<(), String> {
+    conn.exec_batch("ATTACH DATABASE ':memory:' AS view_witness;")?;
+    conn.with_tx(|tx| {
+        tx.exec_batch(INITIALIZE_WITNESS)?;
+        tx.exec_batch(REPLAY_TABLES)?;
+        tx.exec_batch(ADVANCE_WITNESS)?;
+        tx.exec_batch(RESET_EPOCH)
+    })
+}
+
 pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
     let database = conn
         .query("PRAGMA database_list", &[])?
@@ -54,13 +80,6 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
             .map_err(|_| "invalid witness path")?
     };
     conn.execute("ATTACH DATABASE ?1 AS view_witness", &[target.into()])?;
-    const INITIALIZE_WITNESS: &str = "PRAGMA view_witness.application_id=1448302130;
-              CREATE TABLE view_witness.session_view_witness_v1(slot INTEGER PRIMARY KEY CHECK(slot=1),stamp TEXT NOT NULL);";
-    const RESET_EPOCH: &str = "INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));
-                INSERT OR REPLACE INTO view_witness.session_view_witness_v1 SELECT * FROM _vapor_view_epoch;";
-    const ADVANCE_WITNESS: &str = "CREATE TEMP TRIGGER vapor_session_view_witness AFTER UPDATE OF stamp ON main._vapor_view_epoch BEGIN
-             UPDATE session_view_witness_v1 SET stamp=NEW.stamp WHERE slot=1 AND stamp=OLD.stamp;
-          END;";
     conn.with_tx(|tx| {
         tx.exec_batch(PAIRED_SCHEMA)?;
         tx.exec_batch(include_str!("notifications/paired/schema.sql"))?;
@@ -71,10 +90,7 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
         }
         // A restored primary store might predate a launch. Keep spent hashes separate
         // from the resettable grants. Never put prompt or task data in the witness.
-        tx.exec_batch("CREATE TABLE IF NOT EXISTS view_witness.spent_launch_v1(
-                       digest TEXT PRIMARY KEY) WITHOUT ROWID;
-                       CREATE TABLE IF NOT EXISTS view_witness.sync_denials_v1(
-                       key TEXT PRIMARY KEY) WITHOUT ROWID;")?;
+        tx.exec_batch(REPLAY_TABLES)?;
         let reset = fresh || tx.query(VALID_EPOCH, &[])?.is_empty();
         tx.exec_batch(ADVANCE_WITNESS)?;
         if !anonymous {

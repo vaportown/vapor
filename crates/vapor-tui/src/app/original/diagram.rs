@@ -71,8 +71,6 @@ impl Diagram {
     }
 }
 
-// A single left-to-right chain has an unambiguous layout. Do not interpret
-// directives, markup, duplicate node IDs, branches or arbitrary Mermaid code.
 struct Flow {
     width: u16,
     outline: [String; 3],
@@ -82,50 +80,14 @@ struct Flow {
 
 impl Flow {
     fn parse(source: &str) -> Option<Self> {
-        if source.len() > 512 {
-            return None;
-        }
-        let source = source.trim();
-        let (header, edges) = source.split_once(['\n', ';'])?;
-        if !matches!(header.trim(), "graph LR" | "flowchart LR") {
-            return None;
-        }
-        let mut nodes = Vec::new();
-        let mut ids = Vec::new();
-        let mut width = 0;
-        for node in edges.trim().trim_end_matches(';').split("-->") {
-            let node = node.trim();
-            let (id, label) = if let Some((id, text)) = node.split_once('[') {
-                (id, text.strip_suffix(']')?)
-            } else {
-                (node, node)
-            };
-            if id.is_empty()
-                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                || ids.contains(&id)
-                || label.trim().is_empty()
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))
-            {
-                return None;
-            }
-            width += label.len() + 4 + if nodes.is_empty() { 0 } else { 3 };
-            if width > 96 || nodes.len() >= 8 {
-                return None;
-            }
-            ids.push(id);
-            nodes.push(label);
-        }
-        if nodes.len() < 2 {
-            return None;
-        }
-        let mut outline = [String::new(), String::new(), String::new()];
+        let chain = crate::document::flow::Chain::parse(source)?;
+        let outline = chain.outline();
+        let width = chain.width;
         let mut labels = String::new();
         let mut path = PathBuilder::new();
         // Each border occupies its own cell. Leave the label cells transparent
         // so the terminal renders text in the person's chosen font.
-        for label in nodes {
+        for label in chain.nodes {
             if !labels.is_empty() {
                 let x = labels.len() as f32 * 10.0;
                 path.move_to(x, 30.0);
@@ -134,9 +96,6 @@ impl Flow {
                 path.line_to(x + 28.0, 30.0);
                 path.line_to(x + 20.0, 37.0);
                 labels.push_str("   ");
-                outline[0].push_str("   ");
-                outline[1].push_str("──→");
-                outline[2].push_str("   ");
             }
             let x = labels.len() as f32 * 10.0;
             let right = x + (label.len() + 4) as f32 * 10.0;
@@ -150,10 +109,6 @@ impl Flow {
             path.line_to(x + 5.0, 17.0);
             path.quad_to(x + 5.0, 10.0, x + 12.0, 10.0);
             path.close();
-            let line = "─".repeat(label.len() + 2);
-            outline[0].push_str(&format!("╭{line}╮"));
-            outline[1].push_str(&format!("│ {label} │"));
-            outline[2].push_str(&format!("╰{line}╯"));
             labels.push_str(&format!("  {label}  "));
         }
         let mut canvas = Pixmap::new(width as u32 * 10, 60)?;

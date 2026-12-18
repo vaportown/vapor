@@ -8891,29 +8891,28 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         );
     }
 
-    /// Every test in the timed run. The harness at the top refuses to run while a
-    /// `real_pty_` function here is missing from this list and from `LONG_RUN`. It starts the tests in this
-    /// order, so the list runs from slowest to fastest: a long test started last would
-    /// keep the binary running after the others finish.
+    /// Every `real_pty_` test belongs here or in `LONG_RUN`. The runner checks both lists.
+    /// Start the longest waits first so the shorter cases can fill slots as they open.
+    /// When adding a case, compare `--report-time` across several runs to place it.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
-        real_pty_health_capture_changes_require_the_persons_client,
-        real_pty_named_command_never_starts_another_provider,
-        real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
-        real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
         real_pty_types_nothing_when_auto_continue_is_off,
-        real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
+        real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
+        real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
+        real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
         real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
-        real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
+        real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
+        real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
+        real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
+        real_pty_approves_a_harmless_command_with_one_enter,
+        real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
-        real_pty_approves_a_harmless_command_with_one_enter,
+        real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
+        real_pty_health_capture_changes_require_the_persons_client,
+        real_pty_named_command_never_starts_another_provider,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
-        real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
-        real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
-        real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
-        real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
-        real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
+        real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
     ];
 
     /// Tests the timed run leaves out, as libtest leaves out an ignored test. The first
