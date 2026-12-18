@@ -113,6 +113,39 @@ fn model_limit_skips_only_the_exhausted_family_on_its_account() {
         ]
     );
 
+    let preview = preview_using(
+        &env.0,
+        &env.0,
+        WorkClass::Taste,
+        std::slice::from_ref(&limited),
+        None,
+        |name| Some(env.0.join(name)),
+    )
+    .unwrap();
+    assert_eq!(preview.routes.len(), 1);
+    assert_eq!(preview.routes[0].family, Opus);
+    assert_eq!(preview.waiting.len(), 1);
+    assert_eq!(preview.waiting[0].family, Fable);
+    assert_eq!(preview.waiting[0].retry_at_secs, Some(now + 3600));
+    let mut both = limited.clone();
+    both.usage.as_mut().unwrap().weekly = Some(QuotaWindow {
+        used: BasisPoints::FULL,
+        resets_at_secs: Some(now + 600),
+        window_secs: 7 * 86400,
+    });
+    let preview = preview_using(&env.0, &env.0, WorkClass::Taste, &[both], None, |name| {
+        Some(env.0.join(name))
+    })
+    .unwrap();
+    assert!(preview.routes.is_empty());
+    assert_eq!(
+        preview
+            .waiting
+            .iter()
+            .map(|r| (r.family, r.retry_at_secs))
+            .collect::<Vec<_>>(),
+        [(Fable, Some(now + 3600)), (Opus, Some(now + 600))],
+    );
     limited.usage.as_mut().unwrap().groups[0].models.clear();
     assert!(claude_usage::model_limit(&limited, None, now));
     assert_eq!(choices(&limited)[0], (Fable, limited.id));
@@ -165,6 +198,52 @@ fn account_limit_excludes_both_claude_families_until_reset() {
     assert_eq!(routes(account).len(), 2);
 }
 
+// spec[verify routing.explain.output]
+#[test]
+fn preview_does_not_query_unrelated_or_unavailable_logins() {
+    use vapor_core::ranking::{LIMIT_SEEN, METER_LIMIT, hold_readiness};
+    let env = Installation::new();
+    let mut account = env.account(ProviderKind::Codex);
+    let skip = |account: &AccountRecord| {
+        let result = preview_using(
+            &env.0,
+            &env.0,
+            WorkClass::Complex,
+            std::slice::from_ref(account),
+            None,
+            |_| panic!("ineligible account reached discovery"),
+        )
+        .unwrap();
+        assert!(result.waiting.is_empty());
+        assert!(result.routes.is_empty());
+    };
+    let limited = |reason: &str, at| AccountReadiness::Limited {
+        reason: reason.into(),
+        resets_at_secs: Some(at),
+    };
+    for state in [
+        AccountReadiness::SignedOut,
+        hold_readiness("manual".into(), None),
+        hold_readiness("temporary".into(), Some(u64::MAX)),
+        limited(LIMIT_SEEN, 1),
+        limited("Checking login", u64::MAX),
+    ] {
+        account.readiness = state;
+        skip(&account);
+    }
+    account.readiness = limited(METER_LIMIT, u64::MAX);
+    account.pinned_host = Some(vapor_proto::HostId("another-test-host".into()));
+    skip(&account);
+    account.pinned_host = None;
+    for state in ["parked", "switching", "invalid"] {
+        account.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state": state}),
+        );
+        skip(&account);
+    }
+}
+
 #[test]
 fn native_cli_catalogs_choose_releases_effort_and_launch_arguments() {
     let env = Installation::new();
@@ -215,6 +294,36 @@ printf 'gemini-9-carbon-high\tGemini Carbon\ngemini-9-neon-low\tNeon\ngemini-9-n
     assert_eq!(chosen[3].effort, "high");
     assert_eq!(chosen[2].effort, "ultra");
     assert_eq!(routes(WorkClass::Complex)[0].family, Astra);
+    // spec[verify routing.explain.output] A limit leaves the offered model visible
+    // to the person and out of the list that a session can select.
+    let mut capped = accounts.clone();
+    let until = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    capped[1].readiness = AccountReadiness::Limited {
+        resets_at_secs: Some(until),
+        reason: vapor_core::ranking::LIMIT_SEEN.into(),
+    };
+    let preview = preview_using(&env.0, &env.0, WorkClass::Complex, &capped, None, |name| {
+        Some(env.0.join(name))
+    })
+    .unwrap();
+    assert_eq!(preview.routes.len(), 4);
+    assert!(
+        preview
+            .routes
+            .iter()
+            .all(|r| r.provider != ProviderKind::Codex)
+    );
+    assert_eq!(preview.waiting.len(), 2);
+    let first = &preview.waiting[0];
+    assert_eq!(first.family, Astra);
+    assert_eq!(first.account_id, capped[1].id);
+    assert_eq!(first.model, "gpt-12.11-astra");
+    assert_eq!(first.effort, "ultra");
+    assert_eq!(first.retry_at_secs, Some(until));
     assert_eq!(
         routes(WorkClass::Routine)
             .iter()

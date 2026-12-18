@@ -12974,10 +12974,24 @@
     },
     "mission.offer-limit": {
       "path": "crates/vapor-providers/src/mission_routing.rs",
-      "before": "if order.contains(&o.family) && !limited && seen.insert(o.family) {",
-      "after": "if order.contains(&o.family) && seen.insert(o.family) {",
+      "before": "if !account_limited && window.is_none() {",
+      "after": "if window.is_none() {",
       "expect": ["mission.families"],
       "expectBroken": ["mission.families"]
+    },
+    "mission.preview-hold": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "&& resets_at_secs.is_none_or(|at| at > now)",
+      "after": "|| resets_at_secs.is_none_or(|at| at > now)",
+      "expect": ["mission.families"],
+      "expectBroken": ["mission.families"]
+    },
+    "mission.preview-retry": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": ".max(window.and_then(|w| w.resets_at_secs));",
+      "after": ".max(None);",
+      "expect": ["mission.families"],
+      "expectBroken": []
     },
     "mission.offer-choice": {
       "path": "crates/vapor-providers/src/mission_routing.rs",
@@ -13226,8 +13240,8 @@
     },
     "mission.family-fable": {
       "path": "crates/vapor-providers/src/mission_routing.rs",
-      "before": "claude_usage::model_limit(a, Some(\"fable\"), now)",
-      "after": "false",
+      "before": "ModelFamily::Fable => Some(\"fable\"),",
+      "after": "ModelFamily::Fable => None,",
       "expect": ["mission.families"],
       "expectBroken": []
     },

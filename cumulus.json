@@ -724,7 +724,7 @@
     },
     "mission.families": {
       "maxAgeDays": 120,
-      "statement": "The default family order starts with Fable for taste, Astra for complex work, and Opus for routine work. Vapor uses the newest eligible release in the first available family.",
+      "statement": "The default family order starts with Fable for taste, Astra for complex work, and Opus for routine work. Vapor uses the newest eligible release in the first available family. The routing preview lists models behind a usage limit separately, with a retry time when known.",
       "sources": [
         {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "Ok(routes.into_iter().map(|(_, route)| route).collect())"},
         {"path": "crates/vapor-core/src/mission_routing.rs", "range": {"start": "impl Default for MissionRoutingPreferences {", "end": "WorkClass::Routine => &self.routine,"}},
@@ -734,7 +734,10 @@
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "routes.sort_by(|(av, a), (bv, b)| {", "end": ".then_with(|| bv.cmp(av))"}},
         {"path": "crates/vapor-providers/src/mission_routing/tests.rs", "range": {"start": "let chosen = routes(WorkClass::Taste);", "end": "assert_eq!(chosen[2].model, \"gpt-12.11-astra\");"}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "for (bin, a, result) in catalog::probe_all(home, cwd, jobs, discovery)? {"},
-        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "for o in offers {", "end": "if order.contains(&o.family) && !limited && seen.insert(o.family) {"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "for o in offers {", "end": "if !account_limited && window.is_none() {"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "fn can_explain_limit(account: &AccountRecord, now: u64) -> bool {", "end": "&& resets_at_secs.is_none_or(|at| at > now)"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "} else if let Some(rows) = &mut waiting {", "end": "retry_at_secs,"}},
+        {"path": "crates/vapord/src/routing_preview.rs", "line": ".filter(|a| crate::trail::local_enrollment(a, host))"},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "o.version,", "end": "model: o.model,"}},
         {"path": "crates/vapor/src/swap.rs", "line": "for route in routes {"},
         {"path": "crates/vapor-proto/src/missions.rs", "line": "self.next_work_class.unwrap_or(self.brief.work_class)"},
@@ -750,7 +753,7 @@
         {"path": "docs/missions.md", "quote": "Run `vapor routing preview taste` in the project"},
         {"path": "README.md", "quote": "Use `vapor routing setup` to discuss", "context": "line"}
       ],
-      "review": "Run the mission_routing tests in vapor-core and vapor-providers. Reverse the returned list in a probe and check both routing claims. Compare all three rows in the guide with the complete default orders. Check the family order and numeric release comparison in the simulated CLI catalogs."
+      "review": "Run the mission_routing tests in vapor-core and vapor-providers. Reverse the returned list in a probe and check both routing claims. Compare all three rows in the guide with the complete default orders. Check the family order and numeric release comparison in the simulated CLI catalogs. Check a limited account, a capped model on an otherwise available account, and a manual hold."
     },
     "mission.effort": {
       "maxAgeDays": 120,
@@ -769,10 +772,10 @@
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "let effort = highest(", "end": "let o = offer(ProviderKind::Claude, id, effort, id)?;"}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "highest(std::iter::once(level))?,"},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": ".cmp(&a.version)", "end": ".then_with(|| a.model.cmp(&b.model))"}},
-        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": ".then_with(|| bv.cmp(av))", "end": "if routes.is_empty() && !problems.is_empty() {"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": ".then_with(|| bv.cmp(av))", "end": "if let Some(rows) = waiting {"}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "effort: o.effort.into(),"},
-        {"path": "crates/vapord/src/routing_preview.rs", "range": {"start": "let (routes, _) = state", "end": "Ok(Json(json!({\"host\":host, \"routes\":public})))"}},
-        {"path": "crates/vapord/src/routing_preview.rs", "contains": "\"routes\":[]"},
+        {"path": "crates/vapord/src/routing_preview.rs", "range": {"start": "let preview = state", "end": "json!({\"host\":host, \"routes\":public, \"waiting\":preview.waiting}),"}},
+        {"path": "crates/vapord/src/routing_preview.rs", "contains": "\"routes\":[], \"waiting\":preview.waiting"},
         {"path": "crates/vapor/src/mission.rs", "line": "[action] if action == \"setup\" => return interview(&client, ROUTING_INTERVIEW).await,"},
         {"path": "crates/vapor/src/mission.rs", "line": "serde_json::to_string_pretty(&preview).map_err(|e| e.to_string())?"},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "pub fn extra_args(&self) -> Vec<String> {", "end": "ProviderKind::Antigravity => vec![\"--effort\".into(), self.effort.clone()],"}},

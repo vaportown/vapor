@@ -589,6 +589,62 @@ enum Discovery {
     Launch,
 }
 
+/// A catalog entry that cannot be used to start a session.
+#[derive(Debug, Serialize)]
+pub struct WaitingRoute {
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    pub family: ModelFamily,
+    pub model: String,
+    pub effort: String,
+    pub retry_at_secs: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct RoutePreview {
+    pub routes: Vec<ModelRoute>,
+    pub waiting: Vec<WaitingRoute>,
+}
+
+/// Read one catalog per local login for both lists. Only the interactive preview
+/// collects unavailable offers. Admission and launch never query these logins.
+// spec[impl routing.explain.output]
+pub fn preview(
+    home: &Path,
+    cwd: &Path,
+    class: WorkClass,
+    accounts: &[AccountRecord],
+    prefs: Option<&MissionRoutingPreferences>,
+) -> Result<RoutePreview, String> {
+    preview_using(home, cwd, class, accounts, prefs, executable)
+}
+
+enum Query<'a> {
+    Routes(Discovery),
+    Explain(&'a mut Vec<WaitingRoute>),
+}
+
+fn preview_using(
+    home: &Path,
+    cwd: &Path,
+    class: WorkClass,
+    accounts: &[AccountRecord],
+    prefs: Option<&MissionRoutingPreferences>,
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<RoutePreview, String> {
+    let mut waiting = Vec::new();
+    let routes = collect_routes(
+        home,
+        cwd,
+        class,
+        accounts,
+        Query::Explain(&mut waiting),
+        prefs,
+        find,
+    )?;
+    Ok(RoutePreview { routes, waiting })
+}
+
 /// Check current offers before reserving capacity or opening a pane.
 /// Only a launch can run the native installer.
 pub fn resolve_for_admission(
@@ -618,6 +674,46 @@ fn resolve_using(
     prefs: Option<&MissionRoutingPreferences>,
     find: impl Fn(&str) -> Option<PathBuf>,
 ) -> Result<Vec<ModelRoute>, String> {
+    collect_routes(
+        home,
+        cwd,
+        class,
+        accounts,
+        Query::Routes(discovery),
+        prefs,
+        find,
+    )
+}
+
+/// An operator hold, a login check, or a stale refusal is not a quota window.
+fn can_explain_limit(account: &AccountRecord, now: u64) -> bool {
+    use vapor_core::ranking::{LIMIT_SEEN, METER_LIMIT};
+    match &account.readiness {
+        AccountReadiness::Ready => true,
+        AccountReadiness::Limited {
+            reason,
+            resets_at_secs,
+        } => {
+            matches!(reason.as_str(), LIMIT_SEEN | METER_LIMIT)
+                && resets_at_secs.is_none_or(|at| at > now)
+        }
+        _ => false,
+    }
+}
+
+fn collect_routes(
+    home: &Path,
+    cwd: &Path,
+    class: WorkClass,
+    accounts: &[AccountRecord],
+    query: Query<'_>,
+    prefs: Option<&MissionRoutingPreferences>,
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<Vec<ModelRoute>, String> {
+    let (discovery, mut waiting) = match query {
+        Query::Routes(discovery) => (discovery, None),
+        Query::Explain(rows) => (Discovery::Preview, Some(rows)),
+    };
     let prefs = match prefs {
         Some(prefs) => prefs.clone(),
         None => load_preferences(home)?,
@@ -635,9 +731,20 @@ fn resolve_using(
     let hostname = crate::host_identity::local_hostname();
     for a in vapor_core::rank_accounts(accounts, now) {
         if !crate::host_identity::local_enrollment(a, install.as_ref(), &hostname)
-            || a.readiness != AccountReadiness::Ready
-            || vapor_core::ranking::account_limit(a, now)
             || !order.iter().any(|f| f.provider() == a.provider)
+        {
+            continue;
+        }
+        if waiting.is_some() {
+            if !can_explain_limit(a, now)
+                || (a.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET)
+                    && vapor_proto::ExclusiveSlotMeta::from_record(a)
+                        .is_none_or(|slot| slot.state != vapor_proto::ExclusiveSlotState::Active))
+            {
+                continue;
+            }
+        } else if a.readiness != AccountReadiness::Ready
+            || vapor_core::ranking::account_limit(a, now)
         {
             continue;
         }
@@ -686,15 +793,21 @@ fn resolve_using(
                 })
                 .then_with(|| a.model.cmp(&b.model))
         });
+        let account_limited =
+            a.readiness != AccountReadiness::Ready || vapor_core::ranking::account_limit(a, now);
         let mut seen = BTreeSet::new();
         for o in offers {
-            let limited = match o.family {
-                ModelFamily::Fable => claude_usage::model_limit(a, Some("fable"), now),
-                ModelFamily::Opus => claude_usage::model_limit(a, Some("opus"), now),
-                ModelFamily::Sonnet => claude_usage::model_limit(a, Some("sonnet"), now),
-                _ => false,
-            };
-            if order.contains(&o.family) && !limited && seen.insert(o.family) {
+            if !order.contains(&o.family) || !seen.insert(o.family) {
+                continue;
+            }
+            let window = match o.family {
+                ModelFamily::Fable => Some("fable"),
+                ModelFamily::Opus => Some("opus"),
+                ModelFamily::Sonnet => Some("sonnet"),
+                _ => None,
+            }
+            .and_then(|family| claude_usage::model_limit_window(a, Some(family), now));
+            if !account_limited && window.is_none() {
                 routes.push((
                     o.version,
                     ModelRoute {
@@ -708,6 +821,24 @@ fn resolve_using(
                         profile_key: profile_key.clone(),
                     },
                 ));
+            } else if let Some(rows) = &mut waiting {
+                let retry_at_secs = vapor_core::ranking::lifts_at(&a.readiness)
+                    .max(vapor_core::ranking::account_limit_until(a, now))
+                    .max(window.and_then(|w| w.resets_at_secs));
+                let Offer {
+                    family,
+                    model,
+                    effort,
+                    ..
+                } = o;
+                rows.push(WaitingRoute {
+                    account_id: a.id.clone(),
+                    provider: a.provider,
+                    family,
+                    model,
+                    effort: effort.into(),
+                    retry_at_secs,
+                });
             }
         }
     }
@@ -724,7 +855,14 @@ fn resolve_using(
                     .cmp(&EFFORTS.iter().position(|e| e == &a.effort))
             })
     });
-    if routes.is_empty() && !problems.is_empty() {
+    if let Some(rows) = waiting {
+        rows.sort_by_key(|r| {
+            (
+                order.iter().position(|f| f == &r.family),
+                r.retry_at_secs.unwrap_or(u64::MAX),
+            )
+        });
+    } else if routes.is_empty() && !problems.is_empty() {
         return Err(problems.into_iter().collect::<Vec<_>>().join(". "));
     }
     Ok(routes.into_iter().map(|(_, route)| route).collect())

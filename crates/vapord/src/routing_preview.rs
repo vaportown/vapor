@@ -101,33 +101,34 @@ async fn preview(State(state): State<DaemonState>, Json(request): Json<Preview>)
         .await
         .map_err(|_| (StatusCode::BAD_REQUEST, "Select a project on this host"))?;
     let host = state.host_id();
-    let now = DaemonState::now_secs();
     let accounts: Vec<_> = state
         .snapshot()
         .await
         .accounts
         .into_iter()
-        .filter(|a| crate::trail::local_ready(a, host, now))
+        .filter(|a| crate::trail::local_enrollment(a, host))
         .collect();
-    let (routes, _) = state
-        .model_routes(cwd, request.work_class, accounts, false)
+    let preview = state
+        .model_preview(cwd, request.work_class, accounts)
         .await
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Host unavailable"))?;
-    match routes {
-        Ok(routes) if !routes.is_empty() => {
-            let public: Vec<_> = routes
-                .iter()
-                .map(|r| {
-                    json!({
-                        "family":r.family, "provider":r.provider, "model":r.model,
-                        "effort":r.effort, "account_id":r.account_id
-                    })
+    if !preview.routes.is_empty() {
+        let public: Vec<_> = preview
+            .routes
+            .iter()
+            .map(|r| {
+                json!({
+                    "family":r.family, "provider":r.provider, "model":r.model,
+                    "effort":r.effort, "account_id":r.account_id
                 })
-                .collect();
-            Ok(Json(json!({"host":host, "routes":public})))
-        }
-        _ => Ok(Json(
-            json!({"host":host, "routes":[], "reason":"Waiting for an eligible account and model."}),
-        )),
+            })
+            .collect();
+        Ok(Json(
+            json!({"host":host, "routes":public, "waiting":preview.waiting}),
+        ))
+    } else {
+        Ok(Json(
+            json!({"host":host, "routes":[], "waiting":preview.waiting, "reason":"Waiting for an eligible account and model."}),
+        ))
     }
 }

@@ -675,7 +675,7 @@ impl DaemonState {
         }
         let class = record.admission.pass_work_class();
         let (routes, scoped) = self
-            .model_routes_under_pressure(cwd, class, accounts, true, horizon.pressure)
+            .model_routes_under_pressure(cwd, class, accounts, horizon.pressure)
             .await?;
         for route in routes? {
             if record.admission.brief.spare_capacity.is_none()
