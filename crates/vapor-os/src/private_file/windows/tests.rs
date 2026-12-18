@@ -193,8 +193,18 @@ fn profiles_hold_the_active_database_and_lock_both_locations_until_close() {
         assert!(fs::rename(&path, data.join("moved")).is_err());
     }
     drop(first);
+    // A host that stops without closing SQLite leaves journals that SQLite
+    // created itself. They carry only the entry inherited from the private folder.
+    for name in ["vapor.db-wal", "vapor.db-shm"] {
+        let side = data.join(name);
+        fs::write(&side, b"").unwrap();
+        assert!(owned_private_regular(&open_regular(&side).unwrap()).unwrap());
+    }
     let acquired_again = profile::acquire(home.path(), Some(&custom)).unwrap();
     drop(acquired_again);
+    let open_folder = home.path().join("vapor.db-wal");
+    fs::write(&open_folder, b"").unwrap();
+    assert!(!owned_private_regular(&open_regular(&open_folder).unwrap()).unwrap());
     assert!(profile::acquire(home.path(), Some(Path::new("pool.json"))).is_err());
 }
 

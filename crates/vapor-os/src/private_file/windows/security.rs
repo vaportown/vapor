@@ -135,6 +135,30 @@ fn token_user<T>(
     }
 }
 
+/// The owner Windows records on a file that this process creates without a
+/// descriptor. An elevated session records the Administrators group.
+fn default_owner<T>(use_sid: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
+    // SAFETY: GetCurrentProcess yields a pseudo-handle valid in this process.
+    let token = process_token(unsafe { GetCurrentProcess() })?;
+    let mut bytes = [0usize; 64];
+    let mut returned = 0;
+    // SAFETY: The buffer is pointer-aligned and larger than TOKEN_OWNER plus the
+    // maximum SID. TokenOwner initializes the structure and the SID it points to.
+    unsafe {
+        if GetTokenInformation(
+            token.as_raw_handle(),
+            TokenOwner,
+            bytes.as_mut_ptr().cast(),
+            size_of_val(&bytes) as u32,
+            &mut returned,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        use_sid((*bytes.as_ptr().cast::<TOKEN_OWNER>()).Owner)
+    }
+}
+
 fn descriptor() -> io::Result<Local> {
     user(|sid| {
         let mut text = null_mut();
@@ -269,8 +293,19 @@ pub(super) fn private(file: &File, directory: bool) -> io::Result<()> {
                 || IsValidSecurityDescriptor(descriptor.0) == 0
                 || owner.is_null()
                 || IsValidSid(owner) == 0
-                || EqualSid(owner, sid) == 0
-                || dacl.is_null()
+            {
+                return Err(denied());
+            }
+            // SQLite creates its journals without a descriptor. In an elevated
+            // session Windows records the session's default owner on them. Accept
+            // that owner only beside the entry inherited from the private folder.
+            let created_here = EqualSid(owner, sid) != 0;
+            if !created_here
+                && (directory || !default_owner(|group| Ok(EqualSid(owner, group) != 0))?)
+            {
+                return Err(denied());
+            }
+            if dacl.is_null()
                 || IsValidAcl(dacl) == 0
                 || GetAclInformation(
                     dacl,
@@ -315,6 +350,7 @@ pub(super) fn private(file: &File, directory: bool) -> io::Result<()> {
                 || ace.Mask != FILE_ALL_ACCESS
                 || flags & !(inheritable | INHERITED_ACE) != 0
                 || (directory && flags & inheritable != inheritable)
+                || (!created_here && flags & INHERITED_ACE == 0)
             {
                 return Err(denied());
             }
