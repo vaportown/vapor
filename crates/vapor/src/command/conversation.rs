@@ -81,7 +81,7 @@ impl Requests {
         }
         let (tx, rx) = oneshot::channel();
         self.pending.push(Some((Arc::clone(&request), rx)));
-        handle.spawn(async move {
+        crate::client::spawn_session_task(handle, async move {
             let result = tokio::time::timeout(Duration::from_secs(10), input(&request))
                 .await
                 .ok()
@@ -211,7 +211,7 @@ impl Requests {
     pub(super) fn original(&mut self, request: Arc<TurnQuery>, handle: &Handle) {
         let (mut tx, rx) = oneshot::channel();
         self.turn = Some((Arc::clone(&request), rx));
-        handle.spawn(async move{
+        crate::client::spawn_session_task(handle, async move {
             tokio::select! {
                 biased;
                 _ = tx.closed()=>{},
@@ -225,7 +225,7 @@ impl Requests {
     pub(super) fn media(&mut self, request: Arc<AttachmentQuery>, save: bool, handle: &Handle) {
         let (mut tx, rx) = oneshot::channel();
         self.media = Some((Arc::clone(&request), rx));
-        handle.spawn(async move {
+        crate::client::spawn_session_task(handle, async move {
             tokio::select! {
                 biased;
                 _ = tx.closed()=>{},
@@ -314,7 +314,7 @@ impl Requests {
             let (mut tx, rx) = oneshot::channel();
             let client = client.clone();
             self.tabs = Some((Arc::clone(&request), rx));
-            handle.spawn(async move {
+            crate::client::spawn_session_task(handle, async move {
                 tokio::select! {
                     biased;
                     _ = tx.closed()=>{},
@@ -339,7 +339,7 @@ impl Requests {
         let client = client.clone();
         let (tx, rx) = oneshot::channel();
         self.edit = Some((Arc::clone(&request), rx));
-        handle.spawn(async move {
+        crate::client::spawn_session_task(handle, async move {
             let answer = tokio::time::timeout(
                 Duration::from_secs(edit::TIMEOUT_SECS + 6),
                 crate::mission::edit::send(&client, &request),
@@ -355,7 +355,7 @@ impl Requests {
         let client = client.clone();
         let (tx, rx) = oneshot::channel();
         self.chat = Some((Arc::clone(&question), rx));
-        handle.spawn(async move {
+        crate::client::spawn_session_task(handle, async move {
             let answer = tokio::time::timeout(
                 Duration::from_secs(30),
                 crate::mission::chat(&client, &question),

@@ -39,7 +39,7 @@ impl<T: Send + 'static> Read<T> {
         let (mut tx, rx) = oneshot::channel();
         self.0 = Some(rx);
         let notice = state.pending_reply();
-        handle.spawn(async move {
+        crate::client::spawn_session_task(handle, async move {
             tokio::select! {
                 biased;
                 _ = tx.closed() => {}
