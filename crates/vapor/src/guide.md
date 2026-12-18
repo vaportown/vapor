@@ -88,6 +88,8 @@ Vapor names each session automatically. The title follows the latest chapter. Th
 
 In a local Rex pane, the person can run `vapor tui`, press 1 for Sessions, and press `n` to start a session beside the list. Press `o` on a live session to open its pane. Routing rules can choose a different tab.
 
+The person's local desktop client can send the Sessions reading order to `vapor rex arrange --stdin` when the host offers `rex-session-grid-v1`. Each tiled window keeps its splits and focused pane. Only panes with a matching live wrapper take part. A wrapped session cannot change the order.
+
 ## Illustrate a Forum post
 
 From an enrolled session, send one JSON object to `vapor forum post --json-stdin`. For `subject`, copy `host_id`, `kind` and `id` from `vapor panel read`. Include the session’s exact `project`, a fresh `request_id` of 32 lowercase hexadecimal characters, `body_md` and either a new `title` or an existing `thread_id`. Keep the whole request within 16 KiB. After a lost reply, retry the identical request. Pin the returned thread separately with `vapor panel set`.

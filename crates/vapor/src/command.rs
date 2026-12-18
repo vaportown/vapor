@@ -188,6 +188,7 @@ enum Command {
         dir: Option<PathBuf>,
     },
     RexStatus,
+    RexArrange,
     RexRecovery(Option<bool>),
     RexRestore(String),
     RoutedDispatch {
@@ -969,6 +970,7 @@ where
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["status"] => Ok(Command::RexStatus),
+        ["arrange", "--stdin"] => Ok(Command::RexArrange),
         ["recovery", "on"] => Ok(Command::RexRecovery(Some(false))),
         ["recovery", "on", "--continue"] => Ok(Command::RexRecovery(Some(true))),
         ["recovery", "off"] => Ok(Command::RexRecovery(None)),
@@ -976,7 +978,10 @@ where
             Ok(Command::RexRestore((*id).into()))
         }
         ["-h" | "--help"] | ["recovery", "--help"] => Ok(Command::Help),
-        _ => Err("Usage: vapor rex status | recovery on [--continue] | recovery off".into()),
+        _ => Err(
+            "Usage: vapor rex status | arrange --stdin | recovery on [--continue] | recovery off"
+                .into(),
+        ),
     }
 }
 
@@ -1461,6 +1466,8 @@ USAGE:
       Write an editable copy of the built-in session namer into
       ~/.config/vapor/plugins/session-namer/. See docs/extensions.md.
   vapor rex status
+  vapor rex arrange --stdin
+      Apply the local Sessions grid order to verified panes in each Rex window.
   vapor rex recovery on [--continue]
       Reopen saved conversations when Rex restarts. Add the printed rule to Rex's init.lua.
       With --continue, ask a client to finish a turn interrupted while it was working.
@@ -1914,6 +1921,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("Session recovery: {}", crate::rex::recovery::status());
             Ok(0)
         }
+        Command::RexArrange => crate::rex::arrange().await,
         Command::RexRecovery(mode) => {
             crate::rex::recovery::configure(mode)?;
             Ok(0)
@@ -4151,6 +4159,21 @@ mod tests {
         let run = "mission-1234567890abcdef1234567890abcdef";
         assert!(!has_inbox(Some(run), &local));
         assert!(!has_inbox(Some(run), &socket));
+    }
+
+    #[test]
+    fn rex_grid_accepts_only_the_local_pipe() {
+        assert!(matches!(
+            parse_args(vec_s(&["rex", "arrange", "--stdin"])),
+            Ok(Command::RexArrange)
+        ));
+        for args in [
+            &["rex", "arrange"][..],
+            &["rex", "arrange", "--stdin", "extra"],
+            &["rex", "arrange", "--host", "elsewhere"],
+        ] {
+            assert!(parse_args(vec_s(args)).is_err());
+        }
     }
 
     #[test]

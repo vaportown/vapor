@@ -113,9 +113,17 @@ impl RexClient for InspectLaunch {
     ) -> Result<RexSpawnResult, String> {
         unreachable!()
     }
-    fn rename_block(&self, _: &str, block: &str, _: &str) -> Result<(), String> {
-        self.renames.lock().unwrap().push(block.into());
-        Ok(())
+    fn present_panes<'a>(
+        &'a self,
+        panes: &'a [crate::rex_client::RexPane],
+    ) -> crate::rex_client::PaneUpdate<'a> {
+        Box::pin(async move {
+            self.renames.lock().unwrap().extend(
+                panes
+                    .iter()
+                    .map(|pane| format!("{} {}", pane.block, pane.title)),
+            );
+        })
     }
     fn focus_block(
         &self,
@@ -264,6 +272,39 @@ impl SecretStore for HeldRead {
     }
 }
 
+// spec[verify session.title.regenerated] spec[verify session.title.fallback-scrubbed]
+#[tokio::test]
+async fn a_terminal_with_only_a_block_gets_the_full_session_title() {
+    let state = daemon(true);
+    let rex = Arc::new(InspectLaunch {
+        renames: Default::default(),
+        db: state.vapor_store().unwrap(),
+        prompt: String::new(),
+        cwd: String::new(),
+        expected_label: String::new(),
+        expected_provider: ProviderKind::Codex,
+    });
+    let state = state.with_rex_client(rex.clone());
+    let mut task: vapor_proto::TaskRecord = serde_json::from_value(json!({
+        "id":"local", "host_id":state.host_id(), "title":"Repair café checkout on iOS", "prompt":"private wording",
+        "provider":"codex", "cwd":"/fixture", "project":"fixture", "rex_session":"",
+        "rex_block":"active-block", "state":"working", "session_id":"wrapper", "pid":1234,
+        "headline":"","created_at_secs":1,"updated_at_secs":1,"origin":"terminal"
+    })).unwrap();
+    for title in ["Repair café checkout on iOS", "补全支付流程"] {
+        task.title = title.into();
+        state.hold_tasks().upsert(task.clone());
+        state.present_rex_panes().await;
+    }
+    assert_eq!(
+        *rex.renames.lock().unwrap(),
+        [
+            "active-block Repair café checkout on iOS",
+            "active-block 补全支付流程"
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_rebound_task_while_its_label_is_checked_cannot_rename_the_previous_block() {
     let (entered, wait) = tokio::sync::oneshot::channel();
@@ -285,14 +326,14 @@ async fn a_rebound_task_while_its_label_is_checked_cannot_rename_the_previous_bl
     let state = state.with_rex_client(rex.clone());
     let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
         "id":"rebound", "title":"Rename me", "prompt":"", "provider":"codex", "cwd":"/fixture",
+        "host_id":state.host_id(), "pid":1234, "session_id":"wrapper",
         "project":"fixture","rex_session":"old-session","rex_block":"old-block", "state":"working",
         "headline":"","created_at_secs":1,"updated_at_secs":1,"origin":"dispatch"
     }))
     .unwrap();
     state.hold_tasks().upsert(task.clone());
     let working = state.clone();
-    let original = task.clone();
-    let rename = tokio::spawn(async move { working.relabel_rex_block(&original).await });
+    let rename = tokio::spawn(async move { working.present_rex_panes().await });
     wait.await.unwrap();
     let mut bound = task;
     bound.rex_session = "new-session".into();

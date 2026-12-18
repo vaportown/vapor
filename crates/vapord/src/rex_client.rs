@@ -16,6 +16,18 @@ use vapor_core::{
 use vapor_proto::{FocusTaskResponse, ProviderKind};
 use vapor_providers::rex_recovery::{Replacement, View};
 
+/// One live local wrapper. Keep session text out of argv and error reports.
+#[derive(serde::Serialize)]
+pub struct RexPane {
+    pub block: String,
+    pub pid: u32,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<usize>,
+}
+
+pub type PaneUpdate<'a> = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
 /// Default macOS Rex.app helper binary path.
 pub const MACOS_REX_APP_BINARY: &str =
     "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
@@ -205,6 +217,11 @@ pub trait RexClient: Send + Sync {
     /// A shell's PID does not identify a wrapper running inside that shell.
     fn block_root_pid(&self, _session: &str, _block: &str) -> Result<Option<u32>, String> {
         Ok(None)
+    }
+
+    /// Never use an unguarded rename when the server cannot verify a live wrapper.
+    fn present_panes<'a>(&'a self, _panes: &'a [RexPane]) -> PaneUpdate<'a> {
+        Box::pin(async {})
     }
 
     /// Sets the label Rex shows for a block.
@@ -846,6 +863,38 @@ impl RexClient for CliRexClient {
         }
         args.extend(["-b", block, "process"]);
         parse_block_root_pid(&self.query_rex(&args)?)
+    }
+
+    fn present_panes<'a>(&'a self, panes: &'a [RexPane]) -> PaneUpdate<'a> {
+        Box::pin(async move {
+            let Ok(bin) = self.resolve_binary() else {
+                return;
+            };
+            let mut cmd = tokio::process::Command::new(bin);
+            cmd.args([
+                "do",
+                "-e",
+                include_str!("rex_panes.lua"),
+                "--args",
+                "-",
+                "--json",
+                "--autostart=false",
+                "--timeout=4s",
+            ])
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_SESSION")
+            .env_remove("REX_WINDOW");
+            // A partial result needs a new view on the next tick. Never replay
+            // the swaps from this one, even if the server missed its reply.
+            let Ok(bytes) = serde_json::to_vec(&serde_json::json!({ "panes": panes })) else {
+                return;
+            };
+            let _ = tokio::time::timeout(
+                REX_QUERY_DEADLINE,
+                crate::trail::revisions::pipe(cmd, Some(&bytes), 1024),
+            )
+            .await;
+        })
     }
 
     fn rename_block(&self, session_id: &str, block_id: &str, label: &str) -> Result<(), String> {
@@ -2689,6 +2738,38 @@ esac
     mod missing_replies {
         use super::*;
 
+        #[tokio::test]
+        #[ignore = "after the timed run: starts a fake Rex client (scripts/long-tests.sh)"]
+        async fn pane_titles_only_cross_stdin_and_a_failure_never_replays_swaps() {
+            let (dir, bin) = fake_rex(
+                "label-pipe",
+                r#"#!/bin/sh
+printf '%s\n' "$@" >> "{dir}/args"
+cat >> "{dir}/stdin"
+exit 1
+"#,
+            );
+            let client = CliRexClient::with_binary(bin);
+            let panes = [RexPane {
+                block: "block:private".into(),
+                title: "Review café menus".into(),
+                pid: 197,
+                rank: Some(0),
+            }];
+            client.present_panes(&panes).await;
+            let args = std::fs::read_to_string(dir.join("args")).unwrap();
+            assert!(args.starts_with("do\n-e\n"));
+            assert!(args.contains("\n--args\n-\n"));
+            assert!(args.contains("\n--autostart=false\n"));
+            assert!(!args.contains(&panes[0].title) && !args.contains(&panes[0].block));
+            let body = std::fs::read(dir.join("stdin")).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                serde_json::json!({"panes":[{"block":"block:private","title":"Review café menus","pid":197,"rank":0}]})
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
         /// A `rex` that runs out of time is not Rex saying the session closed. The request
         /// fails with that reason, and no further `rex` is started to run out of time too.
         #[test]
@@ -3097,7 +3178,7 @@ exit 1
         }
     }
 
-    /// The focus script against a Rex server of its own, with no app attached. CI has no
+    /// Focus, title, and order scripts on a private Rex server. Requires cc. CI has no
     /// Rex, so this runs by hand: `VAPOR_TEST_REX=/path/to/rex cargo test -p vapord
     /// focus_script_on_a_rex_server -- --ignored`.
     #[cfg(unix)]
@@ -3211,6 +3292,111 @@ exit 1
                 .focus_block("session:01a25af8-0000-7000-8000-000000000000", None, None)
                 .unwrap();
             assert_eq!(gone.rex_session, "");
+
+            // Two direct terminal children stand in for wrappers. Use the real
+            // process probe and wire format, including the runtime's second name.
+            let source = dir.join("wait.c");
+            std::fs::write(
+                &source,
+                "#include <unistd.h>\nint main(void){return sleep(120);}\n",
+            )
+            .unwrap();
+            let program = dir.join("vapor");
+            let alias = dir.join("vapord");
+            assert!(
+                Command::new("cc")
+                    .arg(&source)
+                    .arg("-o")
+                    .arg(&program)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            vapor_test_support::copy_executable(&program, &alias);
+            let request = |args: &[&str]| -> Value {
+                let args = args.iter().map(ToString::to_string).collect::<Vec<_>>();
+                serde_json::from_str(&client.run_rex(&args).unwrap()).unwrap()
+            };
+            let session = request(&[
+                "new",
+                "grid",
+                "--json",
+                "--shell=none",
+                "--",
+                program.to_str().unwrap(),
+            ]);
+            let sid = session["session_id"].as_str().unwrap();
+            let left = session["initial_windows"][0]["block_ids"][0]
+                .as_str()
+                .unwrap();
+            request(&[
+                "split",
+                "--json",
+                "-s",
+                sid,
+                "-b",
+                left,
+                "--split",
+                "right",
+                "--shell=none",
+                "--",
+                alias.to_str().unwrap(),
+            ]);
+            let inspect = || request(&["session", "inspect", sid, "--json"]);
+            let before = inspect();
+            let right = before["windows"][0]["layers"][0]["layout"]["split"]["after"]["block_id"]
+                .as_str()
+                .unwrap();
+            let pane = |id: &str, rank, title: &str| RexPane {
+                block: id.into(),
+                pid: client.block_root_pid(sid, id).unwrap().unwrap(),
+                title: title.into(),
+                rank: Some(rank),
+            };
+            let mut panes = [pane(right, 0, "Café review"), pane(left, 1, "修复排序")];
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let pid = panes[0].pid;
+            panes[0].pid = 1;
+            rt.block_on(client.present_panes(&panes));
+            let held = inspect();
+            let window = &held["windows"][0];
+            assert_eq!(
+                window["layers"][0]["layout"]["split"]["before"]["block_id"],
+                left
+            );
+            assert!(
+                window["layers"][0]["blocks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|b| b["label"] != panes[0].title)
+            );
+            panes[0].pid = pid;
+            rt.block_on(client.present_panes(&panes));
+            let after = inspect();
+            let window = &after["windows"][0];
+            assert_eq!(
+                window["focused_block_id"],
+                before["windows"][0]["focused_block_id"]
+            );
+            assert_eq!(
+                window["layers"][0]["layout"]["split"]["before"]["block_id"],
+                right
+            );
+            for pane in &panes {
+                assert!(
+                    window["layers"][0]["blocks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|b| b["block_id"] == pane.block && b["label"] == pane.title)
+                );
+            }
+            rt.block_on(client.present_panes(&panes));
+            assert_eq!(inspect()["revision"], after["revision"]);
         }));
         let _ = server.kill();
         let _ = server.wait();

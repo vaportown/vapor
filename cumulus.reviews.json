@@ -212,14 +212,14 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "With the staged 0.7.69 host and verified Trail 0.6.13, test-mission-lifecycle passed digest, automatic and 33 grouped prompts. The synthetic fixture excluded pre-consent work, resumed two waiting sessions after sign-in, expanded two turns and opened the next chapter. It verified duplicate delivery, one helper call after interruption or an oversized turn, no publication after withdrawal and settlement of in-flight usage.",
-    "fingerprint": "a6252fdfd8b1bcea56d2be1e3f60b72caad9a436359871941310d080dd7c7359"
+    "evidence": "On b051d4b7 with mission_digest.rs 9640b5e0 and Trail 0.6.13, the automatic and digest cases passed. The fixture excluded older conversations. After sign-in it published two chapters from three turns without per-turn grants, then ignored duplicate reports. With two conversations waiting, repeated settings preserved the allowance. Revocation kept a late receipt without publishing. Interrupted and oversized turns stayed local. The next completion ran once. The generated pane title disappeared after withdrawal with no extra model calls.",
+    "fingerprint": "f04c6e67a2b468bb18a331bfaed7dbf2c192ec74b888d24a813d6554e64ba49b"
   },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The 0.6.13 importer rejected 0.6.12, a bad digest and a session caller. The candidate package returned the human prompt only. With a temporary ledger I observed exactly two indexed IDs become unavailable after a rewrite. Refresh retried both, restored both and left the original ledger hash unchanged. A separate source read 65 prompts in two batches. test-prompt-history-limits verified plan, apply, interruption, retry, duplicate IDs and escaped JSON over 5 MiB.",
-    "fingerprint": "8dd1f6cee4ed8d39913812e9b1790d70d62f3650eedcf40c6adb6b2f07c977af"
+    "evidence": "On b051d4b7 with prompt_history.rs 33d8a4f8 and pinned Trail 0.6.13, the packaged importer excluded the assistant reply and refused a wrapped caller. Preflight rejected the wrong version and checksum. test-prompt-history-limits.py passed plan, apply, 64 and 65 exchanges, over 5 MiB after escaping, interruption, and a second retry with zero changes. Rewriting one of two synthetic sources retried only that ID and left the original ledger byte-identical.",
+    "fingerprint": "3e6d56cec12612ba2a4f97b1f04301b9cef671f79108937f581421ee4f7af5ec"
   },
   "history.original": {
     "assessment": "supported",
@@ -565,9 +565,9 @@
   },
   "rex.recovery": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "On base 9a593e89, the full parse_rex_args selector covers on, off and the explicit --continue choice. The recovery path still defaults continuation off and checks for interrupted work without a pending user request. The Links option is parsed in the separate dispatch command.",
-    "fingerprint": "a4d6ad1259c15cf1561440e94949a265bc879f626916892332a321d47dc13823"
+    "date": "2026-12-18",
+    "evidence": "On b051d4b7 with command.rs c68620a3, the parser accepts arrange --stdin separately from on, on --continue, and off. With rex_recovery.lua b033aa71 on an isolated Rex server, a title change on the new pane kept the link on the old tab. The crash replay preserved the original draft, focus, and record. Restart and layout loss recovered each client once, prompting only interrupted work with continuation enabled. Exit, deliberate close, and opt-out stayed closed. Upgrading from 0.7.35 with Rex closed reopened three conversations without a prompt.",
+    "fingerprint": "bcd2a059da5c32a428f271d8480d88c10bd6bc3b4f8596fa400880c6418106a8"
   },
   "rotation.handoff": {
     "assessment": "supported",

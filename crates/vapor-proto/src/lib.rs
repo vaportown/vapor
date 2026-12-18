@@ -19,6 +19,7 @@ pub mod missions;
 pub mod panel;
 pub mod pool_governor;
 pub mod portable_app;
+pub mod rex_grid;
 
 pub mod search;
 pub mod selection_effects;

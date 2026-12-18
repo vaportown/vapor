@@ -21,6 +21,7 @@ use vapor_search::{
 pub(crate) mod chapter_reads;
 #[path = "chapter_history.rs"]
 mod chapters;
+pub(crate) use chapters::titles::PaneTitles;
 pub(crate) use chapters::{MissionCompletion, mission_completion};
 #[path = "summary_policy.rs"]
 pub(crate) mod summary_policy;
@@ -275,6 +276,7 @@ async fn process(state: &DaemonState, mut batch: history::Batch, persist: bool) 
     } else {
         None
     };
+    let withdrawing = withdrawal.is_some();
     let result = crate::blocking::run(move || {
         if persist {
             let path = path.ok_or_else(|| {
@@ -300,6 +302,9 @@ async fn process(state: &DaemonState, mut batch: history::Batch, persist: bool) 
         }
     })
     .await;
+    if withdrawing {
+        state.pane_titles_changed();
+    }
     match result {
         Ok(Ok(changed)) => Json(json!({"changed":changed})).into_response(),
         Ok(Err(vapor_search::SearchError::Invalid(_))) => StatusCode::BAD_REQUEST.into_response(),
@@ -333,14 +338,15 @@ async fn forget(
     let Ok(db) = state.vapor_store() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    match crate::blocking::run(move || {
+    let result = crate::blocking::run(move || {
         db.exclude_summary_scope(&req.session_id).map_err(|_| {
             vapor_search::SearchError::Store("cannot withdraw summary consent".into())
         })?;
         SearchIndex::open_history(&path, true)?.history_forget(&host, &req.session_id)
     })
-    .await
-    {
+    .await;
+    state.pane_titles_changed();
+    match result {
         Ok(Ok(removed)) => Json(json!({"removed":removed})).into_response(),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -633,6 +639,7 @@ mod tests {
             assert_eq!(meta.has_feature("history-reply-excerpt-v1"), expected);
             assert_eq!(meta.has_feature("history-turn-original-v1"), expected);
             assert_eq!(meta.has_feature("history-auto-summaries-v1"), expected);
+            assert_eq!(meta.has_feature(vapor_proto::rex_grid::FEATURE), expected);
             assert_eq!(meta.has_feature("notes-v1"), expected);
             assert_eq!(meta.has_feature("notes-library-v1"), expected);
             assert_eq!(

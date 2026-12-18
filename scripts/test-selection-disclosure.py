@@ -134,6 +134,19 @@ def check_person_mailbox(vapor, project, environment, host_id):
             capture_output=True, text=True, timeout=8,
         )
 
+    # Only the personal client in this isolated namespace can clear the order.
+    arrange = ["rex", "arrange", "--stdin"]
+    grid = {"host_id": host_id, "rows": []}
+    denied = cli(arrange, grid, {"VAPOR_SESSION_ID": "wrapped-fixture"})
+    assert denied.returncode != 0 and "person's local client" in denied.stderr
+    wrong_host = cli(arrange, grid | {"host_id": "other-host"})
+    assert wrong_host.returncode != 0 and not wrong_host.stdout
+    invalid = cli(arrange, grid | {"title": "Unexpected label"})
+    assert invalid.returncode != 0 and "session order is invalid" in invalid.stderr
+    applied = cli(arrange, grid)
+    applied.check_returncode()
+    assert not applied.stdout
+
     edit = ["mission", "edit"]
     caps = cli([*edit, "--capabilities"])
     caps.check_returncode()
@@ -320,6 +333,7 @@ def run(directory, parent_namespace):
             }
             if person_cli:
                 assert "local-session-keep-v1" in {f["name"] for f in meta["features"]}
+                assert "rex-session-grid-v1" in {f["name"] for f in meta["features"]}
                 check_person_mailbox(vapor, project, environment, meta["host"])
                 check_person_directory(vapor, home, environment)
             scope = {"host_id": meta["host"], "project": "demo"}

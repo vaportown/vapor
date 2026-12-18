@@ -70,6 +70,7 @@ VAPORD_LONG_RUN=(
   rex_client::tests::missing_replies::a_split_never_confirms_or_closes_the_anchor_as_the_new_pane
   rex_client::tests::missing_replies::an_unresponsive_initial_resume_leaves_the_launch_uncertain
   rex_client::tests::missing_replies::focus_that_gets_no_answer_fails_and_starts_nothing_more
+  rex_client::tests::missing_replies::pane_titles_only_cross_stdin_and_a_failure_never_replays_swaps
   rex_client::tests::missing_replies::refusal_or_lost_reply_then_restart_does_not_fall_back_to_another_launch
   rex_client::tests::missing_replies::retry_failure_does_not_turn_a_missing_launch_receipt_into_a_rejection
   scoped_settings::tests::mission_selection_uses_the_release_available_after_preview
