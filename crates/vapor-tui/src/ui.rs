@@ -1452,8 +1452,13 @@ fn draw_tabs(frame: &mut Frame, area: Rect, state: &TuiState) {
     use crate::pointer::WidgetId;
     let width = usize::from(area.width);
     let apps = state.apps_directory.is_some();
+    // Reserve every tab key and q before adding words. In a short window
+    // there can be just one row even at widths that normally get two.
+    let count = WorkspaceTab::ALL.len() + usize::from(apps);
     let gap = if width >= tab_width(state) + if apps { 12 } else { 10 } {
         "   "
+    } else if width <= count * 2 {
+        ""
     } else {
         " "
     };
@@ -1474,7 +1479,8 @@ fn draw_tabs(frame: &mut Frame, area: Rect, state: &TuiState) {
         let selected = tab == state.workspace;
         let narrow_row =
             apps && row != area.y && width < "4 Plugins 5 Missions 6 Apps q Quit".len();
-        let label = if !(compact || narrow_row) || selected {
+        let fits = width >= count * 2 + 2 + tab.label().len();
+        let label = if !(compact || narrow_row) || (selected && fits) {
             format!("{key} {}", tab.label())
         } else {
             key.to_string()
@@ -1498,7 +1504,11 @@ fn draw_tabs(frame: &mut Frame, area: Rect, state: &TuiState) {
         spans.push(Span::raw(gap));
     }
     if apps {
-        let label = "6 Apps";
+        let label = if usize::from(offset) + "6 Apps".len() + gap.len() < width {
+            "6 Apps"
+        } else {
+            "6"
+        };
         let target = WidgetId::Tab('6');
         let hit = Rect::new(area.x.saturating_add(offset), row, label.len() as u16, 1);
         state.record(hit.intersection(area), target.clone());
@@ -1506,13 +1516,54 @@ fn draw_tabs(frame: &mut Frame, area: Rect, state: &TuiState) {
         if state.hovered(&target) {
             style = style.add_modifier(Modifier::UNDERLINED);
         }
+        offset = offset.saturating_add((label.len() + gap.len()) as u16);
         spans.extend([Span::styled(label, style), Span::raw(gap)]);
     }
-    spans.push(Span::styled("q Quit", Style::new().fg(TEXT_MUTED)));
+    let quit = if usize::from(offset) + "q Quit".len() <= width {
+        "q Quit"
+    } else {
+        "q"
+    };
+    spans.push(Span::styled(quit, Style::new().fg(TEXT_MUTED)));
     frame.render_widget(
         Line::from(spans),
         Rect::new(area.x, row, area.width, 1).intersection(area),
     );
+}
+
+// spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
+#[test]
+fn a_short_footer_keeps_every_key_without_partial_labels() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut state = TuiState::new(Default::default(), GraphicsMode::UnicodeTruecolor, "", "");
+    for apps in [false, true] {
+        state.apps_directory = apps.then(|| "apps".into());
+        for tab in WorkspaceTab::ALL {
+            state.workspace = tab;
+            for width in 12..=80 {
+                let mut view = Terminal::new(TestBackend::new(width, 1)).unwrap();
+                view.draw(|f| draw_tabs(f, f.area(), &state)).unwrap();
+                let row: String = view
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect();
+                let row = row.trim_end();
+                assert!(
+                    row.ends_with('q') || row.ends_with("q Quit"),
+                    "{width}: {row}"
+                );
+                for key in if apps { "123456" } else { "12345" }.chars() {
+                    assert!(row.contains(key), "{width}: {row}");
+                }
+                if width >= 22 {
+                    assert!(row.contains(tab.label()), "{width}: {row}");
+                }
+            }
+        }
+    }
 }
 
 /// Keep the same two cells in Rex, plain terminals, and screen readers.

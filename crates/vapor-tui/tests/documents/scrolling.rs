@@ -1049,6 +1049,129 @@ fn open_attachment_turn() -> (
     (s, turn, report)
 }
 
+// spec[verify summary.media.context] spec[verify summary.media.render]
+#[test]
+fn full_replies_keep_captions_with_their_attachment_and_restore_the_passage() {
+    let (mut state, query, mut report) = open_attachment_turn();
+    let cue = format!(
+        "Take two. {}[Cue](https://example.org) Final bar.",
+        "Count four beats. ".repeat(14)
+    );
+    report["attachments"] = json!([
+        {"id":"a".repeat(64), "kind":"audio", "label":cue},
+        {"id":"b".repeat(64), "kind":"document", "label":"Page 4"},
+        {"id":"c".repeat(64), "kind":"video", "label":"Rehearsal"},
+        {"id":"d".repeat(64), "kind":"diagram", "label":"Positions"},
+        {"id":"e".repeat(64), "kind":"image", "label":"Poster"}
+    ]);
+    state.finish_original(&query, Some(serde_json::from_value(report).unwrap()));
+    let shot =
+        |s: &TuiState, name| super::support::sized_surface(30, 14, name, |f| ui::draw_frame(f, s));
+    let _ = screen(&state, 30, 14);
+    state.handle_key(Key::End);
+    let first = shot(&state, "reply-audio.svg");
+    assert!(
+        first.contains("c More") && first.contains("s Save") && first.contains("audio"),
+        "{first}"
+    );
+    assert!(
+        !first.contains("m View") && first.contains("Finish here."),
+        "{first}"
+    );
+    assert!(state.handle_key(Key::Char('c')).is_none());
+    let caption = screen(&state, 30, 14);
+    assert!(
+        caption.contains("Take two.") && caption.contains("c Back"),
+        "{caption}"
+    );
+    assert!(state.handle_key(Key::Char('s')).is_none());
+    state.handle_key(Key::End);
+    let bottom = shot(&state, "reply-caption.svg");
+    assert!(
+        bottom.contains("Final bar.") && !bottom.contains("l ↗") && !bottom.contains("s Save"),
+        "{bottom}"
+    );
+    state.handle_key(Key::Esc);
+    assert_eq!(screen(&state, 30, 14), first.trim_end_matches('\n'));
+    for (index, label) in ["Page 4", "Rehearsal", "Positions", "Poster", "Take"]
+        .iter()
+        .enumerate()
+    {
+        state.handle_key(Key::Char(']'));
+        let next = if index == 0 {
+            shot(&state, "reply-pdf.svg")
+        } else {
+            screen(&state, 30, 14)
+        };
+        assert!(
+            next.contains(label) && next.contains("Finish here."),
+            "{next}"
+        );
+        if index == 0 {
+            assert!(next.contains("PDF"), "{next}");
+        }
+        let mut saving = state.clone();
+        let Some(TuiAction::ReadAttachment {
+            request,
+            save: true,
+        }) = saving.handle_key(Key::Char('s'))
+        else {
+            panic!("{next}")
+        };
+        assert_eq!(
+            request.attachment_id,
+            ["b", "c", "d", "e", "a"][index].repeat(64)
+        );
+        assert_eq!(request.expected_revision, "d".repeat(64));
+        assert_eq!(request.exchange_id, query.exchange_id);
+    }
+    state.handle_key(Key::Char('c'));
+    state.clear_session_summaries();
+    assert!(!screen(&state, 30, 14).contains("Take two."));
+}
+
+// spec[verify files.preview.panel] spec[verify ui.terminal.reflow]
+#[test]
+fn pin_file_uses_only_the_visible_reference_after_a_change_or_resize() {
+    use std::time::Instant;
+    use vapor_tui::app::panel::Request;
+    let (mut state, turn, mut report) = open_attachment_turn();
+    let first = "f_0123456789abcdefghjkmnpqrs";
+    let second = "f_0123456789abcdefghjkmnpqrt";
+    report["response"] = json!(format!("Two drafts\n\n{first}\n\n{second}"));
+    report["attachments"] = json!([]);
+    state.finish_original(&turn, Some(serde_json::from_value(report).unwrap()));
+    let now = Instant::now();
+    let first_frame = screen(&state, 30, 16);
+    assert!(
+        first_frame.contains("Pin file") && first_frame.contains("F6"),
+        "{first_frame}"
+    );
+    state.handle_key(Key::F(6));
+    state.handle_key(Key::Char('f'));
+    // A Forum read is independent of the file action.
+    let pin_requested = |s: &TuiState| {
+        matches!(
+            s.clone().panel_request(now, true).as_deref(),
+            Some(Request::Set(_))
+        )
+    };
+    assert!(!pin_requested(&state), "pin raced the new caption");
+    let hidden = screen(&state, 8, 16);
+    assert!(!hidden.contains("Pin file"), "{hidden}");
+    state.handle_key(Key::F(6));
+    state.handle_key(Key::Char('f'));
+    assert!(!pin_requested(&state), "pin while hidden");
+    let last = screen(&state, 30, 16);
+    assert!(last.contains("jkmnpqrt") && last.contains("2/2"), "{last}");
+    state.handle_key(Key::Char('f'));
+    let edit = state.panel_request(now, true).expect("painted file");
+    let Request::Set(panel) = &*edit else {
+        panic!()
+    };
+    assert_eq!(panel.tabs.last().unwrap().target.as_deref(), Some(second));
+}
+
 // spec[verify summary.media.render] spec[verify ui.terminal.reflow]
 #[test]
 fn diagram_source_scrolls_separately_and_escape_restores_the_same_passage() {

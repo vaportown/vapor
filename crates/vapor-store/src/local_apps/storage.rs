@@ -163,6 +163,13 @@ pub fn remember(db: &Connection, release: &AppRelease) -> Result<()> {
 }
 
 pub fn execute(directory: &Path, request: AppsRequest) -> Result<AppsReply> {
+    // The windows of one client share one private library. The very last
+    // connection can retire the journal after commit, while another window
+    // is checking its name, before SQLite's busy handler can help. Keep the
+    // guard through connection drop, including early returns. Across processes
+    // the immediate transaction and the revision still decide which edit wins.
+    static LIBRARY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LIBRARY.lock().map_err(|_| DATABASE)?;
     let list = matches!(request.command, AppsCommand::List);
     // A stale command after a move or removal must never initialize a new
     // library, even if a client retained the former revision.
@@ -175,25 +182,13 @@ pub fn execute(directory: &Path, request: AppsRequest) -> Result<AppsReply> {
     {
         return Err(STALE);
     }
-    // Two windows can open Apps together on first launch. Keep another window
-    // from reading a new, empty file before its schema and signer commit.
-    // Release the guard immediately for initialized libraries. SQLite orders
-    // all subsequent commands, including those from other processes.
-    static FIRST_OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let guard = FIRST_OPEN.lock().map_err(|_| DATABASE)?;
     let (path, _) = prepare_app_database(directory).map_err(|_| DATABASE)?;
-    let db = SqliteConn::open_observer(&path).map_err(|_| DATABASE)?;
-    db.set_busy_timeout(Duration::from_secs(2))
-        .map_err(|_| DATABASE)?;
+    let db = SqliteConn::open_private(&path, Duration::from_secs(2)).map_err(|_| DATABASE)?;
     let mut db = db.into_companion_connection();
     let first_open = list && uninitialized(&db)?;
     if first_open {
-        // Leave the guard in its original scope so it outlives the connection
-        // and SQLite's cleanup of the first journal.
         db.execute_batch("PRAGMA journal_mode=WAL;")
             .map_err(|_| DATABASE)?;
-    } else {
-        drop(guard);
     }
     // Bound the separate version history as well as the app snapshot.
     db.execute_batch(

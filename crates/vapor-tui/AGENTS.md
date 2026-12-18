@@ -127,6 +127,8 @@ Use `just vlint-walks find-session` to inspect Missions and sessions together at
 
 Run `just vlint-walks find-session` to read a session across a switch. Check the active Codex result at 100 columns. Move left twice and expand the earlier Claude turns at 32 columns. Check that x cannot open the active conversation's original and that revoking the earlier conversation closes the reader. The test uses synthetic responses in a headless terminal.
 
+In the same headless replay, inspect the five attachments at 30 columns. Use c to read the full audio caption, End to reach the final cue and Escape to return to the previous line. Use [ and ] to move between items. Only s saves a copy. Check the page number on the saved Links reference and the address on the web reference. No network, display or dedicated runner is needed.
+
 Run `just vlint-walks find-session` to follow activity while reading an older chapter. Check Approval at 30 columns and 8 rows, then open the second turn and widen to 128 columns. The status line should track the same session. Withdrawing summary access closes the reader.
 
 Run `just vlint-walks steer-mission` to open a daily report at 30 columns. Check its schedule, fuel balance and newest result, then start a question. After a pause and a resize, the corrected result should appear with the question still unsent. The same walk shows a fuel debt and an ended Mission. In the synthetic edit steps, Ctrl+E shows the data and cost limit, Ctrl+P requests a preview, and Ctrl+S saves only after all values are visible. Check that a revision change closes the review and Escape restores the draft. This terminal walk uses a simulated receipt without a provider or dedicated runner.

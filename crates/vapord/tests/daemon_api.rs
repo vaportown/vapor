@@ -6,6 +6,7 @@
 #[cfg(unix)]
 mod support;
 
+mod confirmed_focus;
 mod event_log;
 mod forum_quotes;
 mod landings;
@@ -1453,6 +1454,10 @@ struct MockRexState {
     sessions: Vec<RexSessionInfo>,
     next_id: usize,
     focus_calls: Vec<(String, Option<String>, Option<String>)>,
+    focus_hold: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     /// Each split as (anchor block, side the new pane took).
     splits: Vec<(String, SplitDirection)>,
     /// Each relabel as (block, label).
@@ -2018,6 +2023,13 @@ impl RexClient for MockRexClient {
             rex_window.map(ToString::to_string),
             rex_block.map(ToString::to_string),
         ));
+        let hold = self.inner.lock().unwrap().focus_hold.take();
+        if let Some((started, release)) = hold {
+            let _ = started.send(());
+            release
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "Focus test timed out")?;
+        }
         let sessions = self.inner.lock().unwrap().sessions.clone();
         let target = locate_focus_target(&sessions, rex_session, rex_window, rex_block);
         Ok(FocusTaskResponse {
