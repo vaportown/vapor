@@ -3701,7 +3701,10 @@ mod tests {
         }
 
         #[test]
-        fn the_floor_and_the_parser_never_panic(text in "\\PC{0,200}", cwd in "/[a-z/]{0,20}") {
+        fn the_floor_and_the_parser_never_panic(
+            text in proptest::string::string_regex("\\PC{0,200}").unwrap(),
+            cwd in proptest::string::string_regex("/[a-z/]{0,20}").unwrap(),
+        ) {
             for kind in [Command, Edit, Fetch, Tool] {
                 let _ = hard_floor(kind, &text, &cwd, HOME);
             }

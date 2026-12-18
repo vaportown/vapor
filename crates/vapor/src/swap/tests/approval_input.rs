@@ -1,0 +1,760 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Approval keys, menu redraws and terminal notices.
+
+use super::*;
+
+fn reviewing_second_choice(pty: &mut LivePty, start: Instant) -> Approver {
+    use crate::approvals::ApprovalMode;
+    let menu = vapor_vt::samples::CLAUDE_COMMAND_APPROVAL
+        .replace("❯ 1.", "  1.")
+        .replace("  2.", "❯ 2.");
+    pty.draw(menu.as_bytes());
+    let mut approver = Approver::new(
+        ApprovalMode::Auto,
+        SessionId("fixture".into()),
+        Pace::default(),
+    );
+    let (id, prompt) = sample_step(&mut approver, pty, start).judge.unwrap();
+    assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+    approver
+}
+
+#[test]
+fn approval_arrow_withheld_for_output_does_not_spend_a_move() {
+    // spec[verify approval-request.reread]
+    let (mut pty, reader, written, _) = idle_handoff_client();
+    let start = Instant::now() + Duration::from_secs(60);
+    let mut approver = reviewing_second_choice(&mut pty, start);
+    let at = |ms| start + Duration::from_millis(ms);
+    // More redraws than the move limit. None reached the writer.
+    for frame in 0..=5 {
+        let step = sample_step(&mut approver, &pty, at(400 + frame * 20));
+        assert_eq!(step.keys, Some(&b"\x1b[A"[..]), "frame {frame}");
+        pty.send_approval_key(
+            step.keys.unwrap(),
+            || {
+                if frame < 5 {
+                    reader
+                        .send(PtyEvent::Output(b"\x1b[?2026h\x1b[?2026l".to_vec()))
+                        .unwrap();
+                }
+                true
+            },
+            &mut approver,
+        );
+        assert!(pty.drain_before_key(&mut io::sink(), false).unwrap());
+    }
+    assert_eq!(written.text(), "\x1b[A");
+    assert!(approver.written_answer().is_none());
+    pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+    assert!(sample_step(&mut approver, &pty, at(520)).keys.is_none());
+    let key = sample_step(&mut approver, &pty, at(540)).keys.unwrap();
+    assert_eq!(key, b"\r");
+    pty.send_approval_key(key, || true, &mut approver);
+    assert_eq!(written.text(), "\x1b[A\r");
+    assert!(approver.written_answer().is_some());
+}
+
+#[test]
+fn approval_arrow_failed_flush_cannot_lead_to_enter() {
+    // spec[verify approval-request.reread]
+    let (mut pty, _, written, _) = idle_handoff_client();
+    pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
+    let start = Instant::now() + Duration::from_secs(60);
+    let mut approver = reviewing_second_choice(&mut pty, start);
+    let at = |ms| start + Duration::from_millis(ms);
+    let arrow = sample_step(&mut approver, &pty, at(400)).keys.unwrap();
+    assert_eq!(arrow, b"\x1b[A");
+    pty.send_approval_key(arrow, || true, &mut approver);
+    // The pointer moves despite the failed flush. Delivery is uncertain.
+    pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+    for ms in [420, 440, 1_900, 3_400] {
+        assert!(sample_step(&mut approver, &pty, at(ms)).keys.is_none());
+    }
+    assert_eq!(written.text(), "\x1b[A");
+    assert!(approver.waiting_on_person().is_some());
+    assert!(approver.written_answer().is_none());
+}
+
+struct FlushFails(BufWriter);
+
+impl Write for FlushFails {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::other("fixture failed to flush"))
+    }
+}
+
+#[test]
+fn failed_approval_write_before_and_at_the_answer_deadline() {
+    // spec[verify approval-request.reread]
+    for still_open in [false, true] {
+        let (mut pty, _reader, attempts, pace) = idle_handoff_client();
+        // Fail inside the writer, after checking the screen under the lock.
+        let mut tried = attempts.clone();
+        pty.writer = Arc::new(Mutex::new(Box::new(FailingHost(move |bytes: &[u8]| {
+            tried.write_all(bytes).unwrap();
+            true
+        }))));
+        // Keep the writer's clock behind both synthetic observations.
+        let start = Instant::now() + Duration::from_secs(60);
+        let mut approver = approved_sample(&mut pty, start, pace);
+        let offered = start + Duration::from_millis(400);
+        let key = sample_step(&mut approver, &pty, offered).keys.unwrap();
+        assert_eq!(key, b"\r");
+        pty.send_approval_key(key, || true, &mut approver);
+        assert!(approver.written_answer().is_none());
+
+        // The client either clears the menu before expiry or leaves
+        // it on screen for the first observation at the deadline.
+        let deadline = offered + pace.answer_grace;
+        assert_eq!(approver.key_deadline(), Some(deadline));
+        let before = deadline - Duration::from_nanos(1);
+        let waiting = sample_step(&mut approver, &pty, before);
+        assert!(waiting.records.is_empty() && waiting.keys.is_none());
+        assert_eq!(
+            approver.current_record().unwrap().state,
+            ApprovalState::Reviewing
+        );
+        if still_open {
+            let expired = sample_step(&mut approver, &pty, deadline);
+            assert!(expired.keys.is_none());
+            let [record] = expired.records.as_slice() else {
+                panic!("expected one handoff");
+            };
+            assert_eq!(record.state, ApprovalState::Escalated);
+        }
+        let id = &approver.current_record().unwrap().approval_id;
+        assert_eq!(approver.answer_expired(id), still_open);
+        assert_eq!(
+            approver.review_cause(id),
+            still_open.then_some(vapor_store::local_health::ReviewCause::DeliveryFailed)
+        );
+        pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+        let clear = sample_step(
+            &mut approver,
+            &pty,
+            if still_open { deadline } else { before },
+        );
+        assert!(clear.keys.is_none());
+        assert_eq!(clear.records.len(), 1);
+        assert_eq!(clear.records[0].state, ApprovalState::Withdrawn);
+        assert!(approver.current_record().is_none());
+        assert_eq!(attempts.text(), "\r");
+    }
+}
+
+#[test]
+fn a_failed_approval_flush_never_writes_again_on_a_redrawn_menu() {
+    // spec[verify approval-request.reread]
+    use crate::approvals::ApprovalMode;
+    let (mut pty, _reader, written, _) = idle_handoff_client();
+    pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
+    let mut approver = Approver::new(
+        ApprovalMode::Auto,
+        SessionId("fixture".into()),
+        Pace::default(),
+    );
+    let first = vapor_vt::samples::CLAUDE_COMMAND_APPROVAL;
+    let moved = first.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.");
+    let start = Instant::now();
+    for (ms, frame, selected) in [
+        (0, first, 0),
+        (400, first, 0),
+        (420, moved.as_str(), 1),
+        (440, moved.as_str(), 1),
+        (460, first, 0),
+        (480, first, 0),
+        (3_400, first, 0),
+    ] {
+        pty.draw(frame.as_bytes());
+        let view = ScreenView::read(&pty);
+        let request = view.approval.as_ref().unwrap();
+        assert_eq!(request.selected, selected);
+        let now = start + Duration::from_millis(ms);
+        let step = sample_step(&mut approver, &pty, now);
+        if let Some((id, prompt)) = step.judge {
+            assert_eq!(ms, 0);
+            assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+        }
+        if let Some(key) = step.keys {
+            pty.send_approval_key(key, || true, &mut approver);
+        }
+    }
+    assert_eq!(written.text(), "\r");
+    assert!(approver.waiting_on_person().is_some());
+    let done = approver.client_exited(1_005, LastScreen::Prompt).unwrap();
+    assert_eq!(done.state, ApprovalState::Withdrawn);
+}
+
+#[test]
+fn only_unread_output_can_defer_an_approval_key_before_the_write() {
+    // spec[verify approval-request.reread]
+    let (mut pty, reader, written, _) = idle_handoff_client();
+    pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+    let do_not_retry = || panic!("only a read before any write can defer the key");
+    pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
+    assert!(
+        pty.send_keys_or_defer(b"\r", || true, do_not_retry)
+            .is_err()
+    );
+    assert_eq!(written.text(), "\r");
+    reader.reads.fetch_add(1, Ordering::Release);
+    assert!(
+        !pty.send_keys_or_defer(b"\r", || false, do_not_retry)
+            .unwrap()
+    );
+    let mut deferred = false;
+    assert!(
+        !pty.send_keys_or_defer(b"\r", || true, || deferred = true)
+            .unwrap()
+    );
+    assert!(deferred);
+    pty.eof_seen = true;
+    assert!(
+        !pty.send_keys_or_defer(b"\r", || true, do_not_retry)
+            .unwrap()
+    );
+    assert_eq!(written.text(), "\r");
+}
+
+#[test]
+fn a_delayed_writer_rechecks_the_reminder_before_both_paste_and_enter() {
+    let (pty, _reader, written, _) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let input = router.input_generation();
+    for bytes in [crate::checkpoint_reminder::MESSAGE.as_bytes(), b"\r"] {
+        let checked = std::cell::Cell::new(false);
+        let sent = pty
+            .send_turn_while(bytes, &router, input, || {
+                assert!(matches!(
+                    pty.writer.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                checked.set(true);
+                false
+            })
+            .unwrap();
+        assert!(checked.get());
+        assert!(!sent);
+        assert!(written.text().is_empty());
+        assert_eq!(pty.enters_written.get(), 0);
+    }
+    assert!(pty.send_turn_while(b"\r", &router, input, || true).unwrap());
+    assert_eq!(written.text(), "\r");
+    assert_eq!(pty.enters_written.get(), 1);
+}
+
+#[test]
+fn snapshots_during_queued_input_stay_stale_after_the_writer_catches_up() {
+    // spec[verify approval-request.reread]
+    let out = BufWriter::default();
+    let router = InputRouter::new(Arc::new(Mutex::new(Box::new(out.clone()))));
+    router.forward(b"");
+    let before = router.selection();
+    let report = router.input.observe(b"\x1b[15;6R".as_slice());
+    assert!(before.current());
+    assert!(!router.input_current(router.input_generation()));
+    let arrow = router.input.observe(b"\x1b[B".as_slice());
+    let click = router.input.observe(b"\x1b[<0;9;8M".as_slice());
+    let during = router.selection();
+    let input = router.input_generation();
+    assert!(!before.current() && !during.current());
+    router.forward_observed(report);
+    router.forward_observed(arrow);
+    assert!(!router.input_current(router.input_generation()));
+    assert!(!router.selection().current());
+    router.forward_observed(click);
+    assert!(!router.input_current(input));
+    assert!(!before.current() && !during.current());
+    assert!(router.selection().current());
+    assert!(router.input_current(router.input_generation()));
+    assert_eq!(out.text(), "\x1b[15;6R\x1b[B\x1b[<0;9;8M");
+    assert!(!router.has_draft());
+}
+
+#[test]
+fn failed_input_flush_cannot_confirm_a_choice_or_release_an_automated_enter() {
+    // spec[verify approval-request.reread]
+    let (mut pty, _reader, out, _) = idle_handoff_client();
+    pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(out.clone()))));
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    router.forward(b"\x1b[B");
+    assert!(!router.selection().current());
+    assert!(!router.input_current(router.input_generation()));
+    assert!(
+        !pty.send_turn(b"\r", &router, router.input_generation())
+            .unwrap()
+    );
+    assert_eq!(out.text(), "\x1b[B");
+}
+
+#[test]
+fn a_checkpoint_cannot_exit_over_buffered_input() {
+    let (pty, _reader, written, _) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let queued = router.input.observe(b"draft".as_slice());
+    assert!(
+        !pty.send_turn(b"\x04", &router, router.input_generation())
+            .unwrap()
+    );
+    router.forward_observed(queued);
+    assert!(
+        !pty.send_turn(b"\x04", &router, router.input_generation())
+            .unwrap()
+    );
+    assert_eq!(written.text(), "draft");
+}
+
+#[test]
+fn a_selection_change_during_lookup_withholds_the_judge() {
+    // spec[verify approval-request.reread]
+    use crate::approvals::ApprovalMode;
+    let (mut pty, _reader, _, pace) = idle_handoff_client();
+    pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+    let mut approver = Approver::new(ApprovalMode::Auto, SessionId("fixture".into()), pace);
+    let (id, _) = sample_step(&mut approver, &pty, Instant::now())
+        .judge
+        .unwrap();
+    let gate = SessionApproval::new(true);
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let selection = router.selection();
+    let (_, pending) = approver.watch_judgment(&id).unwrap();
+    let mut queued = None;
+    let result = judge_with_accounts(
+        &gate,
+        gate.current(),
+        selection.while_current(pending),
+        || {
+            queued = Some(router.input.observe(b"\x1b[B".as_slice()));
+            Ok(Vec::new())
+        },
+        |_, _| panic!("a key arrived before judging"),
+    );
+    assert!(result.is_none());
+    assert!(!selection.current());
+    router.forward_observed(queued.unwrap());
+}
+
+#[test]
+fn a_completed_read_before_enqueue_withholds_a_limit_menu_enter() {
+    // spec[verify session.rotation.at-limit]
+    let (mut pty, reader, written, _) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let wait = vapor_vt::samples::CLAUDE_LIMIT_MENU
+        .replace("❯ 1.", "  1.")
+        .replace("  2.", "❯ 2.");
+    pty.draw(wait.as_bytes());
+    assert_eq!(
+        vapor_vt::read_claude_limit_menu(&pty.screen)
+            .unwrap()
+            .step_to_wait(),
+        vapor_vt::FolderStep::Confirm
+    );
+    reader.reads.fetch_add(1, Ordering::Release);
+    assert_eq!(
+        pty.step_to_limit_wait(&router, router.input_generation())
+            .unwrap(),
+        None
+    );
+    assert!(written.text().is_empty());
+}
+
+#[test]
+fn menu_input_between_quiet_ticks_leaves_the_choice_with_the_person() {
+    // spec[verify approval-request.reread]
+    let mut screen = VtScreen::new(24, 80, 0);
+    screen.feed(vapor_vt::samples::CODEX_FOLDER_QUESTION.as_bytes());
+    let question = vapor_vt::read_folder_question(vapor_vt::ProviderKind::Codex, &screen).unwrap();
+    let modes = TermModes::default();
+    let now = Instant::now();
+    let quiet = Duration::from_secs(1);
+    for (input, person) in [
+        (&b"\x1b[15;6R"[..], false),
+        (b"\x1b[?25;1$y", false),
+        (b"\x1b[?1;2c\x1b[I\x1b[?3u", false),
+        (b"\x1b[B", true),
+        (b"\x1bOB", true),
+        (b"\x1b[M\x20\x29\x28", true),
+        (b"\x1b[M\x61\x29\x28", true),
+        (b"\x1b[32;9;8M", true),
+        (b"\x1b[<0;9;8M", true),
+        (b"\x1b[<0;9;8m", true),
+        (b"\x1b[<32;9;8M", true),
+        (b"\x1b[<65;9;8M", true),
+        (b"\x1b[I\x1b[<0;9;8M\x1b[?1;2c", true),
+    ] {
+        let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
+        let router = InputRouter::new(sink);
+        let mut answerer = FolderAnswerer::new(
+            true,
+            vec!["/tmp/vapor-fixture/project".into()],
+            now,
+            Pace::default(),
+        );
+        assert!(
+            answerer
+                .observe(now, Some(&question), Duration::ZERO, false, &modes)
+                .is_none()
+        );
+        router.forward(input);
+        let key = answerer.observe(
+            now + quiet,
+            Some(&question),
+            quiet,
+            router.since_last_typed().is_some(),
+            &modes,
+        );
+        let expected = if person { None } else { Some(&b"\r"[..]) };
+        assert_eq!(key, expected, "input {input:?}");
+    }
+}
+
+#[test]
+fn menu_input_does_not_create_a_draft() {
+    for input in [
+        &b"\x1b[M\x20\x29\x28"[..],
+        b"\x1b[32;9;8M",
+        b"\x1b[<0;9;8M",
+        b"\x1b[I\x1b[<65;9;8M\x1b[?1;2c",
+    ] {
+        for split in 0..=input.len() {
+            let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
+            let router = InputRouter::new(sink);
+            router.forward(&input[..split]);
+            router.forward(&input[split..]);
+            assert!(!router.has_draft(), "split {split} of {input:?}");
+            assert!(router.since_last_typed().is_some());
+            router.forward(b"\r");
+            assert_eq!(router.enters(), 0);
+        }
+    }
+}
+
+#[test]
+fn an_expired_confirmation_never_reaches_the_writer() {
+    // spec[verify approval-request.reread]
+    for deferred in [false, true] {
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        let start = Instant::now() - Duration::from_secs(10);
+        let mut approver = approved_sample(&mut pty, start, Pace::default());
+        let offered = start + Duration::from_millis(400);
+        let first = sample_step(&mut approver, &pty, offered).keys.unwrap();
+        assert_eq!(first, b"\r");
+        let key = if deferred {
+            approver.key_deferred_for_output();
+            let selected = start + Duration::from_millis(3_399);
+            sample_step(&mut approver, &pty, selected).keys.unwrap()
+        } else {
+            first
+        };
+        // The frame was on time. The writer became available too late.
+        pty.send_approval_key(key, || true, &mut approver);
+        assert!(written.text().is_empty());
+        let expired = sample_step(&mut approver, &pty, Instant::now());
+        assert_eq!(expired.records[0].state, ApprovalState::Escalated);
+        assert!(expired.keys.is_none());
+    }
+}
+
+// spec[verify approval-request.left-needs-you]
+#[test]
+fn approval_notice_in_the_terminal_carries_only_the_fixed_reason() {
+    use crate::approvals::ApprovalMode;
+    let (mut pty, _reader, written, _) = idle_handoff_client();
+    let start = Instant::now();
+    pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+    let mut approver = Approver::new(
+        ApprovalMode::Auto,
+        SessionId("fixture".into()),
+        Pace::default(),
+    )
+    .with_judge_deadline(Duration::from_secs(5));
+    let first = sample_step(&mut approver, &pty, start);
+    assert!(first.judge.is_some());
+    let mut end = sample_step(&mut approver, &pty, start + Duration::from_secs(5));
+    assert!(end.keys.is_none());
+    let record = end.records.pop().unwrap();
+    assert_eq!(record.state, ApprovalState::Escalated);
+    let config = RunnerConfig::new(ProviderKind::Claude, "/work");
+    let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+    let guard = runner.guard_approver(approver);
+    let mut notice = Vec::new();
+    guard
+        .report_approval(record, &pty, &mut notice, &mut None)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(notice).unwrap(),
+        encode_osc_7501(
+            ProgramStatus::Blocked,
+            "Review timed out. Decide in the session."
+        )
+    );
+    assert!(written.text().is_empty());
+}
+
+// spec[verify approval-request.review-not-needs-you]
+// spec[verify notification.needs-you.withdrawn]
+#[test]
+fn approval_notice_tracks_the_terminal_across_a_replacement() {
+    approval_redraw(true);
+}
+
+#[test]
+fn approval_notice_cannot_return_after_the_menu_was_erased() {
+    approval_redraw(false);
+}
+
+fn approval_redraw(replace: bool) {
+    use crate::approvals::ApprovalMode;
+    use vapor_vt::samples::ANTIGRAVITY_COMMAND_APPROVAL as MENU;
+    let (mut pty, _reader, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Antigravity;
+    let start = Instant::now();
+    let session = SessionId("fixture".into());
+    let mut tracker = StatusTracker::new(session.clone(), start, Pace::default());
+    let runner = PtySessionRunner::new(
+        RunnerConfig::new(pty.provider, "/work"),
+        LocalPoolStore::in_memory(),
+    );
+    let mut guard = runner.guard_approver(
+        Approver::new(ApprovalMode::Auto, session, Pace::default())
+            .with_judge_deadline(Duration::from_secs(5)),
+    );
+    let mut output = Vec::new();
+    let mut last = None;
+    let mut poll = |pty: &mut LivePty, seconds, output: &mut Vec<u8>| {
+        let now = start + Duration::from_secs(seconds);
+        let step = sample_step(&mut guard, pty, now);
+        assert!(step.keys.is_none());
+        for record in step.records {
+            guard
+                .report_approval(record, pty, output, &mut last)
+                .unwrap();
+        }
+        if let Some(base) = pty.supervision_status(&ScreenView::read(pty)) {
+            tracker.set_base(base);
+        }
+        pty.sync_permission(&mut tracker, None, guard.notice(), output, &mut last)
+            .unwrap();
+        tracker.poll(now, seconds, guard.engaged())
+    };
+    pty.draw(MENU.as_bytes());
+    let _ = poll(&mut pty, 0, &mut output);
+    assert!(matches!(
+        poll(&mut pty, 5, &mut output),
+        Some(PoolEvent::SessionStatus {
+            activity: SessionActivity::NeedsYou,
+            ..
+        })
+    ));
+    assert!(
+        String::from_utf8(std::mem::take(&mut output))
+            .unwrap()
+            .contains(&encode_osc_7501(
+                ProgramStatus::Blocked,
+                "Review timed out. Decide in the session."
+            ))
+    );
+    let next = if replace {
+        MENU.replace("ls", "pwd")
+    } else {
+        "\x1b[2J\x1b[HWaiting for next turn".into()
+    };
+    pty.draw(next.as_bytes());
+    let events = [6, 7, 8].map(|at| poll(&mut pty, at, &mut output));
+    let statuses: Vec<_> = events
+        .iter()
+        .flatten()
+        .filter_map(|e| match e {
+            PoolEvent::SessionStatus { activity, .. } => Some(*activity),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses, [SessionActivity::Working]);
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        encode_osc_7501(ProgramStatus::Working, "")
+    );
+    assert!(written.text().is_empty());
+}
+
+// spec[verify notification.needs-you.withdrawn]
+#[test]
+fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
+    let (mut pty, _reader, written, _) = idle_handoff_client();
+    let start = Instant::now();
+    let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+    let mut output = Vec::new();
+    let mut last = Some(TerminalNotice::Approval);
+    let review = Some(ApprovalNotice::Reviewing);
+
+    pty.draw(b"\x1b[?2026h\x1b[2J");
+    pty.sync_permission(&mut tracker, None, None, &mut output, &mut last)
+        .unwrap();
+    assert!(output.is_empty());
+    pty.draw(b"\x1b[?2026l");
+
+    tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, "Limit")));
+    pty.sync_permission(&mut tracker, None, review, &mut output, &mut last)
+        .unwrap();
+    assert_eq!(tracker.hold_kind(), Some(AttentionKind::Limit));
+    assert!(output.is_empty());
+    tracker.set_hold(None);
+    pty.sync_permission(
+        &mut tracker,
+        Some(ScreenQuestion::Permission("Folder")),
+        None,
+        &mut output,
+        &mut last,
+    )
+    .unwrap();
+    assert_eq!(
+        std::mem::take(&mut output),
+        encode_osc_7501(ProgramStatus::Blocked, "Folder").as_bytes()
+    );
+    pty.sync_permission(&mut tracker, None, review, &mut output, &mut last)
+        .unwrap();
+    assert_eq!(
+        std::mem::take(&mut output),
+        encode_osc_7501(ProgramStatus::Working, "").as_bytes()
+    );
+
+    last = Some(TerminalNotice::Status(ProgramStatus::Blocked));
+    pty.sync_permission(&mut tracker, None, review, &mut output, &mut last)
+        .unwrap();
+    assert!(output.is_empty());
+    last = Some(TerminalNotice::Approval);
+    pty.native_status = true;
+    pty.sync_permission(&mut tracker, None, review, &mut output, &mut last)
+        .unwrap();
+    assert!(output.is_empty());
+    assert!(written.text().is_empty());
+}
+
+// spec[verify approval-request.review-not-needs-you]
+// spec[verify notification.needs-you.withdrawn]
+#[test]
+fn approval_notice_for_a_clipped_menu_ends_with_the_menu() {
+    use vapor_vt::samples::ANTIGRAVITY_COMMAND_APPROVAL as MENU;
+    let (mut pty, _reader, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Antigravity;
+    let incomplete = MENU.replace(
+        "Requesting permission for:",
+        "────────────────────────────────────────\r\nRequesting permission for:",
+    );
+    for replace in [false, true] {
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        let mut last = None;
+        let mut output = Vec::new();
+        let mut poll = |pty: &mut LivePty, seconds, output: &mut Vec<u8>| {
+            let view = ScreenView::read(pty);
+            let reviewing = view.approval.is_some();
+            if let Some(status) = view.terminal_status(true) {
+                emit_osc(output, status, "Blocked", &mut last).unwrap();
+            }
+            if let Some(base) = pty.supervision_status(&view) {
+                tracker.set_base(base);
+            }
+            pty.sync_permission(
+                &mut tracker,
+                pty.pending_question(&view, reviewing),
+                reviewing.then_some(ApprovalNotice::Reviewing),
+                output,
+                &mut last,
+            )
+            .unwrap();
+            tracker
+                .poll(start + Duration::from_secs(seconds), seconds, reviewing)
+                .map(|event| match event {
+                    PoolEvent::SessionStatus { activity, .. } => activity,
+                    _ => panic!("expected session status"),
+                })
+        };
+        pty.draw(incomplete.as_bytes());
+        assert!(ScreenView::read(&pty).approval.is_none());
+        assert_eq!(poll(&mut pty, 0, &mut output), None);
+        assert_eq!(
+            poll(&mut pty, 1, &mut output),
+            Some(SessionActivity::NeedsYou)
+        );
+        assert!(
+            String::from_utf8(std::mem::take(&mut output))
+                .unwrap()
+                .contains("state=blocked")
+        );
+        pty.draw(b"\x1b[?2026h\x1b[2J");
+        assert_eq!(poll(&mut pty, 2, &mut output), None);
+        assert!(output.is_empty());
+        if replace {
+            pty.draw(MENU.as_bytes());
+        }
+        pty.draw(b"\x1b[?2026l");
+        assert_eq!(
+            poll(&mut pty, 3, &mut output),
+            Some(SessionActivity::Working)
+        );
+        assert_eq!(
+            std::mem::take(&mut output),
+            encode_osc_7501(ProgramStatus::Working, "").as_bytes()
+        );
+        pty.draw(b"\x1b[2J\x1b[H");
+        assert_eq!(poll(&mut pty, 4, &mut output), None);
+        assert_eq!(poll(&mut pty, 5, &mut output), None);
+        assert!(output.is_empty());
+    }
+    assert!(written.text().is_empty());
+}
+
+// spec[verify notification.needs-you.withdrawn]
+#[test]
+fn approval_notice_cannot_replace_an_unresolved_handoff() {
+    let (mut pty, _reader, written, _) = idle_handoff_client();
+    let start = Instant::now();
+    pty.blocked_handoff = Some(BlockedHandoff {
+        since: start,
+        kind: AttentionKind::Question,
+        message: "Review the handoff".into(),
+    });
+    let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+    let mut last = Some(TerminalNotice::Status(ProgramStatus::Blocked));
+    let mut output = Vec::new();
+    for (second, notice) in [
+        (0, None),
+        (1, None),
+        (2, Some(ApprovalNotice::Reviewing)),
+        (
+            3,
+            Some(ApprovalNotice::Waiting {
+                sequence: 1,
+                message: "Review this request",
+            }),
+        ),
+        (4, None),
+    ] {
+        let view = ScreenView::read(&pty);
+        tracker.set_base(pty.supervision_status(&view).unwrap());
+        pty.sync_permission(&mut tracker, None, notice, &mut output, &mut last)
+            .unwrap();
+        let update = tracker.poll(
+            start + Duration::from_secs(second),
+            second,
+            notice == Some(ApprovalNotice::Reviewing),
+        );
+        if second == 1 {
+            assert!(matches!(update,Some(PoolEvent::SessionStatus{
+                activity:SessionActivity::NeedsYou,attention:Some(a),..
+            }) if a.kind==AttentionKind::Question&&a.message=="Review the handoff"));
+        } else {
+            assert!(update.is_none(), "{notice:?} hid the unresolved handoff");
+        }
+    }
+    assert!(output.is_empty());
+    assert!(written.text().is_empty());
+}

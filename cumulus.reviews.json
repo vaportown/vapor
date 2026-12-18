@@ -20,8 +20,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Cumulus traced field.evidence to docs/field-memory.md. The guide and vapor-store require one to eight observations. The accepted trail identity matches the pinned text. A disposable dc685c7 lock passed the local scan and failed both --verify-pin and the historical gate. Both agent guides and the Bash recipe pin vlint 0.10.0. The 26 terminal goals use three commands. The workspace binaries passed 289 tests and rendered all 649 expected images. Inspected wide, compact, empty and restored session views. The named pair mapped to one --no-fail-fast command. An unknown goal failed. Both claims reject a missing flag or an added --release.",
-    "fingerprint": "685e000f72f6e87a049021b30d755e304db88022b4e071b6b218337772252828"
+    "evidence": "I ran scripts/test-cumulus-field.sh and checked d0690836 with cumulus spec check. The Field store requires one to eight evidence entries. AGENTS.md and the justfile pin vlint 0.10.0. Their filter selected 26 terminal journeys across three commands. All passed. Two mutation cases reject a missing --no-fail-fast flag or an extra --release. The integrated find-session replay passed 254 session and 45 rendering tests, including the 30-column withdrawal message.",
+    "fingerprint": "8726fdc905f3d8b3f12a1dc41bf8bc4c59bbf54d699e18162b75c034c1b5477a"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -218,26 +218,26 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "With the staged 0.7.69 host and verified Trail 0.6.13, test-mission-lifecycle passed digest, automatic and 33 grouped prompts. The synthetic fixture excluded pre-consent work, resumed two waiting sessions after sign-in, expanded two turns and opened the next chapter. It verified duplicate delivery, one helper call after interruption or an oversized turn, no publication after withdrawal and settlement of in-flight usage.",
-    "fingerprint": "a6252fdfd8b1bcea56d2be1e3f60b72caad9a436359871941310d080dd7c7359"
+    "evidence": "Ran the synthetic digest, automatic and 33-prompt Mission cases against 0.7.72 and verified Trail 0.6.14. Checked future-only consent, both sessions waiting for sign-in, repeated settings, two chapters, interruption, oversized prompts, single recovery and withdrawal during measured work. The late usage settled without publishing a revoked summary.",
+    "fingerprint": "68186c8ad46e2d41a55070fd17386c180602c7178b2a1de59ebd00b52bcb8823"
   },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The 0.6.13 importer rejected 0.6.12, a bad digest and a session caller. The candidate package returned the human prompt only. With a temporary ledger I observed exactly two indexed IDs become unavailable after a rewrite. Refresh retried both, restored both and left the original ledger hash unchanged. A separate source read 65 prompts in two batches. test-prompt-history-limits verified plan, apply, interruption, retry, duplicate IDs and escaped JSON over 5 MiB.",
-    "fingerprint": "8dd1f6cee4ed8d39913812e9b1790d70d62f3650eedcf40c6adb6b2f07c977af"
+    "evidence": "The native 0.6.14 reader returned human prompts only. A bad hash, old 0.6.13 executable and session caller failed before import. A temporary index reloaded exactly the two unavailable IDs after rewriting a source. Its ledger hash stayed unchanged. A separate 65-prompt fixture produced pages of 64 and one. test-prompt-history-limits.py checked plans, apply, interruption, retry, duplicates and escaped payloads over 5 MiB.",
+    "fingerprint": "cab35cf5f3a4d8e2203f0c22c68fbe9c36fbf6f16afcbb1afd8c26ec5a602c09"
   },
   "history.original": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The turn reader still redacts final text and labels, and returns references without file bytes. AttachmentQuery::accepts still checks all six turn identifiers, source revision and file ID. It shares the same sixteen kind and media type pairs with Save copy. The exact-source protocol test and 48 copy cases passed. The packaged chapter reader on signed 0.7.70 and Trail 0.6.13 verified a long reply and separate image, stale and missing sources, refusal of the wrapper credential and withdrawal. The daemon reader and that fixture are unchanged here.",
-    "fingerprint": "fe97f930372f39336ff04e904e9c9622c0ccf3759048dd27809e1f8a2b7ec4cd"
+    "evidence": "Trail 0.6.14 passed test-chapter-reader.py on private Claude, Codex and Antigravity data, including caller and selection refusals, separate attachment access and removal. The packaged reader kept the exact PDF, image, video and diagram after an audio source vanished. On the signed 0.7.71 host, the updated terminal retained an unchanged approved image. Removal and a same-turn correction each cleared the visible reply and Kitty image without displaying the replacement.",
+    "fingerprint": "a2f2a47d0e2b8ae15965051d6b3c79cc03662ef954d6addf921e93c9ddb38927"
   },
   "history.timeline": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The 0.7.69 candidate and Trail 0.6.13 passed test-chapter-reader.py with distinct wrapper and person processes. The switch to Codex kept the two earlier Claude turns, changed bindings were denied and switching back did not duplicate the active conversation. Withdrawal stopped original reads. The find-session terminal journey also covered the 100-column current result, 32-column earlier turns, blocked cross-conversation original and revocation. The signed 0.7.65 PTY fixture previously exercised a real rotation.",
-    "fingerprint": "23943d240cac2c8aea2dfbcef8cbeff1649c845b993034b27e56fbad0e5498bd"
+    "evidence": "Ran test-chapter-reader.py against the 0.7.72 candidate and Trail 0.6.14 with separate synthetic wrapper and person processes. Switched providers and returned, rejected stale identities and removed an earlier source. The packaged PTY kept the selected earlier chapter through resize, opened and collapsed the exact current reply at 120 and 40 columns, and fetched its PNG separately.",
+    "fingerprint": "e5ed2e63baf22548a687d4e019ac50b75933609f86d61283011605439d560e58"
   },
   "install.directory": {
     "assessment": "supported",
@@ -476,8 +476,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Replayed the meeting controls with synthetic input and a private host. Checked confirmation, interruption, resume, a late line and repeated save. The 7,300-second fixture reopened by its own ID and refused another host. The wrapper could not read the list or library. The pinned tab and metadata list omitted the transcript, and removal cleared the note.",
-    "fingerprint": "cd96c084c2625aabb509e27065cc1d1160e19481ad17ec5e5eadb24ce0a3e01d"
+    "evidence": "I checked the private meeting replay and storage tests while changing the shared reader. A saved two-hour meeting reopened with the original session and note ID after restart. A second session could neither read nor remove it. The list omitted the transcript, and removal cleared the original. The terminal rejected a mismatched source and kept the note separate from the session prompt. The new Markdown action accepts only a kept Link.",
+    "fingerprint": "89539a528bb0e113dcacb1da87ceaa3807b2d2ad575491911049026c8763e8ea"
   },
   "notification.permission": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "CI run 50275993725 measured a 19,693,912-byte ARM Linux runtime. The sync script raised its limit to 19 MiB. I checked the four table rows and separate 6.25 MiB Trail limit against budgets.json, then ran both release_limits tests and all 12 sync cases. With hard-linked command names and a separate plugin host, the archive check passed each exact limit and caught one extra byte for the runtime, combined size or Trail on each target in standard and official modes. Workspace checks matched four link savings, including odd counts. Both the producing workflow and extracted package check call runtime-sizes.py. Earlier release measurements are unchanged.",
-    "fingerprint": "d5c141c68021d1b9b83031ac69d4e132ec619bf10447f19ddd287d320eb00b36"
+    "evidence": "In CI run 50323360083 the GNU x86-64 runtime and plugin host totaled 29,887,528 bytes in standard mode and 29,887,656 in official mode. The budget sync raised only their combined ceiling to 28.75 MiB. I checked all four release rows and the separate 6.25 MiB Trail limit against the guide and traced both archive calls through runtime-sizes.py. In both modes on every target the check accepted hard-linked command names at the exact caps and rejected one extra byte separately for the runtime, combined size and Trail. Four workspace comparisons matched odd and even link savings. All 12 sync tests passed.",
+    "fingerprint": "c255dcc897303615a5c09a11d6253f1a7b76a5034417fea644e3bbcf1e2371f1"
   },
   "release.shares": {
     "assessment": "supported",
@@ -673,27 +673,27 @@
   },
   "terminal.replay": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Ran vlint 0.10.0 on all 22 terminal journeys and again on find-session and read-forum. The 110-column screen places Search receipts under Needs you above Review sidebar under Working. The 54-column detail shows the prompt and headline. A failed search hides both rows and Escape restores them. The four SVGs were byte-identical with both output variables set and with only RA_WALK_DIR, and the old destination stayed empty when VLINT_WALK_DIR was set.",
-    "fingerprint": "bcb81e2dfb4bac753b11fbe47f5f9c01451737a8c168fc4643e325c3d964fa39"
+    "date": "2026-12-18",
+    "evidence": "I ran the 26 terminal journeys with vlint 0.10.0 and checked the four find-session SVGs. At 110 columns, Search receipts needs approval above the working Review sidebar. At 54 columns, the prompt and headline remain visible. Empty search hides both rows and Escape restores them. A separate run produced identical files. The Links checkpoints show the selected PDF page through review, a lost reply, and a conflicting edit. On the updated reader I checked the complete 30-column message and the 110-column result. One withdrawn original preserved the other session headline. Losing host permission cleared both headlines.",
+    "fingerprint": "ccc2eeb1ff598011c5857c7699daacd56c9e4a23e67b4674d763284a11e6197b"
   },
   "trail.approvals": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Reviewed vapord approvals.rs capability probe, unavailable and failed writes, and bounded record-approvals --include-text. Separate IDs in the verified Trail 0.6.13 binary retained summary, client_reason, cwd and rationale only on opt-in. The session-waits report distinguished no recorded escalation, two unknown waits, a same-second answer and an observed seven seconds. The 0.7.69 approval replay checked the private host restart and final wrapper acknowledgement.",
-    "fingerprint": "f4dae538628b28e0d7e11c663609c56ae0bae8ae2b9cf3a9f616f92ce6b1ba1c"
+    "evidence": "Reviewed the daemon capability probe and five-second bounded record-approvals worker. Verified on the 0.6.14 release with separate approval IDs that summary, client reason, folder and rationale were retained only on explicit opt-in. Waits distinguished missing escalation, two unknown waits, same-second answer and seven seconds observed. The 0.7.72 session approval replay verified private restart and wrapper acknowledgement.",
+    "fingerprint": "f62dd480caf46ebf3f0fcc6f30ebc9c17b08646a20e58a37be30a244916aa984"
   },
   "trail.bundle": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Verified GitHub’s release attestation at 28c09eed for v0.6.13, the signed release subjects, all four native digests and the matching binaries in the four wheels. Compared each pin and the staged arm64 Mac download. A deliberately mismatched checksum failed without installing anything. The installer, provider, embedded History helper and archive checks agree. The staged 0.7.69 CLI returned vapor-trail 0.6.13.",
-    "fingerprint": "ec4c7072b51d246648e6db56f12bd852845f0e5915261321e0ee05e1e6f3de3a"
+    "evidence": "Verified the immutable Trail 0.6.14 release on e8c989bf, all five target digests and all four wheels. The host staged the exact Mac and x64 Windows downloads. The Windows PE survived ZIP extraction byte for byte. A missing or incorrect digest preserved the previous file. The Mac candidate called its adjacent reader. Native Windows terminal execution is checked by the Windows preview job.",
+    "fingerprint": "5466a1af79e07b3bacea8669655d75fb1d907b1263160f085222d222f8482e44"
   },
   "trail.record": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The verified Mac binary from v0.6.13 left prompt and answer absent on default sync and an on-demand read. Explicit text retention survived a default rebuild. Two known calls of 200 output tokens each priced at 0.4 Fuel together, matching the exchange. A third call stayed unpriced. UTC status counted three on the fixture date and zero the day after. The agent guide equates one Fuel with $0.01 at standard API rates. Test-trail verified a sparse quota observation cannot predict the requested budget.",
-    "fingerprint": "eb2de40ac8fa259f2878713ddacf1e0986a5897e711200d10761e20df6ec21bd"
+    "evidence": "Verified the staged 0.6.14 digest. The disposable ledger retained no prompts or replies on default sync or on-demand read. Opted-in text survived a default rebuild. Two priced calls at 0.2 Fuel matched the 0.4 total, one call had no price and the UTC date filter changed three calls to zero. The agent guide defines one Fuel as $0.01 at standard API rates. test-trail.py checked sparse quota evidence.",
+    "fingerprint": "9345e1dd7d7f453f1e3e09933c9541d28c96004ece2bc4b866620a18407df6e9"
   },
   "trigger.output": {
     "assessment": "supported",

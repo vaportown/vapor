@@ -78,6 +78,7 @@ libc = { workspace = true, optional = true }
 rquickjs = { version = "0.15", features = ["bindgen"], optional = true }
 
 [dev-dependencies]
+ring.workspace = true
 vapor-core.workspace = true
 vapor-device.workspace = true
 vapor-store = { workspace = true, features = ["test-template"] }

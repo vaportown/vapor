@@ -1,9 +1,11 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Exercise the extracted Windows terminal in ConPTY. The preview lacks Trail.
-//! Linux reads the same synthetic reply from the packaged native reader.
-//! Only the history endpoints are fixtures. Tasks and metadata use the host router.
+//! Exercise the extracted terminal through the native reader or a recorded
+//! history response. Both require the same synthetic session and save action.
+
+#[path = "native_reply.rs"]
+mod native_reply;
 
 use axum::{
     Json, Router,
@@ -172,7 +174,7 @@ async fn reject_mismatches(reply: &Arc<Value>) {
 
 // A fresh personal profile is necessary for originals. Never reuse an existing
 // daemon or credential, even if another reader is already using this port.
-pub(super) async fn exercise(binary: &Path) {
+pub(super) async fn exercise(binary: &Path, native: bool) {
     let listener =
         std::net::TcpListener::bind(LISTEN).expect("mixed reply needs a free loopback listener");
     listener.set_nonblocking(true).unwrap();
@@ -188,8 +190,22 @@ pub(super) async fn exercise(binary: &Path) {
             .write_all(text.as_bytes())
             .unwrap();
     }
-    let state =
-        DaemonState::new(RoutingPolicy::default(), None, None).with_host_id(HostId(HOST.into()));
+    // History must resolve the persisted wrapper on both the initial read
+    // and withdrawal. The parent process installed a fresh private home.
+    let state_path = native.then(|| {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        // Examples link the test-template feature. Reserve a new, empty file
+        // so adoption exercises the daemon's normal durable migrations instead
+        // of installing a prebuilt database with a Unix-only private hard link.
+        fs::File::create_new(vapor_store::default_vapor_db_path(&home)).unwrap();
+        home.join(".config/vapor/state.json")
+    });
+    let state = DaemonState::new(RoutingPolicy::default(), state_path, None)
+        .with_host_id(HostId(HOST.into()));
+    if native {
+        native_reply::prepare(binary).await;
+        state.set_local_token(TOKEN.into());
+    }
     let row = state
         .adopt_session(AdoptSessionRequest {
             pid: std::process::id(),
@@ -207,22 +223,37 @@ pub(super) async fn exercise(binary: &Path) {
         })
         .await
         .unwrap();
+    if native {
+        assert!(fs::metadata(".local/share/vapor/vapor.db").unwrap().len() > 0);
+    }
     let reply: Value = serde_json::from_str(include_str!("mixed-reply.json")).unwrap();
     assert_eq!(row.id, reply["turn"]["task_id"]);
     let reply = Arc::new(reply);
     reject_mismatches(&reply).await;
     let downloads = Arc::new(AtomicUsize::new(0));
-    let app = Router::new()
-        .route("/v1/history/session-summaries", post(compact))
-        .route("/v1/history/{mode}", get(history))
-        .with_state(Fixture {
-            reply,
-            downloads: downloads.clone(),
-        })
-        .fallback_service(vapord::http::router(state))
-        .layer(axum::middleware::from_fn(
-            |req: axum::extract::Request, next: axum::middleware::Next| async move {
+    let host = vapord::http::router(state);
+    let app = if native {
+        native_reply::verify(&host, &reply).await;
+        host.clone()
+    } else {
+        Router::new()
+            .route("/v1/history/session-summaries", post(compact))
+            .route("/v1/history/{mode}", get(history))
+            .with_state(Fixture {
+                reply: reply.clone(),
+                downloads: downloads.clone(),
+            })
+            .fallback_service(host.clone())
+    };
+    let counter = downloads.clone();
+    let app = app.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let counter = counter.clone();
+            async move {
                 let path = req.uri().path();
+                if native && path == "/v1/history/attachment" {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
                 if !(req.method() == "GET"
                     && (matches!(
                         path,
@@ -242,8 +273,9 @@ pub(super) async fn exercise(binary: &Path) {
                     return Err(StatusCode::NOT_FOUND);
                 }
                 Ok(next.run(req).await)
-            },
-        ));
+            }
+        },
+    ));
     let (stop, stopped) = oneshot::channel();
     let server = tokio::spawn(async move {
         axum::serve(listener, app)
@@ -267,6 +299,9 @@ pub(super) async fn exercise(binary: &Path) {
         .unwrap()
         .unwrap();
     trial.unwrap().unwrap();
+    if native {
+        native_reply::withdraw(binary, &host, &reply).await;
+    }
     assert_eq!(
         downloads.load(Ordering::SeqCst),
         1,

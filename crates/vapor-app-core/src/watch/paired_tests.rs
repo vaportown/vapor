@@ -5,6 +5,8 @@ use super::{Path, Role, Watch, tests::negotiate};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+mod embedded;
+
 #[derive(Default)]
 struct Carrier {
     packets: VecDeque<Vec<u8>>,

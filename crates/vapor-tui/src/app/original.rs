@@ -13,7 +13,11 @@ use crate::{
 };
 use crossterm::event::KeyCode as Key;
 use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph};
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::RefCell,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use vapor_app_core::{InputMode, WorkspaceTab};
 use vapor_proto::{
     ViewportClass,
@@ -126,6 +130,8 @@ pub(crate) struct Original {
     query: Arc<TurnQuery>,
     loading: bool,
     report: Option<Arc<TurnReport>>,
+    check_at: Option<Instant>,
+    checking: Option<Arc<TurnQuery>>,
     body: Option<Arc<Document>>,
     reading: RefCell<Reading>,
     caption: Option<Box<Caption>>,
@@ -347,6 +353,79 @@ impl TuiState {
             .then_some(reading)
     }
 
+    /// The compact row cannot confirm the displayed revision. Check only the
+    /// open original, once per normal summary interval, with no media reads.
+    pub fn original_check(&mut self, now: Instant) -> Option<Arc<TurnQuery>> {
+        self.recheck_original();
+        let reading = self.original.as_mut()?;
+        let due = reading.check_at?;
+        if now < due {
+            return None;
+        }
+        // Bound time from the scheduled check, even after a stalled event
+        // loop or a recording that paused background requests.
+        if now >= due + Self::CHECK_TIMEOUT {
+            self.withhold_original();
+            return None;
+        }
+        if reading.checking.is_none() && !self.voice.recording() {
+            // Give every check a new identity. A prior result must never
+            // satisfy a later check, even for the very same exchange.
+            reading.checking = Some(Arc::new((*reading.query).clone()));
+        }
+        reading.checking.clone()
+    }
+
+    const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
+
+    pub fn finish_original_check(
+        &mut self,
+        check: &Arc<TurnQuery>,
+        report: Option<TurnReport>,
+        now: Instant,
+    ) {
+        self.recheck_original();
+        let Some(reading) = self
+            .original
+            .as_mut()
+            .filter(|r| r.checking.as_ref().is_some_and(|q| Arc::ptr_eq(q, check)))
+        else {
+            return;
+        };
+        if reading
+            .check_at
+            .is_some_and(|due| now < due + Self::CHECK_TIMEOUT)
+            && report
+                .as_ref()
+                .is_some_and(|fresh| Some(fresh) == reading.report.as_deref())
+        {
+            reading.checking = None;
+            reading.check_at = Some(now + super::SummaryRead::REFRESH_INTERVAL);
+        } else {
+            self.withhold_original();
+        }
+    }
+
+    fn withhold_original(&mut self) {
+        let Some(reading) = &self.original else {
+            return;
+        };
+        let task = &reading.query.task_id;
+        // Invalidate the pending batch without erasing unrelated results.
+        // Clearing the last visible set schedules a fresh read on the next frame.
+        self.summary_generation = self.summary_generation.wrapping_add(1);
+        self.last_visible = Default::default();
+        if let Some(batch) = &mut self.summaries {
+            batch.sessions.retain(|s| s.task_id != *task);
+        }
+        self.close_chapters();
+        self.close_original();
+        if !self.browser.query().is_empty() {
+            self.present();
+        }
+        self.status_message = Some("Original closed. Reopen.".into());
+    }
+
     pub(super) fn viewing_attachment_detail(&self) -> bool {
         self.current_original()
             .is_some_and(|o| o.caption.is_some() || o.diagram().is_some())
@@ -385,6 +464,8 @@ impl TuiState {
             query: Arc::clone(&query),
             loading: true,
             report: None,
+            check_at: None,
+            checking: None,
             body: None,
             caption: None,
             reading: Default::default(),
@@ -570,6 +651,7 @@ impl TuiState {
             };
             reading.body = Some(Arc::new(body));
             reading.report = Some(Arc::new(report));
+            reading.check_at = Some(Instant::now() + super::SummaryRead::REFRESH_INTERVAL);
         }
     }
 

@@ -1454,10 +1454,18 @@ fn piece(text: String, forbidden: Vec<String>) -> Piece {
     Piece { text, forbidden }
 }
 
+// A bare &str strategy reparses its pattern on every draw, even inside a vector.
+fn generated_text(pattern: &'static str) -> impl Strategy<Value = String> {
+    proptest::string::string_regex(pattern).expect("valid test pattern")
+}
+
 /// Random-looking key material: letters alternating with capitals and digits.
 fn key_body(min: usize, max: usize) -> impl Strategy<Value = String> {
-    proptest::collection::vec(("[a-z]", "[A-Z0-9]"), min..max)
-        .prop_map(|pairs| pairs.into_iter().map(|(a, b)| a + &b).collect())
+    proptest::collection::vec(
+        (generated_text("[a-z]"), generated_text("[A-Z0-9]")),
+        min..max,
+    )
+    .prop_map(|pairs| pairs.into_iter().map(|(a, b)| a + &b).collect())
 }
 
 fn secret() -> impl Strategy<Value = Piece> {
@@ -1619,8 +1627,8 @@ fn url() -> impl Strategy<Value = Piece> {
 
 fn noise() -> impl Strategy<Value = Piece> {
     prop_oneof![
-        "\\PC{0,24}".prop_map(|t| piece(t, vec![])),
-        any::<String>().prop_map(|t| piece(t, vec![])),
+        generated_text("\\PC{0,24}").prop_map(|t| piece(t, vec![])),
+        generated_text(any::<String>()).prop_map(|t| piece(t, vec![])),
         proptest::collection::vec(
             proptest::sample::select(vec![
                 '\u{202E}',
@@ -1912,7 +1920,7 @@ fn name_strategy() -> impl Strategy<Value = Piece> {
         )
         .prop_map(|n| piece(n.to_string(), vec![])),
         1 => "mcp__[a-z-]{1,30}__[a-z_]{0,40}".prop_map(|n| piece(n, vec![])),
-        1 => "\\PC{0,40}".prop_map(|n| piece(n, vec![])),
+        1 => generated_text("\\PC{0,40}").prop_map(|n| piece(n, vec![])),
         1 => secret(),
         1 => home_path(),
     ]
@@ -2082,7 +2090,10 @@ proptest! {
     /// Arbitrary text never panics, and a headline or a phrase built from it stays
     /// within its limit.
     #[test]
-    fn arbitrary_text_keeps_the_limits(text in any::<String>(), cmd in any::<String>()) {
+    fn arbitrary_text_keeps_the_limits(
+        text in generated_text(any::<String>()),
+        cmd in generated_text(any::<String>()),
+    ) {
         prop_assert!(chars(&shorten_message(&text)) <= HEADLINE_LIMIT);
         if let Some(t) = thinking_text(&text) {
             prop_assert!(chars(&t) <= HEADLINE_LIMIT);

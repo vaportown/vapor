@@ -31,7 +31,8 @@ async fn main() {
     let helper =
         cli_path.with_file_name(format!("vapor-plugin-host{}", std::env::consts::EXE_SUFFIX));
     assert!(helper.is_file(), "the packaged network helper is required");
-    let mixed = args.next_if(|arg| arg == "--mixed-reply").is_some();
+    let native = args.next_if(|arg| arg == "--native-mixed").is_some();
+    let mixed = native || args.next_if(|arg| arg == "--mixed-reply").is_some();
     if let Some(home) = args.next() {
         assert!(args.next().is_none());
         assert_eq!(Some(home.clone()), std::env::var_os("HOME"));
@@ -47,7 +48,7 @@ async fn main() {
         }
         exercise(&cli_path).await;
         if mixed {
-            mixed_reply::exercise(&cli_path).await;
+            mixed_reply::exercise(&cli_path, native).await;
         }
     } else {
         // Isolate daemon discovery as well as the CLI's local fallback and telemetry.
@@ -77,7 +78,11 @@ async fn main() {
             .arg(cli_path);
         if mixed {
             std::fs::write(home.path().join(".isolated-terminal-test"), "mixed").unwrap();
-            child.arg("--mixed-reply");
+            child.arg(if native {
+                "--native-mixed"
+            } else {
+                "--mixed-reply"
+            });
         }
         child.arg(home.path());
         let status = tokio::time::timeout(Duration::from_secs(120), child.status())

@@ -160,7 +160,11 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn labels_are_deterministic_and_fit_for_arbitrary_names(
-            names in proptest::collection::vec(proptest::prelude::any::<String>(), 0..24),
+            // Compile the default String pattern once for the entire test.
+            names in proptest::collection::vec(
+                proptest::string::string_regex(proptest::prelude::any::<String>()).unwrap(),
+                0..24,
+            ),
             cells in 0usize..48,
         ) {
             let names = names.iter().map(String::as_str);
