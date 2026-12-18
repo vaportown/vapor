@@ -130,7 +130,7 @@ fn table(tasks: &[TaskRecord], page: &Page) -> String {
         );
         writeln!(
             result,
-            "{:<20} {:<10} {:<14} {:<10} {:<24} {}",
+            "{:<20} {:<10} {:<14} {:<10} {:<24} Host {}",
             id,
             label(row.status()),
             label(row.project()),
@@ -236,6 +236,7 @@ mod tests {
         let lines = table_text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 5, "{table_text}");
         assert!(lines[1].starts_with("kept/m_") && lines[1].contains("Release notes"));
+        assert!(lines[1..=2].iter().all(|line| line.ends_with("Host studio")));
         assert!(
             lines[2].starts_with("mission/a ")
                 && lines[2].contains("paused")
