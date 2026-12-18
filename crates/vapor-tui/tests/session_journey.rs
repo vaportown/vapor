@@ -24,6 +24,8 @@ mod mission_edit;
 mod mission_overview;
 #[path = "documents/mission_sessions.rs"]
 mod mission_sessions;
+#[path = "documents/music_takes.rs"]
+mod music_takes;
 #[path = "documents/note_details.rs"]
 mod note_details;
 #[path = "documents/reading_chips.rs"]
@@ -278,7 +280,7 @@ fn composer_keeps_markdown_edges_and_scrolls_with_the_caret() {
 
 // spec[verify session.summary.generated+2] spec[verify summary.pending.original]
 // spec[verify session.grid.activity] spec[verify session.live.freshness]
-// spec[verify session.timeline.live-history]
+// spec[verify session.timeline.live-history] spec[verify session.activity.thinking-first]
 #[test]
 fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     let mut state = TuiState::new(
@@ -352,16 +354,29 @@ fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
         .iter()
         .map(|cell| cell.symbol())
         .collect::<String>();
+    assert!(
+        short.contains("Thinking") && !short.contains("Reading files"),
+        "{short}"
+    );
     assert!(short.contains("Try portrait."));
     assert!(short.contains("Portrait preview fits."));
     state.handle_key(KeyCode::Esc);
-    let mut waiting = sample.clone();
-    waiting.state = vapor_proto::TaskState::Waiting;
-    update(&mut state, 2, &waiting);
     rows.sessions[0].pending_turn = None;
     rows.sessions[0].pending_from = None;
     state.apply_session_summaries(&read, Some(rows.clone()));
     state.set_terminal_width(110);
+    let mut working = sample.clone();
+    working.headline.clear();
+    update(&mut state, 2, &working);
+    let fallback = checkpoint(&state, 110, "summary-no-label.svg");
+    assert!(
+        fallback.contains("Working") && !fallback.contains("Thinking"),
+        "{fallback}"
+    );
+    assert_eq!(fallback.matches("Width verified.").count(), 2);
+    let mut waiting = sample.clone();
+    waiting.state = vapor_proto::TaskState::Waiting;
+    update(&mut state, 3, &waiting);
     let ready = checkpoint(&state, 110, "summary-ready.svg");
     assert_eq!(ready.matches("Waiting").count(), 2);
     assert!(!ready.contains("Thinking"));

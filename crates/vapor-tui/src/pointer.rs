@@ -83,6 +83,7 @@ pub(crate) struct FrameCtx {
     pub attachment: Option<Rect>,
     pub file: Option<Rect>,
     pub reader_confirmation: std::sync::Weak<()>,
+    pub music_take: std::sync::Weak<()>,
     regions: Vec<(Rect, WidgetId)>,
     pub session_icons: Vec<(Rect, String)>,
     pub provider_marks: Vec<crate::provider_marks::Mark>,
@@ -100,6 +101,7 @@ impl FrameCtx {
         self.attachment = None;
         self.file = None;
         self.reader_confirmation = std::sync::Weak::new();
+        self.music_take = std::sync::Weak::new();
         self.regions.clear();
         self.session_icons.clear();
         self.provider_marks.clear();

@@ -8,6 +8,7 @@ use super::{App, Control, Shared, TuiState, files};
 use crate::{forum_panel::clean, ui::color};
 use crossterm::event::KeyCode as Key;
 use ratatui::{Frame, layout::Rect, style::Style, text::Line};
+use std::sync::{Arc, Weak};
 use vapor_proto::surface;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,12 +17,14 @@ pub enum Action {
     Play,
     ExportProject,
     ExportAudio,
+    ExportLink,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub project: String,
     pub audio: String,
+    pub project_hash: Option<String>,
     pub action: Action,
 }
 
@@ -38,6 +41,14 @@ pub struct Track {
 pub(super) struct Music {
     track: Option<Track>,
     pending: bool,
+    visit: Arc<()>,
+}
+
+impl Music {
+    // Every switch or refresh invalidates old buttons, including A → B → A.
+    pub(super) fn shown(&self, painted: &Weak<()>) -> bool {
+        painted.ptr_eq(&Arc::downgrade(&self.visit))
+    }
 }
 
 impl std::fmt::Debug for Music {
@@ -46,6 +57,7 @@ impl std::fmt::Debug for Music {
     }
 }
 
+// spec[impl app.music.project]
 impl Shared {
     fn pair(&self, action: Action) -> Option<Request> {
         let tab = self.active().filter(|tab| tab.app == App::Music)?;
@@ -54,7 +66,9 @@ impl Shared {
             || ![project, audio].into_iter().all(|id| {
                 id.len() == 28
                     && id.starts_with("f_")
-                    && id[2..].bytes().all(|b| b.is_ascii_alphanumeric())
+                    && id[2..]
+                        .bytes()
+                        .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b))
             })
         {
             return None;
@@ -62,6 +76,13 @@ impl Shared {
         Some(Request {
             project: project.into(),
             audio: audio.into(),
+            // The SDK keys a take by the SHA-256 of its exact .vmusic file.
+            // Keep supporting tabs pinned by hand with a different id.
+            project_hash: tab
+                .id
+                .strip_prefix("take-")
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_ascii_lowercase),
             action,
         })
     }
@@ -71,13 +92,17 @@ impl Shared {
         if self.music.pending || self.picker.is_some() || self.changing_tabs() {
             return;
         }
-        if action != Action::Preview {
+        if action == Action::Preview {
+            self.music.visit = Arc::new(());
+        } else {
             let Some(track) = &self.music.track else {
                 return;
             };
             if track.request.project != q.project
                 || track.request.audio != q.audio
-                || (track.audio_bytes.is_none() && action != Action::ExportProject)
+                || track.request.project_hash != q.project_hash
+                || (track.audio_bytes.is_none()
+                    && matches!(action, Action::Play | Action::ExportAudio))
             {
                 return;
             }
@@ -88,15 +113,18 @@ impl Shared {
         self.next = Some(super::Request::Files(files::Request::Music(q)))
     }
 
-    pub(super) fn music_key(&mut self, key: Key) -> bool {
+    pub(super) fn music_key(&mut self, key: Key, painted: &Weak<()>) -> bool {
         let action = match key {
             Key::Enter => Action::Play,
             Key::Char('s') => Action::ExportProject,
             Key::Char('w') => Action::ExportAudio,
+            Key::Char('l') => Action::ExportLink,
             Key::Char('r') => Action::Preview,
             _ => return false,
         };
-        self.music_action(action);
+        if action == Action::Preview || self.music.shown(painted) {
+            self.music_action(action);
+        }
         true
     }
 
@@ -142,8 +170,25 @@ impl Shared {
                 )
             },
         );
+        let mut count = 0;
+        let mut current = 0;
+        if let Some(panel) = &self.panel {
+            for (i, tab) in panel.tabs.iter().enumerate() {
+                if tab.app == App::Music {
+                    count += 1;
+                    if self.selected == i {
+                        current = count;
+                    }
+                }
+            }
+        }
+        let prefix = if count > 1 {
+            format!("Take {current}/{count} · ")
+        } else {
+            String::new()
+        };
         let mut lines = vec![
-            Line::styled(format!("♫ {}", clean(&track.title, false)), accent),
+            Line::styled(format!("♫ {prefix}{}", clean(&track.title, false)), accent),
             Line::styled(clean(&track.credits, false), muted),
             Line::styled(detail, muted),
         ];
@@ -151,29 +196,65 @@ impl Shared {
             lines.push(Line::styled(clean(notice, false), muted));
         }
         // Keep the actions in place while credits and receipts scroll.
-        let content = Rect {
-            height: body.height.saturating_sub(1).max(1),
+        let split = body.width < 33 && body.height >= 4 && track.audio_bytes.is_some();
+        let action_rows = if split { 2 } else { 1 };
+        let mut content = Rect {
+            height: body.height.saturating_sub(action_rows).max(1),
             ..body
         };
+        // A receipt can fill a narrow panel. Keep its take number visible
+        // and leave long titles in the scrollable content.
+        if count > 1 && track.notice.is_some() && content.height >= 3 {
+            let title = if lines[0].width() <= usize::from(content.width) {
+                lines.remove(0)
+            } else {
+                Line::styled(format!("♫ Take {current}/{count}"), accent)
+            };
+            frame.render_widget(
+                title,
+                Rect {
+                    height: 1,
+                    ..content
+                },
+            );
+            content.y += 1;
+            content.height -= 1;
+        }
         self.draw_content(frame, content, lines);
         if body.height < 2 {
             return;
         }
-        let mut row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
+        let mut row = Rect::new(body.x, body.bottom() - action_rows, body.width, 1);
         if self.music.pending {
             frame.render_widget(Line::styled("Checking files…", muted), row);
             return;
         }
-        for (action, shortcut, button) in [
-            (Action::Play, "Enter play", "Play"),
-            (Action::ExportProject, "s Project", "Project"),
-            (Action::ExportAudio, "w WAV", "WAV"),
+        state.frame.borrow_mut().music_take = Arc::downgrade(&self.music.visit);
+        for (action, shortcut, short, button) in [
+            (Action::Play, "Enter play", "Enter", "Play"),
+            (Action::ExportProject, "s Project", "s Save", "Project"),
+            (Action::ExportAudio, "w WAV", "w WAV", "WAV"),
+            (Action::ExportLink, "l Link", "l Link", "Link"),
         ] {
-            let label = state.panel_hint(shortcut, button);
-            if track.audio_bytes.is_none() && action != Action::ExportProject {
+            if split && action == Action::ExportAudio {
+                row.y += 1;
+                row.x = body.x;
+            }
+            let width = if body.width < 33 && !split && track.audio_bytes.is_some() {
+                short
+            } else {
+                shortcut
+            };
+            let label = state.panel_hint(width, button);
+            if track.audio_bytes.is_none() && matches!(action, Action::Play | Action::ExportAudio) {
                 continue;
             }
-            row.width = (body.right() - row.x).min(shortcut.len() as u16);
+            let cells = if split && row.x == body.x {
+                10
+            } else {
+                width.len().max(button.len()) as u16
+            };
+            row.width = (body.right() - row.x).min(cells);
             state.panel_item(frame, row, Control::Music(action), label, false);
             row.x = row.right().saturating_add(1).min(body.right());
         }
