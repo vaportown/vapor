@@ -192,6 +192,67 @@ fn panel_keys_return_to_the_same_tab_and_leave_the_title_to_the_editor() {
     }
 }
 
+// The Swift Browser client drives a real host in scripts/test-browser-panel.py.
+// Read its exact post-conflict revision here on every terminal platform.
+// spec[verify view.browser.pin]
+#[test]
+fn browser_tab_survives_a_racing_edit_and_preserves_the_session_strip() {
+    use super::scrolling::screen;
+    use KeyCode::Char;
+
+    let (mut state, now, base) = panel_with_review(false);
+    state.handle_key(Char('v'));
+    let mut fields = serde_json::to_value(&base).unwrap();
+    let receipt: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(include_str!("browser-panel.json")).unwrap();
+    fields.as_object_mut().unwrap().extend(receipt);
+    let mut pinned: Panel = serde_json::from_value(fields).unwrap();
+    assert!(pinned.valid() && pinned.subject == base.subject);
+    assert_eq!(pinned.tabs[0], base.tabs[0]);
+    assert_eq!(pinned.tabs[1].app, App::Links);
+    assert_eq!(pinned.tabs[2].app, App::Browser);
+    assert!(pinned.tabs[2].pinned);
+    assert_eq!(pinned.focus.as_deref(), Some(pinned.tabs[2].id.as_str()));
+
+    let later = now + Duration::from_secs(6);
+    let read = state.panel_request(later, true).unwrap();
+    assert_eq!(&*read, &Request::Read(base.subject));
+    state.finish_panel(&read, Some(Answer::Panel(pinned.clone())));
+    state.set_terminal_width(42);
+    state.handle_key(Char('v'));
+    let compact =
+        support::sized_surface(42, 16, "browser-pinned.svg", |f| ui::draw_frame(f, &state));
+    assert!(
+        compact.contains("Browser") && compact.contains("tab_17"),
+        "{compact}"
+    );
+    state.set_terminal_width(136);
+    let wide = checkpoint(&state, 136, "browser-wide.svg");
+    assert!(
+        wide.contains("p unpin") && !wide.contains("Enter open"),
+        "{wide}"
+    );
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    assert!(state.panel_request(later, true).is_none());
+    for label in ["Forum", "Sources", "Browser", "tab_17"] {
+        assert!(wide.contains(label), "{wide}");
+    }
+
+    state.handle_key(Char('p'));
+    let write = state.panel_request(later, true).unwrap();
+    pinned.tabs[2].pinned = false;
+    assert_eq!(&*write, &Request::Set(pinned.clone()));
+    pinned.revision += 1;
+    state.finish_panel(&write, Some(Answer::Panel(pinned)));
+    let unpinned = checkpoint(&state, 136, "browser-unpinned.svg");
+    assert!(
+        unpinned.contains("p pin") && !unpinned.contains("p unpin"),
+        "{unpinned}"
+    );
+    assert!(state.panel_request(later, false).is_none());
+    assert!(!screen(&state, 136, 24).contains("tab_17"));
+}
+
 // spec[verify field.tab.several] spec[verify field.agent.tabs+2]
 #[test]
 fn panel_keys_never_apply_a_buffered_edit_to_a_replacement_tab() {

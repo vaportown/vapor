@@ -1,6 +1,52 @@
 {
   "version": 1,
   "journeys": {
+    "pin-browser-session": {
+      "title": "Pin a new Browser tab after another edit to the session panel",
+      "start": "An enrolled session in a disposable home uses the built Vapor Browser client. A synthetic browser_open reply names a tab.",
+      "steps": [
+        {"action":"Read panel context in a regular enrolled session.","expect":"The session has its own panel and no Mission subject."},
+        {"action":"Send a failed reply, a reply for a different request and a URL in place of a tab.","expect":"The Browser client declines all three."},
+        {"action":"Open tab_17 while another edit adds Sources.","expect":"A fresh read recovers the conflict. Forum and Sources stay in order, with one focused Browser tab."},
+        {"action":"Rename the Browser tab, unpin it and report the same page again. Try a different session.","expect":"The manual choice stands and no other session can edit this panel."}
+      ],
+      "run":["python3","scripts/test-browser-panel.py"],
+      "sources":["scripts/test-browser-panel.py","scripts/test-browser-panel.swift","scripts/test-session-approval.py","crates/vapor/src/panel.rs","crates/vapor-tui/tests/documents/browser-panel.json"]
+    },
+    "pin-browser-tab": {
+      "title": "Read the Browser pin in the originating session",
+      "start": "A running session receives the panel confirmed by the Browser client after the concurrent edit.",
+      "steps": [
+        {"action":"Open the updated panel on a narrow screen.","expect":"The selected Browser tab identifies tab_17.","image":"browser-pinned.svg"},
+        {"action":"Widen the terminal and check the other two tabs.","expect":"Forum and Sources still precede Browser.","image":"browser-wide.svg"},
+        {"action":"Unpin the selected tab.","expect":"The footer switches from unpin to pin and no other tab changes.","image":"browser-unpinned.svg"},
+        {"action":"Lose access to the panel.","expect":"The stale target disappears."}
+      ],
+      "run":["cargo","test","--locked","-p","vapor-tui","--test","session_journey","browser_tab_survives"],
+      "sources":["crates/vapor-tui/tests/documents/tab_titles.rs","crates/vapor-tui/tests/documents/browser-panel.json","crates/vapor-tui/src/app/panel.rs"]
+    },
+    "launch-terminal": {
+      "title": "Open Sessions in a native terminal and find work after a resize",
+      "start": "A disposable profile, a private loopback host, a packaged Vapor CLI and its network helper run on macOS, Linux or Windows.",
+      "steps": [
+        {"action":"Try to read the session with no credential and a different credential.","expect":"Both attempts return 401 and reveal no session ID."},
+        {"action":"Use the authorized reader. Open the terminal in a wide window.","expect":"The session list contains the synthetic session and the terminal shows Session detail."},
+        {"action":"Shrink the terminal to 48 columns, press /, then press Enter and q.","expect":"Search sessions appears in the narrow view. The terminal exits cleanly."}
+      ],
+      "run":["cargo","run","--locked","-p","vapord","--example","qualify_session_reader"],
+      "sources":["crates/vapord/tests/fixtures/qualify_session_reader.rs","crates/vapor-tui/src/ui.rs",".github/workflows/windows-host-qualification.yml"]
+    },
+    "preview-paired-file": {
+      "title": "Read a session image on one approved paired device",
+      "start": "A disposable host holds a session image and two paired readers. The encrypted preview test uses synthetic grants.",
+      "steps": [
+        {"action":"Choose the image without approving a read.","expect":"Pairing and a session file grant alone expose no bytes."},
+        {"action":"Approve one reader. Try its reference on the other paired device.","expect":"The other device cannot use the reference. The approved reader gets the exact PNG."},
+        {"action":"Withdraw permission and ask for the same range again.","expect":"The reader cannot reuse its cached image. The original stays unchanged on the host."}
+      ],
+      "run":["cargo","test","--locked","-p","vapord","--lib","--features","paired-file-preview,paired-session-input","--","files::tests::paired_files","files::tests::nearby"],
+      "sources":["crates/vapord/src/files/tests/paired_files.rs","crates/vapord/src/files/tests/nearby.rs","crates/vapord/src/files/paired_preview.rs","crates/vapor-app-core/src/sealed_files/preview.rs"]
+    },
     "browse-directory": {
       "title":"Browse one selected folder without adding it to Vapor",
       "start":"Run vapor tui --directory from a synthetic folder. The local host confirms the person and the folder for one visit.",
@@ -154,13 +200,15 @@
       "title": "Start a Mission and return after a Forum answer",
       "start": "A private temporary daemon owns a synthetic project, fixture provider, and real fuel ledger.",
       "steps": [
-        {"action":"Give the project an ongoing brief, start a pass, and checkpoint its progress.","expect":"The host records one linked session and its reserved fuel."},
+        {"action":"Give the project an ongoing brief and start a pass.","expect":"The host reserves fuel. Panel context identifies the pass session and its separate Mission."},
+        {"action":"Use the guide to publish a page and save a Link in that session. Pin both on the Mission after a stale edit.","expect":"The pass checks the exact Mission, recovers both tabs in order and leaves the session panel untouched."},
+        {"action":"Pause and checkpoint the pass. Repeat the context request and try reading and editing its Mission tabs.","expect":"The host denies all three requests from the old pass."},
         {"action":"Answer the pass's Forum question, then resume when the host has fuel.","expect":"The next pass receives the answer and its own session identity."},
         {"action":"Read the first chapter while the helper starts and finishes the next summary.","expect":"The session shows the pending turn, then its published summary, without an empty response."},
         {"action":"Change the source of an earlier turn.","expect":"The session hides the chapter and the reply excerpt."}
       ],
       "run":["python3","scripts/test-mission-lifecycle.py","target/debug"],
-      "sources":["scripts/test-mission-lifecycle.py","scripts/test-turn-system-mission.py","crates/vapord/src/chapter_history.rs","crates/vapord/src/missions.rs","crates/vapor-store/src/missions.rs"]
+      "sources":["scripts/test-mission-lifecycle.py","crates/vapor/src/guide.md","scripts/test-turn-system-mission.py","crates/vapord/src/chapter_history.rs","crates/vapord/src/missions.rs","crates/vapor-store/src/missions.rs"]
     },
     "steer-mission": {
       "title": "Read a Mission and decide when it returns",

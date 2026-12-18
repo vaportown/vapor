@@ -93,6 +93,10 @@ bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vapo
 bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vaportown-vlint-0.10.0.tgz vlint walk find-session
 ```
 
+Use `vlint walk pin-browser-tab` to inspect the selected Browser tab and its neighboring tabs at two widths. The root instructions describe how to verify its receipt against the Swift client.
+
+For a native terminal on macOS, Linux or Windows, run `cargo build --locked -p vapor -p vapor-plugin-host` and `vlint walk launch-terminal`. To check an extracted package, set `VAPOR_TERMINAL_BINARIES` to its directory. The fixture needs a PTY or ConPTY and private loopback access. It clears inherited credentials and uses a disposable home. Windows CI runs the same fixture against its extracted preview.
+
 With `just` 1.29 or later, run every journey that names `vapor-tui` in its replay command, or select goals by name.
 
 ```bash

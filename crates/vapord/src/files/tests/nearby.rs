@@ -5,7 +5,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 const PERSON: &str = "test-person";
-const PNG: &str =
+pub(super) const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4zyAIAAMSARFS3YtOAAAAAElFTkSuQmCC";
 
 async fn import(

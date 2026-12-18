@@ -102,6 +102,25 @@ def switched_session(api, post, home, host, first, second, turn):
     print("Read both conversations, returned to the first once and withdrew the other.")
 
 
+def selected_media(api, home, host, provider, native, session, caption):
+    task = api("POST", "/v1/sessions/adopt", {"pid":0, "provider":provider, "account_id":"example",
+               "host_id":host, "session_id":session, "native_session_id":native, "cwd":str(home)})
+    selection = {"task_id":task["id"], "session_id":session}
+    ready = api("GET", "/v1/history/chapters?" + urlencode(selection | {"host_id":host}))
+    assert ready["state"] == "ready" and ready["trail_session_id"].startswith(provider + ":"), ready
+    selection["trail_session_id"] = ready["trail_session_id"]
+    compact = api("POST", "/v1/history/session-summaries",
+                  {"host_id":host, "tasks":[selection | {"reply_excerpt":True}]})
+    excerpt = compact["sessions"][0]["reply_excerpt"]
+    assert excerpt["summary"] == caption, excerpt
+    assert excerpt["exchange_id"] == ready["latest_turn"]["exchange_id"]
+    turn = selection | {"host_id":host, "turn":1, "exchange_id":excerpt["exchange_id"]}
+    full = api("GET", "/v1/history/turn?" + urlencode(turn))
+    assert full["state"] == "ready"
+    assert "base64" not in json.dumps([full, compact])
+    return turn, full
+
+
 def codex_media(api, home, host, trail, env, image, claude):
     # spec[verify summary.media.extract] spec[verify summary.final.fallback]
     native = "00000000-0000-4000-8000-000000000088"
@@ -121,7 +140,9 @@ def codex_media(api, home, host, trail, env, image, claude):
         ("response_item", {"type":"message", "role":"assistant", "phase":"commentary", "content":[
             {"type":"output_image", "image_url":"data:image/png;base64," + image, "alt":"Old preview"}]}),
         ("response_item", {"type":"message", "role":"assistant", "phase":"final_answer", "content":content}),
-        ("event_msg", {"type":"turn_complete", "turn_id":"one", "last_agent_message":placeholder}),
+        # A text-only completion can follow the native answer in a block array.
+        ("event_msg", {"type":"turn_complete", "turn_id":"one",
+                       "last_agent_message":[{"type":"output_text", "text":placeholder}]}),
     ]
     transcript = home / ".codex" / "sessions" / ("rollout-" + native + ".jsonl")
     transcript.parent.mkdir(parents=True, exist_ok=True)
@@ -130,18 +151,7 @@ def codex_media(api, home, host, trail, env, image, claude):
         for i, (kind, payload) in enumerate(records)))
     subprocess.run([trail, "sync", "--codex", transcript], env=env,
                    stdout=subprocess.DEVNULL, check=True, timeout=15)
-    task = api("POST", "/v1/sessions/adopt", {"pid":0, "provider":"codex", "account_id":"example",
-               "host_id":host, "session_id":"codex-media", "native_session_id":native, "cwd":str(home)})
-    selection = {"task_id":task["id"], "session_id":"codex-media"}
-    ready = api("GET", "/v1/history/chapters?" + urlencode(selection | {"host_id":host}))
-    selection["trail_session_id"] = ready["trail_session_id"]
-    compact = api("POST", "/v1/history/session-summaries",
-                  {"host_id":host, "tasks":[selection | {"reply_excerpt":True}]})
-    excerpt = compact["sessions"][0]["reply_excerpt"]
-    assert excerpt["summary"] == "3 attachments · Flow over time", excerpt
-    assert excerpt["exchange_id"] == ready["latest_turn"]["exchange_id"]
-    turn = selection | {"host_id":host, "turn":1, "exchange_id":excerpt["exchange_id"]}
-    full = api("GET", "/v1/history/turn?" + urlencode(turn))
+    turn, full = selected_media(api, home, host, "codex", native, "codex-media", "3 attachments · Flow over time")
     assert full["response"] == placeholder
     assert [(a["kind"], a["label"]) for a in full["attachments"]] == [
         ("image", "Image"), ("video", "Flow over time"), ("diagram", "Diagram")]
@@ -164,7 +174,7 @@ def codex_media(api, home, host, trail, env, image, claude):
             assert reply, ("The fixture wrapper exited", route)
             return json.loads(reply)
 
-        switched_session(api, wrapper_post, home, host, claude, (native, selection["trail_session_id"]), turn)
+        switched_session(api, wrapper_post, home, host, claude, (native, turn["trail_session_id"]), turn)
     finally:
         sample.stdin.close()
         try:
@@ -175,6 +185,49 @@ def codex_media(api, home, host, trail, env, image, claude):
         sample.stdout.close()
     assert api("GET", "/v1/history/turn?" + urlencode(turn))["state"] == "unavailable"
     print("Verified the Codex compact caption, unchanged original, three local attachments and withdrawal.")
+
+
+def antigravity_media(api, home, host, trail, env, image):
+    # spec[verify summary.media.extract] spec[verify summary.media.context]
+    native = "00000000-0000-4000-8000-000000000089"
+    logs = home / ".gemini/antigravity-cli/brain" / native / ".system_generated/logs"
+    logs.mkdir(parents=True)
+    transcript = logs / "transcript.jsonl"
+    # These bytes exercise the host's format signature checks. The viewer
+    # separately validates a document or sound before rendering or playback.
+    audio = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVE").decode()
+    document = base64.b64encode(b"%PDF-1.7\n%%EOF\n").decode()
+    parts = [
+        {"type":"text", "thought":True, "text":"Hidden"},
+        {"inlineData":{"mimeType":"image/png", "data":image}, "alt":"Day one"},
+        {"inline_data":{"mime_type":"audio/wav", "data":audio}, "caption":"Sample"},
+        {"inlineData":{"mimeType":"application/pdf", "data":document}, "caption":"Report"},
+        {"type":"image_url", "image_url":{"url":"https://example.invalid/skip.png"}},
+        {"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":document, "hidden":True}},
+    ]
+    rows = [
+        {"step_index":0, "type":"USER_INPUT", "source":"USER", "created_at":"2026-12-15T01:00:00Z",
+         "content":"<USER_REQUEST>Show the result.</USER_REQUEST>"},
+        {"step_index":1, "type":"PLANNER_RESPONSE", "source":"MODEL", "created_at":"2026-12-15T01:00:01Z",
+         "is_final":True, "status":"DONE", "content":parts},
+    ]
+    transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    subprocess.run([trail, "sync", "--agy", transcript], env=env,
+                   stdout=subprocess.DEVNULL, check=True, timeout=15)
+    turn, full = selected_media(api, home, host, "antigravity", native, "agy-media", "3 attachments · Day one")
+    assert full["response"] == ""
+    assert not any(value in json.dumps(full) for value in ("Hidden", image, audio, document))
+    expected = [("image", "Day one", "image/png", image), ("audio", "Sample", "audio/wav", audio),
+                ("document", "Report", "application/pdf", document)]
+    assert len(full["attachments"]) == len(expected)
+    for attachment, (kind, label, mime, payload) in zip(full["attachments"], expected):
+        assert (attachment["kind"], attachment["label"]) == (kind, label)
+        captured = turn | {"expected_revision":full["source_revision"], "attachment_id":attachment["id"]}
+        body = api("GET", "/v1/history/attachment?" + urlencode(captured))
+        assert (body["state"], body["kind"], body["media_type"], body["base64"]) == ("ready", kind, mime, payload)
+    transcript.write_text(transcript.read_text().replace("Day one", "Day two"))
+    assert api("GET", "/v1/history/attachment?" + urlencode(captured))["state"] == "unavailable"
+    print("Verified the Antigravity media-only reply, inline image, audio, PDF and stale revision.")
 
 
 def run(binaries, completion_reader=None):
@@ -283,6 +336,7 @@ def run(binaries, completion_reader=None):
             assert media(attachment_id="0"*64)["state"] == "unavailable"
             assert original(turn=1)["state"] == "unavailable"
             assert original(session_id="older")["state"] == "unavailable"
+            antigravity_media(api, home, host, trail, env, image)
             codex_media(api, home, host, trail, env, image, (native, expanded["trail_session_id"]))
             query = {"completion_only":"true"}
             if completion_reader is None:

@@ -199,15 +199,20 @@ async fn handle(
     if guard.authenticated_writer(&headers).ok().as_ref() != Some(&writer) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let db = state
-        .vapor_store()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let result =
+    let result = if let Some(pass) = &session
+        && subject.kind == Kind::Mission
+    {
+        context::pass_panel(&state, pass, Some(&subject), change).await?
+    } else {
+        let db = state
+            .vapor_store()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         crate::blocking::run(move || db.conversation_panel(&subject, session.as_deref(), change))
             .await
             .ok()
             .and_then(Result::ok)
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+    };
     match result {
         ResultPanel::Ready(p) if context => {
             let Writer::Session { session } = &writer else {

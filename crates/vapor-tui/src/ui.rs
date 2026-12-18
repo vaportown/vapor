@@ -1036,26 +1036,40 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
         }
         let area = state.panel_keys_trigger(frame, area);
         let compact = area.width < 29;
-        frame.render_widget(
-            shortcuts(
-                area.width,
-                &[
-                    "Esc back",
-                    if compact { "←→" } else { "←→ tab" },
-                    if compact { "↑↓" } else { "↑↓ select" },
-                    "Enter open",
-                    if state.viewing_note_library() {
-                        "Read only"
-                    } else {
-                        "p pin"
-                    },
-                    "[] move",
-                    "Del close",
-                    "- = resize",
-                ],
-            ),
-            area,
-        );
+        let switch = if compact { "←→" } else { "←→ tab" };
+        let tab = state.panel_tab();
+        let pin = if state.viewing_note_library() {
+            "Read only"
+        } else if tab.is_some_and(|tab| tab.pinned) {
+            "p unpin"
+        } else {
+            "p pin"
+        };
+        let actions = if tab.is_some_and(|tab| tab.app == vapor_proto::panel::App::Browser) {
+            // A pin identifies a tab. It gives this terminal no input channel.
+            [
+                "Esc back",
+                switch,
+                pin,
+                "[] move",
+                "Del close",
+                "F2 rename",
+                "Space collapse",
+                "- = resize",
+            ]
+        } else {
+            [
+                "Esc back",
+                switch,
+                if compact { "↑↓" } else { "↑↓ select" },
+                "Enter open",
+                pin,
+                "[] move",
+                "Del close",
+                "- = resize",
+            ]
+        };
+        frame.render_widget(shortcuts(area.width, &actions), area);
         return;
     }
     let tab_height = tab_rows(state, frame.area());
