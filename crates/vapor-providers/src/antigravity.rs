@@ -305,10 +305,16 @@ fn ingest_usage_entry(
             });
         merge_models(entry, extract_models_from_entry(obj));
         if let Some(fh) = obj.get("five_hour").filter(|v| !v.is_null()) {
-            entry.five_hour = Some(parse_quota_window(fh, FIVE_HOUR_WINDOW_SECS)?);
+            record_window(
+                &mut entry.five_hour,
+                parse_quota_window(fh, FIVE_HOUR_WINDOW_SECS)?,
+            )?;
         }
         if let Some(wk) = obj.get("weekly").filter(|v| !v.is_null()) {
-            entry.weekly = Some(parse_quota_window(wk, WEEKLY_WINDOW_SECS)?);
+            record_window(
+                &mut entry.weekly,
+                parse_quota_window(wk, WEEKLY_WINDOW_SECS)?,
+            )?;
         }
         return Ok(());
     }
@@ -344,10 +350,16 @@ fn ingest_usage_entry(
     merge_models(entry, extract_models_from_entry(obj));
 
     match kind {
-        WindowKind::FiveHour => entry.five_hour = Some(window),
-        WindowKind::Weekly => entry.weekly = Some(window),
+        WindowKind::FiveHour => record_window(&mut entry.five_hour, window),
+        WindowKind::Weekly => record_window(&mut entry.weekly, window),
     }
+}
 
+fn record_window(slot: &mut Option<QuotaWindow>, window: QuotaWindow) -> Result<(), String> {
+    if slot.as_ref().is_some_and(|prior| prior != &window) {
+        return Err("Antigravity reported conflicting values for the same quota window".into());
+    }
+    *slot = Some(window);
     Ok(())
 }
 
@@ -2014,6 +2026,38 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn conflicting_windows_cannot_turn_a_full_meter_into_an_open_one() {
+        for name in ["gemini", "3p"] {
+            for (suffix, field) in [("5h", "five_hour"), ("weekly", "weekly")] {
+                let capped =
+                    serde_json::json!({"id":format!("{name}-{suffix}"), "remaining_fraction":0.0});
+                let open = serde_json::json!({"name":name, (field):{"remaining_fraction":0.9}});
+                for report in [
+                    serde_json::json!([capped, open]),
+                    serde_json::json!([open, capped]),
+                ] {
+                    assert!(parse_agy_usage_json(&report.to_string(), 0).is_err());
+                }
+                let same = serde_json::json!([capped, capped]);
+                assert!(parse_agy_usage_json(&same.to_string(), 0).is_ok());
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+        #[test]
+        fn repeated_quota_buckets_must_agree(first in 0..=10000_u16, second in 0..=10000_u16) {
+            let report = serde_json::json!([
+                {"id":"3p-weekly", "used_bps":first},
+                {"id":"3p-weekly", "used_bps":second}
+            ]);
+            proptest::prop_assert_eq!(parse_agy_usage_json(&report.to_string(), 0).is_ok(), first==second);
+        }
     }
 
     #[test]

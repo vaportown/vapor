@@ -4,6 +4,8 @@
 //! Replays keypresses against the production reducer and Ratatui renderer.
 use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend};
+#[path = "documents/combined_list.rs"]
+mod combined_list;
 #[path = "documents/directory.rs"]
 mod directory;
 #[path = "documents/forum_full.rs"]

@@ -305,14 +305,21 @@ impl PoolLedger {
                 limit_noted_at: None,
                 meter_derived: false,
             });
+        // A second Antigravity session can reach a limit during a probe.
+        // Its refusal starts a new observation and invalidates that probe,
+        // even when the previous cooldown has a later deadline.
+        let later_refusal = account.provider == vapor_proto::ProviderKind::Antigravity
+            && saved.limit_noted_at.is_some_and(|noted| now_secs > noted);
         if saved.provider != AccountReadiness::Ready
-            || (!saved.meter_derived && saved.limit_until.is_some_and(|at| at > now_secs))
+            || (!saved.meter_derived
+                && !later_refusal
+                && saved.limit_until.is_some_and(|at| at > now_secs))
         {
             return None;
         }
         let until = saved
             .limit_until
-            .filter(|_| saved.meter_derived)
+            .filter(|_| saved.meter_derived || later_refusal)
             .map_or(until, |prior| prior.max(until));
         if !timed_hold(&account.readiness) {
             account.readiness = quota_readiness_for(until, false);
@@ -1056,6 +1063,28 @@ mod tests {
             ledger.expire_limits(150)[0].readiness,
             AccountReadiness::SignedOut
         );
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_new_antigravity_refusal_invalidates_a_probe_and_keeps_the_later_deadline() {
+        let mut ledger = PoolLedger::new();
+        let account = make_account("antigravity:local", ProviderKind::Antigravity);
+        let id = account.id.clone();
+        ledger.upsert_account(account);
+        ledger.note_account_limit(&id, 500, 100).unwrap();
+        let probing = ledger.account_revision(&id);
+        assert!(ledger.note_account_limit(&id, 420, 100).is_none());
+        assert_eq!(ledger.account_revision(&id), probing);
+        let later = ledger.note_account_limit(&id, 400, 200).unwrap();
+        assert_ne!(ledger.account_revision(&id), probing);
+        assert_eq!(session_limit_noted_at(&later, 210), Some(Some(200)));
+        assert_eq!(later.readiness, quota_readiness(500));
+        assert!(ledger.note_account_limit(&id, 420, 150).is_none());
+        let later = ledger.note_account_limit(&id, 600, 300).unwrap();
+        assert_eq!(later.readiness, quota_readiness(600));
+        assert_eq!(session_limit_noted_at(&later, 310), Some(Some(300)));
+        ledger.verify_invariants().unwrap();
     }
 
     #[test]

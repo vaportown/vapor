@@ -5177,8 +5177,18 @@ impl DaemonState {
                 let mut stored = Vec::with_capacity(updated.len());
                 for (account, identity, native) in updated {
                     let native_claude = native && account.provider == ProviderKind::Claude;
+                    let native_agy = native && account.provider == ProviderKind::Antigravity;
                     let native = native && account.provider == ProviderKind::Codex;
                     if revisions.get(&account.id).copied() != ledger.account_revision(&account.id) {
+                        continue;
+                    }
+                    if native_agy
+                        && crate::probe::antigravity_meter_owner(
+                            ledger
+                                .accounts()
+                                .filter(|row| crate::trail::local_enrollment(row, self.host_id())),
+                        ) != Some(&account.id)
+                    {
                         continue;
                     }
                     let Some(current) = ledger.get_account(&account.id) else {
@@ -5218,12 +5228,17 @@ impl DaemonState {
                     let clear_claude_model_limit = native_claude
                         && current.readiness == before.readiness
                         && crate::probe::claude_model_only_session_limit(current, &account, now);
+                    let renewed_agy = native_agy
+                        && current.readiness == before.readiness
+                        && account.usage.as_ref().is_some_and(|usage| {
+                            crate::probe::antigravity_windows_renewed(current, usage, now)
+                        });
                     let update_claude_readiness = account.provider == ProviderKind::Claude
                         && account.readiness != current.readiness;
                     let mut updated = update_claude_readiness
                         .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
-                    if clear_claude_model_limit {
+                    if clear_claude_model_limit || renewed_agy {
                         updated = ledger.confirm_account_quota_reset(&account.id);
                     }
                     if clear_stale_codex_limit {
@@ -7612,6 +7627,48 @@ mod tests {
             .find(|a| a.id.0 == "antigravity:local")
             .unwrap();
         assert_eq!(agy_restored.readiness, AccountReadiness::Ready);
+
+        // spec[verify session.rotation.at-limit]
+        // A session saw a refusal, then both model families moved to new
+        // five-hour and weekly windows before the old weekly deadline.
+        let id = &agy_restored.id;
+        let end = now + 44 * 3600;
+        state
+            .inner
+            .ledger
+            .write()
+            .await
+            .note_account_limit(id, end, now - 22 * 3600)
+            .unwrap();
+        for (third_party_week, ready) in [(end, false), (now + 6 * 86400 + 19 * 3600, true)] {
+            let report = serde_json::json!({"buckets":[
+                {"id":"gemini-5h","remaining_fraction":1.0,"reset_time":now + 4 * 3600},
+                {"id":"gemini-weekly","remaining_fraction":0.75,"reset_time":now + 6 * 86400 + 19 * 3600},
+                {"id":"3p-5h","remaining_fraction":0.25,"reset_time":now + 900},
+                {"id":"3p-weekly","remaining_fraction":0.16,"reset_time":third_party_week},
+            ]});
+            vapor_test_support::write_executable(
+                &mock_agy,
+                format!("#!/bin/sh\nprintf '%s\\n' '{report}'\n"),
+                0o755,
+            );
+            let snapshot = state
+                .probe_local_usage_with_home_and_bins(
+                    &home,
+                    mock_agy.to_str().unwrap(),
+                    "/nonexistent/claude",
+                    "/nonexistent/codex",
+                )
+                .await
+                .unwrap();
+            let row = snapshot.accounts.iter().find(|a| a.id == *id).unwrap();
+            assert_eq!(
+                row.readiness == AccountReadiness::Ready,
+                ready,
+                "{:?}",
+                row.readiness
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

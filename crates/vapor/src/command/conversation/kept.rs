@@ -119,6 +119,30 @@ async fn exchange(
     decode(req, status, &bytes)
 }
 
+/// The read-only list follows the same device, feature and token checks as
+/// the explicit chooser. Session credentials cannot request this page.
+pub(in crate::command) async fn list_page(
+    expected: Option<&str>,
+    after: Option<&str>,
+) -> Option<vapor_proto::missions::local::KeptPage> {
+    let (client, host, home) = local().await?;
+    if person_home().as_ref() != Some(&home)
+        || expected.is_some_and(|h| h != host)
+        || (after.is_some() && expected.is_none())
+    {
+        return None;
+    }
+    let token = read_token(&local_token_path(&home))?;
+    let request = Request::List {
+        host: host.clone(),
+        after: after.map(str::to_owned),
+    };
+    let Response::Page(page) = exchange(&client, &host, &token, &request).await? else {
+        return None;
+    };
+    vapor_tui::app::kept::valid_page(&page, &host, after).then_some(page)
+}
+
 async fn run(req: &Request) -> Option<Response> {
     let Some((client, host, home)) = local().await else {
         return Some(Response::Unavailable);

@@ -77,6 +77,16 @@ def replay(binaries, home, env, sock, host, profile, seed, connection, brief, co
     brief.update(daily_microfuel=0, wake={"kind": "interval", "every_secs": 3600, "next_at_secs": NEXT})
     created = command({"kind": "create", "brief": brief}, 0, "create")
     paused = command({"kind": "pause"}, created["revision"], "pause")
+    # spec[verify list.one]
+    # A scheduled Mission can be the only row on a new host. Use the
+    # configured private socket, then the release namespace on Linux.
+    listing_env = env | {"VAPOR_DAEMON_URL": "http://127.0.0.1:7845"} if person_cli else env
+    listing = subprocess.check_output(
+        [binaries / "vapor", "sessions"], env=listing_env, cwd=home, text=True, timeout=10,
+    )
+    row, = [line for line in listing.splitlines() if line.startswith("mission/sample ")]
+    assert "paused" in row and brief["title"] in row and host in row
+    assert brief["instructions"] not in listing
     preview = {"id": "sample", "host": host, "revision": paused["revision"], "request_id": "1" * 32,
                "action": "preview", "prompt": PROMPT}
     assert edit(preview)["kind"] == "unavailable"
