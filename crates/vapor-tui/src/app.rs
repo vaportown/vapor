@@ -15,6 +15,7 @@ pub mod original;
 pub mod panel;
 pub mod passes;
 pub mod reply;
+pub mod work_list;
 pub mod workspace_read;
 
 pub const PROBING_POOL: &str = "Probing pool usage...";
@@ -151,6 +152,7 @@ pub struct TuiState {
     pub(crate) forum_index: crate::workspace::ForumIndexScroll,
     pub(crate) manual_missions: bool,
     pub(crate) kept: kept::State,
+    pub(crate) work: work_list::List,
     pub(crate) returning_to_prompt: std::cell::Cell<bool>,
     pub(crate) mission_review: Option<Box<mission::Review>>,
     pub missions: Vec<vapor_proto::missions::Mission>,
@@ -271,7 +273,7 @@ impl VisibleSessions {
 
 /// The native conversation and account stay local even when the wrapper is reused.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct SessionSource {
+pub(crate) struct SessionSource {
     task_id: String,
     host: Option<vapor_proto::HostId>,
     wrapper: Option<vapor_proto::SessionId>,
@@ -466,6 +468,7 @@ impl TuiState {
             forum_index: Default::default(),
             manual_missions: false,
             kept: Default::default(),
+            work: Default::default(),
             returning_to_prompt: std::cell::Cell::new(false),
             mission_review: None,
             missions: Vec::new(),
@@ -693,8 +696,16 @@ impl TuiState {
                 self.menu_selection = 0;
             }
         }
-        self.detail_open &= requested.is_some_and(|task| self.browser.is_selected(task));
+        if !self.mission_focused() {
+            self.detail_open &= requested.is_some_and(|task| self.browser.is_selected(task));
+        }
         self.sessions = next;
+        if self.editor == InputMode::Search && self.work_selection().is_none() {
+            self.focus_session();
+        }
+        if self.sessions.total_matching == 0 && !self.mission_focused() {
+            self.recheck_work();
+        }
         self.check_activity();
         self.recheck_reply();
         self.recheck_original();
@@ -717,6 +728,24 @@ impl TuiState {
         {
             return false;
         }
+        let missions = self.work_rows().count();
+        if self.mission_focused() {
+            if key == KeyCode::Down
+                && self.work_rows().last().is_some_and(|r| r.selected(self))
+                && let Some(first) = self.sessions.sections.first()
+            {
+                let preferred = self
+                    .grid_column
+                    .filter(|(width, _)| *width == columns)
+                    .map_or(0, |(_, col)| col);
+                let column = preferred.min(first.rows.len().saturating_sub(1));
+                self.session_at(missions + column);
+                self.grid_column = Some((columns, preferred));
+            } else if matches!(key, KeyCode::Down | KeyCode::Up) {
+                self.navigate_workspace(key, false);
+            }
+            return true;
+        }
         let mut bands = self
             .sessions
             .sections
@@ -732,6 +761,11 @@ impl TuiState {
                 .grid_column
                 .filter(|(width, _)| *width == columns)
                 .map_or(column, |(_, col)| col);
+            if key == KeyCode::Up && previous.is_none() && missions != 0 {
+                self.session_at(missions - 1);
+                self.grid_column = Some((columns, preferred));
+                return true;
+            }
             let target = match key {
                 KeyCode::Left => band.get(column.wrapping_sub(1)),
                 KeyCode::Right => band.get(column + 1),
@@ -1259,6 +1293,7 @@ impl TuiState {
         };
         self.status_message = None;
         self.browser.select_record(&row.task);
+        self.focus_session();
         self.present();
         self.selected_task()
             .is_some_and(|task| task.id == id && &task.host_id == host)
@@ -1269,6 +1304,9 @@ impl TuiState {
     }
 
     pub(crate) fn selected_session_row(&self) -> Option<&vapor_app_core::PresentedSessionRow> {
+        if self.mission_focused() {
+            return None;
+        }
         self.sessions
             .sections
             .iter()
@@ -1416,6 +1454,7 @@ impl TuiState {
     }
 
     fn activate_task(&mut self, task: TaskRecord, replace: bool) {
+        self.focus_session();
         self.browser.select_record(&task);
         match self
             .tasks
@@ -1766,6 +1805,31 @@ impl TuiState {
         {
             let compact_reader =
                 self.detail_open && self.sessions.viewport == ViewportClass::Compact;
+            if self.mission_focused() {
+                match key {
+                    KeyCode::Enter | KeyCode::Tab => return self.open_work_mission(),
+                    KeyCode::Char(']') if !compact_reader => {
+                        return self
+                            .work_selection()?
+                            .next_id(self)
+                            .map(|_| TuiAction::NextMissions);
+                    }
+                    KeyCode::Char('[') if !compact_reader => {
+                        return self
+                            .work_selection()?
+                            .has_previous(self)
+                            .then_some(TuiAction::PreviousMissions);
+                    }
+                    KeyCode::Char('s')
+                        if compact_reader || self.sessions.viewport == ViewportClass::Regular =>
+                    {
+                        self.jump_from_kept();
+                        return None;
+                    }
+                    KeyCode::Char('i' | 'x' | 'o' | '.' | 'b') => return None,
+                    _ => {}
+                }
+            }
             if key == KeyCode::Char('i')
                 || (key == KeyCode::Tab && self.sessions.viewport == ViewportClass::Regular)
             {
@@ -1778,7 +1842,7 @@ impl TuiState {
             // after leaving a reply above an expanded turn. Page keys
             // and a wheel over the original still scroll the document.
             let grid_arrow = self.sessions.viewport == ViewportClass::Regular
-                && self.sessions.total_matching > 1
+                && self.work_count() > 1
                 && matches!(key, KeyCode::Up | KeyCode::Down);
             if self.original.is_some()
                 && !grid_arrow
@@ -2056,15 +2120,14 @@ impl TuiState {
                 KeyIntent::SelectNext | KeyIntent::SelectPrev
                     if self.editor == InputMode::Search =>
                 {
-                    self.browser.move_in_view(
-                        &self.sessions,
+                    self.navigate_workspace(
                         if intent == KeyIntent::SelectNext {
-                            1
+                            KeyCode::Down
                         } else {
-                            -1
+                            KeyCode::Up
                         },
+                        false,
                     );
-                    self.present();
                 }
                 KeyIntent::Backspace => {
                     self.draft.pop();
@@ -2087,6 +2150,7 @@ impl TuiState {
                 if entering {
                     self.forum_index.reading.set(false);
                 }
+                self.work.returning = false;
                 self.workspace = tab;
                 self.lifecycle_focused = false;
                 self.frame.borrow_mut().clear();
@@ -2165,6 +2229,10 @@ impl TuiState {
                     self.mission_detail = false;
                     self.mission_history.clear();
                     self.recheck_mission_workflows();
+                    if std::mem::take(&mut self.work.returning) {
+                        self.workspace = WorkspaceTab::Sessions;
+                        self.frame.borrow_mut().clear();
+                    }
                     return None;
                 }
                 KeyIntent::CyclePane

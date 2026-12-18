@@ -103,7 +103,7 @@ impl Request {
     }
 }
 
-fn valid_page(p: &KeptPage, host: &str, after: Option<&str>) -> bool {
+pub fn valid_page(p: &KeptPage, host: &str, after: Option<&str>) -> bool {
     if p.host_id != host
         || p.missions.len() > PAGE_SIZE
         || p.next
@@ -158,6 +158,11 @@ pub(crate) struct State {
     withdrawn_revision: Option<u64>,
     saved: Option<Subject>,
 }
+impl State {
+    pub(super) fn owner(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+}
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Kept Missions")
@@ -199,6 +204,7 @@ impl TuiState {
     pub fn kept_host(&mut self, host: Option<&str>) {
         let host = host.filter(|h| self.allow_session_input && label(h, 256));
         if self.kept.host.as_deref() != host {
+            self.replace_kept_page(None);
             if self.kept.review.is_some() {
                 self.returning_to_prompt.set(true);
             }

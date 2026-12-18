@@ -36,6 +36,7 @@ use vapor_providers::claude_usage::{is_weekly_reset_candidate, probe_claude_usag
 use vapor_providers::codex_rpc::probe_codex_usage_sync;
 
 const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const RESET_JITTER_SECS: u64 = 60;
 const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const CLAUDE_BROWSER_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_RESET_CACHE_TTL_OFFER_SECS: u64 = 300;
@@ -191,10 +192,7 @@ pub(crate) async fn probe_observations(
         None
     });
     let mut jobs = JoinSet::new();
-    let agy_count = accounts
-        .iter()
-        .filter(|a| a.provider == ProviderKind::Antigravity)
-        .count();
+    let agy_owner = antigravity_meter_owner(accounts.iter());
     for (idx, account) in accounts.iter().cloned().enumerate() {
         if rotation.is_some_and(|ids| !ids.contains(&account.id))
             || vapor_providers::onboarding::is_retired_managed_codex(&account)
@@ -205,16 +203,7 @@ pub(crate) async fn probe_observations(
         let bin = match account.provider {
             ProviderKind::Claude => claude_bin,
             ProviderKind::Codex => codex_bin,
-            // agy usage has a single process-global login. Probe either the lone
-            // legacy antigravity:local row or the explicitly Active exclusive-slot harness.
-            ProviderKind::Antigravity
-                if (agy_count == 1 && account.id.0 == "antigravity:local")
-                    || vapor_proto::ExclusiveSlotMeta::from_record(&account).is_some_and(
-                        |meta| meta.state == vapor_proto::ExclusiveSlotState::Active,
-                    ) =>
-            {
-                agy_bin
-            }
+            ProviderKind::Antigravity if Some(&account.id) == agy_owner => agy_bin,
             ProviderKind::Antigravity => continue,
         }
         .to_owned();
@@ -448,6 +437,76 @@ pub(crate) fn claude_model_only_session_limit(
         && vapor_providers::claude_usage::only_model_limit(fresh, now_secs)
 }
 
+/// The native meter describes one host-wide login. Check ownership both
+/// before starting the client and before applying the asynchronous reply.
+// spec[impl harness.slot.exclusive-switching]
+pub(crate) fn antigravity_meter_owner<'a>(
+    local: impl Iterator<Item = &'a AccountRecord>,
+) -> Option<&'a vapor_proto::AccountId> {
+    use vapor_proto::{EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState};
+    let mut legacy = None;
+    let mut count = 0;
+    let mut owner = None;
+    for row in local.filter(|a| a.provider == ProviderKind::Antigravity) {
+        count += 1;
+        // Import can add a legacy row alongside a named active slot.
+        // Only a missing facet is legacy. A malformed facet vetoes the reading.
+        if !row.facets.contains_key(EXCLUSIVE_SLOT_FACET) {
+            if row.id.0 == "antigravity:local" {
+                legacy = Some(&row.id);
+            }
+            continue;
+        }
+        match ExclusiveSlotMeta::from_record(row)?.state {
+            ExclusiveSlotState::Parked => {}
+            ExclusiveSlotState::Active if owner.is_none() => owner = Some(&row.id),
+            ExclusiveSlotState::Active | ExclusiveSlotState::Switching => return None,
+        }
+    }
+    owner.or(if count == 1 { legacy } else { None })
+}
+
+/// Antigravity does not identify the refused group in every session.
+/// A native reading must cover both families, and every open window must
+/// have started after the refusal. Room in the old windows is insufficient.
+// spec[impl session.rotation.at-limit]
+pub(crate) fn antigravity_windows_renewed(
+    current: &AccountRecord,
+    usage: &UsageSnapshot,
+    now_secs: u64,
+) -> bool {
+    let Some(Some(noted)) = vapor_core::lease::session_limit_noted_at(current, now_secs) else {
+        return false;
+    };
+    let Some(deadline) = vapor_core::ranking::lifts_at(&current.readiness) else {
+        return false;
+    };
+    if vapor_core::ranking::operator_hold(&current.readiness) {
+        return false;
+    }
+    let renewed = |window: &Option<QuotaWindow>, span: u64| {
+        window.as_ref().is_some_and(|w| {
+            w.used < BasisPoints::FULL
+                && w.window_secs == span
+                && w.resets_at_secs.is_some_and(|reset| {
+                    reset > now_secs
+                        && reset <= now_secs.saturating_add(span)
+                        && reset.abs_diff(deadline) > RESET_JITTER_SECS
+                        && reset.saturating_sub(span) > noted.saturating_add(RESET_JITTER_SECS)
+                })
+        })
+    };
+    usage.observed_at_secs == now_secs
+        && usage.groups.len() == 2
+        && ["gemini", "3p"].iter().all(|name| {
+            usage.groups.iter().any(|g| {
+                g.name == *name
+                    && renewed(&g.five_hour, FIVE_HOUR_WINDOW_SECS)
+                    && renewed(&g.weekly, WEEKLY_WINDOW_SECS)
+            })
+        })
+}
+
 /// A session can limit the entire account without identifying the meter.
 /// Release it early only after seeing the capped meter's replacement. A
 /// different meter can roll over while the original limit is in force.
@@ -457,7 +516,6 @@ fn stale_codex_session_limit(
     fresh_usage: &UsageSnapshot,
     now_secs: u64,
 ) -> bool {
-    const RESET_JITTER_SECS: u64 = 60;
     let vapor_proto::AccountReadiness::Limited {
         resets_at_secs: Some(limit_until),
         reason,
@@ -1343,7 +1401,7 @@ mod tests {
             "#!/bin/sh\necho '{\"buckets\":[{\"id\":\"gemini-weekly\",\"remaining_fraction\":0.5}]}'",
             0o755,
         );
-        let accounts = [
+        let mut accounts = [
             sample_account("antigravity:local", "local", ProviderKind::Antigravity),
             sample_account("antigravity:other", "other", ProviderKind::Antigravity),
         ];
@@ -1359,6 +1417,54 @@ mod tests {
             .await
             .is_empty()
         );
+        // spec[verify harness.slot.exclusive-switching]
+        for states in [
+            &["parked"][..],
+            &["switching"],
+            &["invalid"],
+            &["active", "active"],
+            &["active", "switching"],
+            &["invalid", "active"],
+            &["legacy", "parked"],
+            &["legacy", "active"],
+            &["active", "legacy"],
+            &["parked", "active"],
+        ] {
+            for (row, state) in accounts.iter_mut().zip(states) {
+                if *state == "legacy" {
+                    row.facets.remove(vapor_proto::EXCLUSIVE_SLOT_FACET);
+                    continue;
+                }
+                row.facets.insert(
+                    vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+                    serde_json::json!({"state": state}),
+                );
+            }
+            let observed = probe_local_usage_with_bins(
+                &accounts[..states.len()],
+                &home,
+                7,
+                script.to_str().unwrap(),
+                "missing",
+                "missing",
+            )
+            .await;
+            let rows = &accounts[..states.len()];
+            assert_eq!(
+                antigravity_meter_owner(rows.iter()),
+                antigravity_meter_owner(rows.iter().rev())
+            );
+            if matches!(
+                states,
+                ["parked" | "legacy", "active"] | ["active", "legacy"]
+            ) {
+                assert_eq!(observed.len(), 1);
+                let active = states.iter().position(|s| *s == "active").unwrap();
+                assert_eq!(observed[0].id, accounts[active].id);
+            } else {
+                assert!(observed.is_empty(), "{states:?}");
+            }
+        }
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -2177,6 +2283,93 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         // With the all-model weekly allowance used up, the whole harness waits.
         fresh.usage.as_mut().unwrap().weekly = Some(week(10_000));
         assert!(!claude_model_only_session_limit(&current, &fresh, now));
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_session_refusal_outlives_any_one_antigravity_meter() {
+        let now = 1_797_264_777;
+        let noted = now - 80_000;
+        let mut ledger = vapor_core::lease::PoolLedger::new();
+        let account = sample_account("antigravity:local", "local", ProviderKind::Antigravity);
+        let id = account.id.clone();
+        ledger.upsert_account(account);
+        let current = ledger
+            .note_account_limit(&id, now + 150_000, noted)
+            .unwrap();
+        let open = parse_agy_usage_json(
+            &serde_json::json!({
+                "buckets": [
+                    {"id":"3p-5h","remaining_fraction":0.1,"reset_time":now + 300},
+                    {"id":"3p-weekly","remaining_fraction":0.2,"reset_time":now + 580_000},
+                    {"id":"gemini-5h","remaining_fraction":0.8,"reset_time":now + 3_000},
+                    {"id":"gemini-weekly","remaining_fraction":0.4,"reset_time":now + 590_000},
+                ]
+            })
+            .to_string(),
+            now,
+        )
+        .unwrap();
+        let renewed = |usage: &UsageSnapshot| antigravity_windows_renewed(&current, usage, now);
+        assert!(renewed(&open));
+        for family in 0..2 {
+            let mut missing = open.clone();
+            missing.groups.remove(family);
+            assert!(!renewed(&missing));
+            for short in [true, false] {
+                let reject = |replacement| {
+                    let mut sample = open.clone();
+                    let g = &mut sample.groups[family];
+                    if short {
+                        g.five_hour = replacement;
+                    } else {
+                        g.weekly = replacement;
+                    }
+                    assert!(!renewed(&sample));
+                };
+                reject(None);
+                let secs = if short {
+                    FIVE_HOUR_WINDOW_SECS
+                } else {
+                    WEEKLY_WINDOW_SECS
+                };
+                let mut meter = QuotaWindow {
+                    used: BasisPoints::FULL,
+                    window_secs: secs,
+                    resets_at_secs: Some(now + 100),
+                };
+                reject(Some(meter.clone()));
+                meter.used = BasisPoints(100);
+                for reset in [None, Some(now), Some(now + secs + 1), Some(noted + secs)] {
+                    meter.resets_at_secs = reset;
+                    reject(Some(meter.clone()));
+                }
+            }
+        }
+        let mut stale = open.clone();
+        stale.observed_at_secs = noted;
+        assert!(!renewed(&stale));
+        let mut legacy = current.clone();
+        legacy.facets.clear();
+        assert!(!antigravity_windows_renewed(&legacy, &open, now));
+        let mut held = current.clone();
+        held.readiness = vapor_core::ranking::hold_readiness("manual".into(), Some(now + 600));
+        assert!(!antigravity_windows_renewed(&held, &open, now));
+        let mut unknown = open.clone();
+        unknown.groups[0].name = "unknown".into();
+        assert!(!renewed(&unknown));
+        let mut bad_span = open.clone();
+        bad_span.groups[1].weekly.as_mut().unwrap().window_secs = 0;
+        assert!(!renewed(&bad_span));
+
+        // Another session hit a limit in the replacement windows. A
+        // reading with room in those windows cannot lift that refusal.
+        let _ = ledger.note_account_limit(&id, now + 150_000, now - 10);
+        assert!(!antigravity_windows_renewed(
+            ledger.get_account(&id).unwrap(),
+            &open,
+            now
+        ));
     }
 
     #[test]
