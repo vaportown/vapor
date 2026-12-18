@@ -122,6 +122,47 @@ private struct ExampleApp {
     )
 
 
+def check_example(home):
+    example = (Path(options.scratch_path or ".build") / "debug" / "agent-example").resolve(strict=True)
+    sample = home / "starter"
+    sample.mkdir(mode=0o700)
+    # Keep a wrapped context even in CI. The executable must never use a real
+    # account or contact the shared model while replaying its public examples.
+    env = {"HOME": str(sample), "TMPDIR": str(sample), "VAPOR_SESSION_ID": "example-replay"}
+
+    def run(*args, reply=""):
+        result = subprocess.run([example, *args], cwd=sample, env=env, timeout=12, check=True,
+                                text=True, input=reply, capture_output=True)
+        return result.stdout
+
+    assert "9 seconds" in run("demo")
+    assert "100%" not in run("verify", "demo")
+    setup = run("verify", "demo", reply="prepare\n")
+    assert "100%" in setup and "answered" in setup
+    for answer in ("\n", "apply\n"):
+        review = run("review", "demo", reply=answer)
+        assert "Sources/Harbor.swift" in review
+        assert re.search(r"(?m)^- 2 +return minutes \* 16$", review)
+        assert re.search(r"(?m)^\+ 2 +return minutes \* 60$", review)
+        assert ("Applied" in review) == ("Undo" in review) == (answer == "apply\n")
+        assert not list(sample.rglob("Harbor.swift")), "The sample left a project behind"
+    for provider, label in (("claude", "Claude Code"), ("codex", "Codex"), ("agy", "Antigravity")):
+        for mode in ("ask", "clip"):
+            # Neither EOF nor a piped word may approve a hosted request.
+            output = run(mode, provider, reply="" if mode == "ask" else "send\n")
+            assert label in output and "Canceled" in output
+            preview, = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+            roles = ["system", "user"] if mode == "clip" else ["user"]
+            assert [m["role"] for m in preview["messages"]] == roles
+            assert [t["function"]["name"] for t in preview.get("tools", [])] == (
+                ["duration"] if mode == "clip" else []
+            )
+        denied = subprocess.run([example, "review", provider], cwd=sample, env=env, timeout=12,
+                                stdin=subprocess.DEVNULL, text=True, capture_output=True)
+        assert denied.returncode != 0 and "Harbor.swift" not in denied.stdout
+    print("The example exercised setup, cancellation, provider previews, file review, and undo.")
+
+
 def replay(vapor, home, env, account, _frame, request, _running, _person):
     assert env["VAPOR_DAEMON_URL"] == "unix://" + str(home / "host.sock")
 
@@ -195,6 +236,7 @@ def replay(vapor, home, env, account, _frame, request, _running, _person):
         subprocess.run(command, check=True, timeout=180,
                        env=dict(os.environ, VAPOR_AGENT_TEST_BIN=str(home / "bin")))
         check_guide(home)
+        check_example(home)
         assert (home / "calls").read_text().splitlines()[5:] == ["claude"] * 2 + ["codex"] * 2 + ["agy"] * 2
         assert not request("/v1/snapshot")[1]["leases"]
         print("The Swift app completed a two-turn tool call on each provider.")

@@ -2,8 +2,8 @@
   "agents.sdk": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Vapor 0.7.72 source, Swift 6 package and protocol 1. The use-agent-sdk replay completed two approved turns per provider on a private daemon with scripted clients and verified cancellation and slot release. The 34 Swift tests cover changed approval, an unsafe executable, session markers, structured tool output across the socket, per-model probe limits, blank answers, untrusted sockets, bounded format correction, stale edits, and undo. The external Swift app ran the clip example and declined its hosted request. Compiled all four guide examples with a main actor caller. A separate local model fixture preserved the source before review and restored its bytes on undo. Hosted provider credentials and signed model setup require separate qualification.",
-    "fingerprint": "caf379fdd848b2f2e61cfb4cfa33ab9065065abee29a5a469fdbac5bac82d38c"
+    "evidence": "VaporAgents 0.7.72, protocol 1. An external Swift 6 app resolved the exact release tag, ran the clip fixture, and declined a hosted request. The signed CLI rejected all three wrapped routes before input. The use-agent-sdk replay compiled the four guide snippets and passed 34 tests with a disposable daemon and scripted clients. It checked changed consent, provider and protocol mismatches, per-turn review, cancellation, and slot release. The executable rehearsed setup and cancellation, rejected piped approval, declined a file proposal, and restored the original bytes after apply and undo. Workspace tests reject links and stale edits. These checks do not use live subscriptions or download a model.",
+    "fingerprint": "1044ac2fd5b035e047fba66bd790ba6338d669c176cc61266994d70f35945b5c"
   },
   "apps.terminal": {
     "assessment": "supported",

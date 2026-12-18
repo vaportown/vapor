@@ -14,7 +14,7 @@ The app read the sample clip’s duration.
 The clip lasts 9 seconds.
 ```
 
-The [example](../swift/AgentExample/AgentExample.swift) uses a scripted model and a sample duration. You can try it without signing in, a model download, or a video. Run `swift run agent-example ask codex` and press Return at the prompt to exercise cancellation. The example exits before it starts Vapor.
+The [example](../swift/AgentExample/AgentExample.swift) uses a scripted model and a sample duration. You can try it without signing in, downloading a model, or opening a video. Run the commands in this guide from the checkout above. The expanded setup, tool, and file review examples use the library API released in [Vapor 0.7.72](https://github.com/vaportown/vapor/releases/tag/v0.7.72).
 
 <!-- claim[agents.sdk] -->
 VaporAgents gives Swift apps one interface for on-device requests, Claude Code, Codex, and Antigravity. The app chooses a destination for each request. A missing model, failed sign-in, or usage limit ends the attempt. Hosted requests require approval for that provider and the normalized request, including any tool results.
@@ -47,18 +47,22 @@ send a prompt to a provider, or change a project without asking me.
 
 ### Set up by hand
 
-1. From the cloned repository, run `git rev-parse HEAD` and review that revision. Add this entry to the app package’s `dependencies` array, replacing the revision with the full commit ID.
+1. Add the package to the app’s `dependencies` array.
 
    ```swift
-   .package(url: "https://github.com/vaportown/vapor.git", revision: "<reviewed-commit>")
+   .package(url: "https://github.com/vaportown/vapor.git", exact: "0.7.72")
    ```
 
-2. Add `.product(name: "VaporAgents", package: "vapor")` to the app target’s dependencies. Run `swift build` from the app repository. Check the resolved commit in `Package.resolved`.
-3. Test the integration from a macOS process that can reach the local service. An app sandbox can restrict access to other apps’ sockets and executables. Test the signed app with its shipping entitlements.
+2. Add `.product(name: "VaporAgents", package: "vapor")` to the app target’s dependencies.
+3. Run `swift build` from the app repository. Check that `Package.resolved` pins `vapor` to [`6d6632e7a897be0adf90b5b1ad523861f3c84a71`](https://github.com/vaportown/vapor/commit/6d6632e7a897be0adf90b5b1ad523861f3c84a71).
+4. Test the signed app with its shipping entitlements. An app sandbox can restrict access to other apps’ sockets and executables.
 
 ## Get ready before losing connectivity
 
-Open the app from Applications or run the example in a regular terminal. An app started inside a Vapor session cannot start or use the shared model service. The scripted demo uses its own in-process backend.
+<!-- watch[agents.sdk] -->
+Try `swift run agent-example verify demo` before installing a model. Press Return to cancel. Run it again and type `prepare` to see progress and a verification reply. The sample calls `prepare(progress:)` on a scripted backend it owns. Only the app managing the model can download its files.
+
+For a real offline request, use an Apple silicon Mac and a signed [Vapor for Mac](https://github.com/vaportown/vapor-mac/releases) build that offers **On this Mac**. Open your app from Applications or run the example in a regular terminal. An app started inside a Vapor session cannot start or use the shared model service. The scripted demo uses its own in-process backend.
 
 <!-- watch[agents.sdk] -->
 1. Start with **On this Mac**. Call `await client.status(.local)` for the current state without launching a process. A closed service can look unavailable.
@@ -66,14 +70,15 @@ Open the app from Applications or run the example in a regular terminal. An app 
 3. For a missing or damaged model, offer **Set up in Vapor**. Open `AgentClient.localSetupURL` only after a click. The link carries no text or file paths. The person chooses whether to download in Vapor. Return to the app and check status again.
 4. Run `try await client.verifyLocal()`. This loads the model and checks that it returns a nonempty answer to a short sample. Then test an actual edit with networking turned off. Repeat after an app restart to catch missing files.
 
-From this checkout you can run both checks without opening your project.
+Try these checks without opening your project.
 
 ```bash
 swift run agent-example verify
 swift run agent-example ask local
+swift run agent-example clip local
 ```
 
-`verify` reports that the installed model answered. `ask local` requests a title for a short description of rain on a lake. If a step fails, keep the local selection and show the error with **Retry**. Keep manual editing available. [Readiness and recovery](agent-api.md#readiness-and-recovery) lists the states.
+`verify` reports the model size and checks a short reply. `ask local` requests a title for a description of rain on a lake. `clip local` asks the model to use the duration tool. The example rejects a guessed answer if the app never read the duration. If a step fails, keep the local selection, show **Retry**, and keep manual editing available. [Readiness and recovery](agent-api.md#readiness-and-recovery) lists the states.
 
 ## Give the model one app action
 
@@ -99,7 +104,20 @@ The app captures a value from its selection. It controls the tool implementation
 
 ## Offer a hosted request
 
-Install the [Vapor CLI and service](../README.md#quickstart) and sign in to the selected client. Run `swift run agent-example status` from a regular terminal. A wrapped agent session cannot issue requests for the person. Status checks for an eligible sign-in. The provider can reject the next request if its credentials, settings, or available usage have changed.
+Install the [Vapor CLI and service](../README.md#quickstart) and sign in to the selected client. Check `vapor --version` in a regular terminal. The hosted examples need CLI 0.7.72 or later. For an older installation, [update Vapor](../README.md#update) and retry.
+
+Run `swift run agent-example status` to check for an eligible sign-in without sending a prompt. A wrapped agent session cannot issue requests for the person. The provider can reject the next request if its credentials, settings, or available usage have changed.
+
+<!-- watch[agents.sdk] -->
+Choose one provider and start with `ask`. The three `ask` commands preview the same synthetic request for a title. Press Return to cancel before the CLI starts. To use the selected subscription, review the full request in the terminal and type `send`. Redirected input or output cancels the request.
+
+| Provider | One question | Question with a tool |
+| --- | --- | --- |
+| Claude Code | `swift run agent-example ask claude` | `swift run agent-example clip claude` |
+| Codex | `swift run agent-example ask codex` | `swift run agent-example clip codex` |
+| Antigravity | `swift run agent-example ask agy` | `swift run agent-example clip agy` |
+
+The `clip` example permits up to two requests. The first preview contains the question, instructions, and duration tool. If the provider asks for the duration, the app reads the sample value. Check the second preview for a `tool` message containing `9`. Press Return to keep that result on the Mac. The provider has already received the first request. Approving the second can use additional subscription capacity.
 
 <!-- watch[agents.sdk] -->
 ```swift
@@ -118,6 +136,20 @@ func title(
 Display the provider name and the complete `preview.text` without truncation. The app decides which text to include. Omit project paths, media, credentials, and unrelated history. Approval applies to the request the person saw. If the text or provider changes, make a new preview and ask again. For a tool loop, use `run` with a `review` callback before each outgoing request.
 
 Vapor runs the selected client in a temporary working directory. The provider receives the prompt, tool definitions, and any results included in that turn. Its client can add instructions, configuration, and sign-in metadata. Provider storage, usage limits, and charges apply. [Read the transport and trust boundary](agent-api.md#where-the-data-goes) before enabling hosted use.
+
+## Review and undo an offline code change
+
+<!-- watch[agents.sdk] -->
+Run `swift run agent-example review demo`. The example creates a temporary Swift file with an incorrect conversion from minutes to seconds. It accepts only the expected one-line fix. Check the diff, then press Return to discard the proposal.
+
+```diff
+- 2      return minutes * 16
++ 2      return minutes * 60
+```
+
+Run it again and type `apply`. The example checks the written bytes, calls `undo()`, checks the original bytes, and removes the sample folder. Run `swift run agent-example review local` to try the same edit with the installed model. Neither command opens your project or runs the generated code.
+
+In your app, start with a folder the person selects and use `.readOnly` for questions. For changes, show the whole proposal and its validation notes. Approve each file separately. If the file changed during review, discard the stale proposal and ask for a new one. [See the workspace limits and recovery steps](agent-api.md#review-code-in-a-selected-folder).
 
 ## Test the failure paths
 
