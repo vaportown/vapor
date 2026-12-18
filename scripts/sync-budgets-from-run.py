@@ -40,7 +40,9 @@ ARCHIVE_SIZE_RE = re.compile(
     + "|".join(re.escape(t) for t in RELEASE_TARGETS)
     + r"):\s+runtime\s+(?P<image>[0-9,]+)\s+bytes,\s+Vapor native executables\s+(?P<total>[0-9,]+)\s+bytes"
 )
-SIZE_REPORT_RE = re.compile(r"^(?:[0-9T:.-]+Z )?VAPOR_SIZE_V1 (.*)$", re.MULTILINE)
+# Actions can put a UTF-8 byte order mark before the first timestamp of
+# each log segment, including in the middle of a downloaded job log.
+SIZE_REPORT_RE = re.compile(r"^\ufeff?(?:[0-9T:.-]+Z )?VAPOR_SIZE_V1 (.*)$", re.MULTILINE)
 
 
 def parse_size_reports(log_text: str) -> list[dict]:

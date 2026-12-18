@@ -118,9 +118,10 @@ class TestSyncBudgetsFromRun(unittest.TestCase):
 
         name = f"Release / Build ({target})"
         jobs = {
-            10: [({"name": name, "conclusion": "success"}, line("a", "standard", 8, 1))],
+            # A size report can open the whole log or a later Actions segment.
+            10: [({"name": name, "conclusion": "success"}, "\ufeff" + line("a", "standard", 8, 1))],
             11: [({"name": name, "conclusion": "failure"},
-                  line("b", "standard", 11, 3) + "\n" + line("b", "official", 12, 2))],
+                  line("b", "standard", 11, 3) + "\n\ufeff" + line("b", "official", 12, 2))],
         }
         baseline = {"id": 10, "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success"}
         with patch.object(MOD, "run_gh", side_effect=lambda _: json.dumps(baseline)), \
@@ -149,6 +150,9 @@ class TestSyncBudgetsFromRun(unittest.TestCase):
                 MOD.compare_green("test/repo", 11, 10)
 
         valid = line("a", "standard", 8, 1)
+        self.assertEqual(MOD.parse_size_reports("echo \ufeff" + valid), [])
+        with self.assertRaises(ValueError):
+            MOD.parse_size_reports("\ufeff" + valid[:-1])
         for bad in [valid[:-1], valid.replace('"delta_bytes": -2', '"delta_bytes": 1'),
                     valid.replace("standard", "other"), valid.replace('"size_failure_at": null', '"size_failure_at": 1')]:
             with self.assertRaises(ValueError):
