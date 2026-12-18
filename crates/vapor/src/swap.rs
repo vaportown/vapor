@@ -8279,7 +8279,12 @@ impl FailureReader {
         {
             return None;
         }
-        let record: serde_json::Value = serde_json::from_reader(file.take(64 * 1024)).ok()?;
+        // Probe one extra byte so a clipped JSON prefix cannot name the next session.
+        let mut input = std::io::BufReader::new(file.take(64 * 1024 + 1));
+        let record: serde_json::Value = serde_json::from_reader(&mut input).ok()?;
+        if input.get_ref().limit() == 0 {
+            return None;
+        }
         let id = record["sessionId"].as_str()?;
         (record["pid"] == pid && record["cwd"] == self.cwd && vapor_providers::trail::uuid(id))
             .then(|| (id.to_owned(), record["status"] == "idle"))
@@ -10863,6 +10868,18 @@ mod tests {
         );
         reader.set_native_id(Some(other));
         assert_eq!(reader.resolve_path(Instant::now()), Some(current_log));
+        // An extra byte rules out the receipt even when it is valid JSON
+        // whitespace. A second record can start beyond the byte cap.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.resize(64 * 1024, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(reader.claude_session(), Some((current.into(), true)));
+        bytes.push(b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(reader.claude_session(), None);
+        bytes.push(b'{');
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(reader.claude_session(), None);
         receipt(98765, other);
         assert_eq!(reader.resolve_path(Instant::now()), None);
         receipt(12345, other);

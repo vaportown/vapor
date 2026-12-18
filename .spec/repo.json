@@ -4,6 +4,10 @@
     "exclude": ["STYLE.md", "WRITING.md"]
   },
   "evidence": {
+    "app.music.project": [
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "keep-music-takes"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}
+    ],
     "claim.one-holder": [{"kind": "model", "file": "specs/MissionClaimLease.tla"}],
     "onboarding.first-run.cli": [{"kind": "journey", "file": "vlint.journeys.json", "key": "first-run"}],
     "onboarding.harness.first": [{"kind": "journey", "file": "vlint.journeys.json", "key": "first-run"}],

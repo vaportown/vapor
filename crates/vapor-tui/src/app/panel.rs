@@ -786,6 +786,11 @@ impl TuiState {
         {
             return None;
         }
+        if matches!(control, Control::Music(_))
+            && !panel.music.shown(&self.frame.borrow().music_take)
+        {
+            return None;
+        }
         panel.focused = true;
         if matches!(control, Control::Add | Control::Toggle) && panel.reader.reviewing() {
             panel.review_key(Key::Esc);
@@ -859,7 +864,7 @@ impl TuiState {
             {
                 panel.file_key(Key::Char('r'), false);
             }
-            Control::Music(action) if !panel.collapsed => panel.music_action(action),
+            Control::Music(action) => panel.music_action(action),
             Control::OpenFile | Control::SaveFile
                 if panel.active().is_some_and(|t| t.app == App::Files) =>
             {
@@ -964,7 +969,7 @@ impl TuiState {
         if !panel.collapsed
             && panel.picker.is_none()
             && panel.active().is_some_and(|tab| tab.app == App::Music)
-            && panel.music_key(key)
+            && panel.music_key(key, &self.frame.borrow().music_take)
         {
             return None;
         }
