@@ -36,8 +36,8 @@ pub use classify::{
     shows_draft, shows_draft_lines,
 };
 pub use codex_screen::{
-    codex_dialog_visible, codex_logo_frame, codex_model_change_lines, codex_reply_ambiguous,
-    codex_working_session,
+    CodexEditor, codex_dialog_visible, codex_editor, codex_logo_frame, codex_model_change_lines,
+    codex_reply_ambiguous, codex_working_session,
 };
 pub use dialog::{ClientDialog, client_dialog_lines};
 pub use folder_question::{

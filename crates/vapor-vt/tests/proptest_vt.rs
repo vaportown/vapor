@@ -152,6 +152,10 @@ proptest! {
             vapor_vt::classify_codex(&screen) == vapor_vt::CodexState::UsageLimitRefusal,
             case == 0
         );
+        prop_assert_eq!(
+            vapor_vt::codex_editor(&screen.visible_lines()) == Some(vapor_vt::CodexEditor::EmptyAtLimit),
+            case == 0
+        );
     }
 
     // spec[verify session.rotation.at-limit]
@@ -320,7 +324,11 @@ proptest! {
                     state == AntigravityState::WorkspaceTrustDialog,
                     question.is_some()
                 ),
-                ScreenClassification::Codex(_) => {}
+                ScreenClassification::Codex(state) => {
+                    if settled && vapor_vt::codex_editor(&lines) == Some(vapor_vt::CodexEditor::EmptyAtLimit) {
+                        prop_assert_eq!(state, vapor_vt::CodexState::UsageLimitRefusal);
+                    }
+                }
             }
         }
     }
