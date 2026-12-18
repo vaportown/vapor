@@ -518,8 +518,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "CI 50196727235 measured the Fast runtime at 21.656258 MiB and the installation at 28.016670 MiB. Runtime and installed bytes were 22,701,416 and 29,364,336 on GNU, 24,007,744 and 31,949,184 on x86-64 musl, 19,366,232 and 26,278,832 on ARM64 musl, and 17,342,784 and 23,090,240 on Apple silicon. The two release_limits tests passed with all four guide rows and the separate Trail ceiling. Both archive modes invoke runtime-sizes.py. Hard links for the command names and a distinct plugin host passed each exact limit. One extra byte on the runtime, installation or Trail failed on every target.",
-    "fingerprint": "e7f0d2eac653b856604da2a18f3191a73f7768847e6b70124c737eaf5205af5d"
+    "evidence": "CI run 50206654803 measured the x86-64 musl runtime at 24,065,088 bytes and its installation at 32,006,528. Sync changed only the combined limit to 30.75 MiB. Checked both archive modes call runtime-sizes before branching. All four target rows and the separate Trail cap matched release_limits. With hard-linked command names and a distinct plugin host, each target passed at its three caps and failed with one extra byte on each. The seven sync tests passed. Historical release measurements are unchanged.",
+    "fingerprint": "4c54a47e155370cc2be61a723280da2b0af01d79c639179ece0949f868c3abd1"
   },
   "release.shares": {
     "assessment": "supported",
