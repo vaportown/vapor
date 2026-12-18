@@ -30,6 +30,9 @@ inductive ModelTier where
   | Hydrogen
 deriving DecidableEq, Repr
 
+/-- The five-hour and weekly windows of one quota pool. -/
+abbrev QuotaGroup := Option QuotaWindow × Option QuotaWindow
+
 /-- Enrolled account summary in the pool state. -/
 structure AccountEntry where
   id             : String
@@ -40,6 +43,7 @@ structure AccountEntry where
   observedAtSecs : Nat := 0
   fiveHour       : Option QuotaWindow := none
   weekly         : Option QuotaWindow := none
+  groups         : List QuotaGroup := []
 deriving DecidableEq, Repr
 
 /-- Active lease binding a session to a pooled account with a monotonic fencing token. -/
@@ -117,16 +121,81 @@ def windowLimited (w : QuotaWindow) (observed now : Nat) : Bool :=
   | none => decide (now - observed ≤ freshWindowSecs)
   | some reset => decide (now < reset)
 
-/-- Whether a full five-hour or weekly allowance blocks this account,
-matching `ranking.rs::account_limit` on standard single-pool accounts. -/
+private def groupLimited (o t : Nat) (g : QuotaGroup) : Bool :=
+  g.1.any (windowLimited · o t) || g.2.any (windowLimited · o t)
+
+/-- An Antigravity summary may describe only the most constrained pool.
+All its named pools must be blocked before the account is unavailable. -/
 def accountLimited (acc : AccountEntry) (nowSecs : Nat) : Bool :=
-  let lim5 := match acc.fiveHour with
-    | some w => windowLimited w acc.observedAtSecs nowSecs
-    | none => false
-  let limW := match acc.weekly with
-    | some w => windowLimited w acc.observedAtSecs nowSecs
-    | none => false
-  lim5 || limW
+  let limited := groupLimited acc.observedAtSecs nowSecs
+  match acc.provider, acc.groups with
+  | .Antigravity, g :: gs => limited g && gs.all limited
+  | _, _ => limited (acc.fiveHour, acc.weekly)
+
+-- Keep exclusive ends in Nat. A reset at the last u64 second and a window
+-- still full at that second must remain distinguishable until we report it.
+private def windowEnd (o : Nat) : Option QuotaWindow → Nat
+  | none => 0
+  | some w => if w.used.val == bpFull then w.resetsAtSecs.getD (o + freshWindowSecs + 1) else 0
+
+private def groupEnd (o : Nat) (g : QuotaGroup) : Nat :=
+  max (windowEnd o g.1) (windowEnd o g.2)
+
+private def groupsEnd (o : Nat) (first : QuotaGroup) : List QuotaGroup → Nat
+  | [] => groupEnd o first
+  | g :: gs => min (groupEnd o g) (groupsEnd o first gs)
+
+/-- One fixed reading leaves only the clock as a query input. -/
+def meterEnd (a : AccountEntry) : Nat :=
+  match a.provider, a.groups with
+  | .Antigravity, g :: gs => groupsEnd a.observedAtSecs g gs
+  | _, _ => groupEnd a.observedAtSecs (a.fiveHour, a.weekly)
+
+private theorem window_interval (o t : Nat) (w : Option QuotaWindow) :
+    w.any (windowLimited · o t) = true ↔ o ≤ t ∧ t < windowEnd o w := by
+  cases w with
+  | none => simp [windowEnd]
+  | some q =>
+    cases h : q.resetsAtSecs <;> by_cases u : q.used.val = bpFull <;>
+      simp [windowLimited, windowEnd, h, u] <;> omega
+
+private theorem group_interval (o t : Nat) (g : QuotaGroup) :
+    groupLimited o t g = true ↔ o ≤ t ∧ t < groupEnd o g := by
+  rw [groupLimited, Bool.or_eq_true, window_interval, window_interval, groupEnd]
+  omega
+
+private theorem groups_interval (o t : Nat) (first : QuotaGroup) (gs : List QuotaGroup) :
+    (groupLimited o t first && gs.all (groupLimited o t)) = true ↔
+      o ≤ t ∧ t < groupsEnd o first gs := by
+  induction gs with
+  | nil => simp [groupsEnd, group_interval]
+  | cons g gs ih =>
+    rw [List.all_cons, Bool.and_left_comm, Bool.and_eq_true, group_interval, ih, groupsEnd]
+    omega
+
+theorem meter_interval (a : AccountEntry) (t : Nat) :
+    accountLimited a t = true ↔ a.observedAtSecs ≤ t ∧ t < meterEnd a := by
+  unfold accountLimited meterEnd
+  cases a.provider <;> cases a.groups <;> first | apply group_interval | apply groups_interval
+
+/-- When blocked, the reported deadline is the first clear second or the
+last representable timestamp. The latter can itself still be blocked. -/
+theorem meter_deadline_iff (a : AccountEntry) (t d : Nat)
+    (fit : t ≤ 2 ^ 64 - 1) (blocked : accountLimited a t = true) :
+    d = min (2 ^ 64 - 1) (meterEnd a) ↔
+      t ≤ d ∧ d ≤ 2 ^ 64 - 1 ∧
+      (∀ u, t ≤ u → u < d → accountLimited a u = true) ∧
+      (d < 2 ^ 64 - 1 → accountLimited a d = false) := by
+  rw [meter_interval] at blocked
+  simp only [meter_interval, ← Bool.not_eq_true]
+  constructor
+  · intro h
+    exact ⟨by omega, by omega, fun _ _ _ => by omega, fun _ => by omega⟩
+  · rintro ⟨_, _, before, after⟩
+    by_cases h : meterEnd a < d
+    · have := before (meterEnd a) (Nat.le_of_lt blocked.2) h
+      omega
+    · omega
 
 /-- Whether `acc` satisfies eligibility constraints for a lease request,
 matching `ranking.rs::is_account_eligible`. -/

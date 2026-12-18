@@ -3,12 +3,23 @@ import VaporProofs.Lease
 
 /-!
 These are reviewed consumer types for the specification theorems. Together with
-the seven types in `Witnesses.auditSignaturePin`, they cover the 40 results in
+the seven types in `Witnesses.auditSignaturePin`, they cover the 42 results in
 `Audit.requiredTheorems`. The kernel must accept each named theorem directly at
 its expected type. Keep the expected types independent of the declarations.
 -/
 
 namespace VaporProofs.Signatures
+
+example : ∀ (a : AccountEntry) (now : Nat),
+    accountLimited a now = true ↔ a.observedAtSecs ≤ now ∧ now < meterEnd a :=
+  @VaporProofs.meter_interval
+example : ∀ (a : AccountEntry) (now deadline : Nat),
+    now ≤ 2 ^ 64 - 1 → accountLimited a now = true →
+      (deadline = min (2 ^ 64 - 1) (meterEnd a) ↔
+        now ≤ deadline ∧ deadline ≤ 2 ^ 64 - 1 ∧
+        (∀ u, now ≤ u → u < deadline → accountLimited a u = true) ∧
+        (deadline < 2 ^ 64 - 1 → accountLimited a deadline = false)) :=
+  @VaporProofs.meter_deadline_iff
 
 example : ∀ bp : BasisPoints, bp.val < bpNinetyPercent → bp.isDemoted = false :=
   @VaporProofs.BasisPoints.isDemoted_false_of_lt

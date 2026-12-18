@@ -14,8 +14,8 @@ Compile-time audit inspired by `dafny audit`:
    (`._native.native_decide.*`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
 2. Rejects `unsafe` definitions and native code-generation overrides
    (`@[implemented_by]`, `@[extern]`, and `@[csimp]`) in the audited namespace.
-3. Checks the names and declaration kind of 40 specification theorems and three
-   witnesses. `Signatures` and `auditSignaturePin` independently check the 40
+3. Checks the names and declaration kind of 42 specification theorems and three
+   witnesses. `Signatures` and `auditSignaturePin` independently check the 42
    expected types. The two concrete examples are proved here.
 
 These checks depend on the definitions used in the statements. They do not
@@ -139,6 +139,8 @@ def requiredTheorems : List Name :=
   , ``VaporProofs.spare_beats_short
   , ``VaporProofs.lower_load_breaks_score_ties
   , ``VaporProofs.higher_remaining_breaks_load_ties
+  , ``VaporProofs.meter_interval
+  , ``VaporProofs.meter_deadline_iff
   , ``VaporProofs.emptyPoolState_invariants
   , ``VaporProofs.activeFrontier_le_activeSessions
   , ``VaporProofs.acquire_preserves_fencing_monotonic
