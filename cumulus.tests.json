@@ -2413,13 +2413,13 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 18.5 | 25.25 |",
+      "before": "| Linux ARM64 (musl) | 18.75 | 25.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.5",
+      "before": "\"imageMiB\": 18.75",
       "after": "\"imageMiB\": 15.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -5540,7 +5540,7 @@
     },
     "release.daemon-share": {
       "path": "budgets.json",
-      "before": "\"vapord_bin_mb\": {\n      \"max\": 12.25",
+      "before": "\"vapord_bin_mb\": {\n      \"max\": 12.5",
       "after": "\"vapord_bin_mb\": {\n      \"max\": 10.25",
       "expect": [
         "release.shares"
@@ -8979,7 +8979,7 @@
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 30.5",
+      "before": "\"executablesMiB\": 30.75",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -9007,14 +9007,14 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 18.5 | 25.25 |",
+      "before": "| Linux ARM64 (musl) | 18.75 | 25.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.5",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.75",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]
@@ -9035,7 +9035,7 @@
     },
     "release.rewrite-share": {
       "path": "docs/mission-delivery.md",
-      "before": "12.25 MiB for the daemon share",
+      "before": "12.5 MiB for the daemon share",
       "after": "4 MiB for the daemon share",
       "expect": ["release.shares"],
       "kind": "document"

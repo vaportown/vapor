@@ -1324,11 +1324,17 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         host: SharedBuf,
         cues: std::collections::VecDeque<(&'static str, &'static [u8])>,
         tx: mpsc::Sender<Vec<u8>>,
+        signal: Option<(String, fs::File)>,
     }
 
     impl Write for TypeAtNotice {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             let count = self.host.write(bytes)?;
+            if let Some((notice, signal)) = &mut self.signal
+                && bytes == notice.as_bytes()
+            {
+                signal.write_all(b"observed\n")?;
+            }
             if let Some(&(cue, keys)) = self.cues.front()
                 && !keys.is_empty()
                 && self.host.as_string().contains(cue)
@@ -1521,24 +1527,22 @@ cp "$full" "${{full%/*}}/transcript.jsonl""#
                 "",
             )
         } else if late_preview {
-            let close = if matches!(turn, AgyTurn::ClosedFull) {
-                "exec 3>&-"
-            } else {
-                ""
-            };
-            (
-                "",
-                format!(
-                    r#"sleep 0.4
-{close}
-sleep 1.1
-printf '%s' "$request" > "${{full%/*}}/transcript.jsonl"
-sleep 0.3
-printf '\n' >> "${{full%/*}}/transcript.jsonl"
+            // The closed-writer case needs a verified writer before it
+            // closes. Wait outside the PTY so a timer process exiting cannot
+            // invalidate the process tree during the writer scan.
+            let preview = if matches!(turn, AgyTurn::ClosedFull) {
+                r#"IFS= read -r _ < observed.fifo || exit 13
+exec 3>&-
+printf '%s\n' "$request" > "${full%/*}/transcript.jsonl"
 : > preview-ready"#
-                ),
-                "test -f preview-ready || exit 12",
-            )
+            } else {
+                r#"sleep 1.5
+printf '%s' "$request" > "${full%/*}/transcript.jsonl"
+sleep 0.3
+printf '\n' >> "${full%/*}/transcript.jsonl"
+: > preview-ready"#
+            };
+            ("", preview.to_owned(), "test -f preview-ready || exit 12")
         } else if matches!(turn, AgyTurn::PreviewCatchesUp) {
             (
                 "",
@@ -1606,6 +1610,15 @@ printf x >> attempts"#,
             host: output.clone(),
             cues: [(cue, keys)].into(),
             tx,
+            signal: matches!(turn, AgyTurn::ClosedFull).then(|| {
+                (
+                    vapor_vt::encode_osc_7501(
+                        vapor_vt::ProgramStatus::Blocked,
+                        "Waiting for the Antigravity preview before switching",
+                    ),
+                    signal_fifo(&dir.join("observed.fifo")),
+                )
+            }),
         };
         let outcome = PtySessionRunner::new(config, store)
             .with_event_callback(sink)
@@ -4126,6 +4139,7 @@ printf x >> attempts"#,
             host: host_out.clone(),
             cues: draft.into_iter().collect(),
             tx: input,
+            signal: None,
         };
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
@@ -8520,6 +8534,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             .run_with_writer(
                 TypeAtNotice {
                     host: host_out.clone(),
+                    signal: None,
                     cues: [
                         ("start clear", b"/cl".as_slice()),
                         ("finish clear", b"ear\r".as_slice()),

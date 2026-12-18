@@ -390,11 +390,13 @@ impl VaporStore {
     }
 
     /// Snapshot the row and the identities together, before publishing the
-    /// notice. A reset may retire one reader while the others keep watching.
+    /// notice. Read wrapper IDs from a session table already locked by the
+    /// caller. The wrapper saved at registration can predate recovery.
     // spec[impl session.commands.durable+2]
-    pub fn landing_with_readers(
+    pub fn landing_with_readers<'a>(
         &self,
         id: &str,
+        wrapper_for: impl Fn(&str) -> Option<&'a str>,
     ) -> Result<Option<(LandingRow, LandingReaders)>, String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(row) = landing_rows(&guard.conn, "WHERE id = ?1", &[id.into()])?.pop() else {
@@ -404,12 +406,13 @@ impl VaporStore {
             .sessions
             .iter()
             .filter(|s| !s.muted)
-            .map(|s| {
-                Self::recipient(
+            .filter_map(|s| {
+                let wrapper = wrapper_for(&s.session)?;
+                Some(Self::recipient(
                     &mut guard.landing_lookups,
                     &s.session,
-                    s.wrapper_session.as_deref(),
-                )
+                    Some(wrapper),
+                ))
             })
             .collect();
         Ok(Some((row, readers)))
@@ -773,7 +776,7 @@ impl VaporStore {
                 // fallback moves from the waiter list to the inbox.
                 if !notice.readers.iter().any(|r| {
                     r.current_record() == Some(put.session)
-                        && r.wrapper.as_deref().is_none_or(|w| w == put.wrapper_session)
+                        && r.wrapper.as_deref() == Some(put.wrapper_session)
                 })
                     || conn.query_cached(
                         "SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND session = ?2 AND muted = 0",

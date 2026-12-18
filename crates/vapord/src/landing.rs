@@ -1074,16 +1074,21 @@ impl LandingNotes {
         &self,
         id: &str,
         record_id: &str,
+        readers: &[Arc<LandingRecipient>],
         now: u64,
     ) -> Option<Arc<LandingRecipient>> {
+        let recipient = readers
+            .iter()
+            .find(|reader| reader.current_record() == Some(record_id))
+            .cloned()?;
         self.waiters()
             .get(id)?
             .leases
             .values()
             .filter(|lease| lease.expires_at > now)
             .filter_map(|lease| lease.recipient.as_ref())
-            .find(|reader| reader.current_record() == Some(record_id))
-            .cloned()
+            .any(|reader| Arc::ptr_eq(reader, &recipient))
+            .then_some(recipient)
     }
 
     fn issue_waiter(&self, landing_id: &str, waiter_id: &str, lease: WaiterLease) {
@@ -3307,7 +3312,7 @@ impl DaemonState {
         let (row, readers) = if pending_notifies.is_empty() {
             (db.landing(id)?.unwrap_or(row), Vec::new())
         } else {
-            let Some(snapshot) = db.landing_with_readers(id)? else {
+            let Some(snapshot) = self.landing_with_readers(db, id)? else {
                 return Ok(());
             };
             snapshot
@@ -3329,8 +3334,7 @@ impl DaemonState {
         let at = now.saturating_add(started.elapsed().as_secs());
         let hold_for = self
             .landing_message_target(&row)
-            .and_then(|rec| notes.active_recipient(id, rec, at))
-            .filter(|rec| readers.iter().any(|r| Arc::ptr_eq(r, rec)));
+            .and_then(|rec| notes.active_recipient(id, rec, &readers, at));
         let mut to_stage = Vec::new();
         let mut undelivered = false;
         if let Some(rec) = hold_for {
@@ -4709,6 +4713,66 @@ mod tests {
 
     // spec[verify session.commands.durable+2]
     #[tokio::test]
+    async fn a_recovered_wrapper_receives_only_notices_published_after_recovery() {
+        use vapor_proto::{AccountId, AttachTaskRequest, SessionId};
+        let h = WaitHarness::new().await;
+        let db = h.state.landing_store().unwrap();
+        let (record, _) = h.adopt_session("original").await;
+        let watch = h.state.register_landing(wait_for_original()).await.unwrap();
+        let writer = crate::tokens::Writer::Session {
+            session: "original".into(),
+        };
+        h.state
+            .register_waiting_landing(&writer, wait_for_original())
+            .await
+            .unwrap();
+        let (published, readers) = h
+            .state
+            .landing_with_readers(&db, &watch.landing.id)
+            .unwrap()
+            .unwrap();
+        h.state
+            .attach_task(
+                &record,
+                AttachTaskRequest {
+                    pid: std::process::id(),
+                    host_id: Some(h.state.host_id().clone()),
+                    session_id: SessionId("recovered".into()),
+                    account_id: AccountId("codex:work".into()),
+                    rex_block: None,
+                    native_session_id: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            h.state.landing_message_target(&published),
+            Some(record.as_str())
+        );
+        assert!(
+            !h.state
+                .message_landing(
+                    &published,
+                    "landing/prior/failed/one",
+                    "An older failure.",
+                    &readers
+                )
+                .unwrap()
+        );
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+        h.state
+            .landing_tick(DaemonState::now_secs() + 5)
+            .await
+            .unwrap();
+        let inbox = db.inbox(&record).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].wrapper_session, "recovered");
+        assert!(inbox[0].text.contains("Required"));
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
     async fn a_reset_waiter_leaves_the_held_notice_for_another_reader() {
         for (rejoin, reset_first) in [(false, false), (true, false), (true, true)] {
             let h = WaitHarness::new().await;
@@ -4820,7 +4884,11 @@ mod tests {
         };
         register(&first, "first", 10);
         register(&last, "last", 20);
-        let (published, readers) = db.landing_with_readers("l-reset").unwrap().unwrap();
+        let (published, readers) = h
+            .state
+            .landing_with_readers(&db, "l-reset")
+            .unwrap()
+            .unwrap();
         let notify = |row: &LandingRow, key, eligible: &[Arc<LandingRecipient>]| {
             h.state
                 .message_landing(row, key, "A check failed.", eligible)
@@ -4838,7 +4906,11 @@ mod tests {
         let key = "landing/l-reset/failed/two";
         assert!(!notify(&published, key, &readers));
         register(&last, "last", 50);
-        let (fresh, newer) = db.landing_with_readers("l-reset").unwrap().unwrap();
+        let (fresh, newer) = h
+            .state
+            .landing_with_readers(&db, "l-reset")
+            .unwrap()
+            .unwrap();
         assert!(!notify(&published, key, &readers));
         assert!(notify(&fresh, key, &newer));
         assert!(notify(&fresh, key, &newer));
