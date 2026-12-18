@@ -410,8 +410,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "feat/presence: guide.md gains one vapor presence bullet in Reach the person; the vapor ask lines and the private Mission reply paragraph are unchanged; docs/missions.md and docs/notifications.md unchanged.",
-    "fingerprint": "bed41f52c26ed9d9ef817e6737872389fd76d35fdf29ff676c179e4b5da11070"
+    "evidence": "feat/presence #681: guide.md adds the vapor presence bullet (exit 2 at timeout, exit 3 when the host cannot tell) in Reach the person; the vapor ask lines and private Mission reply text are unchanged.",
+    "fingerprint": "498698f62178792aabd8a24c210ff5a82ac908e329e59d002ac6021b6c730cfa"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Measured the Apple silicon and Linux ARM64 musl runtime images in run 50390326223 at 89793ae4. Compared budgets.json, the guide, the archive script, and both release test modes. Ran cargo test -p vapor --test release_limits. On all four targets, hard-linked command names, a separate plugin host, and Trail passed exactly at all three limits. Adding one byte to any one of the runtime, combined native executables, or Trail failed independently. Retained the historical release measurements.",
-    "fingerprint": "4fa1b69c88b01da4b4c251e963c75c3065a01e26c3daccb03e74689e3b756ba9"
+    "evidence": "feat/presence #681: CI run 50406398223 x86_64-unknown-linux-musl archive measured 32,534,912 installed bytes, 29,056 over 31.0 MiB; budgets.json raises that target's executablesMiB to 31.25 with the measurement in its note, and docs/mission-delivery.md's table matches (release_limits.rs passes); other targets and scripts/runtime-sizes.py unchanged.",
+    "fingerprint": "7b0b960b836c66e1234ace27e79752be57c476b4acbc9a9dd137610c55bab81d"
   },
   "release.shares": {
     "assessment": "supported",
