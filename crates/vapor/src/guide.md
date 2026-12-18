@@ -125,6 +125,8 @@ The person controls automatic saving on the host. Saving starts off. In the term
 
 ## Meeting notes
 
+On a local Mac, open Notes in the terminal and press **n** for Meeting. Press **F3** and confirm to transcribe for up to four hours. **F3** or **Esc** finishes the recording and keeps confirmed words for review. After an interruption, **F3** opens a fresh confirmation. For a two-minute segment, use **F2**. Press **Ctrl-S** to save. The session reply stays separate.
+
 A Notes tab points to a private transcript or personal note. Its presence grants no reading permission to an agent. The person can save a completed meeting from the composer or use `vapor notes save --json-stdin` locally. Include the session `subject`, a lowercase UUID as `id`, a `title`, `transcript` and `source` (`menu`, `mac`, `ios` or `terminal`). Optional `started_at` is in Unix seconds and `duration_secs` measures the recording. Retry a lost save with the same ID and contents. To write a personal note press **w** in Notes. The local save command accepts `body` in place of `transcript` for this kind of note. Omit recording times.
 
 On the local personal client, `vapor notes list --json-stdin` accepts the session `subject`. To find a meeting after removing its session, run `vapor notes library --json-stdin` with the local `host_id`. Both lists accept an optional `offset` and return up to 100 notes per page without transcript text. Use the original `subject` and note `id` from that list with `vapor notes read --json-stdin` or `vapor notes forget --json-stdin`. Closing the tab leaves the note in place. Removing a session leaves its notes in the library. Saving a new note or pinning a tab requires a session.

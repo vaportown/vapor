@@ -36,6 +36,8 @@ struct Candidate {
 pub enum Reconcile {
     Import,
     Enrolled,
+    /// Compare enrolled Codex seats without querying other providers.
+    CodexSeats,
 }
 
 pub struct AppliedImport {
@@ -69,11 +71,15 @@ impl EnrollmentScan {
     }
 
     pub fn discover(self, home: &std::path::Path) -> LocalAccountInventory {
+        self.discover_for(home, Reconcile::Import)
+    }
+
+    pub fn discover_for(self, home: &std::path::Path, scope: Reconcile) -> LocalAccountInventory {
         let loaded_host = self
             .host_id
             .or_else(|| crate::host_identity::load_host_id(home));
         let mut inventory =
-            discover_local_inventory_for_host(home, &self.accounts, loaded_host.as_ref());
+            discover_local_inventory_for_host(home, &self.accounts, loaded_host.as_ref(), scope);
         inventory.enrollment_revisions = Some(self.revisions);
         inventory
     }
@@ -254,7 +260,7 @@ pub fn discover_local_inventory(
     existing: &[AccountRecord],
 ) -> LocalAccountInventory {
     let loaded_host = crate::host_identity::load_host_id(home);
-    discover_local_inventory_for_host(home, existing, loaded_host.as_ref())
+    discover_local_inventory_for_host(home, existing, loaded_host.as_ref(), Reconcile::Import)
 }
 
 // spec[impl harness.identity.not-fungible]
@@ -262,6 +268,7 @@ fn discover_local_inventory_for_host(
     home: &Path,
     existing: &[AccountRecord],
     host_id: Option<&HostId>,
+    scope: Reconcile,
 ) -> LocalAccountInventory {
     let mut out = LocalAccountInventory {
         home_host: host_id.cloned(),
@@ -269,6 +276,9 @@ fn discover_local_inventory_for_host(
     };
     let hostname = crate::host_identity::local_hostname();
     let mut accounts = crate::import::discover_local_accounts(home);
+    if matches!(scope, Reconcile::CodexSeats) {
+        accounts.retain(|row| row.provider == ProviderKind::Codex);
+    }
     include_enrolled_local_codex(&mut accounts, existing, host_id, &hostname);
     let bin = std::env::var("VAPOR_CODEX_BIN")
         .ok()
@@ -496,6 +506,9 @@ impl LocalAccountInventory {
         };
         self.candidates.retain(|candidate| {
             let record = &candidate.record;
+            if matches!(scope, Reconcile::CodexSeats) && record.provider != ProviderKind::Codex {
+                return false;
+            }
             let known = existing(ledger, record).and_then(|id| ledger.get_account(&id));
             let stale = record.provider == ProviderKind::Codex && {
                 let original = enrollment(&self.native_baseline, record);

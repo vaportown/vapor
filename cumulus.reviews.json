@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "I compared the 0.7.63 passages with the workspace version and crates tree d5065efc305b. FailureReader::watch_first_writer looks for the Codex log while a spinner is present. PendingHandoff::verify checks a late answer without a second submission. The Health and continuity tests covered a cleared draft, a late confirmation counted once, unanswered panels, missing text, and the 15 ms WriteKind::SessionOpen retry. I checked retry counts, attribution, elapsed time, and build comparisons. The 67- and 128-column replays used the same wrapper code at 939f1443.",
-    "fingerprint": "a9df69edb77316e01c3e33eb8839c9d6ed6b8fa4bbe3007d123d669ce4967541"
+    "evidence": "Compared swap/prompt.rs, swap/health.rs, limit_input.rs, terminal_replies.rs, and the Codex screen on 3866611b with the changes. The 196 PTY cases included a cleared editor without work and handoff redraws. Health, review, and recovery tests covered unanswered panels, retried decisions, and delayed receipts, kept unconfirmed work out of the rate, and required both clocks for the comparison.",
+    "fingerprint": "810e0451a9457581f958656acae57144535fa9698c34f2823a00a456dca6c743"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -212,8 +212,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On tree d645db13244c, test-mission-lifecycle.py ran digest and automatic against a staged host with Trail 0.6.12. The Sonnet fixture produced two chapters. Pre-consent turns stayed out. Repeated settings, delayed sign-in, duplicate delivery, interruption and oversized input recovered without a second call. Withdrawal suppressed publication and settled the outstanding usage.",
-    "fingerprint": "68385cab16bca624551505c79bfb001a6cf3b9860dc52a498bc5ec23c9eaa74f"
+    "evidence": "On tree e3e20680, ran test-mission-lifecycle.py for digest and automatic against an isolated 0.7.64 build and Trail 0.6.12. The synthetic Sonnet fixture excluded pre-consent turns, kept observation separate, deduplicated events and settings, recovered interrupted and oversized turns, and settled usage after withdrawal. Both binding checks omitted timeline fields.",
+    "fingerprint": "73d513a3222bdd49baf48993ce99ce9875584c12298ce5a3aeab6528ba3533e4"
   },
   "history.import": {
     "assessment": "supported",
@@ -223,9 +223,15 @@
   },
   "history.original": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "With Trail 0.6.12, the chapter reader replay checked the six selection fields, person-only access, ordered turns, media and revision checks, scope changes, withdrawal and stale completions. No real session content was used.",
-    "fingerprint": "ca17bdfdba8987fb08fc4d9ee9beb58eb9e560f343cc1b0cb3ed74f926392ced"
+    "date": "2026-12-18",
+    "evidence": "Tree e3e20680 passed test-chapter-reader.py with Trail 0.6.12 and two synthetic providers. The wrapper received a refusal. The local reader matched the original, scrubbed reply and three attachment types, rejected changed revisions, and rejected an earlier conversation's original after a switch. Forgetting the active source withdrew the reply and attachments.",
+    "fingerprint": "eb1933f7ef37babb216415ba8d9fdd7bf89e3a3b162602e132690dfd2c3d9490"
+  },
+  "history.timeline": {
+    "assessment": "supported",
+    "date": "2026-12-18",
+    "evidence": "On tree e3e20680, the packaged chapter replay switched Claude to Codex and back, rejected another wrapper and stale Trail IDs, and removed a forgotten conversation. A separate PTY reached a simulated Claude limit and switched harnesses under the same wrapper. The earlier expansion returned turn one from the first native ID. The headless find-session replay showed the earlier provider at 32 columns and closed on withdrawal. A retry test delayed the first earlier read, verified the same source and chapter on retry and rejected the late reply.",
+    "fingerprint": "6710f730fbbede6b4fb027621ef0291e2d86689d1790c3428df6a245f0c0de34"
   },
   "install.directory": {
     "assessment": "supported",
@@ -379,9 +385,9 @@
   },
   "mission.idle": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Traced the empty prompt and pending receipt through the status tracker on the combined branch. The first launch time survives a switch. A saved bundle alone permits the idle warning. An unresolved delivery, an active job, a permission panel or a queued question stops the idle clock. The supplied-clock tests checked the two-hour pass, five continuous idle minutes, a checkpoint after 30 idle minutes and withdrawal after a reset. The terminal tests cover the switch from Antigravity through a question and draft in Codex.",
-    "fingerprint": "d2488618d3f5106dfdeefb253780fffd5aba491879e2eb0b262aac388b6a2f34"
+    "date": "2026-12-18",
+    "evidence": "On 3866611b with the Codex screen changes, traced the two Mission idle thresholds in autopilot.rs. The clock tests covered checkpoint timing, work, waits, and approvals. The Antigravity to Codex Mission PTY kept questions and drafts open and exited on confirmation with an empty editor.",
+    "fingerprint": "a82999d9aeed60fb959fc3bfc11d21e931c6512aab3bc2a59e1dc34c9fdf212c"
   },
   "mission.keep": {
     "assessment": "supported",
@@ -463,9 +469,9 @@
   },
   "notes.private": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "The isolated 0.7.57 CLI and daemon with checksum-pinned Trail 0.6.12 passed the full Mission lifecycle and test-panel-readers. The 7,300-second synthetic meeting survived the exact retry. The library omitted transcript text. The meeting tab kept the note ID. Wrong host and subject failed, deletion returned 404 on read, and the wrapped caller was refused all five Notes commands. The terminal reader still anchors the selected note to the current host and session.",
-    "fingerprint": "28b918630665f0c795c693727ffb58867d88c19fbd98683f518ce854af1e7185"
+    "date": "2026-12-18",
+    "evidence": "The 0.7.66 host replayed a 7,300-second synthetic transcript and an exact 1 MiB save. The private reader rejected a different host and session, recovered the note after removing only its synthetic session, and confirmed removal. A PTY using the terminal library, a test transport and a synthetic helper required visible confirmation, refused an older helper, dropped a preview on disconnect, required fresh consent to resume, and saved exactly the confirmed lines. The shared tab omitted the title and transcript. Replaying the same save returned one note. The session caller test denied every Notes route.",
+    "fingerprint": "426e49fe66a7151107ccc1ca46dffd9ce2da893d94958bed2d2cf50205355ac7"
   },
   "notification.permission": {
     "assessment": "supported",
@@ -493,9 +499,9 @@
   },
   "pool.ranking": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Source at 9a593e89 with the complete plugin timeout declaration at state.rs line 109. The 2,000 ms edit still breaks this claim and the neighboring timeout does not. A disposable Rust fixture linked against vapor-core checked both input orders and strategies at 35%, 89%, 89.99%, and 90%, healthy and degraded choices, reset times, active sessions, missing readings, and all five README launch cases. The ledger rejected held, unknown, foreign, and capped suggestions. Traced the 1,000 ms shared wait through state.rs and plugins.rs.",
-    "fingerprint": "e9f07a2c558030a70addec34d2e42b7cbda7c3e79c4b32205c3b9aaa44a332fe"
+    "date": "2026-12-18",
+    "evidence": "Compared acquire_from and rotation_probe.rs on ac63bd3d with health.rs, ranking.rs, lease.rs, and slot_switch.rs. In both orders the default chose the started Claude harness at 35% and 89%, the reserve at 90% and 91%, and spread chose the reserve throughout. Missing readings remained eligible. Held and other-provider preferences could not override eligibility or provider order. The selection hook and 340 core tests passed. Six rotation tests and the Codex upgrade fixture confirmed the bounded wait preserves fallback, skips replaced profiles, and leaves Claude untouched during a Codex comparison.",
+    "fingerprint": "e47c306ed1d2773e46f887789b33aa0afdb51c2b5103b9567542d48d80104595"
   },
   "pro.monthly": {
     "assessment": "supported",
@@ -524,8 +530,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "PR 638 CI run 50216325338 reported GNU, x86-64 musl and ARM64 musl runtimes of 22,824,056, 24,118,336 and 19,431,768 bytes. The sync and release_limits tests passed. Matched all four rows and the Trail limit to budgets.json. Checked both archive modes and 16 boundary cases with hard-linked commands, a distinct plugin host and a separate Trail file. Each exact limit passed and each one-byte excess failed.",
-    "fingerprint": "fc6e75d1dc62d1342b291eb239f1fb5d883fc705b8c27ccc8978b2cfab1aca82"
+    "evidence": "PR 642 CI run 50229452509 measured 29,623,168 bytes in the GNU package and 28.306358 MiB installed. The sync and release_limits tests passed. Checked both archive modes, all four target rows and the separate Trail limit. Verified hard-linked commands with a distinct plugin host at all 16 exact and one-byte-over boundaries.",
+    "fingerprint": "800606a7530048400eb121d8946feacf5fa14278b575e808ec7c6bf8e6e2775a"
   },
   "release.shares": {
     "assessment": "supported",
@@ -577,9 +583,9 @@
   },
   "rotation.order": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Traced admission and CheckOriginalBeforeStop in 50e28a1f. Both checks require a visible idle frame for a log-based refusal. The terminal regression reproduced a switch during a blank redraw before the guard. With the guard the original kept its question. The progress test cancelled admission, an unfamiliar visible layout admitted the switch, and the rotation properties passed.",
-    "fingerprint": "1fc29fb0a057767d3343846c1dfdfc6f31e107b72462d7543c24ab0be137ac44"
+    "date": "2026-12-18",
+    "evidence": "On 3866611b with the handoff changes, traced admission and the last original progress check in swap.rs and interrupted.rs. The original progress PTY cancelled the replacement, and the arbitrary rotation sequence and stale stop tests preserved queued prompts. Late command exits skip only the matching failed turn.",
+    "fingerprint": "4780891af8161ca0d6878347fac0476cf6a7065f5740290e1b9054e77f8611ec"
   },
   "rotation.pane": {
     "assessment": "supported",

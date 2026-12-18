@@ -121,6 +121,7 @@ use vapor_proto::{
     SyncChange, SyncOp, TaskRecord,
 };
 
+mod chapter_segments;
 mod history;
 pub use history::ChapterBinding;
 pub use history::{HistoryCursor, HistoryPage};

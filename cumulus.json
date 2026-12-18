@@ -87,7 +87,9 @@
         {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "struct ReviewWindow {", "end": "/// Keep the current request separate from earlier public history. A"}},
         {"path": "crates/vapor-os/src/private_file.rs", "range": {"start": "pub fn open_regular(path: &Path) -> io::Result<File> {", "end": "/// Opens a regular file below a configured directory, refusing links in every"}},
         {"path": "crates/vapor-providers/src/stage.rs", "range": {"start": "pub struct TranscriptRevision {", "end": "/// Captures an inode + byte-length watermark for a regular file."}},
-        {"path": "crates/vapor/src/swap/limit_input.rs", "range": {"start": "impl LivePty {", "end": "Ok(false)"}},
+        {"path": "crates/vapor-vt/src/terminal_replies.rs"},
+        {"path": "crates/vapor/src/swap/limit_input.rs", "range": {"start": "impl LivePty {", "end": "|| self.handoff_frame() != before"}},
+        {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "pub fn codex_logo_frame(screen: &crate::VtScreen) -> Option<Vec<String>> {", "end": "/// The editor holds a draft and no turn is in progress."}},
         {"path": "crates/vapor-providers/src/completed_turn/antigravity.rs"},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "pub(crate) fn record_ms(timestamp: &Value) -> Option<u64> {", "end": "Some(start..start.checked_add(width)?)"}},
         {"path": "crates/vapor-providers/src/completed_turn.rs", "range": {"start": "impl TurnTail {", "end": "mod tests {"}},
@@ -105,7 +107,7 @@
         {"path": "crates/vapor/src/followup.rs", "range": {"start": "pub(crate) fn client_replaced(&mut self, client_started_ms: u64, selection_generation: u64) {", "end": "pub(crate) fn expect_recap(&mut self, prompt: String, source: Option<CompletedTurn>) {"}},
         {"path": "crates/vapor/src/followup.rs", "range": {"start": "let evidence = turn.evidence();", "end": "self.review_evidence = Some(evidence);"}},
         {"path": "crates/vapor-providers/src/completed_turn.rs", "range": {"start": "pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {", "end": "pub struct TurnTail {"}},
-        {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "fn weekly_meter(line: &str) -> bool {", "end": "const DIALOG_HEADINGS: [&str; 9] = ["}},
+        {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "fn quota_meter(line: &str) -> bool {", "end": "const DIALOG_HEADINGS: [&str; 9] = ["}},
         {"path": "crates/vapor-vt/src/dialog.rs", "range": {"start": "fn numbered_question(rows: &[String]) -> bool {", "end": "#[cfg(test)]"}},
         {"path": "crates/vapor-providers/src/judge.rs", "line": "attempt();"},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> bool {", "end": "/// What a replacement recorded after a handoff. A log header or a"}},
@@ -474,9 +476,26 @@
         },
         {
           "path": "crates/vapor-tui/src/app/panel/reader.rs"
+        },
+        {
+          "path": "crates/vapor-tui/src/app/panel/reader/microphone.rs"
+        },
+        {
+          "path": "crates/vapor-tui/src/dictation.rs"
+        },
+        {
+          "path": "crates/vapor-tui/src/dictation/meeting.rs"
         }
       ],
       "targets": [
+        {
+          "path": "docs/voice.md",
+          "quote": "Only confirmed words enter the transcript."
+        },
+        {
+          "path": "crates/vapor/src/guide.md",
+          "quote": "Press **F3** and confirm to transcribe for up to four hours."
+        },
         {
           "path": "crates/vapor/src/guide.md",
           "quote": "A Notes tab points to a private transcript or personal note."
@@ -486,7 +505,7 @@
           "quote": "On the local personal client, `vapor notes list"
         }
       ],
-      "review": "Replay a long synthetic meeting, retry the save, try the wrong subject and an agent caller. Inspect the tab and metadata-only list, then remove the note."
+      "review": "Replay a long synthetic meeting. Check consent, preview loss, retry and a late line. Retry the save, try the wrong subject and an agent caller. Inspect the tab and metadata-only list, then remove the note."
     },
     "panel.tabs": {
       "maxAgeDays": 120,
@@ -503,6 +522,31 @@
         {"path": "crates/vapor/src/guide.md", "quote": "Run `vapor panel context` inside a session"}
       ],
       "review": "Check panel tests for restart, stale revision, session isolation and duplicate delivery. Verify the local client sends its session identity and changes cannot supply URLs as content targets."
+    },
+    "history.timeline": {
+      "dependsOn": ["trail.bundle"],
+      "maxAgeDays": 120,
+      "statement": "A local reader can request verified prior chapters for a switched wrapper. Each conversation keeps its own turn numbers. Original replies remain bound to the active source.",
+      "sources": [
+        {"path": "crates/vapor-proto/src/chapters.rs", "range": {"start": "pub fn visit_scope(task: &crate::TaskRecord) -> impl Serialize + '_ {", "end": "pub const MAX_EARLIER_BYTES: usize = 256 * 1024;"}},
+        {"path": "crates/vapor-proto/src/chapters.rs", "range": {"start": "pub struct ChapterQuery {", "end": "mod compact_tests {"}},
+        {"path": "crates/vapor-proto/fixtures/session-timeline-v1.json"},
+        {"path": "crates/vapor-store/src/chapter_segments.rs"},
+        {"path": "crates/vapord/src/chapter_timeline.rs"},
+        {"path": "crates/vapord/src/chapter_history.rs", "contains": "timeline::read(&state, &query, &selected, dir).await"},
+        {"path": "crates/vapord/src/prompt_history.rs", "range": {"start": "pub(crate) async fn registration(", "end": "fn refusal("}},
+        {"path": "crates/vapord/src/http.rs", "line": "crate::prompt_history::registration(&state, &task, peer).await;"},
+        {"path": "crates/vapord/src/http.rs", "line": "crate::prompt_history::registration(&state, task, peer).await;"},
+        {"path": "crates/vapord/src/events_v2.rs", "line": "vapor_proto::chapters::TIMELINE_FEATURE,"},
+        {"path": "crates/vapor/src/summary_panel.rs", "contains": "if !meta.has_feature(chapters::TIMELINE_FEATURE)"},
+        {"path": "crates/vapor-tui/src/app/chapters/timeline.rs"},
+        {"path": "crates/vapor-tui/src/app/chapters.rs", "contains": "if prior.is_none()"},
+        {"path": "crates/vapor-tui/src/app/chapters.rs", "contains": "Key::Left if open.index > 0 => open.index -= 1,"}
+      ],
+      "targets": [
+        {"path": "docs/prompt-history.md", "quote": "| `history-session-timeline-v1`", "context": "line"}
+      ],
+      "review": "Use two synthetic providers and separate wrapper and reader processes. Switch twice, reject a changed binding, remove the earlier source and replay the narrow and wide terminal reader."
     },
     "history.original": {
       "dependsOn": ["trail.bundle"],
@@ -810,7 +854,8 @@
         {"path": "crates/vapor/src/swap/delivery.rs", "line": "if let Some(mut check) = self.check.take() {"},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "tracker.observe_mission_idle(", "end": "if let Some(event) = tracker.poll("}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "let at_empty_prompt = view.at_empty_prompt", "end": ".send_turn(b\"\\x04\", &router, input_at_detection)"}},
-        {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "fn wrapped_model_footer(below: &[String], index: usize, model_at: Option<usize>) -> bool {", "end": "struct Editor {"}}
+        {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "fn wrapped_model_footer(below: &[String], index: usize, model_at: Option<usize>) -> bool {", "end": "struct Editor {"}},
+        {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "fn working_marker(line: &str) -> bool {", "end": ".is_some_and(|line| working_marker(line))"}}
       ],
       "targets": [],
       "maxAgeDays": 180
@@ -2093,6 +2138,7 @@
         {"path": "crates/vapor-core/src/health.rs", "range": {"start": "pub struct HealthAwareRankKey {", "end": "keyed.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));"}},
         {"path": "crates/vapord/src/slot_switch.rs", "range": {"start": "pub(crate) fn drain_strategy_from_env() -> DrainStrategy {", "end": "drain_strategy_from_env()"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "pub async fn acquire_lease(&self, req: AcquireLeaseRequest) -> io::Result<Option<Lease>> {", "end": "horizon.pressure,"}},
+        {"path": "crates/vapord/src/state/rotation_probe.rs", "range": {"start": "impl DaemonState {", "end": "#[cfg(test)]"}},
         {"path": "crates/vapord/src/state.rs", "line": "const SELECT_ACCOUNT_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);"},
         {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "let effective_policy = RoutingPolicy {", "end": "let token = LeaseToken(self.next_token);"}},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());", "end": "let mut native_resume = false;"}},
@@ -2317,7 +2363,7 @@
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 22.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 28.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 28.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 23.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 30.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 18.75},

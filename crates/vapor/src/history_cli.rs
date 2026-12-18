@@ -166,6 +166,12 @@ pub(crate) async fn read(
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     let usage = "usage: vapor history auto-summaries (status|off|on --source claude|all --daily-fuel N --turn-fuel N) | (prompts|chapters|session-summaries|turn|attachment) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if args.as_slice() == ["chapters", "--help"] {
+        println!(
+            "vapor history chapters --query-stdin\n\nRead the selected session on this computer. Send one JSON object with host_id, task_id and session_id.\n\nTo include earlier chapters after a switch, set timeline to the current trail_session_id. The host must offer history-session-timeline-v1.\n\nTo read a chapter's turns, set expand to its first turn number. For an earlier chapter, also set earlier to the trail_session_id that came with that chapter. Each conversation numbers its turns from one."
+        );
+        return Ok(0);
+    }
     if args.as_slice() == ["import", "--help"] {
         println!("{IMPORT_HELP}");
         return Ok(0);

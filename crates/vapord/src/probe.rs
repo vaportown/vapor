@@ -14,7 +14,7 @@
 //!   back to `<home_dir>/.config/vapor/usage.json` if the native probe fails.
 
 use crate::trail::Identity;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -139,7 +139,13 @@ pub async fn probe_local_usage_with_bins(
     codex_bin: &str,
 ) -> Vec<AccountRecord> {
     probe_observations(
-        accounts, home_dir, now_secs, agy_bin, claude_bin, codex_bin, false,
+        accounts,
+        home_dir,
+        now_secs,
+        agy_bin,
+        claude_bin,
+        codex_bin,
+        ProbeScope::default(),
     )
     .await
     .0
@@ -152,6 +158,14 @@ pub async fn probe_local_usage_with_bins(
 /// when its sign-in expires, or `None` when it is signed out or does not say.
 pub(crate) type LoginReadings = Vec<(vapor_proto::AccountId, Option<u64>)>;
 
+#[derive(Default)]
+pub(crate) struct ProbeScope<'a> {
+    pub collect_identity: bool,
+    /// Limit native calls without changing which profiles share a login
+    /// or how many Antigravity slots are enrolled.
+    pub rotation: Option<&'a BTreeSet<vapor_proto::AccountId>>,
+}
+
 /// Only native evidence can link a reading to a billing identity. The legacy capacity
 /// file remains useful to the pool but cannot bind Trail meters to a signed-in seat.
 pub(crate) async fn probe_observations(
@@ -161,17 +175,28 @@ pub(crate) async fn probe_observations(
     agy_bin: &str,
     claude_bin: &str,
     codex_bin: &str,
-    collect_identity: bool,
+    scope: ProbeScope<'_>,
 ) -> (Vec<(AccountRecord, Option<Identity>, bool)>, LoginReadings) {
     if accounts.is_empty() {
         return (Vec::new(), Vec::new());
     }
     let logins: Arc<Mutex<LoginReadings>> = Arc::default();
-    let capacity = Arc::new(load_vapor_usage_json(home_dir));
+    let ProbeScope {
+        collect_identity,
+        rotation,
+    } = scope;
+    let full = rotation.is_none();
+    let capacity = Arc::new(if full {
+        load_vapor_usage_json(home_dir)
+    } else {
+        None
+    });
     let mut jobs = JoinSet::new();
     let agy_owner = antigravity_meter_owner(accounts.iter());
     for (idx, account) in accounts.iter().cloned().enumerate() {
-        if vapor_providers::onboarding::is_retired_managed_codex(&account) {
+        if rotation.is_some_and(|ids| !ids.contains(&account.id))
+            || vapor_providers::onboarding::is_retired_managed_codex(&account)
+        {
             continue;
         }
         let fallback = Arc::clone(&capacity);
@@ -329,7 +354,7 @@ pub(crate) async fn probe_observations(
                 account.usage = None;
                 return readiness_changed.then_some((idx, account, None, false));
             };
-            if account.provider == ProviderKind::Claude {
+            if full && account.provider == ProviderKind::Claude {
                 usage.earned_reset_available = verify_claude_reset_offer(
                     &account,
                     &usage,

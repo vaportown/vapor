@@ -16,6 +16,8 @@ mod generated_summary;
 mod kept_mission;
 #[path = "documents/keyboard.rs"]
 mod keyboard;
+#[path = "documents/meeting_transcript.rs"]
+mod meeting_transcript;
 #[path = "documents/mission_edit.rs"]
 mod mission_edit;
 #[path = "documents/mission_overview.rs"]
@@ -2902,6 +2904,220 @@ fn find_session_then_recover_chapters() {
     assert!(state.pending_chapters().is_none());
 }
 
+// spec[verify session.timeline.one-across-harnesses]
+#[test]
+fn retrying_a_slow_earlier_chapter_cannot_open_the_current_conversation_instead() {
+    let (mut state, _) = chapter_session();
+    let (page, expanded) = switched_chapters();
+    let opening = start_chapters(&mut state);
+    assert!(state.finish_chapters(&opening, Some(page.clone())));
+    state.handle_key(KeyCode::Left);
+    state.handle_key(KeyCode::Left);
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::ReadChapters)
+    );
+    let initial = state.pending_chapters().unwrap().clone();
+    let denied = serde_json::json!({"state":"unavailable","reason":"reader_busy"});
+    assert!(state.finish_chapters(&initial, Some(denied)));
+    let missing = checkpoint(&state, 32, "switch-retry.svg");
+    assert!(
+        missing.contains("Chapters unavailable.") && !missing.contains("missing lines"),
+        "{missing}"
+    );
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::ReadChapters)
+    );
+    let retry = state.pending_chapters().unwrap().clone();
+    assert!(!std::sync::Arc::ptr_eq(&retry, &initial));
+    assert_eq!(retry.earlier, initial.earlier);
+    assert_eq!(retry.expand, initial.expand);
+    assert_eq!(retry.timeline, initial.timeline);
+    assert!(!state.finish_chapters(&initial, Some(page)));
+    assert!(state.finish_chapters(&retry, Some(expanded)));
+    let restored = checkpoint(&state, 32, "switch-restored.svg");
+    assert!(
+        restored.contains("Earlier · Claude Code") && !restored.contains("The columns fit."),
+        "{restored}"
+    );
+}
+
+#[test]
+fn a_withdrawn_earlier_chapter_retries_the_overview_without_the_expired_source() {
+    for denial in [
+        serde_json::json!({"state":"unavailable","reason":"scope_changed"}),
+        serde_json::json!({"state":"unavailable","reason":"withheld"}),
+        serde_json::json!({"state":"unavailable","reason":"source_unavailable"}),
+        serde_json::json!({"state":"withheld","reason":"reader_busy"}),
+        chapter_response(),
+    ] {
+        let (mut state, _) = chapter_session();
+        let (page, expanded) = switched_chapters();
+        let opening = start_chapters(&mut state);
+        assert!(state.finish_chapters(&opening, Some(page)));
+        state.handle_key(KeyCode::Left);
+        state.handle_key(KeyCode::Left);
+        assert_eq!(
+            state.handle_key(KeyCode::Enter),
+            Some(TuiAction::ReadChapters)
+        );
+        let expired = state.pending_chapters().unwrap().clone();
+        assert!(expired.earlier.is_some() && expired.expand.is_some());
+        assert!(state.finish_chapters(&expired, Some(denial.clone())));
+        let hidden = chapter_frame(&state);
+        assert!(
+            hidden.contains("Chapters unavailable.")
+                && !hidden.contains("Earlier")
+                && !hidden.contains("Two columns"),
+            "{hidden}"
+        );
+        assert!(state.native_chapter_query().is_none());
+        assert_eq!(
+            state.handle_key(KeyCode::Enter),
+            Some(TuiAction::ReadChapters)
+        );
+        let fresh = state.pending_chapters().unwrap().clone();
+        assert_eq!(fresh.timeline, opening.timeline);
+        assert_eq!((fresh.earlier.as_deref(), fresh.expand), (None, None));
+        assert!(!state.finish_chapters(&expired, Some(expanded)));
+        assert!(state.finish_chapters(&fresh, Some(chapter_response())));
+        let view = if denial["reason"] == "scope_changed" {
+            checkpoint(&state, 32, "switch-current.svg")
+        } else {
+            chapter_frame(&state)
+        };
+        assert!(
+            view.contains("Chapter 2 of 2")
+                && view.contains("Two columns")
+                && !view.contains("Earlier")
+                && !view.contains("missing lines"),
+            "{view}"
+        );
+    }
+}
+
+fn switched_chapters() -> (serde_json::Value, serde_json::Value) {
+    let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../vapor-proto/fixtures/session-timeline-v1.json"
+    ))
+    .unwrap();
+    let mut page = chapter_response();
+    page["earlier"] = fixture["reply"]["earlier"].take();
+    let mut expanded = page.clone();
+    expanded["earlier"] = fixture["expanded"]["earlier"].take();
+    (page, expanded)
+}
+
+// spec[verify session.timeline.one-across-harnesses]
+#[test]
+fn find_session_then_read_a_verified_switch() {
+    let (mut state, read) = chapter_session();
+    let (page, expanded) = switched_chapters();
+    let request = start_chapters(&mut state);
+    assert_eq!(
+        request.timeline.as_deref(),
+        page["trail_session_id"].as_str()
+    );
+    assert!(request.earlier.is_none());
+    assert!(state.finish_chapters(&request, Some(page.clone())));
+    let latest = checkpoint(&state, 100, "switch-latest.svg");
+    assert!(
+        latest.contains("Chapter 3 of 3")
+            && latest.contains("Working · Codex")
+            && !latest.contains("Active ·")
+            && latest.contains("The columns fit."),
+        "{latest}"
+    );
+    state.handle_key(KeyCode::Left);
+    state.handle_key(KeyCode::Left);
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::ReadChapters)
+    );
+    let request = state.pending_chapters().unwrap().clone();
+    assert_eq!(
+        request.earlier.as_deref(),
+        page["earlier"][0]["trail_session_id"].as_str()
+    );
+    assert_eq!(request.expand, Some(1));
+    assert!(state.finish_chapters(&request, Some(expanded)));
+    let earlier = checkpoint(&state, 32, "switch-earlier.svg");
+    assert!(
+        earlier.contains("Chapter 1 of 3")
+            && earlier.contains("Earlier · Claude Code")
+            && earlier.contains("Checked the sample.")
+            && earlier.contains("Found two missing lines.")
+            && !earlier.contains("Original"),
+        "{earlier}"
+    );
+    assert!(state.handle_key(KeyCode::Char('x')).is_none());
+    assert!(state.handle_key(KeyCode::Enter).is_none());
+    let collapsed = state.native_chapter_query().unwrap();
+    assert_eq!(
+        (collapsed.expand, collapsed.earlier.as_deref()),
+        (None, None)
+    );
+    assert_eq!(collapsed.timeline, request.timeline);
+    let mut gone = page.clone();
+    gone["earlier"] = serde_json::json!([]);
+    let summary = serde_json::from_value(serde_json::json!({
+        "host_id":"desk","sessions":[{
+            "task_id":"a","session_id":"wrap","source":"supplied_digests",
+            "trail_session_id":page["trail_session_id"],"chapter":page["chapters"][1],
+            "latest_turn":page["latest_turn"],
+        }]
+    }))
+    .unwrap();
+    assert!(state.apply_timeline_summaries(&read, summary, collapsed, gone));
+    let withdrawn = checkpoint(&state, 32, "switch-withdrawn.svg");
+    assert!(
+        !withdrawn.contains("Found two missing")
+            && !withdrawn.contains("Chapter 1 of")
+            && state.native_chapter_query().is_none(),
+        "{withdrawn}"
+    );
+}
+
+// spec[verify session.timeline.one-across-harnesses]
+#[test]
+fn reject_unbound_duplicate_oversized_and_withdrawn_earlier_chapters() {
+    for change in [
+        "same",
+        "duplicate",
+        "current",
+        "oversized",
+        "foreign",
+        "number",
+        "private",
+        "empty",
+    ] {
+        let (mut state, _) = chapter_session();
+        let (mut page, _) = switched_chapters();
+        let request = start_chapters(&mut state);
+        let first = page["earlier"][0].clone();
+        match change {
+            "same" => page["earlier"][0]["trail_session_id"] = page["trail_session_id"].clone(),
+            "duplicate" => page["earlier"] = serde_json::json!([first, first]),
+            "current" => page["trail_session_id"] = "codex:be091036101ef54cb90cfb22".into(),
+            "oversized" => {
+                page["earlier"][0]["chapters"][0]["summary"] = "x".repeat(256 * 1024).into()
+            }
+            "foreign" => page["earlier"][0]["trail_session_id"] = "claude:../../source".into(),
+            "number" => page["earlier"][0]["chapters"][0]["first_turn"] = 2.into(),
+            "private" => page["earlier"][0]["pending_turn"] = page["pending_turn"].clone(),
+            "empty" => page["earlier"][0]["chapters"] = serde_json::json!([]),
+            _ => unreachable!(),
+        }
+        assert!(state.finish_chapters(&request, Some(page)));
+        let view = chapter_frame(&state);
+        assert!(
+            view.contains("Chapters unavailable.") && !view.contains("Two columns"),
+            "{change}: {view}"
+        );
+    }
+}
+
 fn chapter_response() -> serde_json::Value {
     serde_json::json!({
         "state":"ready","host_id":"desk","task_id":"a","session_id":"wrap",
@@ -2924,6 +3140,35 @@ fn start_chapters(state: &mut TuiState) -> std::sync::Arc<vapor_proto::chapters:
         Some(TuiAction::ReadChapters)
     );
     state.pending_chapters().unwrap().clone()
+}
+
+#[test]
+fn chapter_reader_releases_an_earlier_source_when_scope_changes_under_the_same_title() {
+    for update in ["workflow", "prompt", "account", "mission"] {
+        let (mut state, _) = chapter_session();
+        let current = start_chapters(&mut state);
+        let (page, _) = switched_chapters();
+        assert!(state.finish_chapters(&current, Some(page)));
+        state.handle_key(KeyCode::Left);
+        state.handle_key(KeyCode::Left);
+        let mut sample = state.selected_task().unwrap().clone();
+        sample.title = "A new display name".into();
+        state.update_tasks(vec![sample.clone()]);
+        assert!(state.native_chapter_query().is_some());
+        match update {
+            "workflow" | "mission" => {
+                sample.facets.insert(
+                    format!("vapor.{update}"),
+                    serde_json::json!({"id":"another"}),
+                );
+            }
+            "account" => sample.account_id = Some(vapor_proto::AccountId("changed".into())),
+            _ => sample.prompt = "A different question".into(),
+        }
+        state.update_tasks(vec![sample]);
+        assert!(state.native_chapter_query().is_none(), "{update}");
+        assert!(!chapter_frame(&state).contains("Found two missing"));
+    }
 }
 
 #[test]
@@ -6139,10 +6384,15 @@ fn writing_a_personal_note_never_converts_a_transcript_or_a_draft() {
     }
     state.handle_key(KeyCode::Enter);
     state.handle_key(KeyCode::F(2));
+    state.handle_key(KeyCode::F(3));
+    assert!(state.note_capture(now).is_none());
     state.paste_reading("https://example.org/book");
     let draft = checkpoint(&state, 54, "personal-note-draft.svg");
     assert!(
-        draft.contains("Personal note") && draft.contains("Only you") && !draft.contains("F2"),
+        draft.contains("Personal note")
+            && draft.contains("Only you")
+            && !draft.contains("F2")
+            && !draft.contains("F3"),
         "{draft}"
     );
     assert!(state.panel_request(now, true).is_none());

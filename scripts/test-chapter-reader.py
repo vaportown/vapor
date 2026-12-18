@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,92 @@ from urllib.parse import urlencode
 UnixHTTP = runpy.run_path(str(Path(__file__).with_name("test-trail.py")))["UnixHTTP"]
 
 
-def codex_media(api, home, host, trail, env, image):
+def wrapper_fixture():
+    """Register only the child. The parent remains the local reader."""
+    home = Path.home()
+    headers = {"Content-Type":"application/json", "Authorization":"Bearer " + (home / "local-token").read_text().strip()}
+    for message in sys.stdin:
+        route, body = json.loads(message)
+        assert route in ("/v1/sessions/adopt", "/v2/events/reports")
+        if route == "/v1/sessions/adopt":
+            body["pid"] = os.getpid()
+        client = UnixHTTP(home / "v.sock")
+        try:
+            client.request("POST", route, json.dumps(body), headers)
+            response = client.getresponse()
+            assert response.status == 200, (route, response.status)
+            result = json.loads(response.read())
+        finally:
+            client.close()
+        if route == "/v1/sessions/adopt":
+            # Even a wrapper with the fixture token cannot read as its person.
+            client = UnixHTTP(home / "v.sock")
+            try:
+                fields = {"host_id":body["host_id"], "task_id":result["id"], "session_id":body["session_id"]}
+                client.request("GET", "/v1/history/chapters?" + urlencode(fields), headers=headers)
+                assert client.getresponse().status == 403
+            finally:
+                client.close()
+        print(json.dumps(result), flush=True)
+
+
+# spec[verify session.timeline.one-across-harnesses]
+def switched_session(api, post, home, host, first, second, turn):
+    wrapper = "switch-sample"
+
+    def adopt(name, native, session=wrapper):
+        return post("/v1/sessions/adopt", {
+            "host_id":host, "provider":name, "account_id":name + ":sample",
+            "session_id":session, "native_session_id":native, "cwd":str(home),
+        })
+
+    def switch(epoch, before, after):
+        post("/v2/events/reports", {
+            "id":f"switch-{epoch}", "type":"session.switch.committed", "event":{
+                "type":"handoff_committed", "session_id":wrapper, "swap_epoch":epoch,
+                "from_account":before + ":sample", "to_account":after + ":sample",
+                "to_provider":after, "committed_at_secs":int(time.time()),
+            },
+        })
+
+    a, prior = first
+    b, active = second
+    task = adopt("claude", a)
+    query = {"task_id":task["id"], "session_id":wrapper, "host_id":host}
+
+    def read(**values):
+        return api("GET", "/v1/history/chapters?" + urlencode(query | values))
+
+    assert read(timeline=prior)["earlier"] == []
+    switch(1, "claude", "codex")
+    assert adopt("codex", b)["id"] == task["id"]
+    assert "earlier" not in read()
+    denied = {"state":"unavailable", "reason":"scope_changed"}
+    assert read(timeline=prior) == denied
+    assert read(timeline=active, host_id="other") == denied
+    assert read(timeline=active, earlier="codex:" + "f" * 24, expand=1) == denied
+    together = read(timeline=active)
+    assert [row["trail_session_id"] for row in together["earlier"]] == [prior], together
+    older = read(timeline=active, earlier=prior, expand=1)
+    assert [row["turn"] for row in older["earlier"][0]["chapters"][0]["turns"]] == [1, 2]
+    assert all("turns" not in row for row in older["chapters"])
+    neighbor = adopt("codex", b, "switch-neighbor")
+    assert neighbor["title"] == task["title"]
+    assert read(timeline=active, task_id=neighbor["id"], session_id="switch-neighbor")["earlier"] == []
+    switch(2, "codex", "claude")
+    assert adopt("claude", a)["id"] == task["id"]
+    back = read(timeline=prior)
+    assert [row["trail_session_id"] for row in back["earlier"]] == [active], back
+    assert back["trail_session_id"] == prior
+    assert read(timeline=active, earlier=prior, expand=1) == denied
+    assert api("GET", "/v1/history/turn?" + urlencode(turn | query))["state"] == "unavailable"
+    api("POST", "/v1/history/forget", {"session_id":active})
+    assert read(timeline=prior)["earlier"] == []
+    assert read(timeline=prior, earlier=active, expand=1) == denied
+    print("Read both conversations, returned to the first once and withdrew the other.")
+
+
+def codex_media(api, home, host, trail, env, image, claude):
     # spec[verify summary.media.extract] spec[verify summary.final.fallback]
     native = "00000000-0000-4000-8000-000000000088"
     video = base64.b64encode(b"\x00\x00\x00\x10ftypisom0000").decode()
@@ -67,7 +153,26 @@ def codex_media(api, home, host, trail, env, image):
             assert b"A-->B" in base64.b64decode(body["base64"])
         else:
             assert body["base64"] == (image if body["kind"] == "image" else video)
-    api("POST", "/v1/history/forget", {"session_id":selection["trail_session_id"]})
+    sample = subprocess.Popen([sys.executable, "-IB", __file__, "--sample-wrapper"], env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        def wrapper_post(route, body):
+            print(json.dumps((route, body)), file=sample.stdin, flush=True)
+            if not select.select([sample.stdout], [], [], 20)[0]:
+                raise TimeoutError("The fixture wrapper did not register")
+            reply = sample.stdout.readline()
+            assert reply, ("The fixture wrapper exited", route)
+            return json.loads(reply)
+
+        switched_session(api, wrapper_post, home, host, claude, (native, selection["trail_session_id"]), turn)
+    finally:
+        sample.stdin.close()
+        try:
+            sample.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            sample.kill()
+            sample.wait(timeout=3)
+        sample.stdout.close()
     assert api("GET", "/v1/history/turn?" + urlencode(turn))["state"] == "unavailable"
     print("Verified the Codex compact caption, unchanged original, three local attachments and withdrawal.")
 
@@ -106,6 +211,7 @@ def run(binaries, completion_reader=None):
 
             meta = api("GET", "/v2/meta")
             assert "history-chapters-v1" in [feature["name"] for feature in meta["features"]]
+            assert "history-session-timeline-v1" in [feature["name"] for feature in meta["features"]]
             assert "history-turn-completion-v1" in [feature["name"] for feature in meta["features"]]
             assert "history-turn-original-v1" in [feature["name"] for feature in meta["features"]]
             host = meta["host"]
@@ -177,6 +283,7 @@ def run(binaries, completion_reader=None):
             assert media(attachment_id="0"*64)["state"] == "unavailable"
             assert original(turn=1)["state"] == "unavailable"
             assert original(session_id="older")["state"] == "unavailable"
+            codex_media(api, home, host, trail, env, image, (native, expanded["trail_session_id"]))
             query = {"completion_only":"true"}
             if completion_reader is None:
                 # A newer packaged helper must provide working receipts. Taking the
@@ -206,11 +313,13 @@ def run(binaries, completion_reader=None):
             assert media() == {"state":"unavailable","reason":"withheld"}
             assert read(**query) == {"state":"unavailable","reason":"withheld"}
             print("Verified person-authenticated live task linkage, compact and expanded chapters, scope changes, and withdrawal.")
-            codex_media(api, home, host, trail, env, image)
         finally:
             daemon.terminate()
             daemon.wait(timeout=15)
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve(), True if "--require-completion" in sys.argv[2:] else None)
+    if sys.argv[1:] == ["--sample-wrapper"]:
+        wrapper_fixture()
+    else:
+        run(Path(sys.argv[1]).resolve(), True if "--require-completion" in sys.argv[2:] else None)
