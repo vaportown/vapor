@@ -579,7 +579,7 @@ When telemetry is on, `vapord` requests `https://vapor.town/t/config` by default
 ## Limits
 
 - **Provider limits apply.** Each client uses its own sign-in. Two profiles with the same subscription share its quota.
-- **A replacement is a new process.** Vapor can switch Claude Code, Codex, and Antigravity sessions at a limit. For Antigravity, the “Individual quota reached” notice, reset time, and error ID must appear above an empty editor. A quota error in the Antigravity log alone cannot start a switch.
+- **A replacement is a new process.** Vapor can switch Claude Code, Codex, and Antigravity sessions at a limit. In Antigravity, Vapor looks for “Individual quota reached” or the Google AI Pro quota limit notice, a reset time, and an error ID above an empty editor. A quota error in the Antigravity log alone cannot start a switch.
 - **Rex is optional for direct launches.** Use `vapor claude`, `vapor codex`, or `vapor agy` in a terminal or over SSH. Mission passes, `vapor dispatch`, and the Mac app launcher require [Rex](https://www.superlogical.com/rex/docs/installation).
 
 ## Vapor suite

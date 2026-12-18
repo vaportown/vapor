@@ -5292,7 +5292,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             let inbox_no_dialogs_base = !verifying_handoff
                 && !router.has_draft()
-                && view.inbox_open(&tracker, answering)
+                && !answering
+                && view.inbox_open(&tracker, &approver)
                 && rotation.phase() == RotationPhase::Running
                 && !continuation.typing()
                 && !reminder_owns_frame
@@ -7504,8 +7505,8 @@ impl Default for ScreenView {
 impl ScreenView {
     // A permission review can keep the session working while the menu
     // disappears for one frame. Wait until the client confirms progress.
-    fn inbox_open(&self, tracker: &StatusTracker, answering: bool) -> bool {
-        !answering
+    fn inbox_open(&self, tracker: &StatusTracker, approver: &Approver) -> bool {
+        !approver.menu_pending()
             && self.dialog.is_none()
             && self.folder_question.is_none()
             && self.account_copy.is_none()
@@ -7528,7 +7529,9 @@ impl ScreenView {
             || self.approval.is_some()
             || !(self.at_empty_prompt || at_work(self.classification))
         {
-            approver.begin_menu_input(generation);
+            // A queued read can defer judging this frame. Preserve the
+            // recognized menu without starting a review or its deadlines.
+            approver.begin_menu_input(generation, self.approval.is_some().then(Instant::now));
         }
     }
 

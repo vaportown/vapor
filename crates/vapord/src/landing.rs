@@ -49,7 +49,7 @@ use vapor_proto::{
 use vapor_store::VaporStore;
 use vapor_store::landings::{
     INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingNotice,
-    LandingRecipient, LandingRow, LandingSave, NewLanding,
+    LandingReaders, LandingRecipient, LandingRow, LandingSave, NewLanding,
 };
 
 use crate::DaemonState;
@@ -876,9 +876,16 @@ struct WaiterLease {
 struct HeldNotification {
     seq: u64,
     recipient: Arc<LandingRecipient>,
+    readers: LandingReaders,
     kind: NotifyKind,
     key: String,
     text: String,
+}
+
+impl HeldNotification {
+    fn has_reader(&self) -> bool {
+        self.readers.iter().any(|r| r.current_record().is_some())
+    }
 }
 
 impl WaiterLease {
@@ -1184,6 +1191,7 @@ impl LandingNotes {
         landing_id: &str,
         next_seq: u64,
         staged: Vec<(Arc<LandingRecipient>, PendingNotify)>,
+        readers: &[Arc<LandingRecipient>],
     ) {
         let mut map = self.waiters();
         let entry = map.entry(landing_id.to_owned()).or_default();
@@ -1191,12 +1199,13 @@ impl LandingNotes {
         entry.committing = false;
         entry
             .held_notifications
-            .retain(|n| n.recipient.current_record().is_some());
+            .retain(HeldNotification::has_reader);
         for (recipient, item) in staged {
             if !entry.held_notifications.iter().any(|h| h.key == item.key) {
                 entry.held_notifications.push(HeldNotification {
                     seq: next_seq,
                     recipient,
+                    readers: readers.to_vec(),
                     kind: item.kind,
                     key: item.key,
                     text: item.text,
@@ -1243,7 +1252,7 @@ impl LandingNotes {
             entry.leases.retain(|_, lease| lease.expires_at > now);
             let mut ready = Vec::new();
             entry.held_notifications.retain(|n| {
-                if n.recipient.current_record().is_none() {
+                if !n.has_reader() {
                     return false;
                 }
                 if entry.leases.values().any(|lease| lease.holds(n)) {
@@ -1271,7 +1280,7 @@ impl LandingNotes {
                     entry
                         .leases
                         .values()
-                        .filter(|lease| lease.holds(n) && n.recipient.current_record().is_some())
+                        .filter(|lease| lease.holds(n))
                         .map(|lease| lease.expires_at)
                         .max()
                         .unwrap_or(0)
@@ -2977,8 +2986,7 @@ impl DaemonState {
             };
             let mut undelivered = false;
             for notice in notifications {
-                match self.message_landing(&row, &notice.key, &notice.text, Some(&notice.recipient))
-                {
+                match self.message_landing(&row, &notice.key, &notice.text, &notice.readers) {
                     Ok(sent) => undelivered |= !sent,
                     Err(err) => {
                         eprintln!(
@@ -3070,7 +3078,7 @@ impl DaemonState {
         row: &LandingRow,
         key: &str,
         text: &str,
-        held_for: Option<&LandingRecipient>,
+        eligible: &[Arc<LandingRecipient>],
     ) -> Result<bool, String> {
         let (readers, others): (Vec<_>, Vec<_>) = row
             .sessions
@@ -3081,7 +3089,7 @@ impl DaemonState {
         for session in readers.into_iter().chain(others) {
             let notice = LandingNotice {
                 id: &row.id,
-                held_for,
+                readers: eligible,
             };
             match self.queue_notice(&session.session, key, text, Some(notice)) {
                 Ok(Queued::Queued | Queued::AlreadyQueued) => return Ok(true),
@@ -3294,9 +3302,16 @@ impl DaemonState {
         let effects = step(&mut state, seen, at);
         let (queued, pending_notifies) =
             self.carry_out(forge, &row, &mut state, effects, at).await?;
-        // Re-read the landing after forge I/O so any conversation reset that muted
-        // this session during `carry_out` is honored before publishing or messaging.
-        let row = db.landing(id)?.unwrap_or(row);
+        // A reset can race publication and a disconnected waiter can outlive
+        // its conversation. Keep each reader's identity until the inbox insert.
+        let (row, readers) = if pending_notifies.is_empty() {
+            (db.landing(id)?.unwrap_or(row), Vec::new())
+        } else {
+            let Some(snapshot) = db.landing_with_readers(id)? else {
+                return Ok(());
+            };
+            snapshot
+        };
         let same_failure = missed_failure
             && state.phase == LandingPhase::Failed
             && row.head_sha.as_deref() == Some(&state.head_sha);
@@ -3314,7 +3329,8 @@ impl DaemonState {
         let at = now.saturating_add(started.elapsed().as_secs());
         let hold_for = self
             .landing_message_target(&row)
-            .and_then(|rec| notes.active_recipient(id, rec, at));
+            .and_then(|rec| notes.active_recipient(id, rec, at))
+            .filter(|rec| readers.iter().any(|r| Arc::ptr_eq(r, rec)));
         let mut to_stage = Vec::new();
         let mut undelivered = false;
         if let Some(rec) = hold_for {
@@ -3323,7 +3339,7 @@ impl DaemonState {
             }
         } else {
             for item in pending_notifies {
-                let sent = self.message_landing(&row, &item.key, &item.text, None)?;
+                let sent = self.message_landing(&row, &item.key, &item.text, &readers)?;
                 if !sent && !notes.has_active_waiter(id, at) {
                     undelivered = true;
                 }
@@ -3343,7 +3359,7 @@ impl DaemonState {
                 return Err(err);
             }
         };
-        notes.finish_commit(id, next_seq, to_stage);
+        notes.finish_commit(id, next_seq, to_stage, &readers);
         if ended {
             notes.forget(id);
         } else if db
@@ -4693,6 +4709,65 @@ mod tests {
 
     // spec[verify session.commands.durable+2]
     #[tokio::test]
+    async fn a_reset_waiter_leaves_the_held_notice_for_another_reader() {
+        for (rejoin, reset_first) in [(false, false), (true, false), (true, true)] {
+            let h = WaitHarness::new().await;
+            let db = h.state.landing_store().unwrap();
+            let (first, _) = h.adopt_session("first").await;
+            let (record, _) = h.adopt_session("original").await;
+            let first_request = || LandRequest {
+                session_id: Some(vapor_proto::SessionId("first".into())),
+                types_lines: false,
+                ..wait_for_original()
+            };
+            h.state.register_landing(first_request()).await.unwrap();
+            h.state.register_landing(wait_for_original()).await.unwrap();
+            let writer = crate::tokens::Writer::Session {
+                session: "original".into(),
+            };
+            let old = h
+                .state
+                .register_waiting_landing(&writer, wait_for_original())
+                .await
+                .unwrap();
+            let row = db.landing(&old.landing.id).unwrap().unwrap();
+            assert_eq!(row.sessions.len(), 2);
+            assert_eq!(h.state.landing_message_target(&row), Some(record.as_str()));
+            let now = DaemonState::now_secs();
+            h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+            h.state.landing_tick(now + 5).await.unwrap();
+            assert!(db.inbox(&first).unwrap().is_empty());
+            assert!(db.inbox(&record).unwrap().is_empty());
+
+            db.inbox_reset("original", Some(&record), now + 6).unwrap();
+            if rejoin {
+                h.state.register_landing(wait_for_original()).await.unwrap();
+            }
+            if reset_first {
+                db.inbox_reset("first", Some(&first), now + 7).unwrap();
+                h.state.register_landing(first_request()).await.unwrap();
+            }
+            h.state.flush_expired_waiters(&db, now + 8);
+            assert!(db.inbox(&first).unwrap().is_empty());
+            for offset in [10, 11] {
+                h.state
+                    .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + offset);
+            }
+            assert!(db.inbox(&record).unwrap().is_empty());
+            let inbox = db.inbox(&first).unwrap();
+            assert_eq!(
+                inbox.len(),
+                usize::from(!reset_first),
+                "rejoin={rejoin}, reset_first={reset_first}"
+            );
+            if !reset_first {
+                assert!(inbox[0].text.contains("Required"));
+            }
+        }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
     async fn a_retired_waiter_cannot_flush_a_held_notice_after_reregistration() {
         let h = WaitHarness::new().await;
         let db = h.state.landing_store().unwrap();
@@ -4744,10 +4819,11 @@ mod tests {
             .0
         };
         register(&first, "first", 10);
-        let published = register(&last, "last", 20);
-        let notify = |row: &LandingRow, key| {
+        register(&last, "last", 20);
+        let (published, readers) = db.landing_with_readers("l-reset").unwrap().unwrap();
+        let notify = |row: &LandingRow, key, eligible: &[Arc<LandingRecipient>]| {
             h.state
-                .message_landing(row, key, "A check failed.", None)
+                .message_landing(row, key, "A check failed.", eligible)
                 .unwrap()
         };
         assert_eq!(
@@ -4755,15 +4831,17 @@ mod tests {
             Some(last.as_str())
         );
         db.inbox_reset("last", Some(&last), 30).unwrap();
-        assert!(notify(&published, "landing/l-reset/failed/one"));
+        assert!(notify(&published, "landing/l-reset/failed/one", &readers));
         assert!(db.inbox(&last).unwrap().is_empty());
         assert_eq!(db.inbox(&first).unwrap().len(), 1);
         db.inbox_reset("first", Some(&first), 40).unwrap();
         let key = "landing/l-reset/failed/two";
-        assert!(!notify(&published, key));
-        let fresh = register(&last, "last", 50);
-        assert!(notify(&fresh, key));
-        assert!(notify(&fresh, key));
+        assert!(!notify(&published, key, &readers));
+        register(&last, "last", 50);
+        let (fresh, newer) = db.landing_with_readers("l-reset").unwrap().unwrap();
+        assert!(!notify(&published, key, &readers));
+        assert!(notify(&fresh, key, &newer));
+        assert!(notify(&fresh, key, &newer));
         assert_eq!(db.inbox(&last).unwrap().len(), 1);
     }
 

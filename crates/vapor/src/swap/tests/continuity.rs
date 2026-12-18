@@ -181,31 +181,42 @@ fn only_an_advertised_approval_key_can_leave_the_editor_after_confirmed_work() {
     let (provider, menu, work, _) = approval_screens()[1];
     pty.provider = provider;
     let start = Instant::now();
-    let mut input = |prior: &[u8], key: &[u8], later: &[u8], answered: bool, work: &str| {
-        let router = InputRouter::new(Arc::clone(&pty.writer));
-        let mut turns = LimitTurns::default();
-        router.forward(prior);
-        turns.observe(router.selection(), || false);
-        pty.draw(menu.as_bytes());
-        let view = ScreenView::read(&pty);
-        assert!(matches!(
-            pty.approval_frame(&view, start),
-            ApprovalFrame::Visible(..)
-        ));
-        router.forward(key);
-        assert!(!turns.observe_screen(router.selection(), &view, &pty, answered));
-        pty.draw(work.as_bytes());
-        let view = ScreenView::read(&pty);
-        let frame = pty.approval_frame(&view, start);
-        assert!(matches!(frame, ApprovalFrame::SettlingProgress(_)));
-        turns.finish_approval(frame, &view, &router);
-        assert!(router.has_draft(), "the first redraw cannot release a key");
-        router.forward(later);
-        let frame = pty.approval_frame(&view, start + APPROVAL_REDRAW_SETTLE);
-        assert!(matches!(frame, ApprovalFrame::Progress));
-        turns.finish_approval(frame, &view, &router);
-        router
-    };
+    let mut input =
+        |menu: &str, prior: &[u8], key: &[u8], later: &[u8], answered: bool, work: &str| {
+            let router = InputRouter::new(Arc::clone(&pty.writer));
+            let mut turns = LimitTurns::default();
+            router.forward(prior);
+            turns.observe(router.selection(), || false);
+            pty.draw(menu.as_bytes());
+            let view = ScreenView::read(&pty);
+            assert!(matches!(
+                pty.approval_frame(&view, start),
+                ApprovalFrame::Visible(..)
+            ));
+            router.forward(key);
+            assert!(!turns.observe_screen(router.selection(), &view, &pty, answered));
+            pty.draw(work.as_bytes());
+            let view = ScreenView::read(&pty);
+            let frame = pty.approval_frame(&view, start);
+            assert!(matches!(frame, ApprovalFrame::SettlingProgress(_)));
+            turns.finish_approval(frame, &view, &router);
+            assert!(router.has_draft(), "the first redraw cannot release a key");
+            router.forward(later);
+            let frame = pty.approval_frame(&view, start + APPROVAL_REDRAW_SETTLE);
+            assert!(matches!(frame, ApprovalFrame::Progress));
+            turns.finish_approval(frame, &view, &router);
+            router
+        };
+    let wrapped = menu.replace(
+        "  2. No,",
+        "  2. Yes, and don't ask again for commands that start with\r\n     `cargo test` (p)\r\n  3. No,",
+    );
+    let router = input(&wrapped, b"", b"p", b"", false, work);
+    assert!(!router.has_draft(), "shortcut on a continuation row");
+    router.forward(b"/new\r");
+    assert_eq!(router.conversation_resets(provider), 1);
+    let quoted = wrapped.replace("with\r\n", "with (x)\r\n");
+    assert!(input(&quoted, b"", b"x", b"", false, work).has_draft());
     for key in [
         b"x".as_slice(),
         b"p",
@@ -213,14 +224,17 @@ fn only_an_advertised_approval_key_can_leave_the_editor_after_confirmed_work() {
         b"\x15y",
         b"\x1b[200~y\x1b[201~",
     ] {
-        assert!(input(b"", key, b"", false, work).has_draft(), "{key:?}");
+        assert!(
+            input(menu, b"", key, b"", false, work).has_draft(),
+            "{key:?}"
+        );
     }
-    assert!(input(b"draft", b"y", b"", false, work).has_draft());
-    assert!(input(b"", b"y", b"next draft", false, work).has_draft());
-    assert!(input(b"", b"y", b"", true, work).has_draft());
+    assert!(input(menu, b"draft", b"y", b"", false, work).has_draft());
+    assert!(input(menu, b"", b"y", b"next draft", false, work).has_draft());
+    assert!(input(menu, b"", b"y", b"", true, work).has_draft());
     let occupied = work.replace("Ask Codex to do anything", "y");
-    assert!(input(b"", b"y", b"", false, &occupied).has_draft());
-    let router = input(b"", b"y", b"\x1b[I", false, work);
+    assert!(input(menu, b"", b"y", b"", false, &occupied).has_draft());
+    let router = input(menu, b"", b"y", b"\x1b[I", false, work);
     assert!(!router.has_draft());
     assert_eq!(router.enters(), 0);
     router.forward(b"/new\r");

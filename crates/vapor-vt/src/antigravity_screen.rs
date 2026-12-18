@@ -314,6 +314,10 @@ fn rule(row: &str) -> bool {
 /// can leave the transcript at the last successful tool call.
 // spec[impl session.rotation.at-limit]
 fn quota_refusal(before: &[String]) -> bool {
+    matches_quota(before, None)
+}
+
+fn matches_quota(before: &[String], picker_reset: Option<&str>) -> bool {
     let [body @ .., gap] = before else {
         return false;
     };
@@ -321,7 +325,7 @@ fn quota_refusal(before: &[String]) -> bool {
         return false;
     }
     // Allow word wrapping in the notice and a split ID in a narrow pane.
-    let rows = &body[body.len().saturating_sub(8)..];
+    let rows = &body[body.len().saturating_sub(12)..];
     let Some(start) = rows.iter().rposition(|row| row.starts_with("⚠ ")) else {
         return false;
     };
@@ -335,7 +339,13 @@ fn quota_refusal(before: &[String]) -> bool {
     let Some(id) = block.iter().position(|row| row.starts_with(ID_LABEL)) else {
         return false;
     };
-    let mut words = block[..id].iter().flat_map(|line| line.split_whitespace());
+    error_id(&block[id..])
+        && ((picker_reset.is_none() && individual_quota(&block[..id]))
+            || pro_quota(&block[..id], picker_reset))
+}
+
+fn individual_quota(rows: &[String]) -> bool {
+    let mut words = rows.iter().flat_map(|line| line.split_whitespace());
     let Some(mut time) = words.next_back().and_then(|word| word.strip_suffix('.')) else {
         return false;
     };
@@ -355,7 +365,111 @@ fn quota_refusal(before: &[String]) -> bool {
             time = rest;
         }
     }
-    time.is_empty() && error_id(&block[id..])
+    time.is_empty()
+}
+
+/// The Pro client gives a local clock time and a wrapped upgrade link
+/// instead of a countdown. Neither one by itself identifies a refusal.
+fn pro_quota(rows: &[String], picker_reset: Option<&str>) -> bool {
+    let Some(offer) = rows
+        .iter()
+        .position(|row| row.trim_end() == "Upgrade to AI Ultra:")
+    else {
+        return false;
+    };
+    let mut words = rows[..offer]
+        .iter()
+        .flat_map(|line| line.split_whitespace());
+    let Some(period @ ("AM" | "PM")) = words.next_back().and_then(|w| w.strip_suffix('.')) else {
+        return false;
+    };
+    let Some(clock) = words.next_back() else {
+        return false;
+    };
+    let Some((hours, minutes)) = clock.split_once(':') else {
+        return false;
+    };
+    picker_reset.is_none_or(|reset| reset.split_whitespace().eq([clock, period]))
+        && hours.len() <= 2
+        && hours.bytes().all(|b| b.is_ascii_digit())
+        && matches!(hours.parse::<u8>(), Ok(1..=12))
+        && matches!(minutes.as_bytes(), [b'0'..=b'5', b'0'..=b'9'])
+        && eq_norm_words_iter(
+            words,
+            "⚠ You've reached your Google AI Pro quota limit. Resets",
+        )
+        && rows[offer + 1..]
+            .iter()
+            .flat_map(|row| row.trim_end().bytes())
+            .eq(
+                b"https://antigravity.google/g1-upgrade?utm_campaign=argon_cli_limit"
+                    .iter()
+                    .copied(),
+            )
+}
+
+const PRO_HEADING: &str = "Quota limit reached (Google AI Pro)";
+const PRO_KEYS: &str = "Keyboard: ↑/↓ Navigate enter Select esc Close";
+
+/// The cursor can move below both paid options. Keep the menu off limits
+/// even when its selection or the refusal above it has changed.
+pub(crate) fn pro_menu(rows: &[&str]) -> bool {
+    let [body @ .., keys, "", _] = rows else {
+        return false;
+    };
+    eq_norm_words(keys, PRO_KEYS) && body.iter().any(|row| eq_norm_words(row, PRO_HEADING))
+}
+
+/// The Pro picker replaces the shortcuts below an empty editor. It can
+/// confirm a refusal but cannot accept a retry, even with a Gemini footer.
+// spec[impl session.rotation.at-limit]
+fn pro_picker(lines: &[String]) -> bool {
+    let Some(end) = lines.iter().rposition(|row| !row.trim().is_empty()) else {
+        return false;
+    };
+    const OPTIONS: [&str; 10] = [
+        "Antigravity CLI quota limit reached",
+        PRO_HEADING,
+        "",
+        "> Upgrade to AI Ultra",
+        "Higher rate limits and faster quota refreshes",
+        "Add AI credits",
+        "Purchase top-up credits in your browser",
+        "Switch model",
+        "Continue with another available model (/model)",
+        "Not now",
+    ];
+    let [body @ .., wait, gap, keys, space, footer] = &lines[..=end] else {
+        return false;
+    };
+    let (editor, options) = body.split_at(body.len().saturating_sub(OPTIONS.len()));
+    let [before @ .., top, input, bottom] = editor else {
+        return false;
+    };
+    if !gap.trim().is_empty()
+        || !space.trim().is_empty()
+        || !eq_norm_words(keys, PRO_KEYS)
+        || !options
+            .iter()
+            .zip(OPTIONS)
+            .all(|(row, want)| eq_norm_words(row, want))
+    {
+        return false;
+    }
+    let Some(reset) = wait.trim().strip_prefix("Wait until quota resets ") else {
+        return false;
+    };
+    let Some((model, effort)) = rsplit_once_hint_sep(footer.trim()) else {
+        return false;
+    };
+    ["Claude ", "Gemini ", "GPT "]
+        .iter()
+        .any(|name| model.starts_with(name))
+        && EFFORTS.contains(&effort.trim())
+        && rule(top.trim())
+        && input.trim() == ">"
+        && top.trim() == bottom.trim()
+        && matches_quota(before, Some(reset))
 }
 
 const ID_LABEL: &str = "Error ID:";
@@ -470,7 +584,9 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
 }
 
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
-    composer_rows(lines).map(|rows| rows.state)
+    composer_rows(lines)
+        .map(|rows| rows.state)
+        .or_else(|| pro_picker(lines).then_some(Composer::UsageLimit))
 }
 
 #[cfg(test)]

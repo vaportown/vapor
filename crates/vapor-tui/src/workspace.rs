@@ -1505,6 +1505,9 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
         state.mission_reading.clear();
     }
     if let Some(m) = selected {
+        if state.draw_mission_edit(frame, area) {
+            return;
+        }
         let area = state.chat_area(frame, area);
         let area = state.mission_jump_area(frame, area);
         let area = state.panel_area(frame, area);

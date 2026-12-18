@@ -4,6 +4,7 @@
 //! One tool-free, time-limited call for a finished turn and its running chapter.
 //! The caller grants a host-local harness and reserves Fuel before entry.
 
+pub mod edit;
 use crate::claude_usage::CLAUDE_USAGE_FLAGS;
 use crate::judge::run_isolated;
 use serde::{Deserialize, Serialize};
@@ -107,8 +108,7 @@ pub struct Attempt {
     pub turn_only: Option<String>,
 }
 
-fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
-    let envelope: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
+fn verified_usage(envelope: &Value, model: &str) -> (bool, Option<Usage>) {
     let correct_model = envelope["modelUsage"]
         .as_object()
         .is_some_and(|m| m.len() == 1 && m.contains_key(model));
@@ -143,6 +143,12 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
                 None => u.cache_creation_input_tokens == 0,
             }
     });
+    (observed, usage)
+}
+
+fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
+    let envelope: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
+    let (observed, usage) = verified_usage(&envelope, model);
     let candidate = if observed && envelope["is_error"] == false && envelope["subtype"] == "success"
     {
         envelope["result"]
@@ -179,6 +185,14 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
 }
 
 fn argv(model: &str, reserved_microfuel: u64) -> Vec<String> {
+    helper_argv(
+        model,
+        reserved_microfuel,
+        "Summarize the supplied conversation data. Output only the requested JSON object, without Markdown.",
+    )
+}
+
+fn helper_argv(model: &str, reserved_microfuel: u64, system: &str) -> Vec<String> {
     let usd = format!(
         "{}.{:08}",
         reserved_microfuel / 100_000_000,
@@ -190,7 +204,7 @@ fn argv(model: &str, reserved_microfuel: u64) -> Vec<String> {
         .chain([
             "--disable-slash-commands",
             "--system-prompt",
-            "Summarize the supplied conversation data. Output only the requested JSON object, without Markdown.",
+            system,
             "--effort",
             "low",
             "--no-session-persistence",

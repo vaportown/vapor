@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared the 0.7.61 Health passages in ff53271d with Cargo.toml, FailureReader::watch_first_writer, and WriteKind::SessionOpen. The recovery code matches acf84155. The 67- and 128-column trials covered a split echo, an edited or cleared draft, and terminal replies. The continuity and Health tests caught a short-lived writer behind a spinner, a late receipt counted once, an unanswered panel, a missing answer, and the 15 ms busy retry. The review and comparison tests covered retries, attribution, excluded outcomes, elapsed time, and build comparisons.",
-    "fingerprint": "96ce10ce7fe61805d7f10f134a9300cd2bc548d3ab6d30e55b71f5104629740f"
+    "evidence": "I compared the 0.7.62 Health passages with the workspace version, FailureReader::watch_first_writer, handoff confirmation, and WriteKind::SessionOpen in the crates tree 105851456482. At 67 and 128 columns the wrapper protected changed drafts and checked a partial echo before Enter. The Health and continuity tests covered a cleared editor, a late receipt counted once, an unanswered panel, a missing answer, and the 15 ms startup retry. I checked the review retries, counts, attribution, elapsed time, and build comparisons.",
+    "fingerprint": "18a04aee468a8262f3ebb9bc292ae4d8a60fb0b56d1808d5f8e26a192cad1566"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -211,9 +211,9 @@
   },
   "history.automatic": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "The packaged synthetic automatic run retained a local excerpt for a malformed first turn and the verified second turn despite conflicting chapter fields, without another call or a change to chapter text. Three ordinary turns produced two chapters. All 32 diagram labels reached the helper. A pending Codex placeholder followed its captions and the original retained all three media bodies. Manual publication, revised source rejection, consent withdrawal and usage settlement passed with Trail 0.6.12.",
-    "fingerprint": "0a976fa2f969bc3184e8ee6ca83253aa54f400e6cdb0878d5842a0208e4faa17"
+    "date": "2026-12-18",
+    "evidence": "On tree d645db13244c, test-mission-lifecycle.py ran digest and automatic against a staged host with Trail 0.6.12. The Sonnet fixture produced two chapters. Pre-consent turns stayed out. Repeated settings, delayed sign-in, duplicate delivery, interruption and oversized input recovered without a second call. Withdrawal suppressed publication and settled the outstanding usage.",
+    "fingerprint": "68385cab16bca624551505c79bfb001a6cf3b9860dc52a498bc5ec23c9eaa74f"
   },
   "history.import": {
     "assessment": "supported",
@@ -277,9 +277,9 @@
   },
   "land.forges": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Compared both vapor land --forges outputs on ecec9074 with the adapters and the registration changes in 0e3284ec. All ten forge families passed the offline replay. Seven support merge and three support recall. The waiter holds a recipient until a reset. The host, repository, and pull request number identify each watch. The adapters keep their check and log readers, merge requests, and recall behavior. The 34 daemon API cases passed, including registration, recall, cancellation, and an unreadable forge.",
-    "fingerprint": "d46514f2db0d2e25e770302a222f1c5870494fe2f2e7a6d962891b0d295e7bc8"
+    "date": "2026-12-18",
+    "evidence": "On the crates tree 105851456482 both CLI tables and their JSON matched the forge guide. The offline replay covered ten forge families. Seven support a merge request and three can withdraw it. I compared the guide with the adapter code for credential selection, discovery, check results, log access, merge methods, and branch deletion. The URL, registration, approval, and cancellation tests preserved the host, repository, and number as the watch key. A conversation reset retires only its own reader.",
+    "fingerprint": "8ecb8ef7f5985d059e7328a6398b746aa4f9cdff165ee47c284d50c8ea53a464"
   },
   "land.head": {
     "assessment": "supported",
@@ -313,15 +313,15 @@
   },
   "messaging.reset": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "In 0e3284ec a waiter whose lookup crossed a reset could finish without suppressing or acknowledging a fresh notice. A held notice from the previous conversation expired without entering the new inbox. At 0a2213b7 a reset between expiry and insertion rejected the old fallback and queued the fresh notice once. The registration, publication, and enqueue tests preserved the watch. On ecec9074 the isolated wrapper rejected a stale claim across 204, 404, and 405. Only a successful reset admitted fresh traffic.",
-    "fingerprint": "7b3829c876defaa589c46f66a7f41b814ef350234811c3db276b9bcd792cdda9"
+    "date": "2026-12-18",
+    "evidence": "On the crates tree 105851456482 I traced the reset from the wrapper to the store. In isolated runs a claim made before /new settled as stale for HTTP 204, 404, and 405. Only 204 allowed a new notice. The registration, acknowledgment, publication, and enqueue tests kept earlier watches active. On lease expiry the other reader received the held failure once. A reset and a new registration could not admit the earlier notice.",
+    "fingerprint": "4b2a83b1deb13e426267e3a31f4bd338a2d08be0f5e8208806de18e2415f6227"
   },
   "mission.admission": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "On tree d798b4650109, python3 examples/mission-receipt.py against the staged runtime returned queued, then done fx=1:2.0 ok, then queued after restart. A changed request returned HTTP 409 and left the receipt intact. The daemon test mission_routes_keep_the_recorded_issuer_on_commands_replays_and_reads passed. The keep-session replay also recovered both admissions and isolated the person from the wrapped session.",
-    "fingerprint": "6f7229a8913052060d03689667115f7a047da56d3bc060b306ce6a2108c2a4f2"
+    "date": "2026-12-18",
+    "evidence": "On tree d645db13244c, examples/mission-receipt.py returned queued, then done with effect fx=1:2.0 ok. Restart replayed the admission. A changed argument returned HTTP 409 and preserved the first receipt. The daemon route tests checked issuer isolation on writes, reads and replays.",
+    "fingerprint": "54f3935e68dd9cd2eebf051ab1ddf47cf52f0e17a511224df9ae4704b6bb6a53"
   },
   "mission.answers": {
     "assessment": "supported",
@@ -385,9 +385,9 @@
   },
   "mission.keep": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "On f56d80b3 test-mission-lifecycle.py --case keep retained the wrapper, native session, Mission, Trail exchange and journal. The second named session waited for capacity. Stale selection and six wrapped requests were refused. The CLI recovered both receipts after restart without a duplicate start. Repeated on the explicitly enabled limits build. The API tests confirm that an ordinary local host never offers editing by default.",
-    "fingerprint": "05bf1a8c79bf8dc69db79e0b9e184025c6c14ff1add1813cc4fbea1173f74815"
+    "date": "2026-12-18",
+    "evidence": "On tree d645db13244c, test-mission-lifecycle.py --case keep preserved the wrapper, native session, Mission, Trail exchange and journal. The fixture rejected stale and wrapped requests. Only one named child started when capacity returned. Both admissions replayed after restart without another launch.",
+    "fingerprint": "2b1c9aab449052022c9843651148c5351abdb628f190f1577a7503edd5790883"
   },
   "mission.limits": {
     "assessment": "supported",
@@ -523,9 +523,9 @@
   },
   "release.archive": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "CI 50172711319 measured 21.477715 MiB for the Linux Fast runtime. Archive runtime and installed bytes were 22,513,824 and 29,175,720 on GNU, 23,827,520 and 31,773,056 on x86-64 musl, 19,169,624 and 26,082,224 on ARM64 musl, and 17,193,296 and 22,940,688 on Apple silicon. Both release_limits tests and all seven sync tests passed. Both release-build modes call test-release-archive.py with the archive size check. All four table rows match. Hard-linked commands and a separate plugin host passed at each limit. Each runtime, installation, and 6.25 MiB Trail limit rejected one extra byte independently.",
-    "fingerprint": "28e6ea49e6975966b6c709a97363d0fc61162ea55d1860db9c18b04c3d3ecf03"
+    "date": "2026-12-18",
+    "evidence": "CI 50196727235 measured the Fast runtime at 21.656258 MiB and the installation at 28.016670 MiB. Runtime and installed bytes were 22,701,416 and 29,364,336 on GNU, 24,007,744 and 31,949,184 on x86-64 musl, 19,366,232 and 26,278,832 on ARM64 musl, and 17,342,784 and 23,090,240 on Apple silicon. The two release_limits tests passed with all four guide rows and the separate Trail ceiling. Both archive modes invoke runtime-sizes.py. Hard links for the command names and a distinct plugin host passed each exact limit. One extra byte on the runtime, installation or Trail failed on every target.",
+    "fingerprint": "e7f0d2eac653b856604da2a18f3191a73f7768847e6b70124c737eaf5205af5d"
   },
   "release.shares": {
     "assessment": "supported",
@@ -596,8 +596,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "I traced the 0.7.61 screen and log checks for all three clients and ran 28 PTY tests. Codex switched once after a one-key approval and a refusal. A split redraw preserved the draft. Antigravity required the quota notice, reset time, error ID, and empty editor. A log entry alone could not trigger a switch.",
-    "fingerprint": "678345a9aea6552cb7504b0bca91fd87e0b8c472222f712a5166d7203f2ef1da"
+    "evidence": "On the crates tree 105851456482 I traced the screen and log readers for all three clients. The PTY tests switched Codex once after a single approval key and a refusal. The redraw tests covered a queued frame, a clipped command, and a wrapped shortcut. Antigravity switched on both the individual and Google AI Pro refusals with a reset time, an error ID, and an empty editor. A log entry, a draft, or navigation in the picker could not start the switch.",
+    "fingerprint": "b6f1c4b1f0f1f5399b11bd7dfc41d19f3d2a7200a49b4dfa5c0ed1e01d88e266"
   },
   "routing.threshold": {
     "assessment": "supported",

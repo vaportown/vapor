@@ -153,20 +153,35 @@ impl LimitTurns {
 /// Inspect only the numbered choices of a recognized Codex request.
 fn codex_choice_key(screen: &VtScreen, menu: &ApprovalRequest, key: u8) -> bool {
     let lines = screen.visible_lines();
-    let mut rows = lines.iter().rev().filter_map(|line| {
-        let row = line.trim().trim_start_matches('›').trim_start();
-        let (number, label) = row.split_once(". ")?;
-        Some((number.parse::<usize>().ok()?, label))
-    });
+    let mut rows = lines
+        .iter()
+        .rev()
+        .map(|line| line.trim())
+        .filter(|row| !row.is_empty());
     for n in (1..=menu.choice_count).rev() {
-        let Some((number, label)) = rows.next() else {
+        // The last choice can have a footer below it. Above that choice,
+        // the first row we see is the end of the preceding label, even
+        // when its shortcut wrapped several rows below its number.
+        let mut last = None;
+        let Some((number, label)) = rows.find_map(|row| {
+            if n < menu.choice_count {
+                last.get_or_insert(row);
+            }
+            let row = row.trim_start_matches('›').trim_start();
+            let (number, label) = row.split_once(". ")?;
+            Some((number.parse::<usize>().ok()?, label))
+        }) else {
             return false;
         };
         if n != number {
             return false;
         }
         if (label.starts_with("Yes, ") || label.starts_with("No, "))
-            && label.as_bytes().ends_with(&[b' ', b'(', key, b')'])
+            && last
+                .unwrap_or(label)
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|hint| hint.as_bytes() == [b'(', key, b')'])
         {
             return true;
         }

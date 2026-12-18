@@ -148,6 +148,16 @@ vapor mission show guide --json |
   vapor mission edit guide --brief-stdin
 ```
 
+### Review a proposed edit
+
+In Vapor 0.7.61, open an idle Mission in `vapor tui` on its host. Press **i** and type a change such as “Check the guide every two hours.” Press **Ctrl+E** to see what the helper receives. **Enter** in the question editor opens a separate conversation.
+
+Press **Ctrl+P** to ask Opus for one preview. The host sends your draft, title, instructions, schedule, status and editable daily limit. The helper has 60 seconds and up to 3 fuel, separate from the Mission’s balance. The host needs an enrolled Claude harness with enough capacity.
+
+Read each old and new value. Use **Page Down** for longer edits. An interval change keeps the first UTC deadline. Paused Missions stay paused. Press **Ctrl+S** to save the reviewed revision or **Esc** to return to your draft. A preview expires after ten minutes.
+
+If the Mission changes, refresh it and review again. If you lose the reply after saving, check the current brief before asking again.
+
 ### Recover a lost reply
 
 Keep the command, request ID, host, and expected revision together. If a write to this Mission loses its reply, send those same bytes with `vapor mission command --json-stdin`. The host returns the result it recorded for that request.

@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
 use vapor_proto::{
-    AccountReadiness, AccountRecord, AcquireLeaseRequest, Lease, ModelTier, ProviderKind,
-    SessionId, missions::WorkClass,
+    AccountReadiness, AccountRecord, AcquireLeaseRequest, Lease, ProviderKind, SessionId,
+    missions::WorkClass,
 };
 use vapor_providers::{
     digest::{Attempt, Input},
@@ -312,6 +312,25 @@ async fn qualified(
     if !grant.vendors.contains(&ProviderKind::Claude) {
         return Err("unqualified");
     }
+    qualified_helper(
+        state,
+        db,
+        session_id,
+        automatic,
+        ModelFamily::Sonnet,
+        grant.max_microfuel,
+    )
+    .await
+}
+
+pub(crate) async fn qualified_helper(
+    state: &DaemonState,
+    db: &VaporStore,
+    session_id: SessionId,
+    automatic: bool,
+    family: ModelFamily,
+    max_microfuel: u64,
+) -> Result<(ModelRoute, AccountRecord, Lease, CapacityQuote), &'static str> {
     let accounts = state.accounts().await;
     // The last usable login can disappear while Trail is reading the turn.
     // Classify the same pool snapshot that supplies the route candidates.
@@ -325,7 +344,7 @@ async fn qualified(
         .collect();
     let home = state.effective_home_dir();
     let routes = crate::blocking::run(move || {
-        let prefs = MissionRoutingPreferences::fixed_order(vec![ModelFamily::Sonnet]);
+        let prefs = MissionRoutingPreferences::fixed_order(vec![family]);
         mission_routing::resolve_for_admission(
             &home,
             &home,
@@ -348,7 +367,7 @@ async fn qualified(
         else {
             continue;
         };
-        if headroom(state, db, account, &route.model, grant.max_microfuel, None)
+        if headroom(state, db, account, &route.model, max_microfuel, None)
             .await
             .is_none()
         {
@@ -358,7 +377,7 @@ async fn qualified(
             session_id: session_id.clone(),
             host_id: state.host_id().clone(),
             provider: ProviderKind::Claude,
-            tier: ModelTier::Hydrogen,
+            tier: family.tier(),
             exclude_accounts: accounts
                 .iter()
                 .filter(|a| a.id != account.id)
@@ -378,7 +397,7 @@ async fn qualified(
                 db,
                 account,
                 &route.model,
-                grant.max_microfuel,
+                max_microfuel,
                 Some(lease.token),
             )
             .await
@@ -412,7 +431,7 @@ async fn headroom(
     let fit = crate::trail::forecast(
         &path,
         &key,
-        Some((2 * max + quote.charged_since) as f64 / 1_000_000.0),
+        Some(max.checked_mul(2)?.checked_add(quote.charged_since)? as f64 / 1_000_000.0),
         Some(model),
     )
     .await?;
@@ -435,6 +454,21 @@ async fn headroom(
         })
         && state.mission_capacity_binding(&account.id, token).await == Some((key, observed));
     fits.then_some(quote)
+}
+
+pub(crate) async fn helper_receipt(
+    path: &Path,
+    model: &str,
+    usage: &vapor_providers::digest::Usage,
+) -> Option<(u64, String)> {
+    let quote=trail(path,"helper-receipt",&json!({"provider":"anthropic","model":model,"input":usage.input_tokens,
+        "output":usage.output_tokens,"cache_read":usage.cache_read_input_tokens,"cache_write":usage.cache_creation_input_tokens,
+        "cache_write_1h":usage.cache_creation.as_ref().map(|c|c.ephemeral_1h_input_tokens)})).await?;
+    let amount = quote["microfuel"].as_u64()?;
+    let basis = quote["basis"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 128)?;
+    Some((amount, basis.to_owned()))
 }
 
 #[derive(Clone)]
@@ -625,19 +659,13 @@ impl Job<'_> {
         let _ = self.state.release_lease(lease.token).await;
         let mut attempt = result?;
         let usage = attempt.usage.take().ok_or("usage")?;
-        let quote=trail(&self.path,"helper-receipt",&json!({"provider":"anthropic","model":route.model,"input":usage.input_tokens,
-            "output":usage.output_tokens,"cache_read":usage.cache_read_input_tokens,"cache_write":usage.cache_creation_input_tokens,
-            "cache_write_1h":usage.cache_creation.map(|c|c.ephemeral_1h_input_tokens)})).await.ok_or("usage")?;
-        let amount = quote["microfuel"].as_u64().ok_or("usage")?;
-        let basis = quote["basis"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 128)
+        let (amount, basis) = helper_receipt(&self.path, &route.model, &usage)
+            .await
             .ok_or("usage")?;
         let db = self.db.clone();
         let authority = self.authority.clone();
         let grant = self.grant.clone();
         let host = self.host.clone();
-        let basis = basis.to_owned();
         let measurements = observations.map(|permit| (permit, self.grant.session_id.clone()));
         let charged = crate::blocking::run(move || {
             let cost = Measured {

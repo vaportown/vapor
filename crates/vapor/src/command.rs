@@ -1797,6 +1797,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             let url="https://github.com/vaportown/vapor-spec/blob/main/FIELD.md#apps-in-the-shared-panel";
                             reads.borrow_mut().open_link(state, &handle, RexLink::AppDocs(url));
                         }
+                        Some(TuiAction::MissionEdit(request)) => {
+                            inputs.borrow_mut().edit(request,&client,&handle);
+                        }
                         Some(TuiAction::MissionChat(question)) => {
                             inputs.borrow_mut().chat(question,&client,&handle);
                         }

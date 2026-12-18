@@ -2413,7 +2413,7 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 18.5 | 25 |",
+      "before": "| Linux ARM64 (musl) | 18.5 | 25.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
@@ -3804,7 +3804,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 25.0",
+      "before": "\"executablesMiB\": 25.25",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -5403,8 +5403,27 @@
     },
     "rotation.agy-id": {
       "path": "crates/vapor-vt/src/antigravity_screen.rs",
-      "before": "time.is_empty() && error_id(&block[id..])",
-      "after": "time.is_empty()",
+      "before": "error_id(&block[id..])",
+      "after": "true",
+      "expect": ["rotation.signals"]
+    },
+    "rotation.agy-picker-editor": {
+      "path": "crates/vapor-vt/src/antigravity_screen.rs",
+      "before": "&& input.trim() == \">\"",
+      "after": "&& true",
+      "expect": ["rotation.signals"]
+    },
+    "rotation.agy-pro-time": {
+      "path": "crates/vapor-vt/src/antigravity_screen.rs",
+      "before": "matches!(hours.parse::<u8>(), Ok(1..=12))",
+      "after": "matches!(hours.parse::<u8>(), Ok(0..=24))",
+      "expect": ["rotation.signals"]
+    },
+    "rotation.agy-pro-description": {
+      "kind": "document",
+      "path": "README.md",
+      "before": " or the Google AI Pro quota limit notice",
+      "after": "",
       "expect": ["rotation.signals"]
     },
     "control.agy-rule": {
@@ -8946,7 +8965,7 @@
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 28.0",
+      "before": "\"executablesMiB\": 28.25",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8988,7 +9007,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 18.5 | 25 |",
+      "before": "| Linux ARM64 (musl) | 18.5 | 25.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"

@@ -377,23 +377,67 @@ fn backspace_releases_only_an_erased_plain_draft() {
 #[test]
 fn an_approval_repaint_cannot_offer_the_working_editor_to_the_inbox() {
     use crate::approvals::ApprovalMode;
-    let (mut pty, _reader, _written, pace) = idle_handoff_client();
+    for mode in [ApprovalMode::Auto, ApprovalMode::Off] {
+        check_approval_repaint(mode, ApprovalDraw::Complete);
+    }
+}
+
+// spec[verify session.commands.durable+2] spec[verify approval-request.reread]
+#[test]
+fn a_clipped_approval_owns_the_editor_before_review_starts() {
+    use crate::approvals::ApprovalMode;
+    for mode in [ApprovalMode::Auto, ApprovalMode::Off] {
+        check_approval_repaint(mode, ApprovalDraw::Clipped);
+    }
+}
+
+// spec[verify session.commands.durable+2] spec[verify approval-request.reread]
+#[test]
+fn a_queued_approval_redraw_stays_closed_until_the_client_confirms_progress() {
+    check_approval_repaint(
+        crate::approvals::ApprovalMode::Auto,
+        ApprovalDraw::RedrawQueued,
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApprovalDraw {
+    Complete,
+    Clipped,
+    RedrawQueued,
+}
+
+fn check_approval_repaint(mode: crate::approvals::ApprovalMode, draw: ApprovalDraw) {
+    use crate::approvals::ApprovalMode;
+    let (mut pty, reader, _written, pace) = idle_handoff_client();
     let (provider, menu, work, _) = approval_screens()[1];
     pty.provider = provider;
     let start = Instant::now();
     let session = SessionId("approval".into());
-    let mut approver = Approver::new(ApprovalMode::Auto, session.clone(), pace);
+    let mut approver = Approver::new(mode, session.clone(), pace);
     let mut tracker = StatusTracker::new(session, start, pace);
     tracker.set_base(Status::working());
     let mut inbox = Inbox::new(pace);
     let mut message = InboxMessage::simple("msg/approval", "Status?");
     message.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
-    pty.draw(menu.as_bytes());
-    assert!(
-        terminal_step(&mut approver, &mut pty, start)
-            .judge
-            .is_some()
+    let first = if draw == ApprovalDraw::Clipped {
+        menu.replace("$ cargo test", "$ cargo test\r\n  [… 3 lines] ⌃g view all")
+    } else {
+        menu.to_owned()
+    };
+    pty.draw(first.as_bytes());
+    ScreenView::read(&pty).track_menu_input(&mut approver, 0);
+    if draw == ApprovalDraw::RedrawQueued {
+        reader.reads.fetch_add(1, Ordering::Release);
+    }
+    let step = terminal_step(&mut approver, &mut pty, start);
+    assert_eq!(
+        step.judge.is_some(),
+        mode == ApprovalMode::Auto && draw == ApprovalDraw::Complete
     );
+    if draw != ApprovalDraw::Complete && mode == ApprovalMode::Auto {
+        assert!(approver.notice().is_none());
+    }
     inbox.offer(message);
     for (ms, screen, ready) in [
         (2, work, false),
@@ -402,7 +446,12 @@ fn an_approval_repaint_cannot_offer_the_working_editor_to_the_inbox() {
         (25, work, true),
     ] {
         let now = start + Duration::from_millis(ms);
-        pty.draw(screen.as_bytes());
+        if draw == ApprovalDraw::RedrawQueued && ms == 2 {
+            pty.absorb(screen.as_bytes(), false);
+        } else {
+            pty.draw(screen.as_bytes());
+        }
+        ScreenView::read(&pty).track_menu_input(&mut approver, 0);
         terminal_step(&mut approver, &mut pty, now);
         tracker.sync_permission(None, approver.notice(), true);
         let view = ScreenView::read(&pty);
@@ -419,13 +468,13 @@ fn an_approval_repaint_cannot_offer_the_working_editor_to_the_inbox() {
             view.at_empty_prompt,
             view.at_empty_working_composer,
             pty.screen.frame_complete(),
-            view.inbox_open(&tracker, approver.engaged()),
+            view.inbox_open(&tracker, &approver),
             tracker.is_idle(),
             tracker.is_working(),
             false,
             true,
         );
-        assert_eq!(poll, ready, "{ms} ms, {state:?}");
+        assert_eq!(poll, ready, "{mode:?} {draw:?} at {ms} ms, {state:?}");
         assert_eq!(
             inbox.tick(seen, &pty.modes, &mut |_| false),
             if ready {

@@ -198,6 +198,9 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     }
     let hint = |row: &str| MENU_HINTS.iter().any(|h| crate::rows::contains_ci(row, h));
 
+    if antigravity_screen::pro_menu(&rows) {
+        return true;
+    }
     let pointed_number = rows.iter().any(|row| marked(row).is_some_and(&numbered));
     if !pointed_number && !rows.iter().any(|row| hint(row)) {
         return false;
@@ -597,13 +600,24 @@ pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> b
         .enumerate()
         .rev()
         .skip_while(|(_, row)| row.iter().all(|cell| *cell == ' '))
-        .take(16)
+        .take(32)
         .find(|(_, row)| {
-            row.first() == Some(&'⚠')
-                && row[..=row.iter().rposition(|c| *c != ' ').unwrap_or(0)]
-                    .iter()
-                    .zip("⚠ Individual quota reached.".chars())
-                    .all(|(cell, expected)| *cell == expected)
+            if row.first() != Some(&'⚠') {
+                return false;
+            }
+            let text = &row[..=row.iter().rposition(|c| *c != ' ').unwrap_or(0)];
+            [
+                "⚠ Individual quota reached.",
+                "⚠ You've reached your Google AI Pro quota limit.",
+            ]
+            .into_iter()
+            .any(|prefix| {
+                text.iter()
+                    .copied()
+                    .map(crate::rows::norm_char)
+                    .zip(prefix.chars().map(crate::rows::norm_char))
+                    .all(|(cell, expected)| cell == expected)
+            })
         })
     else {
         return false;
@@ -645,11 +659,12 @@ pub fn antigravity_retry_interrupted(screen: &VtScreen, original: &str) -> bool 
     let lines = screen.visible_lines();
     // A narrow pane can wrap the menu's key row. Its cancel footer alone
     // suffices to *stop* a retry, even if we cannot identify the choices.
-    if lines
-        .iter()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .is_some_and(|line| line.trim_start().starts_with("esc to cancel"))
+    if offers_paid_usage_lines(&lines)
+        || lines
+            .iter()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .is_some_and(|line| line.trim_start().starts_with("esc to cancel"))
     {
         return true;
     }
@@ -676,7 +691,7 @@ pub fn classify_antigravity_lines(lines: &[String]) -> AntigravityState {
 ///   ([`crate::read_folder_question`]).
 /// - `CommandApprovalPrompt`: the screen ends in the client's own four-choice command menu.
 /// - `Working`: the composer sits above the `esc to cancel` footer.
-/// - `UsageLimitRefusal`: the individual quota notice and error ID sit above an empty editor.
+/// - `UsageLimitRefusal`: the individual or Google AI Pro quota notice and error ID sit above an empty editor.
 /// - `EmptyInputBox`: the composer is empty, or shows the client's mode hint, above the
 ///   client's footer.
 /// - `Unknown`: anything else, a typed draft included.
@@ -1089,6 +1104,111 @@ mod tests {
             assert_eq!(
                 classify_antigravity(&screen),
                 AntigravityState::UsageLimitRefusal
+            );
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn pro_limit_requires_a_complete_notice_and_an_idle_editor() {
+        let frame = crate::samples::ANTIGRAVITY_PRO_LIMIT;
+        let id = Some("11111111-2222-4333-8444-555555555555-1234");
+        let partial = feed_screen(20, 54, frame.split_once("Error ID:").unwrap().0);
+        assert!(antigravity_limit_started(&partial, id));
+        assert_eq!(antigravity_limit_id(&partial), None);
+        let wide = frame
+            .replace("limit.\r\nResets 9:05 PM.", "limit. Resets 12:59 AM.")
+            .replace("=\r\nargon", "=argon");
+        let narrow = frame
+            .replace("Google AI", "Google\r\nAI")
+            .replace("g1-upgrade", "g1-\r\nupgrade")
+            .replace(&"─".repeat(54), &"─".repeat(32))
+            .replace("             Claude Opus 5.5 · medium", "");
+        for (cols, text) in [(32, &*narrow), (54, frame), (102, &*wide)] {
+            let screen = feed_screen(20, cols, text);
+            assert_eq!(antigravity_limit_id(&screen).as_deref(), id, "{cols}");
+            assert!(!antigravity_limit_started(&screen, id));
+            assert!(antigravity_gemini_editor(&screen).is_none());
+        }
+        for other in [
+            frame.replace("⚠", "  ⚠"),
+            frame.replace("9:05", "0:05"),
+            frame.replace("9:05", "13:05"),
+            frame.replace("9:05", "9:60"),
+            frame.replace("9:05", "9:5"),
+            frame.replace("PM.", "PM"),
+            frame.replace("PM.", "later."),
+            frame.replace("AI Ultra:", "AI Ultra"),
+            frame.replace(".google/", ".example/"),
+            frame.replace("argon_cli_limit", "something_else"),
+            frame.replace("-1234\r\n", "-\r\n"),
+            frame.replace("\r\n>\r\n", "\r\n> draft\r\n"),
+            frame.replace("? for shortcuts", "esc to cancel"),
+            frame.replace(
+                "? for shortcuts",
+                "● Agent(self: review)  Working\r\n──────────────\r\n? for shortcuts",
+            ),
+            frame.replace(
+                "\r\n>\r\n",
+                "\r\n> Upgrade to AI Ultra\r\nAdd AI credits\r\n",
+            ),
+            frame.replace("\r\n>\r\n", "\r\n> Run this command?\r\n"),
+        ] {
+            assert_eq!(
+                antigravity_limit_id(&feed_screen(20, 96, &other)),
+                None,
+                "{other:?}"
+            );
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn moving_the_pro_selection_blocks_both_a_retry_and_a_switch() {
+        let menu = crate::samples::antigravity_pro_picker().replace("> Upgrade", "  Upgrade");
+        for choice in ["Add AI credits", "Switch model", "Not now"] {
+            let moved = menu.replace(&format!("  {choice}"), &format!("> {choice}"));
+            let screen = feed_screen(32, 54, &moved);
+            assert_eq!(antigravity_limit_id(&screen), None);
+            assert!(offers_paid_usage(&screen), "{choice}");
+            assert!(antigravity_retry_interrupted(&screen, "prior"), "{choice}");
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_matching_pro_picker_confirms_the_refusal_but_never_accepts_input() {
+        let frame = crate::samples::antigravity_pro_picker();
+        let id = "11111111-2222-4333-8444-555555555555-1234";
+        for text in [&frame, &frame.replace("Claude Opus 5.5", "Gemini 4 Carbon")] {
+            let screen = feed_screen(32, 54, text);
+            assert_eq!(antigravity_limit_id(&screen).as_deref(), Some(id));
+            assert!(antigravity_limit_started(&screen, None));
+            assert!(!antigravity_limit_started(&screen, Some(id)));
+            assert_eq!(antigravity_gemini_editor(&screen), None);
+            assert!(offers_paid_usage(&screen));
+            assert!(antigravity_retry_interrupted(&screen, id));
+        }
+        for other in [
+            frame.replace("resets 9:05", "resets 9:06"),
+            frame.replace("9:05 PM.", "9:05 AM."),
+            frame.replace("(Google AI Pro)", "(Other)"),
+            frame.replace("Upgrade to AI Ultra:\r\n", ""),
+            frame.replace("Error ID:", "Request:"),
+            frame.replace("\r\n>\r\n", "\r\n> keep my draft\r\n"),
+            frame.replace("Antigravity CLI", "● Agent  Running\r\nAntigravity CLI"),
+            frame
+                .replace("> Upgrade", "  Upgrade")
+                .replace("  Add AI", "> Add AI"),
+            frame.replace("Keyboard:", ""),
+            frame.replace("Claude Opus 5.5 · medium", "esc to cancel"),
+            frame.replace("  Switch model\r\n", ""),
+            format!("{frame}\r\nRun this command?"),
+        ] {
+            assert_eq!(
+                antigravity_limit_id(&feed_screen(32, 54, &other)),
+                None,
+                "{other:?}"
             );
         }
     }

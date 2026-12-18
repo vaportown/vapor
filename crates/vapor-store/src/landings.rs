@@ -78,10 +78,13 @@ impl LandingRecipient {
     }
 }
 
-/// A held notice may cross a reset while the waiter is disconnecting.
+/// The unmuted conversations that were registered when a notice was published.
+pub type LandingReaders = Vec<Arc<LandingRecipient>>;
+
+/// A notice can cross a reset before the daemon queues it.
 pub struct LandingNotice<'a> {
     pub id: &'a str,
-    pub held_for: Option<&'a LandingRecipient>,
+    pub readers: &'a [Arc<LandingRecipient>],
 }
 
 /// One session record registered on a landing.
@@ -383,11 +386,42 @@ impl VaporStore {
     #[must_use]
     pub fn landing_recipient(&self, record: &str, wrapper: Option<&str>) -> Arc<LandingRecipient> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .landing_lookups
-            .retain(|pending| pending.strong_count() != 0);
-        if let Some(reader) = guard
-            .landing_lookups
+        Self::recipient(&mut guard.landing_lookups, record, wrapper)
+    }
+
+    /// Snapshot the row and the identities together, before publishing the
+    /// notice. A reset may retire one reader while the others keep watching.
+    // spec[impl session.commands.durable+2]
+    pub fn landing_with_readers(
+        &self,
+        id: &str,
+    ) -> Result<Option<(LandingRow, LandingReaders)>, String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(row) = landing_rows(&guard.conn, "WHERE id = ?1", &[id.into()])?.pop() else {
+            return Ok(None);
+        };
+        let readers = row
+            .sessions
+            .iter()
+            .filter(|s| !s.muted)
+            .map(|s| {
+                Self::recipient(
+                    &mut guard.landing_lookups,
+                    &s.session,
+                    s.wrapper_session.as_deref(),
+                )
+            })
+            .collect();
+        Ok(Some((row, readers)))
+    }
+
+    fn recipient(
+        lookups: &mut Vec<std::sync::Weak<LandingRecipient>>,
+        record: &str,
+        wrapper: Option<&str>,
+    ) -> Arc<LandingRecipient> {
+        lookups.retain(|pending| pending.strong_count() != 0);
+        if let Some(reader) = lookups
             .iter()
             .filter_map(std::sync::Weak::upgrade)
             .find(|r| r.record == record && r.wrapper.as_deref() == wrapper)
@@ -399,7 +433,7 @@ impl VaporStore {
             wrapper: wrapper.map(str::to_owned),
             retired: AtomicBool::new(false),
         });
-        guard.landing_lookups.push(Arc::downgrade(&reader));
+        lookups.push(Arc::downgrade(&reader));
         reader
     }
 
@@ -737,7 +771,10 @@ impl VaporStore {
             if let Some(notice) = landing {
                 // A fresh registration can unmute the same record while an old
                 // fallback moves from the waiter list to the inbox.
-                if notice.held_for.is_some_and(|r| r.current_record().is_none())
+                if !notice.readers.iter().any(|r| {
+                    r.current_record() == Some(put.session)
+                        && r.wrapper.as_deref().is_none_or(|w| w == put.wrapper_session)
+                })
                     || conn.query_cached(
                         "SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND session = ?2 AND muted = 0",
                         &[notice.id.into(), put.session.into()],
@@ -1894,6 +1931,35 @@ mod tests {
 
     // spec[verify session.commands.durable+2]
     #[test]
+    fn a_landing_notice_must_match_its_recipient() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        store
+            .landing_register(&new("l-1", 81, "record-1"), 100)
+            .unwrap();
+        let other = NewLanding {
+            session: Some(("record-2", Some("wrapper-2"))),
+            ..new("l-1", 81, "record-2")
+        };
+        store.landing_register(&other, 101).unwrap();
+        let recipient = store.landing_recipient("record-2", Some("wrapper-2"));
+        let notice = LandingNotice {
+            id: "l-1",
+            readers: &[recipient],
+        };
+        let queued = store
+            .inbox_put_checked(
+                &put("landing/l-1/failed/abc", "Check failed."),
+                None,
+                Some(notice),
+                102,
+            )
+            .unwrap();
+        assert_eq!(queued, Queued::NoSession);
+        assert!(store.inbox("record-1").unwrap().is_empty());
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
     fn a_detached_fallback_cannot_enter_a_new_conversation_with_the_same_record() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
         let landing = new("l-1", 81, "record-1");
@@ -1906,10 +1972,10 @@ mod tests {
         store.inbox_reset("wrapper-1", None, 101).unwrap();
         store.landing_register(&landing, 102).unwrap();
         let fresh = store.landing_recipient("record-1", Some("wrapper-1"));
-        let queue = |reader: &LandingRecipient| {
+        let queue = |reader: &Arc<LandingRecipient>| {
             let notice = LandingNotice {
                 id: "l-1",
-                held_for: Some(reader),
+                readers: std::slice::from_ref(reader),
             };
             store
                 .inbox_put_checked(
