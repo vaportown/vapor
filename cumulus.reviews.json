@@ -500,8 +500,8 @@
   "pool.ranking": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared acquire_from and rotation_probe.rs on ac63bd3d with health.rs, ranking.rs, lease.rs, and slot_switch.rs. In both orders the default chose the started Claude harness at 35% and 89%, the reserve at 90% and 91%, and spread chose the reserve throughout. Missing readings remained eligible. Held and other-provider preferences could not override eligibility or provider order. The selection hook and 340 core tests passed. Six rotation tests and the Codex upgrade fixture confirmed the bounded wait preserves fallback, skips replaced profiles, and leaves Claude untouched during a Codex comparison.",
-    "fingerprint": "e47c306ed1d2773e46f887789b33aa0afdb51c2b5103b9567542d48d80104595"
+    "evidence": "On 455d1da5 with rotation_probe.rs blob 043f0b0f, command.rs and swap.rs pin the initial provider. The daemon waits for a pending Codex seat comparison before ledger selection. Reviewed ranking.rs, health.rs, lease.rs, slot_switch.rs, and the 1,000 ms hook limit in state.rs. In both orders the default favored the started Claude harness at 35% and 89% and the reserve at 90% and 91%. Spread favored the reserve throughout. Missing usage preserved eligibility and a manual hold blocked it. Eight rotation tests, all 344 core tests, and the daemon selection hook passed.",
+    "fingerprint": "7e3be4a16de5e8d7523adfd7676b2384c361f4d3035736c7d0a4ca4e5d4d5e48"
   },
   "pro.monthly": {
     "assessment": "supported",
