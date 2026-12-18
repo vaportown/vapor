@@ -319,9 +319,9 @@
   },
   "messaging.fallback": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "At e00460de, the isolated host and wrapper delivered one side question 26 ms after the editor became free. During redraws, a side question and an urgent message reached the editor in 309 and 335 ms from the send command. An occupied editor received no input. Host, client, and autopilot tests covered partial echoes, expiry, and older hosts. A fallback to the main prompt retains the original deadline. Compared both modes with the guide and CLI help.",
-    "fingerprint": "d57a2a6e655dedb0932d8677739bbe053cbbf7d8f7a2ba2e67b59fa2fff595fd"
+    "date": "2026-12-18",
+    "evidence": "On 3a0ecd37 with autopilot.rs blob 5acb327b, the Enter retry guard is specific to Mission effect IDs. I compared the eight passages with vapor msg send --help, the inbox and delivery policy, and the recipient checks. The workspace tests passed for the first free frame during redraws, expired Enter, human activity in every mode, idle main fallback, and the original deadline after fallback. The wrapper caps live claims from older hosts at two minutes.",
+    "fingerprint": "594235a6d788b9eb6b925fd4b55b639d6a8b2667ebe43c84871b394bfc57c26b"
   },
   "messaging.reset": {
     "assessment": "supported",

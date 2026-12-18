@@ -270,12 +270,13 @@ impl VaporStore {
         };
         inner.conn.with_tx(|conn| {
             let candidates = conn.query_cached(
-                "SELECT e.mission,e.key,i.id,i.state,i.outcome FROM mission_effects e JOIN mission_actors a ON a.id=e.mission AND a.origin_host=?3
-                 LEFT JOIN session_inbox i ON i.id='mission/'||e.mission||'#fx='||e.key
+                "SELECT e.mission,e.key,i.id,i.state,i.untyped FROM mission_effects e JOIN mission_actors a ON a.id=e.mission AND a.origin_host=?3
+                 LEFT JOIN (SELECT id,state,claimed_at,outcome IN ('refused','empty','too_long') AS untyped
+                            FROM session_inbox) i ON i.id='mission/'||e.mission||'#fx='||e.key
                  WHERE e.command='session.prompt@1' AND e.state IN ('started','unknown')
                    AND ((e.state='started' AND (?1=1 OR (i.state='claimed' AND ?2>=i.claimed_at+120)))
                      OR i.state IN ('delivered','cancelled')
-                     OR (i.state='failed' AND (e.state='started' OR i.outcome IN ('refused','left_in_editor','empty','session_ended'))))
+                     OR (i.state='failed' AND (e.state='started' OR i.untyped)))
                  ORDER BY e.created,e.mission,e.step,e.idx LIMIT 16",
                 &[i64::from(restart).into(), at.into(),host.into()],
             )?;
@@ -285,13 +286,10 @@ impl VaporStore {
                 let key = row.get_string(1);
                 let (state, reason, result) = match row.get_string(3).as_str() {
                     "delivered" => ("ok", None, Some(json!({"delivered":true}))),
-                    "failed" => match row.get_string(4).as_str() {
-                        "left_in_editor" => ("failed", Some("left_in_editor"), None),
-                        "refused" | "empty" => ("failed", Some("refused"), None),
-                        "session_ended" => ("failed", Some("ended"), None),
-                        // A partial write or an unconfirmed Enter may have reached the harness.
-                        _ => ("unknown", Some("unclear"), None),
-                    },
+                    // spec[impl journal.failed-fenced]
+                    // Older wrappers could report session_ended or left_in_editor
+                    // after Enter. Neither rules out delivery, even on a late report.
+                    "failed" if row.get_i64(4) == 1 => ("failed", Some("refused"), None),
                     "cancelled" => ("failed", Some("cancelled"), None),
                     "queued" => {
                         let fenced = conn.execute_cached(

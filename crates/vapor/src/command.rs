@@ -3067,11 +3067,9 @@ async fn run_provider(
         };
         // A message that arrives as the session ends has nobody to type it.
         let lost_tx = event_tx.clone();
-        let lost = move |id| {
-            let _ = lost_tx.send(ToDaemon::InboxSettled(
-                id,
-                crate::autopilot::INBOX_SESSION_ENDED,
-            ));
+        let lost = move |id: String| {
+            let outcome = crate::autopilot::untyped_on_exit(&id);
+            let _ = lost_tx.send(ToDaemon::InboxSettled(id, outcome));
         };
         let reset_watch = Arc::clone(&inbox_recipient);
         let poller = spawn_session_task(
