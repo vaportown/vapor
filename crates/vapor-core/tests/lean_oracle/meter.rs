@@ -97,6 +97,77 @@ fn window(used: u16, reset: Option<u64>) -> Option<QuotaWindow> {
     })
 }
 
+// spec[ref routing.explain.output] Keep the first changed deadline separate
+// from the first changed decision. The provider also checks model availability.
+#[test]
+fn first_changed_meter_answers() {
+    let mut client = shared_oracle().map(|mutex| mutex.lock().unwrap());
+    let mut pair = client
+        .as_deref_mut()
+        .map(|c| LedgerComparison::new(c).unwrap());
+    let reading = |id: &str, at, resets: &[Option<u64>]| {
+        let mut account = ready_account(id, ProviderKind::Antigravity);
+        account.usage = Some(UsageSnapshot {
+            observed_at_secs: at,
+            groups: resets
+                .iter()
+                .map(|&r| group(None, window(10_000, r)))
+                .collect(),
+            ..Default::default()
+        });
+        account
+    };
+    let whole = [Some(4_600), Some(1_060)];
+    let last = u64::MAX;
+    for (a, b, expected) in [
+        (
+            reading("a", 1000, &whole),
+            reading("b", 1000, &whole[..1]),
+            (Some(1060), Some(1000)),
+        ),
+        (
+            reading("a", 1000, &whole),
+            reading("b", 1000, &[Some(1060), Some(4600)]),
+            (None, None),
+        ),
+        (
+            reading("a", 1000, &[None]),
+            reading("b", 1000, &[Some(1900)]),
+            (Some(1900), Some(1000)),
+        ),
+        (
+            reading("a", last - 900, &[Some(last)]),
+            reading("b", last - 900, &[None]),
+            (Some(last), Some(last)),
+        ),
+    ] {
+        // Scan each fixture's active seconds, including the last clock tick.
+        let mut seconds = (0..=4_601).chain(last - 901..=last);
+        let blocked = seconds
+            .clone()
+            .find(|&t| account_limit(&a, t) != account_limit(&b, t));
+        let deadline = seconds.find(|&t| account_limit_until(&a, t) != account_limit_until(&b, t));
+        assert_eq!((blocked, deadline), expected);
+        if let Some(pair) = &mut pair {
+            pair.upsert(a).unwrap();
+            pair.upsert(b).unwrap();
+            let show = |t: Option<u64>| t.map_or_else(|| "-".into(), |n| n.to_string());
+            assert_eq!(
+                pair.oracle.request("METER_DIFF\ta\tb"),
+                format!("OK\tMETER_DIFF\t{}\t{}", show(blocked), show(deadline))
+            );
+        }
+    }
+    if let Some(pair) = pair {
+        assert_eq!(
+            pair.oracle.request("METER_DIFF\ta\tmissing"),
+            "ERR\tMISSING_ACCOUNT"
+        );
+        assert_eq!(pair.meter_checks, 8);
+        println!("4 meter pairs compared against Lean");
+    }
+}
+
 #[test]
 fn every_two_group_pattern_and_summary() {
     let mut client = shared_oracle().map(|mutex| mutex.lock().unwrap());

@@ -5,6 +5,8 @@ use super::*;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
+mod quota;
+
 struct Installation(PathBuf);
 impl Drop for Installation {
     fn drop(&mut self) {

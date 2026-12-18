@@ -778,20 +778,32 @@ fn collect_routes(
     prefs: Option<&MissionRoutingPreferences>,
     find: impl Fn(&str) -> Option<PathBuf>,
 ) -> Result<Vec<ModelRoute>, String> {
-    let (discovery, mut waiting) = match query {
-        Query::Routes(discovery) => (discovery, None),
-        Query::Explain(rows) => (Discovery::Preview, Some(rows)),
-    };
     let prefs = match prefs {
         Some(prefs) => prefs.clone(),
         None => load_preferences(home)?,
     };
     let order = prefs.order(class);
-    let mut routes = Vec::new();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    routes_at(home, cwd, order, accounts, query, now, find)
+}
+
+fn routes_at(
+    home: &Path,
+    cwd: &Path,
+    order: &[ModelFamily],
+    accounts: &[AccountRecord],
+    query: Query<'_>,
+    now: u64,
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<Vec<ModelRoute>, String> {
+    let (discovery, mut waiting) = match query {
+        Query::Routes(discovery) => (discovery, None),
+        Query::Explain(rows) => (Discovery::Preview, Some(rows)),
+    };
+    let mut routes = Vec::new();
     let mut refreshed = BTreeSet::new();
     let mut problems = BTreeSet::new();
     let mut jobs = Vec::new();
