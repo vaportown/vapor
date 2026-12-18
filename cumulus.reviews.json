@@ -518,8 +518,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "CI 50196727235 measured the Fast runtime at 21.656258 MiB and the installation at 28.016670 MiB. Runtime and installed bytes were 22,701,416 and 29,364,336 on GNU, 24,007,744 and 31,949,184 on x86-64 musl, 19,366,232 and 26,278,832 on ARM64 musl, and 17,342,784 and 23,090,240 on Apple silicon. With the verification changes applied to 365716b5, both release_limits tests and all 12 budget tool tests passed. The guide matches all four rows and the separate 6.25 MiB Trail limit. Both archive paths measure the extracted hard links and distinct plugin host before smoke tests and enforce the result. In standard and official modes, fixtures passed every exact limit and rejected all 24 one-byte overruns.",
-    "fingerprint": "9191c317f828b5967cfd59c89ad4fee36e164c7bba9720545079bbe250fdc558"
+    "evidence": "At 13986b21, CI 50207789046 job 154844736402 measured 24,069,184 runtime bytes and 32,006,528 installed bytes on x86-64 musl. Run 50207578877 measured 31,981,952 installed bytes on that target. Sync proposed the same 30.75 MiB cap as 7a51d697. Both release_limits tests, 12 sync tests, and 3 timing tests passed. All four rows and the 6.25 MiB Trail limit match. The archive test measures the extracted hard links and distinct host before subprocess checks and enforces the result after ABI checks. Release candidates also measure a staged official build. Standard and official fixtures passed every exact limit and rejected all 24 one-byte overruns.",
+    "fingerprint": "1a7cf7f1686aed268da6b62001937bac59354039856e0f8496a682ba6640cbc2"
   },
   "release.shares": {
     "assessment": "supported",
