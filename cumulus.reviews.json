@@ -31,9 +31,9 @@
   },
   "dispatch.panel": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "On base 9a593e89, the Rex composer still carries the current block to dispatch. The local feature check affects only prompts with possible links. Both client paths pass the same beside parameter to the same host and leave rejection and unconfirmed dispatch handling unchanged. The journey tests retained the draft and retry controls after a lost reply.",
-    "fingerprint": "63c885b57c20abcf4d5f8c6a6b0ee59bcb55f33db8358de3b80fdb5a75ae5168"
+    "date": "2026-12-18",
+    "evidence": "Compared RexPanel focus and dispatch with the same handle passed to the session scheduler. The request, target, and reply channel stay with the caller. The terminal dispatch, mixed grid, and focus tests kept the list beside its new session, retained running programs, and rejected an ambiguous launch or stale focus. Explicit windows and pane caps took precedence.",
+    "fingerprint": "8842c06cb0f84925cc1e5991cf167ec400d4a9c8c01976479351dac63ddfdb59"
   },
   "dispatch.placement": {
     "assessment": "supported",
@@ -55,9 +55,9 @@
   },
   "event.forum": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "forum_answers.rs 42701f74805b keeps the event in the transaction with the answer. Store tests covered the disabled trigger, local and synced answers, absence of names and messages, rollback, and startup reconciliation. The relay version records a clock and an optional ID without copying an answer.",
-    "fingerprint": "28da1ba603fc2c60ef380472cac719976707d78663e964ab7463d04745f09742"
+    "date": "2026-12-18",
+    "evidence": "Checked the startup reconciliation and supervisor loop against forum_wake.rs and the store tests. With events off the SQL trigger woke the Mission. With events on, a local or synced answer recorded its post ID and state fields without the text or author. A failed write rolled back both records. Restart filled a missing event once.",
+    "fingerprint": "33bec58628e70af39794b522c122b1701bd5c055663bf536d00947b2ee453c2f"
   },
   "event.log": {
     "assessment": "supported",
@@ -331,9 +331,9 @@
   },
   "mission.answers": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Reviewed both wake paths and the lifecycle fixture against 2e44e386. Store tests verified the exact question, unrelated answers, a projected answer before funding and single consumption. Reading a local preview in the list or detail left paused and ended Missions idle. The shared prompt still includes the approved Forum answer.",
-    "fingerprint": "d0c3150a4307d1e3b242090d759b372d25127220e1171f67b496deefc555baa2"
+    "date": "2026-12-18",
+    "evidence": "Compared the Mission supervisor and both wake paths with the store restart and replay fixtures. A replayed cursor started no second pass. A private lifecycle run kept an unrelated project out of the answer, retained a paused pass, and delivered the decision to one new pass after resume. The scheduler keeps the same supervisor body and shutdown behavior.",
+    "fingerprint": "2104030528d9ac8f72cd25245e236f7b5669ca16ef0b1fb582e608ae71b0531d"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -602,8 +602,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On the crates tree 105851456482 I traced the screen and log readers for all three clients. The PTY tests switched Codex once after a single approval key and a refusal. The redraw tests covered a queued frame, a clipped command, and a wrapped shortcut. Antigravity switched on both the individual and Google AI Pro refusals with a reset time, an error ID, and an empty editor. A log entry, a draft, or navigation in the picker could not start the switch.",
-    "fingerprint": "b6f1c4b1f0f1f5399b11bd7dfc41d19f3d2a7200a49b4dfa5c0ed1e01d88e266"
+    "evidence": "Ran the limit parser and PTY tests with the individual and Google AI Pro notices, a quote, later activity, a draft, and the quota picker. A private three-client replay passed in each order at 62 and 147 columns. The Claude handoff test accepted a 64 KiB session receipt and reproduced the old selection of a clipped prefix one byte above that limit. The bounded reader rejects the clipped record.",
+    "fingerprint": "3849b621a8788ae726acfe169cf7ec4dd84f455d03b921178b2fbd86ca5e4589"
   },
   "routing.threshold": {
     "assessment": "supported",

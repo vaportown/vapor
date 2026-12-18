@@ -833,7 +833,7 @@ impl DaemonState {
         let owners = parse_env_logins("VAPOR_PR_SHEPHERD_OWNERS");
         let authors = parse_env_logins("VAPOR_PR_SHEPHERD_AUTHORS");
         let state = self.clone();
-        tokio::spawn(async move {
+        crate::spawn_background(async move {
             if interval_secs == 0 {
                 return;
             }

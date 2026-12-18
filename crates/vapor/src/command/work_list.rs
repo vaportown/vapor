@@ -68,7 +68,7 @@ impl Reader {
         let (mut tx, rx) = oneshot::channel();
         self.pending = Some((query.clone(), rx));
         let client = client.clone();
-        handle.spawn(async move {
+        crate::client::spawn_session_task(handle, async move {
             tokio::select! {
                 biased;
                 _ = tx.closed() => {}
