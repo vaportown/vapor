@@ -206,8 +206,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "crates/vapor-vt/src/codex_screen.rs on fix/codex-limit-after-tool-summary (based on c9c186817): limit_notice_above skips four-space-indented collapsed command summary rows directly under a Codex usage-limit refusal without altering history_bottom, waiting_above, quota_meter, or health counters; all health.recovery passages remain accurate. Verified with cargo test -p vapor-vt (196 unit tests plus proptest and integration suites), cargo clippy -p vapor-vt --all-targets -- -D warnings, cargo fmt --all -- --check, verify-repo.sh, and vapor-spec ci-check.sh.",
-    "fingerprint": "492b5a4b422c5edb9d7621add37204a8f9923c729e016ccf63d1bbb02f8f6290"
+    "evidence": "Merge of main dc95a95c into the 0.7.75 candidate. For this claim main changed only codex_screen.rs, where limit_notice_above skips collapsed command summary rows under a Codex usage-limit refusal. This branch changed only private_file.rs and swap.rs. The Unix reader still opens relative to the checked directory, Windows checks each ancestor and the opened file, and the wrapper applies its own variables over the PTY builder base, which on Unix are the same values. The two sides touch different files and both were reviewed on their own trees. On the merged tree on a second Mac, the 196 vapor-vt unit tests, 30 codex_screen tests, 16 private_file tests and 83 health tests passed, with strict workspace Clippy.",
+    "fingerprint": "1b023cc7f209a56c8612138639ceb7cbb19a33479b0b7736e4dddd119c157ccb"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -218,14 +218,14 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On merge tree 1433b34783 with Trail 0.6.14, the automatic replay excluded earlier turns, handled sign-in and repeated settings, and settled in-flight use after withdrawal. The workspace tests covered allowance rechecks and interrupted charges. mission_digest.rs updates pane titles only after an applied commit.",
-    "fingerprint": "dfce0450b772c3ccd359e21c7b8f2466541f5ef15d78a5ce2541e39fd7ab5c5b"
+    "evidence": "Merge of main dc95a95c into the 0.7.75 candidate. Main changed automatic_summaries.rs, mission_digest.rs and events_v2.rs, reviewed there on merge tree 1433b34783 with Trail 0.6.14: the automatic replay excluded earlier turns, handled sign-in and repeated settings, and settled in-flight use after withdrawal. This branch changed none of those files. It changed the Windows archive inventory check that trail.bundle covers, which still packages the pinned Trail 0.6.14 reader. Windows run 50373160679 staged that reader and opened and withdrew an indexed reply through it. On the merged tree on a second Mac, the 30 vapord tests for automatic summaries, Mission digests and prompt history passed.",
+    "fingerprint": "1b0e6c62587b2966c6d57bfdba4146249ba9828c07527699b43dd66403c665a8"
   },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On merge tree 1433b34783 with Trail 0.6.14, the packaged reader returned human prompts and refused session imports. The fixture rejected a bad checksum and version, planned twice without writing, applied once, and retried only the changed source. backfill-prompt-history.py limits each page to 64 exchanges and each request to 5 MiB.",
-    "fingerprint": "92719433acb44e4bd3ab8ba423d65c6d1badf5b43f96e98ca3ed283f35e92955"
+    "evidence": "Merge of main dc95a95c into the 0.7.75 candidate. Main changed prompt_history.rs, reviewed there on merge tree 1433b34783 with Trail 0.6.14: the packaged reader returned human prompts, refused session imports, rejected a bad checksum and version, planned twice without writing, applied once and retried only the changed source. This branch changed none of the import code. It changed the Windows archive inventory check that trail.bundle covers, and Windows run 50373160679 staged the pinned reader and read an indexed reply through it. On the merged tree on a second Mac, test-prompt-history-limits.py passed and the 30 vapord tests for automatic summaries, Mission digests and prompt history passed.",
+    "fingerprint": "a815b488d75af7325aed92ecdba2a640e412bd07bcd817db7651a8791ef65faf"
   },
   "history.original": {
     "assessment": "supported",
