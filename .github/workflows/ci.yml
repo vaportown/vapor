@@ -649,8 +649,8 @@ jobs:
         run: bash scripts/check-view-budgets.sh
       # The optional feature needs a second Cargo graph. Build it after
       # measurement on this runner, outside the timed host smoke suite.
-      - name: Exercise the private Apple view socket and its C interface
-        run: cargo test --locked -p vapor-os -p vapor-app-core --features vapor-app-core/view --lib watch
+      - name: Exercise the private Apple socket, paired carrier and Watch C interface
+        run: cargo test --locked -p vapor-os -p vapor-app-core --features vapor-app-core/paired-watch --lib watch
 
   vocab:
     name: Client vocabulary (Linux)
