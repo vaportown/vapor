@@ -266,7 +266,10 @@ def run(directory, parent_namespace):
             "--probe-interval-secs",
             "0",
         ]
-        if not person_cli:
+        if person_cli:
+            # The isolated host needs an implicit Mission for its synthetic wrapper.
+            environment["VAPOR_KERNEL"] = "on"
+        else:
             environment["VAPOR_DAEMON_URL"] = "unix://" + str(endpoint)
             command += ["--socket", endpoint]
 
@@ -316,6 +319,7 @@ def run(directory, parent_namespace):
                 f["name"] for f in meta["features"]
             }
             if person_cli:
+                assert "local-session-keep-v1" in {f["name"] for f in meta["features"]}
                 check_person_mailbox(vapor, project, environment, meta["host"])
                 check_person_directory(vapor, home, environment)
             scope = {"host_id": meta["host"], "project": "demo"}
@@ -457,6 +461,39 @@ def run(directory, parent_namespace):
                     "Vapor: " + PASSAGE
                 ]
                 assert ADJACENT.encode() not in (home / "input").read_bytes()
+                # spec[verify list.one]
+                if person_cli:
+                    # Keep this synthetic wrapper only after its disclosure is settled.
+                    code, tasks = request("/v1/tasks", bearer=token)
+                    assert code == 200
+                    current, = [task for task in tasks if task["id"] == target]
+                    subject = {
+                        "host_id": meta["host"],
+                        "task_id": target,
+                        "session_id": current["session_id"],
+                        "created_at_secs": current["created_at_secs"],
+                    }
+                    code, kept = request(
+                        "/v2/missions/keep",
+                        {"request_id": "keep-one-list", "subject": subject},
+                        token,
+                    )
+                    assert code == 200 and kept["subject"] == subject
+                    marker = "kept/" + kept["mission"]
+                    args = [vapor, "sessions"]
+                    listed = subprocess.check_output(
+                        args, env=environment, cwd=project, text=True, timeout=10,
+                    )
+                    ids = [line.split()[0] for line in listed.splitlines() if line.strip()]
+                    assert ids.count(marker) == 1 and ids.count(target) == 1
+                    # Session processes cannot discover a person's kept Missions.
+                    scoped = subprocess.run(
+                        args, env=environment | {"VAPOR_SESSION_ID": subject["session_id"]},
+                        cwd=project, text=True, capture_output=True, timeout=10,
+                    )
+                    assert marker not in scoped.stdout and marker not in scoped.stderr
+                    assert (home / "turns").read_text().splitlines() == ["Vapor: " + PASSAGE]
+                    print("Verified a kept Mission and live session in one packaged CLI list.")
     print(
         "The reviewed Field selection reached exactly one existing wrapper turn; replay returned its original disposition."
     )

@@ -1989,7 +1989,8 @@
       "maxAgeDays": 365,
       "statement": "The local person can create an empty app in the terminal, review a signed design, and share or suggest changes. Sharing the design keeps personal items and favorites on the device.",
       "sources": [
-        {"path": "crates/vapor/src/command.rs", "range": {"start": "let personal = crate::client::require_person_context(\"Apps\").is_ok()", "end": "local_apps: tui_apps_path(&daemon_label, personal, vapor_os::paths::data_dir()),"}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "fn personal_workspace() -> bool {", "end": "&& env::var_os(crate::client::CLOUD_TOKEN_ENV).is_none()"}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "let personal = personal_workspace();", "end": "local_apps: tui_apps_path(&daemon_label, personal, vapor_os::paths::data_dir()),"}},
         {"path": "crates/vapor-tui/src/app.rs", "line": "&& key == KeyCode::Char('6')"},
         {"path": "crates/vapor-tui/src/local_apps.rs", "range": {"start": "fn review(", "end": "fn navigate(index: &mut usize, offset: &ListOffset, count: usize, key: Key, visible: usize) {"}},
         {"path": "crates/vapor-tui/src/local_apps/form.rs", "range": {"start": "for field in item_fields(&app.view) {", "end": "Ok(Command::SaveItem {"}},
