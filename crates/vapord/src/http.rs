@@ -242,6 +242,7 @@ fn scoped_router(
         protected = protected
             .merge(crate::events_v2::guarded_read(
                 crate::prompt_history::routes()
+                    .merge(crate::routing_preview::review_routes())
                     .merge(crate::state::rex_panes::routes())
                     .merge(crate::panel::routes())
                     .merge(crate::forum_quotes::routes(state.clone()))
@@ -1628,6 +1629,8 @@ mod tests {
             "/v1/history/forget",
             "/v1/history/summary-grants",
             "/v1/history/auto-summaries",
+            "/v1/history/auto-summaries/selection",
+            "/v1/routing/review",
             "/v1/missions/commands",
             "/v1/missions/runs/a/checkpoint",
             "/v1/missions/runs/a/context",

@@ -163,10 +163,13 @@
         {"action":"Import with no signed-in client.","expect":"The terminal explains where to sign in and offers another import.","image":"first-run-empty.svg"},
         {"action":"Try again after signing in to two Codex profiles.","expect":"Set up routing lists both harnesses together and shows the launch command.","image":"first-run-routing.svg"},
         {"action":"Press d to see routing details.","expect":"The default order appears for each kind of work. Escape returns to the launch command.","image":"first-run-details.svg"},
-        {"action":"Return to Add harnesses and lose the service during import.","expect":"Retry checks the service before offering another import.","image":"first-run-retry.svg"}
+        {"action":"Return to Add harnesses and lose the service during import.","expect":"Retry checks the service before offering another import.","image":"first-run-retry.svg"},
+        {"action":"Recover with Claude Code and Codex ready and press Enter after routing.","expect":"Vapor recommends summaries for new Claude Code conversations. Model, effort, sources, and original replies are available.","image":"first-run-summaries.svg"},
+        {"action":"Press a, m, e, then s to review all sources, a Sonnet release, and high reasoning effort.","expect":"The review names all three sources, what Claude receives, and the fuel limits. Sending requires a separate confirmation.","image":"first-run-consent.svg"},
+        {"action":"Press Escape, resize to 30 columns, and choose o.","expect":"The choice of original replies stays visible and saves once without sending session text.","image":"first-run-originals.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/onboarding.rs","crates/vapor-tui/src/lib.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/onboarding.rs","crates/vapor/src/command.rs","crates/vapor/src/daemon.rs","crates/vapor/src/systemd.rs","crates/vapor/src/client.rs"]
+      "sources":["crates/vapor-tui/src/onboarding.rs","crates/vapor-tui/src/onboarding/summaries.rs","crates/vapor-tui/src/lib.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/onboarding.rs","crates/vapor/src/command.rs","crates/vapor/src/daemon.rs","crates/vapor/src/systemd.rs","crates/vapor/src/client.rs"]
     },
     "propose-session-app": {
       "title":"Offer an app from the enrolled session",

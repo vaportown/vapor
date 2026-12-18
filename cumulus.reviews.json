@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Merge of main dc95a95c into the 0.7.75 candidate. Main changed automatic_summaries.rs, mission_digest.rs and events_v2.rs, reviewed there on merge tree 1433b34783 with Trail 0.6.14: the automatic replay excluded earlier turns, handled sign-in and repeated settings, and settled in-flight use after withdrawal. This branch changed none of those files. It changed the Windows archive inventory check that trail.bundle covers, which still packages the pinned Trail 0.6.14 reader. Windows run 50373160679 staged that reader and opened and withdrew an indexed reply through it. On the merged tree on a second Mac, the 30 vapord tests for automatic summaries, Mission digests and prompt history passed.",
-    "fingerprint": "1b0e6c62587b2966c6d57bfdba4146249ba9828c07527699b43dd66403c665a8"
+    "evidence": "On 0.7.75 with main 41d6dc6b and the pinned Trail 0.6.14 reader, the isolated automatic and digest replays passed. Prior conversations stayed excluded. A sign-in wait survived repeated settings. Completed turns produced chapters without per-turn grants. Duplicate, interrupted, and oversized turns did not trigger extra calls. Withdrawing consent kept the late cost and suppressed publication. The private restart replay also verified ownership and original reply withdrawal.",
+    "fingerprint": "561f58e72adaafaf964fce3c75eed3f6dba9f9367df9948ad03df9174618db4d"
   },
   "history.import": {
     "assessment": "supported",
@@ -248,8 +248,8 @@
   "install.first-run": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "At dc95a95c with the harness ID changes, vapor.town/install.sh matched scripts/install.sh (SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533). Both installer target and release choice fixtures passed. The first-run journey required consent for service setup and import and recovered from failure. The CLI test for a lost import reply rechecked the pool. Both local Antigravity ID spellings require the native login before setup offers a launch.",
-    "fingerprint": "2bd42ab54b350647e3f76a849b81fb3aab078d296c591a5e8137b271e10dbc5f"
+    "evidence": "The installer on 3a0ecd37 matched vapor.town/install.sh on December 18, 2026 (SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533). The installer tests covered --open, no terminal, a failed download, and a competing executable. The CLI and first-run tests verified consent for setup, import, and summaries, both local Antigravity ID forms, recovery after a lost import reply, and original replies at 30 columns.",
+    "fingerprint": "8fbe5a8e4a7d121025af416b722b178481084699ecbf06c3178f5387bd046396"
   },
   "install.glibc": {
     "assessment": "supported",
@@ -368,14 +368,14 @@
   "mission.effort": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Ran the effort, setup interview, catalog, and routed PTY cases. Astra preferred persistent to max and ultra, then fell back to the highest available effort without persistent. The simulated Codex preview kept persistent on a waiting Astra row and the ready route. The setup prompt distinguishes no routes from waiting models. The PTY kept the class and passed the selected effort on a provider switch. The shared catalog selection also kept the effort on a single Antigravity enrollment.",
-    "fingerprint": "e33a2850c2b8714de91dffa7c572f8003c2b5d27cdb802b117297fb5afc491bd"
+    "evidence": "On 3a0ecd37 with the model picker, traced the work class and requested effort through preview and launch. The catalog test chose persistent for Astra with max and ultra, max for Sol, and ultra for Astra with medium and ultra. The setup prompt and routed PTY tests passed. The guide asks for the requested effort, retry times, empty results, and approval before saving.",
+    "fingerprint": "7f21095630eb0663899cc565d17c6358acfc19f7eb064b600a6faffb7581ecde"
   },
   "mission.families": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared all three family orders with vapor-core and tested numeric releases and family order in the native CLI fixtures. Reversing the final list broke both routing claims. Verified available and limited Astra, a Claude family with an unknown reset, different Gemini and third-party resets, a stale sign-in under a session limit, and a held Antigravity slot. A private daemon queried only the eligible and capped profiles. The sole ready route survived 256 waiting profiles. Compared preview and admission with a held active login beside an older name. Neither queried it until the hold cleared.",
-    "fingerprint": "059faf3225f79a22424a1fd04e640fc3528a4763bc5f1ca6ed208e999968a5de"
+    "evidence": "Compared the three orders in docs/missions.md with MissionRoutingPreferences on 1f306d78 and the summary picker changes. The core and provider routing tests passed, including numeric releases, quota and model limits, manual holds, and a switching login. Reversing the returned order in a Cumulus probe flagged both routing claims.",
+    "fingerprint": "5430f0a919a9da37e459abe0e86e8e815843b4354945976ac519249cb12cdd5d"
   },
   "mission.fuel": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "CI run 50364860212 measured 23,347,496 GNU and 24,671,296 musl runtime bytes on x86-64. The sync helper raised only those runtime caps to 22.5 and 23.75 MiB. Both release_limits tests passed. Both archive modes call runtime-sizes.py. Hard-linked command fixtures with a separate plugin host passed at all four targets’ caps and failed one byte over each runtime, combined, and Trail limit.",
-    "fingerprint": "6e89f34cee555109d54ecd62fb550a2c9bff976d3a47f648809840b15293deeb"
+    "evidence": "Measured the Apple silicon and Linux ARM64 musl runtime images in run 50390326223 at 89793ae4. Compared budgets.json, the guide, the archive script, and both release test modes. Ran cargo test -p vapor --test release_limits. On all four targets, hard-linked command names, a separate plugin host, and Trail passed exactly at all three limits. Adding one byte to any one of the runtime, combined native executables, or Trail failed independently. Retained the historical release measurements.",
+    "fingerprint": "4fa1b69c88b01da4b4c251e963c75c3065a01e26c3daccb03e74689e3b756ba9"
   },
   "release.shares": {
     "assessment": "supported",

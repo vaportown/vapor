@@ -853,4 +853,119 @@ fn codex_astra_defaults_to_persistent_while_effort_order_keeps_max_and_ultra_abo
     assert_eq!(offers[0].effort, "persistent");
     assert_eq!(offers[1].model, "gpt-6.2-sol");
     assert_eq!(offers[1].effort, "max");
+
+    let without_persistent = codex_offers(&[serde_json::json!({
+        "model":"gpt-6.3-astra",
+        "supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"ultra"}]
+    })]);
+    assert_eq!(without_persistent[0].effort, "ultra");
+}
+
+// spec[verify helper.no-tools+2] spec[verify harness.slot.exclusive-switching]
+#[test]
+fn summary_probes_skip_a_held_or_switching_slot_even_with_a_ready_account() {
+    let env = Installation::new();
+    let mut account = env.account(ProviderKind::Claude);
+    let prefs = MissionRoutingPreferences::fixed_order(vec![ModelFamily::Sonnet]);
+    for state in ["parked", "switching", "invalid"] {
+        account.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state": state}),
+        );
+        let _ = resolve_using(
+            &env.0,
+            &env.0,
+            WorkClass::Routine,
+            std::slice::from_ref(&account),
+            Discovery::Summary,
+            Some(&prefs),
+            |_| panic!("inactive slot reached a helper probe"),
+        );
+    }
+}
+
+// spec[verify helper.no-step-up]
+#[test]
+fn picker_reuses_one_probe_but_saving_and_launching_recheck_all_sonnet_releases() {
+    let env = Installation::new();
+    let account = env.account(ProviderKind::Claude);
+    let profile = Path::new(account.config_dir.as_deref().unwrap());
+    env.script("claude", r#"#!/bin/sh
+case "$1" in
+auth) printf '{"loggedIn":true,"apiProvider":"firstParty","authMethod":"claude.ai","configDirectory":"%s","orgId":"test-org","email":"fixture@example.test"}\n' "$CLAUDE_CONFIG_DIR";;
+*) read -r msg
+   printf 'x' >> "$CLAUDE_CONFIG_DIR/checks"
+   if test -f "$CLAUDE_CONFIG_DIR/withdrawn"; then
+       printf '%s\n' '{"type":"control_response","response":{"request_id":"vapor-models","response":{"models":[]}}}'
+   else
+       printf '%s\n' '{"type":"control_response","response":{"request_id":"vapor-models","response":{"models":[{"value":"sonnet","resolvedModel":"claude-sonnet-4-5","supportedEffortLevels":["low","high"]},{"value":"sonnet","resolvedModel":"claude-sonnet-4-6","supportedEffortLevels":["medium"]}]}}}'
+   fi;;
+esac
+"#);
+    let prefs = MissionRoutingPreferences::fixed_order(vec![ModelFamily::Sonnet]);
+    let discover = |mode| {
+        resolve_using(
+            &env.0,
+            &env.0,
+            WorkClass::Routine,
+            std::slice::from_ref(&account),
+            mode,
+            Some(&prefs),
+            |name| Some(env.0.join(name)),
+        )
+        .unwrap()
+    };
+    for _ in 0..2 {
+        let models = discover(Discovery::SummaryPreview);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].model, "claude-sonnet-4-6");
+        assert_eq!(models[0].summary_efforts().collect::<Vec<_>>(), ["medium"]);
+        assert_eq!(
+            models[1].summary_efforts().collect::<Vec<_>>(),
+            ["low", "high"]
+        );
+    }
+    assert_eq!(fs::read(profile.join("checks")).unwrap(), b"x");
+    assert_eq!(discover(Discovery::Summary).len(), 2);
+    fs::write(profile.join("withdrawn"), []).unwrap();
+    assert!(discover(Discovery::Summary).is_empty());
+    assert_eq!(fs::read(profile.join("checks")).unwrap(), b"xxx");
+}
+
+// spec[verify helper.small-tier] spec[verify helper.no-step-up]
+#[test]
+fn sonnet_options_are_the_advertised_efforts_for_the_selected_release() {
+    let catalog = serde_json::json!({"response":{"response":{"models":[
+        {"value":"sonnet", "resolvedModel":"claude-sonnet-4-6[1m]",
+         "supportedEffortLevels":["max","unknown","low","low"]},
+        {"value":"sonnet", "resolvedModel":"claude-sonnet-4-5",
+         "supportedEffortLevels":["medium"]},
+        {"value":"sonnet", "resolvedModel":"claude-opus-4-6",
+         "supportedEffortLevels":["high"]}
+    ]}}});
+    let offers = claude_offers(&catalog);
+    assert_eq!(offers.len(), 2);
+    assert_eq!(offers[0].effort, "max");
+    assert_eq!(offers[0].efforts, ["low", "max"]);
+    assert_eq!(offers[1].efforts, ["medium"]);
+}
+
+// spec[verify routing.config.conditional-write+2]
+#[test]
+fn two_routing_editors_cannot_replace_each_others_order() {
+    let home = Installation::new();
+    let path = &home.0;
+    let original = load_preferences(path).unwrap();
+    let mut first = original.clone();
+    first.routine.reverse();
+    let mut second = original.clone();
+    second.complex.reverse();
+    assert!(save_reviewed_preferences(path, &original, &first).unwrap());
+    assert!(!save_reviewed_preferences(path, &original, &second).unwrap());
+    assert_eq!(load_preferences(path).unwrap(), first);
+    assert!(save_reviewed_preferences(path, &first, &second).unwrap());
+    assert_eq!(load_preferences(path).unwrap(), second);
+    fs::write(preference_path(path), "{").unwrap();
+    assert!(save_reviewed_preferences(path, &second, &original).is_err());
+    assert_eq!(fs::read(preference_path(path)).unwrap(), b"{");
 }

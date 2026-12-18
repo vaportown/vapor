@@ -10,6 +10,10 @@ pub use media::{
 };
 use serde::{Deserialize, Serialize};
 
+/// A summary route must also advertise the selected level for its release.
+// spec[impl helper.no-step-up]
+pub const SUMMARY_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
 /// Local input to a scope digest. A rename or progress update may change the
 /// displayed text while the person is reading. A different instruction, workflow,
 /// wrapper or project must end that read. Never publish these inputs in a reply.
