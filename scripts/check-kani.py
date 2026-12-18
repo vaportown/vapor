@@ -34,6 +34,30 @@ SCREEN_ASSERTIONS = {
 }
 
 
+def check_totals(name, body):
+    # The verifier numbers assertions and covers together, but reports their
+    # totals separately. Rebuild the summary from the individual results.
+    rows = re.findall(
+        r'^Check (\d+): (.+)\n[ \t]*- Status: (\w+)\n[ \t]*- Description: "', body, re.M,
+    )
+    if (len(rows) != len(re.findall(r"^Check ", body, re.M))
+            or len(rows) != len(re.findall(r"^[ \t]*- Status:", body, re.M))):
+        raise ValueError(f"{name} has incomplete check results")
+    if len({prop for _, prop, _ in rows}) != len(rows):
+        raise ValueError(f"{name} has duplicate check results")
+    counts = Counter()
+    for index, (number, prop, status) in enumerate(rows, 1):
+        allowed = ("SATISFIED",) if ".cover." in prop else ("SUCCESS", "UNREACHABLE")
+        if number != str(index) or status not in allowed:
+            raise ValueError(f"{name} expected check {index}, got {number}: {prop} {status}")
+        counts[status] += 1
+    unreachable = counts["UNREACHABLE"]
+    total = counts["SUCCESS"] + unreachable
+    expected = f"0 of {total} failed" + (f" ({unreachable} unreachable)" if unreachable else "")
+    if not total or re.findall(r"^ \*\* (.* failed.*)$", body, re.M) != [expected]:
+        raise ValueError(f"{name} expected one summary with {expected}")
+
+
 def check(report, status):
     if status != 0:
         raise ValueError(f"cargo kani exited {status}")
@@ -52,11 +76,7 @@ def check(report, status):
     for name, body in zip(names, blocks[2::2]):
         if re.findall(r"^VERIFICATION:- (.+)$", body, re.M) != ["SUCCESSFUL"]:
             raise ValueError(f"{name} has no unique success")
-        summaries = re.findall(r"^ \*\* (.* failed.*)$", body, re.M)
-        if len(summaries) != 1 or not re.fullmatch(
-            r"0 of [1-9]\d* failed( \(\d+ unreachable\))?", summaries[0]
-        ):
-            raise ValueError(f"{name} has no unique passing check summary")
+        check_totals(name, body)
         assertions = re.findall(
             r'^Check \d+: (\S+)\.assertion\.\d+\n\s*- Status: SUCCESS\n'
             r'\s*- Description: "(.*)"$', body, re.M,
