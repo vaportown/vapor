@@ -22,7 +22,7 @@ The default provider is `.local`. A missing runtime throws. The client keeps no 
 | `client.isInstalled(provider)` | Looks for an app bundle or executables. Does not establish compatibility. |
 | `await client.status(provider)` | Checks the running local service or asks the local CLI whether a hosted harness is available. Returns `isReady`, `issue`, `guidance`, and optional `local` model details. Sends no prompt. |
 | `try await client.startLocal()` | Connects to the signed service. If needed, starts its background helper and checks the protocol. |
-| `try await client.verifyLocal()` | Asks the local model for a one-word answer. A nonempty response confirms generation. Try a representative request separately. |
+| `try await client.verifyLocal()` | Asks for one word with a limit of 16 tokens, or 96 for Inkling 2 Mini. A nonempty response confirms generation. Try a representative request separately. |
 | `try await client.prepare(progress:)` | Requests setup from an app-owned backend after user confirmation. The shared socket does not accept downloads. Use `AgentClient.localSetupURL` to open setup in Vapor. |
 
 Display `LocalAgentStatus.displayName` and `bytes` before a download. For `.available` and `.damaged`, offer setup or repair. For `.installing`, show progress in the app managing the download. Wait for `.busy` to clear. Ask the person to free storage or memory for `.insufficientSpace` or `.insufficientMemory`. `.unsupported` means the Mac cannot run this backend. Confirm `.ready` with a sample before leaving connectivity.
@@ -34,7 +34,7 @@ When `AgentError.vaporUnavailable` occurs, check the installation and update the
 <!-- claim[agents.sdk] -->
 An on-device request uses the local backend. The default backend connects through a same-user Unix socket and checks the peer’s Apple signing identity and protocol before sending prompt text. It does not use the hosted CLI. An app that supplies its own `LocalAgentBackend` is responsible for enforcing offline inference.
 
-The shared model accepts text from local processes running as the same user. A same-user process can request inference. Do not put private conversation history, project access, or write authority in the model server. The app owns the files and tools. Keep model setup separate from a turn.
+The shared model accepts text from local processes running as the same user. The SDK refuses to launch the service, connect to it, or serve it when the process inherits a Vapor session marker. This check does not isolate one same-user app from another. Keep private conversation history, project access, and write authority out of the model server. The app owns the files and tools. Keep model setup separate from a turn.
 
 For a hosted request the client checks `consentID == preview.id` before launching the CLI. This ID hashes the protocol, provider, and normalized JSON. It detects changes. It cannot establish that a person reviewed the request. Display `provider.displayName` and the complete `preview.text`, ask the person, and use the ID once in the approval handler. Rebuild the preview for every follow-up. The app controls what it includes in this JSON. Vapor adds fixed response instructions and formats the messages for the selected client.
 
@@ -50,7 +50,7 @@ Use trusted client installations. The SDK limits the command arguments and check
 
 ## Requests and tools
 
-Call `preview(text:using:)` for a question. Call `preview(_:using:)` with UTF-8 JSON for history and tool definitions. The [request decoder](../swift/VaporAgents/Request.swift) accepts this subset of the Chat Completions format.
+Call `preview(text:using:)` for a question. Call `preview` with UTF-8 JSON for history and tool definitions. The [request decoder](../swift/VaporAgents/Request.swift) accepts this subset of the Chat Completions format.
 
 <!-- watch[agents.sdk] -->
 ```json
@@ -126,5 +126,7 @@ Each apply rechecks the file’s identity and bytes, stages the replacement in t
 Implement [LocalAgentBackend](../swift/VaporAgents/Agent.swift) in the process managing weights. Return a model status without network access. Download only during explicit `prepare(progress:)` and report progress from zero through one. Check cancellation in both setup and generation. Validate each `LocalAgentPrompt` before loading the model. Stream text with `onText` and return the concatenated result.
 
 For a backend supporting native function calls, `prompt.nativeSystem` supplies system instructions without JSON formatting directions when the request includes tools. Decode `messages` and `tools` from `prompt.user`, disable automatic tool execution, and translate the model’s proposals into the envelope above. Reject malformed or incomplete native calls. A backend using text output can use `prompt.system` and `prompt.user` directly.
+
+Some models follow a short JSON example more reliably than native tool calls. Compare both on representative requests. Use `try client.preview(data, using: .local, localToolFormat: .structuredText)` to require text output. You can also pass `localToolFormat: .structuredText` to `run` for the whole local loop. The backend receives the same messages and tool definitions with `nativeSystem` set to `nil`. The same schema checks apply. Hosted requests accept only the default `.automatic`.
 
 Initialize `AgentClient(local: backend)` to use an in-process model. The default socket is reserved for the signed Vapor for Mac service. Keep an app-owned backend private to its own app. Check the [client](../swift/VaporAgents/Client.swift), [server](../swift/VaporAgents/LocalAgentServer.swift), and [hosted command](../crates/vapor/src/command/agent.rs) for protocol 1 behavior.

@@ -9,7 +9,7 @@ import Foundation
 public final class LocalAgentServer: @unchecked Sendable {
     /// Only the signed Vapor app may occupy the shared socket. Other builds can
     /// use AgentClient(local:) with their in-process backend.
-    public static var canServeSignedClients: Bool { LocalHost.signedHost }
+    public static var canServeSignedClients: Bool { !AgentLaunchContext.wrapped() && LocalHost.signedHost }
 
     private let backend: any LocalAgentBackend
     private let endpoint: LocalEndpoint

@@ -44,6 +44,18 @@ private actor Script: LocalAgentBackend {
     #expect(messages[2]["content"] as? String == "9")
 }
 
+@Test func structuredTextPersistsAcrossToolObservations() async throws {
+    let model = Script()
+    let tool = try AgentTool(name: "duration", description: "Read duration.")
+    let reply = try await AgentClient(local: model).run(
+        "How long?", tools: [tool], using: .local, localToolFormat: .structuredText
+    ) { _ in ["9"] }
+    #expect(reply.text == "The clip lasts 9 seconds.")
+    let prompts = await model.prompts
+    #expect(prompts.count == 2)
+    #expect(prompts.allSatisfy { $0.nativeSystem == nil && $0.system.contains("exactly one JSON object") })
+}
+
 @Test func turnsAndResultsHaveHardLimits() async throws {
     let tool = try AgentTool(name: "duration", description: "Read duration.")
     await #expect(throws: AgentError.roundLimit) {

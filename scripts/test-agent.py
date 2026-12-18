@@ -7,6 +7,8 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import platform
+import re
 import runpy
 import select
 import struct
@@ -90,6 +92,36 @@ def send(stream, user):
     stream.flush()
 
 
+def check_guide(home):
+    # Compiling the declarations alone misses Swift 6 isolation errors at
+    # the call site. Emit intermediate code and never run the guide.
+    snippets = []
+    for name in ("agents-swift.md", "agent-api.md"):
+        text = (Path(__file__).resolve().parents[1] / "docs" / name).read_text()
+        snippets.extend(
+            block for block in re.findall(r"```swift\n(.*?)\n```", text, re.S) if "import VaporAgents" in block
+        )
+    assert len(snippets) >= 4, "Missing Swift guide examples"
+    source = home / "Guide.swift"
+    source.write_text("\n\n".join(snippets) + """
+
+@main
+private struct ExampleApp {
+    static func main() async throws {
+        let client = AgentClient()
+        _ = try await title("Sample", client: client) { _, _ in false }
+    }
+}
+""")
+    output = Path(options.scratch_path or ".build") / "debug"
+    subprocess.run(
+        ["xcrun", "swiftc", "-swift-version", "6", "-target", f"{platform.machine()}-apple-macosx14.0",
+         "-parse-as-library", "-emit-sil",
+         "-I", output, "-I", output / "Modules", "-o", os.devnull, source],
+        timeout=60, check=True,
+    )
+
+
 def replay(vapor, home, env, account, _frame, request, _running, _person):
     assert env["VAPOR_DAEMON_URL"] == "unix://" + str(home / "host.sock")
 
@@ -162,6 +194,7 @@ def replay(vapor, home, env, account, _frame, request, _running, _person):
             command.extend(["-j", options.jobs])
         subprocess.run(command, check=True, timeout=180,
                        env=dict(os.environ, VAPOR_AGENT_TEST_BIN=str(home / "bin")))
+        check_guide(home)
         assert (home / "calls").read_text().splitlines()[5:] == ["claude"] * 2 + ["codex"] * 2 + ["agy"] * 2
         assert not request("/v1/snapshot")[1]["leases"]
         print("The Swift app completed a two-turn tool call on each provider.")

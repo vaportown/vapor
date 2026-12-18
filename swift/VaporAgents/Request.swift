@@ -34,11 +34,13 @@ struct AgentRequest: Sendable {
         return String(system.dropLast(suffix.count))
     }
 
-    init(_ object: Object, for provider: AgentProvider) throws {
-        try self.init(object, validateLocalPrompt: provider == .local)
+    init(_ object: Object, for provider: AgentProvider, localToolFormat: LocalToolFormat) throws {
+        try self.init(object, validateLocalPrompt: provider == .local, localToolFormat: localToolFormat)
     }
 
-    private init(_ object: Object, validateLocalPrompt: Bool) throws {
+    private init(
+        _ object: Object, validateLocalPrompt: Bool, localToolFormat: LocalToolFormat = .automatic
+    ) throws {
         guard object.hasOnly("messages", "tools", "temperature", "max_tokens", "seed"),
               let messages = object["messages"] as? [Object], (1...256).contains(messages.count),
               let functions = (object["tools"] ?? [Object]()) as? [Object], functions.count <= 128,
@@ -78,7 +80,10 @@ struct AgentRequest: Sendable {
             if !functions.isEmpty { system += "\n" + Self.toolFormat }
             user = try AgentJSON.encode(["messages": Array(dialogue), "tools": functions])
         }
-        prompt = LocalAgentPrompt(system: system, user: user, maxTokens: min(tokens, 2048), temperature: temperature)
+        prompt = LocalAgentPrompt(
+            system: system, user: user, maxTokens: min(tokens, 2048), temperature: temperature,
+            localToolFormat: functions.isEmpty ? .automatic : localToolFormat
+        )
         if validateLocalPrompt { try prompt.validate() }
     }
 

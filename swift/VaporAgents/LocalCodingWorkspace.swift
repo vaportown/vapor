@@ -158,7 +158,7 @@ public actor LocalCodingWorkspace {
         _ = changes.popLast()
     }
 
-    /// Decline just one proposal in a multi-file review.
+    /// Decline one proposal in a multi-file review.
     public func discard(_ id: String) {
         staged.removeAll { $0.review.id == id }
     }
@@ -241,11 +241,12 @@ public actor LocalCodingWorkspace {
             case "list_files":
                 let names = try files.list(path)
                 result = names.isEmpty ? "No source files found here." : names.joined(separator: "\n")
-                onActivity("Listed \(path) (\(names.count) entries)")
+                let count = names.count == 1 ? "1 entry" : "\(names.count) entries"
+                onActivity("Listed \(WorkspaceFiles.displayFolder(path)) (\(count))")
             case "find_text":
                 guard let query = arguments["query"] else { throw LocalCodingError.invalidEdit }
                 result = try files.find(query, in: path)
-                onActivity("Searched \(path) for “\(query)”")
+                onActivity("Searched \(WorkspaceFiles.displayFolder(path)) for “\(query)”")
             case "read_file":
                 let file = try files.read(path)
                 reads[path] = file

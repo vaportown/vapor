@@ -8,9 +8,21 @@ import Testing
 
 private let ready = LocalAgentStatus(modelID: "model", displayName: "Test", bytes: 123, state: .ready)
 
+@Test func everySessionMarkerPreventsASharedHostLaunch() throws {
+    #expect(Set(AgentLaunchContext.markers).count == 6)
+    for marker in AgentLaunchContext.markers {
+        let environment = [marker: ""]
+        #expect(throws: AgentError.vaporUnavailable) {
+            try AgentLaunchContext.requirePerson { environment.keys.contains($0) }
+        }
+    }
+    try AgentLaunchContext.requirePerson { _ in false }
+}
+
 private actor Model: LocalAgentBackend {
     var calls = 0
     var preparations = 0
+    var lastPrompt: LocalAgentPrompt?
     let reply: String
     let state: LocalAgentStatus
     let pause: Bool
@@ -32,12 +44,27 @@ private actor Model: LocalAgentBackend {
 
     func generate(_ prompt: LocalAgentPrompt, onText: @escaping @Sendable (String) -> Void) async throws -> String {
         try prompt.validate()
+        lastPrompt = prompt
         calls += 1
         begin.yield()
         defer { end.yield() }
         if pause { try await Task.sleep(for: .seconds(15)) }
         for part in reply { onText(String(part)) }
         return reply
+    }
+}
+
+@Test func readinessRequiresVisibleTextWithinTheModelBudget() async throws {
+    for (id, limit) in [("gemma-4-e2b", 16), ("inkling-2-mini", 96)] {
+        let status = LocalAgentStatus(modelID: id, displayName: id, bytes: 1, state: .ready)
+        let model = Model("ready", state: status)
+        #expect(try await AgentClient(local: model).verifyLocal() == status)
+        let prompt = try #require(await model.lastPrompt)
+        #expect(prompt.maxTokens == limit)
+        #expect(prompt.temperature == 0)
+        let empty = Model(" \n ", state: status)
+        await #expect(throws: AgentError.invalidResponse) { try await AgentClient(local: empty).verifyLocal() }
+        #expect(await empty.calls == 1)
     }
 }
 
@@ -142,6 +169,35 @@ private func signal(_ events: AsyncStream<Void>) async throws {
 private let sample = Data(#"""
 {"messages":[{"role":"user","content":"Move the title"}],"tools":[{"type":"function","function":{"name":"move","description":"Set the title position","parameters":{"type":"object","properties":{"x":{"type":"integer","minimum":1,"maximum":20},"id":{"type":["number","string"]},"values":{"type":"array","items":{"type":"boolean"}}},"required":["x"],"additionalProperties":false}}}]}
 """#.utf8)
+
+@Test func structuredTextCrossesTheSocketWithoutLosingTheSchema() async throws {
+    let model = Model(#"{"text":"","tool_calls":[{"name":"move","arguments":{"x":2}}]}"#)
+    let fixture = try Fixture(model)
+    defer { fixture.close() }
+    let native = try fixture.client.preview(sample)
+    let text = try fixture.client.preview(sample, using: .local, localToolFormat: .structuredText)
+    #expect(native.id != text.id)
+    #expect(native.text == text.text)
+    #expect(native.request.prompt.nativeSystem != nil)
+    let reply = try await fixture.client.complete(text)
+    #expect(reply.toolCalls.first?.name == "move")
+    let prompt = try #require(await model.lastPrompt)
+    #expect(prompt.nativeSystem == nil)
+    #expect(prompt.system == native.request.prompt.system)
+    #expect(prompt.user == native.request.prompt.user)
+    #expect(throws: AgentError.invalidResponse) {
+        try text.validateResponse(#"{"text":"","tool_calls":[{"name":"move","arguments":{"x":0}}]}"#)
+    }
+    #expect(throws: AgentError.invalidRequest) {
+        try LocalAgentPrompt(
+            system: prompt.system, user: #"{"messages":[],"tools":[]}"#,
+            maxTokens: 64, localToolFormat: .structuredText
+        ).validate()
+    }
+    #expect(throws: AgentError.invalidRequest) {
+        try fixture.client.preview(sample, using: .codex, localToolFormat: .structuredText)
+    }
+}
 
 @Test func acceptOnlyCompleteValidatedProposals() async throws {
     let model = Model(#"{"text":"Review this edit","tool_calls":[{"name":"move","arguments":{"x":2,"id":"abc","values":[true]}}]}"#)

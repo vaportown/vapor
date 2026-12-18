@@ -182,6 +182,10 @@ struct WorkspaceFiles: Sendable {
         }
     }
 
+    static func displayFolder(_ path: String) -> String {
+        path == "." || path.isEmpty ? "the project" : path
+    }
+
     func find(_ query: String, in path: String) throws -> String {
         let hits = try search(query, in: path)
         return hits.isEmpty ? "No matches in the files searched." : hits.map {
@@ -254,7 +258,7 @@ struct WorkspaceFiles: Sendable {
               term.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else { return [] }
         let folders = try list(".").filter { $0.hasSuffix("/") }.map { String($0.dropLast()) }
         let folder = folders.first(where: words.contains) ?? "."
-        onActivity("Searched \(folder) for “\(term)”")
+        onActivity("Searched \(Self.displayFolder(folder)) for “\(term)”")
         let hits = try search(term, in: folder)
         for hit in hits where !["md", "txt", "json"].contains((hit.path as NSString).pathExtension.lowercased()) {
             try include(hit.path)

@@ -2,8 +2,8 @@
   "agents.sdk": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Swift 6 package and protocol 1 in the Vapor 0.7.71 source. Ran agent-example demo twice and declined a hosted prompt. The use-agent-sdk replay completed two approved turns per provider on a private daemon with scripted clients and verified malformed replies, cancellation, and slot release. Swift tests rejected changed approvals, an unsafe executable, untrusted sockets, path traversal, links, stale edits, and malformed tool calls. Verified independent file approvals, bounded format correction, and undo. All four Swift guide examples typechecked. Live provider access and signed model setup require separate qualification.",
-    "fingerprint": "3b31353ec4856c45843422a537fe369b4375176ac7643201924884d877d5c035"
+    "evidence": "Vapor 0.7.71 source, Swift 6 package and protocol 1. The use-agent-sdk replay completed two approved turns per provider on a private daemon with scripted clients and verified cancellation and slot release. The 34 Swift tests cover changed approval, an unsafe executable, session markers, structured tool output across the socket, per-model probe limits, blank answers, untrusted sockets, bounded format correction, stale edits, and undo. The external Swift app ran the clip example and declined its hosted request. Compiled all four guide examples with a main actor caller. A separate local model fixture preserved the source before review and restored its bytes on undo. Hosted provider credentials and signed model setup require separate qualification.",
+    "fingerprint": "caf379fdd848b2f2e61cfb4cfa33ab9065065abee29a5a469fdbac5bac82d38c"
   },
   "apps.terminal": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Run 50239450557 on PR 646 measured 23,093,792 bytes for the installed runtime. Recalculated the five exceeded target limits and the installed runtime limit in quarter-MiB steps. After the reporting change, all 12 sync tests passed. In both build modes the producer reported exact sizes for four targets and flagged each one-byte overflow. The independent Trail check held. Workspace reports matched measured shares with odd and even savings.",
-    "fingerprint": "5cfb9d6ff4321da3218a9704036e7d586a692a2fbefea3e24a577d59adb5304d"
+    "evidence": "Vapor 0.7.71, PR 657. CI run 50295625467 measured 19,693,912 runtime bytes and 26,606,512 installed bytes for Linux ARM64 musl in standard and official builds. The sync tool raised only this runtime limit to 19 MiB. Traced both archive test paths through runtime-sizes.py. For all four targets a hard-linked CLI and daemon with separate plugin host and Trail files passed at the exact ceilings. A one-byte excess in each separate measure failed. The guide keeps the measurements for prior releases.",
+    "fingerprint": "d5c141c68021d1b9b83031ac69d4e132ec619bf10447f19ddd287d320eb00b36"
   },
   "release.shares": {
     "assessment": "supported",

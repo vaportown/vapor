@@ -72,6 +72,7 @@ enum LocalHost {
 
         func start() throws {
             try Task.checkCancellation()
+            try AgentLaunchContext.requirePerson()
             if let lastLaunch, lastLaunch.duration(to: .now) < .seconds(5) { return }
             let process = Process()
             process.executableURL = try executable()
@@ -132,6 +133,7 @@ struct LocalConnection: LocalAgentBackend {
     private func exchange(
         _ prompt: LocalAgentPrompt?, onText: @escaping @Sendable (String) -> Void
     ) async throws -> AgentWireReply {
+        if endpoint.path == LocalEndpoint.standard.path { try AgentLaunchContext.requirePerson() }
         let socket = try AgentSocket(timeout: prompt == nil ? .seconds(5) : .seconds(120))
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()

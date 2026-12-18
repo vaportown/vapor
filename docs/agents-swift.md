@@ -58,6 +58,8 @@ send a prompt to a provider, or change a project without asking me.
 
 ## Get ready before losing connectivity
 
+Open the app from Applications or run the example in a regular terminal. An app started inside a Vapor session cannot start or use the shared model service. The scripted demo uses its own in-process backend.
+
 <!-- watch[agents.sdk] -->
 1. Start with **On this Mac**. Call `await client.status(.local)` for the current state without launching a process. A closed service can look unavailable.
 2. When the person selects the local model, call `try await client.startLocal()`. A compatible, signed Vapor for Mac can start in the background. Show the returned model name, byte count, and readiness. If the app is missing or its protocol differs, update Vapor for Mac and retry.
@@ -105,7 +107,7 @@ import VaporAgents
 
 func title(
     _ question: String, client: AgentClient,
-    approve: (AgentProvider, String) async -> Bool
+    approve: @MainActor @Sendable (AgentProvider, String) async -> Bool
 ) async throws -> String? {
     let preview = try client.preview(text: question, using: .codex)
     guard await approve(preview.provider, preview.text) else { return nil }

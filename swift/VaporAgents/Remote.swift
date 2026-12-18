@@ -4,6 +4,23 @@
 import Darwin
 import Foundation
 
+/// Match the person-only boundary in the CLI and Vapor for Mac. Check
+/// presence, including empty values. Never copy a credential into a child.
+enum AgentLaunchContext {
+    static let markers = [
+        "VAPOR_SESSION_ID", "VAPOR_ACCOUNT_ID", "VAPOR_TASK_ID",
+        "VAPOR_SESSION_TOKEN", "VAPOR_SESSION_CREDENTIAL", "VAPOR_SESSION_LINK_CREDENTIAL",
+    ]
+
+    static func wrapped(present: (String) -> Bool = { getenv($0) != nil }) -> Bool {
+        markers.contains(where: present)
+    }
+
+    static func requirePerson(present: (String) -> Bool = { getenv($0) != nil }) throws {
+        if wrapped(present: present) { throw AgentError.vaporUnavailable }
+    }
+}
+
 struct RemoteAgent: Sendable {
     private let directories: [String]
 
@@ -95,9 +112,7 @@ struct RemoteAgent: Sendable {
             "PATH": directories.joined(separator: ":"),
         ]
         // Preserve restrictions inherited from a session without forwarding credentials.
-        if ProcessInfo.processInfo.environment.keys.contains(where: {
-            $0.hasPrefix("VAPOR_SESSION_") || ["VAPOR_TASK_ID", "VAPOR_ACCOUNT_ID"].contains($0)
-        }) {
+        if AgentLaunchContext.wrapped() {
             environment["VAPOR_SESSION_ID"] = "inherited"
         }
         process.environment = environment

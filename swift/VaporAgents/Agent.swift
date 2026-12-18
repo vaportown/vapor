@@ -28,7 +28,12 @@ public enum AgentError: String, Error, LocalizedError, Codable, Sendable {
         switch self {
         case .invalidRequest: "Check the request size, messages, and tool definitions."
         case .consentRequired: "Review the request and approve sending it to the selected provider."
-        case .vaporUnavailable: "Install or update Vapor, then try again."
+        case .vaporUnavailable:
+            if AgentLaunchContext.wrapped() {
+                "Open the app from Applications outside a Vapor session, then try again."
+            } else {
+                "Install or update Vapor, then try again."
+            }
         case .providerUnavailable: "Check the provider’s installation and sign-in with Vapor."
         case .setupRequired: "Open Vapor and prepare the local model while online."
         case .busy: "The model is busy. Try again after the current request finishes."
@@ -131,25 +136,40 @@ public struct LocalAgentStatus: Equatable, Codable, Sendable {
     }
 }
 
+/// Choose how a local model proposes calls. The app validates each reply in either mode.
+public enum LocalToolFormat: String, Codable, Sendable {
+    /// Allow the runtime to use native function proposals when supported.
+    case automatic
+    /// Ask for the JSON envelope in text, even if the runtime supports native calls.
+    case structuredText
+}
+
 /// The runtime receives text only. Generation uses installed weights.
 public struct LocalAgentPrompt: Codable, Equatable, Sendable {
     public let system: String
     public let user: String
     public let maxTokens: Int
     public let temperature: Double
+    // Omit the default from the wire. The hosted CLI accepts only the four fields above.
+    private let localToolFormat: LocalToolFormat?
 
     /// For runtimes that support native function proposals. Validate first.
     /// Decode messages and tools from user and pass this system text in place
     /// of the JSON instructions. The runtime must never dispatch a proposal.
     public var nativeSystem: String? {
-        try? AgentRequest.nativeSystem(system: system, user: user)
+        guard localToolFormat != .structuredText else { return nil }
+        return try? AgentRequest.nativeSystem(system: system, user: user)
     }
 
-    public init(system: String, user: String, maxTokens: Int, temperature: Double = 0.2) {
+    public init(
+        system: String, user: String, maxTokens: Int, temperature: Double = 0.2,
+        localToolFormat: LocalToolFormat = .automatic
+    ) {
         self.system = system
         self.user = user
         self.maxTokens = maxTokens
         self.temperature = temperature
+        self.localToolFormat = localToolFormat == .automatic ? nil : localToolFormat
     }
 
     public func validate() throws {
@@ -157,7 +177,8 @@ public struct LocalAgentPrompt: Codable, Equatable, Sendable {
               user.utf8.count + system.utf8.count <= 65_536 else {
             throw AgentError.invalidRequest
         }
-        _ = try AgentRequest.nativeSystem(system: system, user: user)
+        let toolSystem = try AgentRequest.nativeSystem(system: system, user: user)
+        if localToolFormat == .structuredText, toolSystem == nil { throw AgentError.invalidRequest }
     }
 }
 

@@ -170,6 +170,8 @@ private struct Project {
         try WorkspaceFiles(root: project.root.appendingPathComponent("escape"))
     }
     #expect(try files.list(".") == ["src/"])
+    #expect(WorkspaceFiles.displayFolder(".") == "the project")
+    #expect(WorkspaceFiles.displayFolder("src") == "src")
     #expect(try !files.find("Private fixture", in: ".").contains("outside"))
     #expect(try files.find("seconds", in: ".").contains("src/Clock.swift:2"))
 }

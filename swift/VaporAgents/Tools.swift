@@ -59,20 +59,22 @@ extension AgentClient {
     /// Keep effects pending until your app's own review, authorization, and undo checks pass.
     public func run(
         _ question: String, instructions: String = "", tools: [AgentTool],
-        using provider: AgentProvider = .local, maxTurns: Int = 5,
+        using provider: AgentProvider = .local, localToolFormat: LocalToolFormat = .automatic,
+        maxTurns: Int = 5,
         review: @escaping @Sendable (AgentPreview) async throws -> String? = { _ in nil },
         onText: @escaping @Sendable (String) -> Void = { _ in },
         handle: @escaping @Sendable ([AgentToolCall]) async throws -> [String]
     ) async throws -> AgentReply {
         try await drive(
-            question, instructions: instructions, tools: tools, using: provider, maxTurns: maxTurns,
+            question, instructions: instructions, tools: tools, using: provider,
+            localToolFormat: localToolFormat, maxTurns: maxTurns,
             review: review, onText: onText
         ) { reply in .observations(try await handle(reply.toolCalls)) }
     }
 
     func drive(
         _ question: String, instructions: String, tools: [AgentTool],
-        using provider: AgentProvider, maxTurns: Int,
+        using provider: AgentProvider, localToolFormat: LocalToolFormat = .automatic, maxTurns: Int,
         review: @escaping @Sendable (AgentPreview) async throws -> String?,
         onText: @escaping @Sendable (String) -> Void,
         handle: @escaping @Sendable (AgentReply) async throws -> AgentBatch
@@ -85,7 +87,7 @@ extension AgentClient {
         for turn in 1...maxTurns {
             try Task.checkCancellation()
             let request = try JSONSerialization.data(withJSONObject: ["messages": messages, "tools": definitions])
-            let pending = try preview(request, using: provider)
+            let pending = try preview(request, using: provider, localToolFormat: localToolFormat)
             let approved = pending.requiresConsent ? try await review(pending) : nil
             let reply = try await complete(pending, consentID: approved, onText: onText)
             guard !reply.toolCalls.isEmpty else { return reply }

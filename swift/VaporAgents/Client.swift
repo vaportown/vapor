@@ -78,7 +78,11 @@ public struct AgentClient: Sendable {
     public func verifyLocal() async throws -> LocalAgentStatus {
         let status = try await startLocal()
         if let issue = status.issue { throw issue }
-        let probe = LocalAgentPrompt(system: "Answer with one word.", user: "Say ready.", maxTokens: 16, temperature: 0)
+        // Inkling can spend the first tokens on reasoning before producing visible text.
+        let probe = LocalAgentPrompt(
+            system: "Answer with one word.", user: "Say ready.",
+            maxTokens: status.modelID == "inkling-2-mini" ? 96 : 16, temperature: 0
+        )
         let reply = try await local.generate(probe, onText: { _ in })
         try Task.checkCancellation()
         guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -88,14 +92,19 @@ public struct AgentClient: Sendable {
     }
 
     /// Prepare a text-only chat request using messages and optional function tools.
-    /// The identifier covers the destination and the entire normalized request.
-    public func preview(_ body: Data, using provider: AgentProvider = .local) throws -> AgentPreview {
+    /// The identifier covers the destination, local tool format, and normalized request.
+    public func preview(
+        _ body: Data, using provider: AgentProvider = .local,
+        localToolFormat: LocalToolFormat = .automatic
+    ) throws -> AgentPreview {
         do {
+            guard provider == .local || localToolFormat == .automatic else { throw AgentError.invalidRequest }
             let object = try AgentJSON.object(body)
-            let request = try AgentRequest(object, for: provider)
+            let request = try AgentRequest(object, for: provider, localToolFormat: localToolFormat)
             let text = try AgentJSON.encode(object)
             guard text.utf8.count <= 131_072 else { throw AgentError.invalidRequest }
-            let digest = SHA256.hash(data: Data("v\(Self.protocolVersion)\n\(provider.rawValue)\n\(text)".utf8))
+            let format = localToolFormat == .structuredText && !request.tools.isEmpty ? "structuredText\n" : ""
+            let digest = SHA256.hash(data: Data("v\(Self.protocolVersion)\n\(provider.rawValue)\n\(format)\(text)".utf8))
             let id = provider.rawValue + ":" + digest.map { String(format: "%02x", $0) }.joined()
             return AgentPreview(provider: provider, text: text, id: id, request: request)
         } catch {

@@ -19,6 +19,7 @@
       "sources": [
         {"path": "Package.swift"},
         {"path": "swift/VaporAgents/Agent.swift"},
+        {"path": "swift/VaporAgents/Client.swift", "range": {"start": "public func verifyLocal() async throws -> LocalAgentStatus {", "end": "return AgentPreview(provider: provider, text: text, id: id, request: request)"}},
         {"path": "swift/VaporAgents/Client.swift", "line": "guard !preview.requiresConsent || consentID == preview.id else { throw AgentError.consentRequired }"},
         {"path": "swift/VaporAgents/Client.swift", "range": {"start": "switch preview.provider {", "end": "let reply = try preview.validateResponse(raw)"}},
         {"path": "swift/VaporAgents/JSON.swift"},
@@ -2405,7 +2406,7 @@
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 28.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 23.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 31.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 18.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 19.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 25.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 17.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 22.5},
