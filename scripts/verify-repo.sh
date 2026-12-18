@@ -33,6 +33,7 @@ python3 -I -B "$ROOT_DIR/scripts/test-time-workspace.py" >/dev/null || FAIL=1
 python3 -I -B "$ROOT_DIR/scripts/test-cargo-slot.py" >/dev/null || FAIL=1
 python3 -I -B "$ROOT_DIR/scripts/test-sync-budgets-from-run.py" >/dev/null || FAIL=1
 python3 -I -B "$ROOT_DIR/scripts/test-check-budgets.py" >/dev/null || FAIL=1
+python3 -I -B "$ROOT_DIR/scripts/test-kani.py" >/dev/null || FAIL=1
 python3 -I -B "$ROOT_DIR/scripts/test-watch-landing-checks.py" >/dev/null || FAIL=1
 python3 -I "$ROOT_DIR/scripts/check-tracked-files.py" "$ROOT_DIR" || FAIL=1
 python3 -I -B "$ROOT_DIR/scripts/check-test-hygiene.py" "$ROOT_DIR" || FAIL=1

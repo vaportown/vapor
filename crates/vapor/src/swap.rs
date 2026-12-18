@@ -10798,16 +10798,19 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct FakeChild;
+    #[derive(Clone, Debug, Default)]
+    struct FakeChild {
+        killed: Arc<AtomicBool>,
+    }
 
     impl portable_pty::ChildKiller for FakeChild {
         fn kill(&mut self) -> io::Result<()> {
+            self.killed.store(true, Ordering::Relaxed);
             Ok(())
         }
 
         fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
-            Box::new(FakeChild)
+            Box::new(self.clone())
         }
     }
 
@@ -11079,7 +11082,7 @@ mod tests {
             conversation_source: None,
             master: pair.master,
             writer: Arc::new(Mutex::new(Box::new(written.clone()))),
-            child: Box::new(FakeChild),
+            child: Box::new(FakeChild::default()),
             rx,
             wake_tx,
             reads: Arc::clone(&reads),
@@ -13095,6 +13098,7 @@ mod tests {
             "host input",
             "host input before detection",
             "screen",
+            "typed replacement",
             "transcript",
             "Antigravity transcript",
             "native working",
@@ -13134,6 +13138,11 @@ mod tests {
             };
             let (mut rep, next, _, _) = idle_handoff_client();
             rep.account.id = AccountId("claude:next".into());
+            let current = FakeChild::default();
+            active.child = Box::new(current.clone());
+            let candidate = FakeChild::default();
+            rep.child = Box::new(candidate.clone());
+            let typed = progress == "typed replacement";
             let replied = Arc::new(AtomicBool::new(false));
             let seen = Arc::clone(&replied);
             let redraw = original.clone();
@@ -13170,7 +13179,7 @@ mod tests {
                             b"\x1b]7501;state=working\x07\x1b]7501;state=idle\x07".to_vec(),
                         ))
                         .unwrap();
-                } else if progress == "screen" {
+                } else if progress == "screen" || typed {
                     redraw
                         .send(PtyEvent::Output(
                             vapor_vt::samples::CLAUDE_WORKING.as_bytes().to_vec(),
@@ -13188,29 +13197,35 @@ mod tests {
             let mut config = RunnerConfig::new(active.provider, dir.path().to_str().unwrap());
             config.handoff_dir = dir.path().join("handoffs");
             config.pace = pace;
-            let lease = |key, account_id| vapor_proto::Lease {
-                token: LeaseToken(key),
-                session_id: config.session_id.clone(),
-                host_id: vapor_proto::HostId("fixture".into()),
-                account_id,
-                provider: if key == 1 {
-                    active.provider
-                } else {
-                    rep.provider
-                },
-                tier: ModelTier::Frontier,
-                acquired_at_secs: 1,
-                expires_at_secs: 300,
+            let store = LocalPoolStore::in_memory();
+            let lease = |account: &AccountRecord, exclude_accounts| {
+                store.upsert_account(account.clone()).unwrap();
+                store
+                    .acquire_lease(AcquireLeaseRequest {
+                        session_id: config.session_id.clone(),
+                        host_id: config.host_id.clone(),
+                        provider: account.provider,
+                        tier: config.tier,
+                        exclude_accounts,
+                        allow_model_fallback: true,
+                        allow_cross_provider: false,
+                        has_queued_images: false,
+                        ttl_secs: config.lease_ttl_secs,
+                    })
+                    .unwrap()
+                    .unwrap()
             };
-            let mut rotation = InPlaceRotation::new(Some(lease(1, active.account.id.clone())));
+            let original_lease = lease(&active.account, vec![]);
+            let candidate_lease = lease(&rep.account, vec![active.account.id.clone()]);
+            let mut rotation = InPlaceRotation::new(Some(original_lease.clone()));
             let _ = rotation.step(RotationInput::LimitDetected {
                 now_secs: 2,
                 watermark: mark.clone(),
                 reason: "limit".into(),
             });
-            let _ = rotation.step(RotationInput::ReplacementLeased {
+            let (staged, _) = rotation.step(RotationInput::ReplacementLeased {
                 now_secs: 3,
-                lease: lease(2, rep.account.id.clone()),
+                lease: candidate_lease.clone(),
                 handoff: vapor_proto::HandoffBundle {
                     handoff_id: "fixture".into(),
                     session_id: config.session_id.clone(),
@@ -13229,8 +13244,18 @@ mod tests {
                     continuation_prompt: String::new(),
                 },
             });
+            // The live input router writes to the original until commit. Inject
+            // the reducer's independent-session case at the driver boundary.
+            if typed {
+                let _ = rotation.step(RotationInput::ReplacementUserTyped { now_secs: 3 });
+            }
+            let [RotationEffect::StageAndSpawnReplacement { handoff, .. }] = staged.as_slice()
+            else {
+                panic!("expected one staged handoff")
+            };
+            let handoff = stage::write_handoff_json(&config.handoff_dir, handoff).unwrap();
             let (effects, _) = rotation.step(RotationInput::ReplacementAdmitted { now_secs: 4 });
-            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            let runner = PtySessionRunner::new(config, store);
             let mut receipts = Vec::new();
             let before = active.account.id.clone();
             let mut host = Vec::new();
@@ -13269,13 +13294,27 @@ mod tests {
                 assert!(router.has_draft());
                 assert_eq!(router.enters(), 0);
             }
+            let leases = runner.transport.snapshot().unwrap().leases;
+            assert_eq!(
+                current.killed.load(Ordering::Relaxed),
+                progress == "none",
+                "{progress}"
+            );
+            assert_eq!(
+                candidate.killed.load(Ordering::Relaxed),
+                progress != "none" && !typed,
+                "{progress}"
+            );
             if progress == "none" {
                 assert!(outcome == WalkOutcome::Committed);
                 assert_eq!(rotation.swap_epoch(), SwapEpoch(1));
                 assert_eq!(receipts.len(), 1);
+                assert_eq!(leases, [candidate_lease]);
                 continue;
             }
             assert!(outcome == WalkOutcome::Withdrawn, "{progress}");
+            assert_eq!(leases, [original_lease], "{progress}");
+            assert_eq!(handoff.exists(), typed, "{progress}");
             // The caller reports the exit code. The switch must not first
             // announce a recovery or a working terminal after output ended.
             if progress == "end of output" {

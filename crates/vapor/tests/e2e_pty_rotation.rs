@@ -883,14 +883,26 @@ mod unix_e2e {
             "expected handoff dir in received prompt: {received_line}"
         );
 
-        // Verify the handoff JSON file actually exists on disk.
-        let json_files: Vec<PathBuf> = fs::read_dir(&handoff_dir)
+        let expected = committed_prompt(&handoff_dir, &outcome.handoff_receipts[0]);
+        assert!(received_line.contains(&expected), "{received_line}");
+    }
+
+    fn committed_prompt(handoff_dir: &Path, receipt: &vapor_proto::HandoffReceipt) -> String {
+        let json_files: Vec<PathBuf> = fs::read_dir(handoff_dir)
             .unwrap()
-            .flatten()
-            .map(|e| e.path())
+            .map(|e| e.unwrap().path())
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
             .collect();
         assert_eq!(json_files.len(), 1, "expected 1 staged handoff JSON file");
+        let bundle: vapor_proto::HandoffBundle =
+            serde_json::from_slice(&fs::read(&json_files[0]).unwrap()).unwrap();
+        assert_eq!(bundle.session_id, receipt.session_id);
+        assert_eq!(bundle.source_account, receipt.from_account);
+        assert_eq!(bundle.target_account, receipt.to_account);
+        assert_eq!(bundle.target_provider, receipt.to_provider);
+        let prompt = vapor_core::typed_input::join_lines(&bundle.continuation_prompt);
+        assert!(prompt.contains(json_files[0].to_str().unwrap()));
+        prompt
     }
 
     // spec[verify session.rotation.at-limit]
@@ -2417,19 +2429,23 @@ printf x >> attempts"#,
             "\x1b[2J\x1b[H Fable 5.2 now runs on usage credits. Switch models?\r\n\r\n \
                      ❯ 1. Continue with usage credits\r\n   2. Stay on Fable 5.2\r\n\r\n \
                      Enter to confirm · Esc to cancel",
+            false,
         );
     }
 
     fn real_pty_skips_an_empty_editor_that_reports_a_turn_in_progress() {
         // spec[verify session.rotation.at-limit]
-        check_unavailable_replacement(&format!(
-            "{}{}",
-            samples::CLAUDE_IDLE,
-            vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "")
-        ));
+        check_unavailable_replacement(
+            &format!(
+                "{}{}",
+                samples::CLAUDE_IDLE,
+                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "")
+            ),
+            true,
+        );
     }
 
-    fn check_unavailable_replacement(initial: &str) {
+    fn check_unavailable_replacement(initial: &str, wait_for_deadline: bool) {
         let dir = unique_temp_dir("stuck-replacement");
         let handoff_dir = dir.join("handoffs");
         let store = LocalPoolStore::in_memory();
@@ -2449,45 +2465,79 @@ printf x >> attempts"#,
                 frame_file(&dir, "limit", &fable_limit_menu())
             ),
         );
-        // A launch dialog or a busy report keeps the second client unavailable.
-        // An exit ends admission without waiting for its deadline.
+        // Leave a busy client alive through its deadline. Any input sent to this
+        // hidden editor would finish its read and leave evidence on disk.
         let stuck = dir.join("mock_claude_b.sh");
+        let wait = if wait_for_deadline {
+            "dd bs=1 count=1 of=rejected-input 2>/dev/null"
+        } else {
+            "sleep 0.3"
+        };
         write_executable_script(
             &stuck,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo\ncat '{}'\nsleep 0.3\nexit 0\n",
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n{wait}\nexit 0\n",
                 frame_file(&dir, "unavailable", initial)
             ),
         );
+        // Echo at most the 38 columns after the prompt mark. A separate Enter
+        // submits each draft. After the receipt, catch any unexpected fourth one.
         let ready = dir.join("mock_claude_c.sh");
+        let hold = signal_fifo(&dir.join("hold.fifo"));
+        let draft = samples::CLAUDE_IDLE.replace("❯ ", "❯ %.38s");
         write_executable_script(
             &ready,
             &format!(
-                "#!/bin/sh\n\
-                 {WATCHDOG}\n\
-                 stty -echo\n\
-                 cat '{}'\n\
-                 IFS= read -r line\n\
-                 printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
-                 exit 0\n",
-                frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo min 0 time 30
+cat '{idle}'
+for i in 1 2 3; do
+    line=$(dd bs=65536 count=1 2>/dev/null)
+    [ -n "$line" ] || exit 3
+    if [ "$i" = 1 ]; then handoff=$line; fi
+    printf '{draft}' "$line"
+    {READ_ENTER}
+    printf '%s\n' "$line" >> received
+    cat '{idle}'
+done
+{KEYS_AFTER_HOLD}
+[ -z "$more" ] || exit 5
+printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
+"#,
+                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE)
             ),
         );
 
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-stuck-1".to_string());
         config.pace = fast_pace();
-        config.handoff_dir = handoff_dir;
-        config.admission_timeout = Duration::from_secs(10);
+        config.handoff_dir = handoff_dir.clone();
+        config.admission_timeout = Duration::from_secs(2);
+        let queued = |id: &str, text: &str| vapor_proto::QueuedPrompt {
+            id: id.into(),
+            text: text.into(),
+            has_images: false,
+            queued_at_secs: 1,
+        };
+        config.initial_queued_prompts = vec![
+            queued("z", "first task"),
+            queued("z", "discarded duplicate"),
+            queued("a", "second task"),
+        ];
 
         let scripts = [limited, stuck, ready].map(|p| p.to_string_lossy().into_owned());
         let host_out = SharedBuf::default();
-        let outcome = PtySessionRunner::new(config, store)
+        let pool = ObservedPool::new(store, None);
+        let exclusions = Arc::clone(&pool.exclusions);
+        let outcome = PtySessionRunner::new(config, pool)
+            .with_handoff_callback(move |_| (&hold).write_all(b"committed\n").unwrap())
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = match account.id.0.as_str() {
                     "claude:a" => scripts[0].clone(),
                     "claude:b" => scripts[1].clone(),
-                    _ => scripts[2].clone(),
+                    "claude:c" => scripts[2].clone(),
+                    other => panic!("unexpected account {other}"),
                 };
                 spec
             })
@@ -2498,6 +2548,28 @@ printf x >> attempts"#,
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.swap_epoch, SwapEpoch(1), "captured:\n{captured}");
         assert_eq!(outcome.active_account_id, AccountId("claude:c".to_string()));
+        let a = AccountId("claude:a".into());
+        let b = AccountId("claude:b".into());
+        assert_eq!(
+            *exclusions.lock().unwrap(),
+            [vec![], vec![a.clone()], vec![a.clone(), b]]
+        );
+        let [receipt] = outcome.handoff_receipts.as_slice() else {
+            panic!("expected one commit, got {:?}", outcome.handoff_receipts)
+        };
+        assert_eq!(receipt.session_id.0, "e2e-stuck-1");
+        assert_eq!(receipt.from_account, a);
+        assert_eq!(receipt.to_account, outcome.active_account_id);
+        assert_eq!(receipt.swap_epoch, outcome.swap_epoch);
+        if wait_for_deadline {
+            assert!(fs::read(dir.join("rejected-input")).unwrap().is_empty());
+        }
+        let prompt = committed_prompt(&handoff_dir, receipt);
+        assert!(prompt.starts_with("You are continuing "));
+        assert_eq!(
+            fs::read_to_string(dir.join("received")).unwrap(),
+            format!("{prompt}\nfirst task\nsecond task\n")
+        );
         assert!(
             captured.contains("── Continued on Account C ──"),
             "captured:\n{captured}"
@@ -2663,6 +2735,8 @@ printf x >> attempts"#,
 
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.swap_epoch, SwapEpoch(0));
+        assert_eq!(outcome.active_account_id.0, "claude:a");
+        assert!(outcome.handoff_receipts.is_empty());
         let said: Vec<String> = events
             .lock()
             .unwrap()
@@ -4312,7 +4386,9 @@ printf x >> attempts"#,
         // empty prompt, where the typed text is read and drawn in the composer, and one
         // key is read. Then a turn, and the prompt again, where anything typed in the
         // next 0.4 s is recorded. A message goes in within 0.1 s of a prompt it may be
-        // typed at.
+        // typed at. Read the key and paint the turn in the same process.
+        // Leaving the draft on screen while formatting the key can trigger
+        // the retry for clients that swallow Enter.
         let menu =
             samples::CLAUDE_COMMAND_APPROVAL.replace(samples::APPROVAL_COMMAND, "rm -rf ~/x");
         let script = format!(
@@ -4329,9 +4405,16 @@ printf x >> attempts"#,
              stty raw -echo min 1 time 0\n\
              cat '{idle}'\n\
              {READ_TEXT}\n\
-             cat '{draft}'\n\
-             {read_enter}\n\
-             cat '{working}'\n\
+             exec 3>&1\n\
+             enter=$(perl -e '\n\
+               local $/;\n\
+               my ($draft, $working) = map {{ open my $f, \"<\", $_ or die; scalar <$f> }} @ARGV;\n\
+               alarm 10;\n\
+               print STDERR $draft;\n\
+               sysread(STDIN, my $key, 1) == 1 or exit 2;\n\
+               print STDERR $working;\n\
+               print $key;\n\
+             ' '{draft}' '{working}' 2>&3 | od -An -tx1 | tr -d ' \\n')\n\
              sleep 0.1\n\
              stty raw -echo min 0 time 4\n\
              cat '{idle}'\n\
@@ -4342,7 +4425,6 @@ printf x >> attempts"#,
             idle = frames.idle,
             draft = frames.draft,
             working = frames.working,
-            read_enter = read_key("enter"),
         );
         let (captured, settled) = run_inbox(&dir, &script);
 
@@ -6741,6 +6823,11 @@ printf x >> attempts"#,
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_input_during_admission_stays_with_the_original() {
+        check_rollout_limit(RolloutLimit::TypedDuringAdmission);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_preserves_a_confirmed_refusal_if_the_original_fails_during_admission() {
         check_rollout_limit(RolloutLimit::FailedExit);
     }
@@ -6899,6 +6986,7 @@ printf x >> attempts"#,
         QueuedQuestion,
         RedrawDuringAdmission,
         Resumed,
+        TypedDuringAdmission,
         Reopens,
         DuringAdmission,
         ResumedDuringAdmission,
@@ -6911,18 +6999,32 @@ printf x >> attempts"#,
         Person,
     }
 
-    // Keep the original alive through the last recheck, even on a busy host.
-    // Let it finish only when the runner releases a lease.
-    struct SignalOnRelease {
+    // Observe the actual exclusions sent to the pool. Rollout fixtures also
+    // keep the original client alive until the runner releases a lease.
+    struct ObservedPool {
         store: LocalPoolStore,
-        signal: fs::File,
+        signal: Option<fs::File>,
+        exclusions: Arc<Mutex<Vec<Vec<AccountId>>>>,
     }
 
-    impl vapor_core::contracts::PoolTransport for SignalOnRelease {
+    impl ObservedPool {
+        fn new(store: LocalPoolStore, signal: Option<fs::File>) -> Self {
+            Self {
+                store,
+                signal,
+                exclusions: Arc::default(),
+            }
+        }
+    }
+
+    impl vapor_core::contracts::PoolTransport for ObservedPool {
         fn acquire_lease(
             &self,
             req: vapor_proto::AcquireLeaseRequest,
         ) -> Result<Option<vapor_proto::Lease>, String> {
+            let mut excluded = req.exclude_accounts.clone();
+            excluded.sort();
+            self.exclusions.lock().unwrap().push(excluded);
             self.store.acquire_lease(req)
         }
         fn renew_lease(&self, token: vapor_proto::LeaseToken, ttl: u64) -> Result<bool, String> {
@@ -6930,7 +7032,9 @@ printf x >> attempts"#,
         }
         fn release_lease(&self, token: vapor_proto::LeaseToken) -> Result<(), String> {
             self.store.release_lease(token)?;
-            (&self.signal).write_all(b"released\n").unwrap();
+            if let Some(mut signal) = self.signal.as_ref() {
+                signal.write_all(b"released\n").unwrap();
+            }
             Ok(())
         }
         fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
@@ -6971,6 +7075,7 @@ printf x >> attempts"#,
         );
         let resumed_early = case == RolloutLimit::ResumedWhileWaiting;
         let person = case == RolloutLimit::Person;
+        let typing_at_launch = case == RolloutLimit::TypedDuringAdmission;
         let dir = unique_temp_dir("rollout-limit-fallback");
         let signal = signal_fifo(&dir.join("retired.fifo"));
         let store = LocalPoolStore::in_memory();
@@ -7017,6 +7122,7 @@ printf x >> attempts"#,
         let question =
             redraw || matches!(case, RolloutLimit::Question | RolloutLimit::QueuedQuestion);
         let live = exiting
+            || typing_at_launch
             || question
             || delayed_user
             || stale
@@ -7129,6 +7235,17 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 root_rollout.display(),
                 refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
             ),
+            RolloutLimit::TypedDuringAdmission => {
+                // B cannot present its editor until A has received the draft.
+                // A stays alive on retired.fifo through the last routing decision.
+                drop(signal_fifo(&dir.join("typed.fifo")));
+                format!(
+                    "stty raw -echo\ncat '{}'\n\
+                     dd bs=1 count=5 of=person-input 2>/dev/null\n\
+                     printf 'typed\\n' > typed.fifo",
+                    frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
+                )
+            }
             RolloutLimit::Reopens | RolloutLimit::LargeTool => format!(
                 "{publish}\ncat '{}'\nsleep 0.22\nexec 3>>'{}'",
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
@@ -7238,7 +7355,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 "#!/bin/sh\n{WATCHDOG}\nexec 8<>original.fifo\n'{}'\nexit $?\n",
                 child_client.display()
             )
-        } else if person || question {
+        } else if person || typing_at_launch || question {
             format!("#!/bin/sh\n{WATCHDOG}\n'{}'\n", child_client.display())
         } else {
             format!(
@@ -7268,7 +7385,9 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                  fi\n\
                  if test -p open.fifo && test ! -e opened; then\n\
                     printf 'open\\n' > open.fifo\nIFS= read -r ack < ready.fifo || exit 7\n: > opened\n\
-                 fi\ncat '{idle}'\n\
+                 fi\n\
+                 if test -p typed.fifo; then IFS= read -r ack < typed.fifo || exit 7; fi\n\
+                 cat '{idle}'\n\
                  perl -e 'local $/ = \"\\r\"; print scalar <STDIN>' > received\n\
                  printf '\\033[2J\\033[HCODEX_RECEIVED_HANDOFF\\r\\n'\nexit 0\n"
             ),
@@ -7291,6 +7410,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let starts = replacement_starts.clone();
         let (events, sink) = event_log();
         let (tx, rx) = mpsc::channel();
+        let during_launch = tx.clone();
         let typing = person.then(|| {
             let out = host_out.clone();
             std::thread::spawn(move || {
@@ -7305,7 +7425,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         });
         let claims = Arc::new(AtomicU64::new(0));
         let counted = Arc::clone(&claims);
-        let outcome = PtySessionRunner::new(config, SignalOnRelease { store, signal })
+        let outcome = PtySessionRunner::new(config, ObservedPool::new(store, Some(signal)))
             .with_event_callback(sink)
             .with_claim_reset_callback(move |_| {
                 counted.fetch_add(1, Ordering::SeqCst);
@@ -7316,6 +7436,9 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                     a.clone()
                 } else {
                     let first = starts.fetch_add(1, Ordering::SeqCst) == 0;
+                    if first && typing_at_launch {
+                        during_launch.send(b"draft".to_vec()).unwrap();
+                    }
                     if first && rewritten {
                         let modified = fs::metadata(&root_rollout).unwrap().modified().unwrap();
                         let before = fs::read_to_string(&root_rollout).unwrap();
@@ -7370,7 +7493,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 spec.argv.clear();
                 spec
             })
-            .run_with_writer(host_out.clone(), person.then_some(rx))
+            .run_with_writer(host_out.clone(), (person || typing_at_launch).then_some(rx))
             .expect("session should run");
 
         let captured = host_out.as_string();
@@ -7408,6 +7531,10 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let attempted = redraw || (!person && !resumed_early && !question && !stale);
         let starts = replacement_starts.load(Ordering::SeqCst);
         assert_eq!(starts > 0, attempted, "captured:\n{captured}");
+        if typing_at_launch {
+            assert_eq!(starts, 1, "{captured}");
+            assert_eq!(fs::read(dir.join("person-input")).unwrap(), b"draft");
+        }
         if appended || case == RolloutLimit::WarningCompleted {
             assert_eq!(
                 starts, 2,
@@ -7424,6 +7551,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         assert_eq!(hits, usize::from(refused), "one limit per refusal");
         assert_eq!(claims.load(Ordering::SeqCst), u64::from(refused));
         if resumed
+            || typing_at_launch
             || new_turn
             || person
             || resumed_early
@@ -7443,6 +7571,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             }
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert_eq!(outcome.active_account_id, AccountId("codex:a".to_owned()));
+            assert!(outcome.handoff_receipts.is_empty());
             if !exiting {
                 assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
             }
@@ -8903,6 +9032,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
         real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens,
         real_pty_original_progress_during_admission_cancels_the_rotation,
+        real_pty_input_during_admission_stays_with_the_original,
         real_pty_rechecks_a_request_during_startup_retry,
         real_pty_codex_refusal_yields_to_a_clipped_abort,
         real_pty_codex_refusal_rejects_a_clipped_foreign_error_without_a_screen,

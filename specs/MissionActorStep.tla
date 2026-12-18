@@ -13,7 +13,8 @@
  *
  * The daemon can crash between any two moves. At restart it loads the state
  * from durable storage and observes every row still `started`: a request the
- * target carried out or refused gives that exact result; a request still queued
+ * target carried out or refused gives that exact result when available.
+ * A lost acknowledgement can leave an applied effect unknown. A request still queued
  * is cancelled at the target (a conditional fence) and gives `failed`; a request
  * already claimed gives `unknown`. An `unknown` result opens an outcome Decision
  * (`it_happened`, `it_did_not`, `retry`, `leave_unknown`); a later exact
@@ -65,7 +66,7 @@ Keys == Ops \X Gens
 Op(k) == k[1]
 Gen(k) == k[2]
 Statuses == {"none", "planned", "started", "ok", "failed", "unknown"}
-Writers == {"", "exec", "fence", "observe", "rule", "person"}
+Writers == {"", "exec", "fence", "observe", "unavailable", "rule", "person"}
 Outs == {"ok", "failed", "unknown"}
 \* A result event; "retry" is the person's `retry` answer.
 EventOuts == Outs \cup {"retry"}
@@ -224,7 +225,9 @@ Observe(k) ==
     /\ status[k] = "started"
     /\ k \notin sent
     /\ IF landed[k] # "no"
-       THEN /\ WriteResult(k, landed[k], "observe")
+       THEN /\ \/ WriteResult(k, landed[k], "observe")
+               \/ /\ landed[k] = "ok"
+                  /\ WriteResult(k, "unknown", "unavailable")
             /\ UNCHANGED <<queued, claimed>>
        ELSE IF Flaw = "probe"
        THEN /\ WriteResult(k, "failed", "observe")
@@ -311,6 +314,7 @@ FailedIsFinal ==
     \A k \in Keys :
         (status[k] = "failed" /\ by[k] # "person") => (~OnWire(k) /\ landed[k] # "ok")
 
+\* spec[verify journal.unknown-no-repeat]
 \* A retry (a later generation) follows only a known failure or the person's
 \* answer: an unknown never turns into a retry by itself.
 RetryOnlyAfterKnownFailure ==
@@ -318,6 +322,10 @@ RetryOnlyAfterKnownFailure ==
         (Gen(k) > 0 /\ status[k] # "none") =>
             LET prev == <<Op(k), Gen(k) - 1>>
             IN status[prev] = "failed" /\ by[prev] \in {"exec", "fence", "observe", "person"}
+
+\* Witness a restart that cannot see an effect the receiver already applied.
+AppliedAlwaysObserved ==
+    \A k \in Keys : by[k] # "unavailable" \/ status[k] # "unknown" \/ landed[k] # "ok"
 
 \* Every mailbox event up to the cursor is handled exactly once, in order, and
 \* nothing beyond the cursor is handled.

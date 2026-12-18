@@ -2,8 +2,7 @@ import Lean.Elab.Command
 import Lean.Util.CollectAxioms
 import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.CSimpAttr
-import VaporProofs.Ranking
-import VaporProofs.Lease
+import VaporProofs.Signatures
 
 /-!
 # Vapor Proof Soundness & Anti-Weakening Audit
@@ -14,10 +13,14 @@ Compile-time audit inspired by `dafny audit`:
    `axiom`, incomplete proof (`sorryAx`), or compiler-trusted reduction
    (`._native.native_decide.*`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
 2. Rejects `unsafe` definitions and native code-generation overrides
-   (`@[implemented_by]`, `@[extern]`, and `@[csimp]`) so the compiled
-   `vapor-proofs-oracle` binary executes the exact definitions verified by the kernel.
-3. Verifies that every required theorem and non-vacuity witness in `VaporProofs`
-   exists as a kernel theorem with its full unweakened type signature.
+   (`@[implemented_by]`, `@[extern]`, and `@[csimp]`) in the audited namespace.
+3. Checks the names and declaration kind of 40 specification theorems and three
+   witnesses. `Signatures` and `auditSignaturePin` independently check the 40
+   expected types. The two concrete examples are proved here.
+
+These checks depend on the definitions used in the statements. They do not
+verify code generation or Rust. `proofs/check.sh` separately compares the
+compiled oracle with Rust on concrete examples and generated inputs.
 -/
 
 namespace VaporProofs.Witnesses

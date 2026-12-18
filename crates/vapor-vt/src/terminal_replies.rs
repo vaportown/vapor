@@ -188,18 +188,35 @@ mod tests {
     }
 }
 
+// Six input bytes leave at most four bytes to scan after the CSI prefix.
+// Kani also checks that each loop finishes within the unwind bound.
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(5)]
 fn short_replies_cannot_hide_submit_or_cancel() {
     let input: [u8; 6] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= input.len());
     let read = &input[..len];
     if let Some(rest) = after_reply(read) {
+        kani::cover!(
+            len == input.len() && rest.is_empty(),
+            "complete six-byte terminal reply"
+        );
+        // Match once. Separate slice patterns inside cover! produced
+        // duplicate, unreachable goals for Return and line feed.
+        let trailing = match rest {
+            [key] => *key,
+            _ => 0,
+        };
+        kani::cover!(trailing == b'\r', "return after a reply");
+        kani::cover!(trailing == b'\n', "line feed after a reply");
+        kani::cover!(trailing == 3, "cancel after a reply");
         assert!(rest.len() < len);
         let read = &read[..len - rest.len()];
         assert_eq!(read[0], 0x1b);
-        assert!(!read.iter().any(|b| matches!(*b, b'\r' | b'\n' | 3)));
+        // An arbitrary index covers every consumed byte without another loop.
+        let index: usize = kani::any();
+        assert!(index >= read.len() || !matches!(read[index], b'\r' | b'\n' | 3));
     }
 }

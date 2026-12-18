@@ -84,6 +84,12 @@ qualify_release() {
   trap 'rm -rf "$stage"; rm -f "${RUN_FILE:-}" "${TARGETS_FILE:-}"' EXIT
   release="$stage/release"
   sh "$ROOT_DIR/scripts/stage-runtime.sh" "$ROOT_DIR/target/release" "$release"
+  # Report CI sizes immediately. Recheck the staged files after the install
+  # tests below so those tests cannot change what the budget gate measures.
+  if [[ -n "${GITHUB_SHA:-}" ]]; then
+    size_target="$(rustc -vV | sed -n 's/^host: //p')"
+    VAPOR_SIZE_TARGET="$size_target" python3 "$ROOT_DIR/scripts/runtime-sizes.py" "$ROOT_DIR/target/release" "$release"
+  fi
   # Measure footprint and the legacy separate-CLI strip/upgrade path uncontended first.
   python3 "$ROOT_DIR/scripts/test-runtime-footprint.py" "$release"
   python3 "$ROOT_DIR/scripts/test-install.py" "$ROOT_DIR/scripts/install.sh" "$release/vapord"

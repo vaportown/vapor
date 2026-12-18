@@ -928,31 +928,94 @@ fn kernel_wide_run() {
     validate_traces();
 }
 
-/// Every trace of a sample of seeds passes `specs/validate_trace.py`'s mission
-/// checks, and a liar's trace fails them.
+/// Alter the emitted observation alone. A stale commit's two numbers agree
+/// with one another, and a carried entry keeps its original sequence number.
+fn change_projection(tx: &str, step: &mut Value) -> Option<&'static str> {
+    let out = step["out"].as_str()?;
+    match tx {
+        "commit" | "locked" if out.starts_with("Step(") => {
+            let wrong = step["prepared_rev"].as_u64()? + 1;
+            step["prepared_rev"] = json!(wrong);
+            if tx == "commit" {
+                step["rev_at_commit"] = json!(wrong);
+            }
+            Some("NoStaleWriteBack")
+        }
+        "move" if out.starts_with("Ok(") => {
+            let key = step["carried"][0]["key"].as_str()?;
+            step["carried"][0]["key"] = json!(format!("{key}/changed"));
+            Some("MoveCarriesEntries")
+        }
+        _ => None,
+    }
+}
+
+/// Validate the sample, two faulty executions, and changed prefixes with
+/// and without the transaction's outcome.
 fn validate_traces() {
     let validator = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/validate_trace.py");
     let dir = std::env::temp_dir().join(format!("vapor_kernel_sim_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("trace folder");
     let mut files = Vec::new();
+    let mut missing = BTreeSet::from(["commit", "locked", "move"]);
+    let mut broken = Vec::new();
     for seed in 0..200u64 {
         let report = run(seed, Config::default(), Crashes::Random(0.02));
         let file = dir.join(format!("seed{seed}.jsonl"));
+        assert!(
+            report.trace.len() > 1,
+            "seed {seed} emitted no transactions"
+        );
         std::fs::write(&file, report.jsonl()).expect("write trace");
-        files.push(file);
+        // The producer counts the header. The validator counts only steps.
+        files.push((file, report.trace.len() - 1));
+        if seed == 0 {
+            let file = dir.join("header-only.jsonl");
+            std::fs::write(&file, &report.trace[0]).expect("write header");
+            broken.push((file, "step 1: invariant TraceComplete violated".into()));
+        }
+        for (i, line) in report.trace.iter().enumerate() {
+            if missing.is_empty() {
+                break;
+            }
+            let mut step: Value = serde_json::from_str(line).expect("trace step");
+            let Some(tx) = step["tx"]
+                .as_str()
+                .and_then(|key| missing.get(key).copied())
+            else {
+                continue;
+            };
+            let Some(invariant) = change_projection(tx, &mut step) else {
+                continue;
+            };
+            missing.remove(tx);
+            let file = dir.join(format!("changed-{tx}-seed{seed}.jsonl"));
+            let prefix = report.trace[..i].join("\n");
+            std::fs::write(&file, format!("{prefix}\n{step}\n")).expect("write changed prefix");
+            broken.push((file, format!("step {i}: invariant {invariant} violated")));
+            let file = dir.join(format!("missing-out-{tx}-seed{seed}.jsonl"));
+            step.as_object_mut()
+                .expect("transaction")
+                .remove("out")
+                .expect("outcome");
+            std::fs::write(&file, format!("{prefix}\n{step}\n")).expect("write missing outcome");
+            broken.push((file, format!("step {i}: invariant TypeOK violated")));
+        }
     }
+    assert!(missing.is_empty(), "no trace to mutate for {missing:?}");
     let liar = run(0, Config::without(Rule::RevisionChecked), Crashes::Never);
     let liar_file = dir.join("liar.jsonl");
     std::fs::write(&liar_file, liar.jsonl()).expect("write trace");
+    broken.push((liar_file, "invariant NoStaleWriteBack violated".into()));
     let mover = run(3, Config::without(Rule::MoveCarriesEntries), Crashes::Never);
     let mover_file = dir.join("mover.jsonl");
     std::fs::write(&mover_file, mover.jsonl()).expect("write trace");
+    broken.push((mover_file, "invariant MoveCarriesEntries violated".into()));
     let output = Command::new("python3")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .arg(&validator)
-        .args(&files)
-        .arg(&liar_file)
-        .arg(&mover_file)
+        .args(files.iter().map(|(path, _)| path))
+        .args(broken.iter().map(|(path, _)| path))
         .output()
         .expect("python3 runs the validator");
     let _ = std::fs::remove_dir_all(&dir);
@@ -963,18 +1026,23 @@ fn validate_traces() {
         Some(1),
         "stdout: {stdout}\nstderr: {stderr}"
     );
-    let passed = stdout
-        .lines()
-        .filter(|l| l.starts_with("OK: ") && l.ends_with("against the mission actor models)"))
-        .count();
-    assert_eq!(passed, files.len(), "stdout: {stdout}\nstderr: {stderr}");
-    assert!(
-        stderr.contains("liar.jsonl") && stderr.contains("NoStaleWriteBack"),
-        "the liar's trace passed: {stderr}"
-    );
-    assert!(
-        stderr.contains("mover.jsonl") && stderr.contains("MoveCarriesEntries"),
-        "the trace of a move that carries nothing passed: {stderr}"
-    );
+    let mut passed = stdout.lines();
+    for (path, steps) in &files {
+        let expected = format!(
+            "OK: {} ({steps} steps validated against the mission actor models)",
+            path.display()
+        );
+        assert_eq!(passed.next(), Some(expected.as_str()), "stderr: {stderr}");
+    }
+    assert_eq!(passed.next(), None, "unexpected trace result");
+    for (path, diagnostic) in broken {
+        let file = path.display().to_string();
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains(&file) && line.contains(&diagnostic)),
+            "expected {diagnostic} for {file}: {stderr}"
+        );
+    }
     let _ = Tx::ALL;
 }

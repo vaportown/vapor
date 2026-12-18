@@ -126,9 +126,9 @@ jobs:
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
           fi
-          grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/(missions|sealed/)|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(specs/|Cargo\.(toml|lock)$|crates/vapor-(core|kernel|sim|proto)/|crates/vapor/src/swap(\.rs$|/)|crates/vapor/tests/e2e_pty_rotation\.rs$|crates/vapor-store/src/(missions|mission_effects|sealed/)|crates/vapord/src/(missions|mission_executor|trigger_runs)|crates/vapor-triggers/src/definition\.rs$|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(proofs/|crates/vapor-(core|proto)/|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(crates/vapor-vt/|scripts/(check|test)-kani\.py$|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(specs/tamarin/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tamarin=true" >> "$GITHUB_OUTPUT" || echo "tamarin=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/(vapor|vapord|vapor-os|vapor-store|vapor-search|vapor-app-core|vapor-runtime|vapor-view|vapor-view-peers)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py|check-view-budgets\.sh|long-tests\.sh)|\.github/workflows/(ci|release)\.yml)' <<< "$DIFF" && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/(vapor-view(-peers)?|vapor-app-core|vapor-os)/|Cargo\.(toml|lock)|budgets\.json|scripts/(check-view-peers|check-budgets|check-view-budgets|verify-repo)\.sh|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "view=true" >> "$GITHUB_OUTPUT" || echo "view=false" >> "$GITHUB_OUTPUT"
@@ -395,6 +395,19 @@ jobs:
         env:
           TLA_SET: main-${{ matrix.part }}
         run: bash specs/check.sh
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: matrix.part == 'mission'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: matrix.part == 'mission'
+        with:
+          shared-key: rotation-traces
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Replay rotation observations against InPlaceRotation
+        if: matrix.part == 'mission'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: python3 -B specs/rotation-replay.py
       - name: Save cached tla2tools.jar
         if: github.ref == 'refs/heads/main' && matrix.part == 'sync' && steps.tla-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -518,6 +531,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - id: kani-pin
+        run: |
+          version=$(python3 -IB scripts/check-kani.py --version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Restore cached Kani verifier & CBMC
         id: kani-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -526,20 +543,18 @@ jobs:
             ~/.kani
             ~/.cargo/bin/cargo-kani
             ~/.cargo/bin/kani
-          key: ${{ runner.os }}-kani-v1
-      - name: Run Kani on vapor-vt
+          key: ${{ runner.os }}-kani-${{ steps.kani-pin.outputs.version }}-v2
+      - name: Install the pinned verifier and CBMC
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        env:
+          KANI_VERSION: ${{ steps.kani-pin.outputs.version }}
         run: |
-          if grep -q "kani::proof" crates/vapor-vt/src/*.rs 2>/dev/null; then
-            if ! command -v cargo-kani >/dev/null 2>&1; then
-              cargo install --locked kani-verifier
-            fi
-            if [ ! -d "$HOME/.kani" ]; then
-              cargo kani setup
-            fi
-            cargo kani -p vapor-vt
-          else
-            echo "Kani harnesses pending"
-          fi
+          cargo install --locked kani-verifier --version "=$KANI_VERSION"
+          cargo kani setup
+      - name: Check all vapor-vt harnesses and their reachability witnesses
+        run: |
+          python3 -IB scripts/test-kani.py
+          python3 -IB scripts/check-kani.py
       - name: Save cached Kani verifier & CBMC
         if: github.ref == 'refs/heads/main' && steps.kani-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -548,7 +563,7 @@ jobs:
             ~/.kani
             ~/.cargo/bin/cargo-kani
             ~/.cargo/bin/kani
-          key: ${{ runner.os }}-kani-v1
+          key: ${{ runner.os }}-kani-${{ steps.kani-pin.outputs.version }}-v2
 
   wide-dst:
     name: Fast (Linux release wide DST)
@@ -718,26 +733,35 @@ jobs:
     steps:
       - name: Check every result
         env:
-          CHANGES: ${{ needs.changes.result }}
-          CODE: ${{ needs.changes.outputs.code }}
-          FAST: ${{ needs.fast.result }}
-          FAST_RELEASE: ${{ needs.fast-release.result }}
-          WIDE_DST: ${{ needs.wide-dst.result }}
-          WINDOWS_SCOPE: ${{ needs.changes.outputs.windows }}
-          WINDOWS: ${{ needs.windows.result }}
-          SCOPED: ${{ needs.local-files.result }} ${{ needs.paired-preview.result }} ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-macos.result }} ${{ needs.view-peers.result }} ${{ needs.vocab.result }} ${{ needs.client.result }} ${{ needs.release.result }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          set -euo pipefail
-          echo "changes=$CHANGES code=$CODE fast=$FAST fast_release=$FAST_RELEASE wide_dst=$WIDE_DST scoped=$SCOPED"
-          [[ "$CHANGES" == success ]] || exit 1
-          case "$CODE/$FAST/$FAST_RELEASE/$WIDE_DST" in
-            true/success/success/success|false/skipped/skipped/skipped) ;;
-            *) echo "Unexpected Fast result: $CODE/$FAST/$FAST_RELEASE/$WIDE_DST"; exit 1 ;;
-          esac
-          case "$WINDOWS_SCOPE/$WINDOWS" in
-            true/success|false/skipped) ;;
-            *) echo "Unexpected Windows result: $WINDOWS_SCOPE/$WINDOWS"; exit 1 ;;
-          esac
-          for result in $SCOPED; do
-            [[ "$result" == success || "$result" == skipped ]]
-          done
+          python3 - <<'PY'
+          import json, os
+
+          jobs = json.loads(os.environ["NEEDS_JSON"])
+          changes = jobs.pop("changes")
+          if changes["result"] != "success":
+              raise SystemExit("Changed scope detection did not succeed")
+          # Each required job must follow its actual selection, even if an
+          # earlier dependency unexpectedly skipped it. The heavy matrix is advisory.
+          selectors = {
+              "fast": "code", "fast-release": "code", "wide-dst": "code",
+              "windows": "windows", "local-files": "local_files",
+              "paired-preview": "paired_preview", "mission-shadow": "shadow",
+              "formal-tla": "tla", "formal-tamarin": "tamarin",
+              "formal-lean": "lean", "formal-kani": "kani",
+              "macos-smoke": "macos", "view-macos": "view", "view-peers": "view",
+              "vocab": "vocab", "client": "client", "release": "release",
+          }
+          if jobs.keys() != selectors.keys():
+              raise SystemExit(f"Unaccounted job names: {sorted(jobs.keys() ^ selectors.keys())}")
+          failed = []
+          for name, scope in selectors.items():
+              selected = changes["outputs"].get(scope)
+              result = jobs[name]["result"]
+              print(f"{name}: {scope}={selected}, result={result}")
+              if (selected, result) not in {("true", "success"), ("false", "skipped")}:
+                  failed.append(name)
+          if failed:
+              raise SystemExit(f"Unexpected selection or result: {', '.join(failed)}")
+          PY

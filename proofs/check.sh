@@ -4,8 +4,8 @@
 
 # Builds the Lean 4 formalizations and differential oracle, verifies that the
 # compile-time axiom audit catches planted `sorry` (public and private), user
-# `axiom`, `native_decide`, and `@[implemented_by]` escape hatches, and runs the
-# `vapor-core` differential proptest suite against `vapor-proofs-oracle`.
+# `axiom`, `native_decide`, and `@[implemented_by]` escape hatches. Checks the
+# reviewed theorem signatures and runs the `vapor-core` differential suite.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,6 +39,14 @@ fi
 TMP_AUDIT="$(mktemp -d)"
 trap 'rm -rf "$TMP_AUDIT"' EXIT
 
+# Run the audit explicitly, even on a cache hit or a narrowed lake target.
+cat > "$TMP_AUDIT/contracts.lean" <<'LEAN'
+import VaporProofs.Audit
+import VaporProofs.Signatures
+#audit_vapor_proofs
+LEAN
+lake env lean "$TMP_AUDIT/contracts.lean"
+
 expect_audit_rejection() {
   local label="$1"
   local expected_msg="$2"
@@ -50,7 +58,7 @@ expect_audit_rejection() {
     exit 1
   fi
   if ! grep -Fq "Lean proof audit failed:" <<<"$out"; then
-    echo "FAIL: planted cheat ($label) failed outside #audit_namespace_axioms:" >&2
+    echo "FAIL: planted cheat ($label) failed outside the Lean audit:" >&2
     echo "$out" >&2
     exit 1
   fi
@@ -63,10 +71,10 @@ expect_audit_rejection() {
 
 expect_audit_rejection "sorry_cheat" "depends on forbidden axiom \`sorryAx\`" <<'LEAN'
 import VaporProofs.Audit
-namespace PlantedSorry
+namespace VaporProofs.PlantedSorry
 theorem fake : 1 = 2 := by sorry
-end PlantedSorry
-#audit_namespace_axioms PlantedSorry
+end VaporProofs.PlantedSorry
+#audit_vapor_proofs
 LEAN
 
 expect_audit_rejection "private_sorry_cheat" "depends on forbidden axiom \`sorryAx\`" <<'LEAN'
@@ -105,10 +113,52 @@ end PlantedImplBy
 #audit_namespace_axioms PlantedImplBy
 LEAN
 
-echo "Lean axiom audit self-test OK (rejected sorryAx, private sorryAx, user axiom, native_decide, and implemented_by)."
+# Substitute a well-typed but weaker theorem at the real expiry signature
+# check. A missing check, a failure elsewhere, or a bad probe must fail CI.
+expect_signature_rejection() {
+  local label="$1" file="$TMP_AUDIT/$1.lean" out
+  cat > "$TMP_AUDIT/probe"
+  sed -e "/^namespace VaporProofs.Signatures$/r $TMP_AUDIT/probe" \
+      -e 's/@VaporProofs.expire_preserves_tokensUnique/@planted/' \
+      VaporProofs/Signatures.lean > "$file"
+  if out="$(lake env lean "$file" 2>&1)" || ! grep -Fq 'Type mismatch' <<<"$out" ||
+      ! grep -Fq 'planted' <<<"$out"; then
+    echo "FAIL: expected a signature mismatch for $label" >&2
+    echo "$out" >&2
+    exit 1
+  fi
+}
 
-VAPOR_LEAN_ORACLE="$ORACLE_BIN" cargo test \
+expect_signature_rejection weakened_conclusion <<'LEAN'
+theorem planted : True := by trivial
+LEAN
+expect_signature_rejection extra_hypothesis <<'LEAN'
+theorem planted (s : PoolState) (now : Nat) (h : tokensUnique s) (_extra : False) :
+    tokensUnique (expire s now) :=
+  expire_preserves_tokensUnique s now h
+LEAN
+
+echo "Lean axiom audit self-test OK (rejected sorryAx, private sorryAx, user axiom, native_decide, and implemented_by)."
+echo "Lean signature self-test OK (rejected weakened conclusion and extra hypothesis)."
+
+VAPOR_LEAN_ORACLE="$ORACLE_BIN" cargo test --locked \
   --manifest-path "$ROOT_DIR/Cargo.toml" \
   -p vapor-core \
   --test lean_oracle \
-  -- --nocapture
+  -- --format=pretty --color=never --test-threads=1 | tee "$TMP_AUDIT/oracle.log"
+
+# A successful empty or filtered Rust test run is insufficient evidence.
+for test in \
+  differential_pool_ledger_state_machine_matches_lean_oracle \
+  differential_rank_key_and_pool_order_match_lean_oracle \
+  differential_issued_lease_handoffs_match_lean_oracle \
+  ledger_comparison_rejects_corrupt_fields \
+  oracle_lease_handoff_and_deadline_boundaries \
+  oracle_catches_planted_rust_disagreements \
+  wire_formatting_covers_all_rank_buckets_and_commands
+do
+  if ! grep -Fxq "test $test ... ok" "$TMP_AUDIT/oracle.log"; then
+    echo "FAIL: missing successful oracle test $test" >&2
+    exit 1
+  fi
+done

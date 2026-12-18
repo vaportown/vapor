@@ -317,7 +317,9 @@ It runs 2,000 seeds and crashes at every transaction boundary of three complete 
 
 ### Limits of the evidence
 
-The simulator uses a fixed handler in place of the rule interpreter, programs, and managers. It models imports through revision changes alone. The host loop, SQLite persistence, and calls to outside systems need separate tests. Three checks share logic with the implementation and can miss the same mistake as the code. These are the restart window and limit (`RestartBound`), the check for pending uncertainty (`UnknownPendingRefused`), and the kernel table checks.
+The simulator uses a fixed handler in place of the rule interpreter, programs, and managers. It models imports through revision changes alone. The host loop, SQLite persistence, and calls to outside systems need separate tests. The restart window and limit (`RestartBound`) and the kernel table checks share logic with the implementation. They can miss the same mistake.
+
+For `UnknownPendingRefused`, the [simulation](../crates/vapor-sim/src/kernel/checks/unknown.rs) compares the two original requests independently of the kernel’s derived subjects. The [store tests](../crates/vapor-store/src/mission_effects/tests/recovery.rs) count attempts and applications at a synthetic receiver across a database reopen. Losing the acknowledgment must leave one application. A late receipt resolves the same request. Allowing a claimed prompt to return to the queue in a disposable database demonstrates the duplicate that the test must catch.
 
 Keep the scenarios for prompts, logical child identity, generation floors, late reports, restarts with uncertain outcomes, missing decision grants, moves that invalidate planned effects, and grant changes at application time. A simulated executor’s second check can hide a missed refusal. The standard simulated Missions also give handlers the grants they ask for.
 

@@ -9,6 +9,18 @@ use vapor_proto::{
 
 use crate::contracts::{OscStatus, RotationEffect, RotationInput, RotationPhase, TraceEvent};
 
+/// Extra evidence for simulations. Keep the transport's TraceEvent format
+/// unchanged. Only record synthetic prompts and handoffs in replay files.
+#[derive(Debug, serde::Serialize)]
+pub struct RotationObservation {
+    #[serde(flatten)]
+    pub trace: TraceEvent,
+    pub active_before: Option<Lease>,
+    pub effects: Vec<RotationEffect>,
+    pub replacement_typed: bool,
+    pub queued: Vec<QueuedPrompt>,
+}
+
 /// Pure deterministic state machine governing in-place account rotation inside a single pane.
 #[derive(Debug, Clone)]
 pub struct InPlaceRotation {
@@ -71,6 +83,20 @@ impl InPlaceRotation {
 
     pub fn queued_prompts(&self) -> &[QueuedPrompt] {
         &self.queued_prompts
+    }
+
+    /// Observe the exact step that produced the effects. No second replay or
+    /// reconstruction of unobserved state is needed at export time.
+    pub fn observe(&mut self, input: RotationInput) -> RotationObservation {
+        let active_before = self.active_lease.clone();
+        let (effects, trace) = self.step(input);
+        RotationObservation {
+            trace,
+            active_before,
+            effects,
+            replacement_typed: self.replacement_user_typed,
+            queued: self.queued_prompts.clone(),
+        }
     }
 
     /// Advances the state machine by one input event, returning deterministic effects
@@ -721,6 +747,119 @@ mod tests {
             ),
             (0u8..12).prop_map(|id_idx| FuzzEvent::UserQueuedPrompt { id_idx }),
         ]
+    }
+
+    // Complement arbitrary out-of-order inputs with walks that reach a failed
+    // admission, a late answer and an actual terminal outcome on every run.
+    proptest! {
+        #[test]
+        fn failed_candidates_are_cleaned_up_once_before_recovery(
+            failures in prop::collection::vec((any::<bool>(), any::<bool>(), any::<bool>()), 1..=4),
+            finish in 0_u8..5,
+            final_typed in any::<bool>(),
+        ) {
+            let original = make_lease(1, "source");
+            let mut sm = InPlaceRotation::new(Some(original.clone()));
+            let mut tried = vec![original.account_id.clone()];
+            sm.step(RotationInput::LimitDetected { now_secs: 100, watermark: None, reason: "limit".into() });
+            let mut prompts = Vec::new();
+            let mut now = 100;
+            for (index, &(typed, late, timeout)) in failures.iter().enumerate() {
+                now += 1;
+                prop_assert_eq!(sm.phase(), RotationPhase::LookingForAccount);
+                let name = format!("candidate-{index}");
+                let lease = make_lease(index as u64 + 2, &name);
+                tried.push(lease.account_id.clone());
+                sm.step(RotationInput::ReplacementLeased {
+                    now_secs: now, lease: lease.clone(), handoff: make_handoff(&name, "source", &name),
+                });
+                let prompt = make_prompt(&name, "first");
+                prompts.push(prompt.clone());
+                sm.step(RotationInput::UserQueuedPrompt { prompt });
+                if late {
+                    sm.step(RotationInput::ReplacementAdmitted { now_secs: now });
+                }
+                if typed {
+                    sm.step(RotationInput::ReplacementUserTyped { now_secs: now });
+                }
+                sm.step(RotationInput::UserQueuedPrompt { prompt: make_prompt(&name, "duplicate") });
+                let failed = if timeout {
+                    RotationInput::ReplacementTimedOut { now_secs: now }
+                } else {
+                    RotationInput::ReplacementLimited { now_secs: now, reason: "limit".into() }
+                };
+                let cleanup = if typed {
+                    RotationEffect::ReleaseTypedReplacement { lease_token: lease.token }
+                } else {
+                    RotationEffect::RetireUntypedReplacement {
+                        lease_token: lease.token, discard_handoff_id: name,
+                    }
+                };
+                let (effects, _) = sm.step(failed.clone());
+                prop_assert_eq!(effects, vec![cleanup, RotationEffect::RequestReplacementLease {
+                    exclude: tried.clone(),
+                }]);
+                // Late answers cannot dispose of a token twice or commit an old check.
+                prop_assert!(sm.step(failed).0.is_empty());
+                let stale = RotationInput::OriginalCheckResult {
+                    now_secs: now, still_limited: true, transcript_advanced: false, quota_renewed: false,
+                };
+                prop_assert!(sm.step(stale).0.is_empty());
+                prop_assert_eq!(sm.queued_prompts(), prompts.as_slice());
+                prop_assert_eq!(sm.active_lease(), Some(&original));
+                prop_assert_eq!(sm.pending_lease(), None);
+                prop_assert!(!sm.replacement_user_typed());
+            }
+
+            let destination = make_lease(9, "destination");
+            if finish == 0 {
+                sm.step(RotationInput::NoAccountAvailable { now_secs: now, reason: "exhausted".into() });
+            } else {
+                sm.step(RotationInput::ReplacementLeased {
+                    now_secs: now, lease: destination.clone(),
+                    handoff: make_handoff("final", "source", "destination"),
+                });
+                sm.step(RotationInput::ReplacementAdmitted { now_secs: now + 1 });
+                if final_typed {
+                    sm.step(RotationInput::ReplacementUserTyped { now_secs: now + 1 });
+                }
+                let (effects, _) = sm.step(RotationInput::OriginalCheckResult {
+                    now_secs: now + 2, still_limited: finish != 2,
+                    transcript_advanced: finish == 3, quota_renewed: finish == 4,
+                });
+                if finish == 1 {
+                    let [RotationEffect::ReleaseLease { lease_token },
+                         RotationEffect::CommitInPlaceSwap { new_lease, deliver_prompts, .. },
+                         RotationEffect::EmitOsc7501 { .. }] = effects.as_slice() else {
+                        return Err(TestCaseError::fail("missing or repeated commit effects"));
+                    };
+                    prop_assert_eq!(*lease_token, original.token);
+                    prop_assert_eq!(new_lease, &destination);
+                    prop_assert_eq!(deliver_prompts.len(), prompts.len() + 1);
+                    prop_assert_eq!(&deliver_prompts[0].id, "continuation:final");
+                    prop_assert_eq!(&deliver_prompts[1..], prompts.as_slice());
+                } else {
+                    let expected = if final_typed {
+                        RotationEffect::ReleaseTypedReplacement { lease_token: destination.token }
+                    } else {
+                        RotationEffect::RetireUntypedReplacement {
+                            lease_token: destination.token, discard_handoff_id: "final".into(),
+                        }
+                    };
+                    prop_assert_eq!(effects.first(), Some(&expected));
+                    prop_assert_eq!(effects.len(), 3);
+                }
+            }
+            prop_assert_eq!(sm.phase(), RotationPhase::Running);
+            prop_assert_eq!(sm.swap_epoch(), SwapEpoch(u64::from(finish == 1)));
+            prop_assert_eq!(sm.pending_lease(), None);
+            prop_assert_eq!(sm.active_lease(), Some(if finish == 1 { &destination } else { &original }));
+            if finish == 1 {
+                prop_assert!(sm.queued_prompts().is_empty());
+            } else {
+                prop_assert_eq!(sm.queued_prompts(), prompts.as_slice());
+            }
+        }
     }
 
     proptest! {

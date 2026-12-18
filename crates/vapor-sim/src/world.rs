@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use vapor_core::rotation::retired_token;
+use vapor_core::rotation::{RotationObservation, retired_token};
 use vapor_core::{
     Clock, InPlaceRotation, PoolLedger, RotationEffect, RotationInput, RotationPhase,
     RoutingPolicy, TraceEvent,
@@ -63,6 +63,7 @@ impl SimReport {
 
 struct SimSession {
     traces: Vec<TraceEvent>,
+    observations: Option<Vec<RotationObservation>>,
     host_id: HostId,
     next_prompt_seq: u64,
     transcript_bytes: u64,
@@ -202,6 +203,7 @@ impl SimWorld {
                 expected_queued_ids: Vec::new(),
                 last_swap_epoch: SwapEpoch(0),
                 traces: Vec::new(),
+                observations: None,
                 next_prompt_seq: 1,
                 next_handoff_seq: 1,
             });
@@ -604,8 +606,16 @@ impl SimWorld {
         let phase_before = self.sessions[idx].rotation.phase();
         let prev_epoch = self.sessions[idx].last_swap_epoch;
 
-        let (effects, trace) = self.sessions[idx].rotation.step(input.clone());
-        self.sessions[idx].traces.push(trace);
+        let session = &mut self.sessions[idx];
+        let (effects, trace) = if let Some(records) = &mut session.observations {
+            let record = session.rotation.observe(input.clone());
+            let step = (record.effects.clone(), record.trace.clone());
+            records.push(record);
+            step
+        } else {
+            session.rotation.step(input.clone())
+        };
+        session.traces.push(trace);
 
         // 1) Assert KeepTypedReplacement on all emitted effects.
         for eff in &effects {
@@ -771,9 +781,33 @@ pub fn run_seed(seed: u64, ticks: usize, faults: FaultConfig) -> SimReport {
     world.report()
 }
 
-/// Writes a slice of [`TraceEvent`] records to `path` in the exact JSONL format
-/// expected by `specs/validate_trace.py`.
-pub fn write_trace_jsonl(path: &Path, traces: &[TraceEvent]) -> std::io::Result<()> {
+/// Opt in to full observations only for the trace-validation seeds. The
+/// reducer's own counter is independent of the number of serialized records.
+#[must_use]
+pub fn record_seed(
+    seed: u64,
+    ticks: usize,
+    faults: FaultConfig,
+) -> BTreeMap<SessionId, (u64, Vec<RotationObservation>)> {
+    let mut world = SimWorld::new(seed, faults);
+    for session in &mut world.sessions {
+        session.observations = Some(Vec::new());
+    }
+    world.run(ticks);
+    world
+        .sessions
+        .into_iter()
+        .map(|session| {
+            let count = session.rotation.step_count();
+            let records = session.observations.expect("recorded session");
+            assert_eq!(records.len() as u64, count);
+            (session.session_id, (count, records))
+        })
+        .collect()
+}
+
+/// Write one simulation event or complete observation per line.
+pub fn write_trace_jsonl<T: serde::Serialize>(path: &Path, traces: &[T]) -> std::io::Result<()> {
     let file = File::create(path)?;
     let mut writer = BufWriter::new(file);
     for event in traces {
@@ -852,5 +886,87 @@ const fn vt_working_payload(provider: ProviderKind) -> &'static [u8] {
         ProviderKind::Claude => vapor_vt::samples::CLAUDE_WORKING.as_bytes(),
         ProviderKind::Codex => vapor_vt::samples::CODEX_WORKING.as_bytes(),
         ProviderKind::Antigravity => vapor_vt::samples::ANTIGRAVITY_WORKING.as_bytes(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tick(world: &mut SimWorld) {
+        let now = world.clock.advance_secs(TICK_STEP_SECS);
+        world.step_session(0, now);
+        world.verify_all_invariants();
+    }
+
+    #[test]
+    fn retry_finishes_after_network_heals_and_preserves_the_destination() {
+        for recovered in [false, true] {
+            let faults = FaultConfig {
+                limit_trigger_prob: 1.0,
+                queued_prompt_prob: 1.0,
+                replacement_user_typed_prob: 1.0,
+                replacement_timeout_prob: 1.0,
+                ..FaultConfig::none()
+            };
+            let mut world = SimWorld::new(42, faults);
+            let original = world.sessions[0].rotation.active_lease().unwrap().clone();
+            tick(&mut world); // limit
+            tick(&mut world); // grant
+            let failed = world.sessions[0].rotation.pending_lease().unwrap().clone();
+            tick(&mut world); // typed, then timed out
+            assert_eq!(world.total_typed_replacements_kept, 1);
+            assert_eq!(
+                world.sessions[0].rotation.phase(),
+                RotationPhase::LookingForAccount
+            );
+
+            let mut healthy = FaultConfig {
+                limit_trigger_prob: 0.0,
+                queued_prompt_prob: 0.0,
+                ..FaultConfig::none()
+            };
+            world.faults = FaultInjector::new(
+                43,
+                FaultConfig {
+                    network_drop_prob: 1.0,
+                    ..healthy.clone()
+                },
+            );
+            tick(&mut world);
+            assert_eq!(
+                world.sessions[0].rotation.phase(),
+                RotationPhase::LookingForAccount
+            );
+            let queue = world.sessions[0].rotation.queued_prompts().to_vec();
+            assert_eq!(queue.len(), 3);
+
+            // Three replies at one per virtual tick. This bounds the fixture,
+            // not wall-clock time or availability of a real provider.
+            if recovered {
+                healthy.original_quota_renewed_prob = 1.0;
+            }
+            world.faults = FaultInjector::new(44, healthy);
+            let start = world.clock.now_secs();
+            tick(&mut world);
+            let replacement = world.sessions[0].rotation.pending_lease().unwrap().clone();
+            assert_ne!(replacement.account_id, failed.account_id);
+            assert_ne!(replacement.account_id, original.account_id);
+            tick(&mut world);
+            tick(&mut world);
+            let rotation = &world.sessions[0].rotation;
+            assert_eq!(world.clock.now_secs() - start, 3 * TICK_STEP_SECS);
+            assert_eq!(rotation.phase(), RotationPhase::Running);
+            assert_eq!(rotation.pending_lease(), None);
+            if recovered {
+                assert_eq!(rotation.active_lease(), Some(&original));
+                assert_eq!(rotation.queued_prompts(), queue);
+                assert_eq!(world.total_prompts_delivered, 0);
+            } else {
+                assert_eq!(rotation.active_lease(), Some(&replacement));
+                assert!(rotation.queued_prompts().is_empty());
+                assert_eq!(world.total_prompts_delivered, 3);
+            }
+        }
     }
 }
