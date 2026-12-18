@@ -502,6 +502,8 @@
         {"action":"Read a reply with five attachments at 30 columns.","expect":"The voice clip has a save action and a way to read the rest of the caption.","image":"reply-audio.svg"},
         {"action":"Open the long caption and go to its end.","expect":"The last cue is visible. Text resembling a link in the caption has no action.","image":"reply-caption.svg"},
         {"action":"Press Escape and move to the PDF.","expect":"The selected page and save command appear without opening any file. The original stays at its earlier position.","image":"reply-pdf.svg"},
+        {"action":"Read a reply with a table, a small Mermaid flow, files and citations.","expect":"Listen leads to Approve above the original code. The local page and public guide are the only two reading choices.","image":"reply-mixed.svg"},
+        {"action":"Narrow the same session to 24 columns and press End.","expect":"Hidden characters are spelled out and the end of the guide is readable. No destination opens.","image":"reply-mixed-end.svg"},
         {"action":"Open a cited reply.","expect":"The web address stays visible and the saved map shows Links and page 2.","image":"chip-open.svg"},
         {"action":"Scroll to the end.","expect":"Guide and its source fit above the last line.","image":"chip-turn.svg"},
         {"action":"Click Guide.","expect":"Links offers a single Back control and the list. Pin and move shortcuts stay hidden.","image":"chip-reader.svg"},

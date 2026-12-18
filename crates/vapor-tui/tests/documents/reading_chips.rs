@@ -12,15 +12,31 @@ const READ: &str = "/v1/links/read";
 const SEARCH: &str = "/v1/links/search";
 
 fn open_turn() -> (TuiState, Instant) {
+    open_reply(
+        vapor_proto::ProviderKind::Codex,
+        format!(
+            "[Guide]({URL}) and [Map](vapor://library/{ITEM}#page-2).\n\n{}\n\nReturn here.",
+            "Evidence. ".repeat(650)
+        ),
+    )
+}
+
+fn open_reply(provider: vapor_proto::ProviderKind, text: String) -> (TuiState, Instant) {
     let mut task = host_session("studio");
-    bind_summary(&mut task);
+    let native = "11111111-1111-1111-1111-111111111111";
+    let trail = vapor_app_core::presenter::trail_session_id(provider.as_str(), native).unwrap();
+    task.provider = provider;
+    task.facets.insert(
+        vapor_proto::NATIVE_SESSION_FACET.into(),
+        json!({"provider":provider.as_str(),"id":native}),
+    );
     let mut state = compact_sessions(vec![task]);
     state.enable_session_input(true);
     let read = state.summary_query("studio", &["shared".into()]).unwrap();
     let rows = serde_json::from_value(json!({
         "host_id":"studio","sessions":[{
             "task_id":"shared","session_id":"wrapper","source":"supplied_digests",
-            "trail_session_id":"codex:22635b11502532f4bbc60355",
+            "trail_session_id":trail,
             "chapter":{"first_turn":1,"last_turn":2,"summary":"Verified the sources."},
             "latest_turn":{"turn":2,"exchange_id":"e_22635b11502532f4bbc60355","summary":"The guide is ready."}
         }]
@@ -33,13 +49,10 @@ fn open_turn() -> (TuiState, Instant) {
     let Some(TuiAction::ReadOriginal(query)) = state.handle_key(KeyCode::Char('x')) else {
         panic!()
     };
-    let text = format!(
-        "[Guide]({URL}) and [Map](vapor://library/{ITEM}#page-2).\n\n{}\n\nReturn here.",
-        "Evidence. ".repeat(650)
-    );
+    assert_eq!(query.trail_session_id, trail);
     let original = serde_json::from_value(json!({
         "state":"ready","host_id":"studio","task_id":"shared","session_id":"wrapper",
-        "trail_session_id":"codex:22635b11502532f4bbc60355","turn":2,
+        "trail_session_id":trail,"turn":2,
         "exchange_id":"e_22635b11502532f4bbc60355","source_revision":"a".repeat(64),
         "response":text,"attachments":[]
     }))
@@ -60,6 +73,72 @@ fn open_turn() -> (TuiState, Instant) {
         })),
     );
     (state, now)
+}
+
+// spec[verify markdown.client.every-form] spec[verify markdown.text.control]
+#[test]
+fn each_supported_session_reads_the_same_mixed_reply_without_following_its_links() {
+    use vapor_proto::ProviderKind;
+    let file = "f_0123456789abcdefghjkmnpqrs";
+    let text = format!(
+        "## A field guide\n\n1. **Check** the *mix*.\n2. Play `take.wav`.\n\n\
+         > Keep both takes.\n\n- [x] Compared $x + y$.\n\n\
+         | Mix | Notes |\n| --- | --- |\n| A | [Score](vapor://library/{ITEM}#page-2) |\n\n\
+         ```mermaid\nflowchart LR\nA[Listen] --> B[Approve]\n```\n\n\
+         [Guide]({URL}) [Jump](#mix) [Local](file:///tmp/mix) [Copy](sandbox:/mnt/data/mix.wav)\n\n\
+         ![Cover](https://assets.example.org/cover.png)\n\n\
+         {file}\n\n```sh\necho https://example.org/code\n```\n\n\
+         [Bad](javascript:run) \u{1b}hidden\u{202e}\n\nEnd of guide."
+    );
+    for provider in [
+        ProviderKind::Codex,
+        ProviderKind::Claude,
+        ProviderKind::Antigravity,
+    ] {
+        let (mut state, now) = open_reply(provider, text.clone());
+        state.set_terminal_width(82);
+        let frame = |state: &TuiState, width, height, name| {
+            if provider == ProviderKind::Claude {
+                support::sized_surface(width, height, name, |f| ui::draw_frame(f, state))
+            } else {
+                scrolling::screen(state, width, height)
+            }
+        };
+        let wide = frame(&state, 82, 49, "reply-mixed.svg");
+        for expected in [
+            "A field guide",
+            "Check the mix.",
+            "Play take.wav.",
+            "Keep both takes.",
+            "Compared $x + y$",
+            "Score (Links · p2)",
+            "│ Listen │──→│ Approve │",
+            "A[Listen] --> B[Approve]",
+            URL,
+            "Jump (#mix)",
+            "file:///tmp/mix",
+            "sandbox:/mnt/data/mix.wav",
+            "Cover (https://assets.example.org/cover.png)",
+            file,
+            "echo https://example.org/code",
+            "javascript:run",
+            "⟦U+001B⟧hidden⟦U+202E⟧",
+            "End of guide.",
+            "F7 1/2",
+        ] {
+            assert!(
+                wide.contains(expected),
+                "{provider:?}: missing {expected}\n{wide}"
+            );
+        }
+        assert!(!wide.contains(['\u{1b}', '\u{202e}']));
+        assert!(state.panel_request(now, true).is_none());
+        state.set_terminal_width(24);
+        state.handle_key(KeyCode::End);
+        let short = frame(&state, 24, 15, "reply-mixed-end.svg");
+        assert!(short.contains("End of guide."), "{short}");
+        assert!(state.panel_request(now, true).is_none());
+    }
 }
 
 fn article() -> serde_json::Value {

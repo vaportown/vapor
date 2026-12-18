@@ -4,6 +4,7 @@
 //! Shared Markdown, laid out for terminal cells. Keep styling separate from
 //! the displayed bytes so a scroll can borrow just the visible row slices.
 
+pub(crate) mod flow;
 mod sketch;
 
 use std::{
@@ -150,6 +151,11 @@ impl Document {
                 width = width.max(doc.table(&blocks[..rows], &mut allowance, stacked));
                 blocks = &blocks[rows..];
             } else {
+                if !stacked
+                    && let Some(columns) = flow::draw(&mut doc, block, source, &mut allowance)
+                {
+                    width = width.max(columns);
+                }
                 doc.block(block);
                 blocks = rest;
             }
@@ -646,6 +652,35 @@ mod tests {
         assert!(reply.text().contains("vapor://library/missing"));
         assert_eq!(reply.text().matches(saved).count(), 2);
         assert_eq!(reply.text().matches("https://example.org").count(), 2);
+    }
+
+    // spec[verify markdown.client.every-form] spec[verify markdown.diagram.inert]
+    #[test]
+    fn only_a_complete_plain_flow_adds_an_inline_picture_and_keeps_its_code() {
+        let edge = "A[Edit] --> B[Publish]";
+        let source = format!("Plan\n\n~~~mermaid\nflowchart LR\n{edge}\n~~~\n\nNext");
+        for source in [source.clone(), source.replace("~~~", "```")] {
+            for source in [source.clone(), source.replace('\n', "\r\n")] {
+                let doc = Document::reply(&source);
+                let wide = doc.for_width(50).text();
+                assert!(wide.contains("│ Edit │──→│ Publish │"), "{wide:?}");
+                assert!(wide.contains(edge) && wide.ends_with("Next"));
+                let narrow = doc.for_width(16).text();
+                assert!(!narrow.contains('→'));
+                assert!(narrow.contains(edge) && narrow.ends_with("Next"));
+            }
+        }
+        for source in [
+            "```mermaid\nflowchart LR\nA-->B\n",
+            "```mermaid\nflowchart LR\nA-->B\nclick A callback\n```",
+            "```mermaid\nflowchart LR\nA-->B-->A\n```",
+            "```text\nflowchart LR\nA-->B\n```",
+            "> ```mermaid\n> flowchart LR\n> A-->B\n> ```",
+        ] {
+            let doc = Document::reply(source);
+            assert!(!doc.text().contains('→'), "{source:?}");
+            assert!(doc.text().contains("A-->B"), "{source:?}");
+        }
     }
 
     #[test]

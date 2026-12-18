@@ -28,6 +28,7 @@ pub(crate) struct Reading {
     offset: usize,
     last: usize,
     step: usize,
+    pending_end: bool,
 }
 
 impl Reading {
@@ -41,8 +42,8 @@ impl Reading {
     }
 
     pub(super) fn start_at_end(&mut self) {
-        self.offset = usize::MAX;
-        self.last = usize::MAX;
+        self.offset = self.last;
+        self.pending_end = true;
     }
 
     pub(crate) fn key(&mut self, key: Key) -> bool {
@@ -55,13 +56,17 @@ impl Reading {
             Key::Up => self.offset.saturating_sub(1),
             _ => return false,
         };
+        // A resize can arrive just before End, while the last painted
+        // frame still fits on one screen and has no scroll range.
+        self.pending_end = key == Key::End;
         true
     }
 
     pub(super) fn layout(&mut self, area: Rect, body: &Document) {
         let width = usize::from(area.width);
         let body = body.for_width(width);
-        let bottom = self.offset > 0 && self.offset == self.last;
+        let bottom =
+            std::mem::take(&mut self.pending_end) || (self.offset > 0 && self.offset == self.last);
         if self.width != width {
             let byte = self.starts.get(self.offset).copied().unwrap_or_default();
             let text = body.text();
@@ -83,6 +88,7 @@ impl Reading {
     }
 
     pub(super) fn seek(&mut self, offset: usize) {
+        self.pending_end = false;
         self.offset = offset.min(self.last);
     }
 
@@ -926,7 +932,8 @@ impl TuiState {
         {
             let next = if reading.readings.len() > 1 {
                 format!(
-                    "F7 {}/{}",
+                    "{} {}/{}",
+                    if keys { "F7" } else { "Next" },
                     reading.reading_index + 1,
                     reading.readings.len()
                 )
@@ -934,15 +941,22 @@ impl TuiState {
                 String::new()
             };
             let w = next.len() as u16;
-            let rect = Rect::new(area.x, area.y, area.width - w, 1);
+            let room = area.width - w - u16::from(w > 0);
+            let rect = Rect::new(area.x, area.y, room, 1);
             let label = crate::forum_panel::clean(&chip.label, false);
-            frame.render_widget(Line::styled(format!("l ↗ {label}"), accent), rect);
+            let prefix = match (keys, room) {
+                (true, 7..) => "l ↗ ",
+                (true, 3..) => "l ",
+                (false, 3..) => "↗ ",
+                _ => "",
+            };
+            frame.render_widget(Line::styled(format!("{prefix}{label}"), accent), rect);
             self.record(
                 rect,
                 WidgetId::ReadingChip(Key::Char('l'), reading.query.clone(), reading.reading_index),
             );
             if w != 0 {
-                let rect = Rect::new(rect.right(), area.y, w, 1);
+                let rect = Rect::new(area.right() - w, area.y, w, 1);
                 frame.render_widget(Line::styled(next, accent), rect);
                 self.record(
                     rect,
