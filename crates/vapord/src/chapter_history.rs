@@ -9,6 +9,8 @@ mod completion;
 mod excerpt;
 #[path = "chapter_media.rs"]
 pub(super) mod media;
+#[path = "chapter_timeline.rs"]
+mod timeline;
 
 use super::{Origin, refusal};
 use crate::trail::revisions::{SourceRevision, pipe, verify};
@@ -69,6 +71,8 @@ struct Report {
     trail_session_id: String,
     #[serde(flatten)]
     reader: Reader,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    earlier: Option<Vec<timeline::Earlier>>,
 }
 
 fn track(home: &Path, binding: &ChapterBinding) -> Option<String> {
@@ -241,6 +245,8 @@ fn witness(
             &binding.0.wrapper,
             &binding.0.native,
             &binding.1,
+            &query.timeline,
+            &query.earlier,
             first,
             lane.exclusions,
             &lane.key,
@@ -383,6 +389,8 @@ pub(crate) async fn mission_completion(
         session_id: Some(run.to_owned()),
         expand: None,
         completion_only: true,
+        timeline: None,
+        earlier: None,
     };
     // The wrapper samples its still-open transcript on a 15-second heartbeat.
     // A short first turn can finish before its first sample is persisted.
@@ -485,7 +493,7 @@ pub(super) async fn read(
     if query.completion_only {
         return completion::read(&state, query, &selected, dir).await;
     }
-    let (reader, receipt) = match verified(&state, &query, &selected, dir, View::Detail).await {
+    let (reader, receipt, earlier) = match timeline::read(&state, &query, &selected, dir).await {
         Ok(result) => result,
         Err(reason) => return unavailable(reason),
     };
@@ -502,6 +510,7 @@ pub(super) async fn read(
         session_id: selected.0.wrapper,
         trail_session_id: selected.1,
         reader,
+        earlier,
     };
     ([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response()
 }
@@ -636,6 +645,7 @@ fn display_title(
 #[derive(Clone, Copy)]
 enum View {
     Detail,
+    Earlier,
     Compact { reply_excerpt: bool },
 }
 
@@ -674,6 +684,11 @@ async fn verified_once(
         Err(()) => return Err("host_unavailable"),
     };
     let preview = snapshot.pending(state, &selected.1);
+    if matches!(view, View::Earlier)
+        && (snapshot.exclusions || state.chapter_reads().pending(&selected.1).is_some())
+    {
+        return Err("withheld");
+    }
     // A legacy or unbound grid never starts a reader for a row without a digest.
     let compact = matches!(view, View::Compact { .. });
     let can_excerpt = matches!(
@@ -793,7 +808,9 @@ async fn verified_once(
     if preview.is_some() {
         snapshot.key.pop();
     }
-    if !matches!(binding(state,query).await,Ok(Some(ref now)) if now==selected) {
+    if matches!(view, View::Earlier) {
+        timeline::check_source(state, query, selected).await?;
+    } else if !matches!(binding(state,query).await,Ok(Some(ref now)) if now==selected) {
         return Err("scope_changed");
     }
     let Ok(Some(current)) = read_lane().await else {
@@ -950,6 +967,8 @@ async fn summary_batch(
                 session_id: item.session_id,
                 expand: None,
                 completion_only: false,
+                timeline: None,
+                earlier: None,
             };
             async move {
                 let binding = binding(state, &selected).await.ok()??;
@@ -1255,6 +1274,8 @@ mod tests {
             session_id: Some("observed".into()),
             expand: Some(1),
             completion_only: false,
+            timeline: None,
+            earlier: None,
         };
         let mut selected = (
             ChapterBinding {
@@ -1537,6 +1558,47 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
+        // spec[verify session.timeline.one-across-harnesses]
+        let prior = "claude:82ad9c90e8efc1122ff0194a";
+        let timeline = |token: &str, fields: &str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/v1/history/chapters?host_id={host}&task_id=focus&session_id=pane&{fields}"
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let prior_query = format!("timeline={sid}&earlier={prior}&expand=1");
+        assert_eq!(
+            timeline(&session_token, &prior_query)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            timeline("fixture-person", "timeline=invalid")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        for fields in [format!("timeline={prior}"), prior_query] {
+            // The current source is withheld. A wrong or unverified ID
+            // must stop before the host tries even that source.
+            let res = timeline("fixture-person", &fields).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(
+                body,
+                json!({"state":"unavailable","reason":"scope_changed"})
+            );
+        }
         for endpoint in ["turn", "attachment"] {
             let extra = if endpoint == "attachment" {
                 format!(

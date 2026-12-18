@@ -199,6 +199,7 @@ Clients can discover each feature through `GET /v2/meta` on the local host.
 | Feature | How to read the result |
 | --- | --- |
 | `history-chapters-v1` | Each chapter has its first and last turn, a summary through the last turn, and a title if available. The latest chapter can name the session. |
+| `history-session-timeline-v1` | Include [earlier conversations](#read-across-a-switch) registered by the same local wrapper. |
 | `history-turn-original-v1` | Read a complete scrubbed reply and its attachment references. Request each captured attachment separately. |
 | `history-turn-completion-v1` | Add `"completion_only":true` with a current wrapper and omit `expand`. A ready result has the bound Trail session. `latest_completed` is null or names an exchange with its original finish time in Unix milliseconds, `ended_at_ms`. A bell can use that timestamp without reading the text. |
 | `history-session-summaries-v1` | Ask for the [visible rows](#read-summaries-for-visible-sessions) in one request. |
@@ -229,6 +230,17 @@ The host needs to match the wrapper to its native conversation. For a Mission wi
 | `source_unavailable` | The host could not verify the native conversation. Withhold the old result. |
 
 An unavailable completion check returns `state: "unavailable"`. A forgotten session is unavailable in both reading modes. Withdrawing a turn retracts its summary and dependent chapter updates. The host can show an earlier prefix after Trail verifies it. Trail 0.6.1 and later can verify several turns from the same native file in one read. Trail 0.6.0 can verify one. The host serves chapters locally to the person with `Cache-Control: no-store`.
+
+### Read across a switch
+
+<!-- claim[history.timeline] -->
+In Sessions, open the actions menu with the period key and choose **Read chapters**. Press Left to read earlier chapters and Right to return. The provider above an earlier chapter identifies the conversation that supplied its turns. Enter expands that chapter. Originals and attachments are available only for the active conversation.
+
+<!-- claim[history.timeline] -->
+For a client, add `timeline` to the chapter request. Set it to the current `trail_session_id` from the selected record. The reply keeps the active chapters at the top level. Its `earlier` array lists up to four verified local conversations, oldest first, with up to 128 chapters and 256 KiB across the array. Returning to a conversation puts it in the active position once.
+
+<!-- claim[history.timeline] -->
+Each conversation numbers its turns from one. To expand an earlier chapter, send its own `trail_session_id` as `earlier` and its `first_turn` as `expand`. Keep the current `timeline` value. The [example requests and replies](../crates/vapor-proto/fixtures/session-timeline-v1.json) include the result of losing access. Discard that page when its source becomes unavailable.
 
 ## Read summaries for visible sessions
 

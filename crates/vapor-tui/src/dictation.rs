@@ -3,6 +3,8 @@
 
 //! Interactive terminal dictation. The Mac app's helper owns the microphone and recognition;
 //! this side starts it, asks it to finish, and reads its words. Nothing here sends a prompt.
+mod meeting;
+
 use crate::TuiState;
 use crate::voice::{self, HostFacts, VoiceOut};
 use serde::Deserialize;
@@ -10,7 +12,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{Receiver, Sender, TryRecvError, channel},
+    sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -24,6 +26,14 @@ pub enum SpeechEvent {
     Error(String),
     Preview(String),
     Recording(String),
+    // Only the separate meeting decoder can deliver these messages.
+    #[serde(skip)]
+    Confirmed {
+        sequence: u32,
+        words: String,
+    },
+    #[serde(skip)]
+    Finished(u32),
 }
 
 /// How long a helper whose input was closed may take to finish before it is killed. Closing
@@ -97,7 +107,7 @@ pub(crate) struct Dictation {
 }
 
 impl Dictation {
-    fn spawn(mut command: Command, reaper: &RecorderReaper) -> Result<Self, String> {
+    fn spawn(mut command: Command, reaper: &RecorderReaper, long: bool) -> Result<Self, String> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -108,11 +118,29 @@ impl Dictation {
                 _ => format!("The recorder could not start: {e}"),
             })?;
         let mut reader = BufReader::new(child.stdout.take().ok_or("Missing recorder output")?);
-        let (send, events) = channel();
+        let (send, events) = sync_channel(16);
         std::thread::spawn(move || {
             let mut line = Vec::new();
             loop {
                 line.clear();
+                if long {
+                    let event = match (&mut reader)
+                        .take(meeting::LINE_CAP)
+                        .read_until(b'\n', &mut line)
+                    {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => meeting::decode(&line),
+                    };
+                    let Some(event) = event else {
+                        let _ = send.send(SpeechEvent::Error("Incomplete meeting line".into()));
+                        break;
+                    };
+                    let done = matches!(&event, SpeechEvent::Finished(_) | SpeechEvent::Error(_));
+                    if send.send(event).is_err() || done {
+                        break;
+                    }
+                    continue;
+                }
                 // A line longer than the cap is read to its end and skipped, so the reader
                 // never holds more than the cap plus one buffer.
                 match (&mut reader).take(LINE_CAP).read_until(b'\n', &mut line) {
@@ -139,12 +167,21 @@ impl Dictation {
                 }
             }
         });
-        Ok(Self {
+        let mut capture = Self {
             input: child.stdin.take(),
             child: Some(child),
             reaper: reaper.sender.as_ref().ok_or("Recorder shut down")?.clone(),
             events,
-        })
+        };
+        if long {
+            capture
+                .input
+                .as_mut()
+                .ok_or("Missing recorder input")?
+                .write_all(meeting::START)
+                .map_err(|_| "Meeting recorder unavailable")?;
+        }
+        Ok(capture)
     }
 
     /// The way out of the terminal interface: closes the helper's input, waits up to `wait`
@@ -194,6 +231,10 @@ impl Dictation {
     fn poll(&mut self) -> (Vec<SpeechEvent>, Option<String>) {
         let mut events = Vec::new();
         loop {
+            // The recorder may keep writing. Give keys and redraws a turn.
+            if events.len() == 16 {
+                return (events, None);
+            }
             match self.events.try_recv() {
                 Ok(event) => events.push(event),
                 Err(TryRecvError::Empty) => return (events, None),
@@ -226,7 +267,7 @@ impl Drop for Dictation {
     }
 }
 
-type Launcher = Box<dyn Fn() -> Result<Command, String>>;
+type Launcher = Box<dyn Fn(bool) -> Result<Command, String>>;
 
 /// Runs the voice machine's requests against the helper. Tests give it a fake helper.
 pub(crate) struct VoiceDriver {
@@ -278,7 +319,7 @@ impl VoiceDriver {
 
     /// Whether voice can work here, for `/voice`. Checks without starting anything.
     pub(crate) fn check(&self) -> Result<(), String> {
-        (self.launch)().map(drop)
+        (self.launch)(false).map(drop)
     }
 
     pub(crate) fn run(
@@ -292,7 +333,9 @@ impl VoiceDriver {
                 VoiceOut::Start => {
                     self.note = None;
                     self.capture = None;
-                    match (self.launch)().and_then(|c| Dictation::spawn(c, &self.reaper)) {
+                    match (self.launch)(false)
+                        .and_then(|c| Dictation::spawn(c, &self.reaper, false))
+                    {
                         Ok(capture) => self.capture = Some(capture),
                         Err(line) => state.voice_start_failed(line),
                     }
@@ -321,7 +364,8 @@ impl VoiceDriver {
                 state.note_speech(&id, SpeechEvent::Error(String::new()), now);
                 return;
             }
-            match (self.launch)().and_then(|c| Dictation::spawn(c, &self.reaper)) {
+            let long = state.long_meeting();
+            match (self.launch)(long).and_then(|c| Dictation::spawn(c, &self.reaper, long)) {
                 Ok(capture) => {
                     self.note = Some(id.clone());
                     self.capture = Some(capture)
@@ -355,7 +399,7 @@ impl VoiceDriver {
 
     /// Reads the helper's lines and advances the clock. Never waits for inference.
     pub(crate) fn poll(&mut self, state: &mut TuiState, now: Instant) -> Vec<crate::TuiAction> {
-        if self.note.is_some() || state.recording_note() {
+        if self.note.is_some() || state.note_mic_requested() {
             self.poll_note(state, now);
             return Vec::new();
         }
@@ -386,7 +430,7 @@ impl VoiceDriver {
 }
 
 /// The Mac app's helper, after the checks that say why voice cannot work on this host.
-pub(crate) fn app_helper() -> Result<Command, String> {
+pub(crate) fn app_helper(long: bool) -> Result<Command, String> {
     let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     let binary = std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join("Applications/Vapor.app/Contents/MacOS/Vapor"))
@@ -409,7 +453,11 @@ pub(crate) fn app_helper() -> Result<Command, String> {
         Command::new("/usr/bin/plutil")
             .args([
                 "-extract",
-                "VaporTerminalDictationProtocol",
+                if long {
+                    "VaporTerminalMeetingProtocol"
+                } else {
+                    "VaporTerminalDictationProtocol"
+                },
                 "raw",
                 "-o",
                 "-",
@@ -429,7 +477,11 @@ pub(crate) fn app_helper() -> Result<Command, String> {
     };
     voice::availability(&facts).map_err(str::to_owned)?;
     let mut command = Command::new(binary.ok_or(voice::NO_APP)?);
-    command.arg("--dictate-prompt");
+    command.arg(if long {
+        "--transcribe-meeting"
+    } else {
+        "--dictate-prompt"
+    });
     Ok(command)
 }
 
@@ -468,7 +520,7 @@ mod tests {
             reaper: RecorderReaper::with_grace(Duration::from_millis(10)),
             capture: None,
             note: None,
-            launch: Box::new(move || {
+            launch: Box::new(move |_| {
                 let mut command = Command::new("/bin/sh");
                 command.args(["-c", script]);
                 Ok(command)
@@ -514,8 +566,7 @@ echo '{"kind":"preview","text":"the bui"}'
 read line
 echo '{"kind":"final","text":"the build"}'"#;
 
-    #[test]
-    fn the_helper_returns_a_meeting_segment_to_notes_and_leaves_the_draft_alone() {
+    fn meeting_editor() -> (TuiState, Instant) {
         use crate::app::panel::{Answer, Request};
         use serde_json::json;
         use vapor_proto::panel::{App, Panel, Tab};
@@ -555,6 +606,28 @@ echo '{"kind":"final","text":"the build"}'"#;
         state.handle_key(KeyCode::Char('v'));
         state.handle_key(KeyCode::Char('n'));
         state.paste_reading("Discussion");
+        (state, now)
+    }
+
+    fn meeting_screen(state: &TuiState) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(54, 22)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw_frame(frame, state))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn the_helper_returns_a_meeting_segment_to_notes_and_leaves_the_draft_alone() {
+        use crate::app::panel::Request;
+        let (mut state, now) = meeting_editor();
         let mut driver = fake(
             r#"printf '%s\n' '{"kind":"recording","text":""}'
             read -r stop
@@ -576,6 +649,50 @@ echo '{"kind":"final","text":"the build"}'"#;
         assert_eq!(path, "/v1/notes/save");
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["transcript"], "First discussion.");
+    }
+
+    // spec[verify app.notes.transcribe]
+    #[test]
+    fn the_meeting_helper_receives_start_and_finish_and_sends_only_confirmed_words() {
+        use crate::app::panel::Request;
+        let (mut state, now) = meeting_editor();
+        let mut driver = fake(
+            r#"read -r start
+            test "$start" = meeting-v1 || exit 10
+            echo '{"kind":"recording","text":""}'
+            echo '{"kind":"confirmed","text":"First.","sequence":1}'
+            echo '{"kind":"preview","text":"Guess"}'
+            read -r stop
+            test "$stop" = finish || exit 11
+            echo '{"kind":"confirmed","text":" Last.","sequence":2}'
+            echo '{"kind":"finished","text":"","sequence":2}'"#,
+        );
+        state.handle_key(KeyCode::F(3));
+        assert!(driver.poll(&mut state, now).is_empty());
+        assert!(driver.capture.is_none());
+        assert!(meeting_screen(&state).contains("Enter start"));
+        state.handle_key(KeyCode::Enter);
+        assert!(state.long_meeting());
+        assert!(
+            settle(&mut state, &mut driver, now, |s| meeting_screen(s)
+                .contains("Guess"))
+            .is_empty()
+        );
+        state.handle_key(KeyCode::F(3));
+        assert!(settle(&mut state, &mut driver, now, |s| !s.recording_note()).is_empty());
+        assert!(driver.capture.is_none());
+        assert!(meeting_screen(&state).contains("Finished"));
+        assert_eq!(state.draft, "Separate question");
+        assert!(state.panel_request(now, true).is_none());
+        state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let submit = state.panel_request(now, true).unwrap();
+        let Request::Reader(q) = &*submit else {
+            panic!()
+        };
+        let (path, bytes) = q.post().unwrap();
+        assert_eq!(path, "/v1/notes/save");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["transcript"], "First. Last.");
     }
 
     #[test]
@@ -663,14 +780,14 @@ echo '{"kind":"final","text":"the build"}'"#;
             reaper: RecorderReaper::with_grace(Duration::from_millis(10)),
             capture: None,
             note: None,
-            launch: Box::new(|| Ok(Command::new("/nonexistent/vapor-test-helper"))),
+            launch: Box::new(|_| Ok(Command::new("/nonexistent/vapor-test-helper"))),
             polite: Duration::from_millis(30),
         };
         press(&mut state, &mut driver, KeyCode::F(2), t0);
         assert!(driver.capture.is_none());
         assert_eq!(state.voice.phase, VoicePhase::Idle);
         assert_eq!(state.voice.notice.as_deref(), Some(voice::NO_APP));
-        driver.launch = Box::new(|| Err(voice::OVER_SSH.to_owned()));
+        driver.launch = Box::new(|_| Err(voice::OVER_SSH.to_owned()));
         assert_eq!(driver.check(), Err(voice::OVER_SSH.to_owned()));
     }
 
@@ -713,7 +830,7 @@ echo '{"kind":"final","text":"the build"}'"#;
         // The polite wait, the kill, and the last read of the helper's output.
         assert!(POLITE_WAIT + Duration::from_millis(100) < Duration::from_millis(2_500));
         assert_eq!(
-            VoiceDriver::new(Box::new(|| Err(String::new()))).polite,
+            VoiceDriver::new(Box::new(|_| Err(String::new()))).polite,
             POLITE_WAIT
         );
     }

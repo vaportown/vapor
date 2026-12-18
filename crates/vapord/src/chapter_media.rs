@@ -204,6 +204,8 @@ async fn fetch(
         session_id: Some(q.session_id.clone()),
         expand: None,
         completion_only: false,
+        timeline: None,
+        earlier: None,
     };
     let selected = binding(state, &query)
         .await

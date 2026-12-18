@@ -15,6 +15,7 @@ pub mod osc7501;
 mod rows;
 pub mod samples;
 pub mod screen;
+mod terminal_replies;
 
 pub use account_copy::{
     AccountCopyQuestion, AccountCopyStage, read_account_copy_question,
@@ -35,7 +36,8 @@ pub use classify::{
     shows_draft, shows_draft_lines,
 };
 pub use codex_screen::{
-    codex_dialog_visible, codex_model_change_lines, codex_reply_ambiguous, codex_working_session,
+    codex_dialog_visible, codex_logo_frame, codex_model_change_lines, codex_reply_ambiguous,
+    codex_working_session,
 };
 pub use dialog::{ClientDialog, client_dialog_lines};
 pub use folder_question::{
@@ -46,3 +48,4 @@ pub use osc7501::{
     encode_osc_7501, encode_status_report, parse_osc_7501_payload, sanitize_osc_message,
 };
 pub use screen::VtScreen;
+pub use terminal_replies::handoff_replies_only;

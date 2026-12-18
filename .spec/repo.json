@@ -23,6 +23,7 @@
     "forum.page.search": [{"kind": "journey", "file": "vlint.journeys.json", "key": "read-forum"}],
     "app.notes.open": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "app.notes.save": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
+    "app.notes.transcribe": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "writing.meeting.recovery": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "app.panel.built-ins": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"},
@@ -57,6 +58,7 @@
       {"kind": "journey", "file": "vlint.journeys.json", "key": "keep-terminal-mission"}
     ],
     "session.timeline.composer": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
+    "session.timeline.one-across-harnesses": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "session.timeline.live-history": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "ui.focus.prompt": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"},

@@ -14,6 +14,15 @@ fn only_complete_terminal_replies_preserve_the_handoff() {
         b"\x1b]10;rgb:FF/0b/12\x07",
         b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\",
         b"\x1b]12;rgb:f/F/f\x07",
+        b"\x1b[24;1R",
+        b"\x1b[?62;4;6;22c",
+        b"\x1b[>0;276;0c",
+        b"\x1b[?2026;2$y",
+        b"\x1b[?3u",
+        b"\x1bP>|XTerm(379)\x1b\\",
+        b"\x1bP>|terminal 1.2.3\x1b\\",
+        b"\x1b_Gi=31;OK\x1b\\",
+        CAPABILITY_REPLY.as_bytes(),
     ];
     let router = || InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
     for report in reports.iter().copied().chain([reports.concat().as_slice()]) {
@@ -36,7 +45,7 @@ fn only_complete_terminal_replies_preserve_the_handoff() {
     }
     for &report in reports {
         for end in 0..report.len() {
-            assert!(!limit_input::handoff_replies_only(&report[..end]));
+            assert!(!vapor_vt::handoff_replies_only(&report[..end]));
         }
         for other in [
             b"\r".as_slice(),
@@ -45,6 +54,23 @@ fn only_complete_terminal_replies_preserve_the_handoff() {
             b"\x1b[<0;2;4M",
             b"\x1b[200~",
             b"\x1b[1;2R",
+            b"\x1b[1;5R",
+            b"\x1b[0;1R",
+            b"\x1b[10;0R",
+            b"\x1b[9999999999;1R",
+            b"\x1b[2;1;3R",
+            b"\x1b[2;1c",
+            b"\x1b[?;2c",
+            b"\x1b[>0;2c",
+            b"\x1b[?2026;5$y",
+            b"\x1b[?2026;2y",
+            b"\x1b[97;2u",
+            b"\x1b[?32u",
+            b"\x1bP>|foo\r1\x1b\\",
+            b"\x1bP>|x\x1b\\",
+            b"\x1b_Gi=31;OK\r\x1b\\",
+            b"\x1b_Gi=;OK\x1b\\",
+            b"\x1b]7501;state=working\x07",
             b"\x1b]11;rgb:f/0/g\x07",
             b"\x1b]10;rgb:aaaaa/0/0\x07",
             b"\x1b]10;rgb:0//0\x07",

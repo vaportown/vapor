@@ -450,9 +450,23 @@
       "expect": ["health.recovery"],
       "expectBroken": []
     },
+    "mission.idle-interrupt-hint": {
+      "path": "crates/vapor-vt/src/codex_screen.rs",
+      "before": "|| clipped_interrupt(status)",
+      "after": "|| false",
+      "expect": ["mission.idle"],
+      "expectBroken": []
+    },
+    "health.recovery-terminal-row": {
+      "path": "crates/vapor-vt/src/terminal_replies.rs",
+      "before": "Some(2..=65535)",
+      "after": "Some(1..=65535)",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
     "health.recovery-weekly-meter": {
       "path": "crates/vapor-vt/src/codex_screen.rs",
-      "before": "if weekly_meter(&lines[row]) {",
+      "before": "if !saw_meter && quota_meter(line) {",
       "after": "if false {",
       "expect": ["health.recovery"],
       "expectBroken": []
@@ -1701,6 +1715,25 @@
       "after": "For a collapsed chapter, each reply also includes",
       "expect": []
     },
+    "notes.private-meeting-limit": {
+      "path": "crates/vapor-tui/src/app/panel/reader/microphone.rs",
+      "before": "const MEETING_CAP: Duration = Duration::from_secs(4 * 60 * 60);",
+      "after": "const MEETING_CAP: Duration = Duration::from_secs(3 * 60 * 60);",
+      "expect": ["notes.private"]
+    },
+    "notes.private-meeting-sequence": {
+      "path": "crates/vapor-tui/src/dictation/meeting.rs",
+      "before": "sequence > 0 &&",
+      "after": "sequence >= 0 &&",
+      "expect": ["notes.private"]
+    },
+    "notes.private-preview": {
+      "kind": "document",
+      "path": "docs/voice.md",
+      "before": "While the timer runs, the caption can change.",
+      "after": "Vapor includes the preview in each save.",
+      "expect": ["notes.private"]
+    },
     "notes.private-source": {
       "path": "crates/vapor-store/src/meeting_notes.rs",
       "before": "self.transcript.len() <= 1024 * 1024",
@@ -1764,6 +1797,34 @@
       "after": "For a collapsed chapter, each reply also includes",
       "expect": []
     },
+    "history.timeline-source": {
+      "path": "crates/vapor-proto/src/chapters.rs",
+      "before": "pub const MAX_EARLIER_SOURCES: usize = 4;",
+      "after": "pub const MAX_EARLIER_SOURCES: usize = 8;",
+      "expect": ["history.timeline"],
+      "expectBroken": []
+    },
+    "history.timeline-identity": {
+      "path": "crates/vapord/src/http.rs",
+      "before": "crate::prompt_history::registration(&state, &task, peer).await;",
+      "after": "crate::prompt_history::registration(&state, &task, None).await;",
+      "expect": ["history.timeline"],
+      "expectBroken": ["history.timeline"]
+    },
+    "history.timeline-doc": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "up to four verified local conversations",
+      "after": "up to eight verified local conversations",
+      "expect": ["history.timeline"]
+    },
+    "history.timeline-control": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "For a collapsed chapter, the reply also includes",
+      "after": "For a collapsed chapter, a reply also includes",
+      "expect": []
+    },
     "history.original-source": {
       "path": "crates/vapord/src/chapter_media.rs",
       "before": "if before.exclusions {",
@@ -1797,7 +1858,7 @@
       "path": "docs/prompt-history.md",
       "before": "Vapor ships with Trail 0.6.12",
       "after": "Vapor ships with Trail 0.6.5",
-      "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"]
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"]
     },
     "history.import-encoded-field": {
       "path": "crates/vapord/src/connections.rs",
@@ -1931,14 +1992,14 @@
       "path": "scripts/stage-trail.sh",
       "before": "name=vapor-trail-$version",
       "after": "name=trail",
-      "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": ["trail.bundle"]
     },
     "trail.stage-guard": {
       "path": "scripts/stage-trail.sh",
       "before": "[ \"$actual\" = \"$expected\" ]",
       "after": "[ \"$actual\" != \"$expected\" ]",
-      "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "telemetry.rotate-id": {
@@ -5926,21 +5987,21 @@
       "path": "scripts/stage-trail.sh",
       "before": "version=0.6.12",
       "after": "version=0.6.6",
-      "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": ["trail.bundle"]
     },
     "trail.digest": {
       "path": "scripts/trail-release.sha256",
       "before": "498a0b77e843b7f2",
       "after": "098a0b77e843b7f2",
-      "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "trail.path": {
       "path": "crates/vapor-providers/src/trail.rs",
       "before": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.12\";",
       "after": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.6\";",
-      "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "trail.control": {
@@ -7446,6 +7507,13 @@
       "before": "&& pinned != host_id",
       "after": "&& pinned == host_id",
       "expect": ["pool.ranking", "routing.threshold"],
+      "expectBroken": []
+    },
+    "pool.rotation-probe": {
+      "path": "crates/vapord/src/state/rotation_probe.rs",
+      "before": "next.provider == req.provider",
+      "after": "next.provider != req.provider",
+      "expect": ["pool.ranking"],
       "expectBroken": []
     },
     "pool.strategy": {
@@ -8991,7 +9059,7 @@
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 28.25",
+      "before": "\"executablesMiB\": 28.5",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]

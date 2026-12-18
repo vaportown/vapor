@@ -43,6 +43,8 @@ async fn source_for(state: &DaemonState, g: &Grant) -> Result<Option<String>, ()
         session_id: Some(g.wrapper_id.clone()),
         expand: None,
         completion_only: false,
+        timeline: None,
+        earlier: None,
     };
     // A temporarily unreadable history binding cannot prove a withdrawal.
     let (row, sid) = chapters::binding(state, &q).await?.ok_or(())?;

@@ -6,53 +6,6 @@
 
 use super::*;
 
-/// A narrow subset of terminal reports cannot edit a prompt. Never
-/// discount a split report, a mouse event, an arbitrary OSC string,
-/// or even one extra byte in a read containing a valid reply.
-pub(super) fn handoff_replies_only(mut bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return false;
-    }
-    while !bytes.is_empty() {
-        match bytes {
-            [0x1b, b'[', b'I' | b'O', rest @ ..] => bytes = rest,
-            [
-                0x1b,
-                b']',
-                b'1',
-                b'0'..=b'2',
-                b';',
-                b'r',
-                b'g',
-                b'b',
-                b':',
-                rgb @ ..,
-            ] => {
-                let mut rest = rgb;
-                for component in 0..3 {
-                    if component != 0 {
-                        let Some(next) = rest.strip_prefix(b"/") else {
-                            return false;
-                        };
-                        rest = next;
-                    }
-                    let digits = rest.iter().take_while(|b| b.is_ascii_hexdigit()).count();
-                    if !(1..=4).contains(&digits) {
-                        return false;
-                    }
-                    rest = &rest[digits..];
-                }
-                bytes = match rest {
-                    [7, next @ ..] | [0x1b, b'\\', next @ ..] => next,
-                    _ => return false,
-                };
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
 #[derive(Default)]
 pub(super) struct LimitTurns {
     /// Keys already read when the current frame was about to be shown.
@@ -223,7 +176,34 @@ pub(super) fn may_replace_frame(bytes: &[u8]) -> bool {
             }))
 }
 
+#[derive(PartialEq, Eq)]
+enum HandoffPaint {
+    Exact(u64),
+    CodexLogo(Vec<String>),
+}
+
 impl LivePty {
+    /// The logo can move while the editor and terminal modes stay fixed.
+    /// Keep comparisons local to delivery. Health and steering count every read.
+    pub(super) fn handoff_frame(&self) -> impl PartialEq + use<> {
+        let paint = match self.provider {
+            ProviderKind::Codex => vapor_vt::codex_logo_frame(&self.screen),
+            _ => None,
+        };
+        (
+            paint.map_or(
+                HandoffPaint::Exact(self.screen.screen_epoch()),
+                HandoffPaint::CodexLogo,
+            ),
+            self.report_epoch,
+            self.progress_seq,
+            self.screen.cursor(),
+            self.screen.cols(),
+            self.modes.alt_screen,
+            self.modes.bracketed_paste,
+        )
+    }
+
     /// The reader can finish another chunk after the final drain but
     /// before the writer lock. Only that refusal proves no bytes went
     /// out. Consume the chunk and recheck the same editor, including
@@ -236,18 +216,9 @@ impl LivePty {
         grace: Duration,
         allowed: impl Fn(&Self) -> bool,
     ) -> Result<bool, String> {
-        let state = |pty: &Self| {
-            (
-                pty.screen.screen_epoch(),
-                pty.report_epoch,
-                pty.screen.cursor(),
-                pty.modes.alt_screen,
-                pty.modes.bracketed_paste,
-            )
-        };
-        let before = state(self);
+        let before = self.handoff_frame();
         let deadline = Instant::now() + grace.max(POLL_INTERVAL * 2);
-        for _ in 0..8 {
+        loop {
             let mut unread = false;
             let sent = self
                 .send_keys_or_defer(bytes, || allowed(self), || unread = true)
@@ -261,16 +232,19 @@ impl LivePty {
             if !unread || Instant::now() >= deadline {
                 return Ok(false);
             }
-            self.pump(
+            let caught_up = self.pump_while(
                 host,
                 answer_query,
                 deadline.saturating_duration_since(Instant::now()),
-                |pty| state(pty) != before || (pty.output_current() && pty.screen.frame_complete()),
+                |pty| pty.output_current() && pty.screen.frame_complete(),
+                |pty| !pty.screen.frame_complete() || pty.handoff_frame() == before,
             )?;
-            if state(self) != before || !self.output_current() || !self.screen.frame_complete() {
+            if caught_up != prompt::PromptWait::Ready
+                || Instant::now() >= deadline
+                || self.handoff_frame() != before
+            {
                 return Ok(false);
             }
         }
-        Ok(false)
     }
 }

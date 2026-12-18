@@ -3338,6 +3338,33 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
         assert!(captured.contains("AFTER_REDRAW=[]"), "{captured}");
     }
 
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_claude_startup_redraw_waits_for_the_pasted_handoff() {
+        let dir = unique_temp_dir("claude-startup");
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
+        let script = dir.join("mock_claude_b.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 20\ncat '{idle}'\n\
+                 {READ_HANDOFF}\n\
+                 sed 's/Done./Welcome to Claude Code/' '{idle}'\n\
+                 stty raw -echo min 0 time 2\n\
+                 dd bs=1 count=1 of=early 2>/dev/null\n\
+                 test ! -s early || exit 9\n\
+                 stty raw -echo min 0 time 20\n\
+                 printf '\\033[2J\\033[H Welcome to Claude Code\\r\\n────────────────────\\r\\n❯ '\n\
+                 printf '%s' \"$handoff\" | perl -pe 's/(.{{64}})/$1\\r\\n  /g'\n\
+                 printf '\\r\\n────────────────────\\r\\n  ? for shortcuts'\n\
+                 {READ_ENTER}\ncat '{working}'\nprintf '\\r\\nHANDOFF_ACCEPTED'\n"
+            ),
+        );
+        let (_, sink) = event_log();
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, ANSWER_STEP, None, sink);
+        assert!(captured.contains("HANDOFF_ACCEPTED"), "{captured}");
+    }
+
     fn real_pty_rotation_reports_a_limit_after_enter_without_another_redraw() {
         check_handoff_response(
             ProviderKind::Claude,
@@ -6424,6 +6451,11 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_animated_logo_allows_one_paste_and_enter() {
+        check_cross_provider_rotation(false, CodexStartup::Animated);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_welcome_without_the_draft_gets_no_enter() {
         check_cross_provider_rotation(false, CodexStartup::Erased);
     }
@@ -6441,11 +6473,13 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
         AfterPaste,
         GrowingEcho,
         Reports,
+        Animated,
         Erased,
         PasteCount,
     }
 
-    const COLOUR_REPLY: &[u8] = b"\x1b]11;rgb:0000/0000/0000\x07";
+    const AFTER_PASTE_REPLIES: &[u8] =
+        b"\x1b]11;rgb:0000/0000/0000\x07\x1b[24;1R\x1b_Gi=31;OK\x1b\\\x1b[?2026;2$y";
 
     /// Start the welcome redraw after admission, before the prompt settle
     /// timer starts. A fixed delay can accidentally exercise AfterPaste on
@@ -6470,7 +6504,7 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
                 && self.screen.as_string().contains("› You are continuing")
                 && let Some(tx) = self.colour.take()
             {
-                tx.send(COLOUR_REPLY.to_vec()).unwrap();
+                tx.send(AFTER_PASTE_REPLIES.to_vec()).unwrap();
             }
             if self.start.is_some()
                 && self.screen.as_string().contains("Continued on Codex B")
@@ -6571,6 +6605,36 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
                         ' '{idle}' '{painted}' || exit $?"#
                     )
                 }
+                CodexStartup::Animated => {
+                    // Move only the dotted logo throughout both waits. Stop
+                    // on a single complete paste followed by a single Enter.
+                    r#"perl -e '
+                        $| = 1; alarm 6;
+                        my $in = ""; vec($in, 0, 1) = 1;
+                        my $tick = 0; my $bytes = ""; my $draft = 0;
+                        print "\e[?2004h\e[2J\e[H>_ OpenAI Codex (v0.178.0)\r\n  ⣀⣤⣶⣿\r\n\r\n";
+                        print "› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~/work\r\n  ← for agents · ? for shortcuts\e[4;3H";
+                        while (1) {
+                            my $read = $in;
+                            if (!select($read, undef, undef, 0.01)) {
+                                my $dots = ($tick++ % 2) ? "⣀⣤⣶⣿" : "⣿⠿⠋⠉";
+                                print "\e[?2026h\e7\e[2;3H$dots\e8\e[?2026l";
+                                next;
+                            }
+                            sysread(STDIN, my $chunk, 65536) or exit 6;
+                            $bytes .= $chunk;
+                            if (!$draft && $bytes =~ s/^\e\[200~(You are continuing [^\e\r]*)\e\[201~//s) {
+                                my $prompt = $1;
+                                exit 7 if length $bytes;
+                                $draft = 1;
+                                $prompt =~ s/(.{60})/$1\r\n  /g;
+                                print "\e[?2026h\e[4;1H\e[J› $prompt\r\n\r\n  GPT-6.3-Astra persistent · ~/work\e[?2026l";
+                            } elsif ($draft) {
+                                exit($bytes eq "\r" ? 0 : 8);
+                            }
+                        }
+                    ' || exit $?"#.into()
+                }
                 CodexStartup::GrowingEcho | CodexStartup::Reports => {
                     let wrapped =
                         format!("sed 's/Ask Codex to do anything/You are continuing/' '{painted}'");
@@ -6587,14 +6651,17 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
                              stty raw -echo min 0 time 20\n{whole}\n{READ_ENTER}"
                         )
                     } else {
-                        // Synchronize on the two replies themselves. A person did
-                        // not type, but the client must receive both byte strings.
+                        let replies = frame_file(
+                            &dir,
+                            "replies",
+                            std::str::from_utf8(AFTER_PASTE_REPLIES).unwrap(),
+                        );
                         format!(
                             "[ \"$(dd bs=1 count=3 2>/dev/null)\" = \"$(printf '\\033[I')\" ] || exit 7\n\
                              {READ_HANDOFF}\n{whole}\n\
-                             [ \"$(dd bs=1 count={} 2>/dev/null)\" = \"$(printf '\\033]11;rgb:0000/0000/0000\\007')\" ] || exit 8\n\
+                             dd bs=1 count={} 2>/dev/null | cmp - '{replies}' || exit 8\n\
                              {READ_ENTER}",
-                            COLOUR_REPLY.len()
+                            AFTER_PASTE_REPLIES.len()
                         )
                     }
                 }
@@ -8885,6 +8952,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_welcome_after_paste_waits_for_the_handoff_draft,
         real_pty_codex_welcome_waits_for_a_wrapped_handoff_after_a_short_first_echo,
         real_pty_codex_welcome_forwards_focus_and_colour_replies_during_the_handoff,
+        real_pty_codex_animated_logo_allows_one_paste_and_enter,
         real_pty_codex_welcome_recovers_a_slow_editor_before_typing_once,
         real_pty_codex_welcome_without_the_draft_gets_no_enter,
         real_pty_codex_paste_count_matching_the_handoff_gets_no_enter,
@@ -8907,6 +8975,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
+        real_pty_claude_startup_redraw_waits_for_the_pasted_handoff,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
         real_pty_waits_at_the_limit_and_moves_when_a_harness_resets,
         real_pty_codex_warning_after_a_submitted_turn_without_a_spinner,

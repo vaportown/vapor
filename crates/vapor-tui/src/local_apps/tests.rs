@@ -76,7 +76,7 @@ fn opening_apps_leaves_a_responsive_frame_before_accepting_the_reply() {
     assert!(state.apps.is_none());
     state.handle_key(Char('6'));
     let mut recorder =
-        crate::dictation::VoiceDriver::new(Box::new(|| panic!("unexpected recorder")));
+        crate::dictation::VoiceDriver::new(Box::new(|_| panic!("unexpected recorder")));
     let actions = crate::handle_event(
         &mut state,
         &mut recorder,
@@ -336,7 +336,7 @@ fn only_a_local_person_can_open_apps_and_typing_does_not_send_session_keys() {
     click(&mut state, "New app");
     keys(&mut state, &[Char('q'), Char('6'), Char('n')]);
     let mut recorder =
-        crate::dictation::VoiceDriver::new(Box::new(|| panic!("unexpected recorder")));
+        crate::dictation::VoiceDriver::new(Box::new(|_| panic!("unexpected recorder")));
     let actions = crate::handle_event(
         &mut state,
         &mut recorder,

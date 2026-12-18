@@ -11,6 +11,7 @@ mod health;
 mod lease_origins;
 pub(crate) use lease_origins::LocalLeases;
 mod rex_recovery;
+mod rotation_probe;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -630,12 +631,15 @@ enum MeterUpdate {
     Enrollment,
     Readiness,
     Probe,
+    Rotation,
     Reset,
 }
 
 struct DaemonStateInner {
     plugins: Arc<PluginRegistry>,
-    probe_lock: Arc<Mutex<()>>,
+    /// A waiter can reuse the pass that held this lock. None covers
+    /// the whole pool, Some covers only the named rotation candidates.
+    probe_lock: Arc<Mutex<Option<rotation_probe::Candidates>>>,
     policy: RoutingPolicy,
     persist_lock: Arc<Mutex<()>>,
     runtime: Arc<RuntimeNotes>,
@@ -733,7 +737,7 @@ impl DaemonState {
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
                 dispatch_lock: Arc::new(Mutex::default()),
-                probe_lock: Arc::new(Mutex::new(())),
+                probe_lock: Arc::default(),
             }),
         };
         state.wake_on_freed_sessions();
@@ -998,7 +1002,7 @@ impl DaemonState {
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
                 dispatch_lock: Arc::new(Mutex::default()),
-                probe_lock: Arc::new(Mutex::new(())),
+                probe_lock: Arc::default(),
             }),
         };
         if state.inner.tasks_path.is_some() {
@@ -4684,7 +4688,7 @@ impl DaemonState {
             let ledger = self.inner.ledger.read().await;
             vapor_providers::onboarding::EnrollmentScan::for_host(&ledger, self.host_id().clone())
         };
-        let discovered = crate::blocking::run(move || scan.discover(&home))
+        let discovered = crate::blocking::run(move || scan.discover_for(&home, scope))
             .await
             .map_err(io::Error::other)?;
         let applied = {
@@ -5141,13 +5145,36 @@ impl DaemonState {
         claude_bin: &str,
         codex_bin: &str,
     ) -> io::Result<PoolSnapshot> {
-        let _probe_guard = self.inner.probe_lock.lock().await;
+        let mut guard = self.inner.probe_lock.lock().await;
+        *guard = None;
+        self.probe_locked(home_dir, agy_bin, claude_bin, codex_bin, None)
+            .await
+    }
+
+    async fn probe_locked(
+        &self,
+        home_dir: &Path,
+        agy_bin: &str,
+        claude_bin: &str,
+        codex_bin: &str,
+        rotation: Option<&rotation_probe::Candidates>,
+    ) -> io::Result<PoolSnapshot> {
         self.expire_limits().await?;
         let now = Self::now_secs();
         let (accounts, revisions) = {
             let ledger = self.inner.ledger.read().await;
             (ledger.snapshot(now).accounts, ledger.account_revisions())
         };
+        // A held or replaced profile must not inherit a native command
+        // selected before we acquired the lock or spawned the pass.
+        let eligible = rotation.map(|selected| {
+            selected
+                .iter()
+                .filter(|(id, revision)| revisions.get(*id) == Some(*revision))
+                .map(|(id, _)| id.clone())
+                .collect::<BTreeSet<_>>()
+        });
+        let rotation = eligible.as_ref();
 
         // Profile probes run on this machine. Remote pins cannot identify a local login.
         let accounts: Vec<_> = accounts
@@ -5155,21 +5182,31 @@ impl DaemonState {
             .filter(|account| crate::trail::local_enrollment(account, self.host_id()))
             .collect();
         let trail = crate::trail::executable();
-        let ((updated, logins), (), ()) = tokio::join!(
-            crate::probe::probe_observations(
-                &accounts,
-                home_dir,
-                now,
-                agy_bin,
-                claude_bin,
-                codex_bin,
-                trail.is_some(),
-            ),
-            self.refresh_native_login(&accounts, agy_bin, home_dir),
-            self.refresh_native_codex_display(&accounts, codex_bin, home_dir, now),
+        let meters = crate::probe::probe_observations(
+            &accounts,
+            home_dir,
+            now,
+            agy_bin,
+            claude_bin,
+            codex_bin,
+            crate::probe::ProbeScope {
+                collect_identity: trail.is_some(),
+                rotation,
+            },
         );
+        let (updated, logins) = if rotation.is_some() {
+            meters.await
+        } else {
+            tokio::join!(
+                meters,
+                self.refresh_native_login(&accounts, agy_bin, home_dir),
+                self.refresh_native_codex_display(&accounts, codex_bin, home_dir, now),
+            )
+            .0
+        };
         let mut native_codex = Vec::new();
         let mut bindings = BTreeMap::new();
+        let mut changed = BTreeSet::new();
         let mut needs_seat_comparison = false;
         if !updated.is_empty() {
             let stored_accounts = {
@@ -5283,6 +5320,9 @@ impl DaemonState {
 
             self.persist().await?;
             for (stored, identity, fresh, revision) in stored_accounts {
+                if rotation.is_some() {
+                    changed.insert(stored.id.clone());
+                }
                 if let (Some(path), Some(identity)) = (&trail, identity)
                     && crate::trail::record(path, &stored, &identity).await
                     && let Some(binding) =
@@ -5290,7 +5330,9 @@ impl DaemonState {
                 {
                     bindings.insert(stored.id.clone(), binding);
                 }
-                let source = if fresh {
+                let source = if fresh && rotation.is_some() {
+                    MeterUpdate::Rotation
+                } else if fresh {
                     MeterUpdate::Probe
                 } else {
                     MeterUpdate::Readiness
@@ -5298,13 +5340,16 @@ impl DaemonState {
                 self.publish_meter(&stored, revision, source, |event| self.emit_event(event))
                     .await;
             }
-            self.maybe_auto_switch_exclusive_slot(now).await;
+            if rotation.is_none() {
+                self.maybe_auto_switch_exclusive_slot(now).await;
+            }
         }
 
         if !needs_seat_comparison {
             let ledger = self.inner.ledger.read().await;
             needs_seat_comparison = ledger.accounts().any(|row| {
                 row.provider == ProviderKind::Codex
+                    && rotation.is_none_or(|ids| ids.contains(&row.id))
                     && crate::trail::local_enrollment(row, self.host_id())
                     && vapor_providers::onboarding::rechecking_seat(
                         &vapor_core::lease::provider_readiness(row),
@@ -5313,11 +5358,22 @@ impl DaemonState {
         }
 
         if needs_seat_comparison {
-            self.reconcile_local_accounts(
-                home_dir,
-                vapor_providers::onboarding::Reconcile::Enrolled,
-            )
-            .await?;
+            use vapor_providers::onboarding::Reconcile;
+            let scope = if rotation.is_some() {
+                Reconcile::CodexSeats
+            } else {
+                Reconcile::Enrolled
+            };
+            self.reconcile_local_accounts(home_dir, scope).await?;
+        }
+        // Only a full pass may replace other profiles' Trail bindings,
+        // claim reset credits, or schedule login renewal.
+        if rotation.is_some() {
+            let mut current = self.inner.runtime.trail_bindings.write().await;
+            current.retain(|id, _| !changed.contains(id));
+            current.extend(bindings);
+            drop(current);
+            return Ok(self.snapshot().await);
         }
         let pending: Vec<_> = bindings
             .iter()
@@ -5876,6 +5932,13 @@ impl DaemonState {
         req: AcquireLeaseRequest,
         local: bool,
     ) -> io::Result<Option<Lease>> {
+        if local
+            && req.allow_cross_provider
+            && self.inner.policy.allow_cross_provider
+            && !req.exclude_accounts.is_empty()
+        {
+            self.probe_before_cross_provider(&req).await;
+        }
         let preferred_account = if self
             .inner
             .plugins

@@ -1084,6 +1084,7 @@ async fn attach_task(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
     axum::Extension(rule): axum::Extension<HostRule>,
+    peer: crate::prompt_history::Origin,
     Json(req): Json<AttachTaskRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     if matches!(rule, HostRule::Remote | HostRule::Relay)
@@ -1098,6 +1099,9 @@ async fn attach_task(
         .attach_task(&id, req)
         .await
         .map_err(registration_error)?;
+    if let Some(task) = &task {
+        crate::prompt_history::registration(&state, task, peer).await;
+    }
     task_reply(&state, &id, task)
 }
 
@@ -1136,9 +1140,11 @@ async fn recover_rex(
 
 async fn adopt_session(
     State(state): State<DaemonState>,
+    peer: crate::prompt_history::Origin,
     Json(req): Json<AdoptSessionRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     let mut task = state.adopt_session(req).await.map_err(registration_error)?;
+    crate::prompt_history::registration(&state, &task, peer).await;
     state.present_browser(&mut task);
     Ok(Json(task))
 }
@@ -1687,12 +1693,14 @@ mod tests {
             State(state.clone()),
             Path(id.into()),
             axum::Extension(HostRule::Socket),
+            None,
             Json(wrapper.clone()),
         )
         .await
         .unwrap();
         let Json(adopted) = adopt_session(
             State(state.clone()),
+            None,
             Json(AdoptSessionRequest {
                 pid: wrapper.pid,
                 host_id: wrapper.host_id,
