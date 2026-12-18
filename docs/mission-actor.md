@@ -97,6 +97,37 @@ vapor mission request "$mission" compare
 <!-- claim[mission.keep] -->
 A `queued` reply means the host accepted a new child launch. The first wrapper receives no input. A receipt showing `waiting_slot` means the launch is waiting for capacity. Check the same receipt again. On `409 stale`, reload the list and confirm the selection before submitting a new request. If a reply goes missing, repeat the identical input with the same ID, even after a restart.
 
+## Test a lower hourly limit
+
+<!-- claim[mission.limits] -->
+Use a disposable local host for this experiment. Older hosts can ignore an approved limit. Follow the [headless replay](../AGENTS.md#terminal-session-replays-and-ui-token-generation) to test it with scripted sessions. The host needs the `mission-limit-preview` build feature, `VAPOR_KERNEL=on`, and `VAPOR_MISSION_LIMIT_PREVIEW=1`. Check for `local-mission-limit-preview-v1` in the local `/v2/meta` response before proceeding.
+
+<!-- claim[mission.limits] -->
+As the person on that host, choose a kept Mission and a limit below its current hourly allowance. Use the host ID and Mission revision from the list in place of the sample values.
+
+<!-- watch[mission.limits] -->
+```sh
+vapor mission limits "$mission" --json-stdin <<'JSON'
+{"action":"preview","host_id":"sample-host","expected_revision":2,"starts_per_hour":1}
+JSON
+```
+
+<!-- claim[mission.limits] -->
+Check the Mission, project, and `effective_before` in the review. The patch keeps one session slot and lowers the hourly limit without a model call. A stricter project limit takes precedence. Accepting also prevents moving children into or out of this Mission under the default grant.
+
+<!-- claim[mission.limits] -->
+Use `discard` to cancel the proposal. To apply the limit, replace the sample ID below with the exact `proposal_id` you reviewed. You cannot raise an approved limit here.
+
+<!-- watch[mission.limits] -->
+```sh
+vapor mission limits "$mission" --json-stdin <<'JSON'
+{"action":"accept","host_id":"sample-host","proposal_id":"sample-id"}
+JSON
+```
+
+<!-- claim[mission.limits] -->
+If the reply goes missing, use `status` with the same IDs or repeat the acceptance. A different preview replaces the pending proposal. If the Mission or settings change, request a fresh preview. Turning off editing on this build hides the control and preserves the approved limit.
+
 ## Read a request on its host
 
 Use the same identity and machine that submitted the request. For the example above, these are the equivalent lookups on that host, with `mission` set to the ID returned by `start`. The script performs both inside its temporary environment.
@@ -123,6 +154,7 @@ First read `entry`. A pending entry may have no step or effect. A completed step
 | `vapor mission keep --json-stdin` | `POST /v2/missions/keep` keeps the selected session’s Mission. |
 | `vapor mission kept` | `GET /v2/missions/kept` lists kept Missions on the host. |
 | `vapor mission prompt ID --json-stdin` | `POST /v2/missions/{id}/prompt` requests a new child at the selected revision. |
+| `vapor mission limits ID --json-stdin` | `POST /v2/missions/{id}/limits` reviews a lower hourly limit on an opted-in test host. |
 | `vapor mission start --json-stdin` | `POST /v2/missions` creates an actor and optionally requests a session start. |
 | `vapor mission command ID --json-stdin` | `POST /v2/missions/{id}/commands` admits a command. |
 | `vapor mission request ID REQUEST_ID` | `GET /v2/missions/{id}/requests/{request_id}` retrieves a receipt for this issuer. |

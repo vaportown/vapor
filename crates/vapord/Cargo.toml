@@ -9,6 +9,8 @@ repository.workspace = true
 description = "Local Vapor daemon for coding-agent session supervision, quota routing, and PR shepherding."
 
 [features]
+# Requires an explicit local opt-in as well as the actor executor.
+mission-limit-preview = []
 # The shared runtime requests this capability. Standalone hosts default to off.
 paired-session-input = []
 # Host and viewer integration only. The network router does not expose previews.

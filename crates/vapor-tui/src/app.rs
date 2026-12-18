@@ -1737,7 +1737,9 @@ impl TuiState {
             && (modifiers.is_empty()
                 || (matches!(key, KeyCode::Char('+' | '<' | '>'))
                     && modifiers == KeyModifiers::SHIFT))
-            && (self.panel_focused() || matches!(key, KeyCode::Char('+' | 'v')))
+            && (self.panel_focused()
+                || matches!(key, KeyCode::Char('+' | 'v'))
+                || (key == KeyCode::Char('b') && self.temporary_reader()))
         {
             if self.panel_focused() && key == KeyCode::Char('q') {
                 self.should_quit = true;

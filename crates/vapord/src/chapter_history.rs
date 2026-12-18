@@ -119,6 +119,33 @@ struct Lane {
     input: Option<Vec<u8>>,
 }
 
+impl Lane {
+    fn pending(
+        &self,
+        state: &DaemonState,
+        sid: &str,
+    ) -> Option<Arc<super::chapter_reads::Preview>> {
+        state.chapter_reads().pending(sid).filter(|p| {
+            !self.exclusions
+                && p.turn.turn as usize == self.key.len() + 1
+                && p.previous == self.key.last().map_or(0, |row| row.digest_revision)
+        })
+    }
+
+    /// An append can finalize a chapter title. A replacement, edit, or
+    /// withdrawal must never authorize a second read of another selection.
+    fn advanced_to(&self, next: &Self, preview: Option<&super::chapter_reads::Preview>) -> bool {
+        !self.exclusions
+            && !next.exclusions
+            && next.key.len() > self.key.len()
+            && next.key.starts_with(&self.key)
+            && preview.is_none_or(|p| {
+                let added = &next.key[self.key.len()];
+                added.exchange_id == p.turn.exchange_id && added.expected_revision == p.revision
+            })
+    }
+}
+
 async fn lane(path: PathBuf, host: String, sid: String) -> Result<Option<Lane>, ()> {
     crate::blocking::run(move || {
         if !path.try_exists().map_err(|_| ())? {
@@ -488,6 +515,13 @@ struct BatchReceipt {
     excerpt: Option<excerpt::Candidate>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Freshness {
+    Current,
+    Refresh,
+    Withdrawn,
+}
+
 impl BatchReceipt {
     fn binding_current(&self, state: &DaemonState, task: &str) -> bool {
         let host = &state.host_id().0;
@@ -503,18 +537,52 @@ impl BatchReceipt {
 
     /// A slower neighbor can leave a finished row waiting for several seconds.
     /// Recheck its local dependencies immediately before publishing the batch.
-    fn current(&self, state: &DaemonState, index: &SearchIndex, task: &str) -> bool {
+    fn check(&self, state: &DaemonState, index: &SearchIndex, task: &str) -> Freshness {
         let host = &state.host_id().0;
         let sid = &self.binding.1;
         if !self.binding_current(state, task) {
-            return false;
+            return Freshness::Withdrawn;
         }
         let Ok(Some(rows)) = index.digest_lane(host, sid) else {
-            return false;
+            return Freshness::Withdrawn;
         };
-        rows.last().map_or(0, |turn| turn.revision) == self.last_revision
-            && index.history_session_has_exclusions(host, sid).ok() == Some(self.exclusions)
-            && self.preview_current(state)
+        if index.history_session_has_exclusions(host, sid).ok() != Some(self.exclusions) {
+            return Freshness::Withdrawn;
+        }
+        if rows.last().map_or(0, |turn| turn.revision) != self.last_revision {
+            // The lane is one chain. Look for the original endpoint before
+            // treating a different revision as a later turn.
+            let append = rows
+                .iter()
+                .find(|r| r.previous_revision == self.last_revision);
+            return if !self.exclusions
+                && append.is_some_and(|r| {
+                    self.preview.as_ref().is_none_or(|p| {
+                        p.turn.exchange_id == r.exchange_id && p.revision == r.source_revision
+                    })
+                }) {
+                Freshness::Refresh
+            } else {
+                Freshness::Withdrawn
+            };
+        }
+        self.check_preview(state, rows.len())
+    }
+
+    fn check_preview(&self, state: &DaemonState, turns: usize) -> Freshness {
+        let now = state.chapter_reads().pending(&self.binding.1);
+        match (&self.preview, now) {
+            (Some(old), Some(now)) if !Arc::ptr_eq(old, &now) => Freshness::Withdrawn,
+            (Some(_), None) => Freshness::Refresh,
+            (None, Some(now))
+                if !self.exclusions
+                    && now.turn.turn as usize == turns + 1
+                    && now.previous == self.last_revision =>
+            {
+                Freshness::Refresh
+            }
+            _ => Freshness::Current,
+        }
     }
 
     // An excerpt never needs to create a history database. Distinguish a
@@ -565,6 +633,7 @@ fn display_title(
         .or_else(|| vapor_core::naming::title_from_intent(summary).filter(distinct))
 }
 
+#[derive(Clone, Copy)]
 enum View {
     Detail,
     Compact { reply_excerpt: bool },
@@ -577,20 +646,34 @@ async fn verified(
     dir: PathBuf,
     view: View,
 ) -> Result<(Reader, BatchReceipt), &'static str> {
+    // An excerpt, an in-flight preview, and its published summary can cross
+    // the same Trail read. Rebuild once for that binding. The old response
+    // never substitutes for a failed check on the new one.
+    if let Some(page) = verified_once(state, query, selected, &dir, view).await? {
+        return Ok(page);
+    }
+    verified_once(state, query, selected, &dir, view)
+        .await?
+        .ok_or("scope_changed")
+}
+
+async fn verified_once(
+    state: &DaemonState,
+    query: &ChapterQuery,
+    selected: &(ChapterBinding, String),
+    dir: &Path,
+    view: View,
+) -> Result<Option<(Reader, BatchReceipt)>, &'static str> {
     let Some(caller) = state.chapter_reads().admit() else {
         return Err("reader_busy");
     };
-    let read_lane = || lane(dir.clone(), query.host_id.clone(), selected.1.clone());
+    let read_lane = || lane(dir.to_owned(), query.host_id.clone(), selected.1.clone());
     let mut snapshot = match read_lane().await {
         Ok(Some(v)) => v,
         Ok(None) => return Err("withheld"),
         Err(()) => return Err("host_unavailable"),
     };
-    let preview = state.chapter_reads().pending(&selected.1).filter(|p| {
-        !snapshot.exclusions
-            && p.turn.turn as usize == snapshot.key.len() + 1
-            && p.previous == snapshot.key.last().map_or(0, |row| row.digest_revision)
-    });
+    let preview = snapshot.pending(state, &selected.1);
     // A legacy or unbound grid never starts a reader for a row without a digest.
     let compact = matches!(view, View::Compact { .. });
     let can_excerpt = matches!(
@@ -716,12 +799,20 @@ async fn verified(
     let Ok(Some(current)) = read_lane().await else {
         return Err("scope_changed");
     };
+    if snapshot.advanced_to(&current, preview.as_deref()) {
+        return Ok(None);
+    }
     if current.key != snapshot.key
         || current.titles != snapshot.titles
         || current.exclusions != snapshot.exclusions
         || witness(query, selected, &current) != key
     {
         return Err("scope_changed");
+    }
+    match (&preview, current.pending(state, &selected.1)) {
+        (Some(old), Some(now)) if !Arc::ptr_eq(old, &now) => return Err("scope_changed"),
+        (None, Some(_)) | (Some(_), None) => return Ok(None),
+        _ => {}
     }
     let receipt = BatchReceipt {
         binding: selected.clone(),
@@ -730,7 +821,7 @@ async fn verified(
         preview,
         excerpt,
     };
-    Ok((reader, receipt))
+    Ok(Some((reader, receipt)))
 }
 
 fn displayable(row: &SessionSummary) -> bool {
@@ -796,12 +887,63 @@ pub(super) async fn summaries(
     let Some(dir) = state.database_path().map(|db| history::path(&db)) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    let read_until = if query.tasks.iter().any(|task| task.reply_excerpt) {
+        deadline - std::time::Duration::from_secs(2)
+    } else {
+        deadline
+    };
+    let (mut sessions, changed) =
+        summary_batch(&state, &dir, &query, None, Vec::new(), read_until, deadline).await;
+    if !changed.is_empty() && tokio::time::Instant::now() < read_until {
+        if let Some(denied) = refusal(&state, &guard, &headers, peer) {
+            return denied;
+        }
+        // Keep the original deadline and request bindings. Recheck every
+        // retained row after waiting for a neighbor that advanced.
+        (sessions, _) = summary_batch(
+            &state,
+            &dir,
+            &query,
+            Some(&changed),
+            sessions,
+            read_until,
+            deadline,
+        )
+        .await;
+    }
+    if let Some(denied) = refusal(&state, &guard, &headers, peer) {
+        return denied;
+    }
+    let response = SessionSummaries {
+        host_id: query.host_id.clone(),
+        sessions: publish_rows(&state, sessions),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response()
+}
+
+type SummaryRows = Vec<(SessionSummary, BatchReceipt)>;
+type Refresh = BTreeMap<String, (ChapterBinding, String)>;
+
+async fn summary_batch(
+    state: &DaemonState,
+    dir: &Path,
+    query: &SessionSummaryQuery,
+    refresh: Option<&Refresh>,
+    previous: SummaryRows,
+    read_until: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+) -> (SummaryRows, Refresh) {
     // Share admission with detail readers. A slow row cannot block the entire grid.
-    let has_excerpts = query.tasks.iter().any(|task| task.reply_excerpt);
-    let rows = stream::iter(query.tasks)
+    let requests = query
+        .tasks
+        .iter()
+        .filter(|item| refresh.is_none_or(|only| only.contains_key(&item.task_id)))
+        .cloned()
+        .collect::<Vec<_>>();
+    let rows = stream::iter(requests)
         .map(|item| {
-            let state = &state;
-            let dir = dir.clone();
+            let dir = dir.to_path_buf();
             let selected = ChapterQuery {
                 host_id: query.host_id.clone(),
                 task_id: item.task_id,
@@ -812,7 +954,8 @@ pub(super) async fn summaries(
             async move {
                 let binding = binding(state, &selected).await.ok()??;
                 // A wrapper can move to another conversation before its task update arrives.
-                if binding.0.wrapper != selected.session_id
+                if refresh.is_some_and(|only| only.get(&selected.task_id) != Some(&binding))
+                    || binding.0.wrapper != selected.session_id
                     || item
                         .trail_session_id
                         .as_ref()
@@ -848,14 +991,11 @@ pub(super) async fn summaries(
         })
         .buffer_unordered(2);
     let mut rows = Box::pin(rows);
-    let mut ready = Vec::new();
-    let mut candidates = Vec::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
-    let read_until = if has_excerpts {
-        deadline - std::time::Duration::from_secs(2)
-    } else {
-        deadline
-    };
+    // An additional read may outlive a previously verified reply. Check
+    // those excerpts again before combining them with the refreshed rows.
+    let (mut candidates, mut ready): (Vec<_>, Vec<_>) = previous
+        .into_iter()
+        .partition(|(_, receipt)| receipt.excerpt.is_some());
     while let Ok(Some(row)) = tokio::time::timeout_at(read_until, rows.next()).await {
         if let Some((row, receipt)) = row {
             if receipt.excerpt.is_some() {
@@ -868,48 +1008,48 @@ pub(super) async fn summaries(
     // Drop slow readers and free their admission slots before the final check.
     drop(rows);
     let checked = stream::iter(candidates)
-        .map(|(mut row, receipt)| {
-            let state = &state;
-            async move {
-                let candidate = receipt.excerpt.as_ref()?;
-                if !candidate.current(state, &receipt.binding.1).await {
-                    return None;
-                }
-                row.reply_excerpt = Some(candidate.turn.clone());
-                Some((row, receipt))
+        .map(|(mut row, receipt)| async move {
+            let candidate = receipt.excerpt.as_ref()?;
+            if !candidate.current(state, &receipt.binding.1).await {
+                return None;
             }
+            row.reply_excerpt = Some(candidate.turn.clone());
+            Some((row, receipt))
         })
         .buffer_unordered(2);
     futures_util::pin_mut!(checked);
     while let Ok(Some(row)) = tokio::time::timeout_at(deadline, checked.next()).await {
         ready.extend(row);
     }
-    let sessions = if ready.is_empty() {
-        Vec::new()
-    } else {
-        let state = state.clone();
-        let path = dir.clone();
-        crate::blocking::run(move || {
-            let index = SearchIndex::open_history(&path, false).ok();
-            ready
-                .into_iter()
-                .filter(|(row, receipt)| match &index {
-                    Some(db) => receipt.current(&state, db, &row.task_id),
-                    None => receipt.current_without_index(&state, row, &path),
-                })
-                .collect()
-        })
-        .await
-        .unwrap_or_default()
-    };
-    if let Some(denied) = refusal(&state, &guard, &headers, peer) {
-        return denied;
+    if ready.is_empty() {
+        return Default::default();
     }
-    let response = SessionSummaries {
-        host_id: query.host_id.clone(),
-        sessions: publish_rows(&state, sessions),
-    };
-    ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response()
+    let state = state.clone();
+    let path = dir.to_path_buf();
+    crate::blocking::run(move || {
+        let index = SearchIndex::open_history(&path, false).ok();
+        let mut current = Vec::new();
+        let mut changed = BTreeMap::new();
+        for (row, receipt) in ready {
+            let status = match &index {
+                Some(db) => receipt.check(&state, db, &row.task_id),
+                None if receipt.current_without_index(&state, &row, &path) => {
+                    receipt.check_preview(&state, 0)
+                }
+                None => Freshness::Withdrawn,
+            };
+            match status {
+                Freshness::Current => current.push((row, receipt)),
+                Freshness::Refresh => {
+                    changed.insert(row.task_id, receipt.binding);
+                }
+                Freshness::Withdrawn => {}
+            }
+        }
+        (current, changed)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 async fn display_pending(
@@ -951,6 +1091,53 @@ mod tests {
     use vapor_core::RoutingPolicy;
     use vapor_proto::LeaseToken;
     use vapor_providers::mission_receipts::{self, Source};
+
+    #[test]
+    fn only_an_append_to_the_verified_prefix_can_replace_an_in_flight_chapter() {
+        let lane = |turns: u64| Lane {
+            key: (1..=turns)
+                .map(|turn| SourceRevision {
+                    exchange_id: format!("exchange-{turn}"),
+                    expected_revision: format!("input-{turn}"),
+                    digest_revision: turn,
+                })
+                .collect(),
+            input: None,
+            exclusions: false,
+            titles: BTreeMap::new(),
+        };
+        let preview = super::super::chapter_reads::Preview {
+            session: "chosen".into(),
+            revision: "input-3".into(),
+            previous: 2,
+            turn: PendingTurn {
+                turn: 3,
+                exchange_id: "exchange-3".into(),
+                request: "Question".into(),
+                response: "Reply".into(),
+            },
+        };
+        let before = lane(2);
+        let appended = |next: &Lane| before.advanced_to(next, Some(&preview));
+        assert!(appended(&lane(3)));
+        assert!(appended(&lane(4)));
+        assert!(!appended(&before));
+        assert!(!appended(&lane(1)));
+        let mut hidden = lane(3);
+        hidden.exclusions = true;
+        assert!(!appended(&hidden));
+        for changed in 0..3 {
+            let mut edit = lane(3);
+            edit.key[changed].expected_revision.push('x');
+            assert!(!appended(&edit));
+            let mut other = lane(3);
+            other.key[changed].exchange_id.push('x');
+            assert!(!appended(&other));
+        }
+        let mut revised = lane(3);
+        revised.key[1].digest_revision += 10;
+        assert!(!appended(&revised));
+    }
 
     #[test]
     fn summary_batch_omits_only_rows_invalid_after_redaction() {
@@ -1244,7 +1431,7 @@ mod tests {
             preview: state.chapter_reads().pending(&sid),
             excerpt: None,
         };
-        assert!(proof.current(&state, &index, "focus"));
+        assert_eq!(proof.check(&state, &index, "focus"), Freshness::Current);
         // Inference can finish while a slower row checks its binding or lane.
         let mut delayed: SessionSummary = serde_json::from_value(json!({
             "task_id":"focus","session_id":"pane","source":"indexed_activity",
@@ -1261,6 +1448,13 @@ mod tests {
         local.trail_session_id = Some(sid.clone());
         let mut local_proof = proof.clone();
         local_proof.preview = None;
+        // A preview can start after the initial read on a host that did
+        // not request a reply excerpt. Only the next turn qualifies.
+        assert_eq!(local_proof.check_preview(&state, 0), Freshness::Refresh);
+        assert_eq!(local_proof.check_preview(&state, 1), Freshness::Current);
+        local_proof.exclusions = true;
+        assert_eq!(local_proof.check_preview(&state, 0), Freshness::Current);
+        local_proof.exclusions = false;
         // A slower neighbor can outlive the index. An excerpt after a
         // supplied digest cannot stand in for the missing chapter.
         let absent = root.path().join("absent").join("history.db");
@@ -1290,16 +1484,16 @@ mod tests {
         // revision was checked after the other rows completed.
         assert!(publish_rows(&state, replies).is_empty());
         assert!(publish_rows(&state, rows.clone()).is_empty());
-        assert!(!proof.current(&state, &index, "focus"));
+        assert_eq!(proof.check(&state, &index, "focus"), Freshness::Refresh);
         let _another = state
             .chapter_reads()
             .begin(&source, 0, "request", "response");
         assert!(publish_rows(&state, rows).is_empty());
-        assert!(!proof.current(&state, &index, "focus"));
+        assert_eq!(proof.check(&state, &index, "focus"), Freshness::Withdrawn);
         proof.preview = state.chapter_reads().pending(&sid);
-        assert!(proof.current(&state, &index, "focus"));
+        assert_eq!(proof.check(&state, &index, "focus"), Freshness::Current);
         index.history_forget(&host, &sid).unwrap();
-        assert!(!proof.current(&state, &index, "focus"));
+        assert_eq!(proof.check(&state, &index, "focus"), Freshness::Withdrawn);
         let app = crate::http::router(state.clone());
         let get = |origin: &str, session: &str, token: &str, completion: bool| {
             let uri = format!(

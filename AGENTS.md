@@ -208,6 +208,8 @@ The session replay uses the shipping key handler and renderer. It saves SVG cell
 
 Use the headless `vlint walk keyboard-focus find-session read-forum steer-mission` replay to switch between a session and Notes with v. Compare the buttons and keyboard shortcuts at 30, 54 and 128 columns. Try a click queued before a reply or note editor appears. Type x and s in a reply, then press Esc to restore the attachment controls. Open Links from a focused Forum and check that i leaves Back available. These tests use synthetic sessions and require no display or microphone.
 
+At 30 columns and eight rows, use `keyboard-focus` to check ? Keys and v in both a session and a Mission. In `find-session`, press Space then b in Links and verify the original reading position. Expand a middle chapter, follow both arrows and return. Tab then x opens the selected turn.
+
 In the headless `find-session` replay, open the last diagram with m. At 30 columns, check the retry after a lost preview, the Kitty pixels, and the Unicode fallback. Esc returns to the same reply at 110 columns. Withdrawing the reply clears the diagram.
 
 Use the headless `vlint walk find-session` replay to compare same-name meetings in All notes at 30 columns. Press d for Details, widen to 128 columns, then press Esc to return to the same passage. Check the original session, times in UTC and recovery after the host returns another session’s note. The synthetic fixture uses no microphone.
@@ -226,12 +228,23 @@ Use the headless `find-session` replay to check F7 steering, a lost receipt, and
 
 Build `vapor` and `vapord` on macOS or Linux and run `vlint walk nearby-file-source`. A private wrapper imports a document and image. The host serves each exact selection and rejects another session or digest. Linux package CI exercises `vapor files preview --stdin` inside an isolated network namespace. The native clients separately verify the encrypted nearby connection.
 
+Use `vlint walk browse-directory` for a separate, read-only folder visit. It runs headlessly with synthetic data. Run `cargo test -p vapor-os --lib import_file::directory`, `cargo test -p vapord --lib files::tests::visit` and `cargo test -p vapor --lib file_cli::directory` on macOS or Linux to check traversal, local caller identity and the picker’s private pipes. The last test uses a temporary loopback listener. Use no personal folders or installed daemon for these tests.
+
+Only the person at this computer can run `vapor tui --directory`. The working directory is the explicit selection. A native picker can launch `vapor files directory --stdin` with that directory as its working directory and two private pipes. Pin the expected local host with `VAPOR_DIRECTORY_HOST_ID` and the selected directory with `VAPOR_DIRECTORY_ROOT_ID` in decimal `device:inode` form. Both checks only restrict the selection. The host advertises `files-directory-person-v1` and checks the caller before and after each read. Neither command accepts a path. A session, a saved file or a remote request cannot select a directory.
+
+Exchange one UTF-8 JSON object per line. Send `{"op":"open"}` once. A page has a folder handle, its parent or null, a display name, up to 16 entries, an optional next cursor and a limit indicator. Send `list` with that folder’s handle and optional `after` cursor, `read` with a file handle and zero-based block index, or `check` with a visible handle. File entries include the byte count, MIME type and SHA-256. Each read returns up to 256 KiB in standard Base64. Check the handle again while displaying a preview. On `unavailable`, timeout, closed pipes or a lost invitation, clear the preview and discard all handles. Send `close` to finish. The local handles never identify a path to a paired device.
+
+Each visit lasts up to 30 minutes or 4,096 requests. A read has five seconds. The reader scans at most 128 entries and 16 MiB per directory, retaining up to 512 nodes across eight levels. It accepts screened UTF-8 text, Markdown, JSON and still PNG files up to 4 MiB. The preview omits hidden names, ambiguous names, links and special files. A visit leaves the originals in place and adds nothing to the Files library or sync.
+
 Build `vapor` and `vapord` on macOS or Linux and run `python3 scripts/test-session-steering.py target/debug`. A private host, a real wrapper and a scripted Codex client check the selected turn, a lost receipt, replacement and an approval. The fixture uses a temporary home and Unix sockets. No login or model is needed.
 
 For the local tool count in `find-session`, run `cargo test -p vapor --lib --no-run` and use the printed test executable in `python3 scripts/test-session-steering.py target/debug --activity-probe <executable>`. The synthetic terminal checks tied tool starts, a missing turn and a replacement without sending input. Only a selected local Codex client that writes its own private rollout can show a count. Other sessions keep their activity label.
 
 <!-- watch[mission.keep] -->
 Replay `vlint walk keep-session` with the debug binaries and staged Trail on macOS or Linux. A temporary home, local socket, scripted harness and wrapper cover Keep, a stale selection, one queued prompt and receipt recovery after a daemon restart. The journey runs headlessly without a provider login.
+
+<!-- watch[mission.limits] -->
+To test a lower hourly limit on macOS or Linux, run `cargo build --locked -p vapor -p vapord --features vapord/mission-limit-preview` and stage Trail in `target/debug`. Run `vlint walk mission-limits`. The script enables editing only in a temporary home. It checks a stale preview, a discarded proposal, and an approved limit across two restarts. No display or provider login is needed.
 
 The `find-session` and `steer-mission` replays cover opening earlier turns, saving attachments, and switching Mission drafts after a lost reply. Both run headlessly with synthetic data.
 
@@ -248,5 +261,6 @@ The `find-session` and `steer-mission` replays cover opening earlier turns, savi
 - Replay `vlint walk steer-mission` to inspect Mission detail, pause, and disconnected states on a compact terminal. Use `edit-draft-with-lens` and `view-plugin-canvas` for the composer and the plugin preview.
 - Replay `vlint walk mission-lifecycle` after building both debug binaries and staging Trail. The journey runs the packaged CLI and daemon with isolated credentials, a synthetic provider, and a temporary socket.
 - Check the generated summaries in `find-session` with `python3 scripts/test-mission-lifecycle.py --case automatic` after staging the same debug binaries. The isolated provider and Unix socket exercise the host responses for the session list, chapters, the original reply and 32 diagrams. The terminal replay retries at 30 columns and checks the last diagram label at 110 columns.
+- Run `python3 scripts/test-mission-lifecycle.py --case digest` on macOS or Linux to pause a session read as the next preview opens and its summary arrives. A private copy of the release runs the same Trail verifier after each pause. The chapter must remain available across both transitions. A change to the source must withdraw it.
 - Replay `vlint walk trail-budget` against local debug binaries after running `cargo build -p vapor -p vapord` and `bash scripts/stage-trail.sh target/debug`. The synthetic Codex meter and private temporary daemon require a Unix socket. Each release runs the same journey against the packaged binaries.
 - After meeting the two CLI prerequisites above, run the pinned command with `walk --all` to check every mapped goal. Distinct captures and steps without images appear separately in `map --summary`.

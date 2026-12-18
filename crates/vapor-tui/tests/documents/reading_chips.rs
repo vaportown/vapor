@@ -111,6 +111,57 @@ fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
     direct.handle_key(KeyCode::Char('?'));
     direct.handle_key(KeyCode::Char('i'));
     assert!(session_frame(&direct).contains("Check the index later"));
+    for (width, height) in [(30, 8), (128, 22)] {
+        let mut folded = state.clone();
+        folded.handle_key(KeyCode::Char(' '));
+        folded.set_terminal_width(width);
+        let shown = if width == 30 {
+            support::sized_surface(width, height, "chip-folded.svg", |f| {
+                ui::draw_frame(f, &folded)
+            })
+        } else {
+            scrolling::screen(&folded, width, height)
+        };
+        assert!(
+            shown.contains("b Back") && !shown.contains("Saved article text"),
+            "{shown}"
+        );
+        let mut clicked = folded.clone();
+        click_label(&mut clicked, &shown, "b Back");
+        let expected = scrolling::screen(&clicked, width, height);
+        assert!(!expected.contains("b Back"), "{expected}");
+        click_label(&mut folded, &shown, "? Keys");
+        let guide = if width == 30 {
+            support::sized_surface(width, height, "chip-folded-keys.svg", |f| {
+                ui::draw_frame(f, &folded)
+            })
+        } else {
+            scrolling::screen(&folded, width, height)
+        };
+        assert!(
+            guide.contains("b/v return from Links") && !guide.contains("v focus tabs"),
+            "{guide}"
+        );
+        folded.handle_key(KeyCode::Esc);
+        folded.handle_key(KeyCode::Char('b'));
+        assert!(scrolling::screen(&folded, width, height).contains("b Back"));
+        folded.handle_modified_key(KeyCode::Char('b'), crossterm::event::KeyModifiers::CONTROL);
+        assert!(scrolling::screen(&folded, width, height).contains("b Back"));
+        let mut typing = folded.clone();
+        typing.handle_key(KeyCode::Char('i'));
+        typing.handle_key(KeyCode::Char('b'));
+        let typed = scrolling::screen(&typing, width, height);
+        assert!(
+            !typed.contains("b Back") && typed.contains("laterb"),
+            "{typed}"
+        );
+        typing.handle_key(KeyCode::Esc);
+        assert!(scrolling::screen(&typing, width, height).contains("b Back"));
+        folded.handle_key(KeyCode::Char('b'));
+        assert_eq!(folded.handle_key(KeyCode::Char('b')), None);
+        click_label(&mut folded, &shown, "b Back");
+        assert_eq!(scrolling::screen(&folded, width, height), expected);
+    }
     click_label(&mut state, &page, "Back");
     assert_eq!(checkpoint(&state, 39, "chip-return.svg"), before);
     state.handle_key(KeyCode::F(7));
@@ -370,6 +421,8 @@ fn a_mission_citation_reads_the_latest_result_and_retires_a_late_read() {
         ready.contains("Saved article text") && ready.contains("b Back"),
         "{ready}"
     );
+    state.handle_key(KeyCode::Char(' '));
+    assert!(scrolling::screen(&state, 62, 22).contains("b Back"));
     state.handle_key(KeyCode::Char('b'));
     assert_eq!(
         checkpoint(&state, 62, "mission-chip-summary-return.svg"),

@@ -152,6 +152,7 @@ pub(crate) fn routes(guard: Arc<Guard>, rule: HostRule) -> Router<DaemonState> {
     Router::new()
         .route("/files", get(list).post(upload))
         .route("/files/status", get(status))
+        .route("/files/preview/visit", get(visit))
         .route(
             "/files/preview",
             post(nearby::read).layer(axum::extract::DefaultBodyLimit::max(4096)),
@@ -163,6 +164,36 @@ pub(crate) fn routes(guard: Arc<Guard>, rule: HostRule) -> Router<DaemonState> {
         .route("/files/{id}/unpin", post(unpin))
         .route("/files/{id}/restore", post(restore))
         .layer(middleware::from_fn_with_state(access, authorize))
+}
+
+/// Confirm the current caller for a short-lived folder reader. The invoking
+/// client owns the chooser and all descriptors. No path or grant reaches us.
+// spec[impl files.preview.directory]
+async fn visit(
+    State(state): State<DaemonState>,
+    Extension(caller): Extension<Caller>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
+    request: Request,
+) -> Result<Response, HttpError> {
+    if !vapor_os::import_file::directory::SUPPORTED
+        || !matches!(caller, Caller::Person)
+        || request.uri().query().is_some()
+        || !peer.is_some_and(|p| match p.0.0 {
+            Peer::Process(pid) => pid != 0,
+            Peer::Tcp { server, client } => server.ip().is_loopback() && client.ip().is_loopback(),
+            Peer::Unknown => false,
+        })
+    {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "directory preview unavailable",
+        ));
+    }
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(json!({"host":state.host_id().0,"feature":vapor_files::preview::DIRECTORY_FEATURE})),
+    )
+        .into_response())
 }
 
 async fn authorize(State(access): State<Access>, mut req: Request, next: Next) -> Response {

@@ -62,6 +62,7 @@ enum Command {
     Trigger(Vec<String>),
     Backup(Vec<String>),
     Files(Vec<String>),
+    Directory,
     Notification(Vec<String>),
     Connection(Vec<String>),
     Ask(Vec<String>),
@@ -408,8 +409,12 @@ where
     I: Iterator<Item = String>,
 {
     let mut override_graphics: Option<bool> = None;
-    for flag in iter {
+    let mut iter = iter.peekable();
+    while let Some(flag) = iter.next() {
         match flag.as_str() {
+            "--directory" if override_graphics.is_none() && iter.peek().is_none() => {
+                return Ok(Command::Directory);
+            }
             "--no-graphics" => override_graphics = Some(false),
             "--graphics" => override_graphics = Some(true),
             "-h" | "--help" => return Ok(Command::Help),
@@ -1304,6 +1309,7 @@ vapor {VERSION} · subscription router and in-place PTY swap wrapper
 USAGE:
   vapor                                   Launch the interactive TUI
   vapor tui [--no-graphics | --graphics]  Launch the interactive TUI with a graphics override
+  vapor tui --directory                  Preview this folder and its children for one visit
       In the prompt, F2 dictates through Vapor for Mac: press it to listen and again to pause,
       and the words go in at each pause. Type /voice hold to talk while holding Space, or
       /voice tap to start and pause with Space on an empty prompt. Speech becomes text on
@@ -1597,6 +1603,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Backup(args) => crate::backup_cli::run(&args),
         Command::Files(args) => crate::file_cli::run(&args).await,
+        Command::Directory => crate::file_cli::directory::terminal().await,
         Command::Trigger(args) => crate::trigger_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
         Command::Connection(args) => crate::connection_cli::run(&args).await,
@@ -4154,6 +4161,17 @@ mod tests {
 
     #[test]
     fn parses_tui_commands() {
+        assert_eq!(
+            parse_args(vec_s(&["tui", "--directory"])).unwrap(),
+            Command::Directory
+        );
+        for args in [
+            ["tui", "--directory", ".."],
+            ["tui", "--directory", "--no-graphics"],
+            ["tui", "--graphics", "--directory"],
+        ] {
+            assert!(parse_args(vec_s(&args)).is_err());
+        }
         assert_eq!(
             parse_args(vec_s(&[])).unwrap(),
             Command::Tui {

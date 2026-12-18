@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -48,10 +49,43 @@ def executable(path, contents):
     path.chmod(0o700)
 
 
-def replay(directory, spare=False, digest=False, automatic=False, grouped_prompts=None, keep=False):
+def delayed_verifier(directory, home):
+    """Intercept one Trail verification in a private copy, then run the packaged verifier."""
+    stage = home / "digest-release"
+    stage.mkdir(mode=0o700)
+    for name in ("vapor", "vapord", "vapor-plugin-host"):
+        shutil.copy2(directory / name, stage / name)
+    trail, = directory.glob("vapor-trail-*")
+    shutil.copy2(trail, stage / "verify-trail")
+    executable(stage / trail.name, """import json, os, subprocess, sys, time
+from pathlib import Path
+program = Path(__file__).with_name("verify-trail")
+command = sys.argv[1]
+args = [str(program), *sys.argv[1:]]
+arm = Path.home() / ("block-" + command)
+if command not in {"summary-verify", "summary-input"} or not arm.exists():
+    os.execv(program, args)
+payload = sys.stdin.buffer.read()
+# The first summary-input fetches an excerpt. The second verifies it after
+# every other row has finished reading. Pause only the latter call.
+if command == "summary-verify" or "expected_revision" in json.loads(payload):
+    barrier = arm.with_name("holding-" + command)
+    arm.rename(barrier)
+    deadline = time.monotonic() + 8
+    while barrier.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+sys.exit(subprocess.run(args, input=payload, timeout=10).returncode)
+""")
+    return stage
+
+
+def replay(directory, spare=False, digest=False, automatic=False, grouped_prompts=None, keep=False, limits=False):
     directory = directory.resolve()
     with tempfile.TemporaryDirectory(prefix="vm-") as temporary:
         home = Path(temporary).resolve()
+        if digest:
+            directory = delayed_verifier(directory, home)
         sock = home / "v.sock"
         project = home / "src" / "sample"
         (project / ".git").mkdir(parents=True)
@@ -187,6 +221,8 @@ else:
         }
         if digest or keep:
             env["VAPOR_KERNEL"] = "on"
+        if limits:
+            env["VAPOR_MISSION_LIMIT_PREVIEW"] = "1"
         state = home / ".local/share/vapor" if keep else home
         state.mkdir(parents=True, exist_ok=True)
         daemon_args = [directory / "vapord", "--socket", sock, "--state", state / "pool.json", "--probe-interval-secs", "0"]
@@ -210,12 +246,19 @@ else:
                     check = Path(__file__).with_name("test-mission-keep.py").resolve()
                     (home/"keep-case").write_text(str(check))
                     recover = runpy.run_path(str(check))["replay"](
-                        directory, home, env, sock, host, profile, eventually, request)
+                        directory, home, env, sock, host, profile, eventually, request, limits=limits)
                     daemon.terminate()
                     assert daemon.wait(timeout=10) == 0
                     daemon = subprocess.Popen(daemon_args, env=env, stdout=log, stderr=log)
                     eventually(sock.exists, "Mission host did not restart")
                     recover()
+                    if limits:
+                        daemon.terminate()
+                        assert daemon.wait(timeout=10) == 0
+                        env.pop("VAPOR_MISSION_LIMIT_PREVIEW")
+                        daemon = subprocess.Popen(daemon_args, env=env, stdout=log, stderr=log)
+                        eventually(sock.exists, "Mission host did not restart without limit edits")
+                        recover(disabled=True)
                     return
                 if digest or automatic:
                     runpy.run_path(str(Path(__file__).with_name("test-turn-system-mission.py")))["replay"](
@@ -464,7 +507,7 @@ def replay_spare(directory, home, env, sock, host, brief, profile):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path, nargs="?", default=Path("target/debug"))
-    parser.add_argument("--case", choices=("lifecycle", "spare", "digest", "automatic", "keep", "all"), default="all")
+    parser.add_argument("--case", choices=("lifecycle", "spare", "digest", "automatic", "keep", "limits", "all"), default="all")
     parser.add_argument("--grouped-prompts", type=int, choices=(33, 2048),
                         help="Exercise many prompts in one Codex turn with --case automatic. Requires Trail with grouped status support.")
     options = parser.parse_args()
@@ -480,3 +523,5 @@ if __name__ == "__main__":
         replay(options.directory, automatic=True, grouped_prompts=options.grouped_prompts)
     if options.case in ("keep", "all"):
         replay(options.directory, keep=True)
+    if options.case == "limits":
+        replay(options.directory, keep=True, limits=True)

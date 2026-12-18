@@ -191,6 +191,7 @@ struct StoreInner {
     forum_events: Option<String>,
     mission_shadow_host: Option<String>,
     mission_effects_enabled: bool,
+    mission_limit_edits_enabled: bool,
     fuel_previews: fuel_field::Previews,
 }
 
@@ -824,6 +825,7 @@ impl VaporStore {
                 forum_events: None,
                 mission_shadow_host: None,
                 mission_effects_enabled: false,
+                mission_limit_edits_enabled: false,
                 fuel_previews: Default::default(),
             })),
         }

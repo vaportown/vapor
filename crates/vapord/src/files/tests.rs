@@ -8,6 +8,7 @@ use tower::ServiceExt;
 mod nearby;
 #[cfg(feature = "paired-file-preview")]
 mod paired_files;
+mod visit;
 
 static SEEDED_BINDING: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
 

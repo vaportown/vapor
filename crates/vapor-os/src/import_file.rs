@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 mod app_file;
+pub mod directory;
 pub use app_file::read_app_file;
 
 #[derive(Debug)]
