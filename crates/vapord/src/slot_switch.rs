@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use vapor_core::PoolLedger;
-use vapor_core::exclusive_slot::{SlotSwitchPlan, active_slot_account, plan_slot_switch};
+use vapor_core::exclusive_slot::{SlotSwitchPlan, plan_slot_switch};
 use vapor_core::fuel_governor::{
     FuelGovernorConfig, ScheduledMissionDemand, evaluate_pool_horizon,
 };
@@ -155,23 +155,17 @@ fn observe_login(
         .expect("slot row is in the locked ledger")
 }
 
-// Both driver failure and a missing confirmation can follow a real sign-out.
-fn restore_previous(
-    ledger: &mut PoolLedger,
-    previous_id: Option<&AccountId>,
-    signed_out: bool,
-) -> Option<AccountRecord> {
-    let mut row = ledger.get_account(previous_id?).cloned()?;
-    let mut meta = slot_meta(&row);
-    if signed_out {
-        meta.state = ExclusiveSlotState::Parked;
-        row = observe_login(ledger, row, AccountReadiness::SignedOut);
-    } else {
-        meta.state = ExclusiveSlotState::Active;
-    }
-    meta.apply_to_record(&mut row);
-    ledger.upsert_account(row.clone());
-    Some(row)
+// The browser can be open while an enrollment is removed or replaced.
+// A pause, fresh meter or lease count must not invalidate the same login.
+fn switching_row(ledger: &PoolLedger, marked: &AccountRecord) -> Option<AccountRecord> {
+    let row = ledger.get_account(&marked.id)?;
+    (row.provider == marked.provider
+        && row.host_id == marked.host_id
+        && row.pinned_host == marked.pinned_host
+        && row.config_dir == marked.config_dir
+        && row.facets.get(vapor_proto::EXCLUSIVE_SLOT_FACET)
+            == marked.facets.get(vapor_proto::EXCLUSIVE_SLOT_FACET))
+    .then(|| row.clone())
 }
 
 fn slot_meta(row: &AccountRecord) -> ExclusiveSlotMeta {
@@ -613,20 +607,18 @@ impl DaemonState {
                 .leases()
                 .filter(|lease| {
                     lease.provider == target.provider
-                        && lease.host_id == *self.host_id()
                         && lease.expires_at_secs > now
+                        // A local wrapper can use a hostname or "local" for
+                        // placement instead of the daemon's installation ID.
+                        && (lease.host_id == *self.host_id() || self.local_leases().includes(lease))
                 })
                 .count();
-            let all_local: Vec<AccountRecord> = ledger
-                .accounts()
-                .filter(|acc| {
-                    acc.provider == target.provider
-                        && crate::trail::local_enrollment(acc, self.host_id())
-                })
-                .cloned()
-                .collect();
-            let previous =
-                active_slot_account(&all_local, target.provider, self.host_id()).cloned();
+            let previous = vapor_providers::antigravity::native_owner(
+                ledger
+                    .accounts()
+                    .filter(|acc| crate::trail::local_enrollment(acc, self.host_id())),
+            )
+            .cloned();
             let previous_id = previous
                 .as_ref()
                 .filter(|prev| prev.id != target.id)
@@ -673,8 +665,8 @@ impl DaemonState {
         };
         drop(ledger);
         self.persist().await?;
-        for row in marked_rows {
-            self.emit_event(PoolEvent::AccountUpdated(row));
+        for row in &marked_rows {
+            self.emit_event(PoolEvent::AccountUpdated(row.clone()));
         }
 
         let home = self.effective_home_dir();
@@ -740,55 +732,67 @@ impl DaemonState {
             Err(worker_err) => Some((SwitchFailure::new(worker_err), true)),
         };
 
+        let mut ledger = self.ledger().write().await;
+        let pending: Vec<_> = marked_rows
+            .iter()
+            .filter_map(|row| switching_row(&ledger, row))
+            .collect();
+        let enrollment_changed = pending.len() != marked_rows.len();
+        let failure_and_signed_out = if enrollment_changed {
+            let signed_out = failure_and_signed_out.is_none_or(|(_, signed_out)| signed_out);
+            Some((
+                SwitchFailure::new(
+                    "A harness changed during sign-in. Check the active login before retrying.",
+                ),
+                signed_out,
+            ))
+        } else {
+            failure_and_signed_out
+        };
+
         if let Some((failure, signed_out)) = failure_and_signed_out {
-            self.record_internal_health_event(
-                &target.id,
-                target.provider,
-                HarnessHealthEventKind::AuthFailure,
-                1,
-            );
-            lock(&self.slot_switches().failed).insert(
-                target.id.clone(),
-                (Self::now_secs(), failure.reason.clone()),
-            );
-            // Restore slot states cleanly: if sign_out did not run, keep previous Active;
-            // if sign_out already ran, mark previous Parked + SignedOut so stale leases cannot attach.
-            let restore_rows = {
-                let mut ledger = self.ledger().write().await;
-                let mut changed = Vec::new();
-                if let Some(row) = restore_previous(&mut ledger, previous_id.as_ref(), signed_out) {
-                    changed.push(row);
+            let mut restored = Vec::new();
+            for mut row in pending {
+                // On a retry the target is itself the previous login. Once
+                // sign-out started, neither path may restore a ready owner.
+                let was_active = row.id != target.id || target_was_active;
+                let mut meta = slot_meta(&row);
+                meta.state = if was_active && !signed_out {
+                    ExclusiveSlotState::Active
+                } else {
+                    ExclusiveSlotState::Parked
+                };
+                if was_active && signed_out {
+                    row = observe_login(&mut ledger, row, AccountReadiness::SignedOut);
                 }
-                if let Some(mut target_row) = ledger.get_account(&target.id).cloned() {
-                    // When reauthenticating the current slot, there is no separate previous row.
-                    if target_was_active && signed_out {
-                        target_row =
-                            observe_login(&mut ledger, target_row, AccountReadiness::SignedOut);
-                    }
-                    let restore_target_state = if !signed_out && target_was_active {
-                        ExclusiveSlotState::Active
-                    } else {
-                        ExclusiveSlotState::Parked
-                    };
-                    ExclusiveSlotMeta {
-                        state: restore_target_state,
-                        email: Some(expected_email.clone()),
-                        browser_profile: Some(browser_profile),
-                        last_active_at_secs: ExclusiveSlotMeta::from_record(&target_row)
-                            .and_then(|m| m.last_active_at_secs),
-                        last_switch_error: Some(failure.reason.clone()),
-                    }
-                    .apply_to_record(&mut target_row);
-                    ledger.upsert_account(target_row.clone());
-                    changed.push(target_row);
+                if row.id == target.id {
+                    meta.last_switch_error = Some(failure.reason.clone());
                 }
-                changed
-            };
+                meta.apply_to_record(&mut row);
+                ledger.upsert_account(row.clone());
+                restored.push(row);
+            }
+            drop(ledger);
+            if signed_out {
+                self.invalidate_native_login().await;
+            }
+            if !enrollment_changed {
+                self.record_internal_health_event(
+                    &target.id,
+                    target.provider,
+                    HarnessHealthEventKind::AuthFailure,
+                    1,
+                );
+                lock(&self.slot_switches().failed).insert(
+                    target.id.clone(),
+                    (Self::now_secs(), failure.reason.clone()),
+                );
+            }
             self.persist().await?;
-            for row in restore_rows {
+            for row in restored {
                 self.emit_event(PoolEvent::AccountUpdated(row));
             }
-            if !interactive && failure.sign_in {
+            if !enrollment_changed && !interactive && failure.sign_in {
                 notify_switch_needed(self, &target.id, &target.label, &failure.reason);
             }
             return Ok(SwitchSlotResponse {
@@ -804,7 +808,6 @@ impl DaemonState {
         // The target now owns the slot. A new hold can still prevent routing to it.
         let committed_at = Self::now_secs();
         let updated_rows = {
-            let mut ledger = self.ledger().write().await;
             let mut changed = Vec::new();
             let host = self.host_id().clone();
             let peers: Vec<AccountRecord> = ledger
@@ -832,6 +835,7 @@ impl DaemonState {
             }
             changed
         };
+        drop(ledger);
 
         self.invalidate_native_login().await;
         lock(&self.slot_switches().failed).remove(&target.id);
@@ -1028,7 +1032,8 @@ mod tests {
     type Email = std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>;
 
     async fn switch_fixture(dir: &std::path::Path) -> (DaemonState, AccountId, AccountId) {
-        let state = DaemonState::new(Default::default(), Some(dir.join("pool.json")), None);
+        let state = DaemonState::new(Default::default(), Some(dir.join("pool.json")), None)
+            .with_host_id(HostId("test-installation".into()));
         let a = make_agy(
             "antigravity:one",
             "one@example.com",
@@ -1050,6 +1055,12 @@ mod tests {
 
     fn confirmed() -> Email {
         Box::pin(async { Some("two@example.com".into()) })
+    }
+
+    async fn use_local_pin(state: &DaemonState, id: &AccountId) {
+        let mut row = state.ledger().read().await.get_account(id).unwrap().clone();
+        row.pinned_host = Some(HostId("local".into()));
+        state.upsert_account(row).await.unwrap();
     }
 
     // spec[verify harness.slot.exclusive-switching]
@@ -1132,6 +1143,7 @@ mod tests {
             let (state, active, parked) = switch_fixture(dir.path()).await;
             // The driver always reports "two". Reauthenticating "one" will fail.
             let target = if retry {
+                use_local_pin(&state, &active).await;
                 active
             } else {
                 state
@@ -1186,6 +1198,7 @@ mod tests {
         for (browser, fail_sign_in) in [(Offline, false), (Online, true), (Online, false)] {
             let dir = tempfile::tempdir().unwrap();
             let (state, old, target) = switch_fixture(dir.path()).await;
+            use_local_pin(&state, &old).await;
             state
                 .hold_account_until(&old, "pause".into(), until)
                 .await
@@ -1214,15 +1227,86 @@ mod tests {
         }
     }
 
+    // spec[verify harness.slot.exclusive-switching]
+    #[tokio::test]
+    async fn a_switch_cannot_commit_to_a_reused_account_id() {
+        // Verify a new target, retry the current login, or replace the
+        // previous enrollment while confirmation is outstanding.
+        let until = Some(DaemonState::now_secs() + 3_600);
+        for (retry, replace_previous) in [(true, false), (false, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, active, parked) = switch_fixture(dir.path()).await;
+            let target = if retry { &active } else { &parked };
+            let replaced = if replace_previous { &active } else { target };
+            let observe = {
+                let state = state.clone();
+                let id = replaced.clone();
+                Arc::new(move || {
+                    let state = state.clone();
+                    let id = id.clone();
+                    Box::pin(async move {
+                        state.remove_account(&id, false).await.unwrap();
+                        let replacement = make_agy(
+                            &id.0,
+                            "replacement@example.com",
+                            state.host_id(),
+                            ExclusiveSlotState::Parked,
+                            0,
+                        );
+                        state.upsert_account(replacement).await.unwrap();
+                        state
+                            .hold_account_until(&id, "pause".into(), until)
+                            .await
+                            .unwrap();
+                        if replace_previous {
+                            None
+                        } else {
+                            confirmed().await
+                        }
+                    }) as Email
+                })
+            };
+            let result = state
+                .switch_exclusive_slot_with(
+                    target,
+                    true,
+                    Arc::new(FakeDriver::default()),
+                    || Box::new(DummyBrowser::Online),
+                    observe,
+                )
+                .await
+                .unwrap();
+            assert!(!result.switched);
+            check_held_slot(
+                dir.path(),
+                replaced,
+                ExclusiveSlotState::Parked,
+                until,
+                AccountReadiness::Ready,
+            )
+            .await;
+            let ledger = state.ledger().read().await;
+            let current = slot_meta(ledger.get_account(replaced).unwrap());
+            assert_eq!(current.email.as_deref(), Some("replacement@example.com"));
+            assert!(current.last_switch_error.is_none());
+            assert!(
+                ledger
+                    .accounts()
+                    .all(|row| slot_meta(row).state != ExclusiveSlotState::Switching)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn switches_exclusive_slot_parks_previous_and_refuses_while_leased() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (state, a, b) = switch_fixture(tmp.path()).await;
+        use_local_pin(&state, &a).await;
         // While a lease holds the active slot, switching is refused safely.
         let lease = state
             .acquire_lease(AcquireLeaseRequest {
                 session_id: SessionId("sess-1".into()),
-                host_id: state.host_id().clone(),
+                host_id: HostId("local".into()),
                 provider: ProviderKind::Antigravity,
                 tier: ModelTier::Standard,
                 ttl_secs: 300,
@@ -1235,6 +1319,16 @@ mod tests {
             .expect("acquire")
             .expect("lease");
 
+        // The listener's local origin, not the placement string, has to
+        // survive both renewal and a daemon restart.
+        assert!(state.renew_lease(lease.token, 600).await.unwrap());
+        let state = DaemonState::load_for_host(
+            Default::default(),
+            Some(tmp.path().join("pool.json")),
+            None,
+            state.host_id().clone(),
+        )
+        .unwrap();
         let driver = Arc::new(FakeDriver::default());
         let observe = Arc::new(confirmed);
         let blocked = state
