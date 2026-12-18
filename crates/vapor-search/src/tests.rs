@@ -517,6 +517,27 @@ fn a_query_matches_words_and_identifier_substrings_with_host_qualified_ids() {
     assert_eq!(on_b.hits[0].host, device_a);
 }
 
+#[test]
+fn a_cursor_must_leave_room_for_the_page_and_its_sql_limits() {
+    let index = SearchIndex::open_in_memory().unwrap();
+    let mut query = SearchQuery::new("relay");
+    for cursor in [usize::MAX.to_string(), i64::MAX.to_string()] {
+        query.cursor = Some(cursor);
+        assert!(matches!(
+            index.query(&query, None, 0, "host"),
+            Err(SearchError::Invalid(_))
+        ));
+    }
+    query.cursor = Some("100".into());
+    assert!(
+        index
+            .query(&query, None, 0, "host")
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+}
+
 // spec[verify search.query.mergeable]
 // spec[verify search.rank.fused]
 #[test]
@@ -525,6 +546,7 @@ fn a_query_vector_adds_ranks_and_names_its_model() {
     let source = db.pending_embeddings(None, 8).unwrap();
     let mut v = [0i8; 256];
     v[3] = 90;
+    v[255] = i8::MIN;
     let bits = [0x0fu8; 32];
     for (hash, _) in &source {
         db.store_local_embedding(hash, &v, &bits).unwrap();
@@ -548,11 +570,54 @@ fn a_query_vector_adds_ranks_and_names_its_model() {
     let top = &page.hits[0];
     assert_eq!(top.title, "Coastline map");
     assert_eq!(top.score.ranks.lexical, Some(1));
+    assert_eq!(
+        top.score.cosine,
+        Some(vector::cosine_similarity_int8(&v, &v))
+    );
     assert!(page.hits.iter().all(|h| h.score.ranks.vector.is_some()));
     assert_eq!(top.score.embed_model.as_deref(), Some("embeddinggemma-2"));
     let mut bad = SearchQuery::new("x");
     bad.v = 2;
     assert!(index.query(&bad, None, 0, "vectors").is_err());
+}
+
+// spec[verify search.rank.fused]
+#[test]
+fn malformed_embeddings_do_not_take_a_place_in_the_vector_pool() {
+    let db = store_with_posts("malformed");
+    let int8 = &[-128; 256];
+    let bits = &[0; 32];
+    for (hash, _) in db.pending_embeddings(None, 8).unwrap() {
+        db.store_local_embedding(&hash, int8, bits).unwrap();
+    }
+    let index = synced(&db);
+    let vector = QueryVector {
+        model: SERVICE_MODEL,
+        int8,
+        bits,
+    };
+    let mut query = SearchQuery::new("tiles");
+    query.retrievers = vec![vapor_proto::search::Retriever::Vector];
+    let read = || {
+        index
+            .query(&query, Some(vector), 0, "malformed")
+            .unwrap()
+            .hits
+    };
+    assert_eq!(read().len(), 2);
+    index
+        .conn
+        .execute(
+            "UPDATE vecs SET i8 = zeroblob(255) WHERE doc = (SELECT min(doc) FROM vecs)",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(read().len(), 1);
+    index
+        .conn
+        .execute("UPDATE vecs SET bits = zeroblob(33)", &[])
+        .unwrap();
+    assert!(read().is_empty());
 }
 
 /// A document rewritten while it is the newest row gets its rowid back in
