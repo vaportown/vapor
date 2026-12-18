@@ -10,19 +10,28 @@ use vapor_app_core::WorkspaceTab as Tab;
 use vapor_proto::ViewNode;
 
 impl TuiState {
-    fn session_at(&mut self, index: usize) {
+    pub(super) fn session_at(&mut self, index: usize) {
+        let missions = self.work_rows().count();
+        if index < missions {
+            let target = self.work_rows().nth(index).map(|row| row.target());
+            if let Some(target) = target {
+                self.select_work_mission(&target);
+            }
+            return;
+        }
         let Some(row) = self
             .sessions
             .sections
             .iter()
             .flat_map(|s| &s.rows)
-            .nth(index)
+            .nth(index - missions)
         else {
             return;
         };
-        if !row.selected {
+        if self.mission_focused() || !row.selected {
             self.status_message = None;
             self.browser.select_record(&row.task);
+            self.focus_session();
             if self.sessions.viewport == vapor_proto::ViewportClass::Regular {
                 self.detail_open = false;
             }
@@ -36,8 +45,12 @@ impl TuiState {
             // Follow its actual bands, including on a burst before repaint.
             let columns = self.frame.borrow().grid_columns;
             let offset = &self.lists.sessions;
-            let mut first = 0;
-            let mut previous = 0;
+            let mut first = self.work_rows().count();
+            if offset.get() < first {
+                self.step_list(Pane::Sessions, key);
+                return;
+            }
+            let mut previous = first.saturating_sub(1);
             for band in self
                 .sessions
                 .sections
@@ -64,9 +77,28 @@ impl TuiState {
     }
 
     fn session_key(&mut self, key: Key) {
-        let rows = self.sessions.sections.iter().flat_map(|s| &s.rows);
-        let selected = rows.clone().position(|row| row.selected).unwrap_or(0);
-        let count = rows.count();
+        let missions = self.work_rows().count();
+        let selected = if self.mission_focused() {
+            let Some(index) = self.work_rows().position(|row| row.selected(self)) else {
+                self.session_at(if key == Key::End {
+                    self.work_count().saturating_sub(1)
+                } else {
+                    0
+                });
+                return;
+            };
+            index
+        } else {
+            missions
+                + self
+                    .sessions
+                    .sections
+                    .iter()
+                    .flat_map(|s| &s.rows)
+                    .position(|row| row.selected)
+                    .unwrap_or(0)
+        };
+        let count = self.work_count();
         if let Some(next) = position(
             key,
             selected,
@@ -266,10 +298,19 @@ impl TuiState {
         if !self.mission_detail || revised {
             self.mission_history.clear();
         }
+        let changed = self.missions != missions || self.mission_has_next != has_next;
         self.missions = missions;
         self.mission_has_next = has_next;
         self.mission_cursors = cursors;
         self.mission_notice = None;
+        if changed {
+            self.recheck_work();
+            if self.work.returning && !self.mission_detail {
+                self.work.returning = false;
+                self.workspace = Tab::Sessions;
+                self.frame.borrow_mut().clear();
+            }
+        }
         self.recheck_mission_workflows();
         if self.workspace == Tab::Missions && (!same || revised || position.is_none()) {
             self.frame.borrow_mut().clear();

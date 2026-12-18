@@ -17,6 +17,8 @@ vapor doctor
 vapor mission list
 ```
 
+In Vapor 0.7.62, run `vapor sessions` on your host to see Missions and sessions together. Open **Sessions** in `vapor tui` and press **/** to search the list. Select a scheduled Mission and press **Enter** for its brief. Press **Esc** to return. In a kept Mission, **s** opens its session when the host identifies one active session. Press **5** for the separate Mission controls.
+
 To save a prompt for a manual start, open `vapor tui` on the project’s host. In **Sessions**, press **n**, type the prompt, and press **Ctrl+N**. Type a title and press **Tab** to choose a project. Review the folder, fuel, and instructions. **Ctrl+S** creates the Mission without starting a session. If the host rejects the project on your first try, press **Tab** to choose again. If the list is empty, open the project on this host and press **Tab** to load the list. Check the new folder before you confirm. **Esc** returns to your prompt.
 
 If the reply is lost, choose **Retry** in the same review. After closing the terminal, check `vapor mission list` before creating another Mission.

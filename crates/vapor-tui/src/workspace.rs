@@ -765,11 +765,14 @@ fn row_visual<'a>(
         })
 }
 
+use crate::app::work_list::Row as MissionRow;
 use vapor_app_core::PresentedSessionRow;
 use vapor_proto::chapters::SessionSummary;
 
 enum SessionLine<'a> {
     Section(&'a str),
+    Mission(MissionRow<'a>),
+    MissionState(MissionRow<'a>),
     Title(&'a PresentedSessionRow),
     Turn(&'a PresentedSessionRow, &'a str, bool),
     Activity(&'a PresentedSessionRow),
@@ -812,7 +815,7 @@ fn card_preview(text: &str, mut room: usize) -> String {
 impl<'a> SessionLine<'a> {
     fn row(&self) -> Option<&'a PresentedSessionRow> {
         match self {
-            Self::Section(_) => None,
+            Self::Section(_) | Self::Mission(_) | Self::MissionState(_) => None,
             Self::Title(row) | Self::Turn(row, ..) | Self::Activity(row) | Self::Reply(row, _) => {
                 Some(row)
             }
@@ -828,6 +831,30 @@ impl<'a> SessionLine<'a> {
                 name,
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             ),
+            Self::Mission(row) => Line::from(vec![
+                Span::styled("◆  ", Style::new().fg(ACCENT)),
+                Span::styled(
+                    preview(row.title(), 3),
+                    Style::new().fg(INK).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Self::MissionState(row) => {
+                let kind = if matches!(row, MissionRow::Kept(..)) {
+                    "kept · "
+                } else {
+                    ""
+                };
+                let status = format!("   {kind}{}", row.status());
+                let mut line = Line::styled(preview(&status, 0), Style::new().fg(ACCENT));
+                let project = row.project();
+                if !project.is_empty() && line.width() + 4 < usize::from(width) {
+                    line.push_span(Span::styled(
+                        format!(" · {}", preview(project, line.width() + 3)),
+                        Style::new().fg(MUTED),
+                    ));
+                }
+                line
+            }
             Self::Title(row) => {
                 let task = Some(&row.task);
                 let (_, _, color) = crate::ui::provider(row.task.provider);
@@ -896,8 +923,16 @@ impl<'a> SessionLine<'a> {
             }
         };
         let mut style = Style::default();
+        if let Self::Mission(row) | Self::MissionState(row) = self {
+            if row.selected(state) {
+                style = style.bg(color(surface::SELECTION));
+            }
+            if state.hovered(&WidgetId::WorkMission(row.target())) {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+        }
         if let Some(row) = self.row() {
-            if row.selected {
+            if row.selected && !state.mission_focused() {
                 style = style.bg(color(surface::SELECTION));
             }
             if state.hovered(&WidgetId::Session(
@@ -1142,6 +1177,26 @@ impl<'a> SessionLayout<'a> {
         let mut bands = Vec::new();
         let mut selected = usize::MAX;
         let mut needed = 0;
+        for (index, mission) in state.work_rows().enumerate() {
+            bands.push((index, y));
+            if index == 0 {
+                positions.push((y, inner.x, inner.width, SessionLine::Section("Missions")));
+                y += 1;
+            }
+            positions.push((y, inner.x, inner.width, SessionLine::Mission(mission)));
+            positions.push((
+                y + 1,
+                inner.x,
+                inner.width,
+                SessionLine::MissionState(mission),
+            ));
+            if mission.selected(state) {
+                selected = index;
+                needed = (y + 2).saturating_sub(usize::from(inner.height)).min(y);
+            }
+            y += 2;
+            layout.count += 1;
+        }
         for section in &state.sessions.sections {
             positions.push((
                 y,
@@ -1181,7 +1236,7 @@ impl<'a> SessionLayout<'a> {
                     }
                     height = height.max(count);
                 }
-                if band.iter().any(|r| r.selected) {
+                if !state.mission_focused() && band.iter().any(|r| r.selected) {
                     selected = bands.len() - 1;
                     needed = (y + height)
                         .saturating_sub(usize::from(inner.height))
@@ -1264,7 +1319,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     } else {
         format!("Sessions / {}", state.sessions.query)
     };
-    if state.sessions.total_matching == 0 {
+    if state.work_count() == 0 {
         state.detail_reader.clear();
         let (message, action, target) = if state.sessions.query.is_empty() {
             (
@@ -1272,6 +1327,8 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
                 state.prompt_shortcut(),
                 WidgetId::NewPrompt,
             )
+        } else if state.has_work_missions() {
+            ("No matching rows", "Esc clear search", WidgetId::Back)
         } else {
             ("No matching sessions", "Esc clear search", WidgetId::Back)
         };
@@ -1318,7 +1375,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         let visible = layout
             .lines
             .iter()
-            .filter(|(_, line)| matches!(line, SessionLine::Title(_)))
+            .filter(|(_, line)| matches!(line, SessionLine::Title(_) | SessionLine::Mission(_)))
             .count();
         if visible != 0 {
             state.lists.sessions.set(layout.first);
@@ -1351,9 +1408,12 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
                         x: cell.x,
                         y: cell.y,
                         provider: row.task.provider,
-                        selected: row.selected,
+                        selected: row.selected && !state.mission_focused(),
                     });
                 }
+            }
+            if let SessionLine::Mission(mission) | SessionLine::MissionState(mission) = &line {
+                state.record(cell, WidgetId::WorkMission(mission.target()));
             }
             if let Some(row) = line.row() {
                 state.record(
@@ -1367,6 +1427,72 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         state.detail_reader.clear();
         return;
     };
+    if state.mission_focused() {
+        state.detail_reader.clear();
+        let border = if layout.list.is_none() {
+            back_block(state, detail_area, "", "‹ Sessions")
+        } else {
+            block("Mission detail")
+        };
+        let Some(row) = state.work_selection() else {
+            frame.render_widget(
+                Paragraph::new("Mission changed. Select a row.")
+                    .wrap(Wrap { trim: true })
+                    .block(border),
+                detail_area,
+            );
+            return;
+        };
+        let inner = border.inner(detail_area);
+        let plain = |text: &str| crate::app::work_list::label(text);
+        let mut lines = Vec::new();
+        let action = match row {
+            MissionRow::Kept(..) => state.kept_session().map(|(target, source)| {
+                (
+                    "s Open session",
+                    WidgetId::WorkSession(target, Box::new(source)),
+                )
+            }),
+            MissionRow::Scheduled(_) => {
+                Some(("Enter Open Mission", WidgetId::WorkMission(row.target())))
+            }
+        };
+        if let Some((label, target)) = action
+            && inner.height > 0
+            && inner.width >= label.len() as u16
+        {
+            let mut style = Style::new().fg(ACCENT);
+            if state.hovered(&target) {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            state.record(Rect::new(inner.x, inner.y, label.len() as u16, 1), target);
+            lines.push(Line::styled(label, style));
+        }
+        lines.extend([
+            Line::styled(
+                plain(row.title()),
+                Style::new().fg(INK).add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                format!("{} · {}", row.kind(), plain(row.status())),
+                Style::new().fg(ACCENT),
+            ),
+            Line::raw(plain(row.project())),
+            Line::raw(format!("Host  {}", plain(row.host()))),
+        ]);
+        if let MissionRow::Kept(_, kept) = row
+            && kept.can_prompt
+        {
+            lines.push(Line::raw("n New prompt, then F8 to choose a kept Mission."));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: true })
+                .block(border),
+            detail_area,
+        );
+        return;
+    }
     let Some(row) = state.selected_session_row() else {
         return;
     };
@@ -1479,7 +1605,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 }
 
-fn mission_status(m: &vapor_proto::missions::Mission) -> &'static str {
+pub(crate) fn mission_status(m: &vapor_proto::missions::Mission) -> &'static str {
     use vapor_proto::missions::MissionStatus;
     match m.status {
         MissionStatus::Ended => "ended",

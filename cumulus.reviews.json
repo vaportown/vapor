@@ -1,9 +1,9 @@
 {
   "apps.terminal": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Ran native-apps between two disposable libraries, all 24 local Apps tests and the pinned conversation workflow. The sender previews the signed design before saving a new file. The file omits the private title and the other device starts empty. The round trip retains private items and local choices and sends only the reviewed design edits. A five-row prompt scrolls to the survey number before cancellation, and Enter leaves the item intact.",
-    "fingerprint": "b093b9aa326b0ca16357959409789a0a8db104148fe65d7ce051173cfd4851bc"
+    "date": "2026-12-18",
+    "evidence": "Compared the shared person check with the terminal entry point. Both the credential test and its use have mutation cases. The native-apps replay opened two disposable libraries. Saving and installing a signed design kept the first library's private title and favorite local. The second copy opened empty, then a suggestion carried only the reviewed edits.",
+    "fingerprint": "72989401432b59daa3d79cf5d1a513bc956b53024d5dc9942cd725d94d0fe6a5"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -145,9 +145,9 @@
   },
   "forum.navigation": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "All 16 Forum scenarios in the terminal session suite passed with the new original close path. The path releases temporary session readers and hit targets on leaving a turn. Forum still enters the selected thread, pages with brackets, toggles its source, and returns to the same title. The wheel, project change, 70000-line post and stale thread targets passed. No change to the previously verified Mac and phone readers.",
-    "fingerprint": "493ec81eb6b690dad041c03a414cebae3c5bb5b39f64bd7e5acd95fc1c02292f"
+    "date": "2026-12-18",
+    "evidence": "Replayed read-forum with 3, Enter, brackets, Tab and Escape. Tests passed for a changed project, a stale thread, a long post and recovery on the same title. The new cursor handling runs on Sessions. Checked the answer action in MainWindowView and the paired answer route in CompanionForum for Vapor for Mac 0.14.79 (6ec4b6ac).",
+    "fingerprint": "161cbb55dfffd229a0de5733c78eeafd6740c6916d55e6d7f169a1b79504323f"
   },
   "forum.overlap": {
     "assessment": "supported",
@@ -349,9 +349,9 @@
   },
   "mission.draft": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Compared MainSidebarView, MainWindowView, and MissionWorkspaceModel with Mac 0.14.75 (3dac6829). New Mission, the unchanged draft guard and project selection remain. All 39 MissionRecoveryTests passed, including compact and wide views, empty, attached, submitted and unsent text. At 30 and 128 columns the terminal tests exercised separate F8 and Ctrl+N reviews, cancel, stale host, project and directory checks, retry with the same body and request ID, mismatched replies, and authority loss. The 30 by 8 receipt remains readable. The isolated 0.7.57 host preserved the original project, recovered both receipts after restart, and launched one new child.",
-    "fingerprint": "218d08cad6967374a2633a3d340bd44a51d2b83bc0e277d78916d263df0cee7a"
+    "date": "2026-12-18",
+    "evidence": "Replayed keep-terminal-mission and steer-mission with two temporary hosts. The chooser rejected a changed revision, missing authority and mismatched replies. Manual creation required a fresh project after a moved directory and retained the unsent draft. Checked New Mission, selection and question identity in MainSidebarView, MainWindowView and MissionWorkspaceModel through Mac 0.14.79 (6ec4b6ac). The concurrent Apple verification ran 41 passing MissionRecoveryTests including compact and wide actions, draft changes and project checks.",
+    "fingerprint": "d97bf8d9c5401a64ede183c0c281dfc457620df976872f0d98497dbe4019c147"
   },
   "mission.effort": {
     "assessment": "supported",
@@ -524,8 +524,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "CI 50214096495 on 44ccdaf1 measured 22,818,312 runtime and 29,488,944 installed bytes on GNU. A fixture with those sizes reproduced the 11,784-byte runtime excess and passed at the 22 MiB ceiling. ARM64 musl measured 19,431,768 runtime bytes. The x86-64 musl installation limit matches 0.7.62. Both release_limits tests passed. I checked all four guide rows and the 6.25 MiB Trail limit against budgets.json at 67e7f29b and traced both archive modes to runtime-sizes.py. With hard links and a distinct plugin host, each target accepted the exact limits and rejected each one-byte excess.",
-    "fingerprint": "a7f91afeb3387ee298406a57be36d2e2740cfa069d79920abe9be1ead4cb80f2"
+    "evidence": "PR 638 CI run 50216325338 reported GNU, x86-64 musl and ARM64 musl runtimes of 22,824,056, 24,118,336 and 19,431,768 bytes. The sync and release_limits tests passed. Matched all four rows and the Trail limit to budgets.json. Checked both archive modes and 16 boundary cases with hard-linked commands, a distinct plugin host and a separate Trail file. Each exact limit passed and each one-byte excess failed.",
+    "fingerprint": "fc6e75d1dc62d1342b291eb239f1fb5d883fc705b8c27ccc8978b2cfab1aca82"
   },
   "release.shares": {
     "assessment": "supported",
