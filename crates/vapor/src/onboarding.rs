@@ -14,7 +14,7 @@ use vapor_os::{
     service::{ManagedService, managed_service},
 };
 use vapor_proto::{AccountReadiness, PoolSnapshot, ProviderKind};
-use vapor_tui::onboarding::{Action, Step};
+use vapor_tui::onboarding::{Action, Step, SummarySetup};
 
 // spec[impl onboarding.upgrade.complete]
 pub(crate) fn eligible(client: &VaporClient, personal: bool, daemon: &str) -> bool {
@@ -105,11 +105,19 @@ fn service_step(home: &Path) -> Step {
 
 // spec[impl onboarding.first-run.cli]
 async fn run(client: &VaporClient, home: &Path, action: Action) -> Result<Step, &'static str> {
+    if matches!(
+        action,
+        Action::SummaryStatus | Action::Summarize(_) | Action::Originals(_)
+    ) {
+        return Ok(summaries(client, home, action)
+            .await
+            .unwrap_or(Step::Unconfirmed));
+    }
     let mut live = client.setup_snapshot().await?;
     if live.is_none() {
         // Recheck just before any change. Permission to start a configured service
         // does not include replacing its files or installing a different one.
-        match (action, service_step(home)) {
+        match (&action, service_step(home)) {
             (Action::Install, Step::Install | Step::ResumeInstall) => {
                 if daemon::install_for_setup().is_err() {
                     if systemd::applies()
@@ -150,6 +158,133 @@ async fn run(client: &VaporClient, home: &Path, action: Action) -> Result<Step, 
             .ok_or("The service stopped during import. Retry to check which harnesses it saved.")?;
     }
     Ok(next(home, action, pool))
+}
+
+// spec[impl summary.turn.automatic] spec[impl helper.no-step-up]
+fn setup_models(host: &str, catalog: &serde_json::Value) -> Option<SummarySetup> {
+    use vapor_core::mission_routing::ModelFamily;
+    use vapor_proto::chapters::SUMMARY_EFFORTS;
+    if catalog["host_id"].as_str()? != host {
+        return None;
+    }
+    let rows = catalog["models"].as_array()?;
+    let available = match catalog["availability"].as_str()? {
+        "ready" => true,
+        "sign_in" | "unavailable" | "limited" => false,
+        _ => return None,
+    };
+    if rows.len() > 512 || available == rows.is_empty() {
+        return None;
+    }
+    let mut models: Vec<(String, Vec<String>)> = Vec::new();
+    for row in rows {
+        let id = row["model"].as_str()?;
+        if models.iter().any(|(other, _)| other == id)
+            || !matches!(ModelFamily::release(id), Some((ModelFamily::Sonnet, _)))
+        {
+            return None;
+        }
+        let efforts = row["efforts"].as_array()?;
+        let levels: Vec<_> = SUMMARY_EFFORTS
+            .iter()
+            .filter(|e| efforts.iter().any(|v| v.as_str() == Some(**e)))
+            .map(|e| (*e).to_owned())
+            .collect();
+        if levels.is_empty() || levels.len() != efforts.len() {
+            return None;
+        }
+        models.push((id.to_owned(), levels));
+    }
+    let common: Vec<_> = SUMMARY_EFFORTS
+        .iter()
+        .filter(|e| {
+            models
+                .iter()
+                .any(|(_, levels)| levels.iter().any(|level| level == **e))
+        })
+        .map(|e| (*e).to_owned())
+        .collect();
+    if !common.is_empty() {
+        models.insert(0, ("sonnet".to_owned(), common));
+    }
+    Some(SummarySetup::new(host.to_owned(), models))
+}
+
+async fn summaries(client: &VaporClient, home: &Path, action: Action) -> Option<Step> {
+    use crate::history_cli::automatic;
+    let current = automatic(client, home, &["status"]).await.ok()?;
+    let host = current["host_id"].as_str()?;
+    if host.is_empty() || host.len() > 256 {
+        return None;
+    }
+    if current["revision"].as_u64()? != 0
+        || current["enabled"].as_bool()?
+        || current["since"].as_u64()? != 0
+    {
+        return Some(if action == Action::SummaryStatus {
+            Step::Workspace
+        } else {
+            Step::Unconfirmed
+        });
+    }
+    if current["source"] != "off"
+        || current["daily_microfuel"] != 0
+        || current["per_turn_microfuel"] != 0
+    {
+        return None;
+    }
+    let (args, source, model, effort) = match &action {
+        Action::SummaryStatus => {
+            let catalog = automatic(client, home, &["models"]).await.ok()?;
+            return setup_models(host, &catalog).map(Step::Summaries);
+        }
+        Action::Originals(seen) if seen == host => (
+            vec!["off", "--if-host", host, "--if-revision", "0"],
+            "off",
+            "sonnet",
+            "low",
+        ),
+        Action::Summarize(selection) if selection.host == host => {
+            let (model, effort) = selection.selected()?;
+            let source = if selection.all { "all" } else { "claude" };
+            (
+                vec![
+                    "on",
+                    "--source",
+                    source,
+                    "--daily-fuel",
+                    "20",
+                    "--turn-fuel",
+                    "2",
+                    "--model",
+                    model,
+                    "--effort",
+                    effort,
+                    "--if-host",
+                    host,
+                    "--if-revision",
+                    "0",
+                ],
+                source,
+                model,
+                effort,
+            )
+        }
+        _ => return None,
+    };
+    // An interrupted write may have committed. Never repeat a send.
+    let _ = automatic(client, home, &args).await;
+    let saved = automatic(client, home, &["status"]).await.ok()?;
+    (saved["host_id"] == host
+        && saved["revision"] == 1
+        && saved["source"] == source
+        && saved["enabled"] == (source != "off")
+        && saved["model"] == model
+        && saved["effort"] == effort
+        && (source == "off"
+            || (saved["per_turn_microfuel"] == 2_000_000
+                && saved["daily_microfuel"] == 20_000_000)))
+        .then_some(Step::Workspace)
 }
 
 // spec[impl onboarding.upgrade.complete]
@@ -199,6 +334,31 @@ fn next(home: &Path, action: Action, pool: PoolSnapshot) -> Step {
         ready,
         preferences: vapor_providers::mission_routing::load_preferences(home).ok(),
     }
+}
+
+#[test]
+fn summary_setup_accepts_only_the_selected_hosts_qualified_releases() {
+    let mut data = serde_json::json!({"host_id":"fixture","availability":"ready","models":[
+        {"model":"claude-sonnet-4-6","efforts":["max","low"]}]});
+    assert!(setup_models("other", &data).is_none());
+    assert_eq!(
+        setup_models("fixture", &data).unwrap().selected(),
+        Some(("sonnet", "low"))
+    );
+    for invalid in [
+        serde_json::json!(["other"]),
+        serde_json::json!(["low", "low"]),
+        serde_json::json!([]),
+    ] {
+        let mut broken = data.clone();
+        broken["models"][0]["efforts"] = invalid;
+        assert!(setup_models("fixture", &broken).is_none());
+    }
+    data["availability"] = serde_json::json!("limited");
+    assert!(setup_models("fixture", &data).is_none());
+    data["availability"] = serde_json::json!("ready");
+    data["models"][0]["model"] = serde_json::json!("claude-opus-4-6");
+    assert!(setup_models("fixture", &data).is_none());
 }
 
 #[cfg(test)]

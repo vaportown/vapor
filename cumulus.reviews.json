@@ -139,9 +139,9 @@
   },
   "files.session": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "On f56d80b3 the private packaged-command fixture imported an exact Markdown copy, compared bytes and metadata, recovered after restart, and denied blank credentials, a mismatched request, another session, and a missing grant. Filtering launch markers in the enrolled shell preserved only its own link. The local folder visit required the person, host and opened directory identity. CLI and OS tests covered replaced roots, same-length file changes, links, depth and scan limits. The paired API list includes the local folder feature once on supported hosts. An isolated Swift pipe exercise also read two blocks and refused stale rows.",
-    "fingerprint": "f73920ebd649220b84bfa56889f5a479062e6a88f9d7145e6be609c7a168a1ad"
+    "date": "2026-12-18",
+    "evidence": "On signed 0.7.73, test-session-approval.py passed Files, exact wrapper acknowledgement and private restart. The import fixture compared the original Markdown copy with its metadata and bytes, rejected a missing grant, blank credential and another session, and filtered launch credentials. The four-step renew-terminal-session replay with this signed Mac package and the 0.7.75 fixture renewed one link, denied the wrong session, removed a withdrawn original and rejected old credentials after restart. Windows checks run separately in native CI.",
+    "fingerprint": "8cf4ae07acbd95ca18484e1d0fe3168b3f0f58145f160b555ebeb9ef4202780f"
   },
   "forum.claim": {
     "assessment": "supported",
@@ -206,8 +206,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On dc95a95c with the Codex changes, 180 extended PTY tests passed, including a cleared editor without work, a delayed receipt without duplicate input, and an open question preventing review. All 488 provider tests passed after the malformed-input fix. A missing user message prevented fallback to an earlier answer, and the long-turn reader preserved a running worker. Health counters and attribution did not change.",
-    "fingerprint": "a39d1dd7badf52e79d9cc180a5986cd7ad8cdc74bcf6a657740628ec92fcabb0"
+    "evidence": "Merge of main 4df66bdf into the 0.7.75 candidate. For this claim main changed the Codex turn readers in vapor-providers and the continuity tests, reviewed there on dc95a95c with 180 extended PTY tests and 488 provider tests. This branch changed private_file.rs and swap.rs: the Unix reader still opens relative to the checked directory, Windows checks each ancestor and the opened file, and the wrapper applies its own variables over the PTY builder base, which on Unix are the same values. The two sides touch different files. On the merged tree on a second Mac, strict workspace Clippy passed, all 489 provider tests passed, and 248 wrapper tests for switching, rotation and health passed. 173 of the 180 extended PTY tests and 16 of the 18 default ones passed in a run on a machine at a load average above 20. The nine that failed each passed three of three runs alone, including the cleared editor without work and the late receipt without duplicate input.",
+    "fingerprint": "b06775ce3949c1543108d66e5604e175844457f61a51a959c70c989a76c55083"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -218,26 +218,26 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On merge tree 1433b34783 with Trail 0.6.14, the automatic replay excluded earlier turns, handled sign-in and repeated settings, and settled in-flight use after withdrawal. The workspace tests covered allowance rechecks and interrupted charges. mission_digest.rs updates pane titles only after an applied commit.",
-    "fingerprint": "dfce0450b772c3ccd359e21c7b8f2466541f5ef15d78a5ce2541e39fd7ab5c5b"
+    "evidence": "On 0.7.75 with main 41d6dc6b and the pinned Trail 0.6.14 reader, the isolated automatic and digest replays passed. Prior conversations stayed excluded. A sign-in wait survived repeated settings. Completed turns produced chapters without per-turn grants. Duplicate, interrupted, and oversized turns did not trigger extra calls. Withdrawing consent kept the late cost and suppressed publication. The private restart replay also verified ownership and original reply withdrawal.",
+    "fingerprint": "561f58e72adaafaf964fce3c75eed3f6dba9f9367df9948ad03df9174618db4d"
   },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On merge tree 1433b34783 with Trail 0.6.14, the packaged reader returned human prompts and refused session imports. The fixture rejected a bad checksum and version, planned twice without writing, applied once, and retried only the changed source. backfill-prompt-history.py limits each page to 64 exchanges and each request to 5 MiB.",
-    "fingerprint": "92719433acb44e4bd3ab8ba423d65c6d1badf5b43f96e98ca3ed283f35e92955"
+    "evidence": "Merge of main dc95a95c into the 0.7.75 candidate. Main changed prompt_history.rs, reviewed there on merge tree 1433b34783 with Trail 0.6.14: the packaged reader returned human prompts, refused session imports, rejected a bad checksum and version, planned twice without writing, applied once and retried only the changed source. This branch changed none of the import code. It changed the Windows archive inventory check that trail.bundle covers, and Windows run 50373160679 staged the pinned reader and read an indexed reply through it. On the merged tree on a second Mac, test-prompt-history-limits.py passed and the 30 vapord tests for automatic summaries, Mission digests and prompt history passed.",
+    "fingerprint": "a815b488d75af7325aed92ecdba2a640e412bd07bcd817db7651a8791ef65faf"
   },
   "history.original": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Trail 0.6.14 passed test-chapter-reader.py on private Claude, Codex and Antigravity data, including caller and selection refusals, separate attachment access and removal. The packaged reader kept the exact PDF, image, video and diagram after an audio source vanished. On the signed 0.7.71 host, the updated terminal retained an unchanged approved image. Removal and a same-turn correction each cleared the visible reply and Kitty image without displaying the replacement.",
-    "fingerprint": "a2f2a47d0e2b8ae15965051d6b3c79cc03662ef954d6addf921e93c9ddb38927"
+    "evidence": "Signed 0.7.73 and Trail 0.6.14 passed the packaged chapter checks for the original, three attachments, caller and selection scope, and withdrawal. The terminal kept a confirmed unchanged image. Source removal and a same-turn correction cleared both the visible text and the Kitty image in 19.794 and 15.601 seconds respectively. The replacement stayed hidden. The earlier native mixed reply check retained PDF, image, video and diagram when audio disappeared.",
+    "fingerprint": "8227fcbfeeeb0611ec0ab0cf9f60be89c994d2bbd55f8f1a90340c28c8156531"
   },
   "history.timeline": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Ran test-chapter-reader.py against the 0.7.72 candidate and Trail 0.6.14 with separate synthetic wrapper and person processes. Switched providers and returned, rejected stale identities and removed an earlier source. The packaged PTY kept the selected earlier chapter through resize, opened and collapsed the exact current reply at 120 and 40 columns, and fetched its PNG separately.",
-    "fingerprint": "e5ed2e63baf22548a687d4e019ac50b75933609f86d61283011605439d560e58"
+    "evidence": "Replayed test-chapter-reader.py on the signed 0.7.73 package with Trail 0.6.14. The isolated terminal switched providers, omitted hidden content, opened and collapsed the exact current reply at 120 and 40 columns, kept the expanded earlier chapter through resize and obtained the PNG only after a separate request. A stale attachment approval returned no bytes.",
+    "fingerprint": "0ad3fa51be0807461bfd803deff99434018b3f54acab8c24b63afbeb8e039d9a"
   },
   "install.directory": {
     "assessment": "supported",
@@ -248,8 +248,8 @@
   "install.first-run": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "At dc95a95c with the harness ID changes, vapor.town/install.sh matched scripts/install.sh (SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533). Both installer target and release choice fixtures passed. The first-run journey required consent for service setup and import and recovered from failure. The CLI test for a lost import reply rechecked the pool. Both local Antigravity ID spellings require the native login before setup offers a launch.",
-    "fingerprint": "2bd42ab54b350647e3f76a849b81fb3aab078d296c591a5e8137b271e10dbc5f"
+    "evidence": "The installer on 3a0ecd37 matched vapor.town/install.sh on December 18, 2026 (SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533). The installer tests covered --open, no terminal, a failed download, and a competing executable. The CLI and first-run tests verified consent for setup, import, and summaries, both local Antigravity ID forms, recovery after a lost import reply, and original replies at 30 columns.",
+    "fingerprint": "8fbe5a8e4a7d121025af416b722b178481084699ecbf06c3178f5387bd046396"
   },
   "install.glibc": {
     "assessment": "supported",
@@ -368,14 +368,14 @@
   "mission.effort": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Ran the effort, setup interview, catalog, and routed PTY cases. Astra preferred persistent to max and ultra, then fell back to the highest available effort without persistent. The simulated Codex preview kept persistent on a waiting Astra row and the ready route. The setup prompt distinguishes no routes from waiting models. The PTY kept the class and passed the selected effort on a provider switch. The shared catalog selection also kept the effort on a single Antigravity enrollment.",
-    "fingerprint": "e33a2850c2b8714de91dffa7c572f8003c2b5d27cdb802b117297fb5afc491bd"
+    "evidence": "On 3a0ecd37 with the model picker, traced the work class and requested effort through preview and launch. The catalog test chose persistent for Astra with max and ultra, max for Sol, and ultra for Astra with medium and ultra. The setup prompt and routed PTY tests passed. The guide asks for the requested effort, retry times, empty results, and approval before saving.",
+    "fingerprint": "7f21095630eb0663899cc565d17c6358acfc19f7eb064b600a6faffb7581ecde"
   },
   "mission.families": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared all three family orders with vapor-core and tested numeric releases and family order in the native CLI fixtures. Reversing the final list broke both routing claims. Verified available and limited Astra, a Claude family with an unknown reset, different Gemini and third-party resets, a stale sign-in under a session limit, and a held Antigravity slot. A private daemon queried only the eligible and capped profiles. The sole ready route survived 256 waiting profiles. Compared preview and admission with a held active login beside an older name. Neither queried it until the hold cleared.",
-    "fingerprint": "059faf3225f79a22424a1fd04e640fc3528a4763bc5f1ca6ed208e999968a5de"
+    "evidence": "Compared the three orders in docs/missions.md with MissionRoutingPreferences on 1f306d78 and the summary picker changes. The core and provider routing tests passed, including numeric releases, quota and model limits, manual holds, and a switching login. Reversing the returned order in a Cumulus probe flagged both routing claims.",
+    "fingerprint": "5430f0a919a9da37e459abe0e86e8e815843b4354945976ac519249cb12cdd5d"
   },
   "mission.fuel": {
     "assessment": "supported",
@@ -500,8 +500,8 @@
   "pool.local": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Verified client.rs against a disposable pool of two equally eligible Claude harnesses saved in reverse ID order. An HTTP 204 from a loopback daemon yielded no lease. Once disconnected, the first local lease used ID a and the next chose b with a active. Both leases were present in the same process. The standalone store, failed transport, and stale login tests passed. A saved display facet supplied no verified address.",
-    "fingerprint": "222f3d63b8d77d771546981768117e70665394bc571138d5d2d0ba701b020b27"
+    "evidence": "The client.rs a4aecd4c fixtures saved two equally eligible Claude logins in reverse order. The first lease chose a and the next chose b with a active. A loopback HTTP 204 yielded no lease. A disconnected host allowed a local lease and renewal. A legacy Unix pool at 0644 under a 0755 folder remained readable. Saving again wrote a private 0600 file without changing the folder.",
+    "fingerprint": "61c4395160a295cac4067392d8ceaf8dece53214491dda0820bc4a1110021e6a"
   },
   "pool.ranking": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "CI run 50364860212 measured 23,347,496 GNU and 24,671,296 musl runtime bytes on x86-64. The sync helper raised only those runtime caps to 22.5 and 23.75 MiB. Both release_limits tests passed. Both archive modes call runtime-sizes.py. Hard-linked command fixtures with a separate plugin host passed at all four targets’ caps and failed one byte over each runtime, combined, and Trail limit.",
-    "fingerprint": "6e89f34cee555109d54ecd62fb550a2c9bff976d3a47f648809840b15293deeb"
+    "evidence": "Measured the Apple silicon and Linux ARM64 musl runtime images in run 50390326223 at 89793ae4. Compared budgets.json, the guide, the archive script, and both release test modes. Ran cargo test -p vapor --test release_limits. On all four targets, hard-linked command names, a separate plugin host, and Trail passed exactly at all three limits. Adding one byte to any one of the runtime, combined native executables, or Trail failed independently. Retained the historical release measurements.",
+    "fingerprint": "4fa1b69c88b01da4b4c251e963c75c3065a01e26c3daccb03e74689e3b756ba9"
   },
   "release.shares": {
     "assessment": "supported",
@@ -590,14 +590,14 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Against dc95a95c, eight rotation tests and 180 extended PTY cases passed. Original progress during admission cancelled the switch. The CLI fixture retained the refusal time across a failed command reported eight milliseconds late. The provider tests rejected foreign turns, later starts, and activity after a refusal.",
-    "fingerprint": "1bc9a531cb0675a715c58141b0c4024e5555f953154addb2fd1ca8d54f8431bc"
+    "evidence": "Merge of main 4df66bdf into the 0.7.75 candidate. Main changed the Codex turn readers and continuity tests, reviewed there on dc95a95c: original progress during admission cancelled the switch, and the provider tests rejected foreign turns, later starts and activity after a refusal. This branch changed swap.rs only where the wrapper copies its own variables onto the client command, and private_file.rs, where the Unix reader is unchanged and Windows uses the non-following reader. Admission, original progress and the final switch are untouched by that copy. On the merged tree on a second Mac, all 489 provider tests and 248 wrapper tests for switching, rotation and health passed. The real PTY rotation tests passed, 189 of 198 in a run on a loaded machine and the other nine three of three alone.",
+    "fingerprint": "8e31ce5318e68e4806dd974c34465eb489c5648516be624c4c41eb0be7789c5e"
   },
   "rotation.pane": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Traced build_spawn_spec and the terminal switch in 50e28a1f. Each adapter receives the session directory. Provider and terminal tests cover the launch directory, a handoff, a repeated offer, capacity arriving while waiting, and an exhausted pool. The pool tests check output from the original while waiting. The blank redraw test kept the original pane and its question through admission.",
-    "fingerprint": "ce1721afd2d7b3399d54f0eae33a3fde3433c655ecaf8031d3ca3080b6de5d1f"
+    "date": "2026-12-18",
+    "evidence": "On 0.7.75 with main 41d6dc6b, the three provider spawn tests passed. The PTY handoff checked the directory in both children. A repeated offer ended the walk, a new harness joined before reset, and the original kept writing while waiting for capacity. All 181 extended PTY cases passed. The range covers dispatch of the no-capacity event and its queue. Dropping the queue or exiting early reopens the claim, and deleting the arm breaks the selector.",
+    "fingerprint": "8135fd012aad4f513a743cca1f65761fe13fcbcb77a28c2b8c1874d6021de404"
   },
   "rotation.reset": {
     "assessment": "supported",
@@ -631,9 +631,9 @@
   },
   "sync.live-relay": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "journal.rs blob d0f982d6f983 requires the signed history to cover both pins and keeps the legacy cutoff in both databases. The 44 relay tests passed, including status-only discovery, events and RPCs, denial during handoff, reconnect, and removal of live content at cutoff. The service fixtures exercised reinstall, a changed sign-in, and withdrawal with the same relay.rs blob 3474432b4d55.",
-    "fingerprint": "bdd581866abb5ccc78810444a4c0ea45192d724525317a40769433a19ddbf926"
+    "date": "2026-12-18",
+    "evidence": "Reviewed host_identity.rs 2638d4e0 and the saved sign-in reader. Windows checks ownership and the open entry before loading the choice. Unix still opens the same source. Five identity and 45 relay tests passed, including private discovery, events and RPCs, repair and status-only delivery. The service checks retained approval on reinstall only for the same sign-in. The signed cutoff and withdrawal logic is unchanged.",
+    "fingerprint": "d5a3fcc3f4ec4cd501d7b2f93f671a9777473eb2fba45b03e8bde80eaa7a2921"
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",
@@ -680,20 +680,20 @@
   "trail.approvals": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Reviewed the daemon capability probe and five-second bounded record-approvals worker. Verified on the 0.6.14 release with separate approval IDs that summary, client reason, folder and rationale were retained only on explicit opt-in. Waits distinguished missing escalation, two unknown waits, same-second answer and seven seconds observed. The 0.7.72 session approval replay verified private restart and wrapper acknowledgement.",
-    "fingerprint": "f62dd480caf46ebf3f0fcc6f30ebc9c17b08646a20e58a37be30a244916aa984"
+    "evidence": "Verified the same 0.6.14 executable pin and the daemon’s bounded record-approvals worker. With separate approval IDs, summary, client reason, folder and rationale remained opt-in. Waits distinguished missing escalation, two unknown waits, a same-second answer and seven seconds observed. Signed 0.7.73 passed 20 synthetic approvals, private restart and exact wrapper acknowledgement.",
+    "fingerprint": "9fb4293634906e514e7e2347fd216b2a0b91ab965aa61b8ecdf775b48f734d32"
   },
   "trail.bundle": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Verified the immutable Trail 0.6.14 release on e8c989bf, all five target digests and all four wheels. The host staged the exact Mac and x64 Windows downloads. The Windows PE survived ZIP extraction byte for byte. A missing or incorrect digest preserved the previous file. The Mac candidate called its adjacent reader. Native Windows terminal execution is checked by the Windows preview job.",
-    "fingerprint": "5466a1af79e07b3bacea8669655d75fb1d907b1263160f085222d222f8482e44"
+    "evidence": "Matched Trail 0.6.14 to the immutable release on e8c989bf, five executable digests and four wheels. A missing or mismatched digest preserved the previous file. The signed 0.7.73 Mac CLI ran its adjacent reader. Verified Windows preview run 50344274101 on 48e23454, artifact 17247633333 and all six entries, including the x64 Trail executable with SHA256 d8fdb6cfa38c43e33fcebb02f7e04b517ad879d46a07d7cd6add488682eb6b8b. The workflow checks the six names and reader pin before copying the test driver.",
+    "fingerprint": "9bf2366942d69a005e69d4009b8f15406c46e9d0142db5bf370e0ee1a0549b2f"
   },
   "trail.record": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Verified the staged 0.6.14 digest. The disposable ledger retained no prompts or replies on default sync or on-demand read. Opted-in text survived a default rebuild. Two priced calls at 0.2 Fuel matched the 0.4 total, one call had no price and the UTC date filter changed three calls to zero. The agent guide defines one Fuel as $0.01 at standard API rates. test-trail.py checked sparse quota evidence.",
-    "fingerprint": "9345e1dd7d7f453f1e3e09933c9541d28c96004ece2bc4b866620a18407df6e9"
+    "evidence": "Verified the same 0.6.14 release digest in the signed Mac package and the Windows reader pin in the extracted preview. The disposable ledger retained no prompts or replies on default sync or an on-demand read. Opted-in text survived a default rebuild. Two priced calls at 0.2 Fuel matched the 0.4 total, one call had no price and the UTC date filter changed three calls to zero. The agent guide defines one Fuel as $0.01 at standard API rates. test-trail.py checked sparse quota evidence.",
+    "fingerprint": "cfece9c1f28f8787c8a4d969062bdc136bda10d2590acd63512a73f8d7f6a626"
   },
   "trigger.output": {
     "assessment": "supported",

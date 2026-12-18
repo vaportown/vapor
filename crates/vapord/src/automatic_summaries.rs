@@ -14,17 +14,24 @@ use axum::{
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use vapor_proto::chapters::{ChapterQuery, FAILED_TURN, INTERRUPTED_TURN, OVERSIZED_TURN};
+use vapor_providers::mission_routing::SummaryCheck;
 use vapor_search::{SearchIndex, history};
 use vapor_store::{
     VaporStore,
     mission_effects::{
-        automatic::{Approval, Progress, Work},
+        automatic::{Approval, Choice, Progress, Settings, Work},
         digest,
     },
 };
 
 pub(super) fn routes() -> Router<DaemonState> {
-    Router::new().route("/v1/history/auto-summaries", get(status).post(update))
+    Router::new()
+        .route("/v1/history/auto-summaries", get(status).post(update))
+        .route("/v1/history/auto-summaries/models", get(models))
+        .route(
+            "/v1/history/auto-summaries/selection",
+            axum::routing::post(update),
+        )
 }
 
 #[derive(serde::Deserialize)]
@@ -34,9 +41,217 @@ enum Change {
         source: String,
         daily_fuel: u64,
         turn_fuel: u64,
+        #[serde(default, deserialize_with = "supplied")]
+        model: Option<String>,
+        #[serde(default, deserialize_with = "supplied")]
+        effort: Option<String>,
+        #[serde(default, deserialize_with = "supplied")]
+        host_id: Option<String>,
+        #[serde(default, deserialize_with = "supplied")]
+        revision: Option<u64>,
     },
-    Off,
+    Off {
+        #[serde(default, deserialize_with = "supplied")]
+        host_id: Option<String>,
+        #[serde(default, deserialize_with = "supplied")]
+        revision: Option<u64>,
+    },
 }
+
+// An omitted value selects the legacy default. An explicit null must
+// never turn a conditional update into an unconditional one.
+fn supplied<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+// spec[verify summary.turn.automatic]
+#[test]
+fn explicit_null_cannot_remove_a_guard_or_replace_a_model_with_the_default() {
+    for change in [
+        json!({"action":"off","host_id":null,"revision":null}),
+        json!({"action":"off","revision":null}),
+        json!({"action":"on","source":"claude","daily_fuel":20,"turn_fuel":2,"model":null}),
+        json!({"action":"on","source":"claude","daily_fuel":20,"turn_fuel":2,"effort":null}),
+    ] {
+        assert!(serde_json::from_value::<Change>(change).is_err());
+    }
+}
+
+struct Request {
+    source: String,
+    daily: u64,
+    turn: u64,
+    choice: Choice,
+    check_catalog: bool,
+    revision: Option<u64>,
+}
+
+impl Change {
+    fn request(self, host: &str) -> Result<Request, StatusCode> {
+        let (host_id, revision) = match &self {
+            Self::On {
+                host_id, revision, ..
+            }
+            | Self::Off { host_id, revision } => (host_id, *revision),
+        };
+        if host_id.is_some() != revision.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if host_id.as_deref().is_some_and(|h| h != host) {
+            return Err(StatusCode::CONFLICT);
+        }
+        match self {
+            Self::On {
+                source,
+                daily_fuel,
+                turn_fuel,
+                model,
+                effort,
+                ..
+            } => {
+                if !matches!(source.as_str(), "all" | "claude")
+                    || !(1..=10_000).contains(&daily_fuel)
+                    || !(1..=100.min(daily_fuel)).contains(&turn_fuel)
+                {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                // Earlier clients opt in to Sonnet at low effort and can do
+                // that before signing in. Explicit selections require a probe.
+                let check_catalog = model.is_some() || effort.is_some();
+                let default = Choice::default();
+                Ok(Request {
+                    source,
+                    daily: daily_fuel,
+                    turn: turn_fuel,
+                    choice: Choice {
+                        model: model.unwrap_or(default.model),
+                        effort: effort.unwrap_or(default.effort),
+                    },
+                    check_catalog,
+                    revision,
+                })
+            }
+            Self::Off { .. } => Ok(Request {
+                source: "off".into(),
+                daily: 0,
+                turn: 0,
+                choice: Choice::default(),
+                check_catalog: false,
+                revision,
+            }),
+        }
+    }
+}
+
+// The picker may learn which models can run, never login names, profile
+// directories, or executable paths. Probing a catalog sends no session text.
+// spec[impl helper.no-step-up] spec[impl helper.vendor-setting]
+#[derive(serde::Serialize)]
+struct Model {
+    model: String,
+    efforts: Vec<&'static str>,
+}
+
+#[derive(serde::Serialize)]
+struct Catalog {
+    host_id: String,
+    availability: &'static str,
+    models: Vec<Model>,
+}
+
+impl Catalog {
+    fn offers(&self, choice: &Choice) -> bool {
+        self.models
+            .iter()
+            .any(|m| choice.accepts(&m.model) && m.efforts.contains(&choice.effort.as_str()))
+    }
+}
+
+async fn catalog(state: &DaemonState, check: SummaryCheck) -> Catalog {
+    use vapor_proto::{AccountReadiness, ProviderKind};
+    let accounts: Vec<_> = state
+        .accounts()
+        .await
+        .into_iter()
+        .filter(|a| {
+            a.provider == ProviderKind::Claude && crate::trail::local_enrollment(a, state.host_id())
+        })
+        .collect();
+    let mut result = Catalog {
+        host_id: state.host_id().0.clone(),
+        availability: "sign_in",
+        models: vec![],
+    };
+    let now = DaemonState::now_secs();
+    if accounts
+        .iter()
+        .all(|a| a.readiness == AccountReadiness::SignedOut)
+    {
+        return result;
+    }
+    result.availability = "unavailable";
+    if !accounts.iter().any(|a| {
+        a.readiness == AccountReadiness::Ready
+            && !vapor_core::ranking::account_limit(a, now)
+            && !vapor_providers::claude_usage::model_limit(a, Some("sonnet"), now)
+    }) {
+        if accounts.iter().any(|a| {
+            vapor_core::ranking::account_limit(a, now)
+                || vapor_providers::claude_usage::model_limit(a, Some("sonnet"), now)
+        }) {
+            result.availability = "limited";
+        }
+        return result;
+    }
+    let home = state.effective_home_dir();
+    if let Ok(Ok(routes)) = crate::blocking::run(move || {
+        vapor_providers::mission_routing::summary_routes(&home, &accounts, check)
+    })
+    .await
+    {
+        for route in routes {
+            let mut levels = route.summary_efforts().peekable();
+            if levels.peek().is_none() {
+                continue;
+            }
+            if let Some(row) = result.models.iter_mut().find(|r| r.model == route.model) {
+                for effort in levels {
+                    if !row.efforts.contains(&effort) {
+                        row.efforts.push(effort);
+                    }
+                }
+            } else {
+                result.models.push(Model {
+                    model: route.model.clone(),
+                    efforts: levels.collect(),
+                });
+            }
+        }
+    }
+    if !result.models.is_empty() {
+        result.availability = "ready";
+    }
+    result
+}
+
+async fn models(
+    State(state): State<DaemonState>,
+    Extension(g): Extension<Arc<Guard>>,
+    peer: Origin,
+    h: HeaderMap,
+) -> Response {
+    if let Some(r) = refusal(&state, &g, &h, peer) {
+        return r;
+    }
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(catalog(&state, SummaryCheck::Preview).await),
+    )
+        .into_response()
+}
+
 async fn status(
     State(state): State<DaemonState>,
     Extension(g): Extension<Arc<Guard>>,
@@ -68,24 +283,45 @@ async fn settings(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let host = state.host_id().0.clone();
+    let settings = match change.map(|c| c.request(&host)).transpose() {
+        Ok(settings) => settings,
+        Err(status) => return status.into_response(),
+    };
+    if let Some(edit) = &settings
+        && edit.check_catalog
+        && !catalog(&state, SummaryCheck::Confirm)
+            .await
+            .offers(&edit.choice)
+    {
+        return (
+            StatusCode::CONFLICT,
+            "The summary model or reasoning effort is unavailable.",
+        )
+            .into_response();
+    }
     let result = crate::blocking::run(move || {
         let now = DaemonState::now_secs();
-        match change {
+        match settings {
+            Some(edit) => db.configure_auto_summary(
+                &host,
+                Settings {
+                    source: &edit.source,
+                    daily: edit.daily,
+                    turn: edit.turn,
+                    choice: edit.choice,
+                    expected_revision: edit.revision,
+                },
+                now,
+            ),
             None => db.auto_summary_status(&host, now),
-            Some(Change::Off) => db.set_auto_summary(&host, "off", 0, 0, now),
-            Some(Change::On {
-                source,
-                daily_fuel,
-                turn_fuel,
-            }) if source != "off" => {
-                db.set_auto_summary(&host, &source, daily_fuel, turn_fuel, now)
-            }
-            _ => Err("Invalid automatic summary settings".to_string()),
         }
     })
     .await;
     match result {
         Ok(Ok(p)) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(p)).into_response(),
+        Ok(Err(reason)) if reason == "Automatic summary settings changed" => {
+            StatusCode::CONFLICT.into_response()
+        }
         Ok(Err(reason)) if reason == "Invalid automatic summary settings" => {
             StatusCode::BAD_REQUEST.into_response()
         }
@@ -213,7 +449,7 @@ async fn advance(
     match crate::mission_shadow::generate(state, db, approval, grant, selected).await {
         Ok(()) if n + 1 < rows.len() => Some(Progress::Next),
         Ok(()) => Some(Progress::CaughtUp),
-        Err("budget" | "capacity") => Some(Progress::Capacity),
+        Err("budget" | "capacity" | "model") => Some(Progress::Capacity),
         Err("source" | "predecessor") => None,
         Err(_) => Some(Progress::Done),
     }

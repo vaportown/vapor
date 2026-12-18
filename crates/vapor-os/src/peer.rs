@@ -8,10 +8,14 @@
 //! - A Unix socket's peer comes from the socket itself (the caller asks its stream).
 //! - A loopback TCP client is found by the socket it holds: on Linux through
 //!   `/proc/net/tcp` and each process's descriptors, on macOS through `libproc`.
-//!   Only processes this user may inspect are searched. Other platforms answer `None`.
-//! - A process's parent comes from `/proc/<pid>/stat` on Linux and `libproc` on macOS.
+//!   On Windows the IP Helper table attributes a live endpoint to its owner.
+//! - A process's parent comes from `/proc/<pid>/stat` on Linux `libproc` on macOS,
+//!   and a Tool Help snapshot paired with live process times on Windows.
 
 use std::net::SocketAddr;
+
+#[cfg(windows)]
+pub(crate) mod windows;
 
 /// Identity of this particular lifetime of a PID, stable across daemon restart.
 /// Its spelling is host-private. A caller comparing processes also binds the PID.
@@ -73,7 +77,12 @@ pub(crate) fn birth(pid: u32, own: bool) -> Option<String> {
             info.pbi_start_tvsec, info.pbi_start_tvusec
         ))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        let _ = own;
+        windows::birth(pid).map(|ticks| ticks.to_string())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (pid, own);
         None
@@ -109,15 +118,23 @@ pub fn parent_pid(pid: u32) -> Option<u32> {
         };
         (wrote == size).then_some(info.pbsi_ppid)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows::parent(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = pid;
         None
     }
 }
 
+#[cfg(windows)]
+pub use windows::descends_from;
+
 /// Whether process `pid` is one of `ancestors` or descends from one. `None` when its
 /// line of parents cannot be read to the top.
+#[cfg(not(windows))]
 pub fn descends_from(pid: u32, ancestors: &[u32]) -> Option<bool> {
     let mut at = pid;
     for _ in 0..256 {
@@ -150,7 +167,11 @@ pub fn loopback_client_pid(server: SocketAddr, client: SocketAddr) -> Option<u32
     {
         macos::client_pid(server.port(), client.port())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows::connection_owner(client, server)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
@@ -169,7 +190,11 @@ pub fn owns_loopback_connection(pid: u32, local: SocketAddr, remote: SocketAddr)
     {
         macos::owns_connection(pid, local, remote)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows::connection_owner(local, remote) == Some(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         false
     }

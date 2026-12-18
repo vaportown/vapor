@@ -73,7 +73,7 @@ fn read(
         if stamp >= deadline {
             break;
         }
-        if discovery == Discovery::Preview
+        if matches!(discovery, Discovery::Preview | Discovery::SummaryPreview)
             && attempt == 0
             && let Ok(cache) = CACHE.lock()
             && let Some((time, offers)) = cache.get(&key)

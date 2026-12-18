@@ -326,6 +326,10 @@ class IntegrationScopes(unittest.TestCase):
         self.add("scripts/test-panel-readers.py", "fixture change")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
 
+    def test_terminal_profile_alone_checks_the_linux_and_windows_packages(self):
+        self.add("scripts/test-terminal-profile.py", "restart check")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "windows", "release"})
+
     def test_selection_disclosure_fixture_alone_qualifies_the_release_archives(self):
         self.add("scripts/test-selection-disclosure.py", "fixture change")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})

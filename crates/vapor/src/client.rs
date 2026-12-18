@@ -117,6 +117,11 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
         // Resolve the selected turn, capture one attachment, and check the revision again.
         ("GET", "/v1/history/attachment") => Duration::from_secs(55),
         ("POST", "/v1/history/session-summaries") => Duration::from_secs(10),
+        // The catalog's four workers share one 20-second discovery deadline.
+        ("GET", "/v1/history/auto-summaries/models")
+        | ("POST", "/v1/history/auto-summaries" | "/v1/history/auto-summaries/selection") => {
+            Duration::from_secs(25)
+        }
         // A cold local model can use the host's whole 60-second inference budget.
         ("POST", "/v1/history/embed") => Duration::from_secs(70),
         ("GET", "/v1/history/prompts") if query.split('&').any(|param| param == "hybrid=true") => {
@@ -126,6 +131,32 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
         ("POST", "/v1/prs/sweep") => Duration::from_secs(90),
         _ => IO_TIMEOUT,
     }
+}
+
+// Keep local settings failures actionable without printing arbitrary error bodies.
+fn settings_error(path: &str, status: u16, version: Option<&str>) -> Option<String> {
+    let feature = match path {
+        "/v1/history/auto-summaries" => "automatic summaries",
+        "/v1/history/auto-summaries/models" | "/v1/history/auto-summaries/selection" => {
+            "summary model selection"
+        }
+        "/v1/routing/review" => "routing review",
+        _ => return None,
+    };
+    let message = match status {
+        401 | 403 => "Open a personal terminal on this host to review these settings.".to_owned(),
+        404 => {
+            let running = version.filter(|v| {
+                v.len() <= 40 && v.split('.').count() == 3
+                    && v.split('.').all(|n| !n.is_empty() && n.bytes().all(|b|b.is_ascii_digit()))
+            }).unwrap_or("unknown version");
+            format!("The running host ({running}) doesn’t offer {feature}. This CLI is {}. Check `vapor daemon status`. If an update is pending, run `vapor daemon restart` when sessions and jobs are idle.", env!("CARGO_PKG_VERSION"))
+        }
+        409 if path == "/v1/routing/review" => "Routing changed or is managed on this host. Run `vapor routing review` before editing.".to_owned(),
+        409 => "The summary settings changed or the selected model or effort is unavailable. Check `vapor history auto-summaries status` and `vapor history auto-summaries models`.".to_owned(),
+        _ => format!("The host couldn’t confirm {feature}. Check the host and review the settings before trying again."),
+    };
+    Some(format!("{message} (HTTP {status})"))
 }
 
 /// Parsed daemon transport endpoint.
@@ -430,8 +461,21 @@ impl LocalPoolStore {
         let mut policy = RoutingPolicy::default();
         let mut handoffs = Vec::new();
 
-        if path.exists() {
-            let raw = fs::read_to_string(&path)
+        if path.as_os_str().is_empty() {
+            return Err("Missing local pool path".into());
+        }
+        let file = match vapor_os::private_file::profile::open_entry(&path) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(format!(
+                    "failed to open local pool `{}`: {error}",
+                    path.display()
+                ));
+            }
+        };
+        if let Some(file) = file {
+            let raw = io::read_to_string(file)
                 .map_err(|e| format!("failed to read local pool `{}`: {e}", path.display()))?;
             if !raw.trim().is_empty() {
                 let persisted: PersistedPool = serde_json::from_str(&raw)
@@ -459,12 +503,13 @@ impl LocalPoolStore {
         })
     }
 
-    /// Returns the default local pool path (`~/.config/vapor/pool.json`).
+    /// Returns the default local pool path or an empty path without an absolute profile.
+    /// Never source local accounts from a project or a relative home.
     pub fn default_path() -> PathBuf {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        home.join(".config").join("vapor").join("pool.json")
+        vapor_os::paths::local_client_home()
+            .filter(|home| home.is_absolute())
+            .map(|home| home.join(".config/vapor/pool.json"))
+            .unwrap_or_default()
     }
 
     /// Returns the configured persistence path, if any.
@@ -654,14 +699,10 @@ impl LocalPoolStore {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create local pool dir `{}`: {e}",
-                    parent.display()
-                )
-            })?;
-        }
+        use std::io::Write;
+        use vapor_os::private_file::{self, Create, profile};
+        let _parent = profile::hold_parent_for_write(path)
+            .map_err(|e| format!("failed to open local pool directory: {e}"))?;
         let persisted = PersistedPool {
             accounts: state.ledger.accounts().cloned().collect(),
             policy: state.policy.clone(),
@@ -670,12 +711,17 @@ impl LocalPoolStore {
         let payload = serde_json::to_vec_pretty(&persisted)
             .map_err(|e| format!("failed to serialize local pool: {e}"))?;
 
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        fs::write(&tmp, &payload)
-            .map_err(|e| format!("failed to write temp pool `{}`: {e}", tmp.display()))?;
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("failed to rename pool `{}`: {e}", path.display()))?;
-        Ok(())
+        let mut nonce = [0; 8];
+        vapor_os::secrets::fill_random(&mut nonce).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension(format!("json.tmp.{:016x}", u64::from_le_bytes(nonce)));
+        let mut staged = private_file::open(&tmp, Create::New)
+            .map_err(|e| format!("failed to create a staged local pool: {e}"))?;
+        let write = staged.write_all(&payload);
+        drop(staged);
+        write.and_then(|()| fs::rename(&tmp, path)).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("failed to save local pool `{}`: {e}", path.display())
+        })
     }
 }
 
@@ -775,10 +821,13 @@ impl VaporClient {
         let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string());
         let endpoint = DaemonEndpoint::parse(&url)?;
         let bearer_token = resolve_env_bearer_token(&endpoint);
-        let fallback = LocalPoolStore::open(LocalPoolStore::default_path())?;
+        let path = LocalPoolStore::default_path();
+        let fallback = (!path.as_os_str().is_empty())
+            .then(|| LocalPoolStore::open(path))
+            .transpose()?;
         Ok(Self {
             endpoint: Some(endpoint),
-            fallback: Some(Arc::new(fallback)),
+            fallback: fallback.map(Arc::new),
             bearer_token,
             reports: Arc::new(report::Reports::from_env()),
         })
@@ -2192,6 +2241,15 @@ impl VaporClient {
             send(&local_token()?).await?
         };
         if !(200..300).contains(&response.status) {
+            if let Some(message) = settings_error(path, response.status, None) {
+                if response.status == 404
+                    && let Ok(Some(health)) = self.health_info().await
+                {
+                    return Err(settings_error(path, response.status, Some(&health.version))
+                        .unwrap_or(message));
+                }
+                return Err(message);
+            }
             let message = match response.status {
                 401 => "Your session credential has expired. Resume the session to refresh it.",
                 403 => "The mission did not grant this action to the caller.",
@@ -3169,7 +3227,7 @@ impl PoolTransport for VaporClient {
                 if path.is_absolute() && base_path.is_empty() => {}
             _ => return None,
         }
-        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let home = vapor_os::paths::local_client_home()?;
         let local_id = vapor_providers::host_identity::load_host_id(&home)?;
         let res = self
             .req_sync(
@@ -3384,7 +3442,7 @@ pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String,
             true,
             None,
             std::env::var(AUTH_TOKEN_ENV).ok(),
-            std::env::var_os("HOME").as_deref().map(Path::new),
+            vapor_os::paths::local_client_home().as_deref(),
         )
     }
 }
@@ -4418,6 +4476,37 @@ exit 1
     }
 
     #[test]
+    fn summary_picker_and_save_allow_discovery_and_old_hosts_show_recovery() {
+        let status = "/v1/history/auto-summaries";
+        let models = "/v1/history/auto-summaries/models";
+        let selected = "/v1/history/auto-summaries/selection";
+        assert_eq!(actor_io_timeout("POST", selected), Duration::from_secs(25));
+        assert_eq!(
+            settings_error(selected, 404, None),
+            settings_error(models, 404, None)
+        );
+        assert!(actor_io_timeout("GET", models) > Duration::from_secs(20));
+        assert!(actor_io_timeout("POST", status) > Duration::from_secs(20));
+        assert_eq!(actor_io_timeout("GET", status), IO_TIMEOUT);
+        let missing = settings_error(status, 404, Some("0.7.35")).unwrap();
+        assert!(missing.contains("0.7.35") && missing.contains(env!("CARGO_PKG_VERSION")));
+        assert!(missing.contains("vapor daemon restart") && !missing.contains("--force"));
+        let malformed = settings_error(models, 404, Some("unknown\nPrivate")).unwrap();
+        assert!(!malformed.contains("Private"));
+        assert!(
+            settings_error(status, 409, None)
+                .unwrap()
+                .contains("status")
+        );
+        assert!(
+            settings_error("/v1/routing/review", 409, None)
+                .unwrap()
+                .contains("routing review")
+        );
+        assert!(settings_error("/v2/missions", 404, None).is_none());
+    }
+
+    #[test]
     fn local_history_inference_allows_the_model_deadline_only_for_explicit_requests() {
         assert!(
             actor_io_timeout("GET", "/v1/history/chapters?task_id=fixture")
@@ -4928,7 +5017,7 @@ exit 1
     #[test]
     fn standalone_pool_cannot_keep_a_provider_display_as_verified() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pool.json");
+        let path = dir.path().join("private/pool.json");
         let mut stale = sample_account("claude:old");
         stale.facets.insert(
             vapor_proto::NATIVE_LOGIN.into(),
@@ -4936,11 +5025,12 @@ exit 1
                 "email":"old@example.test","plan":"pro","observed_at_secs":1
             }),
         );
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&serde_json::json!({"accounts":[&stale]})).unwrap(),
-        )
-        .unwrap();
+        {
+            use vapor_os::private_file::{self, Create};
+            private_file::create_dir(path.parent().unwrap(), false).unwrap();
+            let file = private_file::open(&path, Create::New).unwrap();
+            serde_json::to_writer(file, &serde_json::json!({"accounts":[&stale]})).unwrap();
+        }
         let store = LocalPoolStore::open(path.clone()).unwrap();
         assert_eq!(store.snapshot().unwrap().accounts[0].login_email(), None);
         let stored = store.upsert_account(stale).unwrap();
@@ -4954,25 +5044,37 @@ exit 1
 
     #[test]
     fn local_pool_store_persists_and_implements_pool_transport() {
-        let path = unique_temp_path("pool.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private/pool.json");
         {
             let store = LocalPoolStore::open(path.to_path_buf()).unwrap();
-            store.upsert_account(sample_account("claude:a")).unwrap();
             store.upsert_account(sample_account("claude:b")).unwrap();
+            store.upsert_account(sample_account("claude:a")).unwrap();
+            let request = AcquireLeaseRequest {
+                session_id: SessionId("s1".into()),
+                host_id: HostId("h1".into()),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Frontier,
+                exclude_accounts: vec![],
+                allow_model_fallback: true,
+                allow_cross_provider: true,
+                has_queued_images: false,
+                ttl_secs: 60,
+            };
             let lease = store
-                .acquire_lease(AcquireLeaseRequest {
-                    session_id: SessionId("s1".into()),
-                    host_id: HostId("h1".into()),
-                    provider: ProviderKind::Claude,
-                    tier: ModelTier::Frontier,
-                    exclude_accounts: vec![],
-                    allow_model_fallback: true,
-                    allow_cross_provider: true,
-                    has_queued_images: false,
-                    ttl_secs: 60,
-                })
+                .acquire_lease(request.clone())
                 .unwrap()
                 .expect("lease");
+            assert_eq!(lease.account_id.0, "claude:a");
+            let second = store
+                .acquire_lease(AcquireLeaseRequest {
+                    session_id: SessionId("s2".into()),
+                    ..request
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(second.account_id.0, "claude:b");
+            store.release_lease(second.token).unwrap();
             let conflict = store.remove_account(&lease.account_id, false).unwrap_err();
             assert!(conflict.contains("vapor sessions"));
             assert!(!conflict.contains("--force"));
@@ -4981,6 +5083,9 @@ exit 1
         }
 
         // Reopen and verify persisted accounts.
+        let file = vapor_os::private_file::open_regular(&path).unwrap();
+        assert!(vapor_os::private_file::owned_private_regular(&file).unwrap());
+        drop(file);
         let reopened = LocalPoolStore::open(path.to_path_buf()).unwrap();
         let accounts = reopened.list_accounts().unwrap();
         assert_eq!(accounts.len(), 2);
@@ -5332,7 +5437,8 @@ exit 1
 
     #[tokio::test]
     async fn vapor_client_falls_back_to_local_pool_when_daemon_unreachable() {
-        let path = unique_temp_path("fallback-pool.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private/fallback-pool.json");
         let local = LocalPoolStore::open(path.to_path_buf()).unwrap();
         // Port 1 is unreachable (or blocked by sandbox); client should seamlessly fall back.
         let client = VaporClient::new("http://127.0.0.1:1", Some(local)).unwrap();
@@ -5349,18 +5455,46 @@ exit 1
         let probed = client.probe().await.unwrap();
         assert_eq!(probed.accounts.len(), 1);
 
-        let lease = client
-            .acquire_lease(&AcquireLeaseRequest {
-                session_id: SessionId("s-local".into()),
-                host_id: HostId("h-local".into()),
-                provider: ProviderKind::Claude,
-                tier: ModelTier::Frontier,
-                exclude_accounts: vec![],
-                allow_model_fallback: true,
-                allow_cross_provider: true,
-                has_queued_images: false,
-                ttl_secs: 60,
+        let request = AcquireLeaseRequest {
+            session_id: SessionId("s-local".into()),
+            host_id: HostId("h-local".into()),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Frontier,
+            exclude_accounts: vec![],
+            allow_model_fallback: true,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+
+        // A host with no eligible account is reachable. Never second-guess
+        // its answer by granting a lease from the same local fallback.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut online = client.clone();
+        online.endpoint = Some(DaemonEndpoint::parse(&url).unwrap());
+        let body = serde_json::to_vec(&request).unwrap();
+        let server = tokio::spawn(async move {
+            let mut stream = accept_tcp_bounded(&listener).await;
+            let mut bytes = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !bytes.ends_with(&body) {
+                    assert!(bytes.len() < 4096);
+                    assert!(stream.read_buf(&mut bytes).await.unwrap() > 0);
+                }
             })
+            .await
+            .expect("lease request body timeout");
+            assert!(bytes.starts_with(b"POST /v1/leases/acquire "));
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert!(online.acquire_lease(&request).await.unwrap().is_none());
+        join_bounded(server).await;
+        let lease = client
+            .acquire_lease(&request)
             .await
             .unwrap()
             .expect("lease from local fallback");

@@ -716,6 +716,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
 const ROUTING_HELP: &str = "Choose model families and preview their order.
 
   vapor routing show
+  vapor routing review
+  vapor routing set --if-unchanged-stdin
   vapor routing preview taste|complex|routine [--project NAME --cwd HOST_PATH]
   vapor routing setup
   vapor routing set --json-stdin
@@ -870,6 +872,28 @@ pub async fn routing(args: &[String]) -> Result<i32, String> {
         .is_some_and(|s| matches!(s.as_str(), "-h" | "--help" | "help"))
     {
         println!("{ROUTING_HELP}");
+        return Ok(0);
+    }
+    if args == ["review"] || args == ["set", "--if-unchanged-stdin"] {
+        let home = crate::client::local_history_home("Routing review")?;
+        let client = VaporClient::new(crate::client::DEFAULT_DAEMON_URL, None)?;
+        let edit = if args == ["review"] {
+            None
+        } else {
+            // Keep duplicate fields intact for the host's typed decoder.
+            Some(read_input_bytes()?)
+        };
+        let result = client
+            .actor_request(
+                if edit.is_some() { "POST" } else { "GET" },
+                "/v1/routing/review",
+                edit.as_deref(),
+                None,
+                None,
+                || crate::trigger_cli::write_token(true, None, None, Some(&home)),
+            )
+            .await?;
+        println!("{result}");
         return Ok(0);
     }
     let home = std::env::var_os("HOME")

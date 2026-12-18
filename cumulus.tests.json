@@ -2550,7 +2550,7 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 19 | 25.5 |",
+      "before": "| Linux ARM64 (musl) | 19.25 | 25.5 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
@@ -4581,6 +4581,20 @@
       "path": "crates/vapor/src/swap.rs",
       "before": "Ok(None) => {\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {",
       "after": "Ok(None) => {\n                            return Err(\"no replacement\".into());\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.pane-empty-queue": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "Ok(None) => {\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {\n                                now_secs: now_secs(),\n                                reason: \"all eligible harnesses exhausted\".to_string(),\n                            });\n                            queue.extend(next);",
+      "after": "Ok(None) => {\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {\n                                now_secs: now_secs(),\n                                reason: \"all eligible harnesses exhausted\".to_string(),\n                            });\n                            drop(next);",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.pane-empty-arm": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "Ok(None) => {",
+      "after": "Ok(None) if false => {",
       "expect": ["rotation.pane"],
       "expectBroken": ["rotation.pane"]
     },
@@ -7719,8 +7733,15 @@
     },
     "pool.path": {
       "path": "crates/vapor/src/client.rs",
-      "before": "home.join(\".config\").join(\"vapor\").join(\"pool.json\")",
-      "after": "home.join(\".config\").join(\"vapor\").join(\"other.json\")",
+      "before": ".map(|home| home.join(\".config/vapor/pool.json\"))",
+      "after": ".map(|home| home.join(\".config/vapor/other.json\"))",
+      "expect": ["pool.local"],
+      "expectBroken": ["pool.local"]
+    },
+    "pool.profile-open": {
+      "path": "crates/vapor/src/client.rs",
+      "before": ".then(|| LocalPoolStore::open(path))",
+      "after": ".then(|| Ok(LocalPoolStore::in_memory()))",
       "expect": ["pool.local"],
       "expectBroken": ["pool.local"]
     },
@@ -9211,7 +9232,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 19 | 25.5 |",
+      "before": "| Linux ARM64 (musl) | 19.25 | 25.5 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"

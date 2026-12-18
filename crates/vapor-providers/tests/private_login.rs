@@ -9,15 +9,14 @@ fn renewing_requires_a_private_folder_before_starting_the_provider() {
         std::env::temp_dir().join(format!("vapor-absent-login-{:016x}", rand::random::<u64>()));
     let result = CliLogin::start(missing.to_str().unwrap(), &missing, "fixture@example.test");
     let message = result.err().expect("the fixture executable does not exist");
-    match vapor_os::private_file::directory_permissions() {
-        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
-            assert!(
-                message.contains("could not create a private folder"),
-                "{message}"
-            );
-        }
-        Ok(_) => assert!(message.contains("could not start Claude Code"), "{message}"),
-        Err(error) => panic!("unexpected error checking directory support: {error}"),
+    if cfg!(unix) {
+        assert!(message.contains("could not start Claude Code"), "{message}");
+    } else {
+        // The helper is a shell script, so other systems refuse before creating a folder.
+        assert!(
+            message.contains("is not supported on this platform"),
+            "{message}"
+        );
     }
     assert!(!missing.exists());
 }

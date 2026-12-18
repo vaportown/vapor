@@ -5,17 +5,22 @@
 //!
 //! On Unix a private folder is created with mode 0700 and a private file with mode 0600.
 //! On Windows the app library inherits the user's local app data permissions.
-//! General owner-only creation returns [`io::ErrorKind::Unsupported`] there.
+//! Private files and directories on Windows use an explicit per-user ACL.
 
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 
 mod app_database;
+pub mod profile;
 pub use app_database::{app_test_parent, open_app_record, prepare_app_database};
 
 #[cfg(unix)]
 mod copy_tree;
+#[cfg(windows)]
+pub(crate) mod windows;
+#[cfg(windows)]
+pub use windows::hold_private_dir;
 
 /// The outcome of copying regular files without replacing anything.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -35,10 +40,17 @@ pub struct StagedTreeCopy {
 }
 
 impl StagedTreeCopy {
-    pub fn keep(mut self) -> TreeCopy {
+    pub fn keep(self) -> TreeCopy {
         #[cfg(unix)]
-        self.created.clear();
-        self.report
+        {
+            let mut kept = self;
+            kept.created.clear();
+            kept.report
+        }
+        #[cfg(not(unix))]
+        {
+            self.report
+        }
     }
 }
 
@@ -137,6 +149,20 @@ pub enum Create {
     Append,
 }
 
+/// Syncs a folder, so the names in it survive a power loss. Windows cannot
+/// sync a folder opened this way and records the rename in its own journal.
+pub fn sync_dir(dir: &std::path::Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
 /// Supply this mode when a caller chooses the directory name through a temporary-file builder.
 pub fn directory_permissions() -> io::Result<std::fs::Permissions> {
     #[cfg(unix)]
@@ -170,7 +196,11 @@ pub fn create_dir(path: &Path, recursive: bool) -> io::Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::create_dir(path, recursive)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, recursive);
         Err(crate::unsupported("creating a private folder"))
@@ -200,7 +230,11 @@ pub fn open(path: &Path, how: Create) -> io::Result<File> {
         };
         options.open(path)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::open(path, how)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, how);
         Err(crate::unsupported("creating a private file"))
@@ -216,7 +250,11 @@ pub fn owned_private_regular(file: &File) -> io::Result<bool> {
         // SAFETY: geteuid takes no arguments and only reads the caller's effective uid.
         Ok(m.is_file() && is_private(&m) == Some(true) && m.uid() == unsafe { libc::geteuid() })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::owned_private_regular(file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
         Ok(false)
@@ -235,7 +273,11 @@ pub fn open_regular(path: &Path) -> io::Result<File> {
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         open_regular_below(parent, Path::new(name))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::open_regular(path)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         if !std::fs::symlink_metadata(path)?.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -292,7 +334,11 @@ pub fn open_regular_below(root: &Path, relative: &Path) -> io::Result<File> {
             Err(io::Error::from(io::ErrorKind::InvalidInput))
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::open_regular_below(root, relative)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (root, relative);
         Err(crate::unsupported(
@@ -301,7 +347,7 @@ pub fn open_regular_below(root: &Path, relative: &Path) -> io::Result<File> {
     }
 }
 
-/// Opens (creating, owner-only) the lock file `path` and takes an exclusive `flock` on
+/// Opens (creating, owner-only) the lock file `path` and takes an exclusive lock on
 /// it, waiting for other holders. The lock is released when the returned file is dropped.
 pub fn lock(path: &Path) -> io::Result<File> {
     let file = open(path, Create::OpenOrCreate)?;
@@ -319,7 +365,12 @@ pub fn lock(path: &Path) -> io::Result<File> {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        file.lock()?;
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
         Err(crate::unsupported("locking a file"))

@@ -218,26 +218,72 @@ mod imp {
 #[cfg(not(unix))]
 mod imp {
     use super::TermSize;
-    use std::io;
+    use crate::autopilot::TermModes;
+    use std::io::{self, Write};
+    use vapor_os::console;
 
-    pub type RawFd = i32;
-    pub const STDIN_FD: RawFd = 0;
-    pub const STDOUT_FD: RawFd = 1;
+    pub const STDIN_FD: i32 = 0;
+    pub const STDOUT_FD: i32 = 1;
 
-    pub fn is_tty(_fd: RawFd) -> bool {
-        false
+    pub fn is_tty(fd: i32) -> bool {
+        console::is_tty(fd)
     }
-    pub fn size(_fd: RawFd) -> Option<TermSize> {
-        None
+    pub fn size(fd: i32) -> Option<TermSize> {
+        console::size(fd).map(|(rows, cols)| TermSize { rows, cols })
     }
-    pub fn enter_raw(_fd: RawFd) -> io::Result<()> {
-        Err(io::Error::other("raw mode is only supported on unix"))
+    pub fn enter_raw(fd: i32) -> io::Result<()> {
+        console::enter(fd)
     }
-    pub fn output() -> io::Result<io::Stdout> {
-        Ok(io::stdout())
+    pub fn restore() {
+        console::restore(STDIN_FD);
     }
-    pub fn restore() {}
-    pub fn restore_saved() {}
+    pub fn restore_saved() {
+        restore();
+        console::restore(STDOUT_FD);
+    }
+
+    pub struct Output {
+        stdout: console::TextOutput<io::Stdout>,
+        modes: Option<TermModes>,
+    }
+
+    pub fn output() -> io::Result<Output> {
+        let track = is_tty(STDOUT_FD);
+        if track {
+            console::enter(STDOUT_FD)?;
+        }
+        Ok(Output {
+            stdout: console::TextOutput::new(io::stdout(), track),
+            modes: track.then(TermModes::default),
+        })
+    }
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let n = self.stdout.write(bytes)?;
+            if let Some(modes) = &mut self.modes {
+                modes.feed(&bytes[..n]);
+            }
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.stdout.flush()
+        }
+    }
+
+    impl Drop for Output {
+        fn drop(&mut self) {
+            if let Some(modes) = self.modes.take() {
+                let _ = self.stdout.finish();
+                if modes.needs_reset() {
+                    let _ = self.stdout.write_all(&modes.reset_bytes());
+                }
+                let _ = self.stdout.flush();
+                console::restore(STDOUT_FD);
+            }
+        }
+    }
 }
 
 /// Restores the saved input flags and resets modes sent to the terminal.

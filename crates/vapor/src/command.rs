@@ -1402,7 +1402,7 @@ USAGE:
   vapor links status|on|off [--json-stdin]           Manage saving from replies or your writing
   vapor panel read [--json-stdin] | set --json-stdin   Read or arrange conversation tabs
   vapor panel context                                  Read this session's panel, project and title
-  vapor history auto-summaries (status|off|on --source claude|all --daily-fuel N --turn-fuel N)
+  vapor history auto-summaries (status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL])
   vapor history chapters --query-stdin    Read chapters for a local session
   vapor history turn --query-stdin        Open a local reply and its attachment list
   vapor history attachment --query-stdin  Read one attachment from a verified turn
@@ -2797,8 +2797,7 @@ async fn run_provider(
             resume.id
         ));
     }
-    let host_id = env::var_os("HOME")
-        .map(PathBuf::from)
+    let host_id = vapor_os::paths::local_client_home()
         .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
     // Older hosts used the ordinary wrapper for session-ID resumes. Claim
     // every validated resume with its original account and conversation.

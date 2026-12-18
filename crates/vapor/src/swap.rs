@@ -1330,6 +1330,13 @@ impl LivePty {
             .map_err(|e| format!("failed to open PTY pair: {e}"))?;
 
         let mut cmd = CommandBuilder::new(&spec.program);
+        // On Windows the builder replaces PATH, TEMP, and other variables with the
+        // registry's values. Put the wrapper's own values back, so a private
+        // profile's values apply and the program is found on its PATH. A name
+        // that only the registry sets still reaches the client.
+        for (key, value) in std::env::vars_os() {
+            cmd.env(key, value);
+        }
         let index_metadata = vapor_providers::trail::executable_path().is_ok();
         let collect = (index_metadata
             || mission_run_id.is_some()

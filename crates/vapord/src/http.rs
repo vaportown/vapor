@@ -242,6 +242,7 @@ fn scoped_router(
         protected = protected
             .merge(crate::events_v2::guarded_read(
                 crate::prompt_history::routes()
+                    .merge(crate::routing_preview::review_routes())
                     .merge(crate::state::rex_panes::routes())
                     .merge(crate::panel::routes())
                     .merge(crate::forum_quotes::routes(state.clone()))
@@ -410,13 +411,20 @@ pub(crate) enum Peer {
     Unknown,
 }
 
-// Where the API listener is a plain TCP listener, it learns only the client's address.
+// Where the API listener is a plain TCP listener, the accepted stream gives both
+// addresses. A caller is then attributed to the process that owns the client end.
 impl
     axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
     for Peer
 {
-    fn connect_info(_: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
-        Self::Unknown
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        match stream.io().local_addr() {
+            Ok(server) => Self::Tcp {
+                server,
+                client: *stream.remote_addr(),
+            },
+            Err(_) => Self::Unknown,
+        }
     }
 }
 
@@ -1621,6 +1629,8 @@ mod tests {
             "/v1/history/forget",
             "/v1/history/summary-grants",
             "/v1/history/auto-summaries",
+            "/v1/history/auto-summaries/selection",
+            "/v1/routing/review",
             "/v1/missions/commands",
             "/v1/missions/runs/a/checkpoint",
             "/v1/missions/runs/a/context",

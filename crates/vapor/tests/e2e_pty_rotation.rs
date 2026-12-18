@@ -2484,31 +2484,51 @@ printf x >> attempts"#,
         );
         // Echo at most the 38 columns after the prompt mark. A separate Enter
         // submits each draft. After the receipt, catch any unexpected fourth one.
-        let ready = dir.join("mock_claude_c.sh");
+        let ready = dir.join("mock_claude_c.pl");
         let hold = signal_fifo(&dir.join("hold.fifo"));
+        // Bring up the terminal and handle all three drafts in one process.
+        // Starting a shell, stty and a reader can outlast admission under load.
         let draft = samples::CLAUDE_IDLE.replace("❯ ", "❯ %.38s");
+        fs::write(dir.join("idle.frame"), samples::CLAUDE_IDLE).unwrap();
+        fs::write(dir.join("draft.frame"), draft).unwrap();
         write_executable_script(
             &ready,
-            &format!(
-                r#"#!/bin/sh
-{WATCHDOG}
-stty raw -echo min 0 time 30
-cat '{idle}'
-for i in 1 2 3; do
-    line=$(dd bs=65536 count=1 2>/dev/null)
-    [ -n "$line" ] || exit 3
-    if [ "$i" = 1 ]; then handoff=$line; fi
-    printf '{draft}' "$line"
-    {READ_ENTER}
-    printf '%s\n' "$line" >> received
-    cat '{idle}'
-done
-{KEYS_AFTER_HOLD}
-[ -z "$more" ] || exit 5
-printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
+            r#"#!/usr/bin/env perl
+use strict;
+use IO::Select;
+use POSIX qw(:termios_h);
+$| = 1;
+alarm 20;
+my $term = POSIX::Termios->new;
+$term->getattr(0) or exit 2;
+$term->setiflag(0);
+$term->setoflag(0);
+$term->setlflag(0);
+$term->setcc(VMIN, 0);
+$term->setcc(VTIME, 30);
+$term->setattr(0, TCSANOW) or exit 2;
+@ARGV = ("idle.frame", "draft.frame");
+my ($idle, $draft) = do { local $/; <> };
+open my $out, ">", "received" or exit 6;
+my $handoff;
+print $idle;
+for (1..3) {
+    sysread(STDIN, my $line, 65536) or exit 3;
+    exit 3 if $line =~ /\r/;
+    $handoff //= $line;
+    printf $draft, $line;
+    sysread(STDIN, my $key, 1) or exit 4;
+    exit 4 unless $key eq "\r";
+    print $out "$line\n" or exit 6;
+    print $idle;
+}
+close $out or exit 6;
+open my $receipt, "<", "hold.fifo" or exit 2;
+my $ack = <$receipt>;
+exit 2 unless defined($ack) && $ack eq "committed\n";
+exit 5 if IO::Select->new(\*STDIN)->can_read(0.04);
+print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
 "#,
-                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE)
-            ),
         );
 
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
@@ -6739,34 +6759,46 @@ perl -e '
                     ' || exit $?"#.into()
                 }
                 CodexStartup::GrowingEcho | CodexStartup::Reports => {
-                    let wrapped =
-                        format!("sed 's/Ask Codex to do anything/You are continuing/' '{painted}'");
-                    let whole = "printf '\\033[2J\\033[H  Local  ^x b cycle\\r\\n────────────────────\\r\\n› '\n\
-                         printf '%s' \"$handoff\" | perl -pe 's/(.{63})/$1\\r\\n  /g'\n\
-                         printf '\\r\\n────────────────────\\r\\n  GPT-6.3-Astra persistent · ~\\r\\n'\n\
-                         printf '  ← for agents   ∞ Persistent · ⚠ 3 warnings · f2 to view'";
-                    if startup == CodexStartup::GrowingEcho {
-                        format!(
-                            "{READ_HANDOFF}\n{wrapped}\n\
-                             stty raw -echo min 0 time 2\n\
-                             dd bs=1 count=1 of=early 2>/dev/null\n\
-                             test ! -s early || exit 9\n\
-                             stty raw -echo min 0 time 20\n{whole}\n{READ_ENTER}"
-                        )
-                    } else {
-                        let replies = frame_file(
-                            &dir,
-                            "replies",
-                            std::str::from_utf8(AFTER_PASTE_REPLIES).unwrap(),
-                        );
-                        format!(
-                            "[ \"$(dd bs=1 count=3 2>/dev/null)\" = \"$(printf '\\033[I')\" ] || exit 7\n\
-                             {READ_HANDOFF}\n{whole}\n\
-                             dd bs=1 count={} 2>/dev/null | cmp - '{replies}' || exit 8\n\
-                             {READ_ENTER}",
-                            AFTER_PASTE_REPLIES.len()
-                        )
-                    }
+                    // As in AfterPaste, start the reader before showing idle. If
+                    // the mock starts dd after the no-echo window, its first
+                    // read can include both the paste and a late Enter.
+                    let reports = u8::from(startup == CodexStartup::Reports);
+                    let replies = frame_file(
+                        &dir,
+                        "replies",
+                        std::str::from_utf8(AFTER_PASTE_REPLIES).unwrap(),
+                    );
+                    format!(
+                        r#"perl -0777 -MIO::Select -e '
+                            use strict;
+                            $| = 1;
+                            alarm 8;
+                            my ($ready, $short, $reports) = <>;
+                            $short =~ s/Ask Codex to do anything/You are continuing/ or exit 5;
+                            my $expect = sub {{
+                                my ($expected) = @_;
+                                while (length $expected) {{
+                                    my $n = sysread(STDIN, my $chunk, length $expected) or exit 7;
+                                    exit 8 unless substr($expected, 0, $n, "") eq $chunk;
+                                }}
+                            }};
+                            print $ready;
+                            $expect->("\033[I") if {reports};
+                            sysread(STDIN, my $line, 65536) or exit 3;
+                            exit 4 unless $line =~ /\AYou are continuing / && $line !~ /\r/;
+                            if (!{reports}) {{
+                                print $short;
+                                exit 9 if IO::Select->new(\*STDIN)->can_read(0.20);
+                            }}
+                            $line =~ s/(.{{63}})/$1\r\n  /g;
+                            print "\033[2J\033[H  Local  ^x b cycle\r\n────────────────────\r\n› $line\r\n";
+                            print "────────────────────\r\n  GPT-6.3-Astra persistent · ~\r\n";
+                            print "  ← for agents   ∞ Persistent · ⚠ 3 warnings · f2 to view";
+                            $expect->($reports) if {reports};
+                            sysread(STDIN, my $key, 65536) or exit 7;
+                            exit 8 unless $key eq "\r";
+                        ' '{idle}' '{painted}' '{replies}' || exit $?"#
+                    )
                 }
                 CodexStartup::Erased | CodexStartup::PasteCount => {
                     let draft = if startup == CodexStartup::PasteCount {
@@ -6785,7 +6817,10 @@ perl -e '
         } else {
             format!("{READ_HANDOFF}\n{READ_ENTER}")
         };
-        let input = if startup == CodexStartup::AfterPaste {
+        let input = if matches!(
+            startup,
+            CodexStartup::AfterPaste | CodexStartup::GrowingEcho | CodexStartup::Reports
+        ) {
             input
         } else {
             format!("cat '{idle}'\n{input}")
@@ -7281,12 +7316,34 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             }
             // Publish the new turn before the writer can be observed. An
             // append after it opens exercises the admission case above.
+            // Load the fixture before showing the refusal. Spawning cp, date
+            // or mv during this gap can move the new turn past the writer wait.
             RolloutLimit::ResumedWhileWaiting => format!(
-                "{publish}\ncat '{}'\nsleep 0.12\n{start_turn}\n\
-                 cp '{root}' resumed.jsonl\nprintf '%s\\n' \"$new_turn\" >> resumed.jsonl\n\
-                 mv resumed.jsonl '{root}'\nexec 3>>'{root}'\n{finish}",
-                frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
-                root = root_rollout.display()
+                r#"exec 3>&-
+exec perl -0777 -MTime::HiRes=time,sleep -MPOSIX=strftime -e '
+    use strict;
+    $| = 1;
+    alarm 8;
+    my $path = shift;
+    my $pending = $ARGV[0];
+    my ($rows, $refusal) = <>;
+    rename $pending, $path or exit 6;
+    print $refusal;
+    sleep 0.12;
+    my $t = time;
+    my $stamp = strftime("%Y-%m-%dT%H:%M:%S", gmtime($t)) . sprintf(".%03dZ", ($t-int($t))*1000);
+    open my $next, ">", "resumed.jsonl" or exit 6;
+    print $next $rows or exit 6;
+    printf $next qq({{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_started","turn_id":"new"}}}}\n), $stamp or exit 6;
+    close $next or exit 6;
+    rename "resumed.jsonl", $path or exit 6;
+    open my $writer, ">>", $path or exit 6;
+    sleep 0.6;
+    print "ORIGINAL_FINISHED\r\n";
+' '{root}' '{pending}' '{refusal}'"#,
+                root = root_rollout.display(),
+                pending = pending.display(),
+                refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
             ),
             RolloutLimit::Question | RolloutLimit::QueuedQuestion
             | RolloutLimit::RedrawDuringAdmission => format!(

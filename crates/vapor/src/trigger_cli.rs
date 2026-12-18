@@ -221,7 +221,7 @@ pub(crate) fn write_token(
 
 pub(crate) fn token(client: &VaporClient) -> Result<String, String> {
     let local = client.endpoint().is_some_and(|e| e.is_local());
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = vapor_os::paths::local_client_home();
     let session = crate::client::session_token_from_env_strict()?;
     write_token(
         local,
