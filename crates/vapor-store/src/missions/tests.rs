@@ -4,6 +4,7 @@
 use super::*;
 use std::sync::{Arc, Barrier};
 use vapor_proto::ForumQuestionAudience;
+mod edit;
 
 const HOST: &str = "test-host";
 

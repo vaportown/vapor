@@ -134,6 +134,18 @@ def check_person_mailbox(vapor, project, environment, host_id):
             capture_output=True, text=True, timeout=8,
         )
 
+    edit = ["mission", "edit"]
+    caps = cli([*edit, "--capabilities"])
+    caps.check_returncode()
+    assert json.loads(caps.stdout)["feature"] == "mission-edit-v1"
+    preview = {"id": "missing", "host": host_id, "revision": 1, "request_id": "1" * 32,
+               "action": "preview", "prompt": "Inspect the missing Mission."}
+    refused = cli([*edit, "--json-stdin"], preview, {"VAPOR_SESSION_ID": "wrapped-fixture"})
+    assert refused.returncode != 0 and not refused.stdout
+    stale = cli([*edit, "--json-stdin"], preview)
+    stale.check_returncode()
+    assert json.loads(stale.stdout)["kind"] == "stale"
+
     opened = cli(["ask", "Which sample?", "--choice", "First", "--choice", "Second", "--no-wait"])
     opened.check_returncode()
     record = json.loads(opened.stdout)

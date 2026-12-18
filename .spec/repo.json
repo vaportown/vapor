@@ -39,6 +39,7 @@
     "summary.media.render": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "mission.reader.target": [{"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"}],
     "mission.reader.latest": [{"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"}],
+    "mission.edit.chat": [{"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"}],
     "mission.reader.composer": [{"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"}],
     "list.create-target": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "start-session"},

@@ -54,7 +54,7 @@ pub struct CapacityQuote {
     pub charged_since: u64,
 }
 
-pub(super) fn charged_since(
+pub(crate) fn charged_since(
     db: &crate::sqlite_ffi::SqliteConn,
     host: &str,
     observed_at: u64,
@@ -65,7 +65,10 @@ pub(super) fn charged_since(
          WHERE d.host=?1 AND b.budget_id='turn.summarize' AND b.movement='charge' AND b.at>=?2",
         &[host.into(), observed_at.into()],
     )?;
-    Ok(rows[0].get_u64(0))
+    rows[0]
+        .get_u64(0)
+        .checked_add(crate::missions::edit::overhead(db, host, observed_at)?)
+        .ok_or_else(|| "Helper usage exceeds capacity".into())
 }
 
 pub(super) fn identity(

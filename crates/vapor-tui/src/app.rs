@@ -81,6 +81,7 @@ pub enum TuiAction {
     ReadOriginal(std::sync::Arc<vapor_proto::chapters::TurnQuery>),
     OpenPanelDocs,
     MissionChat(std::sync::Arc<mission_chat::Question>),
+    MissionEdit(std::sync::Arc<vapor_proto::missions::edit::Request>),
     ReadAttachment {
         request: std::sync::Arc<vapor_proto::chapters::AttachmentQuery>,
         save: bool,

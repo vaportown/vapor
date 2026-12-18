@@ -80,7 +80,7 @@ sys.exit(subprocess.run(args, input=payload, timeout=10).returncode)
     return stage
 
 
-def replay(directory, spare=False, digest=False, automatic=False, grouped_prompts=None, keep=False, limits=False):
+def replay(directory, spare=False, digest=False, automatic=False, grouped_prompts=None, keep=False, limits=False, edit=False):
     directory = directory.resolve()
     with tempfile.TemporaryDirectory(prefix="vm-") as temporary:
         home = Path(temporary).resolve()
@@ -123,6 +123,10 @@ elif "/usage" in args and (home/"fixture-reset").is_file():
     print(json.dumps({"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_ms":0,"modelUsage":{},
         "usage":{"input_tokens":0,"output_tokens":0},"result":"Current session: 32% used · resets "+reset.strftime("%I:%M%p").lower()+" (UTC)"}))
 elif "--max-budget-usd" in args:
+    if (home/"edit-case").is_file():
+        import runpy
+        runpy.run_path((home/"edit-case").read_text())["harness"](args, home)
+        sys.exit(0)
     assert args[args.index("--model")+1] == "claude-sonnet-4-6"
     assert "--no-session-persistence" in args and args[args.index("--max-turns")+1] == "1"
     material=json.loads(sys.stdin.read().splitlines()[-1])
@@ -242,6 +246,16 @@ else:
                     return request(sock, "GET", "/v1/missions/sample")
                 def history():
                     return request(sock, "GET", "/v1/missions/sample/passes")["passes"]
+                if edit:
+                    recover = runpy.run_path(str(Path(__file__).with_name("test-mission-edit.py")))["replay"](
+                        directory, home, env, sock, host, profile, seed_calibration, http["UnixHTTP"],
+                        brief, command, view, history)
+                    daemon.terminate()
+                    assert daemon.wait(timeout=10) == 0
+                    daemon = subprocess.Popen(daemon_args, env=env, stdout=log, stderr=log)
+                    eventually(sock.exists, "Mission host did not restart")
+                    recover()
+                    return
                 if keep:
                     check = Path(__file__).with_name("test-mission-keep.py").resolve()
                     (home/"keep-case").write_text(str(check))
@@ -507,7 +521,7 @@ def replay_spare(directory, home, env, sock, host, brief, profile):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path, nargs="?", default=Path("target/debug"))
-    parser.add_argument("--case", choices=("lifecycle", "spare", "digest", "automatic", "keep", "limits", "all"), default="all")
+    parser.add_argument("--case", choices=("lifecycle", "spare", "digest", "automatic", "keep", "limits", "edit", "all"), default="all")
     parser.add_argument("--grouped-prompts", type=int, choices=(33, 2048),
                         help="Exercise many prompts in one Codex turn with --case automatic. Requires Trail with grouped status support.")
     options = parser.parse_args()
@@ -523,5 +537,7 @@ if __name__ == "__main__":
         replay(options.directory, automatic=True, grouped_prompts=options.grouped_prompts)
     if options.case in ("keep", "all"):
         replay(options.directory, keep=True)
+    if options.case in ("edit", "all"):
+        replay(options.directory, edit=True)
     if options.case == "limits":
         replay(options.directory, keep=True, limits=True)
