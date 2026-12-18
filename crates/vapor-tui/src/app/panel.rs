@@ -8,6 +8,7 @@ mod citations;
 pub(crate) use citations::Citations;
 pub mod files;
 pub mod find;
+pub mod illustration;
 pub mod music;
 mod picker;
 pub mod reader;
@@ -40,6 +41,7 @@ use vapor_proto::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    ForumImage(Box<illustration::Query>),
     Files(files::Request),
     Reader(reader::Query),
     Read(Subject),
@@ -58,6 +60,7 @@ pub enum Request {
 }
 
 pub enum Answer {
+    ForumImage(illustration::Answer),
     Files(files::Answer),
     Reader(reader::Answer),
     Panel(Panel),
@@ -265,7 +268,8 @@ impl Shared {
         if matches!(
             self.pending.as_deref(),
             Some(
-                Request::Forum { .. }
+                Request::ForumImage(_)
+                    | Request::Forum { .. }
                     | Request::Search(_)
                     | Request::Post { .. }
                     | Request::Files(_)
@@ -277,7 +281,8 @@ impl Shared {
         if matches!(
             self.next,
             Some(
-                Request::Forum { .. }
+                Request::ForumImage(_)
+                    | Request::Forum { .. }
                     | Request::Search(_)
                     | Request::Post { .. }
                     | Request::Files(_)
@@ -598,6 +603,7 @@ impl TuiState {
         panel.pending = None;
         let owner = panel.owner.as_ref().unwrap();
         match (&**request, response) {
+            (Request::ForumImage(query), result) => self.finish_forum_image(query, result),
             (Request::Search(_) | Request::Post { .. }, result) => {
                 panel.forum.find.finish(request, result)
             }

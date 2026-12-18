@@ -58,6 +58,7 @@ pub(crate) struct ThreadView {
     pub(crate) has_panels: bool,
     has_markdown: bool,
     pub(crate) workflow_links: Vec<String>,
+    pub(crate) images: Arc<[vapor_app_core::markdown::ForumImage]>,
     pub(crate) source: bool,
     pub(crate) offset: Cell<usize>,
     last: Cell<usize>,
@@ -86,6 +87,7 @@ impl ThreadView {
         let mut remaining_panels = 32;
         let mut link_bytes = 256 * 1024;
         let mut workflow_links = Vec::new();
+        let mut images = Vec::new();
         for (index, post) in posts.iter().enumerate() {
             // A fragment can look like a complete card or Workflow link by accident.
             let partial =
@@ -134,7 +136,7 @@ impl ThreadView {
                 crate::forum_panel::clean(&post.body, true)
             };
             let reading = if !partial && within_budget && !post.body.contains("```vapor-view-v1") {
-                let doc = Document::forum(&post.body);
+                let doc = Document::forum(&post.body, &mut images);
                 doc.changes(&source).then_some(doc)
             } else {
                 None
@@ -151,6 +153,7 @@ impl ThreadView {
             parts: parts.into(),
             has_panels: remaining_panels < 32,
             workflow_links,
+            images: images.into(),
             source: false,
             offset: Cell::new(0),
             last: Cell::new(0),
@@ -379,6 +382,31 @@ mod tests {
             .collect();
         assert_eq!(rows, [body, "Middle", body]);
         assert!(!view.has_panels && view.has_reading());
+    }
+
+    // spec[verify forum.page.rich]
+    #[test]
+    fn image_choices_exclude_partial_posts_and_stop_after_eight_descriptions() {
+        const IMAGE: &str = r#"```vapor-image
+{"file":"f_g2qcmbzc248wrna0vt0x58xjnn","sha256":"cc4a48b076ba0975fefccf6f824c712201767eb6051fa38a7bf4f0b794ac0b93","mime":"image/png","bytes":69,"alt":"Marker"}
+```"#;
+        for (start, end) in [(true, false), (false, true), (true, true)] {
+            let view = ThreadView::new("Title", &[post(IMAGE)], start, end);
+            assert!(view.images.is_empty());
+        }
+        let posts: Vec<_> = (1..=9)
+            .map(|i| post(&IMAGE.replace("Marker", &format!("Marker {i}"))))
+            .collect();
+        let view = ThreadView::new("Title", &posts, false, false);
+        assert_eq!(view.images.len(), 8);
+        assert_eq!(view.images[7].alt, "Marker 8");
+        let ninth = view.parts.last().unwrap();
+        assert!(
+            ninth
+                .text(false, 100)
+                .contains("Description only · Marker 9")
+        );
+        assert!(ninth.text(true, 100).contains("vapor-image"));
     }
 
     #[test]

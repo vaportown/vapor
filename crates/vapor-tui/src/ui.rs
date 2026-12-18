@@ -235,13 +235,16 @@ pub(crate) fn kitty_overlay(state: &TuiState, area: Rect) -> Overlay {
     let mut out = Overlay::for_viewport(area);
     if state.graphics_mode != GraphicsMode::KittyGraphics
         || state.guide.is_some()
-        || state.reading_full_forum()
         || state.editor != InputMode::Normal
         || state.reviewing_mission()
         || state.workflows.is_some()
         || state.apps.is_some()
         || area.height < 6
     {
+        return out;
+    }
+    if state.reading_full_forum() {
+        state.forum_image_overlay(&mut out);
         return out;
     }
     if state.chapters.is_some() {

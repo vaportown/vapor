@@ -7,10 +7,47 @@ use super::{Answer, Control, Request, Shared, Step, ThreadPages, TuiState, clean
 use crossterm::event::{KeyCode as Key, KeyModifiers as Mods};
 use ratatui::{Frame, layout::Rect, style::Style, text::Line};
 use std::cell::Cell;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use vapor_proto::{
     search::{ForumMatches, ForumMode},
     surface,
 };
+
+// Leave room for a description even when a long title would fill the row.
+fn compact_result(title: &str, snippet: &str, width: usize) -> String {
+    fn fit(text: &str, limit: usize) -> String {
+        if text.width() <= limit {
+            return text.into();
+        }
+        let mut room = limit.saturating_sub(1);
+        let mut label = String::new();
+        for part in text.graphemes(true) {
+            let Some(left) = room.checked_sub(part.width()) else {
+                break;
+            };
+            label.push_str(part);
+            room = left;
+        }
+        label.push('…');
+        label
+    }
+    if width == 0 {
+        return String::new();
+    }
+    if snippet.is_empty() {
+        return fit(title, width);
+    }
+    if title.width() + snippet.width() + 2 <= width {
+        return format!("{title}  {snippet}");
+    }
+    if width < 12 {
+        return fit(title, width);
+    }
+    let title = fit(title, width / 2);
+    let remaining = width.saturating_sub(title.width() + 2);
+    format!("{title}  {}", fit(snippet, remaining))
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Query {
@@ -465,7 +502,7 @@ impl Finder {
             let title = clean(&hit.title, false);
             let snippet = clean(&hit.snippet, false);
             let label = if stride == 1 {
-                format!("{title} · {snippet}")
+                compact_result(&title, &snippet, usize::from(area.width))
             } else {
                 title
             };
@@ -490,4 +527,15 @@ impl Finder {
         }
         None
     }
+}
+
+#[test]
+fn compact_forum_title_and_caption_fit_without_cutting_a_character() {
+    for width in 0..=40 {
+        let row = compact_result("A long harbor walk", "Drawing · Camp to Cove", width);
+        assert!(row.width() <= width, "{width} {row}");
+    }
+    let row = compact_result("Cove 1", "東京 e\u{301} 👩\u{200d}🚀 harbor", 18);
+    assert!(row.contains("東京 e\u{301}") && row.ends_with('…'), "{row}");
+    assert_eq!(compact_result("Cove 1", "Map of the island", 10), "Cove 1");
 }

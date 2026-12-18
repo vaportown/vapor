@@ -1359,6 +1359,7 @@ mod tests {
         for (method, path) in [
             ("GET", "/v1/forum/posts/old"),
             ("POST", "/v1/forum/posts/old/dispatch"),
+            ("POST", "/v1/panel/forum"),
         ] {
             let req = axum::http::Request::builder()
                 .uri(path)

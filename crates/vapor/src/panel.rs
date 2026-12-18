@@ -6,6 +6,43 @@ mod pdf;
 use crate::client::VaporClient;
 use std::io::Read;
 
+/// Only the live session can publish. A lost response never changes the actor
+/// and is safe to retry with the same input and request ID.
+pub(crate) async fn post_forum() -> Result<i32, String> {
+    use vapor_proto::panel::Publication;
+
+    let session = std::env::var(crate::swap::SESSION_ID_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .ok_or("Publish from an enrolled session on this host.")?;
+    let mut body = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(Publication::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| "Cannot read Forum page")?;
+    if body.len() > Publication::MAX_BYTES {
+        return Err("Use at most 16 KiB of JSON for a Forum post.".into());
+    }
+    let input: Publication = serde_json::from_slice(&body).map_err(
+        |_| "Expected subject, project, request_id, body_md and either title or thread_id.",
+    )?;
+    if !input.valid() {
+        return Err("Check the session subject, project, title or thread, body and 32 lowercase hex request_id.".into());
+    }
+    let post = request("panel", "forum", body)
+        .await
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .and_then(|receipt| vapor_store::confirmed_forum_post(&input, &session, receipt))
+        .ok_or("Forum did not confirm this post. Check the session and retry unchanged with the same request_id.")?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&post).map_err(|_| "Invalid post")?
+    );
+    Ok(0)
+}
+
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     let in_session = std::env::var_os(crate::swap::SESSION_ID_ENV).is_some();
     let (action, body) = match args
@@ -94,6 +131,15 @@ pub(crate) async fn library(app: &str, args: &[String]) -> Result<i32, String> {
     send(app, action, input).await
 }
 async fn send(app: &str, action: &str, body: Vec<u8>) -> Result<i32, String> {
+    let answer = request(app, action, body).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&answer).map_err(|_| "Invalid response")?
+    );
+    Ok(0)
+}
+
+async fn request(app: &str, action: &str, body: Vec<u8>) -> Result<serde_json::Value, String> {
     let client = VaporClient::local_from_env()?;
     let endpoint = client
         .endpoint()
@@ -102,6 +148,9 @@ async fn send(app: &str, action: &str, body: Vec<u8>) -> Result<i32, String> {
     let session = std::env::var_os(crate::swap::SESSION_ID_ENV)
         .map(|id| id.into_string().map_err(|_| "Invalid session ID"))
         .transpose()?;
+    if (app, action) == ("panel", "forum") && session.as_deref().is_none_or(str::is_empty) {
+        return Err("This session must publish its own post.".into());
+    }
     if session.is_some()
         && (app == "notes"
             || (app == "links"
@@ -125,7 +174,7 @@ async fn send(app: &str, action: &str, body: Vec<u8>) -> Result<i32, String> {
             Some(crate::client::local_history_home("Conversation")?),
         )
     };
-    let answer = client
+    client
         .actor_request(
             "POST",
             &format!("/v1/{app}/{action}"),
@@ -139,10 +188,5 @@ async fn send(app: &str, action: &str, body: Vec<u8>) -> Result<i32, String> {
                 crate::trigger_cli::write_token(true, None, None, home.as_deref())
             },
         )
-        .await?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&answer).map_err(|_| "Invalid response")?
-    );
-    Ok(0)
+        .await
 }

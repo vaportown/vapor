@@ -84,6 +84,7 @@ enum Command {
         location_only: bool,
     },
     ForumStart(String),
+    ForumPost,
     /// `vapor guide`: the reference for an agent working in a Vapor session.
     Guide,
     Mission(Vec<String>),
@@ -258,9 +259,12 @@ where
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
         "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
         "forum" => {
-            let usage = "usage: vapor forum show post/<id> [--json | --location-json] or vapor forum start post/<id> --json-stdin";
+            let usage = "usage: vapor forum post --json-stdin, vapor forum show post/<id> [--json | --location-json] or vapor forum start post/<id> --json-stdin";
             let action = iter.next().ok_or(usage)?;
             let reference = iter.next().ok_or(usage)?;
+            if action == "post" && reference == "--json-stdin" && iter.next().is_none() {
+                return Ok(Command::ForumPost);
+            }
             let id = reference
                 .strip_prefix("post/")
                 .filter(|id| vapor_proto::valid_forum_post_id(id))
@@ -1390,6 +1394,7 @@ USAGE:
   vapor land [<number|url>] [--no-merge] [--wait]  Watch checks. Use --no-merge to skip merging, or --wait to wait.
   vapor msg send|reply --help             Ask a question or reply to another session on this host
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
+  vapor forum post --json-stdin           Publish in this session’s project. Reuse request_id on retry
   vapor forum show post/<id>              Read an attributed Forum post on its host
   vapor forum start post/<id> --json-stdin  Start a session in the confirmed Forum project
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
@@ -1621,6 +1626,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Msg(args) => crate::msg_cli::run(&args).await,
         Command::Prs(args) => crate::prs_cli::run(&args).await,
         Command::ApproveHook(args) => crate::approve_hook::run(&args).await,
+        Command::ForumPost => crate::panel::post_forum().await,
         Command::ForumStart(id) => {
             let result = crate::client::start_forum_session(&id).await?;
             println!(
@@ -4575,6 +4581,21 @@ mod tests {
         assert!(parse_args(vec_s(&["dispatch", "--unknown", "hi"])).is_err());
         assert!(parse_args(vec_s(&["tasks", "extra"])).is_err());
         assert!(parse_args(vec_s(&["doctor", "--unknown"])).is_err());
+    }
+
+    #[test]
+    fn forum_post_accepts_one_explicit_stdin_document() {
+        assert_eq!(
+            parse_args(vec_s(&["forum", "post", "--json-stdin"])).unwrap(),
+            Command::ForumPost
+        );
+        for args in [
+            vec!["forum", "post"],
+            vec!["forum", "post", "message"],
+            vec!["forum", "post", "--json-stdin", "--author", "Owner"],
+        ] {
+            assert!(parse_args(vec_s(&args)).is_err());
+        }
     }
 
     #[test]

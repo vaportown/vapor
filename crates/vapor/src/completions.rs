@@ -318,8 +318,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "forum",
-        description: "Read an attributed Forum post or start a session from it",
-        subcommands: &["show", "start"],
+        description: "Publish from this session, read a Forum post or start a session from it",
+        subcommands: &["post", "show", "start"],
         flags: &["--json", "--location-json", "--json-stdin", "-h", "--help"],
     },
     CommandSpec {

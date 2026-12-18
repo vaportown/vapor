@@ -7510,7 +7510,7 @@ fn forum_panel_at_minimum_height_keeps_the_selected_match_visible() {
             id: format!("post-{n}"),
             thread_id: format!("topic-{n}"),
             title: format!("Cove {n}"),
-            snippet: "Map".into(),
+            snippet: "Drawing · Camp to Cove".into(),
         })
         .collect();
     state.finish_panel(
@@ -7524,7 +7524,10 @@ fn forum_panel_at_minimum_height_keeps_the_selected_match_visible() {
         })),
     );
     let first = draw(&state, 30, "forum-short-first.svg");
-    assert!(first.contains("Cove 1") && first.contains("1/3"), "{first}");
+    assert!(
+        first.contains("Cove 1  Drawing · Camp to Cove") && first.contains("1/3"),
+        "{first}"
+    );
     state.handle_mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 6,

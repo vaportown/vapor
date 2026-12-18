@@ -19,7 +19,8 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vapor_app_core::markdown::{
-    MarkdownBlock, MarkdownCell, MarkdownKind, MarkdownRun, markdown_document, markdown_source,
+    ForumImage, MarkdownBlock, MarkdownCell, MarkdownKind, MarkdownRun, markdown_document,
+    markdown_source,
 };
 use vapor_proto::{missions::Mission, surface};
 
@@ -51,8 +52,31 @@ impl Document {
         Self::render_document(source, &markdown_document(source))
     }
 
-    pub(crate) fn forum(source: &str) -> Self {
+    // spec[impl forum.page.rich]
+    pub(crate) fn forum(source: &str, images: &mut Vec<ForumImage>) -> Self {
         let mut blocks = markdown_document(source);
+        for block in &mut blocks {
+            if let Some(image) = ForumImage::from_block(source, block) {
+                let label = if images.len() < 8 {
+                    images.push(image.clone());
+                    format!("Image {} · ", images.len())
+                } else {
+                    "Image · Description only · ".into()
+                };
+                block.kind = MarkdownKind::Paragraph;
+                block.runs = vec![
+                    MarkdownRun {
+                        text: label,
+                        strong: true,
+                        ..Default::default()
+                    },
+                    MarkdownRun {
+                        text: image.alt,
+                        ..Default::default()
+                    },
+                ];
+            }
+        }
         for run in blocks.iter_mut().flat_map(|block| &mut block.runs) {
             if run.destination
                 && !run.code
@@ -588,7 +612,7 @@ mod tests {
         let saved = "vapor://library/0123456789abcdef0123456789abcdef#page-2";
         let source =
             format!("[Map]({saved}) [More](https://example.org) [Other](vapor://library/missing)");
-        let doc = Document::forum(&source);
+        let doc = Document::forum(&source, &mut Vec::new());
         assert!(doc.text().contains("Map (Links · p2)"));
         assert!(doc.text().contains("https://example.org"));
         assert!(doc.text().contains("vapor://library/missing"));

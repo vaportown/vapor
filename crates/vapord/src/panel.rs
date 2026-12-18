@@ -25,6 +25,12 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/v1/panel/set", post(handle))
         .layer(DefaultBodyLimit::max(65536))
         .route(
+            "/v1/panel/forum",
+            post(handle).layer(DefaultBodyLimit::max(
+                vapor_proto::panel::Publication::MAX_BYTES,
+            )),
+        )
+        .route(
             "/v1/notes/save",
             post(handle).layer(DefaultBodyLimit::max(vapor_proto::panel::NOTE_SAVE_BYTES)),
         )
@@ -34,6 +40,60 @@ pub(crate) fn routes() -> Router<DaemonState> {
                 .route("/v1/links/{operation}", post(handle))
                 .layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
+}
+
+async fn publish(
+    state: DaemonState,
+    guard: Arc<Guard>,
+    headers: HeaderMap,
+    session: String,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    use vapor_proto::panel::{Publication, PublicationReceipt};
+
+    let input: Publication = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !input.valid() || input.subject.host_id != state.host_id().0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(title) = &input.title
+        && state.checked_name_text(title.clone()).await.ok().as_ref() != Some(title)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let receipt = crate::blocking::run(move || {
+        let writer = guard
+            .authenticated_writer(&headers)
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+        let Writer::Session { session: current } = writer else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        let task = state
+            .get_task(&input.subject.id)
+            .ok_or(StatusCode::FORBIDDEN)?;
+        if session != current
+            || state.task_id_for_session(&session).as_ref() != Some(&task.id)
+            || task.session_id.as_ref().is_none_or(|s| s.0 != session)
+            || task.project != input.project
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let db = state
+            .vapor_store()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let post = db
+            .session_forum_post(&task, &session, &input, DaemonState::now_secs())
+            .map_err(|_| StatusCode::CONFLICT)?;
+        Ok(PublicationReceipt {
+            subject: input.subject,
+            request_id: input.request_id,
+            provider: task.provider,
+            session_created_at_secs: task.created_at_secs,
+            post,
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response())
 }
 
 async fn handle(
@@ -46,6 +106,7 @@ async fn handle(
     let writer = guard.authenticated_writer(&headers).map_err(|e| e.0)?;
     // spec[impl field.agent.own-session-only]
     let context = uri.path() == "/v1/panel/context";
+    let publication = uri.path() == "/v1/panel/forum";
     if context
         && (!matches!(writer, Writer::Session { .. })
             || !headers.contains_key("vapor-acting-session")
@@ -73,6 +134,19 @@ async fn handle(
                 .is_some_and(|session| hint.as_bytes() == session.as_bytes()))
     {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if publication {
+        if !headers.contains_key("vapor-acting-session") {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        return publish(
+            state,
+            guard,
+            headers,
+            session.ok_or(StatusCode::FORBIDDEN)?,
+            body,
+        )
+        .await;
     }
     if !uri.path().starts_with("/v1/panel/") {
         return library::handle(&state, &guard, session, &headers, uri.path(), body).await;

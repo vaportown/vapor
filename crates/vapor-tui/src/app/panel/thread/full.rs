@@ -9,11 +9,14 @@ use super::{
 };
 use std::sync::Arc;
 
+mod image;
+
 #[derive(Clone, Debug)]
 pub(super) struct Full {
     reading: ThreadView,
     source: ThreadView,
     show_source: bool,
+    image: image::Image,
     height: Cell<usize>,
 }
 
@@ -34,7 +37,16 @@ impl TuiState {
             || !self.panel_shortcuts()
             || self.panel.collapsed
             || self.panel.active()?.app != App::Forum
-            || !self.can_suspend_panel()
+            || !self.panel_ready_for_reference()
+            || self.panel.picker.is_some()
+            || !matches!(
+                self.panel.pending.as_deref(),
+                None | Some(super::super::Request::Read(_) | super::super::Request::ForumImage(_))
+            )
+            || !matches!(
+                self.panel.next,
+                None | Some(super::super::Request::ForumImage(_))
+            )
         {
             return None;
         }
@@ -84,6 +96,7 @@ impl TuiState {
             reading: page.view.clone(),
             source,
             show_source: false,
+            image: image::Image::default(),
             height: Cell::new(0),
         }));
         self.frame.borrow_mut().clear();
@@ -94,6 +107,9 @@ impl TuiState {
     pub(crate) fn full_forum_key(&mut self, key: Key) {
         if key == Key::Char('q') {
             self.should_quit = true;
+            return;
+        }
+        if self.forum_image_key(key) {
             return;
         }
         // Only the chip painted for the current reading can open the
@@ -135,7 +151,7 @@ impl TuiState {
             return false;
         };
         let area = frame.area();
-        if area.is_empty() {
+        if area.is_empty() || full.draw_image(self, frame) {
             return true;
         }
         let mut row = Rect { height: 1, ..area };
@@ -180,7 +196,8 @@ impl TuiState {
         let body = if full.show_source {
             body
         } else {
-            self.draw_citations(frame, body)
+            let body = self.draw_citations(frame, body);
+            full.image_bar(self, frame, body)
         };
         full.height.set(body.height.into());
         let view = full.active();

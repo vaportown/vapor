@@ -113,6 +113,8 @@ Run `just vlint-walks native-apps inspect-pool` to check local app pins and quot
 
 Run `just vlint-walks browse-directory` to open Drafts at 30 columns, read a note, and use Escape twice to return to the selected folder at 128 columns. Check the PNG fallback, focus loss, withdrawn access and paging. A fresh read restores each parent by handle. The terminal labels previews limited to the first 64 KiB. These headless checks use synthetic content and need no installed host.
 
+Use `just vlint-walks read-forum` for an illustrated post. At 30 columns, press f for the full thread and F8 to select another image. Tab shows the source. Press i in the formatted view, check the file ID and digest, then press Enter to load that PNG. Try Esc during loading and r after losing access. Check that opening a saved citation with l and returning with b preserves the image choice. The replay uses synthetic local files and a headless terminal.
+
 Use `just vlint-walks find-session` for two identically titled Music takes. Check the take number and credits after Left and Right, then try a failed project export and a stale click. At 30 columns keep all four actions visible. The focused keys are Enter for playback, s for a project, w for audio and l for a player link saved to a new text file.
 
 Use `just vlint-walks find-session` for meeting notes. At 30 columns, check the F3 confirmation, hour timer and finish key. Lose the recorder, reopen it with a fresh confirmation and check that only confirmed words appear. Run `cargo test -p vapor-tui --lib --test session_journey -- meeting` for the bounded pipe and draft tests. Both use synthetic input on a headless runner without a microphone or model.

@@ -470,8 +470,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The 0.7.66 host replayed a 7,300-second synthetic transcript and an exact 1 MiB save. The private reader rejected a different host and session, recovered the note after removing only its synthetic session, and confirmed removal. A PTY using the terminal library, a test transport and a synthetic helper required visible confirmation, refused an older helper, dropped a preview on disconnect, required fresh consent to resume, and saved exactly the confirmed lines. The shared tab omitted the title and transcript. Replaying the same save returned one note. The session caller test denied every Notes route.",
-    "fingerprint": "426e49fe66a7151107ccc1ca46dffd9ce2da893d94958bed2d2cf50205355ac7"
+    "evidence": "Replayed the meeting controls with synthetic input and a private host. Checked confirmation, interruption, resume, a late line and repeated save. The 7,300-second fixture reopened by its own ID and refused another host. The wrapper could not read the list or library. The pinned tab and metadata list omitted the transcript, and removal cleared the note.",
+    "fingerprint": "cd96c084c2625aabb509e27065cc1d1160e19481ad17ec5e5eadb24ce0a3e01d"
   },
   "notification.permission": {
     "assessment": "supported",
@@ -481,9 +481,9 @@
   },
   "panel.tabs": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "On base 9a593e89, the panel command still handles read, context and set separately. Scoped consent input is confined to Links. The terminal journeys pinned Notes by ID, kept the reply attached to its original session, and tested stale panel edits. The host test rejected a pin for a session no longer present.",
-    "fingerprint": "3b8e063c2ef62971daea5aca48bae377836a59c6156c9e68724b4abe13be18e3"
+    "date": "2026-12-18",
+    "evidence": "The project wrapper published under its own session ID and retried without adding a duplicate. The separate pin kept the original tab order and rejected a stale revision. Verified stored pins across restart, unrelated-session refusal, identical update replay and rejection of URL targets. Agent access did not open private Notes or authorize a PNG preview.",
+    "fingerprint": "ed8b9ecf3d3bfec2bea5415b9b5fbca2b250568a71f6c9b091f4b3bb02fe0e6f"
   },
   "plugin.output": {
     "assessment": "supported",
