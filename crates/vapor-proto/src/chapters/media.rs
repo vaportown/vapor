@@ -165,22 +165,33 @@ impl AttachmentQuery {
             && !reply.base64.is_empty()
             && reply.base64.len() <= MAX_ATTACHMENT_BYTES.div_ceil(3) * 4
             && reply.base64.len().is_multiple_of(4)
-            && matches!(
-                (reply.kind.as_str(), reply.media_type.as_str()),
-                (
-                    "image",
-                    "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/avif"
-                ) | ("video", "video/mp4" | "video/webm" | "video/quicktime")
-                    | (
-                        "audio",
-                        "audio/wav" | "audio/mpeg" | "audio/ogg" | "audio/mp4"
-                    )
-                    | (
-                        "diagram",
-                        "text/vnd.mermaid" | "application/vnd.vapor.diagram+json" | "image/svg+xml"
-                    )
-                    | ("document", "application/pdf")
-            )
+            && reply.file_suffix().is_some()
+    }
+}
+
+impl AttachmentReport {
+    /// One allowlist for a reply's declared form and its local copy.
+    /// No value taken from an attachment label or path is a file name.
+    pub fn file_suffix(&self) -> Option<&'static str> {
+        Some(match (self.kind.as_str(), self.media_type.as_str()) {
+            ("image", "image/png") => ".png",
+            ("image", "image/jpeg") => ".jpg",
+            ("image", "image/webp") => ".webp",
+            ("image", "image/avif") => ".avif",
+            ("image", "image/gif") => ".gif",
+            ("video", "video/mp4") => ".mp4",
+            ("video", "video/webm") => ".webm",
+            ("video", "video/quicktime") => ".mov",
+            ("audio", "audio/mp4") => ".m4a",
+            ("audio", "audio/mpeg") => ".mp3",
+            ("audio", "audio/wav") => ".wav",
+            ("audio", "audio/ogg") => ".ogg",
+            ("document", "application/pdf") => ".pdf",
+            ("diagram", "text/vnd.mermaid") => ".mmd",
+            ("diagram", "application/vnd.vapor.diagram+json") => ".json",
+            ("diagram", "image/svg+xml") => ".svg",
+            _ => return None,
+        })
     }
 }
 
