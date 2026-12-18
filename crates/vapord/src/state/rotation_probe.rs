@@ -10,8 +10,10 @@ use vapor_core::ranking::{
 };
 use vapor_providers::onboarding::{is_retired_managed_codex, rechecking_seat};
 
-// Leave time in the wrapper's five-second request for selection and persistence.
+// Leave two seconds in the wrapper's five-second request for the selection
+// plugin (at most one second) and persistence, even on the longer path.
 const ROTATION_WAIT: Duration = Duration::from_secs(2);
+const SEAT_CHECK_GRACE: Duration = Duration::from_secs(1);
 
 pub(super) type Candidates = BTreeMap<AccountId, u64>;
 
@@ -124,8 +126,35 @@ impl DaemonState {
             })
             .await;
         };
-        // Failure to refresh leaves the normal lease decision in charge.
-        let _ = tokio::time::timeout(ROTATION_WAIT, refresh).await;
+        let deadline = tokio::time::Instant::now() + ROTATION_WAIT;
+        if tokio::time::timeout_at(deadline, refresh).await.is_err()
+            && req.provider == ProviderKind::Codex
+        {
+            // A fresh meter can restore capacity while the daemon is comparing
+            // the login with the limited seat. Join that pass without starting
+            // another one. Only the ledger can return the login to routing.
+            let _ = tokio::time::timeout_at(
+                deadline + SEAT_CHECK_GRACE,
+                self.wait_for_seat_comparison(req),
+            )
+            .await;
+        }
+    }
+
+    async fn wait_for_seat_comparison(&self, req: &AcquireLeaseRequest) {
+        let candidates = self.rotation_candidates(req).await;
+        let checking = {
+            let ledger = self.inner.ledger.read().await;
+            candidates.iter().any(|(id, rev)| {
+                ledger.account_revision(id) == Some(*rev)
+                    && ledger
+                        .get_account(id)
+                        .is_some_and(|row| rechecking_seat(&row.readiness))
+            })
+        };
+        if checking {
+            drop(self.inner.probe_lock.lock().await);
+        }
     }
 }
 
@@ -201,6 +230,89 @@ mod tests {
         }
     }
 
+    async fn restored_meter(state: &DaemonState, req: &AcquireLeaseRequest, id: &AccountId) {
+        let now = DaemonState::now_secs();
+        let mut ledger = state.ledger().write().await;
+        ledger
+            .note_account_limit(&req.exclude_accounts[0], now + 600, now)
+            .unwrap();
+        ledger.confirm_account_quota_reset(id).unwrap();
+        assert!(vapor_providers::onboarding::defer_early_recovery(
+            &mut ledger,
+            id,
+            Some(now + 600),
+            now
+        ));
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[tokio::test(start_paused = true)]
+    async fn a_recovered_login_can_finish_its_seat_check_before_the_switch() {
+        let (state, req, id) = fixture().await;
+        let probe = state.inner.probe_lock.lock().await;
+        let mut wait = std::pin::pin!(state.probe_before_cross_provider(&req));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::advance(Duration::from_millis(300)).await;
+        restored_meter(&state, &req, &id).await;
+        tokio::time::advance(Duration::from_millis(1800)).await;
+        assert!(
+            futures_util::poll!(&mut wait).is_pending(),
+            "the lease decision raced ahead of the seat comparison"
+        );
+        {
+            let mut ledger = state.ledger().try_write().unwrap();
+            assert_eq!(ledger.leases().count(), 1);
+            ledger
+                .observe_account_readiness(&id, AccountReadiness::Ready)
+                .unwrap();
+        }
+        drop(probe);
+        wait.await;
+        let next = state.acquire_lease(req.clone()).await.unwrap().unwrap();
+        assert_eq!(next.account_id, id);
+        assert_eq!(next.token, LeaseToken(2));
+        state.ledger().read().await.verify_invariants().unwrap();
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[tokio::test(start_paused = true)]
+    async fn only_an_eligible_seat_check_gets_extra_time_and_timeout_cannot_approve_it() {
+        for held in [false, true] {
+            let (state, req, id) = fixture().await;
+            let _busy = state.inner.probe_lock.lock().await;
+            let mut wait = std::pin::pin!(state.probe_before_cross_provider(&req));
+            assert!(futures_util::poll!(&mut wait).is_pending());
+            restored_meter(&state, &req, &id).await;
+            if held {
+                state
+                    .ledger()
+                    .write()
+                    .await
+                    .set_account_readiness(
+                        &id,
+                        vapor_core::ranking::hold_readiness(
+                            "manual".into(),
+                            Some(DaemonState::now_secs() + 600),
+                        ),
+                    )
+                    .unwrap();
+            }
+            tokio::time::advance(Duration::from_millis(2100)).await;
+            if !held {
+                assert!(futures_util::poll!(&mut wait).is_pending());
+                tokio::time::advance(Duration::from_millis(910)).await;
+            }
+            assert!(futures_util::poll!(&mut wait).is_ready());
+            let mut ledger = state.ledger().write().await;
+            let next = ledger
+                .acquire(&req, DaemonState::now_secs(), &state.inner.policy)
+                .unwrap();
+            assert_eq!(next.provider, ProviderKind::Claude);
+            assert_eq!(next.token, LeaseToken(2));
+            ledger.verify_invariants().unwrap();
+        }
+    }
+
     // spec[verify session.rotation.at-limit]
     #[tokio::test(start_paused = true)]
     async fn a_busy_probe_cannot_block_fallback_or_delay_a_remote_caller() {
@@ -211,6 +323,7 @@ mod tests {
             let next = state.acquire_from(req, local).await.unwrap().unwrap();
             assert_eq!(next.provider, ProviderKind::Claude);
             assert_eq!(start.elapsed() >= ROTATION_WAIT, local);
+            assert!(start.elapsed() < ROTATION_WAIT + SEAT_CHECK_GRACE);
             state.ledger().read().await.verify_invariants().unwrap();
         }
     }
