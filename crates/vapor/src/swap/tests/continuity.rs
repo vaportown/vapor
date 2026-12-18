@@ -225,12 +225,12 @@ fn only_an_advertised_approval_key_can_leave_the_editor_after_confirmed_work() {
             let view = ScreenView::read(&pty);
             let frame = pty.approval_frame(&view, start);
             assert!(matches!(frame, ApprovalFrame::SettlingProgress(_)));
-            turns.finish_approval(frame, &view, &router);
+            turns.finish_approval(frame, &view, &router, &pty, start);
             assert!(router.has_draft(), "the first redraw cannot release a key");
             router.forward(later);
             let frame = pty.approval_frame(&view, start + APPROVAL_REDRAW_SETTLE);
             assert!(matches!(frame, ApprovalFrame::Progress));
-            turns.finish_approval(frame, &view, &router);
+            turns.finish_approval(frame, &view, &router, &pty, start + APPROVAL_REDRAW_SETTLE);
             router
         };
     let wrapped = menu.replace(
@@ -265,6 +265,147 @@ fn only_an_advertised_approval_key_can_leave_the_editor_after_confirmed_work() {
     assert_eq!(router.enters(), 0);
     router.forward(b"/new\r");
     assert_eq!(router.conversation_resets(provider), 1);
+}
+
+// spec[verify approval-request.reread] spec[verify session.rotation.at-limit]
+#[test]
+fn a_refusal_can_replace_work_before_the_approval_reread() {
+    use vapor_vt::samples::{CODEX_RATE_WARNING, CODEX_USAGE_LIMIT};
+    let (provider, menu, work, _) = approval_screens()[1];
+    let draft = CODEX_USAGE_LIMIT.replace("Ask Codex to do anything", "y");
+    let replay = |progress: &str, refusal: &str, later: &[u8], queued: bool| {
+        let (mut pty, _reader, _written, _) = idle_handoff_client();
+        pty.provider = provider;
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let mut turns = LimitTurns::default();
+        let start = Instant::now();
+        pty.draw(menu.as_bytes());
+        let mut view = ScreenView::read(&pty);
+        assert!(matches!(
+            pty.approval_frame(&view, start),
+            ApprovalFrame::Visible(..)
+        ));
+        router.forward(b"y");
+        let mut now = start;
+        let chunks = [progress, refusal].into_iter().filter(|s| !s.is_empty());
+        if queued {
+            pty.reads
+                .fetch_add(chunks.clone().count() as u64, Ordering::Release);
+        }
+        for text in chunks {
+            now += APPROVAL_REDRAW_SETTLE / 2;
+            turns.observe_screen(router.selection(), &view, &pty, false);
+            if !queued {
+                pty.reads.fetch_add(1, Ordering::Release);
+            }
+            turns.absorb_output(&mut pty, text.as_bytes(), false);
+            view = ScreenView::read(&pty);
+            let frame = pty.approval_frame(&view, now);
+            turns.finish_approval(frame, &view, &router, &pty, now);
+            assert!(router.has_draft(), "a first read cannot release the key");
+        }
+        let early = now + APPROVAL_REDRAW_SETTLE / 2;
+        let frame = pty.approval_frame(&view, early);
+        turns.finish_approval(frame, &view, &router, &pty, early);
+        assert!(router.has_draft(), "a new notice must settle independently");
+        router.forward(later);
+        now += APPROVAL_REDRAW_SETTLE;
+        let frame = pty.approval_frame(&view, now);
+        turns.finish_approval(frame, &view, &router, &pty, now);
+        router.has_draft()
+    };
+    let check =
+        |progress: &str, refusal: &str, later: &[u8]| replay(progress, refusal, later, false);
+    assert!(!check(work, CODEX_USAGE_LIMIT, b""));
+    assert!(!check("", &format!("{work}{CODEX_USAGE_LIMIT}"), b""));
+    let changed = CODEX_USAGE_LIMIT.replace("3:13", "4:30");
+    assert!(!check(CODEX_USAGE_LIMIT, &changed, b""));
+    let (top, footer) = CODEX_USAGE_LIMIT.split_at(CODEX_USAGE_LIMIT.find("  GPT").unwrap());
+    assert!(!check(top, footer, b""));
+    assert!(check("", top, b""));
+    for remaining in ["Codex to do anything", "-Astra high"] {
+        let (first, last) = CODEX_USAGE_LIMIT.split_at(CODEX_USAGE_LIMIT.find(remaining).unwrap());
+        assert!(!check(first, last, b""), "split before {remaining}");
+    }
+    assert!(check(work, CODEX_USAGE_LIMIT, b"next draft"));
+    assert!(check(work, &draft, b""));
+    assert!(check(&draft, CODEX_USAGE_LIMIT, b""));
+    for repaint in [
+        "\x1b[3;1H\x1b[2K› Ask Codex to do anything",
+        "\x1b[3;3HAsk Codex to do anything",
+        "\x1b[3;3fAsk Codex to do anything",
+        "\x1b[3d\x1b[3GAsk Codex to do anything",
+    ] {
+        assert!(check(&draft, repaint, b""));
+        assert!(check("", &format!("{draft}{repaint}"), b""), "{repaint:?}");
+    }
+    let row = draft.split_once("\r\n\r\n  GPT").unwrap().0;
+    for repaint in [
+        "\x08Ask Codex to do anything",
+        "\r› Ask Codex to do anything",
+    ] {
+        let combined = format!("{row}{repaint}\r\n\r\n{footer}");
+        assert!(check("", &combined, b""), "{repaint:?}");
+    }
+    let busy = work.replace("Ask Codex to do anything", "y");
+    assert!(check(&busy, CODEX_USAGE_LIMIT, b""));
+    let hidden = format!("\x1b[?2026h{busy}");
+    assert!(!check(
+        &hidden,
+        &format!("{CODEX_USAGE_LIMIT}\x1b[?2026l"),
+        b""
+    ));
+    assert!(check(&hidden, &format!("{draft}\x1b[?2026l"), b""));
+    assert!(check(work, CODEX_RATE_WARNING, b""));
+    let picker =
+        CODEX_RATE_WARNING.replace("• Results available.", "■ You’ve hit your usage limit.");
+    assert!(check(&picker, CODEX_USAGE_LIMIT, b""));
+    assert!(!replay(work, CODEX_USAGE_LIMIT, b"", true));
+    assert!(!replay(menu, CODEX_USAGE_LIMIT, b"", true));
+    // A menu can be repainted one row at a time. The first choice
+    // looks like a dialog before enough has arrived to read the request.
+    for split in [
+        "1. Yes",
+        "Yes, proceed",
+        "  2. No,",
+        " (esc)",
+        "Press enter",
+    ] {
+        let (first, rest) = menu.split_at(menu.find(split).unwrap());
+        let completed = format!("{rest}{CODEX_USAGE_LIMIT}");
+        for queued in [true, false] {
+            assert!(!replay(first, &completed, b"", queued), "{split} {queued}");
+        }
+    }
+    let (first, rest) = menu.split_at(menu.find("  2. No,").unwrap());
+    let repaint = format!("{first}\x1b[2K{rest}");
+    assert!(!replay(&repaint, CODEX_USAGE_LIMIT, b"", true));
+    assert!(replay(first, CODEX_USAGE_LIMIT, b"", true));
+    for prior in [
+        first.replace("cargo test", "cargo clean"),
+        picker.clone(),
+        draft.clone(),
+    ] {
+        assert!(replay(
+            &prior,
+            &format!("{menu}{CODEX_USAGE_LIMIT}"),
+            b"",
+            true
+        ));
+    }
+    let changed_menu = menu.replace("cargo test", "cargo check");
+    let clipped = draft.split_once("  GPT").unwrap().0;
+    for conflict in [&picker, &draft, &busy, &changed_menu, clipped] {
+        let completed = format!("\x1b[?2026h{conflict}\x1b[?2026l");
+        for prior in [conflict, completed.as_str()] {
+            assert!(
+                replay(prior, CODEX_USAGE_LIMIT, b"", true),
+                "queued {prior:?}"
+            );
+            let combined = format!("{prior}{CODEX_USAGE_LIMIT}");
+            assert!(check("", &combined, b""), "combined {prior:?}");
+        }
+    }
 }
 
 // spec[verify session.rotation.at-limit]

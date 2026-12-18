@@ -14,7 +14,16 @@ pub(super) struct LimitTurns {
     submitted: u64,
     /// A shortcut delivered to the visible Codex menu. Retire its draft
     /// only when the client has confirmed an empty editor on a reread.
-    shortcut: Option<u64>,
+    shortcut: Option<Box<ApprovalShortcut>>,
+}
+
+struct ApprovalShortcut {
+    generation: u64,
+    menu: ApprovalRequest,
+    rows: Vec<String>,
+    repainting: bool,
+    /// Screen epoch and first sight of the empty editor under a refusal.
+    refusal: Option<(u64, Instant)>,
 }
 
 impl LimitTurns {
@@ -45,33 +54,105 @@ impl LimitTurns {
                     .ok()
                     .and_then(|keys| keys.lone_letter)
                 && before.current()
-                && codex_choice_key(&active.screen, menu, key)
             {
-                self.shortcut = Some(before.generation);
+                let rows = active.screen.visible_lines();
+                if codex_choice_key(&rows, menu, key) {
+                    self.shortcut = Some(Box::new(ApprovalShortcut {
+                        generation: before.generation,
+                        menu: menu.clone(),
+                        rows,
+                        repainting: false,
+                        refusal: None,
+                    }));
+                }
             }
         }
         self.observe(before, || view.accepts_request(active))
     }
 
+    // spec[impl session.rotation.at-limit]
+    /// A completed draft or picker can be erased in the same read, or a
+    /// second read can already be queued. Either can veto a shortcut. Only
+    /// finish_approval can confirm one after output catches up.
+    pub(super) fn absorb_output(
+        &mut self,
+        active: &mut LivePty,
+        chunk: &[u8],
+        answer_query: bool,
+    ) -> bool {
+        if self.shortcut.is_none() {
+            return active.absorb(chunk, answer_query);
+        }
+        let mut frames = 128;
+        let mut last = None;
+        let mut observe = |pty: &LivePty| {
+            let Some(shortcut) = &mut self.shortcut else {
+                return;
+            };
+            let screen = &pty.screen;
+            if !screen.frame_complete()
+                || !screen.drawn_since_resize()
+                || last == Some(screen.screen_epoch())
+            {
+                return;
+            }
+            last = Some(screen.screen_epoch());
+            if frames == 0 || shortcut.displaced(screen) {
+                self.shortcut = None;
+            } else {
+                frames -= 1;
+            }
+        };
+        // A cursor move, line erase, or backspace can overwrite the key
+        // without clearing the display.
+        let reported = active.absorb_before(chunk, answer_query, Boundary::Edit, &mut observe);
+        observe(active);
+        reported
+    }
+
+    // spec[impl approval-request.reread] spec[impl session.rotation.at-limit]
     pub(super) fn finish_approval(
         &mut self,
         frame: ApprovalFrame<'_>,
         view: &ScreenView,
         router: &InputRouter,
+        active: &LivePty,
+        now: Instant,
     ) {
-        match frame {
-            ApprovalFrame::OtherDialog => self.shortcut = None,
-            ApprovalFrame::Progress => {
-                if let Some(pressed) = self.shortcut.take()
-                    && (view.at_empty_working_composer || view.at_empty_prompt)
-                {
-                    let flushed = router.input_generation();
-                    if router.selection().generation == pressed {
-                        router.forget_draft_at(flushed);
-                    }
+        use vapor_vt::CodexEditor;
+        let Some(shortcut) = &mut self.shortcut else {
+            return;
+        };
+        if shortcut.repainting || matches!(frame, ApprovalFrame::Incomplete) {
+            return;
+        }
+        let refusal = view.dialog.is_none()
+            && view.classification == ScreenClassification::Codex(CodexState::UsageLimitRefusal);
+        let editor = vapor_vt::codex_editor(&active.screen.visible_lines());
+        let empty = match (frame, editor) {
+            // A refusal can replace work within the same PTY read. It
+            // displaces the review even when it confirms the person's key.
+            (ApprovalFrame::OtherDialog, Some(CodexEditor::Drawing)) if refusal => return,
+            (ApprovalFrame::OtherDialog, Some(CodexEditor::EmptyAtLimit)) if refusal => {
+                let epoch = active.screen.screen_epoch();
+                let Some((_, since)) = shortcut.refusal.filter(|(first, _)| *first == epoch) else {
+                    shortcut.refusal = Some((epoch, now));
+                    return;
+                };
+                if now.saturating_duration_since(since) < APPROVAL_REDRAW_SETTLE {
+                    return;
                 }
+                true
             }
-            _ => {}
+            (ApprovalFrame::OtherDialog, _) | (_, Some(CodexEditor::Draft)) => false,
+            (ApprovalFrame::Progress, _) => view.at_empty_working_composer || view.at_empty_prompt,
+            _ => return,
+        };
+        let pressed = shortcut.generation;
+        self.shortcut = None;
+        let flushed = router.input_generation();
+        if empty && router.selection().generation == pressed {
+            router.forget_draft_at(flushed);
         }
     }
 
@@ -102,10 +183,56 @@ impl LimitTurns {
     }
 }
 
+impl ApprovalShortcut {
+    fn displaced(&mut self, screen: &VtScreen) -> bool {
+        use vapor_vt::{CodexEditor, ProviderKind::Codex};
+        let lines = screen.visible_lines();
+        if lines == self.rows {
+            self.repainting = false;
+            return false;
+        }
+        match vapor_vt::codex_editor(&lines) {
+            Some(CodexEditor::Draft) => {}
+            Some(_) => return false,
+            None => {
+                if matches!(
+                    vapor_vt::classify_codex_lines(&lines),
+                    CodexState::UsageLimitRefusal | CodexState::RateLimitWarning
+                ) || vapor_vt::shows_draft_lines(Codex, &lines)
+                {
+                    return true;
+                }
+                if vapor_vt::client_dialog_lines(Codex, &lines).is_none() {
+                    return false;
+                }
+                if read_approval_request_lines(Codex, &lines, screen.cols()).as_ref()
+                    == Some(&self.menu)
+                {
+                    self.repainting = false;
+                    return false;
+                }
+            }
+        }
+        // A numbered choice can look like an editor or a different
+        // dialog halfway through a row. Hold the key until the same
+        // request returns. Any different draft or choice vetoes it.
+        if let Some(last) = lines.iter().rposition(|row| !row.is_empty())
+            && self
+                .rows
+                .get(last)
+                .is_some_and(|row| row.starts_with(&lines[last]))
+            && self.rows[..last] == lines[..last]
+        {
+            self.repainting = true;
+            return false;
+        }
+        true
+    }
+}
+
 /// A letter in the command, reason or scrollback cannot be a shortcut.
 /// Inspect only the numbered choices of a recognized Codex request.
-fn codex_choice_key(screen: &VtScreen, menu: &ApprovalRequest, key: u8) -> bool {
-    let lines = screen.visible_lines();
+fn codex_choice_key(lines: &[String], menu: &ApprovalRequest, key: u8) -> bool {
     let mut rows = lines
         .iter()
         .rev()
@@ -155,25 +282,48 @@ impl ScreenView {
     }
 }
 
-/// Called at an escape outside a synchronized update. The previous
-/// screen must be checked before an erase, reset or new synchronized
-/// update. A partial escape can still be any of these on the next read.
-pub(super) fn may_replace_frame(bytes: &[u8]) -> bool {
-    let Some(csi) = bytes.strip_prefix(b"\x1b[") else {
-        return bytes.len() == 1 || bytes.starts_with(b"\x1bc");
-    };
-    let Some(end) = csi.iter().take(64).position(|b| (0x40..=0x7e).contains(b)) else {
-        return true;
-    };
-    csi[end] == b'J'
-        || (csi[end] == b'h'
-            && csi.starts_with(b"?")
-            && csi[1..end].split(|&b| b == b';').any(|value| {
-                std::str::from_utf8(value)
-                    .ok()
-                    .and_then(|s| s.parse::<u16>().ok())
-                    == Some(2026)
-            }))
+#[derive(Clone, Copy)]
+pub(super) enum Boundary {
+    Frame,
+    Edit,
+}
+
+impl Boundary {
+    /// A partial escape can still clear the screen on the next read.
+    /// A shortcut also needs a check before an in-place edit. Advancing
+    /// to a blank line while drawing a menu does not replace the menu.
+    pub(super) fn reached(self, screen: &VtScreen, bytes: &[u8]) -> bool {
+        let editing = matches!(self, Self::Edit);
+        match bytes {
+            [0x1b, ..] => {}
+            [b'\r', b'\n', ..] => return false,
+            [8 | 9 | 13, ..] => return editing,
+            [10..=12, ..] => {
+                return editing
+                    && screen
+                        .grid()
+                        .get(screen.cursor().0 + 1)
+                        .is_none_or(|row| row.iter().any(|c| !c.is_whitespace()));
+            }
+            _ => return false,
+        }
+        let Some(csi) = bytes.strip_prefix(b"\x1b[") else {
+            return bytes.len() == 1 || bytes.starts_with(b"\x1bc");
+        };
+        let Some(end) = csi.iter().take(64).position(|b| (0x40..=0x7e).contains(b)) else {
+            return true;
+        };
+        csi[end] == b'J'
+            || (editing && matches!(csi[end], b'A'..=b'H' | b'K' | b'd' | b'f'))
+            || (csi[end] == b'h'
+                && csi.starts_with(b"?")
+                && csi[1..end].split(|&b| b == b';').any(|value| {
+                    std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        == Some(2026)
+                }))
+    }
 }
 
 #[derive(PartialEq, Eq)]

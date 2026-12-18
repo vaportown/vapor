@@ -602,8 +602,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Ran the Antigravity failure parser, terminal readers, byte chunk tests, and quota PTY cases. The signed 0.7.67 wrapper accepted the clock but missed a dated Google AI Pro refusal in private 62- and 147-column terminals. The revision accepted both only with a reset and error ID above an empty editor. Quoted text, a log alone, an edited prompt, attached media, and an inconsistent picker date did not trigger a transfer. Both provider orders kept one session ID and sent one continuation per switch.",
-    "fingerprint": "1a7067d5feceda144d0d0b880d6cd22c2cf734c111f372f660ec9e6d5680da4e"
+    "evidence": "On 93d1f4fe with the approval fix, 26 Antigravity PTY cases passed. Clock and date notices switched. A quote, log alone, open paste, and draft did not. Signed 0.7.67 missed an immediate Codex refusal after a shortcut. At 62 and 147 columns, the revised CLI delivered once to Claude in 24 cases and held all 52 controls, including overwritten drafts, changed commands, and unfinished redraws. A local check of each byte split on six screens matched all 2624 expected outcomes.",
+    "fingerprint": "229b11938048fc5bf84b7927113d93363228de926097ab710bb2d3628b91a986"
   },
   "routing.threshold": {
     "assessment": "supported",

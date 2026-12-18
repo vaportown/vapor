@@ -4585,12 +4585,51 @@
       "expect": ["rotation.pane"],
       "expectBroken": []
     },
+    "rotation.signals-approval-overwrite": {
+      "path": "crates/vapor/src/swap/limit_input.rs",
+      "before": "[8 | 9 | 13, ..] => return editing,",
+      "after": "[8 | 9 | 13, ..] => return false,",
+      "expect": ["rotation.signals"],
+      "expectBroken": []
+    },
+    "rotation.signals-approval-overwrite-control": {
+      "path": "crates/vapor/src/swap/limit_input.rs",
+      "before": "enum HandoffPaint {",
+      "after": "enum HandoffPixels {",
+      "expect": []
+    },
+    "rotation.signals-approval-redraws": {
+      "path": "crates/vapor/src/swap/limit_input.rs",
+      "before": "if frames == 0 || shortcut.displaced(screen) {",
+      "after": "if frames == 0 {",
+      "expect": ["rotation.signals"],
+      "expectBroken": []
+    },
+    "rotation.signals-approval-redraws-control": {
+      "path": "crates/vapor/src/swap/limit_input.rs",
+      "before": "Screen epoch and first sight of the empty editor under a refusal.",
+      "after": "First observation and screen epoch of an empty editor at a refusal.",
+      "expect": []
+    },
     "rotation.signals-approval-shortcut": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "limit_turns.finish_approval(frame, &view, &router);",
+      "before": "limit_turns.finish_approval(frame, &view, &router, &active, now);",
       "after": "let _ = frame;",
       "expect": ["rotation.signals"],
       "expectBroken": ["rotation.signals"]
+    },
+    "rotation.signals-refusal-editor": {
+      "path": "crates/vapor-vt/src/codex_screen.rs",
+      "before": "} else if !input.empty {",
+      "after": "} else if input.empty {",
+      "expect": ["rotation.signals"],
+      "expectBroken": []
+    },
+    "rotation.signals-refusal-editor-control": {
+      "path": "crates/vapor-vt/src/codex_screen.rs",
+      "before": "Read the editor independently of the turn status.",
+      "after": "Read the editor separately from the turn status.",
+      "expect": []
     },
     "rotation.signals-approval-control": {
       "path": "crates/vapor/src/swap.rs",
