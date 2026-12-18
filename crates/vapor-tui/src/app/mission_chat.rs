@@ -4,6 +4,7 @@
 //! A Mission question opens a scoped conversation, never a wake or pass.
 //! Keep a draft pinned to the reviewed host, Mission ID and revision.
 
+mod edit;
 use super::{SessionSource, TuiAction, TuiState, unique_session};
 use crate::{compose::ComposerEdit, pointer::WidgetId, ui::shortcut_rows_with_targets};
 use crossterm::event::{KeyCode as Key, KeyModifiers as Mods};
@@ -66,6 +67,7 @@ struct Discussion {
 #[derive(Default, Clone)]
 pub(crate) struct Chat {
     focused: bool,
+    edit: Option<Box<edit::Flow>>,
     question: Option<Question>,
     conversation: Option<Discussion>,
     pending: Option<Arc<Question>>,
@@ -93,6 +95,9 @@ impl Chat {
     fn observe(&mut self, tasks: &[TaskRecord], allowed: bool) {
         // A delayed dispatch may already have launched. Retire its request
         // identity on access loss and never retry the same text implicitly.
+        if !allowed {
+            self.edit = None;
+        }
         if !allowed && let Some(request) = self.pending.take() {
             self.blocked = Some(request.prompt.clone());
         }
@@ -218,6 +223,10 @@ impl TuiState {
     }
 
     pub(super) fn scroll_chat(&self, key: Key) {
+        if let Some(flow) = &self.chat.edit {
+            flow.scroll(key);
+            return;
+        }
         if let Some(question) = &self.chat.question {
             self.chat.editor.wheel(&question.prompt, key);
         }
@@ -240,6 +249,7 @@ impl TuiState {
             let index = self.other_chats.iter().position(|chat| chat.belongs_to(m));
             let mut previous = std::mem::take(&mut self.chat);
             previous.focused = false;
+            previous.edit = None;
             if let Some(i) = index {
                 self.chat = self.other_chats.swap_remove(i);
             }
@@ -249,6 +259,7 @@ impl TuiState {
         }
         if let Some(draft) = &mut self.chat.question {
             if draft.revision != question.revision {
+                self.chat.edit = None;
                 self.chat.conversation = None;
             }
             draft.revision = question.revision;
@@ -265,6 +276,7 @@ impl TuiState {
     pub(super) fn paste_chat(&mut self, text: &str) {
         let chat = &mut self.chat;
         if chat.pending.is_none()
+            && chat.edit.is_none()
             && let Some(question) = &mut chat.question
         {
             chat.notice = None;
@@ -273,6 +285,9 @@ impl TuiState {
     }
 
     pub(super) fn chat_key(&mut self, key: Key, mods: Mods) -> Option<TuiAction> {
+        if self.chat.edit.is_some() || key == Key::Char('e') && mods == Mods::CONTROL {
+            return self.edit_key(key, mods);
+        }
         if key == Key::Esc {
             self.chat.focused = false;
             return None;
@@ -412,10 +427,10 @@ impl TuiState {
             notice
         } else if m.status == MissionStatus::Ended {
             "Enter ask · ended, read only"
-        } else if area.width < 34 {
+        } else if area.width < 37 || !self.can_offer_mission_edit() {
             "Enter chat · Esc keep"
         } else {
-            "Enter open Mission chat · Esc keep"
+            "Ctrl+E edit · Enter chat · Esc keep"
         };
         let input = question.filter(|_| focused).map(|q| {
             (

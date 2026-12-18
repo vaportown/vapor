@@ -13,9 +13,11 @@ use vapor_providers::onboarding::{is_retired_managed_codex, rechecking_seat};
 // Leave time in the wrapper's five-second request for selection and persistence.
 const ROTATION_WAIT: Duration = Duration::from_secs(2);
 
+pub(super) type Candidates = BTreeMap<AccountId, u64>;
+
 impl DaemonState {
     // spec[impl session.rotation.at-limit]
-    async fn rotation_candidates(&self, req: &AcquireLeaseRequest) -> BTreeSet<AccountId> {
+    async fn rotation_candidates(&self, req: &AcquireLeaseRequest) -> Candidates {
         let now = Self::now_secs();
         let mut preview = {
             let ledger = self.inner.ledger.read().await;
@@ -27,7 +29,7 @@ impl DaemonState {
                     && req.exclude_accounts.contains(&lease.account_id)
                     && self.local_leases().includes(lease)
             }) {
-                return BTreeSet::new();
+                return Candidates::new();
             }
             ledger.clone()
         };
@@ -38,7 +40,7 @@ impl DaemonState {
             .acquire(req, now, policy)
             .is_none_or(|next| next.provider == req.provider)
         {
-            return BTreeSet::new();
+            return Candidates::new();
         }
         preview
             .accounts()
@@ -73,7 +75,7 @@ impl DaemonState {
                     || (req.allow_model_fallback && policy.allow_model_fallback)
                     || can_use_frontier(&candidate, policy))
             })
-            .map(|row| row.id.clone())
+            .filter_map(|row| Some((row.id.clone(), preview.account_revision(&row.id)?)))
             .collect()
     }
 
@@ -93,12 +95,12 @@ impl DaemonState {
                     let Some(covered) = guard.as_ref() else {
                         return;
                     };
-                    if ids.is_subset(covered) {
+                    if ids.iter().all(|(id, rev)| covered.get(id) == Some(rev)) {
                         return;
                     }
                     // Selection or enrollment may have changed while we waited.
                     ids = self.rotation_candidates(req).await;
-                    ids.retain(|id| !covered.contains(id));
+                    ids.retain(|id, rev| covered.get(id) != Some(rev));
                     if ids.is_empty() {
                         return;
                     }
@@ -182,7 +184,7 @@ mod tests {
             let (state, request, peer) = fixture().await;
             let mut probe = state.inner.probe_lock.lock().await;
             if scoped {
-                *probe = Some(BTreeSet::from([peer.clone()]));
+                *probe = Some(state.rotation_candidates(&request).await);
             }
             let mut acquire = std::pin::pin!(state.acquire_lease(request));
             assert!(futures_util::poll!(&mut acquire).is_pending());
@@ -217,7 +219,11 @@ mod tests {
     async fn only_a_routable_local_alternative_can_delay_a_switch() {
         let (state, req, id) = fixture().await;
         assert_eq!(
-            state.rotation_candidates(&req).await,
+            state
+                .rotation_candidates(&req)
+                .await
+                .into_keys()
+                .collect::<BTreeSet<_>>(),
             BTreeSet::from([id.clone()])
         );
         let mut other_session = req.clone();
@@ -282,8 +288,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replacement_profile_does_not_inherit_a_pending_probe() {
+        let (state, req, id) = fixture().await;
+        let home = tempfile::tempdir().unwrap();
+        let mock = home.path().join("mock-codex");
+        vapor_test_support::write_executable(
+            &mock,
+            "#!/bin/sh\n: > \"$CODEX_HOME/probed\"\nexit 1\n",
+            0o700,
+        );
+        let bin = mock.to_str().unwrap();
+        let _guard = state.inner.probe_lock.lock().await;
+        let selected = state.rotation_candidates(&req).await;
+        assert!(!selected.is_empty());
+        let mut replacement = state.account(&id).await.unwrap();
+        replacement.config_dir = Some(home.path().to_str().unwrap().to_owned());
+        state.ledger().write().await.upsert_account(replacement);
+        state
+            .probe_locked(home.path(), bin, bin, bin, Some(&selected))
+            .await
+            .unwrap();
+        assert!(!home.path().join("probed").exists());
+
+        let current = state.rotation_candidates(&req).await;
+        state
+            .probe_locked(home.path(), bin, bin, bin, Some(&current))
+            .await
+            .unwrap();
+        assert!(home.path().join("probed").exists());
+    }
+
+    #[tokio::test]
     async fn failed_native_probe_cannot_route_using_a_cached_refill() {
-        let (state, _, id) = fixture().await;
+        let (state, req, id) = fixture().await;
         let home = tempfile::tempdir().unwrap();
         let config = home.path().join(".config/vapor");
         std::fs::create_dir_all(&config).unwrap();
@@ -310,7 +347,7 @@ mod tests {
                 bin,
                 bin,
                 bin,
-                Some(&BTreeSet::from([id.clone()])),
+                Some(&state.rotation_candidates(&req).await),
             )
             .await
             .unwrap();

@@ -14,6 +14,8 @@ mod generated_summary;
 mod kept_mission;
 #[path = "documents/keyboard.rs"]
 mod keyboard;
+#[path = "documents/mission_edit.rs"]
+mod mission_edit;
 #[path = "documents/mission_overview.rs"]
 mod mission_overview;
 #[path = "documents/mission_sessions.rs"]

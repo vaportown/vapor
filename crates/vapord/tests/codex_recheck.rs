@@ -24,6 +24,7 @@ fn probe_recovers_upgraded_codex_harness_with_external_peer_and_retries_stuck_re
         let home = tempdir.path().to_path_buf();
         for rel in [
             ".codex",
+            ".config/vapor/profiles/claude/other",
             ".config/vapor/profiles/codex/codex-5",
             ".config/vapor/profiles/codex/codex-5-2",
             ".local/state/custom/codex-ext/home",
@@ -59,6 +60,15 @@ done
 "#,
             0o700,
         );
+        let claude = home.join("mock-claude");
+        vapor_test_support::write_executable(
+            &claude,
+            r#"#!/bin/sh
+: > "$HOME/claude-status-read"
+echo '{"loggedIn":false}'
+"#,
+            0o700,
+        );
         let result = Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -71,7 +81,7 @@ done
             .env(CHILD, &home)
             .env("VAPOR_CODEX_BIN", bin)
             .env("VAPOR_AGY_BIN", "/nonexistent/agy")
-            .env("VAPOR_CLAUDE_BIN", "/nonexistent/claude")
+            .env("VAPOR_CLAUDE_BIN", claude)
             .status()
             .unwrap();
         drop(tempdir);
@@ -240,11 +250,20 @@ done
         )
         .unwrap()
         .with_home_dir(home.clone());
-        let mut other = make_row("claude:other", &home, AccountReadiness::Ready, 0, now);
+        let other_dir = home.join(".config/vapor/profiles/claude/other");
+        let mut other = make_row(
+            "claude:other",
+            &other_dir,
+            AccountReadiness::Ready,
+            10,
+            now + 600,
+        );
         other.provider = ProviderKind::Claude;
-        other.config_dir = None;
-        other.usage = None;
-        rotating.ledger().write().await.upsert_account(other);
+        rotating
+            .ledger()
+            .write()
+            .await
+            .upsert_account(other.clone());
         let mut request = AcquireLeaseRequest {
             session_id: SessionId("rotating".into()),
             host_id: HostId("local".into()),
@@ -272,6 +291,12 @@ done
         request.exclude_accounts.push(source.account_id);
         let next = rotating.acquire_lease(request).await.unwrap().unwrap();
         assert_eq!(next.account_id.0, "codex:codex-5-2");
+        assert!(!home.join("claude-status-read").exists());
+        let pool = rotating.ledger().read().await;
+        let retained = pool.get_account(&other.id).unwrap();
+        assert_eq!(retained.readiness, other.readiness);
+        assert_eq!(retained.usage, other.usage);
+        drop(pool);
         assert!(codex_5_2_dir.join("reads").exists());
         assert!(!codex_5_2_dir.join("claimed").exists());
         assert_eq!(rotating.snapshot().await.leases.len(), 2);
@@ -287,6 +312,7 @@ done
         .with_home_dir(home.clone());
 
         let snap = state.probe_local_usage_with_home(&home).await.unwrap();
+        assert!(home.join("claude-status-read").exists());
         let upgraded = snap
             .accounts
             .iter()

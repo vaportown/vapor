@@ -638,7 +638,7 @@ struct DaemonStateInner {
     plugins: Arc<PluginRegistry>,
     /// A waiter can reuse the pass that held this lock. None covers
     /// the whole pool, Some covers only the named rotation candidates.
-    probe_lock: Arc<Mutex<Option<BTreeSet<AccountId>>>>,
+    probe_lock: Arc<Mutex<Option<rotation_probe::Candidates>>>,
     policy: RoutingPolicy,
     persist_lock: Arc<Mutex<()>>,
     runtime: Arc<RuntimeNotes>,
@@ -4655,7 +4655,7 @@ impl DaemonState {
             let ledger = self.inner.ledger.read().await;
             vapor_providers::onboarding::EnrollmentScan::for_host(&ledger, self.host_id().clone())
         };
-        let discovered = crate::blocking::run(move || scan.discover(&home))
+        let discovered = crate::blocking::run(move || scan.discover_for(&home, scope))
             .await
             .map_err(io::Error::other)?;
         let applied = {
@@ -5124,7 +5124,7 @@ impl DaemonState {
         agy_bin: &str,
         claude_bin: &str,
         codex_bin: &str,
-        rotation: Option<&BTreeSet<AccountId>>,
+        rotation: Option<&rotation_probe::Candidates>,
     ) -> io::Result<PoolSnapshot> {
         self.expire_limits().await?;
         let now = Self::now_secs();
@@ -5132,6 +5132,16 @@ impl DaemonState {
             let ledger = self.inner.ledger.read().await;
             (ledger.snapshot(now).accounts, ledger.account_revisions())
         };
+        // A held or replaced profile must not inherit a native command
+        // selected before we acquired the lock or spawned the pass.
+        let eligible = rotation.map(|selected| {
+            selected
+                .iter()
+                .filter(|(id, revision)| revisions.get(*id) == Some(*revision))
+                .map(|(id, _)| id.clone())
+                .collect::<BTreeSet<_>>()
+        });
+        let rotation = eligible.as_ref();
 
         // Profile probes run on this machine. Remote pins cannot identify a local login.
         let accounts: Vec<_> = accounts
@@ -5300,11 +5310,13 @@ impl DaemonState {
         }
 
         if needs_seat_comparison {
-            self.reconcile_local_accounts(
-                home_dir,
-                vapor_providers::onboarding::Reconcile::Enrolled,
-            )
-            .await?;
+            use vapor_providers::onboarding::Reconcile;
+            let scope = if rotation.is_some() {
+                Reconcile::CodexSeats
+            } else {
+                Reconcile::Enrolled
+            };
+            self.reconcile_local_accounts(home_dir, scope).await?;
         }
         // Only a full pass may replace other profiles' Trail bindings,
         // claim reset credits, or schedule login renewal.

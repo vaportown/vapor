@@ -1617,7 +1617,7 @@
     },
     "rotation.signals": {
       "maxAgeDays": 365,
-      "statement": "Claude Code, Codex, and Antigravity can trigger an in-place switch. Antigravity needs the individual quota notice, reset time, and error ID above an empty editor. A quota error in an Antigravity log alone cannot trigger a switch.",
+      "statement": "Claude Code, Codex, and Antigravity can trigger an in-place switch. Antigravity needs the individual or Google AI Pro quota notice, reset time, and error ID above an empty editor. A quota error in an Antigravity log alone cannot trigger a switch.",
       "sources": [
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn named_claude_path(&self) -> Option<PathBuf> {", "end": ".then(|| (id.to_owned(), record[\"status\"] == \"idle\"))"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn fresh_limit(&self, failure: TurnFailure, len: u64) -> Option<TurnFailure> {", "end": "/// At both decision points, re-read the exact held file. An asynchronous"}},
@@ -1632,7 +1632,7 @@
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {", "end": "/// A session that found no harness to take over at its limit, waiting to walk the pool"}},
         {"path": "crates/vapor/src/swap/limit.rs", "range": {"start": "/// Remember when the refusal or picker first appeared across writer", "end": "/// What a session remembers about the limit on its screen until a new turn begins. A"}},
         {"path": "crates/vapor-vt/src/antigravity_screen.rs", "range": {"start": "fn quota_refusal(before: &[String]) -> bool {", "end": "pub(crate) struct ComposerRows<'a> {"}},
-        {"path": "crates/vapor-vt/src/antigravity_screen.rs", "range": {"start": "let is_empty = (input.len() == 1 && line.is_empty()) || placeholder;", "end": "pub(crate) fn composer(lines: &[String]) -> Option<Composer> {"}},
+        {"path": "crates/vapor-vt/src/antigravity_screen.rs", "range": {"start": "let is_empty = (input.len() == 1 && line.is_empty()) || placeholder;", "end": ".or_else(|| pro_picker(lines).then_some(Composer::UsageLimit))"}},
         {"path": "crates/vapor-vt/src/classify.rs", "line": "Some(antigravity_screen::Composer::UsageLimit) => AntigravityState::UsageLimitRefusal,"},
         {"path": "crates/vapor-vt/src/classify.rs", "range": {"start": "pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> bool {", "end": "pub fn classify_antigravity_lines(lines: &[String]) -> AntigravityState {"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[", "end": "pub(crate) const TRANSIENT_ERROR_PATTERNS: &[&str] = &["}},
@@ -1642,7 +1642,7 @@
         {"path": "README.md", "quote": "Vapor detects the five-hour", "context": "line"},
         {"path": "README.md", "quote": "**A replacement is a new process.**", "context": "line"}
       ],
-      "terms": ["in-band limit signal", "Individual quota reached"],
+      "terms": ["in-band limit signal", "Individual quota reached", "Google AI Pro quota limit"],
       "review": "Run the Antigravity failure parser, screen readers, and quota PTY tests. Compare a wrapped refusal above an empty editor with quoted text, a draft, and a log entry alone."
     },
     "rotation.opus": {
@@ -2291,13 +2291,13 @@
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 21.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 28.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 28.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 23.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 30.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 18.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 25.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 16.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 22.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 25.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 16.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 22.25},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.25},
         {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},
