@@ -20,7 +20,7 @@ pub struct LocalAccountInventory {
     candidates: Vec<Candidate>,
     enrollment_revisions: Option<BTreeMap<AccountId, u64>>,
     native_displays: Vec<NativeCodexDisplay>,
-    claude_baseline: Vec<AccountRecord>,
+    native_baseline: Vec<AccountRecord>,
     home_host: Option<HostId>,
 }
 
@@ -63,9 +63,8 @@ impl EnrollmentScan {
 
     pub fn for_host(ledger: &PoolLedger, host_id: HostId) -> Self {
         Self {
-            accounts: ledger.accounts().cloned().collect(),
-            revisions: ledger.account_revisions(),
             host_id: Some(host_id),
+            ..Self::new(ledger)
         }
     }
 
@@ -80,6 +79,17 @@ impl EnrollmentScan {
     }
 }
 
+fn same_directory(a: &AccountRecord, b: &AccountRecord) -> bool {
+    a.config_dir.as_deref().map(clean_path) == b.config_dir.as_deref().map(clean_path)
+}
+
+fn enrollment<'a>(rows: &'a [AccountRecord], record: &AccountRecord) -> Option<&'a AccountRecord> {
+    rows.iter().find(|row| row.id == record.id).or_else(|| {
+        record.config_dir.as_ref()?;
+        rows.iter().find(|row| same_directory(row, record))
+    })
+}
+
 fn include_enrolled_local_codex(
     accounts: &mut Vec<AccountRecord>,
     existing: &[AccountRecord],
@@ -91,22 +101,12 @@ fn include_enrolled_local_codex(
         .iter()
         .filter(|r| r.provider == ProviderKind::Codex)
     {
-        if let Some(matched) = existing
-            .iter()
-            .find(|row| row.id == candidate.id)
-            .or_else(|| {
-                let dir = candidate.config_dir.as_deref()?;
-                existing.iter().find(|row| {
-                    row.config_dir
-                        .as_deref()
-                        .is_some_and(|d| clean_path(d) == clean_path(dir))
-                })
-            })
+        if let Some(matched) = enrollment(existing, candidate)
+            && same_directory(matched, candidate)
         {
             matched_existing.insert(matched.id.clone());
         }
     }
-    let mut seen_ids: BTreeSet<AccountId> = accounts.iter().map(|r| r.id.clone()).collect();
 
     for row in existing {
         if row.provider != ProviderKind::Codex
@@ -114,7 +114,6 @@ fn include_enrolled_local_codex(
             || row.readiness == AccountReadiness::SignedOut
             || !crate::host_identity::local_enrollment(row, host_id, hostname)
             || matched_existing.contains(&row.id)
-            || seen_ids.contains(&row.id)
         {
             continue;
         }
@@ -124,7 +123,9 @@ fn include_enrolled_local_codex(
         if clean_path(raw_dir).is_empty() {
             continue;
         }
-        seen_ids.insert(row.id.clone());
+        // A standard folder can claim this ID at a different path. Read the
+        // enrolled directory as well, then reject the conflicting observation.
+        matched_existing.insert(row.id.clone());
         accounts.push(AccountRecord {
             facets: Default::default(),
             id: row.id.clone(),
@@ -274,15 +275,16 @@ fn discover_local_inventory_for_host(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "codex".into());
     let claude = crate::claude_auth::bin();
-    out.claude_baseline = existing
+    out.native_baseline = existing
         .iter()
-        .filter(|row| row.provider == ProviderKind::Claude)
+        .filter(|row| matches!(row.provider, ProviderKind::Claude | ProviderKind::Codex))
         .cloned()
         .collect();
-    let claude_deadline = Instant::now() + Duration::from_secs(6);
     let same_user = std::env::var_os("HOME").is_some_and(|value| Path::new(&value) == home);
     let mut codex_results =
         probe_codex_logins(&accounts, existing, &bin, host_id, &hostname, same_user);
+    // Slow Codex profiles cannot spend Claude's sign-in budget.
+    let claude_deadline = Instant::now() + Duration::from_secs(6);
     let root = home.join(".config/vapor/profiles");
     for (idx, mut record) in accounts.into_iter().enumerate() {
         let path = record.config_dir.as_deref().map(Path::new);
@@ -338,10 +340,6 @@ use crate::trail::valid_account_key as digest;
 const DUPLICATE_SEAT: &str = "Duplicate provider seat";
 const UNVERIFIED_SEAT: &str = "Local seat identity unavailable";
 const RECHECK_SEAT: &str = "Checking local login";
-const RECHECK_SEAT_SINCE: &str = "vapor.recheck_seat_since";
-/// Maximum time a verified Codex harness stays deferred in `Checking local login`
-/// when a restricted peer fails to report its login.
-pub const RECHECK_SEAT_FALLBACK_SECS: u64 = 300;
 
 pub fn duplicate_readiness(state: &AccountReadiness) -> bool {
     matches!(state, AccountReadiness::Limited { reason, .. } if reason == DUPLICATE_SEAT)
@@ -354,30 +352,6 @@ pub fn rechecking_seat(state: &AccountReadiness) -> bool {
 fn needs_verified_seat(state: &AccountReadiness) -> bool {
     duplicate_readiness(state)
         || matches!(state, AccountReadiness::Limited { reason, .. } if reason == UNVERIFIED_SEAT)
-}
-
-fn set_recheck_facet(
-    ledger: &mut PoolLedger,
-    id: &AccountId,
-    since: Option<u64>,
-) -> Option<AccountRecord> {
-    let mut row = ledger.get_account(id)?.clone();
-    let changed = match since {
-        Some(ts) => {
-            let next = serde_json::json!(ts);
-            let same = row.facets.get(RECHECK_SEAT_SINCE) == Some(&next);
-            if !same {
-                row.facets.insert(RECHECK_SEAT_SINCE.into(), next);
-            }
-            !same
-        }
-        None => row.facets.remove(RECHECK_SEAT_SINCE).is_some(),
-    };
-    if !changed {
-        return None;
-    }
-    ledger.upsert_account(row);
-    ledger.get_account(id).cloned()
 }
 
 fn blocked_until(row: &AccountRecord, now: u64) -> Option<u64> {
@@ -414,7 +388,6 @@ pub fn defer_early_recovery(
     {
         return false;
     }
-    set_recheck_facet(ledger, id, Some(now_secs));
     ledger.observe_account_readiness(
         id,
         AccountReadiness::Limited {
@@ -497,11 +470,47 @@ impl LocalAccountInventory {
         now_secs: u64,
         local: impl Fn(&AccountRecord) -> bool,
     ) -> AppliedImport {
-        if matches!(scope, Reconcile::Enrolled) {
-            // Quota refresh operates only on enrollments still present at commit.
-            self.candidates
-                .retain(|c| existing(ledger, &c.record).is_some());
-        }
+        let mut skipped = Vec::new();
+        // Native commands ran outside the ledger lock. Discard a conflicting or
+        // stale observation before it can vouch for another seat, change an
+        // enrollment, or bring back a profile removed during an import.
+        // spec[impl harness.identity.not-fungible]
+        let mut rejected = BTreeSet::new();
+        self.candidates.retain(|candidate| {
+            let record = &candidate.record;
+            let known = existing(ledger, record).and_then(|id| ledger.get_account(&id));
+            let conflict = known.is_some_and(|row| {
+                !local(row)
+                    || row.provider != record.provider
+                    || (matches!(record.provider, ProviderKind::Claude | ProviderKind::Codex)
+                        && !same_directory(row, record))
+            });
+            let stale = record.provider == ProviderKind::Codex && {
+                let original = enrollment(&self.native_baseline, record);
+                original.is_some_and(|old| known.is_none_or(|row| row.id != old.id))
+                    || self.enrollment_revisions.as_ref().is_some_and(|versions| {
+                        known.is_some_and(|row| {
+                            versions.get(&row.id).copied() != ledger.account_revision(&row.id)
+                        })
+                    })
+            };
+            if !conflict && !stale {
+                return known.is_some() || matches!(scope, Reconcile::Import);
+            }
+            if record.provider == ProviderKind::Codex {
+                rejected.insert(record.id.clone());
+            }
+            skipped.push(record.id.clone());
+            self.notices.push(ImportInventoryRow {
+                provider: record.provider,
+                source: candidate.source,
+                status: ImportStatus::Unavailable,
+                account_id: None,
+                reason: Some("conflict".into()),
+            });
+            false
+        });
+        self.native_displays.retain(|d| !rejected.contains(d.id()));
         // An existing alias can only be released when other potentially local seats
         // have been accounted for. A timed-out or undiscovered canonical login is unknown.
         let mut checked = std::collections::BTreeSet::new();
@@ -570,7 +579,6 @@ impl LocalAccountInventory {
         });
         let mut identities = BTreeMap::<String, AccountId>::new();
         let mut imported = Vec::new();
-        let mut skipped = Vec::new();
         let mut changed = Vec::new();
         for candidate in self.candidates {
             let Candidate {
@@ -586,36 +594,9 @@ impl LocalAccountInventory {
             // An explicit removal during discovery wins over the old native reading.
             if provider == ProviderKind::Claude
                 && known.is_none()
-                && self.claude_baseline.iter().any(|old| {
-                    old.id == record.id
-                        || old
-                            .config_dir
-                            .as_deref()
-                            .map(clean_path)
-                            .is_some_and(|dir| {
-                                Some(dir) == record.config_dir.as_deref().map(clean_path)
-                            })
-                })
+                && enrollment(&self.native_baseline, &record).is_some()
             {
                 skipped.push(record.id);
-                continue;
-            }
-            if let Some(ref known_id) = known
-                && let Some(prior) = ledger.get_account(known_id)
-                && (!local(prior)
-                    || prior.provider != provider
-                    || (matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
-                        && prior.config_dir.as_deref().map(clean_path)
-                            != record.config_dir.as_deref().map(clean_path)))
-            {
-                skipped.push(record.id);
-                self.notices.push(ImportInventoryRow {
-                    provider,
-                    source,
-                    status: ImportStatus::Unavailable,
-                    account_id: None,
-                    reason: Some("conflict".into()),
-                });
                 continue;
             }
             if provider == ProviderKind::Codex
@@ -654,8 +635,7 @@ impl LocalAccountInventory {
                     && *readiness != next
                     && let Some(updated) = ledger.observe_account_readiness(&id, next)
                 {
-                    let final_row = set_recheck_facet(ledger, &id, None).unwrap_or(updated);
-                    changed.push(final_row);
+                    changed.push(updated);
                 }
                 id = other.clone();
                 (ImportStatus::Alias, Some("duplicate".into()))
@@ -668,7 +648,7 @@ impl LocalAccountInventory {
                     {
                         // The provider command ran outside the ledger lock. Reconcile only
                         // the enrollment and authentication state it was collected against.
-                        let unchanged = self.claude_baseline.iter().any(|old| {
+                        let unchanged = self.native_baseline.iter().any(|old| {
                             old.id == id
                                 && old.config_dir == current.config_dir
                                 && old.host_id == current.host_id
@@ -710,11 +690,7 @@ impl LocalAccountInventory {
                         && prior.provider == ProviderKind::Codex
                         && record.provider == ProviderKind::Codex
                     {
-                        let readiness = provider_readiness(prior).into_owned();
-                        let recheck_since = prior
-                            .facets
-                            .get(RECHECK_SEAT_SINCE)
-                            .and_then(|v| v.as_u64());
+                        let readiness = provider_readiness(prior);
                         // A missing or inconclusive comparison cannot clear a prior block.
                         let rechecking = rechecking_seat(&readiness);
                         let needs_identity = rechecking || needs_verified_seat(&readiness);
@@ -723,58 +699,23 @@ impl LocalAccountInventory {
                         let distinct_native = rechecking
                             && login.is_some()
                             && record.readiness == AccountReadiness::Ready;
-                        let no_email_collision = login.is_some()
-                            && uncertain
-                                .iter()
-                                .all(|(peer, hint)| peer == &id || hint.as_ref() != login.as_ref());
-                        let same_dir_in_uncertain = uncertain.keys().any(|peer_id| {
-                            peer_id != &id
-                                && ledger.get_account(peer_id).is_some_and(|peer| {
-                                    same_config_dir(
-                                        peer.config_dir.as_deref(),
-                                        record.config_dir.as_deref(),
-                                    )
-                                })
-                        });
-                        let fallback_expired = rechecking
-                            && !retired_lease_active
-                            && !same_dir_in_uncertain
-                            && record.readiness == AccountReadiness::Ready
-                            && no_email_collision
-                            && recheck_since.is_some_and(|since| {
-                                now_secs.saturating_sub(since) >= RECHECK_SEAT_FALLBACK_SECS
-                            });
                         let recovered = needs_identity
                             && (rechecking || !retired_lease_active)
-                            && ((complete_comparison && (identity.is_some() || distinct_native))
-                                || fallback_expired);
+                            && complete_comparison
+                            && (identity.is_some() || distinct_native);
                         if reason.is_none() && needs_identity && !recovered {
                             reason = Some("unavailable".into());
                         }
-                        let refresh_native = prior.config_dir.as_deref().map(clean_path)
-                            == record.config_dir.as_deref().map(clean_path)
+                        let refresh_native = same_directory(prior, &record)
                             && (recovered
-                                || readiness == AccountReadiness::Ready
-                                || matches!(&readiness, AccountReadiness::Limited { reason, .. } if reason == "Local login unavailable"));
-                        if refresh_native && readiness != record.readiness {
-                            if let Some(updated) =
+                                || *readiness == AccountReadiness::Ready
+                                || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == "Local login unavailable"));
+                        if refresh_native
+                            && *readiness != record.readiness
+                            && let Some(updated) =
                                 ledger.observe_account_readiness(&id, record.readiness)
-                            {
-                                let final_row =
-                                    set_recheck_facet(ledger, &id, None).unwrap_or(updated);
-                                changed.push(final_row);
-                            }
-                        } else if rechecking
-                            && !recovered
-                            && recheck_since.is_none()
-                            && let Some(stamped) = set_recheck_facet(ledger, &id, Some(now_secs))
                         {
-                            changed.push(stamped);
-                        } else if !rechecking
-                            && recheck_since.is_some()
-                            && let Some(cleaned) = set_recheck_facet(ledger, &id, None)
-                        {
-                            changed.push(cleaned);
+                            changed.push(updated);
                         }
                     }
                 } else {
@@ -824,19 +765,6 @@ fn clean_path(raw: &str) -> &str {
     } else {
         trimmed
     }
-}
-
-fn same_config_dir(a: Option<&str>, b: Option<&str>) -> bool {
-    let (Some(a), Some(b)) = (a.map(clean_path), b.map(clean_path)) else {
-        return false;
-    };
-    if a == b {
-        return true;
-    }
-    matches!(
-        (Path::new(a).canonicalize(), Path::new(b).canonicalize()),
-        (Ok(ca), Ok(cb)) if ca == cb
-    )
 }
 
 fn existing(ledger: &PoolLedger, record: &AccountRecord) -> Option<AccountId> {

@@ -715,6 +715,52 @@ done
     let peer = make("codex:codex-b", &peer_dir);
     let external = make("codex:ext", &external_dir);
 
+    // An explicitly enrolled directory is evidence for this enrollment only.
+    // Removing it during a native lookup must win over an in-flight Import.
+    let mut edited = PoolLedger::new();
+    let mut held = external.clone();
+    held.readiness = AccountReadiness::Held {
+        reason: "pause".into(),
+    };
+    edited.upsert_account(held);
+    let delayed = EnrollmentScan::new(&edited).discover(&home);
+    edited.remove_account(&external.id, false).unwrap();
+    let receipt = delayed.apply(&mut edited, 10);
+    assert!(edited.get_account(&external.id).is_none());
+    assert!(receipt.changed.iter().all(|row| row.id != external.id));
+    assert!(
+        receipt
+            .native_displays
+            .iter()
+            .all(|d| d.id() != &external.id)
+    );
+
+    for scope in [Reconcile::Import, Reconcile::Enrolled] {
+        let mut edited = PoolLedger::new();
+        edited.upsert_account(external.clone());
+        edited.upsert_account(peer.clone());
+        edited.set_account_readiness(
+            &peer.id,
+            AccountReadiness::Held {
+                reason: "pause".into(),
+            },
+        );
+        edited.note_account_limit(&external.id, 7_200, 5).unwrap();
+        edited.confirm_account_quota_reset(&external.id).unwrap();
+        assert!(defer_early_recovery(
+            &mut edited,
+            &external.id,
+            Some(7_200),
+            10
+        ));
+        let saved = edited.get_account(&external.id).unwrap().clone();
+        let delayed = EnrollmentScan::new(&edited).discover(&home);
+        edited.remove_account(&external.id, false).unwrap();
+        edited.upsert_account(saved.clone());
+        delayed.reconcile(&mut edited, scope, 11, |_| true);
+        assert_eq!(edited.get_account(&external.id), Some(&saved));
+    }
+
     let mut ledger = PoolLedger::new();
     ledger.upsert_account(upgraded.clone());
     ledger.upsert_account(peer.clone());
@@ -764,6 +810,50 @@ done
         "distinct email from external peer without accountId must still allow early recovery"
     );
 
+    // A temporary failure to read the held profile cannot release its alias
+    // even when the other profile has a verified payer and a fresh meter.
+    let mut unreadable = PoolLedger::new();
+    unreadable.upsert_account(upgraded.clone());
+    let mut held_alias = external.clone();
+    held_alias.readiness = AccountReadiness::Held {
+        reason: "pause".into(),
+    };
+    unreadable.upsert_account(held_alias);
+    unreadable
+        .note_account_limit(&upgraded.id, 7_200, 12)
+        .unwrap();
+    unreadable
+        .confirm_account_quota_reset(&upgraded.id)
+        .unwrap();
+    assert!(defer_early_recovery(
+        &mut unreadable,
+        &upgraded.id,
+        Some(7_200),
+        13
+    ));
+    fs::write(external_dir.join("seat"), "seat-upgraded").unwrap();
+    fs::write(external_dir.join("email"), "").unwrap();
+    EnrollmentScan::new(&unreadable).discover(&home).reconcile(
+        &mut unreadable,
+        Reconcile::Enrolled,
+        500,
+        |_| true,
+    );
+    assert_ne!(
+        unreadable.get_account(&upgraded.id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+    fs::write(external_dir.join("email"), "upgraded@example.test").unwrap();
+    EnrollmentScan::new(&unreadable).discover(&home).reconcile(
+        &mut unreadable,
+        Reconcile::Enrolled,
+        501,
+        |_| true,
+    );
+    assert!(vapor_providers::onboarding::duplicate_readiness(
+        &unreadable.get_account(&upgraded.id).unwrap().readiness
+    ));
+
     // If the external peer actually shares the held seat, keep the alias out of routing.
     fs::write(external_dir.join("email"), "upgraded@example.test").unwrap();
     fs::write(external_dir.join("seat"), "seat-upgraded").unwrap();
@@ -792,15 +882,6 @@ done
     assert!(vapor_providers::onboarding::duplicate_readiness(
         &ledger.get_account(&upgraded.id).unwrap().readiness
     ));
-    assert!(
-        !ledger
-            .get_account(&upgraded.id)
-            .unwrap()
-            .facets
-            .contains_key("vapor.recheck_seat_since"),
-        "recheck facet must be cleaned up when transitioning to Duplicate provider seat"
-    );
-
     // Host-pinned external enrollments discovered with host-id on disk must also apply cleanly.
     fs::create_dir_all(home.join(".config/vapor")).unwrap();
     fs::write(home.join(".config/vapor/host-id"), "host-1\n").unwrap();
@@ -886,7 +967,7 @@ done
 
 // spec[verify harness.identity.not-fungible]
 #[test]
-fn recheck_seat_recovers_after_bounded_fallback_and_ignores_unavailable_unblocked_peers() {
+fn recheck_retries_restricted_peers_and_ignores_unavailable_unblocked_peers() {
     use vapor_providers::onboarding::{Reconcile, defer_early_recovery};
 
     let primary = local();
@@ -942,21 +1023,20 @@ fn recheck_seat_recovers_after_bounded_fallback_and_ignores_unavailable_unblocke
         AccountReadiness::Ready
     );
 
-    // When a held peer is persistently unreadable, keep rechecking briefly, then fall back
-    // once bounded wait elapses for a verified distinct login.
-    let mut bounded = PoolLedger::new();
-    bounded.upsert_account(primary.clone());
-    bounded.upsert_account(held_peer.clone());
-    bounded.set_account_readiness(
+    // An unreadable held peer cannot be assumed distinct on a later pass.
+    let mut waiting = PoolLedger::new();
+    waiting.upsert_account(primary.clone());
+    waiting.upsert_account(held_peer.clone());
+    waiting.set_account_readiness(
         &held_peer.id,
         AccountReadiness::Held {
             reason: "pause".into(),
         },
     );
-    bounded.note_account_limit(&primary.id, 7_200, 5).unwrap();
-    bounded.confirm_account_quota_reset(&primary.id).unwrap();
+    waiting.note_account_limit(&primary.id, 7_200, 5).unwrap();
+    waiting.confirm_account_quota_reset(&primary.id).unwrap();
     assert!(defer_early_recovery(
-        &mut bounded,
+        &mut waiting,
         &primary.id,
         Some(7_200),
         10
@@ -972,15 +1052,29 @@ fn recheck_seat_recovers_after_bounded_fallback_and_ignores_unavailable_unblocke
         );
         inv
     };
-    scan_missing_held().reconcile(&mut bounded, Reconcile::Enrolled, 309, |_| true);
+    scan_missing_held().reconcile(&mut waiting, Reconcile::Enrolled, 309, |_| true);
     assert_ne!(
-        bounded.get_account(&primary.id).unwrap().readiness,
-        AccountReadiness::Ready,
-        "must remain deferred before RECHECK_SEAT_FALLBACK_SECS elapses"
+        waiting.get_account(&primary.id).unwrap().readiness,
+        AccountReadiness::Ready
     );
 
-    // Matching email on an unkeyed peer still blocks even past the fallback window.
-    let mut same_email = bounded.clone();
+    // Time alone cannot distinguish an unverified login from an unreadable held peer.
+    let mut missing_key = waiting.clone();
+    let mut no_payer = LocalAccountInventory::default();
+    no_payer.add_native_with_login(
+        primary.clone(),
+        None,
+        false,
+        Some("primary@example.test".into()),
+    );
+    no_payer.reconcile(&mut missing_key, Reconcile::Enrolled, 310, |_| true);
+    assert_ne!(
+        missing_key.get_account(&primary.id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+
+    // Matching email on an unkeyed peer keeps the seat out of routing.
+    let mut same_email = waiting.clone();
     let mut inv_same = LocalAccountInventory::default();
     inv_same.add_native_with_login(
         primary.clone(),
@@ -1000,9 +1094,8 @@ fn recheck_seat_recovers_after_bounded_fallback_and_ignores_unavailable_unblocke
         AccountReadiness::Ready
     );
 
-    // Even past the fallback window, a held peer sharing the same physical config_dir
-    // in uncertain must never be bypassed.
-    let mut same_dir = bounded.clone();
+    // A held peer at the same path also prevents early recovery.
+    let mut same_dir = waiting.clone();
     let mut inv_dir = LocalAccountInventory::default();
     inv_dir.add_native_with_login(
         primary.clone(),
@@ -1023,8 +1116,7 @@ fn recheck_seat_recovers_after_bounded_fallback_and_ignores_unavailable_unblocke
         AccountReadiness::Ready
     );
 
-    // A Local login unavailable peer that ALSO has a Hold or active limit still blocks
-    // before the fallback window elapses.
+    // A login that cannot be read can have an independent hold.
     let mut held_unavail = PoolLedger::new();
     held_unavail.upsert_account(primary.clone());
     let mut held_dead = unavailable_peer.clone();
@@ -1058,34 +1150,73 @@ fn recheck_seat_recovers_after_bounded_fallback_and_ignores_unavailable_unblocke
         AccountReadiness::Ready
     );
 
-    // Past the bounded fallback window, a verified login without any colliding peer recovers.
-    scan_missing_held().reconcile(&mut bounded, Reconcile::Enrolled, 310, |_| true);
-    let recovered = bounded.get_account(&primary.id).unwrap();
-    assert_eq!(recovered.readiness, AccountReadiness::Ready);
-    assert!(!recovered.facets.contains_key("vapor.recheck_seat_since"));
+    scan_missing_held().reconcile(&mut waiting, Reconcile::Enrolled, 3_600, |_| true);
+    assert_ne!(
+        waiting.get_account(&primary.id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+    let mut verified = scan_missing_held();
+    verified.add_native_with_login(
+        held_peer,
+        Some("b".repeat(64)),
+        true,
+        Some("held@example.test".into()),
+    );
+    verified.reconcile(&mut waiting, Reconcile::Enrolled, 3_601, |_| true);
+    assert_eq!(
+        waiting.get_account(&primary.id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+}
 
-    // Trailing-slash config_dir differences and stale recheck facets on non-rechecking
-    // Ready rows clean up cleanly.
-    let mut trailing = PoolLedger::new();
-    let mut slashed = primary.clone();
-    slashed.config_dir = Some(format!("{}/", primary.config_dir.as_deref().unwrap()));
-    slashed
-        .facets
-        .insert("vapor.recheck_seat_since".into(), serde_json::json!(10));
-    trailing.upsert_account(slashed);
-    let mut inv_clean = LocalAccountInventory::default();
-    inv_clean.add_native_with_login(
-        primary.clone(),
-        Some("a".repeat(64)),
-        false,
-        Some("primary@example.test".into()),
-    );
-    inv_clean.reconcile(&mut trailing, Reconcile::Enrolled, 20, |_| true);
-    assert!(
-        !trailing
-            .get_account(&primary.id)
-            .unwrap()
-            .facets
-            .contains_key("vapor.recheck_seat_since")
-    );
+// spec[verify harness.identity.not-fungible]
+#[test]
+fn conflicting_codex_directory_cannot_supply_identity_for_a_held_login() {
+    use vapor_providers::onboarding::{Reconcile, defer_early_recovery};
+    let primary = local();
+    let peer = profile("held");
+    let mut held = peer.clone();
+    held.config_dir = Some("/home/owner/external".into());
+    held.readiness = AccountReadiness::Held {
+        reason: "pause".into(),
+    };
+    for scope in [Reconcile::Import, Reconcile::Enrolled] {
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(primary.clone());
+        ledger.upsert_account(held.clone());
+        ledger.note_account_limit(&primary.id, 7_200, 5).unwrap();
+        ledger.confirm_account_quota_reset(&primary.id).unwrap();
+        assert!(defer_early_recovery(
+            &mut ledger,
+            &primary.id,
+            Some(7_200),
+            10
+        ));
+        let mut inventory = LocalAccountInventory::default();
+        inventory.add_native_with_login(
+            primary.clone(),
+            Some("a".repeat(64)),
+            false,
+            Some("one@example.test".into()),
+        );
+        inventory.add_native_with_login(
+            peer.clone(),
+            Some("b".repeat(64)),
+            true,
+            Some("two@example.test".into()),
+        );
+        let result = inventory.reconcile(&mut ledger, scope, 11, |_| true);
+        assert!(
+            result
+                .response
+                .inventory
+                .iter()
+                .any(|r| r.reason.as_deref() == Some("conflict"))
+        );
+        assert_ne!(
+            ledger.get_account(&primary.id).unwrap().readiness,
+            AccountReadiness::Ready
+        );
+        assert_eq!(ledger.get_account(&peer.id), Some(&held));
+    }
 }

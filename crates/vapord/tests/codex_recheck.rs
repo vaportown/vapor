@@ -346,10 +346,6 @@ done
             "recheck trapped beneath temporary_readiness must recover in persisted pool.json"
         );
         assert!(
-            !persisted_5.facets.contains_key("vapor.recheck_seat_since"),
-            "recheck facet must be cleaned from persisted record"
-        );
-        assert!(
             matches!(
                 persisted_5.readiness,
                 AccountReadiness::Limited {
