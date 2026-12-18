@@ -51,6 +51,38 @@ pub fn native_owner<'a>(
     owner.or(if count == 1 { legacy } else { None })
 }
 
+/// Use the same slot owner as the catalog and meter. Resolve it before
+/// filtering holds or caller exclusions, so a legacy alias cannot take over.
+// spec[impl harness.slot.exclusive-switching]
+pub fn exclude_slot_aliases(
+    ledger: &vapor_core::PoolLedger,
+    req: &mut vapor_proto::AcquireLeaseRequest,
+    installation: impl FnOnce() -> Option<vapor_proto::HostId>,
+) {
+    if req.provider != ProviderKind::Antigravity && !req.allow_cross_provider {
+        return;
+    }
+    let mut local: Vec<_> = ledger
+        .accounts()
+        .filter(|a| a.provider == ProviderKind::Antigravity)
+        .collect();
+    if local
+        .iter()
+        .any(|a| a.host_id.is_some() || a.pinned_host.is_some())
+    {
+        let host = installation();
+        let hostname = crate::host_identity::local_hostname();
+        local.retain(|a| crate::host_identity::local_enrollment(a, host.as_ref(), &hostname));
+    }
+    let owner = native_owner(local.iter().copied()).map(|a| &a.id);
+    req.exclude_accounts.extend(
+        local
+            .into_iter()
+            .filter(|a| Some(&a.id) != owner)
+            .map(|a| a.id.clone()),
+    );
+}
+
 /// Maximum number of models returned by [`parse_agy_models`].
 pub const MAX_ANTIGRAVITY_MODELS: usize = 256;
 

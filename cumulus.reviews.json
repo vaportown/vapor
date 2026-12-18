@@ -500,14 +500,14 @@
   "pool.local": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Verified client.rs against a disposable pool of two equally eligible Claude harnesses saved in reverse ID order. An HTTP 204 from a loopback daemon yielded no lease. Once disconnected, the first local lease used ID a and the next chose b with a active. Both leases were present in the same process. The standalone store, failed transport, and stale login tests passed. A saved display facet supplied no verified address.",
-    "fingerprint": "222f3d63b8d77d771546981768117e70665394bc571138d5d2d0ba701b020b27"
+    "evidence": "Tested client.rs (4c912154) with a temporary pool saved in the order b, a. A loopback daemon returning 204 gave no lease. After disconnect, the first local request chose a, the second chose b, and both leases counted in the same process. The standalone test refused an old name for a held Antigravity login and chose the named owner after recovery.",
+    "fingerprint": "4da81c51c936b0548cec50c4fc7fb3ef35606d0bd491be04596480f75eaac16e"
   },
   "pool.ranking": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On 455d1da5 with rotation_probe.rs blob 043f0b0f, command.rs and swap.rs pin the initial provider. The daemon waits for a pending Codex seat comparison before ledger selection. Reviewed ranking.rs, health.rs, lease.rs, slot_switch.rs, and the 1,000 ms hook limit in state.rs. In both orders the default favored the started Claude harness at 35% and 89% and the reserve at 90% and 91%. Spread favored the reserve throughout. Missing usage preserved eligibility and a manual hold blocked it. Eight rotation tests, all 344 core tests, and the daemon selection hook passed.",
-    "fingerprint": "7e3be4a16de5e8d7523adfd7676b2384c361f4d3035736c7d0a4ca4e5d4d5e48"
+    "evidence": "I traced command.rs and swap.rs through the initial provider constraint and the 1,000 ms hook limit in state.rs (e30e12bf). Rotation preview (a89b0d64) and admission exclude other names for the local Antigravity slot. In both input orders the default preferred the started Claude harness at 1, 35 and 89 percent, then the reserve at 90, 91 and 99. Spread preferred the reserve in all six cases. Checked the reset second and active session count. Missing usage stayed eligible. A suggestion could neither lift a hold nor change the initial provider.",
+    "fingerprint": "8191fc4eedbcb1e68eb3251e451c920c39d129f29bb88c04589314f51bc3e196"
   },
   "pro.monthly": {
     "assessment": "supported",
