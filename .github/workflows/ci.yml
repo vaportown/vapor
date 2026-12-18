@@ -131,7 +131,7 @@ jobs:
           grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(specs/tamarin/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tamarin=true" >> "$GITHUB_OUTPUT" || echo "tamarin=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/(vapor|vapord|vapor-os|vapor-store|vapor-search|vapor-app-core|vapor-runtime|vapor-view|vapor-view-peers)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py|check-view-budgets\.sh|long-tests\.sh)|\.github/workflows/(ci|release)\.yml)' <<< "$DIFF" && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(crates/vapor-view(-peers)?/|Cargo\.(toml|lock)|budgets\.json|scripts/(check-view-peers|check-budgets|check-view-budgets|verify-repo)\.sh|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "view=true" >> "$GITHUB_OUTPUT" || echo "view=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(crates/(vapor-view(-peers)?|vapor-app-core|vapor-os)/|Cargo\.(toml|lock)|budgets\.json|scripts/(check-view-peers|check-budgets|check-view-budgets|verify-repo)\.sh|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "view=true" >> "$GITHUB_OUTPUT" || echo "view=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/(vapor-kernel|vapor-store|vapord|vapor-proto|vapor-events)/|Cargo\.(toml|lock)|budgets\.json|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "shadow=true" >> "$GITHUB_OUTPUT" || echo "shadow=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/(vapor-vocab|vapor-kernel|vapor-events|vapor-program)/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-vocab|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "vocab=true" >> "$GITHUB_OUTPUT" || echo "vocab=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/(vapor-vocab|vapor-events|vapor-client)/|crates/vapord/|crates/vapor-store/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-client|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "client=true" >> "$GITHUB_OUTPUT" || echo "client=false" >> "$GITHUB_OUTPUT"
@@ -632,6 +632,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Measure the remote view transport and enforce its budgets
         run: bash scripts/check-view-budgets.sh
+      # The optional feature needs a second Cargo graph. Build it after
+      # measurement on this runner, outside the timed host smoke suite.
+      - name: Exercise the private Apple view socket and its C interface
+        run: cargo test --locked -p vapor-os -p vapor-app-core --features vapor-app-core/view --lib watch
 
   vocab:
     name: Client vocabulary (Linux)
