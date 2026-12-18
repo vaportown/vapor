@@ -185,6 +185,17 @@ async fn bounded(body: Incoming, limit: usize) -> Result<Bytes, String> {
 }
 
 #[cfg(test)]
+impl Client {
+    pub(super) fn fixture(addr: std::net::SocketAddr) -> Self {
+        assert!(addr.ip().is_loopback());
+        Self {
+            endpoint: DaemonEndpoint::parse(&format!("http://{addr}")).unwrap(),
+            token: Zeroizing::new("fixture".to_owned()),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -204,10 +215,7 @@ mod tests {
             assert!(stream.read(&mut input).await.unwrap() > 0);
             stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/3\r\nConnection: close\r\n\r\na").await.unwrap();
         });
-        let client = Client {
-            endpoint: DaemonEndpoint::parse(&format!("http://{addr}")).unwrap(),
-            token: Zeroizing::new("fixture".to_owned()),
-        };
+        let client = Client::fixture(addr);
         let id = vapor_files::FileId::from_digest(&[0; 32], &[1; 32]);
         let mut out = Vec::new();
         assert!(
