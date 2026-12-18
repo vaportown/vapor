@@ -14,6 +14,69 @@ use vapor_proto::{
     ImportSource, ImportStatus, ProviderKind,
 };
 
+/// Pick the first available ID while the caller holds the ledger write lock.
+/// A new exclusive slot must not displace a live peer on its host.
+// spec[impl harness.identity.not-fungible]
+pub fn prepare_add(
+    ledger: &mut PoolLedger,
+    record: &mut AccountRecord,
+    installation: Option<&HostId>,
+) -> Option<AccountRecord> {
+    use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState, ProviderConcurrency};
+    let used = ledger.accounts().map(|a| a.id.clone()).collect();
+    record.id = crate::import::next_unique_account_id(record.id.clone(), &used);
+    if record.provider.concurrency_mode() == ProviderConcurrency::ExclusiveHostSlot
+        && let Some(mut slot) = ExclusiveSlotMeta::from_record(record)
+    {
+        let hostname = crate::host_identity::local_hostname();
+        let local = |row: &AccountRecord| {
+            crate::host_identity::local_enrollment(row, installation, &hostname)
+        };
+        let on_this_host = local(record);
+        if ledger.accounts().any(|other| {
+            other.provider == record.provider
+                && (if on_this_host {
+                    local(other)
+                } else {
+                    let target = record.pinned_host.as_ref().or(record.host_id.as_ref());
+                    other.pinned_host.as_ref() == target || other.host_id.as_ref() == target
+                })
+                && ExclusiveSlotMeta::from_record(other)
+                    .is_none_or(|m| m.state != ExclusiveSlotState::Parked)
+        }) {
+            slot.state = ExclusiveSlotState::Parked;
+        }
+        slot.browser_profile
+            .get_or_insert_with(|| record.id.0.clone());
+        slot.apply_to_record(record);
+        // A lone legacy profile owns the slot implicitly. Make that ownership
+        // explicit before a second row makes the local login ambiguous.
+        // spec[impl harness.slot.exclusive-switching]
+        if on_this_host
+            && slot.state == ExclusiveSlotState::Parked
+            && let Some(mut owner) =
+                crate::antigravity::native_owner(ledger.accounts().filter(|a| local(a)))
+                    .filter(|a| {
+                        crate::import::is_local_antigravity_id(&a.id.0)
+                            && !a.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET)
+                    })
+                    .cloned()
+        {
+            ExclusiveSlotMeta {
+                state: ExclusiveSlotState::Active,
+                email: None,
+                browser_profile: None,
+                last_active_at_secs: None,
+                last_switch_error: None,
+            }
+            .apply_to_record(&mut owner);
+            ledger.upsert_account(owner.clone());
+            return Some(owner);
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 pub struct LocalAccountInventory {
     notices: Vec<ImportInventoryRow>,
@@ -310,9 +373,38 @@ fn discover_local_inventory_for_host(
     // Slow Codex profiles cannot spend Claude's sign-in budget.
     let claude_deadline = Instant::now() + Duration::from_secs(6);
     let root = home.join(".config/vapor/profiles");
+    let mut used_ids: BTreeSet<AccountId> = existing
+        .iter()
+        .map(|row| row.id.clone())
+        .chain(accounts.iter().map(|row| row.id.clone()))
+        .collect();
     for (idx, mut record) in accounts.into_iter().enumerate() {
+        // Claude can supply an email label even when the status command is
+        // unavailable. Its provisional slug can name a different directory.
+        if record.provider == ProviderKind::Claude
+            && let Some(base) = crate::import::default_harness_id(record.provider, &record.label)
+            && existing.iter().any(|row| row.id == record.id)
+        {
+            record.id = existing
+                .iter()
+                .find(|row| row.provider == record.provider && same_directory(row, &record))
+                .map(|row| row.id.clone())
+                .unwrap_or_else(|| crate::import::next_unique_account_id(base, &used_ids));
+            used_ids.insert(record.id.clone());
+        }
         let path = record.config_dir.as_deref().map(Path::new);
         let managed_by_vapor = path.is_some_and(|p| p.starts_with(&root));
+        let mut use_address = |record: &mut AccountRecord, email: &str| {
+            // Keep an enrolled directory's ID across sign-outs and account changes.
+            // spec[impl harness.identity.not-fungible]
+            if enrollment(existing, record).is_none()
+                && let Some(base) = crate::import::default_harness_id(record.provider, email)
+            {
+                used_ids.remove(&record.id);
+                record.id = crate::import::next_unique_account_id(base, &used_ids);
+                used_ids.insert(record.id.clone());
+            }
+        };
         let mut key = None;
         let mut login_hint = None;
         if record.provider == ProviderKind::Claude
@@ -325,19 +417,32 @@ fn discover_local_inventory_for_host(
                 .then(|| crate::claude_auth::status(&claude, path, timeout))
                 .flatten();
             record.readiness = crate::claude_auth::readiness(status.as_ref());
+            if let crate::claude_auth::StatusLogin::SignedIn(email) =
+                crate::claude_auth::status_login(status.as_ref())
+            {
+                use_address(&mut record, &email);
+            }
         }
-        if record.provider == ProviderKind::Codex && path.is_some() {
+        if record.provider == ProviderKind::Codex && record.config_dir.is_some() {
             // Native helpers consult the OS user's keychain. When inspecting another home,
             // report the candidate without attributing the current user's login to it.
             let (stamp, login) = std::mem::take(&mut codex_results[idx]);
             if let Some(login) = login {
                 key = login.identity.clone();
                 login_hint = Some(login.email.to_lowercase());
+                use_address(&mut record, &login.email);
                 if let Some(stamp) = stamp
                     && let Ok(time) =
                         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    && let Some(display) =
-                        NativeCodexDisplay::capture(&record, stamp, &login, time.as_secs(), compare)
+                    && let Some(display) = NativeCodexDisplay::capture(
+                        enrollment(existing, &record)
+                            .filter(|old| same_directory(old, &record))
+                            .unwrap_or(&record),
+                        stamp,
+                        &login,
+                        time.as_secs(),
+                        compare,
+                    )
                 {
                     out.native_displays.push(display);
                 }
@@ -806,6 +911,21 @@ fn existing(ledger: &PoolLedger, record: &AccountRecord) -> Option<AccountId> {
     ledger
         .get_account(&record.id)
         .map(|a| a.id.clone())
+        .or_else(|| {
+            if record.provider == ProviderKind::Antigravity
+                && crate::import::is_local_antigravity_id(&record.id.0)
+            {
+                ledger
+                    .accounts()
+                    .find(|a| {
+                        a.provider == ProviderKind::Antigravity
+                            && crate::import::is_local_antigravity_id(&a.id.0)
+                    })
+                    .map(|a| a.id.clone())
+            } else {
+                None
+            }
+        })
         .or_else(|| {
             let path = record.config_dir.as_deref()?;
             ledger

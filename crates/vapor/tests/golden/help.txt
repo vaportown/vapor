@@ -97,7 +97,7 @@ USAGE:
       For Codex, exit the client first. Run codex resume <conversation-id> in the original
       Codex profile with the ID from Codex.
   vapor harness ls
-  vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
+  vapor harness add [--id <id>] --provider <claude|codex|agy> [--label <label>] [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
   vapor harness import
   vapor harness status
   vapor harness health [--provider <claude|codex|agy>] [--json]

@@ -645,9 +645,28 @@ impl DaemonState {
                         && crate::trail::local_enrollment(acc, self.host_id())
                 })
             };
-            let previous_id = vapor_providers::antigravity::native_owner(local())
-                .filter(|prev| prev.id != target.id)
-                .map(|prev| prev.id.clone());
+            let previous = vapor_providers::antigravity::native_owner(local())
+                .filter(|prev| prev.id != target.id);
+            // A local observation cannot register a return address for a legacy login.
+            if let Some(owner) = previous
+                && vapor_providers::import::is_local_antigravity_id(&owner.id.0)
+                && ExclusiveSlotMeta::from_record(owner)
+                    .and_then(|meta| meta.email)
+                    .is_none_or(|email| email.trim().is_empty())
+            {
+                return Ok(SwitchSlotResponse {
+                    account_id: target.id,
+                    provider: target.provider,
+                    switched: false,
+                    previous_account_id: Some(owner.id.clone()),
+                    email: Some(expected_email),
+                    reason: Some(format!(
+                        "Register the current login before switching so you can switch back. Run `vapor harness add --id {} --provider agy --email <email>`.",
+                        owner.id.0
+                    )),
+                });
+            }
+            let previous_id = previous.map(|prev| prev.id.clone());
             if live_leases > 0 {
                 let noun = if live_leases == 1 { "lease" } else { "leases" };
                 return Ok(SwitchSlotResponse {
@@ -1114,6 +1133,57 @@ mod tests {
 
     // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
+    async fn switching_away_from_an_unregistered_local_owner_preserves_the_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Default::default(), Some(dir.path().join("pool.json")), None);
+        let mut owner = make_agy(
+            "agy:local",
+            "",
+            state.host_id(),
+            ExclusiveSlotState::Active,
+            0,
+        );
+        let mut meta = slot_meta(&owner);
+        meta.email = None;
+        meta.apply_to_record(&mut owner);
+        owner.facets.insert(
+            vapor_proto::NATIVE_LOGIN.into(),
+            serde_json::json!({"email":"local@example.com"}),
+        );
+        let target = make_agy(
+            "agy:two",
+            "two@example.com",
+            state.host_id(),
+            ExclusiveSlotState::Parked,
+            0,
+        );
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger.upsert_account(owner.clone());
+            ledger.upsert_account(target.clone());
+        }
+        let driver = Arc::new(FakeDriver::default());
+        let result = state
+            .switch_exclusive_slot_with(
+                &target.id,
+                true,
+                driver.clone(),
+                || Box::new(DummyBrowser::Online),
+                Arc::new(confirmed),
+            )
+            .await
+            .unwrap();
+        assert_eq!(driver.sign_outs.load(Ordering::Relaxed), 0);
+        assert!(!result.switched);
+        assert!(result.reason.unwrap().contains("--id agy:local"));
+        assert_eq!(
+            state.ledger().read().await.get_account(&owner.id),
+            Some(&owner)
+        );
+    }
+
+    // spec[verify harness.slot.exclusive-switching]
+    #[tokio::test]
     async fn a_hold_refuses_a_switch_before_signing_out() {
         let dir = tempfile::tempdir().unwrap();
         let (state, _, target) = switch_fixture(dir.path()).await;
@@ -1485,7 +1555,7 @@ mod tests {
         let local = response
             .imported
             .iter()
-            .find(|row| row.id.0 == "antigravity:local")
+            .find(|row| row.id.0 == "agy:local")
             .unwrap();
         assert_eq!(slot_meta(local).state, ExclusiveSlotState::Parked);
         assert_eq!(

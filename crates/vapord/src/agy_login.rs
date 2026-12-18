@@ -111,7 +111,7 @@ pub(crate) fn native_index(rows: &[AccountRecord], host: &HostId) -> Option<usiz
     let [(index, row)] = local.as_slice() else {
         return None;
     };
-    (row.id.0 == "antigravity:local").then_some(*index)
+    vapor_providers::import::is_local_antigravity_id(&row.id.0).then_some(*index)
 }
 
 pub(crate) async fn observe(binary: &str, home: &Path) -> Option<NativeLogin> {
