@@ -590,4 +590,11 @@ fn custom_tab_resolves_only_an_installation_or_a_unique_definition() {
     assert!(page.select_target("missing").is_err());
     page.select_target("installation-b").unwrap();
     assert_eq!(page.current().id, "installation-b");
+    // Imported designs can be named exactly like a missing installation.
+    let expired = "abcd1234".repeat(4);
+    page.library[0].view.id = expired.clone();
+    assert!(page.select_target(&expired).is_err());
+    page.library[1].id = expired.clone();
+    page.select_target(&expired).unwrap();
+    assert_eq!(page.current().id, expired);
 }

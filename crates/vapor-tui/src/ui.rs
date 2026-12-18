@@ -565,15 +565,21 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
         note.push_str(provider(selected.provider).1);
     }
     if !meters {
-        let [short, week] = meter_values(selected, state.pool_now_secs());
+        let [short, week] = meter_values(selected, state.pool_now_secs()).map(compact_quota);
         if !note.is_empty() {
             note.push(' ');
         }
-        note.push_str(&format!(
-            "5h {} 7d {}",
-            remaining_text(short),
-            remaining_text(week)
-        ));
+        // Preserve both complete readings, including the maximum "100%".
+        let width = usize::from(area.width);
+        let total = note.len() + short.chars().count() + week.chars().count() + 7;
+        if total > width + 2 {
+            note.clear();
+        }
+        if total > width && !note.is_empty() {
+            note.push_str(&format!("5h{short} 7d{week}"));
+        } else {
+            note.push_str(&format!("5h {short} 7d {week}"));
+        }
     }
     if !reset && meters && is_active && state.can_reset(selected) {
         if !note.is_empty() {
@@ -586,6 +592,8 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
     }
     let block = if note.is_empty() {
         block
+    } else if note.chars().count() + 2 > usize::from(area.width) {
+        block.title_bottom(note)
     } else {
         block.title_bottom(format!(" {note} "))
     };
@@ -977,7 +985,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
             Paragraph::new(shortcut_rows_with_targets(
                 area.width,
                 area.height,
-                &["Esc back", "↑↓ select", "Enter choose", "Home/End jump"],
+                state.picker_shortcuts(),
                 |_, _| {},
             )),
             area,
@@ -1498,15 +1506,34 @@ fn remaining_text(used: Option<BasisPoints>) -> String {
     }
 }
 
+// spec[impl ui.stats.compact]
+// One terminal cell shows how much remains, even with color disabled.
+// Reserve the baseline and full block for exactly empty and exactly full.
+fn compact_quota(used: Option<BasisPoints>) -> String {
+    let mut value = remaining_text(used);
+    if let Some(used) = used {
+        let left = 10_000_u16.saturating_sub(used.0);
+        let level = if left == 0 { 0 } else { (left / 1250).max(1) };
+        value.push(['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][usize::from(level)]);
+    }
+    value
+}
+
 fn quota_cell(used: Option<BasisPoints>, full: bool) -> Cell<'static> {
     let Some(bps) = used else {
         return Cell::from(" n/a").style(Style::default().fg(TEXT_MUTED));
     };
-    let left = remaining_text(used);
     let text = if full {
-        format!("{} {left:>4}", unicode_bar(10_000 - bps.0, 8))
+        format!(
+            "{} {:>4}",
+            unicode_bar(10_000 - bps.0, 8),
+            remaining_text(used)
+        )
+    } else if bps.0 == 0 {
+        // Four cells fit the full percentage alone.
+        remaining_text(used)
     } else {
-        format!("{left:>4}")
+        format!("{:>4}", compact_quota(used))
     };
     Cell::from(text).style(Style::default().fg(bps_color(bps.0)))
 }
