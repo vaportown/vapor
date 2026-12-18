@@ -590,8 +590,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Merge of main 4df66bdf into the 0.7.75 candidate. Main changed the Codex turn readers and continuity tests, reviewed there on dc95a95c: original progress during admission cancelled the switch, and the provider tests rejected foreign turns, later starts and activity after a refusal. This branch changed swap.rs only where the wrapper copies its own variables onto the client command, and private_file.rs, where the Unix reader is unchanged and Windows uses the non-following reader. Admission, original progress and the final switch are untouched by that copy. On the merged tree on a second Mac, all 489 provider tests and 248 wrapper tests for switching, rotation and health passed. The real PTY rotation tests passed, 189 of 198 in a run on a loaded machine and the other nine three of three alone.",
-    "fingerprint": "8e31ce5318e68e4806dd974c34465eb489c5648516be624c4c41eb0be7789c5e"
+    "evidence": "crates/vapor/src/swap.rs on fix/limit-menu-background-grace (rebased on 97af7ddc): limit_frame_current, limit_activity_allows, and the CheckOriginalBeforeStop still_limited check. After Pace::limit_background_grace (60 s) with the Claude limit menu still on screen, a working report alone no longer withdraws the switch; a redraw away from the menu, a permission, question, auth, or scoped block, or transcript progress still cancels it, so README step 3 (cancel once progress shows on screen or in the transcript) holds. Ran cargo test -p vapor --lib claude_dialog_open_still_blocks_idle_composer_limits_and_non_dialog_blocks and claude_limit_menu_outlasts_background_work_after_the_grace_period, cargo test -p vapor --test e2e_pty_rotation (18 passed), and the PTY part of scripts/long-tests.sh (passed).",
+    "fingerprint": "eea4b066e459b56fbca018d1e88a7d3d62bc78310bc7ad05d317ebf28f812c99"
   },
   "rotation.pane": {
     "assessment": "supported",
