@@ -287,8 +287,12 @@ fn exercise_terminal(binary: &Path, url: &str) {
         {
             return Err("The terminal did not shrink to 48 columns");
         }
-        // Nothing from the wide frame can satisfy the search assertion.
-        for _ in receive.try_iter().take(16) {}
+        // A resize acknowledgement only reports the PTY dimensions. Wait
+        // for the compact-only Enter shortcut before sending the next key.
+        // The key and its "detail" label have different terminal styles.
+        if !wait_for(&mut input, "Enter") {
+            return Err("The compact session shortcuts did not appear");
+        }
         input.write_all(b"/").map_err(|_| "start search")?;
         if !wait_for(&mut input, "Search sessions") {
             return Err("The compact terminal did not enter search");
