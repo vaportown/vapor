@@ -420,7 +420,12 @@ mod template {
                 &[],
             )?;
         }
-        Ok(VaporStore::with_conn(conn, device_id, fts5_enabled))
+        super::session_views::fresh_template_witness(&conn)?;
+        Ok(VaporStore::with_attached_conn(
+            conn,
+            device_id,
+            fts5_enabled,
+        ))
     }
 
     pub(super) fn fill_file(
@@ -3736,6 +3741,42 @@ mod tests {
         let daemon_file = VaporStore::open_with_search_log(&dir.join("daemon.db"), "h").unwrap();
         assert_eq!(contents(&daemon_mem), contents(&migrated));
         assert_eq!(contents(&daemon_file), contents(&migrated_file));
+        // The main database copy does not include attached databases or
+        // TEMP triggers. Compare those separately and exercise the trigger.
+        let witness = |store: &VaporStore| {
+            let db = store.inner.lock().unwrap();
+            let conn = &db.conn;
+            let schema = conn
+                .query(
+                    "SELECT name,sql FROM view_witness.sqlite_schema
+                 UNION ALL SELECT name,sql FROM temp.sqlite_schema
+                 WHERE name='vapor_session_view_witness' ORDER BY name",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                conn.query("PRAGMA view_witness.application_id", &[])
+                    .unwrap()[0]
+                    .get_i64(0),
+                1448302130
+            );
+            let stamp = || {
+                conn.query(
+                "SELECT e.stamp FROM _vapor_view_epoch e JOIN view_witness.session_view_witness_v1 w
+                 ON w.slot=e.slot AND w.stamp=e.stamp WHERE e.slot=1", &[],
+            ).unwrap()[0].get_string(0)
+            };
+            let before = stamp();
+            conn.exec_batch(
+                "UPDATE _vapor_view_epoch SET stamp=lower(hex(randomblob(16))) WHERE slot=1;",
+            )
+            .unwrap();
+            assert_ne!(before, stamp());
+            schema
+        };
+        let original = witness(&migrated);
+        assert_eq!(witness(&copied), original);
+        assert_eq!(witness(&daemon_mem), original);
         let tokens = [&migrated, &migrated_file, &daemon_mem, &daemon_file]
             .map(|store| store.search_log_bounds(None).unwrap().token);
         assert!(tokens.iter().all(|t| t.len() == 32), "{tokens:?}");

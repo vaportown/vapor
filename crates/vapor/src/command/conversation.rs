@@ -134,37 +134,21 @@ async fn history<T: serde::de::DeserializeOwned>(mode: &str, body: serde_json::V
     serde_json::from_value(row).ok()
 }
 
-// The attachment's own label and paths never name a file on this machine.
+#[cfg(test)]
+mod media_tests;
+
 // Save only after an explicit action and a fresh, revision-bound host read.
-fn save_attachment(report: &AttachmentReport) -> Option<Preview> {
+fn save_attachment(report: &AttachmentReport, folder: &std::path::Path) -> Option<Preview> {
     use base64::Engine;
     use std::io::Write;
-    let ext = match report.media_type.as_str() {
-        "image/png" => ".png",
-        "image/jpeg" => ".jpg",
-        "image/webp" => ".webp",
-        "image/avif" => ".avif",
-        "image/gif" => ".gif",
-        "video/mp4" => ".mp4",
-        "video/webm" => ".webm",
-        "video/quicktime" => ".mov",
-        "audio/mp4" => ".m4a",
-        "audio/mpeg" => ".mp3",
-        "audio/wav" => ".wav",
-        "audio/ogg" => ".ogg",
-        "application/pdf" => ".pdf",
-        "text/vnd.mermaid" => ".mmd",
-        "application/vnd.vapor.diagram+json" => ".json",
-        "image/svg+xml" => ".svg",
-        _ => return None,
-    };
+    let ext = report.file_suffix()?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&report.base64)
         .ok()?;
     let mut file = tempfile::Builder::new()
         .prefix("vapor-")
         .suffix(ext)
-        .tempfile_in(".")
+        .tempfile_in(folder)
         .ok()?;
     file.write_all(&bytes).ok()?;
     file.flush().ok()?;
@@ -183,7 +167,7 @@ async fn attachment(query: &AttachmentQuery, save: bool) -> Option<Preview> {
     let request = query.clone();
     tokio::task::spawn_blocking(move || {
         if save {
-            save_attachment(&report)
+            save_attachment(&report, std::path::Path::new("."))
         } else {
             // A valid attachment can exceed the decoder's limits or use
             // another format. Retrying the same bytes cannot change that.
