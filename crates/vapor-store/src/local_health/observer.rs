@@ -28,6 +28,7 @@ struct Entry {
 }
 
 pub(super) enum WriteKind<'a> {
+    SessionOpen,
     Other,
     SessionDecision {
         queued: Instant,
@@ -51,6 +52,7 @@ pub(super) fn write_queued(
     let mut step = Duration::from_millis(1);
     while let Err(error) = with_fault(&mut append) {
         let limit = match kind {
+            WriteKind::SessionOpen => Duration::from_millis(15),
             WriteKind::NativeApproval => DECISION,
             WriteKind::SessionDecision { queued, closing } => {
                 closing.get().map_or(DECISION, |at| {
@@ -66,6 +68,29 @@ pub(super) fn write_queued(
         pause(step.min(left));
         step = (step * 2).min(Duration::from_millis(4));
     }
+}
+
+/// WAL startup and the last connection closing can conflict across
+/// wrappers. Retry only a typed busy result before attaching the PTY.
+/// A disabled or unreadable store still means no observer. No samples
+/// exist until this process acquires the current opt-in generation.
+// spec[impl health.development.local] spec[impl health.sample.evidence]
+pub(super) fn open_for_session<T>(
+    mut open: impl FnMut() -> Result<Option<T>, String>,
+    elapsed: impl Fn() -> Duration,
+    pause: impl FnMut(Duration),
+) -> Option<T> {
+    let mut writer = None;
+    write_queued(
+        || {
+            writer = open()?;
+            Ok(writer.is_some())
+        },
+        elapsed,
+        pause,
+        WriteKind::SessionOpen,
+    );
+    writer
 }
 
 impl Observer {
@@ -94,7 +119,8 @@ impl Observer {
 
 impl Development {
     pub fn observe(&self, session: String) -> Option<Observer> {
-        let writer = self.writer().ok()??;
+        let start = Instant::now();
+        let writer = open_for_session(|| self.writer(), || start.elapsed(), thread::sleep)?;
         let permit = writer.permit(self);
         let (sender, receiver) = sync_channel::<Entry>(64);
         let closing = Arc::new(OnceLock::new());

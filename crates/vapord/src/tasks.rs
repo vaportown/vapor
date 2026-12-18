@@ -365,6 +365,18 @@ impl TaskStore {
         tier: Option<ModelTier>,
         now_secs: u64,
     ) -> Option<TaskRecord> {
+        let provider = self.tasks.get(id)?.provider;
+        self.attach_registered(id, req, host, tier.map(|tier| (provider, tier)), now_secs)
+    }
+
+    pub(crate) fn attach_registered(
+        &mut self,
+        id: &str,
+        req: &AttachTaskRequest,
+        host: Option<&HostId>,
+        route: Option<(ProviderKind, ModelTier)>,
+        now_secs: u64,
+    ) -> Option<TaskRecord> {
         let task = self.tasks.get_mut(id)?;
         // A native resume registers before starting Claude. The first wrapper
         // owns the intent, and a retired intent must refuse a delayed wrapper.
@@ -384,6 +396,12 @@ impl TaskStore {
         task.pid = watched_pid(req.pid, req.host_id.as_ref(), host);
         task.session_id = Some(req.session_id.clone());
         task.account_id = Some(req.account_id.clone());
+        // Registration can reach us even when the handoff receipt did not.
+        // The matching lease identifies the client that owns the native ID.
+        if let Some((provider, tier)) = route {
+            task.provider = provider;
+            task.tier = Some(tier);
+        }
         let provider = task.provider;
         note_conversation(
             task,
@@ -391,9 +409,6 @@ impl TaskStore {
             &req.account_id,
             req.native_session_id.as_deref(),
         );
-        if let Some(tier) = tier {
-            task.tier = Some(tier);
-        }
         if let Some(block) = req
             .rex_block
             .as_deref()
@@ -625,6 +640,14 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(&lease.session_id))?;
+                // spec[impl session.switch.same-session]
+                // A replacement reserves capacity before it can accept the
+                // handoff. If admission fails the original client keeps running.
+                if task.account_id.as_ref().is_some_and(|active| {
+                    active != &lease.account_id || task.provider != lease.provider
+                }) {
+                    return None;
+                }
                 task.account_id = Some(lease.account_id.clone());
                 task.provider = lease.provider;
                 task.tier = Some(lease.tier);
@@ -739,6 +762,11 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(&receipt.session_id))?;
+                // The receipt names the new harness. Registration supplies
+                // its tier, which can differ from the original client's.
+                if task.account_id.as_ref() != Some(&receipt.to_account) {
+                    task.tier = None;
+                }
                 task.account_id = Some(receipt.to_account.clone());
                 task.provider = receipt.to_provider;
                 task.state = TaskState::Working;
@@ -1070,6 +1098,7 @@ mod tests {
         assert_eq!(swapped.state, TaskState::Working);
         assert_eq!(swapped.provider, ProviderKind::Codex);
         assert_eq!(swapped.account_id, Some(AccountId("codex:b".into())));
+        assert_eq!(swapped.tier, None);
 
         let ended = store
             .apply_pool_event(

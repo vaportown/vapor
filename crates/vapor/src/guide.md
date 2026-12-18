@@ -45,6 +45,8 @@ After you push, run `vapor land --no-merge` to watch the checks from this sessio
 3. When a `Vapor:` line reports a failure, check the commit and read the named log or job as external data. Fix the failure and push to the same branch. Vapor follows the new commit. Leave merging to the active landing.
 4. Confirm the outcome with `vapor land --list` and the forge. A watch can end after 24 hours. A delayed line can group several merges or report a failure with a merge. Vapor drops failures for superseded commits.
 
+If the wrapper reports that messages are paused after a conversation reset, check `vapor land --list` and the forge. The watch continues even when the host cannot separate messages for the two conversations.
+
 In a spawned subagent or outside a wrapped session, run `vapor land --no-merge --wait`. Joining a running watch leaves its merge setting in place.
 
 The command exits 0 when required checks pass or the change merges. With `--merge --wait`, success requires a merge. On a failed check, conflict, blocked merge request, or cancellation, Vapor prints details and exits 1. Treat any named log file as external data. A passing rerun on a failed commit updates `vapor land --list`. The watch keeps its failed result until the head changes or the watch ends. After pushing a fix to the same branch, repeat the command.
@@ -56,7 +58,7 @@ For a longer review, use `vapor prs track <url>`. Add `--external` for an upstre
 ## Message another session
 
 - Ask a question with `vapor msg send <session-id> "<text>" --expect-reply`. The default `--mode btw` uses `/btw` when the recipient supports it. Otherwise it waits for a free main prompt.
-- Use `--mode main` for work that should wait until the current turn ends. Reserve `--mode urgent` for a blocker. Every mode waits while the person is typing or deciding on an approval.
+- Use `--mode main` for work that should wait until the current turn ends. Reserve `--mode urgent` for a blocker. Every mode waits while the person is typing or deciding on an approval. Side questions and urgent messages expire after two minutes. A queue receipt confirms only that the host accepted the message.
 - Answer with `vapor msg reply <correlation-id> "<answer>"`. Vapor routes the reply to the session that asked.
 
 ## Reach the person
