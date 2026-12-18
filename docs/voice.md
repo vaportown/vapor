@@ -13,7 +13,15 @@ vapor tui
 
 Over SSH, on another operating system, or without the app, `/voice` in the Vapor prompt explains why dictation is unavailable. Space keeps typing spaces.
 
-## Keys
+## Transcribe a meeting in Notes
+
+In a local Mac terminal, open the session’s Notes tab and press **n** for Meeting. Give it a title. Press **F3**, read the question, then press **Enter** to start or **Esc** to cancel. Vapor for Mac transcribes on this Mac. Use a terminal outside SSH and an app version that supports meeting transcription.
+
+While the timer runs, the caption can change. Only confirmed words enter the transcript. Press **F3** or **Esc** to finish and keep those words in the draft. After an interruption, review what was kept. Press **F3** and confirm again to resume. A recording ends after four hours, and the transcript holds up to 1 MiB. You can also type, paste or press **F2** for a two-minute segment.
+
+Press **Ctrl-S** to save, or press **Esc** in the editor and **Ctrl-D** to discard a draft. Saving a meeting leaves the session reply untouched. Personal notes have no recorder.
+
+## Prompt keys
 
 | When you want to | Use |
 | --- | --- |
@@ -29,7 +37,7 @@ Typing, **Esc**, and **Ctrl+C** pause a recording and keep the words so far. **C
 
 **Enter while listening sends the prompt.** Vapor waits for the final words and includes them. Anything you type after Enter starts the next draft. To read the transcription before you send, pause with F2 first.
 
-Each recording lasts at most two minutes. Press F2 to continue with another recording in the same prompt. Vapor accepts up to 64 KiB of dictated text per prompt and tells you when it reaches that limit.
+Each prompt recording lasts at most two minutes. Press F2 to continue with another recording in the same prompt. Vapor accepts up to 64 KiB of dictated text per prompt and tells you when it reaches that limit.
 
 ## If the microphone or Space seems unresponsive
 

@@ -925,6 +925,7 @@ impl TuiState {
                 out
             }
             SpeechEvent::Error(message) => self.voice_fail(&message),
+            SpeechEvent::Confirmed { .. } | SpeechEvent::Finished(_) => Vec::new(),
         }
     }
 

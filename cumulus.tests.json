@@ -1708,6 +1708,25 @@
       "after": "For a collapsed chapter, each reply also includes",
       "expect": []
     },
+    "notes.private-meeting-limit": {
+      "path": "crates/vapor-tui/src/app/panel/reader/microphone.rs",
+      "before": "const MEETING_CAP: Duration = Duration::from_secs(4 * 60 * 60);",
+      "after": "const MEETING_CAP: Duration = Duration::from_secs(3 * 60 * 60);",
+      "expect": ["notes.private"]
+    },
+    "notes.private-meeting-sequence": {
+      "path": "crates/vapor-tui/src/dictation/meeting.rs",
+      "before": "sequence > 0 &&",
+      "after": "sequence >= 0 &&",
+      "expect": ["notes.private"]
+    },
+    "notes.private-preview": {
+      "kind": "document",
+      "path": "docs/voice.md",
+      "before": "While the timer runs, the caption can change.",
+      "after": "Vapor includes the preview in each save.",
+      "expect": ["notes.private"]
+    },
     "notes.private-source": {
       "path": "crates/vapor-store/src/meeting_notes.rs",
       "before": "self.transcript.len() <= 1024 * 1024",
@@ -9020,7 +9039,7 @@
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 28.25",
+      "before": "\"executablesMiB\": 28.5",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]

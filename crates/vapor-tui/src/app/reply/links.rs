@@ -8,7 +8,7 @@ use crate::{GraphicsMode, dictation::VoiceDriver, handle_event};
 use crossterm::event::{Event, KeyEvent};
 
 fn event(state: &mut TuiState, input: Event) -> Option<Arc<InputRequest>> {
-    let mut recorder = VoiceDriver::new(Box::new(|| panic!("unexpected recorder")));
+    let mut recorder = VoiceDriver::new(Box::new(|_| panic!("unexpected recorder")));
     let actions = handle_event(state, &mut recorder, input, false);
     match actions.as_slice() {
         [] => None,

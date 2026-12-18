@@ -469,9 +469,9 @@
   },
   "notes.private": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "The isolated 0.7.57 CLI and daemon with checksum-pinned Trail 0.6.12 passed the full Mission lifecycle and test-panel-readers. The 7,300-second synthetic meeting survived the exact retry. The library omitted transcript text. The meeting tab kept the note ID. Wrong host and subject failed, deletion returned 404 on read, and the wrapped caller was refused all five Notes commands. The terminal reader still anchors the selected note to the current host and session.",
-    "fingerprint": "28b918630665f0c795c693727ffb58867d88c19fbd98683f518ce854af1e7185"
+    "date": "2026-12-18",
+    "evidence": "The 0.7.66 host replayed a 7,300-second synthetic transcript and an exact 1 MiB save. The private reader rejected a different host and session, recovered the note after removing only its synthetic session, and confirmed removal. A PTY using the terminal library, a test transport and a synthetic helper required visible confirmation, refused an older helper, dropped a preview on disconnect, required fresh consent to resume, and saved exactly the confirmed lines. The shared tab omitted the title and transcript. Replaying the same save returned one note. The session caller test denied every Notes route.",
+    "fingerprint": "426e49fe66a7151107ccc1ca46dffd9ce2da893d94958bed2d2cf50205355ac7"
   },
   "notification.permission": {
     "assessment": "supported",
@@ -530,8 +530,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "PR 638 CI run 50216325338 reported GNU, x86-64 musl and ARM64 musl runtimes of 22,824,056, 24,118,336 and 19,431,768 bytes. The sync and release_limits tests passed. Matched all four rows and the Trail limit to budgets.json. Checked both archive modes and 16 boundary cases with hard-linked commands, a distinct plugin host and a separate Trail file. Each exact limit passed and each one-byte excess failed.",
-    "fingerprint": "fc6e75d1dc62d1342b291eb239f1fb5d883fc705b8c27ccc8978b2cfab1aca82"
+    "evidence": "PR 642 CI run 50229452509 measured 29,623,168 bytes in the GNU package and 28.306358 MiB installed. The sync and release_limits tests passed. Checked both archive modes, all four target rows and the separate Trail limit. Verified hard-linked commands with a distinct plugin host at all 16 exact and one-byte-over boundaries.",
+    "fingerprint": "800606a7530048400eb121d8946feacf5fa14278b575e808ec7c6bf8e6e2775a"
   },
   "release.shares": {
     "assessment": "supported",
