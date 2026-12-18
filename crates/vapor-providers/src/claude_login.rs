@@ -324,6 +324,14 @@ pub struct CliLogin {
 impl CliLogin {
     /// Starts `<bin> auth login --claudeai --email <email>` for `profile`.
     pub fn start(bin: &str, profile: &Path, email: &str) -> Result<Self, String> {
+        // The browser helper below is a POSIX shell script. Refuse before creating
+        // a folder where no such shell can run it.
+        if !cfg!(unix) {
+            return Err(
+                "Vapor could not start the sign-in: renewing a Claude Code sign-in is not supported on this platform"
+                    .into(),
+            );
+        }
         let dir = std::env::temp_dir().join(format!(
             "vapor-claude-login-{}-{}-{:016x}",
             std::process::id(),
