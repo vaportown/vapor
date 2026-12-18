@@ -75,7 +75,8 @@ pub fn evaluate_pool_horizon(
     let mut parked_available_count = 0u32;
     let mut next_replenish_at_secs: Option<u64> = None;
     let mut estimated_pool_remaining_microfuel = 0i64;
-    let mut remaining_bps_on_standing: Vec<u16> = Vec::new();
+    // Only the single-harness case uses the individual reading.
+    let mut standing_bps = 0;
     let mut saw_observed_meter = false;
 
     for acc in accounts {
@@ -84,27 +85,19 @@ pub fn evaluate_pool_horizon(
         {
             continue;
         }
-        if matches!(
-            acc.readiness,
-            AccountReadiness::Held { .. } | AccountReadiness::SignedOut
-        ) {
-            continue;
-        }
-        if acc.usage.is_some() || matches!(acc.readiness, AccountReadiness::Limited { .. }) {
-            saw_observed_meter = true;
-        }
-
-        // Collect earliest future reset timestamp from limited or partially used harnesses.
-        if let AccountReadiness::Limited {
-            resets_at_secs: Some(reset),
-            ..
-        } = &acc.readiness
-            && *reset > now_secs
-        {
-            next_replenish_at_secs =
-                Some(next_replenish_at_secs.map_or(*reset, |cur| cur.min(*reset)));
+        match acc.readiness {
+            AccountReadiness::Held { .. } | AccountReadiness::SignedOut => continue,
+            AccountReadiness::Ready => {}
+            AccountReadiness::Limited { resets_at_secs, .. } => {
+                saw_observed_meter = true;
+                if let Some(reset) = resets_at_secs.filter(|&at| at > now_secs) {
+                    next_replenish_at_secs =
+                        Some(next_replenish_at_secs.map_or(reset, |cur| cur.min(reset)));
+                }
+            }
         }
         if let Some(usage) = &acc.usage {
+            saw_observed_meter = true;
             for window in [usage.five_hour.as_ref(), usage.weekly.as_ref()]
                 .into_iter()
                 .flatten()
@@ -120,25 +113,16 @@ pub fn evaluate_pool_horizon(
         }
 
         let remaining_bps = effective_remaining_bps(acc, now_secs);
-        let slot_state = ExclusiveSlotMeta::from_record(acc).map(|m| m.state);
-        let has_headroom = remaining_bps > EXHAUSTED_REMAINING_BPS
-            && (acc.readiness == AccountReadiness::Ready
-                || slot_state == Some(ExclusiveSlotState::Parked)
-                || matches!(
-                    acc.readiness,
-                    AccountReadiness::Limited {
-                        resets_at_secs: Some(reset),
-                        ..
-                    } if reset <= now_secs
-                ));
-
-        if has_headroom {
+        // Held and signed-out harnesses were skipped above. A pending limit
+        // contributes zero even when its slot is parked.
+        if remaining_bps > EXHAUSTED_REMAINING_BPS {
+            let slot_state = ExclusiveSlotMeta::from_record(acc).map(|m| m.state);
             if slot_state == Some(ExclusiveSlotState::Parked) {
                 parked_available_count = parked_available_count.saturating_add(1);
             } else {
                 active_ready_count = active_ready_count.saturating_add(1);
             }
-            remaining_bps_on_standing.push(remaining_bps);
+            standing_bps = remaining_bps;
             let micro = (i128::from(config.default_window_capacity_microfuel.max(0))
                 * i128::from(remaining_bps))
                 / 10_000;
@@ -175,10 +159,7 @@ pub fn evaluate_pool_horizon(
                 .into(),
         )
     } else if estimated_pool_remaining_microfuel <= reserve
-        || (last_standing_harness
-            && remaining_bps_on_standing
-                .first()
-                .is_some_and(|bps| *bps <= config.last_harness_reserve_below_bps))
+        || (last_standing_harness && standing_bps <= config.last_harness_reserve_below_bps)
     {
         (
             FuelPressureBand::ProtectedReserve,
@@ -187,9 +168,7 @@ pub fn evaluate_pool_horizon(
         )
     } else if last_standing_harness
         && (estimated_pool_remaining_microfuel <= required_with_margin
-            || remaining_bps_on_standing
-                .first()
-                .is_some_and(|bps| *bps <= config.last_harness_conserve_below_bps))
+            || standing_bps <= config.last_harness_conserve_below_bps)
     {
         (
             FuelPressureBand::Conserving,
@@ -245,25 +224,14 @@ fn effective_remaining_bps(acc: &AccountRecord, now_secs: u64) -> u16 {
         // rather than zero so new enrollments do not trip false reserve locks.
         return BasisPoints::FULL.0;
     };
-    let rem_5h = usage.five_hour.as_ref().map(|w| {
-        if w.resets_at_secs.is_some_and(|r| r <= now_secs) {
-            BasisPoints::FULL.0
-        } else {
-            w.used.remaining()
-        }
-    });
-    let rem_weekly = usage.weekly.as_ref().map(|w| {
-        if w.resets_at_secs.is_some_and(|r| r <= now_secs) {
-            BasisPoints::FULL.0
-        } else {
-            w.used.remaining()
-        }
-    });
-    match (rem_5h, rem_weekly) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) | (None, Some(a)) => a,
-        (None, None) => BasisPoints::FULL.0,
-    }
+    usage
+        .five_hour
+        .iter()
+        .chain(&usage.weekly)
+        .filter(|w| w.resets_at_secs.is_none_or(|reset| reset > now_secs))
+        .map(|w| w.used.remaining())
+        .min()
+        .unwrap_or(BasisPoints::FULL.0)
 }
 
 const fn work_class_key(class: WorkClass) -> &'static str {
@@ -306,6 +274,7 @@ pub fn modulate_family_order(
     class: WorkClass,
     pressure: FuelPressureBand,
 ) -> Vec<ModelFamily> {
+    use ModelFamily::*;
     if pressure == FuelPressureBand::Abundant || order.is_empty() {
         return order.to_vec();
     }
@@ -316,18 +285,20 @@ pub fn modulate_family_order(
             within_cap.push(family);
         }
     }
-    // Append lighter fallback families when none of the owner's preferred families sit at
-    // or below the cap, keeping the owner's chosen providers first.
+    // Each provider has a family under either cap. Keep the same providers
+    // when every preferred family exceeds the cap.
     if within_cap.is_empty() {
-        let preferred_providers: Vec<ProviderKind> = order.iter().map(|f| f.provider()).collect();
-        for fallback in default_conservation_families(cap) {
-            if preferred_providers.contains(&fallback.provider()) {
-                within_cap.push(*fallback);
-            }
-        }
-        if within_cap.is_empty() {
-            for fallback in default_conservation_families(cap) {
-                within_cap.push(*fallback);
+        let fallbacks: &[ModelFamily] = if cap == ModelTier::Hydrogen {
+            &[Hydrogen, Sonnet, Terra]
+        } else {
+            &[Neon, Opus, Sol, Hydrogen, Sonnet, Terra]
+        };
+        for &fallback in fallbacks {
+            if order
+                .iter()
+                .any(|family| family.provider() == fallback.provider())
+            {
+                within_cap.push(fallback);
             }
         }
     }
@@ -339,15 +310,6 @@ const fn tier_rank(tier: ModelTier) -> u8 {
         ModelTier::Hydrogen => 0,
         ModelTier::Standard => 1,
         ModelTier::Frontier => 2,
-    }
-}
-
-const fn default_conservation_families(cap: ModelTier) -> &'static [ModelFamily] {
-    use ModelFamily::*;
-    match cap {
-        ModelTier::Hydrogen => &[Hydrogen, Sonnet, Terra],
-        ModelTier::Standard => &[Neon, Opus, Sol, Hydrogen, Sonnet, Terra],
-        ModelTier::Frontier => &[Fable, Astra, Carbon, Opus, Neon, Sol],
     }
 }
 
@@ -406,6 +368,113 @@ mod tests {
             .apply_to_record(&mut record);
         }
         record
+    }
+
+    #[test]
+    fn only_meters_in_the_requested_pool_can_trigger_reserve_pressure() {
+        let provider = ProviderKind::Claude;
+        let mut new = harness("new", provider, 0, None, false);
+        new.usage = None;
+        let mut held = harness("held", provider, 90, Some(1_200), false);
+        held.readiness = AccountReadiness::Held {
+            reason: "pause".into(),
+        };
+        let mut out = harness("out", provider, 60, Some(1_100), false);
+        out.readiness = AccountReadiness::SignedOut;
+        let other = harness("other", ProviderKind::Codex, 80, Some(1_500), false);
+        let config = FuelGovernorConfig {
+            interactive_reserve_microfuel: i64::MAX,
+            ..Default::default()
+        };
+        let pool = evaluate_pool_horizon(
+            &[new, held, out, other],
+            Some(provider),
+            &[],
+            &config,
+            1_000,
+        );
+        assert_eq!(pool.active_ready_count, 1);
+        assert_eq!(pool.next_replenish_at_secs, None);
+        assert_eq!(pool.pressure, FuelPressureBand::Abundant);
+    }
+
+    #[test]
+    fn a_reset_returns_only_the_capacity_the_other_window_leaves() {
+        let provider = ProviderKind::Antigravity;
+        let mut active = harness("active", provider, 95, Some(2_000), false);
+        active.usage.as_mut().unwrap().weekly = Some(QuotaWindow {
+            used: BasisPoints(9_000),
+            resets_at_secs: Some(2_100),
+            window_secs: 604_800,
+        });
+        let parked = harness("parked", provider, 100, Some(2_000), true);
+        let demand = |due_at_secs: u64| ScheduledMissionDemand {
+            mission_id: due_at_secs.to_string(),
+            due_at_secs,
+            estimated_microfuel: 70_000_000,
+            work_class: WorkClass::Complex,
+        };
+        let pool = [active, parked];
+        let forecast = |now| {
+            evaluate_pool_horizon(
+                &pool,
+                None,
+                &[demand(2_100), demand(2_101)],
+                &FuelGovernorConfig::default(),
+                now,
+            )
+        };
+        let before = forecast(1_999);
+        assert_eq!(before.next_replenish_at_secs, Some(2_000));
+        assert_eq!(before.estimated_pool_remaining_microfuel, 0);
+        assert_eq!(before.committed_mission_demand_microfuel, 0);
+        assert!(!before.missions_admitted);
+        let first = forecast(2_000);
+        assert_eq!(
+            (first.active_ready_count, first.parked_available_count),
+            (1, 1)
+        );
+        assert_eq!(first.next_replenish_at_secs, Some(2_100));
+        assert_eq!(first.committed_mission_demand_microfuel, 70_000_000);
+        assert_eq!(first.estimated_pool_remaining_microfuel, 110_000_000);
+        assert_eq!(first.pressure, FuelPressureBand::Conserving);
+        let both = forecast(2_100);
+        assert_eq!(both.estimated_pool_remaining_microfuel, 200_000_000);
+        assert_eq!(both.pressure, FuelPressureBand::Abundant);
+    }
+
+    #[test]
+    fn automatic_routing_caps_every_requested_tier() {
+        use FuelPressureBand::*;
+        use ModelTier::{Frontier, Hydrogen, Standard};
+        let tiers = [Frontier, Standard, Hydrogen];
+        for (pressure, expected) in [
+            (Abundant, tiers),
+            (Conserving, [Standard, Standard, Hydrogen]),
+            (ProtectedReserve, [Hydrogen; 3]),
+        ] {
+            assert_eq!(
+                tiers.map(|tier| modulate_model_tier(tier, pressure)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn lighter_fallbacks_keep_the_requested_provider() {
+        use FuelPressureBand::*;
+        use ModelFamily::*;
+        for (high, medium, low) in [
+            (Fable, Opus, Sonnet),
+            (Astra, Sol, Terra),
+            (Carbon, Neon, Hydrogen),
+        ] {
+            let order = |pressure| modulate_family_order(&[high], WorkClass::Complex, pressure);
+            assert_eq!(order(Abundant), [high]);
+            assert_eq!(order(Conserving), [medium, low]);
+            assert_eq!(order(ProtectedReserve), [low]);
+        }
+        assert!(modulate_family_order(&[], WorkClass::Taste, Conserving).is_empty());
     }
 
     #[test]

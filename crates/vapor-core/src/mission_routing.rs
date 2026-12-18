@@ -389,9 +389,23 @@ mod tests {
             [Sonnet, Terra, Hydrogen]
         );
         assert_eq!(
-            prefs.choice_order(WorkClass::Complex, ModelChoice::Terra),
-            [Terra]
+            prefs.choice_order(WorkClass::Complex, ModelChoice::Frontier),
+            [Astra, Fable, Carbon]
         );
+        for (choice, family, id) in [
+            (ModelChoice::Fable, Fable, "claude-fable-7-2"),
+            (ModelChoice::Astra, Astra, "gpt-7.2-astra"),
+            (ModelChoice::Carbon, Carbon, "gemini-7.2-carbon"),
+            (ModelChoice::Opus, Opus, "claude-opus-7-2"),
+            (ModelChoice::Neon, Neon, "gemini-7.2-neon"),
+            (ModelChoice::Sol, Sol, "gpt-7.2-sol"),
+            (ModelChoice::Sonnet, Sonnet, "claude-sonnet-7-2"),
+            (ModelChoice::Terra, Terra, "gpt-7.2-terra"),
+            (ModelChoice::Hydrogen, Hydrogen, "gemini-7.2-hydrogen"),
+        ] {
+            assert_eq!(prefs.choice_order(WorkClass::Complex, choice), [family]);
+            assert_eq!(ModelFamily::release(id), Some((family, vec![7, 2, 0, 0])));
+        }
         assert_eq!(
             prefs.choice_order(WorkClass::Complex, ModelChoice::Auto),
             prefs.complex
@@ -446,6 +460,17 @@ mod tests {
         assert!(edited.validate().is_err());
     }
     #[test]
+    fn a_saved_preference_must_fit_and_use_the_supported_version() {
+        let mut prefs = MissionRoutingPreferences::default();
+        let mut bytes = serde_json::to_vec(&prefs).unwrap();
+        bytes.resize(16_384, b' ');
+        assert_eq!(MissionRoutingPreferences::parse(&bytes).unwrap(), prefs);
+        bytes.push(b' ');
+        assert!(MissionRoutingPreferences::parse(&bytes).is_err());
+        prefs.version = 2;
+        assert!(MissionRoutingPreferences::parse(&serde_json::to_vec(&prefs).unwrap()).is_err());
+    }
+    #[test]
     fn release_order_is_numeric_and_variants_are_distinct() {
         assert!(
             ModelFamily::release("gpt-7.11-astra")
@@ -461,6 +486,8 @@ mod tests {
         );
         assert!(ModelFamily::release("gpt-7.10-astra") > ModelFamily::release("gpt-7.9-astra"));
         for id in [
+            "claude-unknown-5",
+            "claude-opus-5-7-1-2",
             "gpt-8-sol-mini",
             "claude-opus-auto",
             "gemini-4-neon-preview",

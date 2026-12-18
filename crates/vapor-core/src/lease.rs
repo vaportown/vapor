@@ -192,12 +192,15 @@ impl PoolLedger {
             self.leases.entry(lease.token).or_insert(lease);
         }
 
-        let account_ids: Vec<AccountId> = self.accounts.keys().cloned().collect();
-        for id in account_ids {
-            let (active, frontier) = self.count_leases_for_account(&id);
-            if let Some((_, acc)) = self.accounts.get_mut(&id) {
-                acc.active_sessions = active;
-                acc.active_frontier_sessions = frontier;
+        // Recount the final map once. It includes live leases from earlier batches
+        // and only the first accepted record for each fencing token.
+        for (_, account) in self.accounts.values_mut() {
+            account.active_sessions = 0;
+            account.active_frontier_sessions = 0;
+        }
+        for lease in self.leases.values() {
+            if let Some((_, account)) = self.accounts.get_mut(&lease.account_id) {
+                count_session(account, lease.tier);
             }
         }
     }
@@ -716,10 +719,7 @@ impl PoolLedger {
 
         self.leases.insert(token, lease.clone());
         if let Some((_, acc)) = self.accounts.get_mut(&account_id) {
-            acc.active_sessions = acc.active_sessions.saturating_add(1);
-            if tier == ModelTier::Frontier {
-                acc.active_frontier_sessions = acc.active_frontier_sessions.saturating_add(1);
-            }
+            count_session(acc, tier);
         }
 
         Some(lease)
@@ -791,7 +791,8 @@ impl PoolLedger {
 
     /// Checks all ledger accounting and fencing invariants.
     pub fn verify_invariants(&self) -> Result<(), String> {
-        let mut seen_pairs = BTreeSet::new();
+        // Map keys are unique. Matching each token to its key also proves that
+        // no (session, token) pair occurs twice.
         for (&token, lease) in &self.leases {
             if lease.token != token {
                 return Err(format!(
@@ -805,15 +806,21 @@ impl PoolLedger {
                     token.0, self.next_token
                 ));
             }
-            if !seen_pairs.insert((lease.session_id.clone(), token)) {
+            if !self.accounts.contains_key(&lease.account_id) {
                 return Err(format!(
-                    "duplicate active lease for ({:?}, {:?})",
-                    lease.session_id, token
+                    "lease {} names missing account {}",
+                    token.0, lease.account_id.0
                 ));
             }
         }
 
         for (id, (_, acc)) in &self.accounts {
+            if acc.active_frontier_sessions > acc.active_sessions {
+                return Err(format!(
+                    "account {} active_frontier_sessions={} > active_sessions={}",
+                    id.0, acc.active_frontier_sessions, acc.active_sessions
+                ));
+            }
             let (active, frontier) = self.count_leases_for_account(id);
             if acc.active_sessions != active {
                 return Err(format!(
@@ -825,12 +832,6 @@ impl PoolLedger {
                 return Err(format!(
                     "account {} active_frontier_sessions={} != live frontier leases {}",
                     id.0, acc.active_frontier_sessions, frontier
-                ));
-            }
-            if acc.active_frontier_sessions > acc.active_sessions {
-                return Err(format!(
-                    "account {} active_frontier_sessions={} > active_sessions={}",
-                    id.0, acc.active_frontier_sessions, acc.active_sessions
                 ));
             }
         }
@@ -850,6 +851,13 @@ impl PoolLedger {
             }
         }
         (active, frontier)
+    }
+}
+
+fn count_session(account: &mut AccountRecord, tier: ModelTier) {
+    account.active_sessions = account.active_sessions.saturating_add(1);
+    if tier == ModelTier::Frontier {
+        account.active_frontier_sessions = account.active_frontier_sessions.saturating_add(1);
     }
 }
 
@@ -971,6 +979,80 @@ mod tests {
             has_queued_images: false,
             ttl_secs: 60,
         }
+    }
+
+    #[test]
+    fn releasing_a_pause_preserves_the_session_deadline_and_latest_sign_in_state() {
+        let mut ledger = PoolLedger::default();
+        let mut row = make_account("work", ProviderKind::Claude);
+        let id = row.id.clone();
+        row.readiness = crate::ranking::hold_readiness("maintenance".into(), None);
+        ledger.upsert_account(row);
+        let pause = crate::ranking::hold_readiness("maintenance".into(), Some(300));
+        ledger.set_account_readiness(&id, pause).unwrap();
+        let mut edited = ledger.note_account_limit(&id, 200, 100).unwrap();
+        // An edit to the label need not know how the ledger stores a cooldown.
+        edited.facets.clear();
+        edited.label = "renamed".into();
+        ledger.upsert_account(edited);
+        let before = ledger.account_revisions();
+        let released = ledger
+            .release_account_hold(&id, AccountReadiness::SignedOut, 110)
+            .unwrap();
+        assert!(ledger.account_revisions()[&id] > before[&id]);
+        assert_eq!(released.readiness, quota_readiness(200));
+        assert_eq!(*provider_readiness(&released), AccountReadiness::SignedOut);
+        assert_eq!(account_quota_deadline(&released, 199), Some(200));
+        assert_eq!(account_quota_deadline(&released, 200), None);
+        let expired = ledger.expire_limits(200);
+        assert_eq!(expired[0].readiness, AccountReadiness::SignedOut);
+        assert_eq!(
+            *provider_readiness(&expired[0]),
+            AccountReadiness::SignedOut
+        );
+        let signed_in = ledger
+            .observe_account_readiness(&id, AccountReadiness::Ready)
+            .unwrap();
+        assert_eq!(signed_in.readiness, AccountReadiness::Ready);
+    }
+
+    #[test]
+    fn clearing_a_revised_meter_lifts_only_its_own_limit() {
+        let mut ledger = PoolLedger::new();
+        let row = make_account("work", ProviderKind::Claude);
+        let id = row.id.clone();
+        assert!(!ledger.sync_meter_readiness(&id, 100));
+        ledger.upsert_account(row);
+        for (at, until) in [(100, 180), (110, 220)] {
+            ledger
+                .update_account_usage(
+                    &id,
+                    UsageSnapshot {
+                        observed_at_secs: at,
+                        weekly: Some(weekly(10_000, Some(until))),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(ledger.sync_meter_readiness(&id, at));
+            let updated = ledger.get_account(&id).unwrap();
+            assert_eq!(lifts_at(&updated.readiness), Some(until));
+            assert_eq!(account_quota_deadline(updated, at), Some(until));
+        }
+        let pause = crate::ranking::hold_readiness("pause".into(), Some(300));
+        ledger.set_account_readiness(&id, pause.clone()).unwrap();
+        ledger.clear_account_usage(&id).unwrap();
+        assert!(ledger.sync_meter_readiness(&id, 120));
+        let held = ledger.get_account(&id).unwrap();
+        assert_eq!(held.readiness, pause);
+        assert_eq!(account_quota_deadline(held, 120), None);
+        let rev = ledger.account_revision(&id);
+        assert!(!ledger.sync_meter_readiness(&id, 121));
+        assert_eq!(ledger.account_revision(&id), rev);
+        let released = ledger
+            .release_account_hold(&id, AccountReadiness::Ready, 122)
+            .unwrap();
+        assert_eq!(released.readiness, AccountReadiness::Ready);
     }
 
     #[test]
@@ -1276,7 +1358,105 @@ mod tests {
     }
 
     #[test]
+    fn a_preference_cannot_activate_a_parked_or_switching_slot() {
+        use vapor_proto::{DrainStrategy, ExclusiveSlotMeta, ExclusiveSlotState, FuelPressureBand};
+        for state in [
+            ExclusiveSlotState::Active,
+            ExclusiveSlotState::Parked,
+            ExclusiveSlotState::Switching,
+        ] {
+            let mut ledger = PoolLedger::new();
+            let mut local = make_account("local", ProviderKind::Claude);
+            let preferred = local.id.clone();
+            ExclusiveSlotMeta {
+                state,
+                email: None,
+                browser_profile: None,
+                last_active_at_secs: None,
+                last_switch_error: None,
+            }
+            .apply_to_record(&mut local);
+            ledger.upsert_account(local);
+            ledger.upsert_account(make_account("other", ProviderKind::Codex));
+            let mut req = make_req("s", ProviderKind::Claude, ModelTier::Frontier);
+            req.allow_model_fallback = false;
+            let mut acquire = |req: &AcquireLeaseRequest| {
+                ledger.acquire_with_governor(
+                    req,
+                    100,
+                    &RoutingPolicy::default(),
+                    Some(&preferred),
+                    &BTreeMap::new(),
+                    DrainStrategy::SequentialDrain,
+                    FuelPressureBand::ProtectedReserve,
+                )
+            };
+            if state != ExclusiveSlotState::Active {
+                req.allow_cross_provider = false;
+                assert!(acquire(&req).is_none());
+                req.allow_cross_provider = true;
+            }
+            let lease = acquire(&req).unwrap();
+            assert_eq!(
+                lease.account_id,
+                if state == ExclusiveSlotState::Active {
+                    preferred
+                } else {
+                    AccountId("other".into())
+                }
+            );
+            assert_eq!(lease.tier, ModelTier::Frontier);
+            ledger.verify_invariants().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_invariant_check_detects_each_broken_link_between_tokens_and_counts() {
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(make_account("a", ProviderKind::Claude));
+        let req = make_req("s", ProviderKind::Claude, ModelTier::Frontier);
+        let lease = ledger
+            .acquire(&req, 100, &RoutingPolicy::default())
+            .unwrap();
+        ledger.verify_invariants().unwrap();
+        let mut wrong_key = ledger.clone();
+        wrong_key.leases.get_mut(&lease.token).unwrap().token = LeaseToken(0);
+        assert!(wrong_key.verify_invariants().is_err());
+        let mut orphan = ledger.clone();
+        orphan.accounts.remove(&lease.account_id);
+        assert!(orphan.verify_invariants().is_err());
+        let mut stale = ledger.clone();
+        stale.next_token = lease.token.0;
+        assert!(stale.verify_invariants().is_err());
+        let mut impossible = ledger.clone();
+        impossible
+            .accounts
+            .get_mut(&lease.account_id)
+            .unwrap()
+            .1
+            .active_sessions = 0;
+        assert!(impossible.verify_invariants().is_err());
+        let mut extra = ledger.clone();
+        extra
+            .accounts
+            .get_mut(&lease.account_id)
+            .unwrap()
+            .1
+            .active_sessions += 1;
+        assert!(extra.verify_invariants().is_err());
+        ledger
+            .accounts
+            .get_mut(&lease.account_id)
+            .unwrap()
+            .1
+            .active_frontier_sessions = 0;
+        assert!(ledger.verify_invariants().is_err());
+    }
+
+    #[test]
     fn import_accounts_is_insert_only_by_id_and_config_dir() {
+        assert_eq!(normalize_config_dir(" /// "), "/");
+        assert_ne!(normalize_config_dir(" "), normalize_config_dir("/"));
         let mut ledger = PoolLedger::new();
         let mut existing = make_account("claude:work", ProviderKind::Claude);
         existing.label = "Custom Label".to_string();
@@ -1742,6 +1922,51 @@ mod tests {
     }
 
     #[test]
+    fn restoring_in_batches_counts_only_the_first_live_owner_of_each_token() {
+        let mut ledger = PoolLedger::new();
+        let mut a = make_account("a", ProviderKind::Claude);
+        let b = make_account("b", ProviderKind::Claude);
+        ledger.upsert_account(a.clone());
+        ledger.upsert_account(b.clone());
+        let req = make_req("s", ProviderKind::Claude, ModelTier::Frontier);
+        let live = ledger
+            .acquire(&req, 100, &RoutingPolicy::default())
+            .unwrap();
+        assert_eq!(live.account_id, a.id);
+        let revisions = ledger.account_revisions();
+        let other = Lease {
+            account_id: b.id.clone(),
+            tier: ModelTier::Standard,
+            ..live.clone()
+        };
+        let next = Lease {
+            token: LeaseToken(2),
+            ..other.clone()
+        };
+        // A collision with a live lease, then a replay that changes its tier.
+        ledger.restore_leases(vec![other, next.clone()], 101);
+        ledger.restore_leases(
+            vec![Lease {
+                tier: ModelTier::Frontier,
+                ..next.clone()
+            }],
+            102,
+        );
+        ledger.verify_invariants().unwrap();
+        assert_eq!(ledger.get_lease(live.token), Some(&live));
+        assert_eq!(ledger.get_lease(next.token), Some(&next));
+        a.active_sessions = 1;
+        a.active_frontier_sessions = 1;
+        assert_eq!(ledger.get_account(&a.id), Some(&a));
+        assert_eq!(ledger.get_account(&b.id).unwrap().active_sessions, 1);
+        assert_eq!(
+            ledger.get_account(&b.id).unwrap().active_frontier_sessions,
+            0
+        );
+        assert_eq!(ledger.account_revisions(), revisions);
+    }
+
+    #[test]
     fn restore_leases_filters_expired_advances_next_token_and_recomputes_counts() {
         let mut ledger = PoolLedger::new();
         ledger.upsert_account(make_account("claude:a", ProviderKind::Claude));
@@ -1957,6 +2182,8 @@ mod tests {
                         for account in snapshot.accounts { restored.upsert_account(account); }
                         restored.restore_token_watermark(snapshot.metadata["lease_token_watermark"].parse().unwrap());
                         restored.restore_leases(snapshot.leases, now);
+                        // A restart that dropped every lease could still balance its counts.
+                        prop_assert_eq!(restored.snapshot(now), ledger.snapshot(now));
                         ledger = restored;
                     }
                 }

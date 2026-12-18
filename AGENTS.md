@@ -66,6 +66,16 @@ Before planning public guides, articles, comparisons, or marketing copy, read th
 
 ## Verification & architecture
 
+### Replacing an implementation
+
+Compare the old and proposed code on the same inputs. Include the caller's output, side effects, and recovery after an error. For a bug fix, name the case where the results should differ. Try a deliberately wrong implementation to see whether the check catches it. Keep the smallest independent test that would catch the mistake again.
+
+Measure the cost that motivated the change. For a dependency, compare the same target and features with `cargo tree --locked --edges normal,build` and measure the shipped artifact separately. A smaller graph can save build work even when the linker discarded the code. Include the cost of any new maintenance or checks in the decision. Keep the simpler implementation when the benefit falls within measurement noise.
+
+The Lean CI job also runs `python3 -I proofs/check-routing-coverage.py` for ranking, leases, rotation, exclusive slots, health, fuel forecasts, and Mission routing. Install the matching tools with `rustup component add llvm-tools-preview`. The check flags unexecuted mapped lines outside the unit test modules, except lone closing braces. Keep assertions about the result even when the line already runs.
+
+### Checks by crate
+
 | Crate / directory | Required verification | Explicitly out of scope |
 | :--- | :--- | :--- |
 | **`vapor-core`** | Rust newtypes + **`proptest` PBT** + **`vapor-sim` DST** + **TLA+** (when changing `InPlaceRotation` / `PoolLease` protocol) + **Lean 4** (`proofs/check.sh`: kernel axiom audit + differential `proptest` parity against `vapor-proofs-oracle` when changing `ranking.rs` or `lease.rs`) | None |
