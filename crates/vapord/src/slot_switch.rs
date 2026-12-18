@@ -1485,7 +1485,7 @@ mod tests {
         let local = response
             .imported
             .iter()
-            .find(|row| row.id.0 == "antigravity:local")
+            .find(|row| row.id.0 == "agy:local")
             .unwrap();
         assert_eq!(slot_meta(local).state, ExclusiveSlotState::Parked);
         assert_eq!(

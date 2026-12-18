@@ -497,8 +497,9 @@ pub(crate) fn antigravity_meter_owner<'a>(
     local: impl Iterator<Item = &'a AccountRecord>,
 ) -> Option<&'a vapor_proto::AccountId> {
     let row = vapor_providers::antigravity::native_owner(local)?;
-    (row.id.0 == "antigravity:local" || row.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET))
-        .then_some(&row.id)
+    (vapor_providers::import::is_local_antigravity_id(&row.id.0)
+        || row.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET))
+    .then_some(&row.id)
 }
 
 /// Antigravity does not identify the refused group in every session.

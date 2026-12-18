@@ -4539,7 +4539,15 @@ impl DaemonState {
     ///
     /// A current enrollment with a reset offer also emits `PoolEvent::ResetEligible`
     /// and starts the configured reset hook.
-    pub async fn upsert_account(&self, mut account: AccountRecord) -> io::Result<AccountRecord> {
+    pub async fn upsert_account(&self, account: AccountRecord) -> io::Result<AccountRecord> {
+        self.save_account(account, false).await
+    }
+
+    pub(crate) async fn save_account(
+        &self,
+        mut account: AccountRecord,
+        allocate: bool,
+    ) -> io::Result<AccountRecord> {
         // Full account edits may contain a stale view; only the scoped facet endpoint owns
         // general facets, while daemon-validated exclusive-slot metadata stays on the record.
         let slot_meta = vapor_proto::ExclusiveSlotMeta::from_record(&account);
@@ -4547,9 +4555,12 @@ impl DaemonState {
         if let Some(meta) = slot_meta {
             meta.apply_to_record(&mut account);
         }
-        let account_id = account.id.clone();
         let (mut stored, revision) = {
             let mut ledger = self.inner.ledger.write().await;
+            if allocate {
+                vapor_providers::onboarding::prepare_add(&ledger, &mut account);
+            }
+            let account_id = account.id.clone();
             // Preserve previously stored exclusive-slot metadata if the edit omitted it.
             if vapor_proto::ExclusiveSlotMeta::from_record(&account).is_none()
                 && let Some(prev) = ledger.get_account(&account_id)
@@ -5719,7 +5730,7 @@ impl DaemonState {
         let (Some(account), Some(revision)) = (account, revision) else {
             let inferred_provider = if account_id.0.starts_with("codex:") {
                 ProviderKind::Codex
-            } else if account_id.0.starts_with("antigravity:") {
+            } else if account_id.0.starts_with("antigravity:") || account_id.0.starts_with("agy:") {
                 ProviderKind::Antigravity
             } else {
                 ProviderKind::Claude

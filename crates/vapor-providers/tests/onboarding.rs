@@ -651,6 +651,8 @@ done
         result
     };
     let row = scan(&mut ledger, "read").response.imported.pop().unwrap();
+    assert_eq!(row.id.0, "codex:test-example");
+    assert_eq!(row.label, "Codex (default)");
     assert_eq!(row.readiness, AccountReadiness::Ready);
     for reason in ["Duplicate provider seat", "Local seat identity unavailable"] {
         let blocked = AccountReadiness::Limited {
@@ -1268,4 +1270,66 @@ fn conflicting_codex_directory_cannot_supply_identity_for_a_held_login() {
         );
         assert_eq!(ledger.get_account(&peer.id), Some(&held));
     }
+}
+
+#[test]
+fn agy_local_import_matches_legacy_antigravity_local_without_duplicating() {
+    let legacy = AccountRecord {
+        id: AccountId("antigravity:local".into()),
+        label: "Antigravity (local)".into(),
+        provider: ProviderKind::Antigravity,
+        host_id: None,
+        pinned_host: Some(vapor_proto::HostId("local".into())),
+        config_dir: None,
+        supports_images: false,
+        ..local()
+    };
+    let mut ledger = PoolLedger::new();
+    ledger.upsert_account(legacy.clone());
+
+    let discovered = AccountRecord {
+        id: AccountId("agy:local".into()),
+        ..legacy.clone()
+    };
+    let mut inventory = LocalAccountInventory::default();
+    inventory.add_native(discovered, None, false);
+    let result = inventory.reconcile(
+        &mut ledger,
+        vapor_providers::onboarding::Reconcile::Import,
+        10,
+        |_| true,
+    );
+    assert_eq!(ledger.accounts().count(), 1);
+    assert_eq!(ledger.get_account(&legacy.id), Some(&legacy));
+    assert!(result.response.imported.is_empty());
+}
+
+// spec[verify harness.identity.not-fungible]
+#[test]
+fn a_second_automatic_slot_gets_its_own_profile_and_waits_for_activation() {
+    use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState};
+    let mut ledger = PoolLedger::new();
+    let mut account = AccountRecord {
+        id: AccountId("agy:dev-example".into()),
+        provider: ProviderKind::Antigravity,
+        config_dir: None,
+        ..local()
+    };
+    ExclusiveSlotMeta {
+        state: ExclusiveSlotState::Active,
+        browser_profile: None,
+        email: Some("dev@example.org".into()),
+        last_active_at_secs: None,
+        last_switch_error: None,
+    }
+    .apply_to_record(&mut account);
+    let mut second = account.clone();
+    vapor_providers::onboarding::prepare_add(&ledger, &mut account);
+    ledger.upsert_account(account.clone());
+    vapor_providers::onboarding::prepare_add(&ledger, &mut second);
+    assert_eq!(second.id.0, "agy:dev-example-2");
+    let slot = ExclusiveSlotMeta::from_record(&second).unwrap();
+    assert_eq!(slot.state, ExclusiveSlotState::Parked);
+    assert_eq!(slot.browser_profile, Some(second.id.0));
+    assert_eq!(ledger.get_account(&account.id), Some(&account));
 }
