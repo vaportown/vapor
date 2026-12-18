@@ -7755,8 +7755,8 @@
     },
     "pool.other-daemon": {
       "path": "crates/vapord/src/state.rs",
-      "before": "ledger.renew(token, now, ttl_secs)",
-      "after": "ledger.renew(token, now, 0)",
+      "before": "ledger.renew(token, clock(), ttl_secs)",
+      "after": "ledger.renew(token, clock(), 0)",
       "expect": [],
       "expectBroken": []
     },
@@ -9233,7 +9233,7 @@
     },
     "release.rewrite-share": {
       "path": "docs/mission-delivery.md",
-      "before": "12.5 MiB for the daemon share",
+      "before": "12.75 MiB for the daemon share",
       "after": "4 MiB for the daemon share",
       "expect": ["release.shares"],
       "kind": "document"

@@ -48,7 +48,11 @@ fn find_session_then_recover_from_empty_search() {
     state.set_terminal_width(54);
     state.handle_key(KeyCode::Enter);
     let compact = checkpoint(&state, 54, "compact.svg");
-    assert!(compact.contains("Read the search results"));
+    assert!(
+        compact.contains("Approval · Read the search results"),
+        "{compact}"
+    );
+    assert!(!compact.contains("Approve the search"));
     assert!(compact.contains("Check the session browser on two screens."));
     state.handle_key(KeyCode::Esc);
     state.handle_key(KeyCode::Char('/'));

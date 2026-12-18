@@ -41,6 +41,7 @@ fn personal_workspace() -> bool {
 use crate::mission_panel;
 mod agent;
 mod conversation;
+mod session_marks;
 mod work_list;
 
 pub(crate) async fn active_offer(
@@ -1751,6 +1752,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
                 let work = std::cell::RefCell::new(work_list::Reader::default());
                 let rex_panel = std::cell::RefCell::new(crate::rex_panel::RexPanel::default());
+                let marks = std::cell::RefCell::new(session_marks::SessionMarks::new(manual_missions));
                 let summary_panel =
                     std::cell::RefCell::new(crate::summary_panel::SummaryPanel::new());
                 let slot_host = env::var("VAPOR_HOST_ID").ok().filter(|s| !s.is_empty());
@@ -1789,6 +1791,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         }
                         Some(TuiAction::OpenInRex(task)) => {
                             rex_panel.borrow_mut().focus(task, &client, &handle);
+                        }
+                        Some(TuiAction::SessionMark(request)) => {
+                            marks.borrow_mut().start(request, state, &handle);
                         }
                         Some(TuiAction::LoadVisuals(ref visible) | TuiAction::LoadSummaries(ref visible)) => {
                             let mut panel = summary_panel.borrow_mut();
@@ -1894,9 +1899,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         if status.get() == FeedStatus::Denied {
                             state.set_session_slots(None, &[], Default::default());
                         }
+                        let marks_changed = marks.borrow_mut()
+                            .collect(state, status.get() != FeedStatus::Denied, &handle);
                         if rex_panel
                             .borrow_mut()
                             .collect(state, status.get() != FeedStatus::Denied)
+                            || marks_changed
                         {
                             let mut reads = reads.borrow_mut();
                             reads.after_launch();

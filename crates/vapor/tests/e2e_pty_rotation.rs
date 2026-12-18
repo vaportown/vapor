@@ -982,7 +982,9 @@ sleep 0.7
 touch matched
 echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$session"
 cat '{idle}'
-sleep 2
+# The original stays idle until Vapor retires it. Input or EOF here fails
+# the handoff. The watchdog above still bounds a stuck replacement.
+IFS= read -r unexpected || :
 exit 8
 "#
             ),
@@ -3062,10 +3064,7 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
                  {WATCHDOG}\n\
                  stty raw -echo\n\
                  perl -e '\n\
-                   $| = 1;\n\
-                   sub frame {{ open my $f, \"<\", shift or die; local $/; return scalar <$f> }}\n\
-                   my ($idle, $draft, $working) = map {{ frame($_) }} @ARGV;\n\
-                   print $idle;\n\
+                   {REPLACEMENT_FRAMES}\n\
                    my $text = \"\";\n\
                    until ($text =~ /\\r\\z/) {{\n\
                      sysread(STDIN, my $chunk, 65536) or exit 3;\n\
@@ -3249,15 +3248,17 @@ exit 0
 
     fn real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it() {
         let dir = unique_temp_dir("rotation-draft");
-        // Startup finishes before this client can accept a handoff. Only a new
-        // working report after the person submits the draft can clear the hold.
+        // Mark startup busy before drawing the empty editor. If the PTY
+        // splits the frame after the prompt, a later working report would
+        // be new work and would correctly cancel the switch. Only work
+        // after the person submits the draft can clear the hold.
         let idle = frame_file(
             &dir,
             "idle",
             &format!(
-                "{}{}{}",
-                samples::CLAUDE_IDLE,
+                "\x1b[?2004h{}{}{}",
                 vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, ""),
+                samples::CLAUDE_IDLE,
                 vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Idle, "")
             ),
         );
@@ -3279,37 +3280,51 @@ exit 0
         // The first Enter leaves a visible draft. Even a full repaint cannot
         // prove it was missed. Require exactly one Enter before the person
         // verifies the warning, edits the draft and submits it.
+        // Draw before the first Enter. Launching a shell pipeline per key
+        // can turn this into the late first echo case on a busy runner.
         write_executable_script(
             &script,
             &format!(
-                "#!/bin/sh\n\
-             {WATCHDOG}\n\
-             stty raw -echo\n\
-             cat '{idle}'\n\
-             {READ_HANDOFF}\n\
-             cat '{draft}'\n\
-             editing=0\n\
-             enters=0\n\
-             while :; do\n\
-               c=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
-               case $c in\n\
-                 0d) if [ $editing = 1 ]; then cat '{working}'; break; fi; enters=$((enters+1)); cat '{draft}';;\n\
-                 72) [ $enters = 1 ] || exit 3; editing=1;;\n\
-                 *) exit 2;;\n\
-               esac\n\
-             done\n\
-             dd bs=1 count=1 >/dev/null 2>&1\n"
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+perl -e '
+  {REPLACEMENT_FRAMES}
+  sub key {{ sysread(STDIN, my $key, 1) == 1 or exit 2; return $key }}
+  my $text = "";
+  until ($text =~ /\e\[201~\z/) {{
+    sysread(STDIN, my $chunk, 64) or exit 3;
+    $text .= $chunk;
+    exit 3 if $text =~ /\r/ || length($text) > 65536;
+  }}
+  exit 3 unless $text =~ /\A\e\[200~You are continuing /;
+  print $draft;
+  exit 4 unless key() eq "\r";
+  print $draft;
+  exit 5 unless key() eq "r" && key() eq "\r";
+  print $working;
+  exit 6 unless key() eq "x";
+' '{idle}' '{draft}' '{working}'
+"#
             ),
         );
         let (tx, rx) = std::sync::mpsc::channel();
         let (events, sink) = event_log();
+        // The original client can report work before it hits its limit.
+        // A key then would count as a person taking over and cancel the swap.
+        let swapped = AtomicBool::new(false);
         run_blocked_handoff(
             &dir,
             ProviderKind::Claude,
-            QUICK_STEP,
+            ANSWER_STEP,
             Some(rx),
             move |event| {
-                if let PoolEvent::SessionStatus { activity, .. } = &event {
+                if matches!(&event, PoolEvent::HandoffCommitted(_)) {
+                    swapped.store(true, Ordering::Relaxed);
+                }
+                if let PoolEvent::SessionStatus { activity, .. } = &event
+                    && swapped.load(Ordering::Relaxed)
+                {
                     match activity {
                         SessionActivity::NeedsYou => {
                             let _ = tx.send(vec![b'r', b'\r']);
@@ -3675,9 +3690,9 @@ exit 0
             .run_with_writer(host_out.clone(), input)
             .expect("PtySessionRunner should complete cleanly");
         assert_eq!(
-            outcome.exit_code,
-            0,
-            "fixture output: {}",
+            (outcome.exit_code, outcome.handoff_receipts.len()),
+            (0, 1),
+            "expected one handoff, got {outcome:?}\n{}",
             host_out.as_string()
         );
         host_out.as_string()
@@ -3689,6 +3704,14 @@ exit 0
     fn fast_pace() -> Pace {
         Pace::default().faster(5)
     }
+
+    // Load the three frames before publishing an empty editor. Both
+    // tests depend on whether the first echo precedes or follows Enter.
+    const REPLACEMENT_FRAMES: &str = r#"
+  $| = 1;
+  sub frame { open my $f, "<", shift or die; local $/; return scalar <$f> }
+  my ($idle, $draft, $working) = map { frame($_) } @ARGV;
+  print $idle;"#;
 
     const READ_HANDOFF: &str = "handoff=$(dd bs=65536 count=1 2>/dev/null)\n\
         case \"$handoff\" in *\"$(printf '\\r')\"*) exit 3;; 'You are continuing '*) ;; *) exit 4;; esac";

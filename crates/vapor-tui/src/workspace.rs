@@ -182,6 +182,7 @@ pub(crate) fn menu_items(state: &TuiState) -> Vec<(String, String)> {
     if state.rex_target().is_some() {
         out.push(("session.rex".into(), "Open in Rex".into()));
     }
+    state.add_mark_actions(&mut out);
     out
 }
 
@@ -440,7 +441,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
             let title = match mode {
                 InputMode::Search => "Search sessions",
                 InputMode::Composer => "New prompt",
-                InputMode::ContextMenu => "Session actions",
+                InputMode::ContextMenu => state.mark_menu_title(),
                 InputMode::Normal => unreachable!(),
             };
             state.record(rect, WidgetId::Overlay);
@@ -779,6 +780,7 @@ enum SessionLine<'a> {
     MissionState(MissionRow<'a>),
     Title(&'a PresentedSessionRow),
     Turn(&'a PresentedSessionRow, &'a str, bool),
+    Question(&'a PresentedSessionRow, &'a str),
     Activity(&'a PresentedSessionRow),
     Reply(&'a PresentedSessionRow, &'a str),
 }
@@ -820,9 +822,11 @@ impl<'a> SessionLine<'a> {
     fn row(&self) -> Option<&'a PresentedSessionRow> {
         match self {
             Self::Section(_) | Self::Mission(_) | Self::MissionState(_) => None,
-            Self::Title(row) | Self::Turn(row, ..) | Self::Activity(row) | Self::Reply(row, _) => {
-                Some(row)
-            }
+            Self::Title(row)
+            | Self::Turn(row, ..)
+            | Self::Question(row, _)
+            | Self::Activity(row)
+            | Self::Reply(row, _) => Some(row),
         }
     }
 
@@ -900,6 +904,10 @@ impl<'a> SessionLine<'a> {
                 line.spans.insert(0, prefix);
                 line
             }
+            Self::Question(_, text) => Line::from(vec![
+                Span::raw("   "),
+                Span::styled(preview(text, 3), Style::new().fg(color(surface::WARN))),
+            ]),
             Self::Reply(_, text) => {
                 let prefix = Span::styled("   Reply · ", Style::new().fg(MUTED));
                 let body = preview(text, prefix.width());
@@ -1087,6 +1095,10 @@ fn session_sections(
     };
     Some(crate::session_detail::Sections {
         pending,
+        same_digest: generated
+            && (pending || row.reply_excerpt.is_none())
+            && !row.chapter.summary.is_empty()
+            && row.chapter.summary == row.latest_turn.summary,
         confirmed: (pending && generated).then(|| {
             [
                 summary_line(state, &row.chapter.summary, false),
@@ -1238,6 +1250,16 @@ impl<'a> SessionLayout<'a> {
                     };
                     push(SessionLine::Title(row));
                     push(SessionLine::Activity(row));
+                    // Keep the actual question in view beside the other reader.
+                    // Never project an approval, sign-in detail or error as text.
+                    if state.can_manage_sessions()
+                        && row.bucket == vapor_app_core::SessionBucket::NeedsYou
+                        && let Some(request) = &row.task.attention
+                        && request.kind == vapor_proto::AttentionKind::Question
+                        && !request.message.trim().is_empty()
+                    {
+                        push(SessionLine::Question(row, &request.message));
+                    }
                     if let Some(summary) = state.session_summary(&row.task) {
                         if summary.source == "supplied_digests" && summary.reply_excerpt.is_none() {
                             push(SessionLine::Turn(row, &summary.latest_turn.summary, false));
@@ -1335,17 +1357,30 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     };
     if state.work_count() == 0 {
         state.detail_reader.clear();
-        let (message, action, target) = if state.sessions.query.is_empty() {
-            (
-                "No tracked sessions",
-                state.prompt_shortcut(),
-                WidgetId::NewPrompt,
-            )
-        } else if state.has_work_missions() {
-            ("No matching rows", "Esc clear search", WidgetId::Back)
-        } else {
-            ("No matching sessions", "Esc clear search", WidgetId::Back)
-        };
+        let (message, action, target) =
+            if state.sessions.query.is_empty() && state.showing_archive() {
+                (
+                    "No archived sessions",
+                    state.archive_shortcut(),
+                    WidgetId::Archive,
+                )
+            } else if state.sessions.query.is_empty() && state.session_count() < state.tasks.len() {
+                (
+                    "All sessions archived",
+                    state.archive_shortcut(),
+                    WidgetId::Archive,
+                )
+            } else if state.sessions.query.is_empty() {
+                (
+                    "No tracked sessions",
+                    state.prompt_shortcut(),
+                    WidgetId::NewPrompt,
+                )
+            } else if state.has_work_missions() {
+                ("No matching rows", "Esc clear search", WidgetId::Back)
+            } else {
+                ("No matching sessions", "Esc clear search", WidgetId::Back)
+            };
         let border = block(title);
         let inner = border.inner(area);
         let mut lines = vec![Line::raw(message)];
@@ -1534,9 +1569,9 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
     let prompt = state.session_prompt(t);
-    let sections = state
-        .session_summary(t)
-        .and_then(|row| session_sections(state, row, prompt));
+    let repeats_title = prompt == title;
+    let summary = state.session_summary(t);
+    let sections = summary.and_then(|row| session_sections(state, row, prompt));
     // A preview needs four rows for the heading and four for both summaries.
     // While writing, keep live activity first even when long titles wrap.
     let compact = state.replying() || inner.height < 4 || (sections.is_some() && inner.height < 8);
@@ -1569,7 +1604,23 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
             body.push_line(Line::styled(status, Style::default().fg(tone)));
         }
     } else {
+        let repeated_result = matches!(
+            t.state,
+            vapor_proto::TaskState::Idle | vapor_proto::TaskState::Exited
+        ) && t.attention.is_none()
+            && summary.is_some_and(|s| {
+                s.pending_turn.is_none()
+                    && ((s.source == "supplied_digests" && s.chapter.summary == t.headline)
+                        || s.reply_excerpt.as_ref().map_or_else(
+                            || {
+                                s.source == "supplied_digests"
+                                    && s.latest_turn.summary == t.headline
+                            },
+                            |r| r.summary == t.headline,
+                        ))
+            });
         let headline = if t.headline.is_empty()
+            || repeated_result
             || vapor_proto::LiveActivity::from_label(&t.headline).is_some()
         {
             status
@@ -1578,11 +1629,31 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         };
         let attention = projected(state, Some(t), S::SESSION_DETAIL_ATTENTION_CARD, headline);
         if !compact || attention != status {
-            body.extend(Text::from(attention));
+            // The list may be hidden. Keep the reason for attention or a
+            // missing reply prompt alongside the last public report.
+            let show_state = !compact
+                && attention != status
+                && (row.bucket == vapor_app_core::SessionBucket::NeedsYou
+                    || matches!(
+                        t.state,
+                        vapor_proto::TaskState::Exited | vapor_proto::TaskState::Failed
+                    ));
+            let mut message = Text::from(attention);
+            if show_state && let Some(first) = message.lines.first_mut() {
+                first.spans.insert(
+                    0,
+                    Span::styled(format!("{status} · "), Style::default().fg(tone)),
+                );
+            }
+            body.extend(message);
         }
     }
     if sections.is_none() || state.slot(Some(t), S::SESSION_DETAIL_BODY_CARDS).is_some() {
-        let fallback = if sections.is_none() { prompt } else { "" };
+        let fallback = if sections.is_none() && !repeats_title {
+            prompt
+        } else {
+            ""
+        };
         let content = projected(state, Some(t), S::SESSION_DETAIL_BODY_CARDS, fallback);
         if !content.is_empty() {
             body.push_line("");

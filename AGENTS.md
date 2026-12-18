@@ -66,6 +66,16 @@ Before planning public guides, articles, comparisons, or marketing copy, read th
 
 ## Verification & architecture
 
+### Replacing an implementation
+
+Compare the old and proposed code on the same inputs. Include the caller's output, side effects, and recovery after an error. For a bug fix, name the case where the results should differ. Try a deliberately wrong implementation to see whether the check catches it. Keep the smallest independent test that would catch the mistake again.
+
+Measure the cost that motivated the change. For a dependency, compare the same target and features with `cargo tree --locked --edges normal,build` and measure the shipped artifact separately. A smaller graph can save build work even when the linker discarded the code. Include the cost of any new maintenance or checks in the decision. Keep the simpler implementation when the benefit falls within measurement noise.
+
+The Lean CI job also runs `python3 -I proofs/check-routing-coverage.py` for ranking, leases, rotation, exclusive slots, health, fuel forecasts, and Mission routing. Install the matching tools with `rustup component add llvm-tools-preview`. The check flags unexecuted mapped lines outside the unit test modules, except lone closing braces. Keep assertions about the result even when the line already runs.
+
+### Checks by crate
+
 | Crate / directory | Required verification | Explicitly out of scope |
 | :--- | :--- | :--- |
 | **`vapor-core`** | Rust newtypes + **`proptest` PBT** + **`vapor-sim` DST** + **TLA+** (when changing `InPlaceRotation` / `PoolLease` protocol) + **Lean 4** (`proofs/check.sh`: kernel axiom audit + differential `proptest` parity against `vapor-proofs-oracle` when changing `ranking.rs` or `lease.rs`) | None |
@@ -206,6 +216,10 @@ bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vapo
 
 On macOS with Xcode 16 or later, run `cargo build --locked -p vapor -p vapord` and `vlint walk use-agent-sdk`. The Swift replay uses a private socket and scripted clients. It opens no windows and needs no sign-in or model download.
 
+Use `vlint walk expand-browser-tab` on any terminal platform to check a local page preview, zoom, pan and recovery after navigation. The walkthrough supplies a synthetic JPEG and Browser replies. It requires no desktop window or live credentials. A real preview needs the person's local Vapor Browser. It does not qualify WebRTC or remote input.
+
+Use synthetic content when recording a terminal. An active client withdraws a stale preview on its next update. It cannot erase terminal recordings, scrollback, or pixels while the process is suspended.
+
 Use `vlint walk pin-browser-tab` on any terminal platform to inspect the Browser tab at 42 and 136 columns. The receipt comes from `vlint walk pin-browser-session`. Run that replay on macOS with `VAPOR_BROWSER_CORE` pointing to a matching build of `VaporBrowserCore.swiftmodule` and `libVaporBrowserCore.a`. Put `vapor`, `vapord` and `vapor-plugin-host` in `target/debug` or set `VAPOR_TERMINAL_BINARIES` to their directory. The replay uses a private Unix socket and a synthetic Browser reply. It checks the pin, ordering and manual unpin without opening a page or authorizing input.
 
 On a Mac, use the pinned command above with `walk verify-embedded-browser` for the core WebRTC test. Allow local UDP sockets. Disposable keys and a synthetic H.264 frame exercise both loopback and paired packet transport. Other systems check only that the transport refuses to start. This test does not open a Browser window or establish consent on a physical device.
@@ -217,6 +231,10 @@ To read a complete mixed reply in the terminal, run `cargo run --locked -p vapor
 Use `vlint walk preview-paired-file` to exercise the opt-in paired reader and the local preview source. The replay uses disposable host state and synthetic device grants. It needs neither a signed app nor a physical device. The release binaries keep their existing feature selection.
 
 The session replay uses the shipping key handler and renderer. It saves SVG cell grids under `.vlint/walks/`. For a group, replace `walk find-session` with `walk find-session terminal-pointer steer-mission` to check the compact view, grid reflow, pointer selection, and Mission reader. The runner executes a shared command once and checks each requested goal against its own steps.
+
+Replay `vlint walk find-session` headlessly with the pinned package above. Compare the six invoice checkpoints with the Mac app’s `session-work-windows` journey. Keep `crates/vapor-tui/tests/documents/session-windows.json` identical to [the shared example](https://github.com/vaportown/vapor-spec/blob/20404009c2fb3b69fce894685b76d9c315a86279/fixtures/session-grid/windows.json). Each checkpoint sees only the events up to its minute. Look for the original unsent draft after the narrow stop confirmation and the unconfirmed print closure. Use `a` to show Archive and `.` for Unarchive. The replay uses synthetic data and needs no host, display or dedicated runner.
+
+Run `cargo test --locked -p vapor --lib session_marks::` for the private file, competing terminals and host receipts. Only the local person can use these controls. A Stop receipt leaves the session visible. A close needs a separate confirmation for the same session and its pane.
 
 Use the headless `vlint walk keyboard-focus find-session read-forum steer-mission` replay to switch between a session and Notes with v. Compare the buttons and keyboard shortcuts at 30, 54 and 128 columns. Try a click queued before a reply or note editor appears. Type x and s in a reply, then press Esc to restore the attachment controls. Open Links from a focused Forum and check that i leaves Back available. These tests use synthetic sessions and require no display or microphone.
 

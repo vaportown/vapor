@@ -12,7 +12,7 @@ use std::io;
 use std::path::Path;
 
 mod app_database;
-pub use app_database::{app_test_parent, prepare_app_database};
+pub use app_database::{app_test_parent, open_app_record, prepare_app_database};
 
 #[cfg(unix)]
 mod copy_tree;

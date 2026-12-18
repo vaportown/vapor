@@ -405,6 +405,15 @@ mod template {
         let conn = conn.copy_from(&template.0)?;
         let fts5_enabled = template.1;
         drop(template);
+        finish_memory(conn, device_id, fts5_enabled, with_search_log)
+    }
+
+    pub(super) fn finish_memory(
+        conn: SqliteConn,
+        device_id: &str,
+        fts5_enabled: bool,
+        with_search_log: bool,
+    ) -> Result<VaporStore, String> {
         // Each new database gets its own event identity. The copied store already
         // contains the tables and indexes created by the production migration.
         let updated = conn.execute(

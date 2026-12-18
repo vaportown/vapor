@@ -8,6 +8,9 @@ use serde_json::json;
 use vapor_proto::panel::{App, Kind, Panel, Tab};
 use vapor_tui::app::panel::{Answer, Request};
 
+#[path = "browser_visit.rs"]
+mod browser_visit;
+
 fn panel_with_review(mission: bool) -> (TuiState, Instant, Panel) {
     let mut state = compact_sessions(vec![host_session("studio")]);
     state.enable_session_input(true);

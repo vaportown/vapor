@@ -4,6 +4,7 @@
 //! Terminal replies use exactly the person-only sessions input protocol.
 //! A disconnected request is never replayed by this adapter.
 
+mod browser;
 pub(super) mod kept;
 
 use std::{sync::Arc, time::Duration};
@@ -253,6 +254,12 @@ async fn forum_image(query: &vapor_tui::app::panel::illustration::Query) -> Opti
 
 async fn tabs(request: &Request, client: &VaporClient) -> Option<Answer> {
     let (mode, data) = match request {
+        Request::Browser(query) => {
+            return browser::read(query)
+                .await
+                .map(Box::new)
+                .map(Answer::Browser);
+        }
         Request::ForumImage(q) => return forum_image(q).await,
         Request::Reader(q) => {
             let (path, body) = q.post()?;
@@ -320,7 +327,11 @@ impl Requests {
         {
             state.finish_panel(&query, answer);
         }
-        if !allowed {
+        if !allowed
+            || self.tabs.as_ref().is_some_and(|(q, _)| {
+                matches!(&**q, Request::Browser(_)) && !state.pending_browser(q)
+            })
+        {
             self.tabs = None;
         }
         if let Some(request) = state.panel_request(std::time::Instant::now(), allowed) {

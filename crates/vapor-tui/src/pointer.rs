@@ -12,11 +12,13 @@ use vapor_app_core::{InputMode, WorkspaceTab as Tab};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WidgetId {
+    Browser(crate::app::panel::browser::Target),
     ShowKeys,
     CloseKeys,
     Overlay,
     Sessions,
     MenuItem(usize),
+    Archive,
     PoolRow(crate::ActivePane, usize),
     Pool(crate::ActivePane),
     Mission(String, String, u64),
@@ -356,6 +358,15 @@ impl TuiState {
         {
             return None;
         }
+        if let Some(WidgetId::Browser(control)) = &target
+            && left
+        {
+            self.browser_click(control);
+            return None;
+        }
+        if self.browser_expanded() {
+            return scroll::wheel(event).and_then(|key| self.handle_key(key));
+        }
         if self.reading_full_forum() {
             use crate::app::panel::Control;
             if left && let Some(WidgetId::Panel(control)) = target {
@@ -581,6 +592,7 @@ impl TuiState {
             (WidgetId::KeepAwake, _) if left => self.handle_key(KeyCode::F(12)),
             (WidgetId::NewPrompt, _) if left => self.handle_key(KeyCode::Char('n')),
             (WidgetId::Search, _) if left => self.handle_key(KeyCode::Char('/')),
+            (WidgetId::Archive, _) if left => self.handle_key(KeyCode::Char('a')),
             (WidgetId::RexPane, _) if left => self.handle_key(KeyCode::Char('o')),
             (WidgetId::Back, _) if left => {
                 self.detail_reader.clear();
