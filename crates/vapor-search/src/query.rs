@@ -14,7 +14,7 @@ use vapor_store::sqlite_ffi::SqlVal;
 
 use crate::ranking::{RANKING_V1, Ranking};
 use crate::source::query_kind;
-use crate::vector::two_pass;
+use crate::vector::{cosine_similarity_int8, rank_candidates};
 use crate::{SearchError, SearchIndex};
 
 /// A query embedding and the model that made it.
@@ -221,7 +221,13 @@ impl SearchIndex {
         };
         let ranking: &Ranking = &RANKING_V1;
         let limit = query.limit as usize;
-        let want = offset + limit;
+        // A negative SQLite LIMIT would remove the bound on the retriever.
+        let Some(want) = offset.checked_add(limit) else {
+            return invalid("invalid search cursor".into());
+        };
+        let Ok(lexical_pool) = i64::try_from(ranking.lexical_pool(want)) else {
+            return invalid("invalid search cursor".into());
+        };
         let (mut filter, params) = filter_sql(query);
         if posts_only {
             filter += " AND d.source_kind = 'forum_post'";
@@ -253,7 +259,7 @@ impl SearchIndex {
                         next_mark(1),
                         next_mark(2)
                     ),
-                    &with(&[expr.into(), SqlVal::from(ranking.lexical_pool(want) as i64)]),
+                    &with(&[expr.into(), lexical_pool.into()]),
                 )?;
                 let mut rank = 0u32;
                 for row in rows {
@@ -284,7 +290,7 @@ impl SearchIndex {
                             next_mark(1),
                             next_mark(2)
                         ),
-                        &with(&[expr.into(), SqlVal::from(ranking.lexical_pool(want) as i64)]),
+                        &with(&[expr.into(), lexical_pool.into()]),
                     )?;
                     for row in rows {
                         let c = entry(&mut found, row.get_string(0));
@@ -308,7 +314,7 @@ impl SearchIndex {
         if uses(Retriever::Facts) && !pieces.is_empty() {
             let marks: Vec<String> = (0..pieces.len()).map(|i| next_mark(i + 1)).collect();
             let mut extra: Vec<SqlVal> = pieces.iter().map(|p| p.clone().into()).collect();
-            extra.push(SqlVal::from(ranking.lexical_pool(want) as i64));
+            extra.push(lexical_pool.into());
             let rows = sql(
                 &format!(
                     "SELECT d.doc, MIN(f.key) FROM facts f JOIN docs d ON d.id = f.doc
@@ -340,24 +346,26 @@ impl SearchIndex {
                         ),
                         &with(&[v.model.into()]),
                     )?;
-                    let vectors: Vec<(String, [i8; 256], [u8; 32])> = rows
+                    // Borrow both blobs. Decode signed bytes only for the Hamming survivors.
+                    let candidates: Vec<(&str, &[u8; 256], &[u8; 32])> = rows
                         .iter()
                         .filter_map(|row| {
-                            let i8: [u8; 256] = row.get_blob(1).try_into().ok()?;
-                            let bits: [u8; 32] = row.get_blob(2).try_into().ok()?;
-                            Some((row.get_string(0), i8.map(|b| b as i8), bits))
+                            let [doc, bytes, bits] = row.0.as_slice() else {
+                                return None;
+                            };
+                            Some((
+                                doc.as_str()?,
+                                bytes.as_blob()?.try_into().ok()?,
+                                bits.as_blob()?.try_into().ok()?,
+                            ))
                         })
                         .collect();
-                    let candidates: Vec<(&str, &[i8; 256], &[u8; 32])> = vectors
-                        .iter()
-                        .map(|(doc, i8, bits)| (doc.as_str(), i8, bits))
-                        .collect();
-                    for (rank, (idx, cosine)) in
-                        two_pass(&candidates, v.int8, v.bits, ranking.vector_pool(want))
-                            .into_iter()
-                            .enumerate()
-                    {
-                        let c = entry(&mut found, vectors[idx].0.clone());
+                    let ranked =
+                        rank_candidates(&candidates, v.bits, ranking.vector_pool(want), |bytes| {
+                            cosine_similarity_int8(v.int8, &bytes.map(u8::cast_signed))
+                        });
+                    for (rank, (idx, cosine)) in ranked.into_iter().enumerate() {
+                        let c = entry(&mut found, candidates[idx].0.to_owned());
                         c.vector = Some(rank as u32 + 1);
                         c.cosine = Some(cosine);
                         c.why.push("vector".into());

@@ -52,19 +52,45 @@ pub fn two_pass(
     query_bits: &[u8; 32],
     cap: usize,
 ) -> Vec<(usize, f64)> {
+    rank_candidates(candidates, query_bits, cap, |bytes| {
+        cosine_similarity_int8(query_int8, bytes)
+    })
+}
+
+// spec[impl search.rank.fused]
+pub(crate) fn rank_candidates<T>(
+    candidates: &[(&str, T, &[u8; 32])],
+    query_bits: &[u8; 32],
+    cap: usize,
+    cosine: impl Fn(&T) -> f64,
+) -> Vec<(usize, f64)> {
+    if cap == 0 {
+        return Vec::new();
+    }
     let mut coarse: Vec<(usize, u32)> = candidates
         .iter()
         .enumerate()
         .map(|(idx, c)| (idx, hamming_distance_256(query_bits, c.2)))
         .collect();
-    coarse.sort_by(|a, b| {
+    let by_distance = |a: &(usize, u32), b: &(usize, u32)| {
         a.1.cmp(&b.1)
             .then_with(|| candidates[a.0].0.cmp(candidates[b.0].0))
-    });
-    coarse.truncate(cap);
+    };
+    if cap < coarse.len() / 2 {
+        // Selection can permute ties. The input index reproduces the stable
+        // sort even when equal IDs fall on opposite sides of the cutoff.
+        let order =
+            |a: &(usize, u32), b: &(usize, u32)| by_distance(a, b).then_with(|| a.0.cmp(&b.0));
+        coarse.select_nth_unstable_by(cap, order);
+        coarse.truncate(cap);
+        coarse.sort_unstable_by(order);
+    } else {
+        coarse.sort_by(by_distance);
+        coarse.truncate(cap);
+    }
     let mut rescored: Vec<(usize, f64)> = coarse
         .into_iter()
-        .map(|(idx, _)| (idx, cosine_similarity_int8(query_int8, candidates[idx].1)))
+        .map(|(idx, _)| (idx, cosine(&candidates[idx].1)))
         .filter(|(_, sim)| *sim > 0.01)
         .collect();
     rescored.sort_by(|a, b| {
