@@ -1850,6 +1850,9 @@ impl LivePty {
                     // blocked handoff. Its caller can reassert that independently owned hold.
                     reported |= self.blocked_handoff.is_some();
                     self.screen_reset |= matches!(event, TerminalStatusEvent::FullReset);
+                    if matches!(event, TerminalStatusEvent::FullReset) {
+                        self.limit_menu_since.set(None);
+                    }
                     if let Some(records) = &mut self.reported {
                         if matches!(event, TerminalStatusEvent::FullReset) {
                             records.clear(None);
@@ -6182,7 +6185,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && evidence.failed_at_refusal(active, reads_at_refusal, staged.as_ref());
                     let still_limited = (caught_up || failed_exit)
                         && active.screen.frame_complete()
-                        && active.native_progress == progress
+                        && (active.native_progress == progress
+                            || active.limit_menu_outlasted_background(check_view.classification))
                         && match evidence.failure_id {
                             None => {
                                 let is_dialog = matches!(
@@ -12849,7 +12853,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_limit_menu_rotates_past_background_work_after_the_grace_period() {
+    fn claude_limit_menu_outlasts_background_work_after_the_grace_period() {
         // spec[verify session.rotation.at-limit]
         // Regression: a Claude session stopped at its model limit while background agents
         // and shells kept reporting work. Every agent had stopped at the same limit, yet the
@@ -12912,6 +12916,12 @@ mod tests {
         pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
         pty.draw(WORKING_BG);
         assert!(is_limit_state(ScreenView::read(&pty).classification).is_none());
+
+        // So does a full reset, even with no frame read in between.
+        pty.limit_menu_since
+            .set(Instant::now().checked_sub(pty.limit_background_grace));
+        pty.draw(b"\x1bc");
+        assert!(pty.limit_menu_since.get().is_none());
     }
 
     #[test]
@@ -13000,29 +13010,46 @@ mod tests {
 
         // `CheckOriginalBeforeStop` withdraws when `ClientResetWait` receives `dialog open`
         // (even followed immediately by `state=idle` without a redraw), or when `LimitDialog`
-        // receives a scoped/background/permission report during admission.
-        for (initial_frame, late_output) in [
+        // receives a scoped/background/permission report during admission. Once the limit
+        // menu has outlasted the background grace period, a background report no longer
+        // withdraws the walk, but a permission request still does.
+        for (initial_frame, late_output, outlasted) in [
             (
                 vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes(),
                 DIALOG_OPEN,
+                false,
             ),
             (
                 vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes(),
                 b"\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07\x1b]7501;state=idle:app=claude-code\x07"
                     .as_slice(),
+                false,
             ),
             (
                 vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
                 WORKING_BG,
+                false,
             ),
             (
                 vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
                 b"\x1b]7501;state=blocked:app=claude-code:kind=permission\x07".as_slice(),
+                false,
             ),
             (
                 vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
                 b"\x1b]7501;state=blocked:app=claude-code:id=worker/1:msg=ZGlhbG9nIG9wZW4=\x07"
                     .as_slice(),
+                false,
+            ),
+            (
+                vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
+                WORKING_BG,
+                true,
+            ),
+            (
+                vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
+                b"\x1b]7501;state=blocked:app=claude-code:kind=permission\x07".as_slice(),
+                true,
             ),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -13032,6 +13059,11 @@ mod tests {
             let (mut active, original, _, pace) = idle_handoff_client();
             active.draw(initial_frame);
             assert!(is_limit_state(ScreenView::read(&active).classification).is_some());
+            if outlasted {
+                active
+                    .limit_menu_since
+                    .set(Instant::now().checked_sub(active.limit_background_grace));
+            }
             let (mut rep, _next, _, _) = idle_handoff_client();
             rep.account.id = AccountId("claude:next".into());
             let router = InputRouter::new(Arc::clone(&active.writer));
@@ -13109,8 +13141,18 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert!(outcome == WalkOutcome::Withdrawn, "{late_output:?}");
-            assert_eq!(rotation.swap_epoch(), SwapEpoch(0));
+            let commits = outlasted && late_output == WORKING_BG;
+            let expected = if commits {
+                WalkOutcome::Committed
+            } else {
+                WalkOutcome::Withdrawn
+            };
+            assert!(outcome == expected, "{late_output:?} outlasted={outlasted}");
+            assert_eq!(
+                rotation.swap_epoch(),
+                SwapEpoch(u64::from(commits)),
+                "{late_output:?}"
+            );
         }
 
         // During replacement admission, a replacement at `CLAUDE_LIMIT_MENU` + `dialog open`
