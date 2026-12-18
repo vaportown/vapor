@@ -438,7 +438,13 @@ fn only_one_writer_can_commit_at_a_revision() {
         let other = scope.spawn(write);
         let first = write();
         let second = other.join().unwrap();
-        assert_ne!(first.is_ok(), second.is_ok());
+        // A failed open must not count as rejecting a stale edit.
+        let (accepted, refused) = match (first, second) {
+            (Ok(accepted), Err(refused)) | (Err(refused), Ok(accepted)) => (accepted, refused),
+            _ => panic!("exactly one edit must commit"),
+        };
+        assert_eq!(accepted.revision, client.seen.revision + 1);
+        assert_eq!(refused, "Your apps changed. Reload and try again.");
     });
     let fresh = list(&client.root);
     assert_eq!(fresh.apps.len(), 1);

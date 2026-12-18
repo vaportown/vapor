@@ -70,6 +70,25 @@ jobs:
         run: >-
           cargo test --locked -p vapor-os -p vapor-store -p vapor-tui --lib --
           app_database:: app_file:: local_apps::
+      - name: Repeat simultaneous opens, refreshes and edits against native Windows SQLite
+        shell: pwsh
+        run: |
+          $cases = @(
+            'local_apps::tests::two_windows_can_open_a_new_library_together'
+            'local_apps::tests::refreshing_another_window_while_adding_and_removing_apps_sees_a_committed_revision'
+            'local_apps::tests::only_one_writer_can_commit_at_a_revision'
+          )
+          foreach ($round in 1..12) {
+            $results = cargo test --quiet --locked -p vapor-os -p vapor-store -p vapor-tui --lib -- --color never --exact @cases
+            if ($LASTEXITCODE -ne 0) {
+              $results
+              exit $LASTEXITCODE
+            }
+            if (-not ($results -match '^test result: ok\. 3 passed;')) {
+              $results
+              throw "Expected all three app library cases in round $round."
+            }
+          }
       - name: Stage and extract the Windows terminal preview
         shell: pwsh
         run: |
