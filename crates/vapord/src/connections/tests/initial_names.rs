@@ -123,6 +123,7 @@ impl RexClient for InspectLaunch {
                     .iter()
                     .map(|pane| format!("{} {}", pane.block, pane.title)),
             );
+            (0..panes.len()).collect()
         })
     }
     fn focus_block(

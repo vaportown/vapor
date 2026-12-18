@@ -26,7 +26,25 @@ pub struct RexPane {
     pub rank: Option<usize>,
 }
 
-pub type PaneUpdate<'a> = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+/// Indices of the labels Rex confirmed it wrote for this request.
+pub type PaneUpdate<'a> = std::pin::Pin<Box<dyn Future<Output = Vec<usize>> + Send + 'a>>;
+
+fn confirmed_labels(bytes: &[u8], rows: usize) -> Option<Vec<usize>> {
+    let reply: Value = serde_json::from_slice(bytes).ok()?;
+    let written = reply["written"].as_array()?;
+    if reply["labels"].as_u64()? != written.len() as u64 || written.len() > rows {
+        return None;
+    }
+    let mut indices = Vec::with_capacity(written.len());
+    for value in written {
+        let index = usize::try_from(value.as_u64()?).ok()?;
+        if index >= rows || indices.contains(&index) {
+            return None;
+        }
+        indices.push(index);
+    }
+    Some(indices)
+}
 
 /// Default macOS Rex.app helper binary path.
 pub const MACOS_REX_APP_BINARY: &str =
@@ -221,7 +239,7 @@ pub trait RexClient: Send + Sync {
 
     /// Never use an unguarded rename when the server cannot verify a live wrapper.
     fn present_panes<'a>(&'a self, _panes: &'a [RexPane]) -> PaneUpdate<'a> {
-        Box::pin(async {})
+        Box::pin(async { Vec::new() })
     }
 
     /// Sets the label Rex shows for a block.
@@ -868,7 +886,7 @@ impl RexClient for CliRexClient {
     fn present_panes<'a>(&'a self, panes: &'a [RexPane]) -> PaneUpdate<'a> {
         Box::pin(async move {
             let Ok(bin) = self.resolve_binary() else {
-                return;
+                return Vec::new();
             };
             let mut cmd = tokio::process::Command::new(bin);
             cmd.args([
@@ -887,13 +905,17 @@ impl RexClient for CliRexClient {
             // A partial result needs a new view on the next tick. Never replay
             // the swaps from this one, even if the server missed its reply.
             let Ok(bytes) = serde_json::to_vec(&serde_json::json!({ "panes": panes })) else {
-                return;
+                return Vec::new();
             };
-            let _ = tokio::time::timeout(
+            let Ok(Some(reply)) = tokio::time::timeout(
                 REX_QUERY_DEADLINE,
-                crate::trail::revisions::pipe(cmd, Some(&bytes), 1024),
+                crate::trail::revisions::pipe(cmd, Some(&bytes), 16 * 1024),
             )
-            .await;
+            .await
+            else {
+                return Vec::new();
+            };
+            confirmed_labels(&reply, panes.len()).unwrap_or_default()
         })
     }
 
@@ -2194,6 +2216,24 @@ mod tests {
     }
 
     #[test]
+    fn only_complete_write_receipts_can_identify_labels_for_recovery() {
+        assert_eq!(
+            confirmed_labels(br#"{"labels":2,"written":[2,0]}"#, 3),
+            Some(vec![2, 0])
+        );
+        for invalid in [
+            "{}",
+            r#"{"labels":2,"written":[0]}"#,
+            r#"{"labels":2,"written":[0,0]}"#,
+            r#"{"labels":1,"written":[2]}"#,
+            r#"{"labels":1,"written":[-1]}"#,
+            r#"{"labels":1,"written":[0]"#,
+        ] {
+            assert!(confirmed_labels(invalid.as_bytes(), 2).is_none());
+        }
+    }
+
+    #[test]
     fn only_the_focus_scripts_own_answer_is_read() {
         let answer = parse_focus_script_answer(
             r#"{"vapor_focus":1,"session_id":"session:1","selected":true,"app_clients":1}"#,
@@ -2756,7 +2796,8 @@ exit 1
                 pid: 197,
                 rank: Some(0),
             }];
-            client.present_panes(&panes).await;
+            let written = client.present_panes(&panes).await;
+            assert!(written.is_empty());
             let args = std::fs::read_to_string(dir.join("args")).unwrap();
             assert!(args.starts_with("do\n-e\n"));
             assert!(args.contains("\n--args\n-\n"));
@@ -3360,7 +3401,8 @@ exit 1
                 .unwrap();
             let pid = panes[0].pid;
             panes[0].pid = 1;
-            rt.block_on(client.present_panes(&panes));
+            let written = rt.block_on(client.present_panes(&panes));
+            assert_eq!(written, [1]);
             let held = inspect();
             let window = &held["windows"][0];
             assert_eq!(
@@ -3375,7 +3417,8 @@ exit 1
                     .all(|b| b["label"] != panes[0].title)
             );
             panes[0].pid = pid;
-            rt.block_on(client.present_panes(&panes));
+            let written = rt.block_on(client.present_panes(&panes));
+            assert_eq!(written, [0]);
             let after = inspect();
             let window = &after["windows"][0];
             assert_eq!(
@@ -3395,7 +3438,8 @@ exit 1
                         .any(|b| b["block_id"] == pane.block && b["label"] == pane.title)
                 );
             }
-            rt.block_on(client.present_panes(&panes));
+            let written = rt.block_on(client.present_panes(&panes));
+            assert!(written.is_empty());
             assert_eq!(inspect()["revision"], after["revision"]);
         }));
         let _ = server.kill();

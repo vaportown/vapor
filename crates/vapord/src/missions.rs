@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! The installation that owns a Mission admits and reconciles its passes.
-use crate::DaemonState;
+use crate::{DaemonState, http::PrivateJson};
 mod capacity;
 pub(crate) mod forum_wake;
 use crate::scoped_settings::Snapshot;
@@ -289,7 +289,7 @@ struct CommandOptions {
 async fn command(
     State(state): State<DaemonState>,
     Query(options): Query<CommandOptions>,
-    Json(cmd): Json<MissionCommand>,
+    PrivateJson(cmd): PrivateJson<MissionCommand>,
 ) -> Result<Json<Mission>, ApiError> {
     if cmd.host != state.host_id().0 {
         return Err(failure(
@@ -480,7 +480,7 @@ async fn ask(
 async fn checkpoint(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    Json(body): Json<CheckpointBody>,
+    PrivateJson(body): PrivateJson<CheckpointBody>,
 ) -> Result<Json<Mission>, ApiError> {
     if id != body.checkpoint.run_id {
         return Err(failure(StatusCode::BAD_REQUEST, "Mission pass IDs differ"));
@@ -520,7 +520,7 @@ async fn context(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
     Query(support): Query<ContextSupport>,
-    Json(body): Json<ContextBody>,
+    PrivateJson(body): PrivateJson<ContextBody>,
 ) -> Result<Json<MissionLaunchContext>, ApiError> {
     crate::blocking::run(move || {
         let run = authorize(&state, &id, &body.capability)?;

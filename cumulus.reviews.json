@@ -332,8 +332,8 @@
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The private Mission used the three distinct documented tab IDs. Only the active pass could edit its panel. An unrelated project could not answer. The paused Mission stayed idle until resume, then delivered the answer to one new pass. Store tests kept competing answers, restart and replayed cursor events from launching duplicate passes.",
-    "fingerprint": "391f76c097eb37bd6292250c162ddab2db8eb61be5f3f46d8229778e60e435b9"
+    "evidence": "With missions.rs 8e100f5c the checkpoint reads the same run ID and capability. In scripts/test-mission-lifecycle.py --case lifecycle the answer arrived during pause and the next pass received it once on resume. The Forum event replay, unrelated project and question, and cursor tests covered duplicate delivery. The retried named event also started one pass.",
+    "fingerprint": "66afa0cfa3136bc50506c042d62b1399b27ae1ab38d095af04755defb5099eb8"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -404,8 +404,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared the guide with the mailbox and approval paths on 948e0113 plus the shared MissionWake predicate. In an isolated pass, ask --no-wait accepted text, rejected one choice, and returned the request from the host response. A manual wake failed while a reply was pending. After pause, restart, answer, and resume, one wrapper received the reply. Store and wrapper tests cover expiry, edits, withdrawal, redaction, owner approval, and clients without private delivery.",
-    "fingerprint": "1df4a1bad520516492c161a4c99a77b067cc6a856a1c3eec66f40b13489c6d1d"
+    "evidence": "With missions.rs 8e100f5c the decoder retains the capability and run checks. In a private fixture, ask --no-wait accepted text and rejected one choice. The checkpoint kept its wake and blocked an early launch. We paused the Mission, restarted the host, and answered while paused. One pass received the reply after resume. Store and approval tests covered expiry, removal, changes to the brief, private delivery, and redaction.",
+    "fingerprint": "20adb04d0f5b8293f5996f1e398bc92cc57aa4244512fe5c57fe57a1b7dcbd20"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -427,9 +427,9 @@
   },
   "mission.retry": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "On f0b06fde with this change, the CLI replayed a pause after resuming and restarting temporary hosts built from 0.7.39 and local source. Each host returned the recorded pause and retained the newer active revision. A changed command under that ID, a stale revision under a fresh ID, and a different host failed. The terminal kept the same request after a lost reply.",
-    "fingerprint": "250dc98139c61a135a59229040a203d79837886c1b74bdc38d9daf1cd0cf4d27"
+    "date": "2026-12-18",
+    "evidence": "With the Mission input decoder in missions.rs 8e100f5c, a temporary host recorded a pause. After resume and a restart, vapor mission command --json-stdin and a second POST returned the original pause. Changing the command under its request ID, targeting a different host, or sending the stale revision under a new ID returned 409. The newer active revision survived and no pass started.",
+    "fingerprint": "7a3ef1e59c23ae1e11c8df2d5e9f7b8875db866ca1d5d413c930752ad4806cba"
   },
   "mission.sessions": {
     "assessment": "supported",
@@ -566,8 +566,8 @@
   "rex.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On b051d4b7 with command.rs c68620a3, the parser accepts arrange --stdin separately from on, on --continue, and off. With rex_recovery.lua b033aa71 on an isolated Rex server, a title change on the new pane kept the link on the old tab. The crash replay preserved the original draft, focus, and record. Restart and layout loss recovered each client once, prompting only interrupted work with continuation enabled. Exit, deliberate close, and opt-out stayed closed. Upgrading from 0.7.35 with Rex closed reopened three conversations without a prompt.",
-    "fingerprint": "bcd2a059da5c32a428f271d8480d88c10bd6bc3b4f8596fa400880c6418106a8"
+    "evidence": "On c1d35e6b with the recovery receipt change, scripts/test-rex-recovery.py passed on a private Rex server and a second run with 0.7.35. The old pane linked to the new tab after the recorder verified the reserved fingerprint. Its draft, focus, and record survived. Working clients got the continuation and idle or waiting clients reopened without it. Layout loss and an interrupted launch restored each client once. Normal exit, close, and off stayed closed. scripts/test-rex-panes.lua preserved changed labels and busy panes and rejected stale replies.",
+    "fingerprint": "a919d0cfdfc029f64f9db6b6381f5edee6dfa3f7ae9e63421c51374809f98ea0"
   },
   "rotation.handoff": {
     "assessment": "supported",

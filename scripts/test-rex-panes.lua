@@ -13,7 +13,7 @@ local inspect = assert(loadfile("crates/vapor-providers/src/rex_recovery.lua"))
 local function recovery(changed)
   local server = {api_revision=26, host_id="local", instance_id="one"}
   local tab = {window_id="tab", session_id="desk", label="Recovered · Project"}
-  local old = {session_id="desk", block_id="old", label="Project"}
+  local old = {session_id="desk", block_id="old", label="Compare café menus"}
   local new = {session_id="desk", block_id="new", window_id="tab", label="New topic"}
   local recorded = {server=server, session="desk", block="old", previous=old.label, title=tab.label}
   local targets = {tab=tab, old=old, new=new}
@@ -48,6 +48,37 @@ assert(recovery("original") == "Moved to “Recovered · Project”")
 assert(recovery("synced") == "Moved to “Recovered · Project”", "title sync hid the recovery tab")
 for _, change in ipairs({"other", "suffix", "renamed", "custom", "missing", "busy"}) do
   assert(not recovery(change), "reused a recovery tab or changed the wrong label")
+end
+
+-- A stale registration, an owner-set label, and a lost reply must not
+-- create receipts for the recovery recorder.
+local function receipts(change)
+  local row = {block="pane", pid=777, title="Compare café menus"}
+  local block = {block_id=row.block, host_id="local", creator_name="com.superlogical.terminal",
+                 label=change == "same" and row.title or "shell"}
+  rex = {args={panes={row}}}
+  function rex.call(method, p)
+    if method == "server.status" then return {host_id="local", api_revision=37} end
+    if method == "target.resolve" then
+      return {results={{status="resolved",target={block_id=row.block, session_id="s", window_id="w"}}}}
+    end
+    if method == "session.attach" then return true end
+    if method == "session.view" then
+      return {revision=3, windows={{layers={{kind="floating", blocks={block}}}}}}
+    end
+    if method == "block.method" then
+      return {foreground={pid=change == "other" and 1 or row.pid, name="vapor"}}
+    end
+    assert(method == "session.set_block_label" and p.label == row.title and p.block_id == row.block)
+    if change == "lost" then return nil end
+    return {revision=change == "stale" and 5 or 4}
+  end
+  return present()
+end
+local result = receipts("confirmed")
+assert(result.labels == 1 and #result.written == 1 and result.written[1] == 0)
+for _, change in ipairs({"other", "same", "lost", "stale"}) do
+  assert(not receipts(change).written, "claimed an unconfirmed label")
 end
 
 -- Breadth-first search gives the minimum number of swaps independently of

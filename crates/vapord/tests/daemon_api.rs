@@ -2071,6 +2071,7 @@ impl RexClient for MockRexClient {
                     .iter()
                     .map(|pane| (pane.block.clone(), pane.title.clone())),
             );
+            (0..panes.len()).collect()
         })
     }
 

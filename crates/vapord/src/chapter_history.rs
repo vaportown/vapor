@@ -16,7 +16,7 @@ pub(super) mod titles;
 
 use super::{Origin, refusal};
 use crate::trail::revisions::{SourceRevision, pipe, verify};
-use crate::{events_v2::Guard, state::DaemonState};
+use crate::{events_v2::Guard, http::PrivateJson, state::DaemonState};
 use axum::{
     Extension, Json,
     body::Bytes,
@@ -892,7 +892,7 @@ pub(super) async fn summaries(
     Extension(guard): Extension<Arc<Guard>>,
     peer: Origin,
     headers: HeaderMap,
-    Json(query): Json<SessionSummaryQuery>,
+    PrivateJson(query): PrivateJson<SessionSummaryQuery>,
 ) -> Response {
     if let Some(denied) = refusal(&state, &guard, &headers, peer) {
         return denied;

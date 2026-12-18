@@ -36,6 +36,23 @@ use crate::state::{DaemonState, DispatchError, FocusError, RemoveAccountStateErr
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_HOLD_REASON: &str = "held by operator";
 
+/// Share the typed slice decoder with the CLI. Keep duplicate fields for
+/// Serde to reject and keep private payload fragments out of error replies.
+pub(crate) struct PrivateJson<T>(pub T);
+
+impl<T: serde::de::DeserializeOwned> axum::extract::FromRequest<DaemonState> for PrivateJson<T> {
+    type Rejection = StatusCode;
+
+    async fn from_request(req: Request, state: &DaemonState) -> Result<Self, StatusCode> {
+        let Json(raw) = Json::<Box<serde_json::value::RawValue>>::from_request(req, state)
+            .await
+            .map_err(|err| err.status())?;
+        serde_json::from_slice(raw.get().as_bytes())
+            .map(Self)
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
+    }
+}
+
 /// Request payload for `POST /v1/leases/renew`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenewLeaseRequest {
@@ -960,7 +977,7 @@ async fn dispatch_http(
     peer: Option<axum::Extension<axum::extract::ConnectInfo<Peer>>>,
     headers: axum::http::HeaderMap,
     query: RawQuery,
-    req: Json<DispatchRequest>,
+    PrivateJson(req): PrivateJson<DispatchRequest>,
 ) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
     // Legacy dispatch is also used by automation. A marker alone is never authority.
     let mut person = false;
@@ -996,7 +1013,7 @@ async fn dispatch_http(
 async fn dispatch_task(
     State(state): State<DaemonState>,
     RawQuery(query): RawQuery,
-    Json(req): Json<DispatchRequest>,
+    req: DispatchRequest,
     person: bool,
 ) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
     if req.prompt.len() > vapor_core::dispatch::MAX_WRITING_BYTES {
@@ -1090,7 +1107,7 @@ async fn attach_task(
     Path(id): Path<String>,
     axum::Extension(rule): axum::Extension<HostRule>,
     peer: crate::prompt_history::Origin,
-    Json(req): Json<AttachTaskRequest>,
+    PrivateJson(req): PrivateJson<AttachTaskRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     if matches!(rule, HostRule::Remote | HostRule::Relay)
         && req.host_id.as_ref() == Some(state.host_id())
@@ -1121,7 +1138,7 @@ async fn task_launch_failed(
 async fn recover_rex(
     State(state): State<DaemonState>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<Peer>,
-    Json(request): Json<vapor_providers::rex_recovery::Claim>,
+    PrivateJson(request): PrivateJson<vapor_providers::rex_recovery::Claim>,
 ) -> Result<Json<bool>, (StatusCode, String)> {
     let owns = match peer {
         Peer::Process(pid) => pid == request.pid,
@@ -1146,7 +1163,7 @@ async fn recover_rex(
 async fn adopt_session(
     State(state): State<DaemonState>,
     peer: crate::prompt_history::Origin,
-    Json(req): Json<AdoptSessionRequest>,
+    PrivateJson(req): PrivateJson<AdoptSessionRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     let mut task = state.adopt_session(req).await.map_err(registration_error)?;
     crate::prompt_history::registration(&state, &task, peer).await;
@@ -1538,6 +1555,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_session_and_mission_bodies_keep_their_text_private() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person".into());
+        let app = router(state.clone()).layer(axum::Extension(axum::extract::ConnectInfo(
+            Peer::Process(std::process::id()),
+        )));
+        for path in [
+            "/v1/dispatch",
+            "/v1/tasks/a/attach",
+            "/v1/sessions/adopt",
+            "/v1/sessions/recover-rex",
+            "/v1/history/session-summaries",
+            "/v1/missions/commands",
+            "/v1/missions/runs/a/checkpoint",
+            "/v1/missions/runs/a/context",
+            "/v2/missions",
+            "/v2/missions/a/commands",
+        ] {
+            let request = Request::post(path)
+                .header("authorization", "Bearer person")
+                .header("content-type", "application/json")
+                .body(Body::from(r#""private text""#))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path}"
+            );
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("private text"),
+                "{path}"
+            );
+        }
+        assert!(state.list_tasks().is_empty());
+    }
+
+    #[tokio::test]
     async fn dispatch_reads_the_encoded_envelope_but_refuses_an_unlaunchable_prompt_before_recording()
      {
         use axum::body::{Body, to_bytes};
@@ -1722,14 +1781,14 @@ mod tests {
             Path(id.into()),
             axum::Extension(HostRule::Socket),
             None,
-            Json(wrapper.clone()),
+            PrivateJson(wrapper.clone()),
         )
         .await
         .unwrap();
         let Json(adopted) = adopt_session(
             State(state.clone()),
             None,
-            Json(AdoptSessionRequest {
+            PrivateJson(AdoptSessionRequest {
                 pid: wrapper.pid,
                 host_id: wrapper.host_id,
                 session_id: wrapper.session_id,
@@ -2096,7 +2155,7 @@ mod tests {
         let mut waiting = Box::pin(dispatch_task(
             State(state.clone()),
             RawQuery(None),
-            Json(request),
+            request,
             false,
         ));
         let listing_started = tokio::task::spawn_blocking(move || {
@@ -2305,10 +2364,9 @@ mod tests {
             provider: Some(ProviderKind::Claude),
             host_id: None,
         };
-        let (status, why) =
-            dispatch_task(State(state.clone()), RawQuery(None), Json(request), false)
-                .await
-                .expect_err("the dispatch fails");
+        let (status, why) = dispatch_task(State(state.clone()), RawQuery(None), request, false)
+            .await
+            .expect_err("the dispatch fails");
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(why.contains("nothing was opened"), "{why}");
         assert!(opened_task.try_recv().is_err());

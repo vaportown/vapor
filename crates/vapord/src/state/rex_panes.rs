@@ -5,18 +5,21 @@
 //! establish which live wrapper owns a slot. Never infer either from a label.
 
 use super::{DaemonState, TaskState};
+use crate::http::PrivateJson;
 use crate::rex_client::RexPane;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::Notify;
 use vapor_proto::rex_grid::{Cell, Grid, MAX_BYTES, PATH};
+use vapor_providers::rex_recovery::PreviousLabel;
 use vapor_store::ChapterBinding;
 
 #[derive(Default)]
 pub(super) struct Presentation {
     pub(super) wake: Notify,
     order: Mutex<HashMap<Cell, usize>>,
+    confirmed: Mutex<HashMap<Cell, PreviousLabel>>,
     titles: tokio::sync::Mutex<crate::prompt_history::PaneTitles>,
 }
 
@@ -70,7 +73,7 @@ async fn project(
     axum::Extension(guard): axum::Extension<std::sync::Arc<crate::events_v2::Guard>>,
     peer: crate::prompt_history::Origin,
     headers: axum::http::HeaderMap,
-    axum::Json(grid): axum::Json<Grid>,
+    PrivateJson(grid): PrivateJson<Grid>,
 ) -> axum::response::Response {
     use axum::{http::StatusCode, response::IntoResponse};
     let caller = state.clone();
@@ -111,6 +114,42 @@ async fn project(
 }
 
 impl DaemonState {
+    pub(super) fn previous_label(
+        &self,
+        task: &vapor_proto::TaskRecord,
+        label: &str,
+    ) -> Option<PreviousLabel> {
+        let cell = Cell::registration(task, self.host_id())?;
+        let digest = PreviousLabel::of(label);
+        (matches!(label, "shell" | "Vapor")
+            || label == task.title
+            || self.inner.runtime.panes.confirmed.lock().ok()?.get(&cell) == Some(&digest))
+        .then_some(digest)
+    }
+
+    fn record_labels(&self, cells: &[&Cell], panes: &[RexPane], written: Vec<usize>) {
+        let Ok(tasks) = self.inner.tasks.read() else {
+            return;
+        };
+        let Ok(mut labels) = self.inner.runtime.panes.confirmed.lock() else {
+            return;
+        };
+        for row in written {
+            if let (Some(&cell), Some(pane)) = (cells.get(row), panes.get(row)) {
+                labels.insert(cell.clone(), PreviousLabel::of(&pane.title));
+            }
+        }
+        // Keep the receipt across the transition from working to lost, but
+        // never transfer it to another wrapper in the same pane.
+        labels.retain(|cell, _| {
+            tasks.by_id(&cell.task_id).is_some_and(|task| {
+                (!matches!(task.state, TaskState::Failed | TaskState::Exited)
+                    || super::rex_recovery::pending(task))
+                    && Cell::registration(task, self.host_id()).as_ref() == Some(cell)
+            })
+        });
+    }
+
     pub(crate) fn pane_titles_changed(&self) {
         self.inner.runtime.panes.wake.notify_one();
     }
@@ -177,7 +216,7 @@ impl DaemonState {
         let Some(live) = self.local_panes() else {
             return;
         };
-        let panes: Vec<_> = {
+        let (cells, panes): (Vec<_>, Vec<_>) = {
             let Ok(order) = self.inner.runtime.panes.order.lock() else {
                 return;
             };
@@ -190,19 +229,25 @@ impl DaemonState {
                     {
                         return None;
                     }
-                    Some(RexPane {
-                        block: cell.block_id.clone(),
-                        pid: cell.pid,
-                        title,
-                        rank: order.get(cell).copied(),
-                    })
+                    Some((
+                        cell,
+                        RexPane {
+                            block: cell.block_id.clone(),
+                            pid: cell.pid,
+                            title,
+                            rank: order.get(cell).copied(),
+                        },
+                    ))
                 })
-                .collect()
+                .unzip()
         };
         drop(titles);
-        if !panes.is_empty() {
-            self.inner.rex_client.present_panes(&panes).await;
-        }
+        let written = if panes.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.rex_client.present_panes(&panes).await
+        };
+        self.record_labels(&cells, &panes, written);
     }
 
     /// Coalesce bursts on one writer. A restart, a delayed wrapper registration,
@@ -242,6 +287,51 @@ mod tests {
             "headline":"","created_at_secs":1,"updated_at_secs":1,"origin":"terminal"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_lost_wrapper_keeps_only_its_last_confirmed_chapter_label() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let mut row = task(&state, "one");
+        let cell = Cell::local(&row, state.host_id()).unwrap();
+        let pane = RexPane {
+            block: cell.block_id.clone(),
+            pid: cell.pid,
+            title: "Compare café menus".into(),
+            rank: None,
+        };
+        let label = &pane.title;
+        assert_ne!(label, &row.title);
+        state.hold_tasks().upsert(row.clone());
+        let record = |written| state.record_labels(&[&cell], std::slice::from_ref(&pane), written);
+        record(Vec::new());
+        assert!(state.previous_label(&row, label).is_none());
+        record(vec![0]);
+        row.state = TaskState::Failed;
+        row.facets
+            .insert(vapor_proto::LOST_FACET.into(), json!({"rex_recovery":true}));
+        state.hold_tasks().upsert(row.clone());
+        state.record_labels(&[], &[], vec![]);
+        assert_eq!(
+            state.previous_label(&row, label),
+            Some(PreviousLabel::of(label))
+        );
+        assert!(state.previous_label(&row, "Custom").is_none());
+        for key in ["pid", "host_id", "rex_block", "session_id", "id"] {
+            let mut changed = serde_json::to_value(&row).unwrap();
+            changed[key] = if key == "pid" {
+                json!(456)
+            } else {
+                json!("other")
+            };
+            let changed = serde_json::from_value(changed).unwrap();
+            assert!(state.previous_label(&changed, label).is_none());
+        }
+        let mut closed = row.clone();
+        closed.state = TaskState::Exited;
+        state.hold_tasks().upsert(closed);
+        state.record_labels(&[], &[], vec![]);
+        assert!(state.previous_label(&row, label).is_none());
     }
 
     #[test]
@@ -318,6 +408,41 @@ mod tests {
     }
 
     // spec[verify session.grid.pin] spec[verify session.grid.stable-order]
+    #[tokio::test]
+    async fn a_rejected_grid_never_reflects_draft_text_or_accepts_duplicate_keys() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let app = crate::http::router_with_auth(state.clone(), Some("person".into()));
+        let duplicate = format!(
+            r#"{{"host_id":"{}","rows":[],"rows":[]}}"#,
+            state.host_id().0
+        );
+        let draft = r#"{"host_id":"local","rows":[{"task_id":"a","session_id":"a","block_id":"a","pid":"private draft"}]}"#;
+        for (content, input, status) in [
+            ("application/json", draft, StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                "application/json",
+                &duplicate,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            ("application/json", "{", StatusCode::BAD_REQUEST),
+            // The local page guard rejects form-compatible posts before JSON extraction.
+            ("text/plain", draft, StatusCode::FORBIDDEN),
+        ] {
+            let request = Request::post(PATH)
+                .header("authorization", "Bearer person")
+                .header("content-type", content)
+                .body(Body::from(input.to_owned()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("private draft"));
+        }
+        assert!(state.inner.runtime.panes.order.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn accept_only_the_persons_complete_order_for_current_local_registrations() {
         let state = DaemonState::new(Default::default(), None, None);

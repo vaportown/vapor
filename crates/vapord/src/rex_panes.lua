@@ -8,7 +8,9 @@ if not server or not server.host_id or (server.api_revision or 0) < 26 then retu
 -- A wrapper started from the shell may only know its pane. A lookup can
 -- resolve a label or an ID suffix. Only a full ID in a window counts.
 local queries, sessions = {}, {}
-for i, row in ipairs(rows) do queries[i] = row.block end
+for i, row in ipairs(rows) do
+  queries[i], row.index = row.block, i - 1
+end
 local reply = rex.call("target.resolve", { kinds = { "block" }, queries = queries })
 if not reply or not reply.results then return counts end
 for i, result in ipairs(reply.results) do
@@ -78,6 +80,10 @@ local function sync(session, group)
             })
             if not result or result.revision ~= revision + 1 then return end
             revision, counts.labels = result.revision, counts.labels + 1
+            -- Only an acknowledged write can identify an old chapter label
+            -- during recovery. Echo a row number, never the label.
+            counts.written = counts.written or {}
+            counts.written[counts.labels] = row.index
           end
         end
       end

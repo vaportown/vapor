@@ -38,14 +38,46 @@ impl Server {
     }
 }
 
+/// A previous version recorded the fallback label itself. A new reservation
+/// must also recognize a private chapter title without copying it into a file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PreviousLabel {
+    Legacy(String),
+    Digest([u8; 32]),
+}
+
+impl PreviousLabel {
+    pub fn of(label: &str) -> Self {
+        Self::Digest(Sha256::digest(label).into())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Replacement {
     pub server: Server,
     pub session: Option<String>,
     pub block: String,
-    pub previous: Option<String>,
+    pub previous: Option<PreviousLabel>,
     pub title: String,
+}
+
+impl Replacement {
+    fn original_label(&self, view: View) -> Option<String> {
+        let pane = view.pane?;
+        if view.server != self.server
+            || self.session.as_ref() != Some(&pane.session)
+            || !pane.idle_shell
+        {
+            return None;
+        }
+        let matches = match self.previous.as_ref()? {
+            PreviousLabel::Legacy(label) => *label == pane.label,
+            digest => *digest == PreviousLabel::of(&pane.label),
+        };
+        matches.then_some(pane.label)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,9 +108,15 @@ impl View {
 
     /// A timeout, partial reply, or ambiguous label cannot prove a pane closed.
     pub fn inspect(binary: &Path, block: &str, moved: Option<&Replacement>) -> Option<Self> {
-        let args = serde_json::json!({"block":block, "moved":moved,"pid":std::process::id()});
+        let mut args = serde_json::json!({"block":block, "moved":moved,"pid":std::process::id()});
+        if let Some(old) = moved {
+            // Re-read the exact old block. Rex checks its label and process
+            // again on the connection that would actually set the signpost.
+            let previous = old.original_label(Self::inspect(binary, &old.block, None)?)?;
+            args["moved"]["previous"] = previous.into();
+        }
         let start = std::time::Instant::now();
-        let out = vapor_os::command_output::capture(
+        let out = vapor_os::command_output::capture_with_input(
             std::process::Command::new(binary)
                 .env_remove("OSC7577_TOKEN")
                 .env_remove("REX_BLOCK")
@@ -91,9 +129,10 @@ impl View {
                     "-e",
                     include_str!("rex_recovery.lua"),
                     "--args",
-                    &args.to_string(),
+                    "-",
                     "--json",
                 ]),
+            &serde_json::to_vec(&args).ok()?,
             64 * 1024,
             || start.elapsed() > std::time::Duration::from_secs(3),
         )
@@ -544,6 +583,47 @@ mod tests {
         });
         assert_eq!(count, 1);
         assert!(Recovery::new(&dir).get(&id).is_none());
+    }
+
+    #[test]
+    fn a_reserved_link_can_recognize_a_synced_label_without_saving_the_text() {
+        let dir = test_dir();
+        let files = Recovery::new(&dir);
+        let item = example(&files);
+        files.save(&item).unwrap();
+        let label = "Review café menus";
+        let digest: [u8; 32] = Sha256::digest(label).into();
+        let tab = serde_json::from_value(serde_json::json!({
+            "server":item.server, "session":"desk", "block":item.block,
+            "title":"Recovered · project", "previous":digest,
+        }))
+        .unwrap();
+        files.reserve_tab(&item, tab).unwrap();
+        let saved = files.get(&reference(&item.session)).unwrap();
+        assert!(!serde_json::to_string(&saved).unwrap().contains(label));
+        let mut old = saved.replacement.unwrap();
+        assert_eq!(old.previous, Some(PreviousLabel::of(label)));
+        let pane = |name: &str| {
+            serde_json::from_value::<View>(serde_json::json!({
+                "server":item.server, "missing":false,
+                "pane":{"session":"desk","label":name, "idle_shell":true},
+            }))
+            .unwrap()
+        };
+        assert_eq!(old.original_label(pane(label)).as_deref(), Some(label));
+        assert!(old.original_label(pane("Custom")).is_none());
+        let mut busy = pane(label);
+        busy.pane.as_mut().unwrap().idle_shell = false;
+        assert!(old.original_label(busy).is_none());
+        let mut other = pane(label);
+        other.server.instance_id = "other".into();
+        assert!(old.original_label(other).is_none());
+        let mut reused = pane(label);
+        reused.pane.as_mut().unwrap().session = "other".into();
+        assert!(old.original_label(reused).is_none());
+        old.previous = serde_json::from_str(r#""shell""#).unwrap();
+        assert_eq!(old.original_label(pane("shell")).as_deref(), Some("shell"));
+        assert!(old.original_label(pane(label)).is_none());
     }
 
     #[test]

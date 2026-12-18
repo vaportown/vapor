@@ -23,12 +23,18 @@ pub struct Cell {
 impl Cell {
     /// Match a single registration. A label, window, or project is not an identity.
     pub fn local(task: &crate::TaskRecord, host: &crate::HostId) -> Option<Self> {
-        if task.host_id.as_ref() != Some(host)
-            || matches!(
-                task.state,
-                crate::TaskState::Exited | crate::TaskState::Failed
-            )
-        {
+        if matches!(
+            task.state,
+            crate::TaskState::Exited | crate::TaskState::Failed
+        ) {
+            return None;
+        }
+        Self::registration(task, host)
+    }
+
+    /// Recovery must identify the lost wrapper after its row leaves the grid.
+    pub fn registration(task: &crate::TaskRecord, host: &crate::HostId) -> Option<Self> {
+        if task.host_id.as_ref() != Some(host) {
             return None;
         }
         let cell = Self {
