@@ -55,6 +55,7 @@ impl WorkspaceTab {
 /// Canonical session status bucket matching `Vapor.app` (`Needs you` / `Working` / `Ready` / `Recent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "surface", derive(uniffi::Enum))]
 pub enum SessionBucket {
     NeedsYou,
     Working,
@@ -172,6 +173,13 @@ fn trail_ids_bind_the_provider_and_native_conversation() {
     assert_eq!(trail_session_id("codex", "bad"), None);
 }
 
+/// Shared order for the full presenter and clients that already own their rows.
+pub(crate) struct SessionArrangement<'a> {
+    pub(crate) sections: [(SessionBucket, Vec<&'a TaskRecord>); 4],
+    pub(crate) labels: BTreeMap<&'a str, String>,
+    selected: Option<&'a TaskRecord>,
+}
+
 /// Stateful `SessionBrowser` providing multi-word search and selection stability across live updates.
 #[derive(Debug, Clone, Default)]
 pub struct SessionBrowser {
@@ -261,6 +269,56 @@ impl SessionBrowser {
         viewport: ViewportClass,
         title: impl Fn(&TaskRecord) -> Option<&'a str>,
     ) -> SessionPresentation {
+        let arrangement = self.arrange(tasks, viewport, title);
+        let total_matching = arrangement
+            .sections
+            .iter()
+            .map(|(_, rows)| rows.len())
+            .sum();
+        let mut sections = Vec::new();
+        for (kind, items) in arrangement.sections {
+            if items.is_empty() {
+                continue;
+            }
+            let rows = items
+                .into_iter()
+                .map(|task| {
+                    let (icon_sha256, fallback_glyph, accent_hex) = extract_session_art(task);
+                    PresentedSessionRow {
+                        selected: arrangement
+                            .selected
+                            .is_some_and(|selected| std::ptr::eq(selected, task)),
+                        project_label: arrangement.labels[task.project.as_str()].clone(),
+                        task: task.clone(),
+                        bucket: kind,
+                        icon_sha256,
+                        fallback_glyph,
+                        accent_hex,
+                    }
+                })
+                .collect();
+            sections.push(PresentedSessionSection {
+                bucket: kind,
+                title: kind.title().to_string(),
+                rows,
+            });
+        }
+
+        SessionPresentation {
+            viewport,
+            query: self.query.clone(),
+            total_matching,
+            selected_task_id: self.selected_task_id.clone(),
+            sections,
+        }
+    }
+
+    pub(crate) fn arrange<'rows, 'titles>(
+        &mut self,
+        tasks: &'rows [TaskRecord],
+        viewport: ViewportClass,
+        title: impl Fn(&TaskRecord) -> Option<&'titles str>,
+    ) -> SessionArrangement<'rows> {
         let tokens: Vec<String> = self
             .query
             .split_whitespace()
@@ -301,7 +359,6 @@ impl SessionBrowser {
         });
 
         let matching = buckets.iter().flatten().copied();
-        let total_matching = buckets.iter().map(Vec::len).sum();
         let chosen = matching
             .clone()
             .find(|task| self.is_selected(task))
@@ -327,45 +384,16 @@ impl SessionBrowser {
             tasks.iter().map(|task| task.project.as_str()),
             max_label,
         );
-        let bucket_kinds = [
-            SessionBucket::NeedsYou,
-            SessionBucket::Working,
-            SessionBucket::Ready,
-            SessionBucket::Recent,
-        ];
-        let mut sections = Vec::new();
-        for (kind, items) in bucket_kinds.into_iter().zip(buckets) {
-            if items.is_empty() {
-                continue;
-            }
-            let rows = items
-                .into_iter()
-                .map(|task| {
-                    let (icon_sha256, fallback_glyph, accent_hex) = extract_session_art(task);
-                    PresentedSessionRow {
-                        selected: chosen.is_some_and(|selected| std::ptr::eq(selected, task)),
-                        project_label: labels[task.project.as_str()].clone(),
-                        task: task.clone(),
-                        bucket: kind,
-                        icon_sha256,
-                        fallback_glyph,
-                        accent_hex,
-                    }
-                })
-                .collect();
-            sections.push(PresentedSessionSection {
-                bucket: kind,
-                title: kind.title().to_string(),
-                rows,
-            });
-        }
-
-        SessionPresentation {
-            viewport,
-            query: self.query.clone(),
-            total_matching,
-            selected_task_id: self.selected_task_id.clone(),
-            sections,
+        let [needs_you, working, ready, recent] = buckets;
+        SessionArrangement {
+            selected: chosen,
+            labels,
+            sections: [
+                (SessionBucket::NeedsYou, needs_you),
+                (SessionBucket::Working, working),
+                (SessionBucket::Ready, ready),
+                (SessionBucket::Recent, recent),
+            ],
         }
     }
 }

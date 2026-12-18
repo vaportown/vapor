@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "I compared the 0.7.62 Health passages with the workspace version, FailureReader::watch_first_writer, handoff confirmation, and WriteKind::SessionOpen in the crates tree 105851456482. At 67 and 128 columns the wrapper protected changed drafts and checked a partial echo before Enter. The Health and continuity tests covered a cleared editor, a late receipt counted once, an unanswered panel, a missing answer, and the 15 ms startup retry. I checked the review retries, counts, attribution, elapsed time, and build comparisons.",
-    "fingerprint": "18a04aee468a8262f3ebb9bc292ae4d8a60fb0b56d1808d5f8e26a192cad1566"
+    "evidence": "I compared the 0.7.63 passages with the workspace version and crates tree d5065efc305b. FailureReader::watch_first_writer looks for the Codex log while a spinner is present. PendingHandoff::verify checks a late answer without a second submission. The Health and continuity tests covered a cleared draft, a late confirmation counted once, unanswered panels, missing text, and the 15 ms WriteKind::SessionOpen retry. I checked retry counts, attribution, elapsed time, and build comparisons. The 67- and 128-column replays used the same wrapper code at 939f1443.",
+    "fingerprint": "a9df69edb77316e01c3e33eb8839c9d6ed6b8fa4bbe3007d123d669ce4967541"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -524,13 +524,13 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "I compared all four target rows and the separate 6.25 MiB Trail limit with budgets.json at 63ab2a91. Both release_limits tests passed. Both archive modes call runtime-sizes.py after extraction. With two hard links, a separate plugin host, and a Trail file, each target accepted the three limits exactly and rejected each one-byte overrun. The musl measurements came from CI run 50204984321 on 939f1443.",
+    "evidence": "I checked all four target rows and the 6.25 MiB Trail limit against budgets.json at 366fc78b. CI 50208455237 on 7b6f8656 measured 19,431,768 runtime bytes on ARM64 musl and 32,047,488 installed bytes on x86-64 musl. The x86-64 limit matches 0.7.62. Both release_limits tests passed. The two build modes use runtime-sizes.py. With two hard links, a separate plugin host, and a Trail file, each target accepted all three limits exactly and rejected a one-byte excess on each.",
     "fingerprint": "7690e27cecf0be294afc05458741955313eac9e6873526807557cd260cf00df5"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "CI run 50204984321 on 939f1443 reported 9.501900 MiB for the CLI, 12.252678 MiB for the daemon, and 21.754578 MiB for the runtime. I traced the Fast job through check-budgets.sh and runtime-sizes.py. Standalone sizes of 200 and 310 bytes with 90 or 91 bytes saved gave shares of 155 and 265 bytes. The documented limits match budgets.json at 63ab2a91.",
+    "evidence": "CI run 50208455237 on 7b6f8656 reported 9.501930 MiB for the CLI, 12.253075 MiB for the daemon, and 21.755005 MiB for the runtime. I traced the Fast job through check-budgets.sh and runtime-sizes.py. Standalone sizes of 200 and 310 bytes with 90 or 91 bytes saved gave shares of 155 and 265 bytes. The guide matches budgets.json at 366fc78b.",
     "fingerprint": "14cb18d78456b6b1afa23bae4c727eb4fa4e5c859bc8dcaaab7967ebfb595d28"
   },
   "reset.background": {
