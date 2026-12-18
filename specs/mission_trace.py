@@ -14,8 +14,9 @@ guards and safety invariants over what the trace shows; TLC does not run on the
 traces, so "checked against the models" means against this restatement:
 
   - Continuity: each line's `from` values are the state the trace left.
-  - NoStaleWriteBack: a stale commit writes nothing. A successful step was prepared
-    at the mission revision reconstructed before its write, including under the lock.
+  - NoStaleWriteBack: a stale commit writes nothing. An ordinary commit matches
+    the revision and entry of its preparation. A successful step was prepared at
+    the mission revision reconstructed before its write, including under the lock.
   - RevisionMonotonic, GenerationMonotonic: revisions and generations never fall.
   - IntentBeforeEffect: effect rows appear only in a step's commit, and the outside
     acts only on a row that is started (or unknown).
@@ -33,7 +34,8 @@ traces, so "checked against the models" means against this restatement:
     withdrawn one is never answered, and an open one only moves to later stages.
   - PersonOnlyChoices: an answer at the person stage comes only from the person's
     answer or a step that applies one.
-  - MoveCarriesEntries: a move carries each waiting sequence and key to the target
+  - MoveCarriesEntries: a move transfers the named session and its generation
+    between the two missions. It carries each waiting sequence and key to the target
     in log order, and no step consumes an entry about a child its mission does
     not hold (a carried entry is never consumed by the mission it left).
   - Crash: a crash is followed by a restart.
@@ -94,6 +96,7 @@ class State:
         self.awake = header.get("now", [0, 0])[0]
         self.n = header.get("n", 0)
         self.crashed = False
+        self.prepared: dict[str, tuple[int, str]] = {}
         # Keys of entries a move carried out of a mission, by that mission.
         self.carried_out: set[tuple[str, str]] = set()
 
@@ -110,6 +113,53 @@ def _numbered(out: str, name: str) -> bool:
     return matched is not None and int(matched[1]) < 2**64
 
 
+def _step(st: State, n: int, ev: dict[str, Any], diff: dict[str, Any]) -> None:
+    """A daemon holds at most one prepared step per mission until commit or crash."""
+    tx, mid, entry = ev["tx"], ev.get("m"), ev.get("entry")
+    if not isinstance(mid, str) or mid not in st.missions:
+        raise Violation(n, "NoStaleWriteBack", f"step for unknown mission {mid!r}")
+    rev = st.missions[mid]["rev"]
+    if tx == "prepare":
+        if (diff or mid in st.prepared or type(ev.get("rev")) is not int or ev["rev"] != rev
+                or not isinstance(entry, str) or not entry):
+            raise Violation(n, "NoStaleWriteBack", f"invalid preparation for {mid} at revision {rev}")
+        st.prepared[mid] = (rev, entry)
+        return
+
+    out = ev["out"]
+    if tx == "locked" and mid in st.prepared:
+        raise Violation(n, "NoStaleWriteBack", f"locked step bypassed a pending preparation for {mid}")
+    if tx == "locked" and out == "nothing":
+        if diff:
+            raise Violation(n, "IntentBeforeEffect", "a lock with no prepared step wrote rows")
+        return
+    aborted = re.fullmatch(r'Aborted\("(?:[^"\\]|\\.)*"\)', out)
+    if not aborted and out != "Stale" and not _numbered(out, "Step"):
+        raise Violation(n, "TypeOK", f"unknown {tx} outcome {out!r}")
+    if not isinstance(entry, str) or not entry:
+        raise Violation(n, "MoveCarriesEntries", "step missing its entry key")
+    prepared = ev.get("prepared_rev")
+    if tx == "commit":
+        # A stale commit consumes the preparation even when its revision differs.
+        pending = st.prepared.pop(mid, None)
+        if (type(prepared) is not int or pending != (prepared, entry)
+                or type(ev.get("rev_at_commit")) is not int or ev["rev_at_commit"] != rev):
+            raise Violation(n, "NoStaleWriteBack", f"{mid} commit disagrees with preparation or revision {rev}")
+        if out == "Stale":
+            if diff:
+                raise Violation(n, "NoStaleWriteBack", f"a stale commit wrote {sorted(diff)}")
+            return
+    # A locked step prepares and commits in one transaction.
+    if out == "Stale" or type(prepared) is not int or prepared != rev:
+        raise Violation(n, "NoStaleWriteBack", f"{mid} was at revision {rev}, the {tx} reported {prepared}")
+    if aborted:
+        # Exhausted attempts can pause the mission and open a Decision.
+        if diff.keys() - {"missions", "decisions"}:
+            raise Violation(n, "IntentBeforeEffect", "an aborted step wrote other rows")
+    else:
+        _consumed(st, n, mid, entry)
+
+
 def validate_step(st: State, ev: dict[str, Any]) -> None:
     if not isinstance(ev, dict):
         raise Violation(st.n + 1, "TypeOK", "expected a transaction record")
@@ -120,8 +170,8 @@ def validate_step(st: State, ev: dict[str, Any]) -> None:
     tx = ev.get("tx")
     if not isinstance(tx, str) or tx not in TXS:
         raise Violation(n, "TypeOK", f"unknown transaction {tx!r}")
-    if st.crashed and tx != "restart":
-        raise Violation(n, "Crash", f"{tx} after a crash, before the restart")
+    if st.crashed != (tx == "restart"):
+        raise Violation(n, "Crash", f"expected each crash and restart to be adjacent, got {tx}")
     st.crashed = tx == "crash"
     now = ev.get("now")
     if now is not None:
@@ -135,39 +185,10 @@ def validate_step(st: State, ev: dict[str, Any]) -> None:
     if tx in ("commit", "locked", "move") and not isinstance(out, str):
         raise Violation(n, "TypeOK", f"{tx} needs a transaction outcome")
 
-    if tx in ("commit", "locked"):
-        if out == "Stale":
-            if tx == "locked":
-                raise Violation(n, "NoStaleWriteBack", "a step under the mission's lock was stale")
-            if diff:
-                raise Violation(n, "NoStaleWriteBack", f"a stale commit wrote {sorted(diff)}")
-        elif tx == "locked" and out == "nothing":
-            if diff:
-                raise Violation(n, "IntentBeforeEffect", "a lock with no prepared step wrote rows")
-        else:
-            aborted = re.fullmatch(r'Aborted\("(?:[^"\\]|\\.)*"\)', out)
-            if not aborted and not _numbered(out, "Step"):
-                raise Violation(n, "TypeOK", f"unknown {tx} outcome {out!r}")
-            mid = ev.get("m")
-            known = st.missions.get(mid) if isinstance(mid, str) else None
-            if known is None:
-                raise Violation(n, "NoStaleWriteBack", f"step for unknown mission {mid!r}")
-            # A locked step prepares and commits together and emits only prepared_rev.
-            revisions = [ev.get("prepared_rev")]
-            if tx == "commit":
-                revisions.append(ev.get("rev_at_commit"))
-            if any(type(r) is not int or r != known["rev"] for r in revisions):
-                raise Violation(
-                    n,
-                    "NoStaleWriteBack",
-                    f"{mid} was at revision {known['rev']}, the {tx} reported {revisions}",
-                )
-            if aborted:
-                # Exhausted attempts can pause the mission and open a Decision.
-                if diff.keys() - {"missions", "decisions"}:
-                    raise Violation(n, "IntentBeforeEffect", "an aborted step wrote other rows")
-            else:
-                _consumed(st, n, mid, ev.get("entry"))
+    if tx == "crash":
+        st.prepared.clear()
+    if tx in ("prepare", "commit", "locked"):
+        _step(st, n, ev, diff)
     if tx == "move":
         if _numbered(out, "Ok"):
             _carried(st, n, ev)
@@ -182,6 +203,9 @@ def validate_step(st: State, ev: dict[str, Any]) -> None:
         before, after = m["rev"]
         sb, sa = m["status"]
         known = st.missions.get(mid)
+        if (type(after) is not int or not 0 <= after < 2**64
+                or (before is not None and type(before) is not int)):
+            raise Violation(n, "TypeOK", f"invalid revisions for {mid}")
         if known is None:
             if before is not None:
                 raise Violation(n, "Continuity", f"{mid} appears with revision {before}")
@@ -306,8 +330,6 @@ def validate_step(st: State, ev: dict[str, Any]) -> None:
 
 def _consumed(st: State, n: Any, m: str, key: Any) -> None:
     """A step consumes an entry about a child only while its mission holds the child."""
-    if not isinstance(key, str) or not key:
-        raise Violation(n, "MoveCarriesEntries", "step missing its entry key")
     if m == "root":
         return
     if (m, key) in st.carried_out:
@@ -321,14 +343,34 @@ def _carried(st: State, n: Any, ev: dict[str, Any]) -> None:
     """A move carries the child's waiting entries from its old mission in log order."""
     frm = ev.get("from")
     to = ev.get("to")
-    if not isinstance(frm, str) or not frm or not isinstance(to, str) or not to or frm == to:
-        raise Violation(n, "MoveCarriesEntries", "a successful move needs distinct source and target missions")
+    session = ev.get("session")
+    if (not isinstance(frm, str) or frm not in st.missions or not isinstance(to, str) or to not in st.missions
+            or frm == to or to == "root" or st.missions[to]["status"] not in ("active", "paused")
+            or not isinstance(session, str) or not session.startswith("session/")):
+        raise Violation(n, "MoveCarriesEntries", "invalid session, source or target for a successful move")
+
+    # The simulator sorts row changes by mission and name, not by direction.
+    # The target may previously have held a closed, earlier generation.
+    changes = ev.get("diff", {}).get("rows")
+    if not isinstance(changes, list) or len(changes) != 2 or not all(isinstance(r, dict) for r in changes):
+        raise Violation(n, "MoveCarriesEntries", "expected the two child rows of a successful move")
+    left, joined = changes
+    if left.get("m") != frm:
+        left, joined = joined, left
+    name, child, arrival = left.get("name"), left.get("from"), joined.get("to")
+    if (left.get("m") != frm or joined.get("m") != to or not isinstance(name, str) or not name
+            or name != joined.get("name") or not isinstance(child, dict) or child.get("child") != session
+            or child.get("status") not in ("running", "paused", "stopping", "lost")
+            or "to" not in left or left["to"] is not None or "from" not in joined
+            or child != st.rows.get((frm, name)) or child != arrival
+            or type(child.get("gen")) is not int or type(arrival.get("gen")) is not int):
+        raise Violation(n, "MoveCarriesEntries", f"rows disagree with the move of {session} from {frm} to {to}")
 
     def entries(field: str) -> list[tuple[int, str]]:
         rows = ev.get(field)
         if not isinstance(rows, list) or any(
-            not isinstance(row, dict) or type(row.get("seq")) is not int
-            or not isinstance(row.get("key"), str) or not row["key"]
+            not isinstance(row, dict) or type(row.get("seq")) is not int or not 0 <= row["seq"] < 2**64
+            or not isinstance(row.get("key"), str) or not row["key"].startswith(f"child/{name}/")
             for row in rows
         ):
             raise Violation(n, "MoveCarriesEntries", f"missing sequence or key in {field}")
@@ -353,7 +395,7 @@ def validate_events(events: Iterable[dict[str, Any]]) -> int:
     missions = header.get("missions")
     if not isinstance(missions, list) or any(
         not isinstance(row, dict) or not isinstance(row.get("m"), str) or not row["m"]
-        or type(row.get("rev")) is not int or row["rev"] < 0 or "status" not in row
+        or type(row.get("rev")) is not int or not 0 <= row["rev"] < 2**64 or "status" not in row
         for row in missions
     ):
         raise Violation(0, "TypeOK", "invalid initial mission state")
@@ -394,13 +436,13 @@ def self_test() -> int:
     addr = _address(m, "1:1.0")
     good = [
         header,
-        {"n": 1, "tx": "commit", "m": m, "entry": "kernel/started", "out": "Step(1)",
-         "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+        {"n": 1, "tx": "locked", "m": m, "entry": "kernel/started", "out": "Step(1)",
+         "prepared_rev": 1, "now": [10, 10],
          "diff": {"missions": [rev(1, 2)], "fx": [fx("1:1.0", None, "planned")]}},
         {"n": 2, "tx": "start", "now": [11, 11],
          "diff": {"missions": [rev(2, 3)], "fx": [fx("1:1.0", "planned", "started")],
                   "requests": [{"address": addr, "from": None, "to": "queued"}]}},
-        {"n": 3, "tx": "commit", "out": "Stale", "prepared_rev": 2, "rev_at_commit": 3, "now": [11, 11], "diff": {}},
+        {"n": 3, "tx": "prepare", "m": m, "rev": 3, "entry": "log/2", "now": [11, 11]},
         {"n": 4, "tx": "crash", "now": [11, 11]},
         {"n": 5, "tx": "restart"},
         {"n": 6, "tx": "observe", "fence": True, "now": [11, 11],
@@ -422,48 +464,65 @@ def self_test() -> int:
         _expect([header, bad], 1, "TypeOK")
         tests += 1
 
+    # Ordinary commits must refer to the step still held by this daemon.
+    prepare = {"n": 1, "tx": "prepare", "m": m, "rev": 1, "entry": "kernel/started"}
+    commit = {"n": 2, "tx": "commit", "m": m, "prepared_rev": 1, "rev_at_commit": 1,
+              "entry": prepare["entry"], "out": "Step(1)", "diff": good[1]["diff"]}
+    validate_events([header, prepare, commit])
+    _expect([header, dict(prepare, rev=2)], 1, "NoStaleWriteBack")
+    _expect([header, prepare, dict(prepare, n=2)], 2, "NoStaleWriteBack")
+    _expect([header, dict(commit, n=1)], 1, "NoStaleWriteBack")
+    _expect([header, prepare, dict(commit, entry="other")], 2, "NoStaleWriteBack")
+    _expect([header, prepare, commit, dict(commit, n=3, prepared_rev=2, rev_at_commit=2)],
+            3, "NoStaleWriteBack")
+    _expect([header, prepare, {"tx": "crash", "n": 2}, {"tx": "restart", "n": 3}, dict(commit, n=4)],
+            4, "NoStaleWriteBack")
+    _expect([header, prepare, {"tx": "restart", "n": 2}], 2, "Crash")
+    tests += 8
+
+    # A commit cannot conceal an intervening change by making both numbers match.
+    raced = [header, prepare, {"n": 2, "tx": "import", "diff": {"missions": [rev(1, 2)]}}]
+    stale = dict(commit, n=3, rev_at_commit=2, out="Stale", diff={})
+    validate_events(raced + [stale])
+    _expect(raced + [dict(stale, diff={"missions": [rev(2, 3)]})], 3, "NoStaleWriteBack")
+    _expect(raced + [dict(stale, rev_at_commit=1)], 3, "NoStaleWriteBack")
+    _expect(raced + [dict(good[1], n=3, prepared_rev=2, diff={"missions": [rev(2, 3)]})],
+            3, "NoStaleWriteBack")
+    _expect([header, prepare, dict(raced[2], diff={"missions": [rev(1, True)]})], 2, "TypeOK")
+    for claimed in (1, 2):
+        forged = dict(commit, n=3, prepared_rev=claimed, rev_at_commit=claimed,
+                      diff={"missions": [rev(2, 3)]})
+        _expect(raced + [forged], 3, "NoStaleWriteBack")
+    tests += 7
+
     # Both kinds of commit can abort before a step. A third failure may pause
     # the mission. Only a locked attempt may find nothing to prepare.
     for tx in ("commit", "locked"):
-        attempt = {"n": 1, "tx": tx, "m": m, "prepared_rev": 1}
+        prefix = [header, prepare] if tx == "commit" else [header]
+        n = len(prefix)
+        attempt = {"n": n, "tx": tx, "m": m, "prepared_rev": 1}
         if tx == "commit":
             attempt["rev_at_commit"] = 1
         step = dict(attempt, out="Step(1)")
-        _expect([header, step], 1, "MoveCarriesEntries")
-        _expect([header, dict(step, entry="")], 1, "MoveCarriesEntries")
-        _expect([header, dict(step, entry="log/1", out=f"Step({2**64})")], 1, "TypeOK")
+        _expect(prefix + [step], n, "MoveCarriesEntries")
+        _expect(prefix + [dict(step, entry="")], n, "MoveCarriesEntries")
+        _expect(prefix + [dict(step, entry=prepare["entry"], out=f"Step({2**64})")], n, "TypeOK")
         tests += 3
-        aborted = dict(attempt, out='Aborted("step_limit")', diff={"missions": [rev(1, 2, "active", "paused")]})
-        validate_events([header, aborted])
-        _expect([header, dict(aborted, prepared_rev=2)], 1, "NoStaleWriteBack")
-        _expect([header, dict(aborted, diff=good[1]["diff"])], 1, "IntentBeforeEffect")
+        aborted = dict(attempt, entry=prepare["entry"], out='Aborted("step_limit")',
+                       diff={"missions": [rev(1, 2, "active", "paused")]})
+        validate_events(prefix + [aborted])
+        _expect(prefix + [dict(aborted, prepared_rev=2)], n, "NoStaleWriteBack")
+        _expect(prefix + [dict(aborted, diff=good[1]["diff"])], n, "IntentBeforeEffect")
         tests += 3
         for fields in ({}, {"out": None}, {"out": "unknown"}, {"out": "Step(1)?"}, {"out": "Aborted()"}):
-            _expect([header, {**attempt, "diff": good[1]["diff"], **fields}], 1, "TypeOK")
+            _expect(prefix + [{**attempt, "diff": good[1]["diff"], **fields}], n, "TypeOK")
             tests += 1
-    idle = {"n": 1, "tx": "locked", "out": "nothing"}
+    idle = {"n": 1, "tx": "locked", "m": m, "out": "nothing"}
     validate_events([header, idle])
     _expect([header, dict(idle, tx="commit")], 1, "TypeOK")
     _expect([header, dict(idle, diff=good[1]["diff"])], 1, "IntentBeforeEffect")
-    tests += 3
-
-    stale_write = [dict(e) for e in good]
-    stale_write[3] = {**good[3], "diff": {"missions": [rev(3, 4)]}}
-    _expect(stale_write, 3, "NoStaleWriteBack")
-    tests += 1
-
-    old_revision = [dict(e) for e in good]
-    old_revision[1] = {**good[1], "prepared_rev": 0}
-    _expect(old_revision, 1, "NoStaleWriteBack")
-    tests += 1
-
-    # The fields agree with each other but disagree with the replayed revision.
-    for tx in ("commit", "locked"):
-        stale = {"n": 3, "tx": tx, "m": m, "entry": "log/2", "out": "Step(2)", "prepared_rev": 1}
-        if tx == "commit":
-            stale["rev_at_commit"] = 1
-        _expect(good[:3] + [stale], 3, "NoStaleWriteBack")
-        tests += 1
+    _expect([header, dict(good[1], prepared_rev=0)], 1, "NoStaleWriteBack")
+    tests += 4
 
     twice = good[:3] + [
         {"n": 3, "tx": "perform", "now": [11, 11], "diff": {"performed": [{"address": addr, "count": 2}]}},
@@ -490,8 +549,8 @@ def self_test() -> int:
 
     ending_start = [
         header,
-        {"n": 1, "tx": "commit", "m": m, "entry": "kernel/started", "out": "Step(1)",
-         "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+        {"n": 1, "tx": "locked", "m": m, "entry": "kernel/started", "out": "Step(1)",
+         "prepared_rev": 1, "now": [10, 10],
          "diff": {"missions": [rev(1, 2, "active", "ending")], "fx": [fx("1:1.0", None, "planned", cmd="SessionStart")]}},
         {"n": 2, "tx": "start", "now": [10, 10],
          "diff": {"missions": [rev(2, 3, "ending", "ending")], "fx": [fx("1:1.0", "planned", "started", cmd="SessionStart")]}},
@@ -508,8 +567,8 @@ def self_test() -> int:
 
     two_parents = [
         header,
-        {"n": 1, "tx": "commit", "m": m, "entry": "kernel/started", "out": "Step(1)",
-         "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+        {"n": 1, "tx": "locked", "m": m, "entry": "kernel/started", "out": "Step(1)",
+         "prepared_rev": 1, "now": [10, 10],
          "diff": {"missions": [rev(1, 2)], "rows": [row("a", "session/s_1", "starting"), row("b", "session/s_1", "running")]}},
     ]
     _expect(two_parents, 1, "OneParent")
@@ -533,14 +592,14 @@ def self_test() -> int:
     _expect(forged, 2, "PersonOnlyChoices")
     tests += 1
 
-    b = "m_2"
+    b, c = "m_2", "m_3"
     moved_row = {"m": m, "name": "a", "from": {"child": "session/s_1", "gen": 1, "status": "running"}, "to": None}
     joined_row = {"m": b, "name": "a", "from": None, "to": {"child": "session/s_1", "gen": 1, "status": "running"}}
     started = [
-        header,
+        dict(header, missions=[dict(header["missions"][0], m=mid) for mid in (m, b, c)]),
         {"n": 1, "tx": "locked", "m": m, "entry": "kernel/started", "out": "Step(1)", "prepared_rev": 1, "now": [10, 10],
          "diff": {"missions": [rev(1, 2)], "rows": [row("a", "session/s_1", "running")]}},
-        {"n": 2, "tx": "move", "out": "Ok(5)", "from": m, "to": b, "now": [10, 10],
+        {"n": 2, "tx": "move", "out": "Ok(5)", "session": "session/s_1", "from": m, "to": b, "now": [10, 10],
          "waiting": [{"seq": 7, "key": "child/a/paused/log/3"}, {"seq": 9, "key": "child/a/exited/g1"}],
          "carried": [{"seq": 7, "key": "child/a/paused/log/3"}, {"seq": 9, "key": "child/a/exited/g1"}],
          "diff": {"rows": [moved_row, joined_row]}},
@@ -548,7 +607,18 @@ def self_test() -> int:
     validate_events(started)
     tests += 1
 
-    for field in ("from", "to"):
+    # The destination and the same live session must be visible in both rows.
+    for changes in ({"from": c}, {"to": c}, {"session": "session/s_2"}, {"diff": {}}):
+        _expect(started[:2] + [{**started[2], **changes}], 2, "MoveCarriesEntries")
+        tests += 1
+    for joined in (dict(joined_row, m=c), dict(joined_row, name="b"),
+                   dict(joined_row, to=dict(joined_row["to"], gen=2)),
+                   dict(joined_row, to=dict(joined_row["to"], gen=True)),
+                   dict(joined_row, to=dict(joined_row["to"], child="session/s_2"))):
+        wrong = dict(started[2], diff={"rows": [moved_row, joined]})
+        _expect(started[:2] + [wrong], 2, "MoveCarriesEntries")
+        tests += 1
+    for field in ("from", "to", "session"):
         move = dict(started[2])
         del move[field]
         _expect(started[:2] + [move], 2, "MoveCarriesEntries")
@@ -586,8 +656,8 @@ def self_test() -> int:
         tests += 1
 
     left_behind = started + [
-        {"n": 3, "tx": "commit", "m": m, "entry": "child/a/exited/g1", "out": "Step(2)", "prepared_rev": 2,
-         "rev_at_commit": 2, "now": [10, 10], "diff": {}},
+        {"n": 3, "tx": "locked", "m": m, "entry": "child/a/exited/g1", "out": "Step(2)",
+         "prepared_rev": 2, "now": [10, 10], "diff": {}},
     ]
     _expect(left_behind, 3, "MoveCarriesEntries")
     tests += 1

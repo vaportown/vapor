@@ -24,6 +24,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mission_trace  # noqa: E402
 
+
 class TraceViolation(Exception):
     """Raised when a trace step violates the TLA+ spec or an invariant."""
 
@@ -53,6 +54,27 @@ def valid_lease(lease):
             and lease.get("tier") in ("frontier", "standard", "hydrogen")
             and u64(lease.get("acquired_at_secs")) and u64(lease.get("expires_at_secs"))
             and lease["acquired_at_secs"] < lease["expires_at_secs"])
+
+
+def valid_watermark(mark):
+    return mark is None or (isinstance(mark, dict) and isinstance(mark.get("path"), str)
+                            and u64(mark.get("inode")) and u64(mark.get("byte_len")))
+
+
+def valid_handoff_payload(bundle):
+    """Check the portable fields before comparing the grant and the staged copy."""
+    turns = bundle.get("recent_turns")
+    return (isinstance(bundle.get("cwd"), str) and isinstance(bundle.get("redacted_screen_tail"), str)
+            and isinstance(bundle.get("continuation_prompt"), str)
+            and all(k in bundle and (bundle[k] is None or isinstance(bundle[k], str))
+                    for k in ("active_prompt", "staged_transcript_path"))
+            and "watermark" in bundle and valid_watermark(bundle["watermark"])
+            and isinstance(turns, list)
+            and all(isinstance(turn, dict) and isinstance(turn.get("role"), str)
+                    and isinstance(turn.get("text"), str) for turn in turns)
+            and ("last_final_answer_index" not in bundle
+                 or (u64(bundle["last_final_answer_index"]) and bundle["last_final_answer_index"] < len(turns)))
+            and ("background_note" not in bundle or isinstance(bundle["background_note"], str)))
 
 
 def same(left, right):
@@ -108,6 +130,8 @@ class Rotation:
             self.require(u64(event.get("now_secs")), "bad time")
         if action in ("limit_detected", "no_account_available", "replacement_limited"):
             self.require(isinstance(event.get("reason"), str), "missing reason")
+        if action == "limit_detected":
+            self.require("watermark" in event and valid_watermark(event["watermark"]), "bad transcript watermark")
 
         if action == "original_check_result" and (
             event.get("transcript_advanced") or event.get("quota_renewed") or not event.get("still_limited")
@@ -162,7 +186,7 @@ class Rotation:
                 self.require(lease["token"] > self.last_token and lease["account_id"] not in self.tried,
                              "stale token or excluded account", "FreshReplacement")
                 self.require(isinstance(handoff.get("handoff_id"), str) and handoff["handoff_id"]
-                             and isinstance(handoff.get("continuation_prompt"), str)
+                             and valid_handoff_payload(handoff)
                              and handoff.get("session_id") == lease["session_id"]
                              and handoff.get("target_account") == lease["account_id"]
                              and handoff.get("target_provider") == lease["provider"]
@@ -368,6 +392,8 @@ def _run_self_test():
     reject(commit, None, 6, "TraceComplete")
     controls = [
         (commit, 1, "phase_before", "unknown", "Next"),
+        (commit, 1, "input", dict(commit[0]["input"], watermark=True), "TypeOK"),
+        (commit, 1, "input", dict(commit[0]["input"], watermark={"path": "log", "inode": 1}), "TypeOK"),
         (commit, 2, "step", 1, "TraceComplete"),
         (commit, 3, "effects", [], "Effects"),
         (commit, 4, "queued_count", 0, "NoLostQueuedPrompts"),
@@ -384,7 +410,33 @@ def _run_self_test():
         bad = deepcopy(rows)
         bad[step - 1][key] = value
         reject(bad, len(rows), step, rule)
-    print(f"Rotation observations passed 2 histories and {len(controls) + 4} fault checks")
+
+    # An invalid bundle can appear intact on both sides of the transition.
+    mark = {"path": "log", "inode": 7, "byte_len": 42}
+    full = deepcopy(commit)
+    full[0]["input"]["watermark"] = mark
+    bundle = dict(handoff, watermark=mark, active_prompt="resume", staged_transcript_path="log",
+                  recent_turns=[{"role": "assistant", "text": "done"}], last_final_answer_index=0,
+                  background_note="check the result")
+    full[2]["input"]["handoff"] = full[2]["effects"][0]["handoff"] = bundle
+    validate_events(full, len(full))
+    malformed = [
+        {k: v for k, v in bundle.items() if k != "cwd"},
+        dict(bundle, recent_turns=True),
+        dict(bundle, recent_turns=[{"role": "assistant", "text": 0}]),
+        dict(bundle, last_final_answer_index=True),
+        dict(bundle, last_final_answer_index=1),
+        dict(bundle, watermark=dict(mark, inode=False)),
+        dict(bundle, watermark=dict(mark, byte_len=-1)),
+        dict(bundle, active_prompt=[]),
+        dict(bundle, redacted_screen_tail=None),
+        dict(bundle, background_note=0),
+    ]
+    for invalid in malformed:
+        bad = deepcopy(full)
+        bad[2]["input"]["handoff"] = bad[2]["effects"][0]["handoff"] = invalid
+        reject(bad, len(bad), 3, "StageReplacement")
+    print(f"Rotation observations passed 3 histories and {len(controls) + len(malformed) + 4} fault checks")
     print(f"Mission traces passed {mission_trace.self_test()} checks")
 
 
