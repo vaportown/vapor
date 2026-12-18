@@ -602,8 +602,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Ran the limit parser and PTY tests with the individual and Google AI Pro notices, a quote, later activity, a draft, and the quota picker. A private three-client replay passed in each order at 62 and 147 columns. The Claude handoff test accepted a 64 KiB session receipt and reproduced the old selection of a clipped prefix one byte above that limit. The bounded reader rejects the clipped record.",
-    "fingerprint": "3849b621a8788ae726acfe169cf7ec4dd84f455d03b921178b2fbd86ca5e4589"
+    "evidence": "Ran the Antigravity failure parser, terminal readers, byte chunk tests, and quota PTY cases. The signed 0.7.67 wrapper accepted the clock but missed a dated Google AI Pro refusal in private 62- and 147-column terminals. The revision accepted both only with a reset and error ID above an empty editor. Quoted text, a log alone, an edited prompt, attached media, and an inconsistent picker date did not trigger a transfer. Both provider orders kept one session ID and sent one continuation per switch.",
+    "fingerprint": "1a7067d5feceda144d0d0b880d6cd22c2cf734c111f372f660ec9e6d5680da4e"
   },
   "routing.threshold": {
     "assessment": "supported",

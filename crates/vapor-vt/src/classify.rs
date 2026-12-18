@@ -1177,6 +1177,53 @@ mod tests {
 
     // spec[verify session.rotation.at-limit]
     #[test]
+    fn a_dated_pro_limit_requires_the_same_date_and_an_empty_editor() {
+        let frame = crate::samples::ANTIGRAVITY_PRO_LIMIT;
+        let picker = crate::samples::antigravity_pro_picker();
+        let id = Some("11111111-2222-4333-8444-555555555555-1234");
+        for date in ["Jan 8", "Feb 29", "Apr 30", "Dec 31"] {
+            let when = format!("{date} at 9:05 PM");
+            let dated = frame.replace("9:05 PM", &when);
+            let wide = dated
+                .replace("limit.\r\nResets", "limit. Resets")
+                .replace("=\r\nargon", "=argon");
+            let narrow = dated.replace(" at ", " at\r\n");
+            let menu = picker.replace("9:05 PM", &when);
+            for (cols, text) in [(147, wide), (54, narrow), (62, menu)] {
+                let screen = feed_screen(32, cols, &text);
+                assert_eq!(antigravity_limit_id(&screen).as_deref(), id, "{text}");
+                assert!(antigravity_gemini_editor(&screen).is_none());
+            }
+        }
+        let dated = frame.replace("9:05 PM", "Aug 12 at 9:05 PM");
+        let menu = picker.replace("9:05 PM", "Aug 12 at 9:05 PM");
+        for other in [
+            dated.replace("Aug 12", "Apr 31"),
+            dated.replace("Aug 12", "Feb 30"),
+            dated.replace("Aug 12", "Jul 32"),
+            dated.replace("Aug 12", "Aug 0"),
+            dated.replace("Aug 12", "Aug +1"),
+            dated.replace("Aug 12", "Agu 12"),
+            dated.replace("Aug 12 at", "Aug 12"),
+            dated.replace("\r\n>\r\n", "\r\n> unsent\r\n"),
+            dated.replace(
+                "-1234\r\n\r\n",
+                "-1234\r\n\r\n  ▸ 📎 2 media attached (ctrl+o to expand)\r\n",
+            ),
+            menu.replace("resets Aug 12", "resets Aug 13"),
+            menu.replace("resets Aug 12 at ", "resets "),
+            menu.replace("Resets Aug 12 at ", "Resets "),
+        ] {
+            assert_eq!(
+                antigravity_limit_id(&feed_screen(32, 62, &other)),
+                None,
+                "{other}"
+            );
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
     fn a_matching_pro_picker_confirms_the_refusal_but_never_accepts_input() {
         let frame = crate::samples::antigravity_pro_picker();
         let id = "11111111-2222-4333-8444-555555555555-1234";
