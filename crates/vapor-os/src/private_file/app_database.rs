@@ -26,6 +26,27 @@ pub fn app_test_parent() -> io::Result<PathBuf> {
     }
 }
 
+fn present(meta: io::Result<fs::Metadata>) -> io::Result<bool> {
+    match meta {
+        Ok(meta) if meta.is_file() && platform::private(&meta) => Ok(true),
+        Ok(_) => Err(refused()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+fn current_sidecar(path: &Path, meta: io::Result<fs::Metadata>) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    // The last SQLite connection can unlink the WAL or shared memory during
+    // lstat. Check that name once more, applying all checks to any replacement.
+    if meta.as_ref().is_ok_and(|m| m.is_file() && m.nlink() == 0) {
+        return present(fs::symlink_metadata(path));
+    }
+    present(meta)
+}
+
 /// Prepare SQLite's file and check any pending journal before SQLite opens it.
 /// The host supplies a dedicated folder under its data directory. Never change
 /// an enclosing folder's permissions or open an active database descriptor here.
@@ -41,15 +62,15 @@ pub fn prepare_app_database(directory: &Path) -> io::Result<(PathBuf, bool)> {
     }
     let folder = platform::folder(directory)?;
     let path = folder.join("apps.db");
-    let present = |file: &Path| match fs::symlink_metadata(file) {
-        Ok(meta) if meta.is_file() && platform::private(&meta) => Ok(true),
-        Ok(_) => Err(refused()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    };
-    let exists = present(&path)?;
+    let exists = present(fs::symlink_metadata(&path))?;
     for name in ["apps.db-wal", "apps.db-shm", "apps.db-journal"] {
-        if present(&folder.join(name))? && !exists {
+        let sidecar = folder.join(name);
+        let meta = fs::symlink_metadata(&sidecar);
+        #[cfg(unix)]
+        let found = current_sidecar(&sidecar, meta)?;
+        #[cfg(not(unix))]
+        let found = present(meta)?;
+        if found && !exists {
             return Err(refused());
         }
     }
@@ -58,7 +79,12 @@ pub fn prepare_app_database(directory: &Path) -> io::Result<(PathBuf, bool)> {
     } else {
         match platform::create(&path) {
             Ok(()) => true,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && present(&path)? => false,
+            Err(e)
+                if e.kind() == ErrorKind::AlreadyExists
+                    && present(fs::symlink_metadata(&path))? =>
+            {
+                false
+            }
             Err(e) => return Err(e),
         }
     };
@@ -168,6 +194,28 @@ mod tests {
         for path in [Path::new("apps"), &std::env::temp_dir().join("foo/../apps")] {
             assert!(prepare_app_database(path).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retired_sidecar_requires_a_fresh_check_of_its_name() {
+        use std::os::unix::fs::symlink;
+        let folder = std::env::temp_dir().join(format!("app-wal-{}", rand::random::<u64>()));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("apps.db-shm");
+        platform::create(&path).unwrap();
+        let old = fs::File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(present(old.metadata()).is_err());
+        assert!(!current_sidecar(&path, old.metadata()).unwrap());
+        symlink("other", &path).unwrap();
+        assert!(current_sidecar(&path, old.metadata()).is_err());
+        fs::remove_file(&path).unwrap();
+        platform::create(&path).unwrap();
+        assert!(current_sidecar(&path, old.metadata()).unwrap());
+        fs::hard_link(&path, folder.join("alias")).unwrap();
+        assert!(current_sidecar(&path, old.metadata()).is_err());
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[cfg(unix)]

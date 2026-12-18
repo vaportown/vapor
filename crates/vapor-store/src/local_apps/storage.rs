@@ -182,9 +182,7 @@ pub fn execute(directory: &Path, request: AppsRequest) -> Result<AppsReply> {
     static FIRST_OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let guard = FIRST_OPEN.lock().map_err(|_| DATABASE)?;
     let (path, _) = prepare_app_database(directory).map_err(|_| DATABASE)?;
-    let db = SqliteConn::open_observer(&path).map_err(|_| DATABASE)?;
-    db.set_busy_timeout(Duration::from_secs(2))
-        .map_err(|_| DATABASE)?;
+    let db = SqliteConn::open_private(&path, Duration::from_secs(2)).map_err(|_| DATABASE)?;
     let mut db = db.into_companion_connection();
     let first_open = list && uninitialized(&db)?;
     if first_open {

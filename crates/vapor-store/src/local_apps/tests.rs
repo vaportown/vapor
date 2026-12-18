@@ -31,6 +31,37 @@ fn list(path: &Path) -> AppsReply {
     .unwrap()
 }
 
+#[test]
+fn refreshing_another_window_while_adding_and_removing_apps_sees_a_committed_revision() {
+    let mut writer = Client::new();
+    let root = writer.root.clone();
+    let initial = writer.seen.revision;
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            start.wait();
+            let mut last = initial;
+            for _ in 0..64 {
+                let current = list(&root);
+                assert!(current.revision >= last);
+                assert_eq!(current.apps.len() as u64, (current.revision - initial) % 2);
+                last = current.revision;
+            }
+        });
+        start.wait();
+        for _ in 0..16 {
+            writer.send(Create {
+                name: "Ideas".into(),
+            });
+            writer.send(DeleteApp {
+                app: writer.seen.apps[0].id.clone(),
+            });
+        }
+        reader.join().unwrap();
+    });
+    assert_eq!(list(&root), writer.seen);
+}
+
 impl Client {
     fn new() -> Self {
         let root = app_test_parent()
