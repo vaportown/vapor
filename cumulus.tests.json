@@ -9018,7 +9018,7 @@
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 28.25",
+      "before": "\"executablesMiB\": 28.5",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
