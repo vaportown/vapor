@@ -161,12 +161,28 @@ impl AppsPage {
         page
     }
 
+    pub(crate) fn installations(&self, directory: &std::path::Path) -> Option<(u64, &[LocalApp])> {
+        if directory != self.directory || !matches!(self.screen, Screen::Library) {
+            return None;
+        }
+        Some((self.revision?, &self.library))
+    }
+
     fn select_target(&mut self, target: &str) -> Result<(), String> {
         let index = self
             .library
             .iter()
             .position(|app| app.id == target)
             .or_else(|| {
+                // Installation IDs are 16 random bytes encoded as lowercase hex.
+                // Never rebind a deleted installation to an imported design.
+                if target.len() == 32
+                    && target
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                {
+                    return None;
+                }
                 let mut matches = self
                     .library
                     .iter()
