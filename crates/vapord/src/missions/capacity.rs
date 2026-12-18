@@ -87,7 +87,7 @@ pub(super) struct Check {
 pub(super) async fn lease(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    Json(body): Json<Check>,
+    PrivateJson(body): PrivateJson<Check>,
 ) -> Result<Json<bool>, ApiError> {
     let run = authorize(&state, &id, &body.capability)?;
     let Some(binding) = state.trail_lease_binding(body.lease).await else {

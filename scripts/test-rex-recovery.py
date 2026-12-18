@@ -131,6 +131,11 @@ def exercise(root):
     # Stop the next launch at the boundary between Vapor and Rex.
     guard = """#!/bin/sh
 case "$*" in
+    *"args.moved"*)
+        if [ -f "$HOME/drop-view" ] && mkdir "$HOME/view-dropped" 2>/dev/null; then
+            echo "$PPID" > "$HOME/view-dropped/observer"
+            exit 1
+        fi ;;
     *idempotency_key*)
         if [ -f "$HOME/withhold" ]; then touch "$HOME/withheld"; exit 1; fi
         if [ -d "$HOME/reserved" ]; then
@@ -229,6 +234,10 @@ exec """
         rule, = [line for line in setup.splitlines() if line.startswith("rex.set(")]
         init.write_text(rule + "\n")
         start_rex()
+        # Drop one wrapper's initial server lookup. Its checkpoint must gain
+        # the verified server before a restart, even without further activity.
+        if not PREVIOUS:
+            (root / "drop-view").touch()
         for name in CLIENTS:
             profile = root / profiles[name]
             profile.mkdir(parents=True)
@@ -252,6 +261,10 @@ exec """
                 *(args if name == "codex" else []))
 
         first = ready(3)
+        if not PREVIOUS:
+            observer = int((root / "view-dropped/observer").read_text())
+            assert observer in {visit["wrapper"] for visit in first.values()}
+            print("The wrapper recovered its server identity after a missed first lookup.")
         original = rows()
         assert len(original) == 3
         wait_for(lambda: all(map(trusted, first.values())), "Rex did not choose the fixed restore command")

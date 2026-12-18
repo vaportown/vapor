@@ -88,7 +88,7 @@ async fn pool(
 
 async fn set_pool(
     State(state): State<DaemonState>,
-    Json(cmd): Json<MissionPoolCommand>,
+    PrivateJson(cmd): PrivateJson<MissionPoolCommand>,
 ) -> Result<Json<MissionFuelPool>, ApiError> {
     let db = store(&state)?;
     let host = state.host_id().0.clone();
@@ -431,7 +431,7 @@ struct ForumClaimBody {
 async fn forum_claim(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    Json(body): Json<ForumClaimBody>,
+    PrivateJson(body): PrivateJson<ForumClaimBody>,
 ) -> Result<Json<vapor_proto::forum_claim::ClaimReceipt>, ApiError> {
     authorize(&state, &id, &body.capability)?;
     crate::forum_claims::apply(state, Some(id), body.command)
@@ -450,7 +450,7 @@ struct ForumClaimLookup {
 async fn forum_claim_show(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    Json(body): Json<ForumClaimLookup>,
+    PrivateJson(body): PrivateJson<ForumClaimLookup>,
 ) -> Result<Json<vapor_proto::forum_claim::ClaimView>, ApiError> {
     authorize(&state, &id, &body.capability)?;
     crate::forum_claims::read(state, Some(id), body.lookup)
@@ -462,7 +462,7 @@ async fn forum_claim_show(
 async fn ask(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    Json(body): Json<Ask>,
+    PrivateJson(body): PrivateJson<Ask>,
 ) -> Result<Json<vapor_proto::ForumQuestion>, ApiError> {
     authorize(&state, &id, &body.capability)?;
     let question = store(&state)?

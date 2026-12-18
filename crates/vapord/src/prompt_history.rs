@@ -1,7 +1,11 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use crate::{events_v2::Guard, http::Peer, state::DaemonState};
+use crate::{
+    events_v2::Guard,
+    http::{Peer, PrivateJson},
+    state::DaemonState,
+};
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, Query, State},
@@ -219,7 +223,7 @@ async fn apply(
     Extension(guard): Extension<Arc<Guard>>,
     peer: Origin,
     headers: HeaderMap,
-    Json(batch): Json<history::Batch>,
+    PrivateJson(batch): PrivateJson<history::Batch>,
 ) -> Response {
     if let Some(response) = refusal(&state, &guard, &headers, peer) {
         return response;
@@ -232,7 +236,7 @@ async fn plan(
     Extension(guard): Extension<Arc<Guard>>,
     peer: Origin,
     headers: HeaderMap,
-    Json(batch): Json<history::Batch>,
+    PrivateJson(batch): PrivateJson<history::Batch>,
 ) -> Response {
     if let Some(response) = refusal(&state, &guard, &headers, peer) {
         return response;
@@ -323,7 +327,7 @@ async fn forget(
     Extension(guard): Extension<Arc<Guard>>,
     peer: Origin,
     headers: HeaderMap,
-    Json(req): Json<Forget>,
+    PrivateJson(req): PrivateJson<Forget>,
 ) -> Response {
     if let Some(response) = refusal(&state, &guard, &headers, peer) {
         return response;

@@ -218,14 +218,14 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On b051d4b7 with mission_digest.rs 9640b5e0 and Trail 0.6.13, the automatic and digest cases passed. The fixture excluded older conversations. After sign-in it published two chapters from three turns without per-turn grants, then ignored duplicate reports. With two conversations waiting, repeated settings preserved the allowance. Revocation kept a late receipt without publishing. Interrupted and oversized turns stayed local. The next completion ran once. The generated pane title disappeared after withdrawal with no extra model calls.",
-    "fingerprint": "f04c6e67a2b468bb18a331bfaed7dbf2c192ec74b888d24a813d6554e64ba49b"
+    "evidence": "With automatic_summaries.rs d9fd9191, summary_policy.rs 1cc13746, and Trail 0.6.13, vlint mission-lifecycle passed digest and automatic. The observation grant spent zero Fuel. Sign-in enabled eligible new conversations, duplicate reports made no extra calls, and repeated settings preserved the allowance. The pane followed the latest chapter and dropped its title on withdrawal. Revocation suppressed late text and retained its measured charge.",
+    "fingerprint": "dfede5bd3dfa4649e9da52dbb5d183344ab9b2865943ba5bd0d4616c9804f77b"
   },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On b051d4b7 with prompt_history.rs 33d8a4f8 and pinned Trail 0.6.13, the packaged importer excluded the assistant reply and refused a wrapped caller. Preflight rejected the wrong version and checksum. test-prompt-history-limits.py passed plan, apply, 64 and 65 exchanges, over 5 MiB after escaping, interruption, and a second retry with zero changes. Rewriting one of two synthetic sources retried only that ID and left the original ledger byte-identical.",
-    "fingerprint": "3e6d56cec12612ba2a4f97b1f04301b9cef671f79108937f581421ee4f7af5ec"
+    "evidence": "With prompt_history.rs b6cbbca1 and pinned Trail 0.6.13, test-prompt-history-package.py read only human text and refused a wrapped import. The preflight refused a wrong version and checksum. The limits test covered 64 and 65 exchanges and escaped text over 5 MiB. On a private host two plans wrote nothing, apply changed one row, and retry changed zero. A registered wrapper received 403 and oversized bodies received 413. Refresh retried only the changed source and left the ledger byte-identical.",
+    "fingerprint": "d9539624eb5445b2f41f6e356bbd4fbe6818d0598741cc400dcd85afbebf3c67"
   },
   "history.original": {
     "assessment": "supported",
@@ -338,8 +338,8 @@
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "With missions.rs 8e100f5c the checkpoint reads the same run ID and capability. In scripts/test-mission-lifecycle.py --case lifecycle the answer arrived during pause and the next pass received it once on resume. The Forum event replay, unrelated project and question, and cursor tests covered duplicate delivery. The retried named event also started one pass.",
-    "fingerprint": "66afa0cfa3136bc50506c042d62b1399b27ae1ab38d095af04755defb5099eb8"
+    "evidence": "With missions.rs 645add3e the question, checkpoint, and context requests keep the same pass and capability checks. The lifecycle replay delivered the Forum answer after a pause. The Forum event and cursor tests covered competing answers, a missed event, and restart without a duplicate wake. The private mailbox replay kept a paused reply through restart for one successor.",
+    "fingerprint": "6666797622c53971bfe2bfc7552d8e3013042bd1e2cbd6c43e5be06f3ac6d8f8"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -572,8 +572,8 @@
   "rex.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On c1d35e6b with the recovery receipt change, scripts/test-rex-recovery.py passed on a private Rex server and a second run with 0.7.35. The old pane linked to the new tab after the recorder verified the reserved fingerprint. Its draft, focus, and record survived. Working clients got the continuation and idle or waiting clients reopened without it. Layout loss and an interrupted launch restored each client once. Normal exit, close, and off stayed closed. scripts/test-rex-panes.lua preserved changed labels and busy panes and rejected stale replies.",
-    "fingerprint": "a919d0cfdfc029f64f9db6b6381f5edee6dfa3f7ae9e63421c51374809f98ea0"
+    "evidence": "With recorder.rs f479e872 the isolated recovery replay saved all three server identities after a dropped first reply. A wrapper crash moved the same conversation into a background tab. The old shell retained its draft and focus, and the recorder verified the label fingerprint before marking the move. Only working sessions received a continuation. A lost layout and interrupted launch recovered each session once. Explicit close, opt-out, and the upgrade replay from 0.7.35 passed.",
+    "fingerprint": "dc2d8987bfb3b8296a3182cb55f9c4ded67d467306c4c43b2d2cca487a0f9617"
   },
   "rotation.handoff": {
     "assessment": "supported",

@@ -3,6 +3,7 @@
 
 //! A local, person-controlled consumer of the host's public session events.
 use super::{DaemonState, Guard, Origin, admitted, chapters, indexed, metadata, refusal};
+use crate::http::PrivateJson;
 use axum::{
     Extension, Json, Router,
     extract::State,
@@ -49,7 +50,7 @@ async fn update(
     Extension(g): Extension<Arc<Guard>>,
     peer: Origin,
     h: HeaderMap,
-    Json(change): Json<Change>,
+    PrivateJson(change): PrivateJson<Change>,
 ) -> Response {
     settings(state, g, peer, h, Some(change)).await
 }

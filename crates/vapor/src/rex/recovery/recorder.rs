@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vapor_proto::{AccountId, AccountRecord, HostId, ProviderKind, SessionId};
 use vapor_providers::rex_recovery::{Options, Replacement, Settings, reference};
 
@@ -225,9 +225,16 @@ fn record(
     let mut active = None;
     let mut last: Option<Checkpoint> = None;
     let mut state = Activity::default();
+    // Rex can publish the foreground process after the wrapper starts. An
+    // activity update must neither defer the retry nor cause a probe per event.
+    let mut probed = Instant::now();
+    let mut retry = Duration::from_secs(2);
     loop {
-        let delay = if last.is_some() { 15 } else { 2 };
-        match rx.recv_timeout(Duration::from_secs(delay)) {
+        let mut delay = Duration::from_secs(if last.is_some() { 15 } else { 2 });
+        if active.is_some() && owner.server.is_none() {
+            delay = delay.min(retry.saturating_sub(probed.elapsed()));
+        }
+        match rx.recv_timeout(delay) {
             Ok(Change::Client(client_gen, client)) => {
                 if last.take().is_some() {
                     let _ = store.clear(&owner.session);
@@ -246,12 +253,10 @@ fn record(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         let Some(client) = &active else { continue };
-        if owner.server.is_none()
-            && last
-                .as_ref()
-                .is_some_and(|p| now().saturating_sub(p.saved) >= 60)
-        {
+        if owner.server.is_none() && probed.elapsed() >= retry {
             owner.server = server(&owner.block, None);
+            probed = Instant::now();
+            retry = (retry * 2).min(Duration::from_secs(60));
         }
         let mut next = checkpoint(&owner, client, state);
         if let (Some(prev), Some(item)) = (&last, &mut next)

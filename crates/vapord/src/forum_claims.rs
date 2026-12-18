@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Private local-person and Mission-pass access to advisory Forum ownership.
-use crate::DaemonState;
+use crate::{DaemonState, http::PrivateJson};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
@@ -29,14 +29,14 @@ type Error = (axum::http::StatusCode, String);
 
 async fn person(
     State(state): State<DaemonState>,
-    Json(command): Json<ClaimCommand>,
+    PrivateJson(command): PrivateJson<ClaimCommand>,
 ) -> Result<Json<ClaimReceipt>, Error> {
     apply(state, None, command).await.map(Json)
 }
 
 async fn person_read(
     State(state): State<DaemonState>,
-    Json(lookup): Json<ClaimLookup>,
+    PrivateJson(lookup): PrivateJson<ClaimLookup>,
 ) -> Result<Json<ClaimView>, Error> {
     read(state, None, lookup).await.map(Json)
 }
