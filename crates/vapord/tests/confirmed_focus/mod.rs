@@ -126,8 +126,9 @@ async fn confirmed_focus_rechecks_the_queued_receipt_and_reserves_only_the_pane_
     let (notify, started) = tokio::sync::oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
     rex.inner.lock().unwrap().focus_hold = Some((notify, wait));
+    let router = vapord::http::router(state.clone());
     let open = |row: TaskRecord| {
-        let app = vapord::http::router(state.clone());
+        let app = router.clone();
         tokio::spawn(async move {
             let path = format!("/v1/tasks/{}/focus-confirmed", row.id);
             execute_rpc(&app, "POST", &path, Some(receipt(&row)))
