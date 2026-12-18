@@ -518,14 +518,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "At 13986b21, CI 50207789046 job 154844736402 measured 24,069,184 runtime bytes and 32,006,528 installed bytes on x86-64 musl. The 30.75 MiB installation ceiling matches the table and the budget sync tool. Both release_limits tests passed. Verified all four target pairs with jq, the separate 6.25 MiB Trail limit, bundled musl SQLite, and both archive workflow paths through runtime-sizes.py. Disposable hard links for vapor and vapord with a distinct plugin host passed at each limit. The runtime, combined, and Trail checks each rejected a one-byte excess on all four targets.",
-    "fingerprint": "4c54a47e155370cc2be61a723280da2b0af01d79c639179ece0949f868c3abd1"
+    "evidence": "PR 638 CI run 50216325338 reported GNU, x86-64 musl and ARM64 musl runtimes of 22,824,056, 24,118,336 and 19,431,768 bytes. The sync and release_limits tests passed. Matched all four rows and the Trail limit to budgets.json. Checked both archive modes and 16 boundary cases with hard-linked commands, a distinct plugin host and a separate Trail file. Each exact limit passed and each one-byte excess failed.",
+    "fingerprint": "fc6e75d1dc62d1342b291eb239f1fb5d883fc705b8c27ccc8978b2cfab1aca82"
   },
   "release.shares": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "CI 50172711319 measured 9.383216858 MiB for the CLI and 12.094497681 MiB for the daemon. The guide matches the limits of 9.5 and 12.25 MiB. Traced the Linux release step through check-budgets.sh and runtime-sizes.py. Both shares matched the standalone sizes minus half the link savings rounded up to the byte at 0, 3, 4, and 99 bytes saved.",
-    "fingerprint": "9216d8eac51f6683e5f8b15fff46ae9c4ff7eaae2fd6f7c1cba392b5df4e857e"
+    "date": "2026-12-18",
+    "evidence": "PR 638 CI run 50216325338 measured standalone commands of 12,074,128 and 14,934,928 bytes with 4,184,120 bytes saved. Verified the release budget step, guide and separate limits. Reproduced shares of 9,982,068 and 12,842,868 bytes. Reducing the savings by one byte raised both measured shares by exactly one byte.",
+    "fingerprint": "c77c8b0490b3566e78222103f902ec03787adab07da50e34dcfa9acb77e7212d"
   },
   "reset.background": {
     "assessment": "supported",
