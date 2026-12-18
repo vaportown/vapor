@@ -478,6 +478,105 @@ fn codex_recent(rows: &[Value]) -> Option<u32> {
     transient(codex_turn_failure(&lines(rows)))
 }
 
+fn codex_quota_end() -> Value {
+    let mut end = failed(2_000, json!("usage_limit_exceeded"));
+    end["payload"]["turn_id"] = json!("build");
+    end
+}
+
+fn prior_command_exit(ago_ms: u64, process: u32) -> Value {
+    codex(
+        ago_ms,
+        json!({
+            "type":"item_completed","turn_id":"build",
+            "started_at_ms":NOW_MS - 4_000,"completed_at_ms":NOW_MS - ago_ms,
+            "item":{"type":"CommandExecution","source":"unified_exec_startup",
+                    "id":format!("command-{process}"), "process_id":process.to_string(),
+                    "status":"completed"}
+        }),
+    )
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn late_codex_command_exits_keep_the_same_turns_usage_limit() {
+    let mut rows = vec![
+        codex(5_000, json!({"type":"task_started","turn_id":"build"})),
+        codex_quota_end(),
+    ];
+    let refusal = codex_turn_failure(&lines(&rows)).unwrap();
+    assert_eq!(refusal.kind, FailureKind::UsageLimit);
+    for process in 1..=4 {
+        rows.push(prior_command_exit(1_500 - 250 * process as u64, process));
+        let tail = lines(&rows);
+        assert_eq!(codex_turn_failure(&tail).as_ref(), Some(&refusal));
+        assert!(codex_failure_candidate(&tail));
+        assert!(codex_limit_still_current(&tail, refusal.at_ms, None));
+        assert!(codex_turn_failure(tail.trim_end()).is_none());
+        assert!(!codex_limit_still_current(
+            tail.trim_end(),
+            refusal.at_ms,
+            None
+        ));
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn late_codex_command_exits_require_a_matching_complete_refusal_and_prior_start() {
+    let end = codex_quota_end();
+    let exit = prior_command_exit(500, 2);
+    let blocked = |rows: &[Value]| {
+        let tail = lines(rows);
+        assert!(codex_turn_failure(&tail).is_none(), "{tail}");
+        assert!(
+            !codex_limit_still_current(&tail, NOW_MS - 2_000, None),
+            "{tail}"
+        );
+    };
+    for (path, value) in [
+        ("/payload/turn_id", json!("newer")),
+        ("/payload/turn_id", Value::Null),
+        ("/payload/started_at_ms", json!(NOW_MS - 2_000)),
+        ("/payload/started_at_ms", json!(NOW_MS - 1_900)),
+        ("/payload/started_at_ms", Value::Null),
+        ("/payload/completed_at_ms", json!(NOW_MS - 2_001)),
+        ("/payload/completed_at_ms", json!(NOW_MS - 499)),
+        ("/payload/item/type", json!("McpToolCall")),
+        ("/payload/item/source", json!("unified_exec_interaction")),
+        ("/payload/item/status", json!("inProgress")),
+        ("/payload/item/id", json!("")),
+        ("/payload/item/process_id", Value::Null),
+        ("/payload/type", json!("item_started")),
+    ] {
+        let mut bad = exit.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        blocked(&[end.clone(), bad, prior_command_exit(200, 3)]);
+    }
+    for (path, value) in [
+        ("/payload/turn_id", json!("different")),
+        (
+            "/payload/error/codex_error_info",
+            json!("server_overloaded"),
+        ),
+        ("/payload/last_agent_message", json!("Done")),
+        ("/timestamp", Value::Null),
+    ] {
+        let mut other = end.clone();
+        *other.pointer_mut(path).unwrap() = value;
+        blocked(&[other, exit.clone()]);
+    }
+    for later in [
+        started(900),
+        codex(900, json!({"type":"agent_message","message":"More work"})),
+        codex(900, json!({"type":"turn_aborted","turn_id":"build"})),
+        codex(900, json!({"type":"user_message","message":"Stop"})),
+    ] {
+        blocked(&[end.clone(), later.clone(), exit.clone()]);
+        blocked(&[end.clone(), exit.clone(), later]);
+    }
+}
+
 #[test]
 fn a_visible_refusal_yields_to_more_recent_codex_work() {
     let current = |tail: &str| codex_limit_still_current(tail, NOW_MS - 2_000, None);
@@ -2417,6 +2516,36 @@ fn check(failure: Option<TurnFailure>, now_ms: u64) {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn only_an_ordered_suffix_of_prior_command_exits_preserves_a_refusal(
+        times in prop::collection::vec((1_950u64..4_000, 10u64..2_100), 1..6),
+        sorted in any::<bool>(),
+        complete in any::<bool>(),
+    ) {
+        let mut times = times;
+        if sorted {
+            times.sort_unstable_by_key(|&(_, end)| std::cmp::Reverse(end));
+        }
+        let expected = complete
+            && times.iter().all(|&(start, end)| start > 2_000 && end < 2_000)
+            && times.windows(2).all(|pair| pair[0].1 >= pair[1].1);
+        let mut rows = vec![codex_quota_end()];
+        for (i, (start, end)) in times.into_iter().enumerate() {
+            let mut exit = prior_command_exit(end, i as u32);
+            exit["payload"]["started_at_ms"] = json!(NOW_MS - start);
+            rows.push(exit);
+        }
+        let mut tail = lines(&rows);
+        if !complete {
+            tail.pop();
+        }
+        prop_assert_eq!(codex_turn_failure(&tail).is_some(), expected);
+        // The screen notice predates every generated exit. A command
+        // already finished when the notice appears cannot supersede it.
+        prop_assert_eq!(codex_limit_still_current(&tail, NOW_MS - 2_101, None), expected);
+    }
 
     #[test]
     fn the_parsers_never_panic_and_report_only_well_formed_failures(

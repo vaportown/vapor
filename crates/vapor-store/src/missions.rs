@@ -3,6 +3,7 @@
 
 //! Host-local Mission scheduling and fuel accounting.
 mod checkpoint_reminder;
+pub mod edit;
 pub use checkpoint_reminder::{ReminderCheck, ReminderStep};
 mod fuel_pool;
 mod question;

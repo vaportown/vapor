@@ -1051,6 +1051,10 @@ pub struct InboxMessage {
     /// Delivery etiquette mode (`main_turn`, `btw_side_chat`, or `urgent_interrupt`).
     #[serde(default, skip_serializing_if = "MessageDeliveryMode::is_main_turn")]
     pub delivery_mode: MessageDeliveryMode,
+    /// Exclusive Unix deadline for a side question or urgent session message.
+    /// The host sets this before applying any main-prompt fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_secs: Option<u64>,
     /// Whether the sender expects a reply back via `vapor msg reply`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expects_reply: bool,
@@ -1060,6 +1064,26 @@ pub struct InboxMessage {
 }
 
 impl InboxMessage {
+    /// One delivery window, including time spent waiting for a free editor.
+    pub const LIVE_SECS: u64 = 120;
+
+    /// Limit only time-sensitive session messages and replies. A pull request
+    /// reminder can also use side chat and follows its own relevance rules.
+    #[must_use]
+    pub fn is_live(id: &str, mode: MessageDeliveryMode) -> bool {
+        !mode.is_main_turn() && (id.starts_with("msg/") || id.starts_with("reply/"))
+    }
+
+    #[must_use]
+    pub fn live_deadline(id: &str, mode: MessageDeliveryMode, created: u64) -> Option<u64> {
+        Self::is_live(id, mode).then(|| created.saturating_add(Self::LIVE_SECS))
+    }
+
+    #[must_use]
+    pub fn expired(&self, now_secs: u64) -> bool {
+        self.expires_at_secs.is_some_and(|until| now_secs >= until)
+    }
+
     #[must_use]
     pub fn simple(id: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
@@ -1080,6 +1104,8 @@ pub struct InboxSettle {
 }
 
 impl InboxSettle {
+    /// The delivery window closed before the wrapper could type the message.
+    pub const EXPIRED: &'static str = "expired";
     /// The wrapper typed and submitted the message, and the session started working.
     pub const SENT: &'static str = "sent";
     /// The wrapper typed the message and left it for the person to submit. The session

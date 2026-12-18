@@ -38,10 +38,11 @@ bash scripts/stage-trail.sh target/debug
 python3 scripts/test-mission-lifecycle.py target/debug
 ```
 
-The repository also registers the journey as `vlint walk mission-lifecycle`. Its two cases verify these outcomes.
+The repository also registers the journey as `vlint walk mission-lifecycle`. The replay verifies these outcomes.
 
 1. The restarted host retains the reservation. Harness recovery launches the pass once. Pausing lets the first session finish. The second session receives the owner's exact Forum answer under its requested work class. A retried named event starts a third pass, which spends more than the remaining fuel. A fourth wake stays pending until a grant covers the estimate. Retrying the grant returns the original receipt, and the fourth pass runs once. [Package and routing regressions](https://github.com/vaportown/vapor/pull/82)
 2. Recent calibrated measurements admit a spare-capacity pass and produce measured settlement. Stale readings, a distant reset, insufficient interactive reserve, and unpriced usage each defer work.
+3. A session read that overlaps a summary update returns the chapter and the pending turn or its published summary. Editing the source of an earlier turn hides the chapter and reply excerpt.
 
 The verified 0.1.3 zipapp had SHA-256 `07b4a1f07d38e33227c454d8a9db96a381a7484abfc738a7bfb5f9d7ceffbc79`. The release workflow reruns the journey against extracted binaries and their packaged companion. A successful fixture run establishes the package path and its behavior. Each production subscription supplies its own model and quota evidence.
 
@@ -138,13 +139,13 @@ The second column limits the runtime alone. The third limits the runtime plus th
 
 | Release target | Runtime (MiB) | Runtime and plugin host (MiB) |
 | --- | ---: | ---: |
-| Linux x86-64 (GNU) | 21.25 | 27.5 |
-| Linux x86-64 (musl) | 22.5 | 30 |
-| Linux ARM64 (musl) | 18.25 | 24.75 |
-| Apple silicon Mac | 16.25 | 21.75 |
+| Linux x86-64 (GNU) | 22 | 28.25 |
+| Linux x86-64 (musl) | 23 | 30.75 |
+| Linux ARM64 (musl) | 18.75 | 25.25 |
+| Apple silicon Mac | 16.75 | 22.25 |
 
 <!-- claim[release.shares] -->
-[Linux CI](../scripts/check-budgets.sh) also builds the CLI and daemon separately to measure each one's share of the runtime. It subtracts half the bytes saved by linking them together from each standalone size, rounding each share up to a whole byte. The limit is 9.25 MiB for the CLI share and 12.25 MiB for the daemon share. See `vapor_bin_mb` and `vapord_bin_mb` in [the budgets](../budgets.json).
+[Linux CI](../scripts/check-budgets.sh) also builds the CLI and daemon separately to measure each one's share of the runtime. It subtracts half the bytes saved by linking them together from each standalone size, rounding each share up to a whole byte. The limit is 9.75 MiB for the CLI share and 12.5 MiB for the daemon share. See `vapor_bin_mb` and `vapord_bin_mb` in [the budgets](../budgets.json).
 
 [Startup and health tests](../scripts/test-runtime-footprint.py) measure startup time and peak resident memory for each command.
 

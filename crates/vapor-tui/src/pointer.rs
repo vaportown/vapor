@@ -47,7 +47,7 @@ pub(crate) enum WidgetId {
         usize,
     ),
     Page(String, String),
-    FocusSession,
+    FocusDetail,
     NewPrompt,
     Search,
     RexPane,
@@ -72,7 +72,7 @@ pub(crate) struct FrameCtx {
     pub shortcuts: Vec<&'static str>,
     pub grid_columns: usize,
     pub side_by_side: bool,
-    pub app_choice: Option<usize>,
+    pub app_choice: Option<crate::app::panel::Control>,
     pub panel: Option<Rect>,
     pub views: Vec<crate::scroll::Viewport>,
     pub attachment: Option<Rect>,
@@ -442,7 +442,7 @@ impl TuiState {
             return None;
         }
         // Check the panel's current focus before an outside click can release it.
-        if left && target == WidgetId::FocusSession {
+        if left && target == WidgetId::FocusDetail {
             if self.keyboard_owner() == KeyboardOwner::Panel {
                 self.panel_key(KeyCode::Char('v'));
             }

@@ -9,6 +9,7 @@ pub(crate) use citations::Citations;
 pub mod files;
 pub mod find;
 pub mod music;
+mod picker;
 pub mod reader;
 #[cfg(test)]
 mod tests;
@@ -74,6 +75,9 @@ pub(crate) enum Control {
     Taller,
     Shorter,
     Choose(usize),
+    Installed(String),
+    Library,
+    ReloadApps,
     Switch(String),
     Thread(String),
     Result(String),
@@ -113,7 +117,7 @@ pub(crate) struct Shared {
     refresh: Option<Instant>,
     selected: usize,
     title: Option<Box<title::Title>>,
-    picker: Option<usize>,
+    picker: Option<picker::Picker>,
     picker_list: PanelList,
     focused: bool,
     collapsed: bool,
@@ -360,18 +364,25 @@ impl Shared {
         }
     }
 
-    fn choose(&mut self, index: usize) {
-        let Some(&(app, _, name)) = APPS.get(index) else {
-            return;
-        };
+    fn add_app(&mut self, app: App, name: &str, target: Option<String>) {
         self.edit(|panel, _| {
+            if target.is_some()
+                && let Some(tab) = panel
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.app == app && t.target == target)
+            {
+                tab.pinned = true;
+                panel.focus = Some(tab.id.clone());
+                return;
+            }
             // A tab identity must never be reused for another tab on retry.
             let id = format!("ui-{}-{}", panel.revision, panel.tabs.len());
             panel.tabs.push(Tab {
                 id: id.clone(),
                 title: name.into(),
                 app,
-                target: None,
+                target,
                 pinned: true,
             });
             panel.focus = Some(id);
@@ -517,6 +528,9 @@ impl TuiState {
         let owner = allowed.then(|| self.panel_owner()).flatten();
         let panel = &mut self.panel;
         if panel.owner != owner {
+            if panel.picker.is_some() {
+                self.frame.borrow_mut().clear();
+            }
             *panel = Shared {
                 owner,
                 ..Default::default()
@@ -689,6 +703,10 @@ impl TuiState {
         self.panel.focused && !self.panel.collapsed && self.owns_panel()
     }
 
+    pub(super) fn temporary_reader(&self) -> bool {
+        self.panel.return_to_turn.is_some() && self.owns_panel()
+    }
+
     pub(super) fn can_show_tab_keys(&self) -> bool {
         self.can_suspend_panel() && self.panel.active().is_some() && !self.reading_full_forum()
     }
@@ -701,25 +719,6 @@ impl TuiState {
     /// dismiss the panel, edit a conversation, or quit the workspace.
     pub(super) fn picker_key(&mut self, key: Key) -> Option<TuiAction> {
         self.picker_input(key, false)
-    }
-
-    fn picker_input(&mut self, key: Key, wheel: bool) -> Option<TuiAction> {
-        let index = self.panel.picker.as_mut()?;
-        match key {
-            Key::Esc | Key::Char('q') => self.panel.picker = None,
-            Key::Char('d') => return Some(TuiAction::OpenPanelDocs),
-            Key::Enter if self.frame.borrow().app_choice == Some(*index) => {
-                let selected = *index;
-                self.panel.choose(selected);
-            }
-            _ => {
-                *index = self
-                    .panel
-                    .picker_list
-                    .navigate(key, wheel, *index, APPS.len())?
-            }
-        }
-        None
     }
 
     pub(crate) fn panel_control(&mut self, control: Control) -> Option<TuiAction> {
@@ -756,12 +755,15 @@ impl TuiState {
             return None;
         }
         let panel = &mut self.panel;
+        if control == Control::ReturnToTurn {
+            if panel.return_to_turn.is_some() {
+                panel.restore_turn();
+                self.frame.borrow_mut().clear();
+            }
+            return None;
+        }
         if panel.return_to_turn.is_some() {
             match control {
-                Control::ReturnToTurn => {
-                    panel.restore_turn();
-                    return None;
-                }
                 Control::ReadKey(_)
                 | Control::ReadRow(_)
                 | Control::Taller
@@ -816,11 +818,11 @@ impl TuiState {
             }
             Control::Add => {
                 panel.collapsed = false;
-                self.frame.borrow_mut().app_choice = None;
+                self.frame.borrow_mut().clear();
                 if panel.panel.is_none() {
                     panel.refresh = None;
                 } else {
-                    panel.picker = Some(0);
+                    panel.picker = Some(picker::Picker::builtins(0));
                 }
             }
             Control::Toggle => {
@@ -835,7 +837,10 @@ impl TuiState {
                 panel.collapsed = false;
                 panel.show(idx);
             }
-            Control::Choose(idx) if panel.picker.is_some() => panel.choose(idx),
+            Control::Choose(idx) => self.choose_app(idx),
+            Control::Installed(id) => self.check_installation(id),
+            Control::Library => return self.picker_key(Key::Char('6')),
+            Control::ReloadApps => return self.picker_key(Key::Char('r')),
             Control::Thread(id) if panel.forum.rows.iter().any(|row| row.id == id) => {
                 panel.load_forum(Some(id))
             }
@@ -906,8 +911,7 @@ impl TuiState {
             return None;
         }
         if self.panel.return_to_turn.is_some() && matches!(key, Key::Char('b' | 'v')) {
-            self.panel.restore_turn();
-            return None;
+            return self.panel_control(Control::ReturnToTurn);
         }
         if key == Key::Char('+') {
             return self.panel_control(Control::Add);
@@ -972,7 +976,9 @@ impl TuiState {
         }
         match key {
             Key::Esc if panel.forum.thread.is_some() => panel.load_forum(None),
-            Key::Esc if panel.return_to_turn.is_some() => panel.restore_turn(),
+            Key::Esc if panel.return_to_turn.is_some() => {
+                return self.panel_control(Control::ReturnToTurn);
+            }
             Key::Esc => panel.focused = false,
             Key::Left | Key::Right | Key::Char('p') if panel.return_to_turn.is_some() => {}
             Key::Char('r') => {
@@ -1168,7 +1174,10 @@ impl TuiState {
             } else {
                 " b Back"
             };
-            if !panel.reader.editing() || self.reader_control_allowed(&Control::ReturnToTurn) {
+            if !self.replying()
+                && self.editor == InputMode::Normal
+                && (!panel.reader.editing() || self.reader_control_allowed(&Control::ReturnToTurn))
+            {
                 self.panel_item(frame, add, Control::ReturnToTurn, back, false);
             }
         } else {
@@ -1268,36 +1277,8 @@ impl TuiState {
             panel
                 .visible
                 .set(usize::from(body.height.saturating_sub(1).max(1)));
-            if let Some(index) = panel.picker {
-                // spec[impl app.panel.discovery] spec[impl app.panel.vocabulary]
-                self.frame.borrow_mut().app_choice = Some(index);
-                let rows = usize::from(body.height.saturating_sub(1).max(1));
-                let start = panel.picker_list.reveal(index, APPS.len(), rows);
-                for (row, (i, (_, icon, name))) in
-                    APPS.iter().enumerate().skip(start).take(rows).enumerate()
-                {
-                    self.panel_item(
-                        frame,
-                        Rect::new(body.x, body.y + row as u16, body.width, 1),
-                        Control::Choose(i),
-                        &format!("{}{icon}  {name}", if i == index { "›" } else { " " }),
-                        i == index,
-                    );
-                }
-                if body.height > 1 {
-                    let label = if body.width >= 46 {
-                        "d Docs · Ask your agent to create a custom app"
-                    } else {
-                        "d Docs · Ask agent for an app"
-                    };
-                    self.panel_item(
-                        frame,
-                        Rect::new(body.x, body.bottom() - 1, body.width, 1),
-                        Control::Docs,
-                        label,
-                        false,
-                    );
-                }
+            if let Some(picker) = &panel.picker {
+                self.draw_picker(frame, body, picker);
             } else if let Some(tab) = panel.active() {
                 if tab.app == App::Forum {
                     self.record(body, WidgetId::Panel(Control::ForumBody));

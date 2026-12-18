@@ -1,0 +1,421 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Deliver a single handoff while the replacement redraws its editor.
+
+use super::{
+    CodexState, LivePty, POLL_INTERVAL, PROMPT_DRAWN_STEPS, Pace, ProgramStatus, PromptDelivery,
+    ProviderKind, PtyEvent, RecoveryOutcome, ScreenClassification, SessionActivity, at_work,
+    classify, health, is_admitted_state, osc_status_for_screen, shows_draft, to_vt_provider,
+    typed_input,
+};
+use std::cell::{Cell, RefCell};
+use std::io::Write;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// Wait this many quiet steps before typing the handoff.
+const PROMPT_SETTLE_STEPS: u32 = 3;
+/// Wait this many steps for a client that does not echo the paste.
+const PROMPT_NO_ECHO_STEPS: u32 = 7;
+/// Wait this many steps for the editor to clear after Enter.
+const PROMPT_SENT_STEPS: u32 = 14;
+/// A single extra Enter is possible only for a first, delayed Claude echo.
+const PROMPT_ENTER_ATTEMPTS: u32 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PromptWait {
+    Ready,
+    Incomplete,
+    Changed,
+}
+
+impl LivePty {
+    /// Types `line` into the client and sends it.
+    ///
+    /// The text goes in first, as the client expects typed-in text (one bracketed paste when
+    /// it asked for those), and Enter only once the client has drawn it. Text and Enter in
+    /// one burst read as a paste to Claude Code, which keeps the Enter as part of the text:
+    /// the prompt then sits in the editor, unsent. A late first echo can require a
+    /// separate Enter. A repaint of a draft that was already visible cannot.
+    ///
+    /// Everything the client draws meanwhile goes to `host_out`.
+    ///
+    /// The typing rules are applied before anything else happens: a prompt they refuse is
+    /// answered [`PromptDelivery::Refused`] with nothing written to the client.
+    pub(super) fn deliver_prompt<W: Write>(
+        &mut self,
+        line: &str,
+        host_out: &mut W,
+        pace: &Pace,
+        answer_query: bool,
+        watch: &mut health::RecoveryWatch,
+        person_typed: impl Fn() -> bool,
+    ) -> Result<PromptDelivery, String> {
+        let collapsed = match typed_input::typed_line(line, self.modes.bracketed_paste) {
+            Ok(checked) => checked,
+            Err(refused) => return Ok(PromptDelivery::Refused(refused)),
+        };
+        let step = pace.enter_delay.max(Duration::from_millis(1));
+        let provider = to_vt_provider(self.provider);
+        // A client can open a dialog just after its first empty prompt. Let it settle, so
+        // the text goes to the editor and not to a menu drawn a moment later. Codex can
+        // draw the welcome screen in between two complete editor frames. Wait through
+        // an unknown frame within the same deadline, without typing into it.
+        let settle_from = Instant::now();
+        // Only a handoff into Codex can discount the welcome animation.
+        // Observe intermediate frames in a single read too. All other edits
+        // retain the normal quiet period, including a change of input mode.
+        let previous = RefCell::new(None);
+        let last_edit = |pty: &Self| {
+            if pty.provider != ProviderKind::Codex || !pty.screen.frame_complete() {
+                return pty.last_change;
+            }
+            let mut seen = previous.borrow_mut();
+            let frame = pty.handoff_frame();
+            if let Some((old, since)) = &*seen
+                && *old == frame
+            {
+                return pty.last_change.min(*since);
+            }
+            *seen = Some((frame, Instant::now()));
+            pty.last_change
+        };
+        let ready = |pty: &LivePty| {
+            if pty.delivery_refusal(false, false).is_some() {
+                return true;
+            }
+            if !pty.screen.frame_complete()
+                || !pty.screen.drawn_since_resize()
+                || !pty.output_current()
+            {
+                return false;
+            }
+            let state = classify(provider, &pty.screen);
+            let edit = last_edit(pty);
+            let now = Instant::now();
+            now.duration_since(settle_from) >= step * PROMPT_SETTLE_STEPS
+                && now.duration_since(edit) >= step * PROMPT_SETTLE_STEPS
+                && (is_admitted_state(state) || person_typed())
+        };
+        let draw_window = step * PROMPT_DRAWN_STEPS;
+        let progress = self.progress_seq;
+        let before_key = |pty: &Self, typed| {
+            last_edit(pty);
+            pty.progress_seq == progress && pty.delivery_refusal(typed, false).is_none()
+        };
+        let before_paste = |pty: &Self| before_key(pty, false);
+        let mut settled =
+            self.pump_while(host_out, answer_query, draw_window, ready, before_paste)?;
+        if settled == PromptWait::Incomplete && !self.eof_seen && !person_typed() {
+            // The first welcome redraw can outlast the ordinary draw window.
+            // No bytes have been written. Allow one longer wait, yielding
+            // immediately to input. There is never a second paste.
+            watch.note(RecoveryOutcome::Retrying, Instant::now());
+            settled = self.pump_while(
+                host_out,
+                answer_query,
+                draw_window * 2,
+                |pty| person_typed() || ready(pty),
+                before_paste,
+            )?;
+        }
+        if person_typed() {
+            return Ok(PromptDelivery::PersonTook { typed: false });
+        }
+        let caught_up = self.drain_while(host_out, answer_query, before_paste)?;
+        if let Some(refusal) = self.delivery_refusal(false, false) {
+            return Ok(refusal);
+        }
+        if settled != PromptWait::Ready || !caught_up {
+            return Ok(PromptDelivery::Withheld { typed: false });
+        }
+        let typed_at = Instant::now();
+        // Title and focus traffic can continue indefinitely on a settled
+        // editor. A redraw, changed status or different input mode invalidates
+        // the no-echo exception even if the editor appears empty again.
+        let status_before = self.report_epoch;
+        let paste_before = self.modes.bracketed_paste;
+        if !is_admitted_state(classify(provider, &self.screen)) {
+            return Ok(PromptDelivery::EditorChanged { typed: false });
+        }
+        // A welcome redraw can change bracketed paste after admission.
+        let typed = match self.modes.typed_text(&collapsed) {
+            Ok(bytes) => bytes,
+            Err(refused) => return Ok(PromptDelivery::Refused(refused)),
+        };
+        let empty_epoch = self.screen.screen_epoch();
+        let unchanged = |pty: &LivePty| {
+            pty.screen.screen_epoch() == empty_epoch
+                && pty.report_epoch == status_before
+                && pty.modes.bracketed_paste == paste_before
+        };
+        if !self.write_handoff_part(&typed, host_out, answer_query, step * 3, |_| {
+            !person_typed()
+        })? {
+            if person_typed() {
+                return Ok(PromptDelivery::PersonTook { typed: false });
+            }
+            return Ok(PromptDelivery::Withheld { typed: false });
+        }
+
+        // Retain the longest matching prefix across reads, including complete
+        // redraws inside a single read. A partial match permits waiting only.
+        let matched = Cell::new(0);
+        let saw_our_draft = Cell::new(false);
+        let echo_current = |pty: &Self, require_echo: bool| {
+            let Some(draft) =
+                vapor_vt::classify::prompt_progress(provider, &pty.screen, &collapsed)
+            else {
+                return !require_echo
+                    && matched.get() == 0
+                    && !saw_our_draft.get()
+                    && !shows_draft(provider, &pty.screen);
+            };
+            if draft.visible < matched.get() {
+                return false;
+            }
+            matched.set(draft.visible);
+            if draft.echo.is_some() {
+                saw_our_draft.set(true);
+            }
+            !require_echo || draft.echo.is_some()
+        };
+        let drawing = |pty: &Self| {
+            before_key(pty, true)
+                && (!matches!(pty.provider, ProviderKind::Codex | ProviderKind::Claude)
+                    || !pty.screen.frame_complete()
+                    || echo_current(pty, false)
+                    // A partial echo can repaint through a bare prompt mark
+                    // without the footer. A recognized empty editor, changed
+                    // draft or loss of a confirmed echo ends the wait.
+                    || (!saw_our_draft.get()
+                        && !shows_draft(provider, &pty.screen)
+                        && matches!(
+                            classify(provider, &pty.screen),
+                            ScreenClassification::Codex(CodexState::Unknown)
+                        )))
+        };
+        // Wait for the text to be drawn: some output since typing, then a quiet moment.
+        let drawn = self.pump_while(
+            host_out,
+            answer_query,
+            step * PROMPT_DRAWN_STEPS,
+            |pty| {
+                if person_typed() || !drawing(pty) {
+                    return true;
+                }
+                let edit = last_edit(pty);
+                let now = Instant::now();
+                let quiet = now.duration_since(edit) >= step;
+                if !quiet
+                    || !pty.output_current()
+                    || !pty.screen.frame_complete()
+                    || !pty.screen.drawn_since_resize()
+                    || now.duration_since(typed_at) < step
+                {
+                    return false;
+                }
+                if unchanged(pty) {
+                    return now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
+                }
+                // Both clients can redraw their welcome banner after taking
+                // the paste. Wait for the draft within the same deadline,
+                // without pasting twice or submitting a blank editor.
+                !matches!(pty.provider, ProviderKind::Codex | ProviderKind::Claude)
+                    || echo_current(pty, true)
+            },
+            drawing,
+        )?;
+
+        let mut status_at_enter = self.report_epoch;
+        for attempt in 1..=PROMPT_ENTER_ATTEMPTS {
+            if person_typed() {
+                return Ok(PromptDelivery::PersonTook { typed: true });
+            }
+            let caught_up = self.drain_while(host_out, answer_query, |pty| {
+                // A retry requires the original echo to stay visible through
+                // every completed frame, including output queued after the wait.
+                if attempt == 1 {
+                    drawing(pty)
+                } else {
+                    before_key(pty, true)
+                        && (!pty.screen.frame_complete() || echo_current(pty, true))
+                }
+            })?;
+            if let Some(refusal) = self.delivery_refusal(true, attempt > 1) {
+                return Ok(refusal);
+            }
+            if attempt > 1 && (!caught_up || self.report_epoch != status_at_enter) {
+                return Ok(PromptDelivery::Unconfirmed);
+            }
+            status_at_enter = self.report_epoch;
+            if drawn != PromptWait::Ready
+                || !caught_up
+                || !self.screen.frame_complete()
+                || !self.screen.drawn_since_resize()
+            {
+                return Ok(PromptDelivery::Withheld { typed: true });
+            }
+            // A client can defer echoing until its first read. Only its original,
+            // unchanged empty editor can take that first Enter without showing the draft.
+            let unchanged_editor = attempt == 1
+                && unchanged(self)
+                && is_admitted_state(classify(provider, &self.screen));
+            if !unchanged_editor && !self.shows_prompt(&collapsed) {
+                return Ok(PromptDelivery::EditorChanged { typed: true });
+            }
+            if !self.write_handoff_part(b"\r", host_out, answer_query, step * 3, |pty| {
+                (attempt == 1 || pty.may_retry_first_echo())
+                    && (!unchanged_editor || unchanged(pty))
+                    && !person_typed()
+            })? {
+                if person_typed() {
+                    return Ok(PromptDelivery::PersonTook { typed: true });
+                }
+                return Ok(if attempt == 1 {
+                    PromptDelivery::Withheld { typed: true }
+                } else {
+                    PromptDelivery::Unconfirmed
+                });
+            }
+            let before_enter = self.screen.screen_epoch();
+            saw_our_draft.set(self.shows_prompt(&collapsed));
+            let working = |pty: &Self, state| {
+                pty.native_activity() == SessionActivity::Working
+                    || osc_status_for_screen(state) == Some(ProgramStatus::Working)
+            };
+            let mut accepted = false;
+            let response = self.pump_while(
+                host_out,
+                answer_query,
+                step * PROMPT_SENT_STEPS,
+                |pty| {
+                    if (pty.screen.screen_epoch() == before_enter
+                        && pty.report_epoch == status_at_enter)
+                        || !pty.screen.frame_complete()
+                        || !pty.screen.drawn_since_resize()
+                    {
+                        return false;
+                    }
+                    if pty.delivery_refusal(true, true).is_some() {
+                        return true;
+                    }
+                    let state = classify(provider, &pty.screen);
+                    // The native reporter can acknowledge a submission while the
+                    // old editor is visible. It had to be idle before that Enter.
+                    accepted =
+                        working(pty, state) || (saw_our_draft.get() && is_admitted_state(state));
+                    accepted || !echo_current(pty, false)
+                },
+                |pty| {
+                    // A delayed draft cannot authorize another Enter if an earlier
+                    // frame in this read already showed work or a question.
+                    pty.delivery_refusal(true, true).is_none()
+                        && !at_work(classify(provider, &pty.screen))
+                        && echo_current(pty, false)
+                },
+            )?;
+            if let Some(refusal) = self.delivery_refusal(true, true) {
+                return Ok(refusal);
+            }
+            // A single read can replace the draft with a working screen. The
+            // intervening clear rules out a retry, but the final frame can
+            // still acknowledge the Enter already sent.
+            if accepted
+                || (response == PromptWait::Changed
+                    && self.screen.frame_complete()
+                    && self.screen.drawn_since_resize()
+                    && (self.screen.screen_epoch() != before_enter
+                        || self.report_epoch != status_at_enter)
+                    && working(self, classify(provider, &self.screen)))
+            {
+                return Ok(PromptDelivery::Sent { enters: attempt });
+            }
+            // A repaint, including a full clear, can arrive after an accepted
+            // request. Only a previously empty editor's first echo can justify
+            // retrying, and any new log or status vetoes that key.
+            // Only a timeout leaves the retry open. Ready without an
+            // acknowledgement includes a draft that stopped matching.
+            if response != PromptWait::Incomplete
+                || self.eof_seen
+                || self.report_epoch != status_at_enter
+                || self.screen.screen_epoch() == before_enter
+                || !echo_current(self, true)
+                || !self.may_retry_first_echo()
+                || (attempt == 1 && !unchanged_editor)
+            {
+                return Ok(PromptDelivery::Unconfirmed);
+            }
+        }
+        if person_typed() {
+            return Ok(PromptDelivery::PersonTook { typed: true });
+        }
+        Ok(PromptDelivery::LeftInEditor)
+    }
+
+    /// Passes the client's output to `host_out` until `done` holds or `limit` passes.
+    pub(super) fn pump<W: Write>(
+        &mut self,
+        host_out: &mut W,
+        answer_query: bool,
+        limit: Duration,
+        done: impl FnMut(&Self) -> bool,
+    ) -> Result<(), String> {
+        self.pump_while(host_out, answer_query, limit, done, |_| true)?;
+        Ok(())
+    }
+
+    /// A veto inside a read is distinct from a timeout. Only a timeout
+    /// may extend the settling window before the first paste.
+    pub(super) fn pump_while<W: Write>(
+        &mut self,
+        host_out: &mut W,
+        answer_query: bool,
+        limit: Duration,
+        mut done: impl FnMut(&Self) -> bool,
+        accept: impl Fn(&Self) -> bool,
+    ) -> Result<PromptWait, String> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if done(self) {
+                return Ok(PromptWait::Ready);
+            }
+            if self.eof_seen {
+                return Ok(PromptWait::Incomplete);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(PromptWait::Incomplete);
+            }
+            match self
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(now).min(POLL_INTERVAL))
+            {
+                Ok(PtyEvent::Output(chunk)) => {
+                    host_out
+                        .write_all(&chunk)
+                        .and_then(|()| host_out.flush())
+                        .map_err(|e| format!("failed to write host output: {e}"))?;
+                    let mut valid = true;
+                    self.absorb_observing(&chunk, answer_query, &mut |pty| {
+                        valid = valid && Instant::now() < deadline && accept(pty);
+                    });
+                    if !valid {
+                        return Ok(PromptWait::Changed);
+                    }
+                }
+                Ok(PtyEvent::Wake) => {}
+                Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.eof_seen = true;
+                    return Ok(if done(self) {
+                        PromptWait::Ready
+                    } else {
+                        PromptWait::Incomplete
+                    });
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}

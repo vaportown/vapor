@@ -5,12 +5,14 @@
 """Exercise one Forum selection on the local host and a real wrapper with a synthetic child."""
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import subprocess
@@ -132,6 +134,18 @@ def check_person_mailbox(vapor, project, environment, host_id):
             capture_output=True, text=True, timeout=8,
         )
 
+    edit = ["mission", "edit"]
+    caps = cli([*edit, "--capabilities"])
+    caps.check_returncode()
+    assert json.loads(caps.stdout)["feature"] == "mission-edit-v1"
+    preview = {"id": "missing", "host": host_id, "revision": 1, "request_id": "1" * 32,
+               "action": "preview", "prompt": "Inspect the missing Mission."}
+    refused = cli([*edit, "--json-stdin"], preview, {"VAPOR_SESSION_ID": "wrapped-fixture"})
+    assert refused.returncode != 0 and not refused.stdout
+    stale = cli([*edit, "--json-stdin"], preview)
+    stale.check_returncode()
+    assert json.loads(stale.stdout)["kind"] == "stale"
+
     opened = cli(["ask", "Which sample?", "--choice", "First", "--choice", "Second", "--no-wait"])
     opened.check_returncode()
     record = json.loads(opened.stdout)
@@ -158,10 +172,59 @@ def check_person_mailbox(vapor, project, environment, host_id):
         assert json.loads(settled.stdout) == result
 
 
+# spec[verify files.preview.directory]
+def check_person_directory(vapor, home, environment):
+    """Exercise the real default loopback admission and one process-bound handle."""
+    root = home / "sample"
+    root.mkdir(mode=0o700)
+    note = root / "review.md"
+    content = b"# Trial draft\n"
+    note.write_bytes(content)
+    command = [vapor, "files", "directory", "--stdin"]
+    with subprocess.Popen(
+        command, cwd=root, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as child:
+        def exchange(op, **fields):
+            child.stdin.write(json.dumps(dict(op=op, **fields)).encode() + b"\n")
+            child.stdin.flush()
+            line = bytearray()
+            deadline = time.monotonic() + 7
+            while not line.endswith(b"\n"):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([child.stdout], [], [], remaining)[0]:
+                    raise TimeoutError("directory " + op)
+                block = os.read(child.stdout.fileno(), 4096)
+                assert block and len(line) + len(block) <= 32768
+                line.extend(block)
+            return json.loads(line)
+
+        try:
+            page = exchange("open")
+            assert page["kind"] == "page" and page["name"] == "Selected folder"
+            entry, = page["entries"]
+            assert entry["kind"] == "file" and entry["name"] == note.name
+            handle = entry["handle"]
+            assert exchange("check", handle=handle) == {"kind": "current", "handle": handle}
+            assert exchange("read", handle=handle, index=0) == {
+                "kind": "block", "handle": handle, "index": 0,
+                "data": base64.b64encode(content).decode(),
+            }
+            note.write_bytes(b"Replacement\n")
+            assert exchange("read", handle=handle, index=0) == {"kind": "unavailable"}
+            assert child.wait(timeout=3) == 1
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
 def run(directory, parent_namespace):
     person_cli = parent_namespace is not None
     if person_cli:
         check_namespace(parent_namespace)
+        # The edit replay owns this namespace's default loopback port until its host exits.
+        lifecycle = Path(__file__).with_name("test-mission-lifecycle.py")
+        subprocess.run([sys.executable, lifecycle, directory, "--case", "edit",
+                        "--edit-netns", str(parent_namespace)], timeout=170, check=True)
     vapor, daemon = [directory / name for name in ("vapor", "vapord")]
     with tempfile.TemporaryDirectory(prefix="vapor-selection-") as temporary:
         home = Path(temporary).resolve()
@@ -254,6 +317,7 @@ def run(directory, parent_namespace):
             }
             if person_cli:
                 check_person_mailbox(vapor, project, environment, meta["host"])
+                check_person_directory(vapor, home, environment)
             scope = {"host_id": meta["host"], "project": "demo"}
             account = {
                 "id": "codex:fixture",

@@ -10,7 +10,10 @@ use vapor_store::mission_shadow::{KernelLevel, ShadowWorker};
 
 #[path = "mission_executor.rs"]
 mod executor;
-pub(crate) use executor::digest::generate;
+pub(crate) use executor::{
+    digest::{generate, helper_receipt, qualified_helper},
+    preview_start_limit,
+};
 
 pub(crate) fn start(state: &DaemonState) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
     let level = KernelLevel::configured(&state.effective_home_dir());
@@ -25,6 +28,11 @@ pub(crate) fn start(state: &DaemonState) -> Result<Option<tokio::task::JoinHandl
     let mut worker = ShadowWorker::open(&path, &state.host_id().0)?;
     if level == KernelLevel::On {
         db.enable_mission_effects()?;
+        if cfg!(feature = "mission-limit-preview")
+            && std::env::var("VAPOR_MISSION_LIMIT_PREVIEW").as_deref() == Ok("1")
+        {
+            db.enable_mission_limit_edits()?;
+        }
         worker.enable_command_steps();
     }
     let state = state.clone();

@@ -12,9 +12,69 @@ pub(super) struct LimitTurns {
     seen: u64,
     /// Last successfully delivered draft submitted at a client prompt.
     submitted: u64,
+    /// A shortcut delivered to the visible Codex menu. Retire its draft
+    /// only when the client has confirmed an empty editor on a reread.
+    shortcut: Option<u64>,
 }
 
 impl LimitTurns {
+    /// An earlier client's input cannot be an answer to its replacement.
+    pub(super) fn client_switched(&mut self, input: MenuSelection<'_>) {
+        self.seen = input.read;
+        self.shortcut = None;
+    }
+
+    // spec[impl approval-request.reread]
+    pub(super) fn observe_screen(
+        &mut self,
+        before: MenuSelection<'_>,
+        view: &ScreenView,
+        active: &LivePty,
+        already_answered: bool,
+    ) -> bool {
+        if before.read != self.seen {
+            self.shortcut = None;
+            if !already_answered
+                && before.generation == self.seen.wrapping_add(1)
+                && let Some(menu) = &view.approval
+                && active.provider == ProviderKind::Codex
+                && let Some(key) = before
+                    .router
+                    .keys
+                    .lock()
+                    .ok()
+                    .and_then(|keys| keys.lone_letter)
+                && before.current()
+                && codex_choice_key(&active.screen, menu, key)
+            {
+                self.shortcut = Some(before.generation);
+            }
+        }
+        self.observe(before, || view.accepts_request(active))
+    }
+
+    pub(super) fn finish_approval(
+        &mut self,
+        frame: ApprovalFrame<'_>,
+        view: &ScreenView,
+        router: &InputRouter,
+    ) {
+        match frame {
+            ApprovalFrame::OtherDialog => self.shortcut = None,
+            ApprovalFrame::Progress => {
+                if let Some(pressed) = self.shortcut.take()
+                    && (view.at_empty_working_composer || view.at_empty_prompt)
+                {
+                    let flushed = router.input_generation();
+                    if router.selection().generation == pressed {
+                        router.forget_draft_at(flushed);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Call before forwarding the next output chunk. A late write of a key
     /// queued under a dialog cannot count as a submission at a new prompt.
     pub(super) fn observe(
@@ -42,6 +102,46 @@ impl LimitTurns {
     }
 }
 
+/// A letter in the command, reason or scrollback cannot be a shortcut.
+/// Inspect only the numbered choices of a recognized Codex request.
+fn codex_choice_key(screen: &VtScreen, menu: &ApprovalRequest, key: u8) -> bool {
+    let lines = screen.visible_lines();
+    let mut rows = lines
+        .iter()
+        .rev()
+        .map(|line| line.trim())
+        .filter(|row| !row.is_empty());
+    for n in (1..=menu.choice_count).rev() {
+        // The last choice can have a footer below it. Above that choice,
+        // the first row we see is the end of the preceding label, even
+        // when its shortcut wrapped several rows below its number.
+        let mut last = None;
+        let Some((number, label)) = rows.find_map(|row| {
+            if n < menu.choice_count {
+                last.get_or_insert(row);
+            }
+            let row = row.trim_start_matches('›').trim_start();
+            let (number, label) = row.split_once(". ")?;
+            Some((number.parse::<usize>().ok()?, label))
+        }) else {
+            return false;
+        };
+        if n != number {
+            return false;
+        }
+        if (label.starts_with("Yes, ") || label.starts_with("No, "))
+            && last
+                .unwrap_or(label)
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|hint| hint.as_bytes() == [b'(', key, b')'])
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl ScreenView {
     pub(super) fn accepts_request(&self, active: &LivePty) -> bool {
         self.dialog.is_none()
@@ -55,12 +155,59 @@ impl ScreenView {
     }
 }
 
+/// Called at an escape outside a synchronized update. The previous
+/// screen must be checked before an erase, reset or new synchronized
+/// update. A partial escape can still be any of these on the next read.
+pub(super) fn may_replace_frame(bytes: &[u8]) -> bool {
+    let Some(csi) = bytes.strip_prefix(b"\x1b[") else {
+        return bytes.len() == 1 || bytes.starts_with(b"\x1bc");
+    };
+    let Some(end) = csi.iter().take(64).position(|b| (0x40..=0x7e).contains(b)) else {
+        return true;
+    };
+    csi[end] == b'J'
+        || (csi[end] == b'h'
+            && csi.starts_with(b"?")
+            && csi[1..end].split(|&b| b == b';').any(|value| {
+                std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    == Some(2026)
+            }))
+}
+
+#[derive(PartialEq, Eq)]
+enum HandoffPaint {
+    Exact(u64),
+    CodexLogo(Vec<String>),
+}
+
 impl LivePty {
+    /// The logo can move while the editor and terminal modes stay fixed.
+    /// Keep comparisons local to delivery. Health and steering count every read.
+    pub(super) fn handoff_frame(&self) -> impl PartialEq + use<> {
+        let paint = match self.provider {
+            ProviderKind::Codex => vapor_vt::codex_logo_frame(&self.screen),
+            _ => None,
+        };
+        (
+            paint.map_or(
+                HandoffPaint::Exact(self.screen.screen_epoch()),
+                HandoffPaint::CodexLogo,
+            ),
+            self.report_epoch,
+            self.progress_seq,
+            self.screen.cursor(),
+            self.screen.cols(),
+            self.modes.alt_screen,
+            self.modes.bracketed_paste,
+        )
+    }
+
     /// The reader can finish another chunk after the final drain but
     /// before the writer lock. Only that refusal proves no bytes went
-    /// out. Consume the chunk and recheck the composer state, including
-    /// split window titles or upper-screen logo animations. Never repeat a
-    /// write or follow a new composer/dialog frame.
+    /// out. Consume the chunk and recheck the same editor, including
+    /// split window titles. Never repeat a write or follow a new frame.
     pub(super) fn write_handoff_part<W: Write>(
         &mut self,
         bytes: &[u8],
@@ -68,30 +215,13 @@ impl LivePty {
         answer_query: bool,
         grace: Duration,
         allowed: impl Fn(&Self) -> bool,
-        input_idle: impl Fn() -> bool,
     ) -> Result<bool, String> {
-        let state = |pty: &Self| {
-            (
-                pty.composer_digest,
-                pty.composer_change_count,
-                pty.report_epoch,
-                pty.modes.alt_screen,
-                pty.modes.bracketed_paste,
-            )
-        };
-        let before = state(self);
+        let before = self.handoff_frame();
         let deadline = Instant::now() + grace.max(POLL_INTERVAL * 2);
-        for _ in 0..8 {
-            if !input_idle() {
-                if !allowed(self) || Instant::now() >= deadline {
-                    return Ok(false);
-                }
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
-            }
+        loop {
             let mut unread = false;
             let sent = self
-                .send_keys_or_defer(bytes, || allowed(self) && input_idle(), || unread = true)
+                .send_keys_or_defer(bytes, || allowed(self), || unread = true)
                 .map_err(|e| format!("failed to write handoff to PTY: {e}"))?;
             if sent {
                 if bytes == b"\r" {
@@ -99,26 +229,22 @@ impl LivePty {
                 }
                 return Ok(true);
             }
-            if !input_idle() {
-                if !allowed(self) || Instant::now() >= deadline {
-                    return Ok(false);
-                }
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
-            }
             if !unread || Instant::now() >= deadline {
                 return Ok(false);
             }
-            self.pump(
+            let caught_up = self.pump_while(
                 host,
                 answer_query,
                 deadline.saturating_duration_since(Instant::now()),
-                |pty| state(pty) != before || (pty.output_current() && pty.screen.frame_complete()),
+                |pty| pty.output_current() && pty.screen.frame_complete(),
+                |pty| !pty.screen.frame_complete() || pty.handoff_frame() == before,
             )?;
-            if state(self) != before || !self.output_current() || !self.screen.frame_complete() {
+            if caught_up != prompt::PromptWait::Ready
+                || Instant::now() >= deadline
+                || self.handoff_frame() != before
+            {
                 return Ok(false);
             }
         }
-        Ok(false)
     }
 }

@@ -15,6 +15,7 @@ pub mod osc7501;
 mod rows;
 pub mod samples;
 pub mod screen;
+mod terminal_replies;
 
 pub use account_copy::{
     AccountCopyQuestion, AccountCopyStage, read_account_copy_question,
@@ -30,12 +31,13 @@ pub use classify::{
     antigravity_limit_started, antigravity_retry_interrupted, classify, classify_antigravity,
     classify_antigravity_lines, classify_claude_code, classify_claude_code_lines, classify_codex,
     classify_codex_lines, classify_lines, claude_limited_model, claude_limited_model_lines,
-    composer_rows, has_empty_working_composer, has_empty_working_composer_lines, offers_paid_usage,
+    has_empty_working_composer, has_empty_working_composer_lines, offers_paid_usage,
     offers_paid_usage_lines, prompt_echo, prompt_echo_while_working, read_claude_limit_menu,
     shows_draft, shows_draft_lines,
 };
 pub use codex_screen::{
-    codex_dialog_visible, codex_model_change_lines, codex_reply_ambiguous, codex_working_session,
+    codex_dialog_visible, codex_logo_frame, codex_model_change_lines, codex_reply_ambiguous,
+    codex_working_session,
 };
 pub use dialog::{ClientDialog, client_dialog_lines};
 pub use folder_question::{
@@ -46,3 +48,4 @@ pub use osc7501::{
     encode_osc_7501, encode_status_report, parse_osc_7501_payload, sanitize_osc_message,
 };
 pub use screen::VtScreen;
+pub use terminal_replies::handoff_replies_only;

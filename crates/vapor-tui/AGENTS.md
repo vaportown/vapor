@@ -27,6 +27,7 @@
 | `src/wrapped.rs` | Width-aware wrapped document coordinates independent of 16-bit terminal geometry | `Wrapped` |
 | `src/session_detail.rs` | Session transcript reader keeping the latest turn in view with scroll clamping | `Sections`, `Reader`, `draw` |
 | `src/sessions_view.rs` | Standalone read-only Sessions reader mode | `SessionsPanel`, `SessionsNavigation`, `run` |
+| `src/directory.rs` and `src/directory/viewer.rs` | Read one explicitly selected folder for a single visit | `Viewer`, `Request`, `Response` |
 | `src/forum_panel.rs` | Read-only Forum profile of `ViewNode` and text sanitization | `clean` |
 | `src/forum_thread.rs` | Width-indexed Forum thread view so idle repaints visit only visible rows | `ThreadView`, `Role` |
 | `src/app/panel/thread.rs` | Session and search readers that load a thread in either direction | `ThreadPages`, `Step` |
@@ -97,7 +98,9 @@ With `just` 1.29 or later, run every journey that names `vapor-tui` in its repla
 ```bash
 just vlint-walks
 just vlint-walks keyboard-focus
+just vlint-walks browse-directory
 just vlint-walks terminal-monochrome
+just vlint-walks native-apps inspect-pool
 just vlint-walks find-session inspect-pool read-forum
 just vlint-walks find-session terminal-pointer steer-mission scroll-terminal review-sessions
 ```
@@ -106,7 +109,13 @@ Run `just vlint-walks keyboard-focus` to check the shortcuts that disappear from
 
 Use `just vlint-walks terminal-monochrome` to inspect Pool selection, the moving scroll thumb, chart shading and typed block characters at narrow widths. This headless journey uses synthetic data and needs no graphics terminal.
 
-Run `just vlint-walks steer-mission` to open a daily report at 30 columns. Check its schedule, fuel balance and newest result, then start a question. After a pause and a resize, the corrected result should appear with the question still unsent. The same walk shows a fuel debt and an ended Mission.
+Run `just vlint-walks native-apps inspect-pool` to check local app pins and quota gauges. Open a session, press `+`, then choose Custom apps. Try pinning Books after a second visit has changed the library. Reload the choices with `r`, choose Books, and check that the shared tab has a generic title and opens the local installation. In Pool, check both percentages and their gauges at 30 columns. These headless walks use temporary app libraries and synthetic accounts.
+
+Run `just vlint-walks browse-directory` to open Drafts at 30 columns, read a note, and use Escape twice to return to the selected folder at 128 columns. Check the PNG fallback, focus loss, withdrawn access and paging. A fresh read restores each parent by handle. The terminal labels previews limited to the first 64 KiB. These headless checks use synthetic content and need no installed host.
+
+Run `just vlint-walks find-session` to follow activity while reading an older chapter. Check Approval at 30 columns and 8 rows, then open the second turn and widen to 128 columns. The status line should track the same session. Withdrawing summary access closes the reader.
+
+Run `just vlint-walks steer-mission` to open a daily report at 30 columns. Check its schedule, fuel balance and newest result, then start a question. After a pause and a resize, the corrected result should appear with the question still unsent. The same walk shows a fuel debt and an ended Mission. In the synthetic edit steps, Ctrl+E shows the data and cost limit, Ctrl+P requests a preview, and Ctrl+S saves only after all values are visible. Check that a revision change closes the review and Escape restores the draft. This terminal walk uses a simulated receipt without a provider or dedicated runner.
 
 Run `just vlint-walks keep-terminal-mission` to review a live session with `F8 Keep Mission` and send a new prompt with `F8 Kept Mission`. Check the host, session and Mission before confirming with `Ctrl+S`. A changed Mission needs a fresh choice. A lost reply offers the same request for retry. Escape keeps an unsent prompt. The headless walk uses synthetic session data at 30 and 128 columns. Run `cargo test -p vapor --lib command::conversation::kept` to check the local requests against a loopback fixture.
 

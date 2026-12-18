@@ -8,6 +8,10 @@
 //! the one-line messages a session's wrapper claims, types at an empty prompt, and
 //! settles. Both are host-local: neither feeds the replication outbox.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use vapor_proto::{InboxMessage, InboxSettle, MessageDeliveryMode};
 
 use super::VaporStore;
@@ -15,7 +19,7 @@ use crate::shepherd::InboxMessageMeta;
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 
 /// A claim the wrapper has not settled after this long returns to the queue.
-pub const INBOX_CLAIM_SECS: u64 = 120;
+pub const INBOX_CLAIM_SECS: u64 = InboxMessage::LIVE_SECS;
 /// Messages older than this are deleted, whatever became of them.
 pub const INBOX_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
 /// The outcome of a message settled untyped because a newer message of the same
@@ -58,6 +62,30 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
 const INBOX_COLUMNS: &str = "id, session, wrapper_session, text, source, state, created, \
     claimed_at, settled_at, outcome";
 const INBOX_MODE: &str = "(SELECT delivery_mode FROM session_inbox_meta WHERE message_id = i.id)";
+
+/// Registrations and waiters share this identity until a successful reset.
+/// The store holds it weakly, so cancelled requests need no cleanup.
+pub struct LandingRecipient {
+    record: String,
+    wrapper: Option<String>,
+    retired: AtomicBool,
+}
+
+impl LandingRecipient {
+    /// A waiter can finish after reset, but it cannot speak for the reader.
+    pub fn current_record(&self) -> Option<&str> {
+        (!self.retired.load(Ordering::Acquire)).then_some(self.record.as_str())
+    }
+}
+
+/// The unmuted conversations that were registered when a notice was published.
+pub type LandingReaders = Vec<Arc<LandingRecipient>>;
+
+/// A notice can cross a reset before the daemon queues it.
+pub struct LandingNotice<'a> {
+    pub id: &'a str,
+    pub readers: &'a [Arc<LandingRecipient>],
+}
 
 /// One session record registered on a landing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +178,17 @@ pub struct LandingSave<'a> {
     pub state_json: &'a str,
     /// `None` ends the landing: it is never due again.
     pub next_poll: Option<u64>,
+}
+
+/// The result of queueing a message for one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Queued {
+    /// The message waits for the session's wrapper.
+    Queued,
+    /// A message was already stored under the key.
+    AlreadyQueued,
+    /// The recipient is unavailable or its registration was retired.
+    NoSession,
 }
 
 /// A message to hold for a session.
@@ -339,7 +378,87 @@ impl VaporStore {
         forbid_foreign_session: bool,
         now: u64,
     ) -> Result<LandingJoin, String> {
+        self.landing_join_after_lookup(new, forbid_foreign_session, now, None)
+    }
+
+    /// Capture the conversation before waiting on the forge. The pending
+    /// request and its reader share the daemon's store, including across clones.
+    #[must_use]
+    pub fn landing_recipient(&self, record: &str, wrapper: Option<&str>) -> Arc<LandingRecipient> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::recipient(&mut guard.landing_lookups, record, wrapper)
+    }
+
+    /// Snapshot the row and the identities together, before publishing the
+    /// notice. Read wrapper IDs from a session table already locked by the
+    /// caller. The wrapper saved at registration can predate recovery.
+    // spec[impl session.commands.durable+2]
+    pub fn landing_with_readers<'a>(
+        &self,
+        id: &str,
+        wrapper_for: impl Fn(&str) -> Option<&'a str>,
+    ) -> Result<Option<(LandingRow, LandingReaders)>, String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(row) = landing_rows(&guard.conn, "WHERE id = ?1", &[id.into()])?.pop() else {
+            return Ok(None);
+        };
+        let readers = row
+            .sessions
+            .iter()
+            .filter(|s| !s.muted)
+            .filter_map(|s| {
+                let wrapper = wrapper_for(&s.session)?;
+                Some(Self::recipient(
+                    &mut guard.landing_lookups,
+                    &s.session,
+                    Some(wrapper),
+                ))
+            })
+            .collect();
+        Ok(Some((row, readers)))
+    }
+
+    fn recipient(
+        lookups: &mut Vec<std::sync::Weak<LandingRecipient>>,
+        record: &str,
+        wrapper: Option<&str>,
+    ) -> Arc<LandingRecipient> {
+        lookups.retain(|pending| pending.strong_count() != 0);
+        if let Some(reader) = lookups
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|r| r.record == record && r.wrapper.as_deref() == wrapper)
+        {
+            return reader;
+        }
+        let reader = Arc::new(LandingRecipient {
+            record: record.to_owned(),
+            wrapper: wrapper.map(str::to_owned),
+            retired: AtomicBool::new(false),
+        });
+        lookups.push(Arc::downgrade(&reader));
+        reader
+    }
+
+    /// A reset while the forge was reading the pull request mutes the
+    /// registration. A late reply must also leave a fresh registration alone.
+    // spec[impl session.commands.durable+2]
+    pub fn landing_join_after_lookup(
+        &self,
+        new: &NewLanding<'_>,
+        forbid_foreign_session: bool,
+        now: u64,
+        recipient: Option<Arc<LandingRecipient>>,
+    ) -> Result<LandingJoin, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let muted = recipient.is_some_and(|reader| {
+            let pending = Arc::downgrade(&reader);
+            new.session != Some((reader.record.as_str(), reader.wrapper.as_deref()))
+                || !guard
+                    .landing_lookups
+                    .iter()
+                    .any(|entry| entry.ptr_eq(&pending))
+        });
         guard.conn.with_tx(|conn| {
             let key: [SqlVal; 3] = [new.host.into(), new.repo.into(), new.pr.into()];
             let existing = conn.query(
@@ -433,13 +552,15 @@ impl VaporStore {
             if let Some((session, wrapper)) = new.session {
                 conn.execute(
                     "INSERT INTO landing_sessions (landing_id, session, wrapper_session, registered, muted) \
-                     VALUES (?1, ?2, ?3, ?4, 0) ON CONFLICT(landing_id, session) DO UPDATE SET \
-                     wrapper_session = excluded.wrapper_session, registered = excluded.registered, muted = 0",
+                     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(landing_id, session) DO UPDATE SET \
+                     wrapper_session = excluded.wrapper_session, registered = excluded.registered, muted = 0 \
+                     WHERE excluded.muted = 0",
                     &[
                         id.as_str().into(),
                         session.into(),
                         opt_text(wrapper),
                         now.into(),
+                        muted.into(),
                     ],
                 )?;
             }
@@ -634,8 +755,37 @@ impl VaporStore {
         meta: Option<&InboxMessageMeta>,
         now: u64,
     ) -> Result<bool, String> {
+        Ok(self.inbox_put_checked(put, meta, None, now)? == Queued::Queued)
+    }
+
+    /// A conversation reset can mute the recipient while the host is
+    /// publishing the result. Serialize the registration check and insert
+    /// with the reset so neither ordering can leave a stale notice queued.
+    // spec[impl session.commands.durable+2]
+    pub fn inbox_put_checked(
+        &self,
+        put: &InboxPut<'_>,
+        meta: Option<&InboxMessageMeta>,
+        landing: Option<LandingNotice<'_>>,
+        now: u64,
+    ) -> Result<Queued, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
+            if let Some(notice) = landing {
+                // A fresh registration can unmute the same record while an old
+                // fallback moves from the waiter list to the inbox.
+                if !notice.readers.iter().any(|r| {
+                    r.current_record() == Some(put.session)
+                        && r.wrapper.as_deref() == Some(put.wrapper_session)
+                })
+                    || conn.query_cached(
+                        "SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND session = ?2 AND muted = 0",
+                        &[notice.id.into(), put.session.into()],
+                    )?.is_empty()
+                {
+                    return Ok(Queued::NoSession);
+                }
+            }
             super::selection_effects::prune_listings(conn, now)?;
             let cutoff = [now.saturating_sub(INBOX_KEEP_SECS).into()];
             conn.execute("DELETE FROM session_inbox WHERE created < ?1", &cutoff)?;
@@ -657,7 +807,7 @@ impl VaporStore {
             {
                 crate::shepherd::put_inbox_meta(conn, put.id, meta, now)?;
             }
-            Ok(added > 0)
+            Ok(if added > 0 { Queued::Queued } else { Queued::AlreadyQueued })
         })
     }
 
@@ -745,7 +895,7 @@ impl VaporStore {
             if !held.is_empty() {
                 return Ok(None);
             }
-            let waiting: Vec<InboxRow> = conn
+            let mut waiting: Vec<InboxRow> = conn
                 .query(
                     &format!(
                         "SELECT {INBOX_COLUMNS}, {INBOX_MODE} FROM session_inbox AS i \
@@ -759,10 +909,28 @@ impl VaporStore {
             if waiting.is_empty() {
                 return Ok(None);
             }
+            // Expire before choosing a carrier, including after a lost claim.
+            // The original row stays available with its delivery outcome.
+            // spec[impl session.commands.durable+2]
+            let mut expired = Vec::new();
+            waiting.retain(|row| {
+                if InboxMessage::live_deadline(&row.id, row.delivery_mode, row.created)
+                    .is_some_and(|until| now >= until)
+                {
+                    expired.push((row.id.clone(), InboxSettle::EXPIRED.to_owned()));
+                    return false;
+                }
+                true
+            });
             let mut landing = |id: &str| -> Result<Option<LandingRow>, String> {
                 Ok(landing_rows(conn, "WHERE id = ?1", &[id.into()])?.pop())
             };
-            let decided = plan(&waiting, &mut landing)?;
+            let mut decided = if waiting.is_empty() {
+                InboxPlan::default()
+            } else {
+                plan(&waiting, &mut landing)?
+            };
+            decided.drop.extend(expired);
             for (id, outcome) in &decided.drop {
                 conn.execute(
                     "UPDATE session_inbox SET state = 'failed', outcome = ?3, settled_at = ?4 \
@@ -800,6 +968,11 @@ impl VaporStore {
             }
             let meta = crate::shepherd::get_inbox_meta(conn, &claim.id)?.unwrap_or_default();
             Ok(Some(InboxMessage {
+                expires_at_secs: InboxMessage::live_deadline(
+                    &claim.id,
+                    meta.delivery_mode,
+                    meta.created,
+                ),
                 id: claim.id,
                 text: claim.text,
                 selection_binding: None,
@@ -879,8 +1052,8 @@ impl VaporStore {
         session_record: Option<&str>,
         now: u64,
     ) -> Result<usize, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.conn.with_tx(|conn| {
             let has_requeue = !conn
                 .query_cached(
                     "SELECT 1 FROM pragma_table_info('session_inbox') WHERE name = 'requeue'",
@@ -908,7 +1081,20 @@ impl VaporStore {
                 &[wrapper_session.into(), opt_text(session_record)],
             )?;
             Ok(cancelled + retired)
-        })
+        })?;
+        // The same lock covers the join and the successful reset. Match
+        // either identity, as for registrations already stored above.
+        guard.landing_lookups.retain(|entry| {
+            entry.upgrade().is_some_and(|reader| {
+                let retire = reader.wrapper.as_deref() == Some(wrapper_session)
+                    || Some(reader.record.as_str()) == session_record;
+                if retire {
+                    reader.retired.store(true, Ordering::Release);
+                }
+                !retire
+            })
+        });
+        Ok(changed)
     }
 
     /// Records that a wrapper session asks for its messages, and forgets those
@@ -1167,6 +1353,60 @@ mod tests {
             .collect();
         assert_eq!(left.len(), 2);
         assert!(left.contains(&"a".to_owned()) && left.contains(&"d".to_owned()));
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn late_session_messages_stay_in_history_without_blocking_the_next_claim() {
+        use MessageDeliveryMode::{BtwSideChat, MainTurn, UrgentInterrupt};
+        for (id, mode) in [("msg/q", BtwSideChat), ("reply/q/1", UrgentInterrupt)] {
+            let store = VaporStore::open_in_memory(HOST).unwrap();
+            let add = |key, delivery_mode, at| {
+                let meta = InboxMessageMeta {
+                    delivery_mode,
+                    ..Default::default()
+                };
+                store
+                    .inbox_put_with_meta(&put(key, "Status?"), Some(&meta), at)
+                    .unwrap();
+            };
+            add(id, mode, 100);
+            add("msg/main", MainTurn, 100);
+            add("landing/review", BtwSideChat, 100);
+            let now = 100 + INBOX_CLAIM_SECS;
+            for expected in ["msg/main", "landing/review"] {
+                let (key, _) = store.inbox_claim("wrapper-1", now).unwrap().unwrap();
+                assert_eq!(key, expected);
+                assert!(store.inbox_settle("wrapper-1", &key, "sent", now).unwrap());
+            }
+            let rows = store.inbox("record-1").unwrap();
+            assert_eq!((&*rows[0].text, &*rows[0].state), ("Status?", "failed"));
+            assert_eq!(rows[0].outcome.as_deref(), Some("expired"));
+            assert_eq!(rows[0].claimed_at, None);
+        }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn a_lost_claim_cannot_extend_an_urgent_messages_lifetime() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let meta = InboxMessageMeta {
+            delivery_mode: MessageDeliveryMode::UrgentInterrupt,
+            ..Default::default()
+        };
+        store
+            .inbox_put_with_meta(&put("msg/q", "Status?"), Some(&meta), 100)
+            .unwrap();
+        assert!(store.inbox_claim("wrapper-1", 101).unwrap().is_some());
+        assert_eq!(
+            store
+                .inbox_claim("wrapper-1", 101 + INBOX_CLAIM_SECS)
+                .unwrap(),
+            None
+        );
+        let rows = store.inbox("record-1").unwrap();
+        assert_eq!(rows[0].claimed_at, Some(101));
+        assert_eq!(rows[0].outcome.as_deref(), Some("expired"));
     }
 
     // spec[verify session.commands.durable+2]
@@ -1690,6 +1930,104 @@ mod tests {
             }
             other => panic!("unexpected join outcome: {other:?}"),
         }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn a_landing_notice_must_match_its_recipient() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        store
+            .landing_register(&new("l-1", 81, "record-1"), 100)
+            .unwrap();
+        let other = NewLanding {
+            session: Some(("record-2", Some("wrapper-2"))),
+            ..new("l-1", 81, "record-2")
+        };
+        store.landing_register(&other, 101).unwrap();
+        let recipient = store.landing_recipient("record-2", Some("wrapper-2"));
+        let notice = LandingNotice {
+            id: "l-1",
+            readers: &[recipient],
+        };
+        let queued = store
+            .inbox_put_checked(
+                &put("landing/l-1/failed/abc", "Check failed."),
+                None,
+                Some(notice),
+                102,
+            )
+            .unwrap();
+        assert_eq!(queued, Queued::NoSession);
+        assert!(store.inbox("record-1").unwrap().is_empty());
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn a_detached_fallback_cannot_enter_a_new_conversation_with_the_same_record() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let landing = new("l-1", 81, "record-1");
+        store.landing_register(&landing, 100).unwrap();
+        let held = store.landing_recipient("record-1", Some("wrapper-1"));
+        let same = store.landing_recipient("record-1", Some("wrapper-1"));
+        assert!(Arc::ptr_eq(&held, &same));
+
+        // The waiter expired before the reset, but the insert comes afterward.
+        store.inbox_reset("wrapper-1", None, 101).unwrap();
+        store.landing_register(&landing, 102).unwrap();
+        let fresh = store.landing_recipient("record-1", Some("wrapper-1"));
+        let queue = |reader: &Arc<LandingRecipient>| {
+            let notice = LandingNotice {
+                id: "l-1",
+                readers: std::slice::from_ref(reader),
+            };
+            store
+                .inbox_put_checked(
+                    &put("landing/l-1/failed/abc", "Check failed."),
+                    None,
+                    Some(notice),
+                    103,
+                )
+                .unwrap()
+        };
+        assert_eq!(queue(&held), Queued::NoSession);
+        assert!(store.inbox("record-1").unwrap().is_empty());
+        assert_eq!(queue(&fresh), Queued::Queued);
+        assert_eq!(queue(&fresh), Queued::AlreadyQueued);
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn a_late_forge_reply_cannot_overwrite_a_new_readers_registration() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let stale = store.landing_recipient("record-1", Some("wrapper-1"));
+        let other = store.landing_recipient("record-2", Some("wrapper-2"));
+        store
+            .inbox_reset("reattached", Some("record-1"), 110)
+            .unwrap();
+        let current = NewLanding {
+            session: Some(("record-1", Some("reattached"))),
+            ..new("current", 84, "record-1")
+        };
+        let (row, _) = store.landing_register(&current, 111).unwrap();
+        let late = new("old", 84, "record-1");
+        let LandingJoin::Joined(after, false) = store
+            .landing_join_after_lookup(&late, false, 112, Some(stale))
+            .unwrap()
+        else {
+            panic!("the watch should continue")
+        };
+        assert_eq!(after.sessions, row.sessions);
+        let unrelated = NewLanding {
+            session: Some(("record-2", Some("wrapper-2"))),
+            ..new("other", 85, "record-2")
+        };
+        let LandingJoin::Joined(row, true) = store
+            .landing_join_after_lookup(&unrelated, false, 113, Some(other))
+            .unwrap()
+        else {
+            panic!("the second watch should start")
+        };
+        assert!(!row.sessions[0].muted);
     }
 
     #[test]

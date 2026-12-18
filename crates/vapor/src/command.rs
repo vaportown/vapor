@@ -62,6 +62,7 @@ enum Command {
     Trigger(Vec<String>),
     Backup(Vec<String>),
     Files(Vec<String>),
+    Directory,
     Notification(Vec<String>),
     Connection(Vec<String>),
     Ask(Vec<String>),
@@ -408,8 +409,12 @@ where
     I: Iterator<Item = String>,
 {
     let mut override_graphics: Option<bool> = None;
-    for flag in iter {
+    let mut iter = iter.peekable();
+    while let Some(flag) = iter.next() {
         match flag.as_str() {
+            "--directory" if override_graphics.is_none() && iter.peek().is_none() => {
+                return Ok(Command::Directory);
+            }
             "--no-graphics" => override_graphics = Some(false),
             "--graphics" => override_graphics = Some(true),
             "-h" | "--help" => return Ok(Command::Help),
@@ -1304,6 +1309,7 @@ vapor {VERSION} · subscription router and in-place PTY swap wrapper
 USAGE:
   vapor                                   Launch the interactive TUI
   vapor tui [--no-graphics | --graphics]  Launch the interactive TUI with a graphics override
+  vapor tui --directory                  Preview this folder and its children for one visit
       In the prompt, F2 dictates through Vapor for Mac: press it to listen and again to pause,
       and the words go in at each pause. Type /voice hold to talk while holding Space, or
       /voice tap to start and pause with Space on an empty prompt. Speech becomes text on
@@ -1597,6 +1603,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Backup(args) => crate::backup_cli::run(&args),
         Command::Files(args) => crate::file_cli::run(&args).await,
+        Command::Directory => crate::file_cli::directory::terminal().await,
         Command::Trigger(args) => crate::trigger_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
         Command::Connection(args) => crate::connection_cli::run(&args).await,
@@ -1789,6 +1796,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         Some(TuiAction::OpenPanelDocs) => {
                             let url="https://github.com/vaportown/vapor-spec/blob/main/FIELD.md#apps-in-the-shared-panel";
                             reads.borrow_mut().open_link(state, &handle, RexLink::AppDocs(url));
+                        }
+                        Some(TuiAction::MissionEdit(request)) => {
+                            inputs.borrow_mut().edit(request,&client,&handle);
                         }
                         Some(TuiAction::MissionChat(question)) => {
                             inputs.borrow_mut().chat(question,&client,&handle);
@@ -2865,7 +2875,7 @@ async fn run_provider(
             config.session_id.0.clone(),
             attach_task_id.clone(),
             limits,
-            inbox_recipient.wake.clone(),
+            Arc::clone(&inbox_recipient),
             config.wants_approval_hook(),
             confirm,
         )
@@ -2888,27 +2898,29 @@ async fn run_provider(
         let recipient = Arc::clone(&inbox_recipient);
         let record = task_id.map(str::to_owned);
         let instance = approval_control.instance().map(str::to_owned);
-        let fetch = move |signalled| {
+        let fetch = move |poll| {
             let (client, session) = (client.clone(), session.clone());
             let state =
                 vapor_proto::SessionDeliveryState::from_u8(poll_readiness.load(Ordering::Relaxed));
             let btw = poll_btw.load(Ordering::Relaxed);
             let idle_now = poll_idle.load(Ordering::Relaxed);
             let receiver = Arc::clone(&recipient);
+            // Stamp the entire poll, including the recipient snapshot.
+            // A reset racing this poll cannot relabel an old claim.
+            let claim_epoch = receiver.current_reset_epoch();
             let seen = receiver.snapshot();
             let input = Arc::clone(&input);
             let instance = instance.clone();
             let record = record.clone();
             async move {
                 if let Some(epoch) = receiver.pending_reset() {
-                    client.reset_session_inbox(&session).await?;
-                    receiver.complete_reset(epoch);
+                    let outcome = client.reset_session_inbox(&session).await?;
+                    receiver.complete_reset(epoch, outcome);
                     return Ok(None);
                 }
-                if !idle_now {
+                if !idle_now || receiver.current_reset_epoch() != claim_epoch {
                     return Ok(None);
                 }
-                let claim_epoch = receiver.current_reset_epoch();
                 let finish_claim = async |m: vapor_proto::InboxMessage| {
                     if receiver.current_reset_epoch() != claim_epoch {
                         let is_person = m.id.starts_with(vapor_proto::session_input::INBOX_REF);
@@ -2959,11 +2971,13 @@ async fn run_provider(
                         return Ok(None);
                     }
                 }
-                if signalled || state == vapor_proto::SessionDeliveryState::HumanActive {
+                if poll == InboxPoll::BackoffHint
+                    || state == vapor_proto::SessionDeliveryState::HumanActive
+                {
                     return Ok(None);
                 }
-                let ordinary = client
-                    .session_inbox_with_readiness(&session, state, btw)
+                let ordinary = receiver
+                    .claim_notice(&client, &session, claim_epoch, state, btw)
                     .await?;
                 if let Some(mut m) = ordinary {
                     if m.id.starts_with(vapor_proto::selection_effects::INBOX_REF)
@@ -2974,7 +2988,8 @@ async fn run_provider(
                     m.selection_binding = None;
                     return finish_claim(m).await;
                 }
-                if state == vapor_proto::SessionDeliveryState::IdlePrompt
+                if poll == InboxPoll::Timer
+                    && state == vapor_proto::SessionDeliveryState::IdlePrompt
                     && let (Some(session_id), Some(binding)) = (record, seen.binding)
                 {
                     let p = vapor_proto::selection_effects::SelectionPresence {
@@ -3383,6 +3398,14 @@ impl InboxPayload for (u64, vapor_proto::InboxMessage) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InboxPoll {
+    Timer,
+    Hint,
+    /// Person input can wake its own channel while the ordinary inbox backs off.
+    BackoffHint,
+}
+
 /// Hands the messages `fetch` gets from the daemon to the session's runner, asking only
 /// while `idle` is set. Failures are silent: the session runs the same without an inbox.
 ///
@@ -3397,7 +3420,7 @@ async fn poll_inbox<F, Fut>(
     stop: tokio::sync::oneshot::Receiver<()>,
     lost: impl Fn(String),
 ) where
-    F: FnMut(bool) -> Fut,
+    F: FnMut(InboxPoll) -> Fut,
     Fut: Future<Output = Result<Option<vapor_proto::InboxMessage>, String>>,
 {
     poll_inbox_with_reset(fetch, idle, || false, wake, messages, stop, lost).await;
@@ -3416,7 +3439,7 @@ async fn poll_inbox_with_reset<M, F, Fut>(
     lost: impl Fn(String),
 ) where
     M: InboxPayload,
-    F: FnMut(bool) -> Fut,
+    F: FnMut(InboxPoll) -> Fut,
     Fut: Future<Output = Result<Option<M>, String>>,
 {
     use tokio::time::{Duration, Instant, sleep_until};
@@ -3438,7 +3461,14 @@ async fn poll_inbox_with_reset<M, F, Fut>(
             } => true,
         };
         if idle.load(Ordering::Relaxed) || pending_reset() {
-            let result = fetch(signalled).await;
+            let poll = if !signalled {
+                InboxPoll::Timer
+            } else if failures > 0 {
+                InboxPoll::BackoffHint
+            } else {
+                InboxPoll::Hint
+            };
+            let result = fetch(poll).await;
             earliest = Instant::now() + Duration::from_millis(250);
             if !signalled {
                 failures = if result.is_err() {
@@ -3922,6 +3952,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn inbox_hints_wake_an_ordinary_poll_without_bypassing_backoff() {
+        use std::time::Duration;
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let (tx, _rx) = std::sync::mpsc::channel::<vapor_proto::InboxMessage>();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let poller = tokio::spawn(poll_inbox(
+            move |poll| {
+                requests.send(poll).unwrap();
+                async { Err("offline".to_owned()) }
+            },
+            Arc::new(AtomicBool::new(true)),
+            wake.clone(),
+            tx,
+            stopped,
+            |_| unreachable!(),
+        ));
+        wake.notify_one();
+        assert!(matches!(received.recv().await, Some(InboxPoll::Hint)));
+        assert!(matches!(received.recv().await, Some(InboxPoll::Timer)));
+        wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(matches!(received.try_recv(), Ok(InboxPoll::BackoffHint)));
+        drop(stop);
+        poller.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_inbox_is_asked_only_while_the_session_is_idle() {
         use std::sync::atomic::AtomicU32;
         use std::time::Duration;
@@ -4024,7 +4082,7 @@ mod tests {
             async move {
                 if let Some(epoch) = watch.pending_reset() {
                     resets.fetch_add(1, Ordering::Relaxed);
-                    watch.complete_reset(epoch);
+                    watch.complete_reset(epoch, crate::client::InboxReset::Cleared);
                 }
                 Ok(None)
             }
@@ -4154,6 +4212,17 @@ mod tests {
 
     #[test]
     fn parses_tui_commands() {
+        assert_eq!(
+            parse_args(vec_s(&["tui", "--directory"])).unwrap(),
+            Command::Directory
+        );
+        for args in [
+            ["tui", "--directory", ".."],
+            ["tui", "--directory", "--no-graphics"],
+            ["tui", "--graphics", "--directory"],
+        ] {
+            assert!(parse_args(vec_s(&args)).is_err());
+        }
         assert_eq!(
             parse_args(vec_s(&[])).unwrap(),
             Command::Tui {

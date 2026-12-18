@@ -191,7 +191,9 @@ struct StoreInner {
     forum_events: Option<String>,
     mission_shadow_host: Option<String>,
     mission_effects_enabled: bool,
+    mission_limit_edits_enabled: bool,
     fuel_previews: fuel_field::Previews,
+    landing_lookups: Vec<std::sync::Weak<landings::LandingRecipient>>,
 }
 
 /// The refusal for a store pinned to another relay or account. A caller can
@@ -824,7 +826,9 @@ impl VaporStore {
                 forum_events: None,
                 mission_shadow_host: None,
                 mission_effects_enabled: false,
+                mission_limit_edits_enabled: false,
                 fuel_previews: Default::default(),
+                landing_lookups: Vec::new(),
             })),
         }
     }

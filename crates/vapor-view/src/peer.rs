@@ -15,6 +15,7 @@
 //! provider from their dev-dependencies.
 
 use crate::wire::{Sdp, fingerprint_digest};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -46,6 +47,43 @@ pub fn apple_crypto() -> Arc<CryptoProvider> {
 pub enum Role {
     Viewer,
     Host,
+}
+
+/// An H.264 access unit in one connection's short-lived receive window.
+///
+/// Equality includes the original offer and answer fingerprints. ICE restarts
+/// keep that scope. Discard outstanding IDs on replacement or a new view epoch.
+/// This is a correlation key, never evidence of identity, authority or delivery.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PictureId {
+    connection: [u8; 32],
+    timestamp: u32,
+}
+
+impl PictureId {
+    fn new(connection: [u8; 32], time: MediaTime) -> Self {
+        // The receiver may extend the RTP clock across a wrap. Only the low
+        // 32 bits travel in the packet, including zero at the wrap itself.
+        Self {
+            connection,
+            timestamp: time.numer() as u32,
+        }
+    }
+
+    /// The wire value for metadata already bound to this connection and view
+    /// epoch. It wraps every 2^32 ticks at 90 kHz. Match only by equality in
+    /// a bounded window and expire unmatched pictures and metadata promptly.
+    pub fn rtp_timestamp(self) -> u32 {
+        self.timestamp
+    }
+}
+
+impl fmt::Debug for PictureId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PictureId")
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Something the peer reports.
@@ -129,6 +167,8 @@ pub struct Peer {
     local: Vec<(LocalKind, SocketAddr, SocketAddr, Candidate)>,
     local_sdp: Option<Sdp>,
     started: Instant,
+    picture_scope: Option<[u8; 32]>,
+    next_picture_tick: u64,
 }
 
 impl fmt::Debug for Peer {
@@ -159,6 +199,8 @@ impl Peer {
             local: Vec::new(),
             local_sdp: None,
             started: now,
+            picture_scope: None,
+            next_picture_tick: 0,
         }
     }
 
@@ -243,7 +285,10 @@ impl Peer {
         if self.negotiated {
             change.ice_restart(true);
         } else {
-            change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            // MediaAdded announces the remote side's additions. The viewer
+            // creates this section locally and must remember its own mid.
+            self.video =
+                Some(change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
             change.add_channel(CHANNEL_LABEL.to_string());
         }
         let (offer, pending) = change.apply().ok_or(PeerError::State)?;
@@ -258,28 +303,50 @@ impl Peer {
         if self.role != Role::Host {
             return Err(PeerError::State);
         }
-        let offer = SdpOffer::from_sdp_string(&offer.0).map_err(|_| PeerError::Sdp)?;
+        let parsed = SdpOffer::from_sdp_string(&offer.0).map_err(|_| PeerError::Sdp)?;
         let answer = self
             .rtc
             .sdp_api()
-            .accept_offer(offer)
+            .accept_offer(parsed)
             .map_err(|_| PeerError::Sdp)?;
-        self.negotiated = true;
         let sdp = Sdp(answer.to_sdp_string());
         self.local_sdp = Some(sdp.clone());
+        self.accepted(offer);
         Ok(sdp)
     }
 
     /// The viewer takes the host's answer.
     pub fn accept_answer(&mut self, answer: &Sdp) -> Result<(), PeerError> {
         let pending = self.pending.take().ok_or(PeerError::State)?;
-        let answer = SdpAnswer::from_sdp_string(&answer.0).map_err(|_| PeerError::Sdp)?;
+        let parsed = SdpAnswer::from_sdp_string(&answer.0).map_err(|_| PeerError::Sdp)?;
         self.rtc
             .sdp_api()
-            .accept_answer(pending, answer)
+            .accept_answer(pending, parsed)
             .map_err(|_| PeerError::Sdp)?;
-        self.negotiated = true;
+        self.accepted(answer);
         Ok(())
+    }
+
+    fn accepted(&mut self, remote: &Sdp) {
+        if self.negotiated {
+            // Changing candidates keeps the original media and DTLS session.
+            return;
+        }
+        self.negotiated = true;
+        if let (Some(local), Ok(other)) = (self.fingerprint_digest(), fingerprint_digest(&remote.0))
+        {
+            let (offer, answer) = match self.role {
+                Role::Viewer => (local, other),
+                Role::Host => (other, local),
+            };
+            self.picture_scope = Some(
+                Sha256::new()
+                    .chain_update(offer)
+                    .chain_update(answer)
+                    .finalize()
+                    .into(),
+            );
+        }
     }
 
     /// [`fingerprint_digest`] of this peer's own session description.
@@ -318,19 +385,30 @@ impl Peer {
 
     /// The next output. Call until it returns [`PeerOutput::Timeout`] after every input.
     pub fn poll(&mut self) -> Result<PeerOutput, PeerError> {
+        self.poll_with_picture_id().map(|(output, _)| output)
+    }
+
+    /// Like [`Self::poll`], returning the matching ID alongside each [`PeerEvent::Frame`]
+    /// from the negotiated H.264 stream. Other outputs and unbound media carry
+    /// no ID. Never infer a missing ID from arrival time or the preceding frame.
+    pub fn poll_with_picture_id(&mut self) -> Result<(PeerOutput, Option<PictureId>), PeerError> {
         loop {
             let output = self.rtc.poll_output().map_err(|_| PeerError::Rtc)?;
             let event = match output {
-                Output::Timeout(at) => return Ok(PeerOutput::Timeout(at)),
+                Output::Timeout(at) => return Ok((PeerOutput::Timeout(at), None)),
                 Output::Transmit(t) => {
-                    return Ok(PeerOutput::Transmit {
-                        from: t.source,
-                        to: t.destination,
-                        bytes: t.contents.to_vec(),
-                    });
+                    return Ok((
+                        PeerOutput::Transmit {
+                            from: t.source,
+                            to: t.destination,
+                            bytes: t.contents.to_vec(),
+                        },
+                        None,
+                    ));
                 }
                 Output::Event(event) => event,
             };
+            let mut picture = None;
             let mapped = match event {
                 Event::Connected => Some(PeerEvent::Connected),
                 Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
@@ -347,10 +425,21 @@ impl Peer {
                 Event::ChannelData(data) if Some(data.id) == self.channel => {
                     Some(PeerEvent::Data(data.data.to_vec()))
                 }
-                Event::MediaData(data) => Some(PeerEvent::Frame {
-                    bytes: data.data.to_vec(),
-                    network_time: data.network_time,
-                }),
+                Event::MediaData(data) => {
+                    if self.role == Role::Viewer
+                        && self.video == Some(data.mid)
+                        && data.params.spec().codec == Codec::H264
+                        && data.time.denom() == 90_000
+                    {
+                        picture = self
+                            .picture_scope
+                            .map(|scope| PictureId::new(scope, data.time));
+                    }
+                    Some(PeerEvent::Frame {
+                        bytes: data.data.to_vec(),
+                        network_time: data.network_time,
+                    })
+                }
                 Event::PeerStats(stats) => Some(PeerEvent::Stats {
                     loss_permille: stats
                         .ingress_loss_fraction
@@ -363,18 +452,42 @@ impl Peer {
                 _ => None,
             };
             if let Some(event) = mapped {
-                return Ok(PeerOutput::Event(event));
+                return Ok((PeerOutput::Event(event), picture));
             }
         }
     }
 
     /// The host sends one H.264 access unit in Annex B form.
     pub fn send_frame(&mut self, now: Instant, access_unit: &[u8]) -> Result<(), PeerError> {
+        self.write_frame(now, access_unit).map(|_| ())
+    }
+
+    /// Submit one Annex B access unit and return its [`PictureId`]. A successful
+    /// write can still be dropped in transit. Drain [`Self::poll_with_picture_id`]
+    /// or [`Self::poll`] as usual after each write.
+    pub fn send_frame_with_id(
+        &mut self,
+        now: Instant,
+        access_unit: &[u8],
+    ) -> Result<PictureId, PeerError> {
+        let scope = self.picture_scope.ok_or(PeerError::State)?;
+        self.write_frame(now, access_unit)
+            .map(|time| PictureId::new(scope, time))
+    }
+
+    fn write_frame(&mut self, now: Instant, access_unit: &[u8]) -> Result<MediaTime, PeerError> {
+        if self.role != Role::Host {
+            return Err(PeerError::State);
+        }
         let mid = self.video.ok_or(PeerError::State)?;
         let elapsed = now.saturating_duration_since(self.started);
-        let rtp_time = MediaTime::from_90khz(
-            u64::try_from(elapsed.as_micros() * 90 / 1000).unwrap_or(u64::MAX),
-        );
+        let ticks = u64::try_from(elapsed.as_nanos() * 90_000 / 1_000_000_000)
+            .map_err(|_| PeerError::State)?;
+        // Different pictures, even with identical bytes and capture instants,
+        // need distinct ticks. Keep the full clock until RTP packetization.
+        let ticks = ticks.max(self.next_picture_tick);
+        let next = ticks.checked_add(1).ok_or(PeerError::State)?;
+        let rtp_time = MediaTime::from_90khz(ticks);
         let writer = self.rtc.writer(mid).ok_or(PeerError::State)?;
         let pt = writer
             .payload_params()
@@ -383,7 +496,9 @@ impl Peer {
             .ok_or(PeerError::State)?;
         writer
             .write(pt, now, rtp_time, access_unit.to_vec())
-            .map_err(|_| PeerError::Rtc)
+            .map_err(|_| PeerError::Rtc)?;
+        self.next_picture_tick = next;
+        Ok(rtp_time)
     }
 
     /// Send one message on the data channel. Returns false when it is not open.

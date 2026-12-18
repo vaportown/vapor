@@ -71,10 +71,7 @@ if [[ "$RUN_DEV" -eq 1 ]]; then
   bash "$ROOT_DIR/scripts/long-tests.sh"
 fi
 
-if [[ "$RUN_RELEASE" -eq 1 ]]; then
-  PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test perf_budgets -- --nocapture)"
-  printf '%s\n' "$PERF_OUT"
-
+qualify_release() {
   # The mission actor kernel's wide simulation: thousands of seeds, a crash at every
   # boundary of whole runs, every rule turned off, and the trace validator. The timed
   # run holds only its small fixed seeds; CI runs this in parallel in wide-dst.
@@ -138,12 +135,14 @@ PY
   SIZES="$(python3 "$ROOT_DIR/scripts/runtime-sizes.py" "$ROOT_DIR/target/release" "$release")"
   printf '%s\n' "$SIZES"
   PERF_OUT="$(printf '%s\n%s\n' "$PERF_OUT" "$SIZES")"
-fi
+}
 
-python3 - "$ROOT_DIR/budgets.json" "$MODE" "${ELAPSED_MS:-0}" "$PERF_OUT" <<'PY'
+check_budgets() {
+  python3 - "$ROOT_DIR/budgets.json" "$MODE" "${ELAPSED_MS:-0}" "$PERF_OUT" "$1" <<'PY'
 import json, os, re, sys
 
 cfg_path, mode, elapsed_ms, perf_out = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+timings_only = sys.argv[5] == "timings"
 cfg = json.load(open(cfg_path))
 budgets = cfg["budgets"]
 ratchet_ratio = cfg.get("ratchetHeadroomRatio", 0.2)
@@ -171,6 +170,9 @@ for key, spec in budgets.items():
     if mode == "--dev" and key != "workspace_test_ms":
         continue
     if mode in ("--release", "--release-budgets") and key == "workspace_test_ms":
+        continue
+    # Only the packaged sizes depend on the release build.
+    if timings_only and spec["unit"] == "MiB":
         continue
     if key not in measured:
         failures.append(f"missing metric {key}")
@@ -202,6 +204,10 @@ for key, spec in budgets.items():
 
     rows.append(f"| `{key}` | **{actual} {unit}** | {limit_str} | {goal_str} | {status} |")
 
+# Report the complete table once. On a timing failure, show it immediately.
+if timings_only and not failures:
+    sys.exit(0)
+
 lines = [
     "### Performance & Build Budgets (`vapor`)",
     "",
@@ -226,3 +232,18 @@ if failures:
     print("BUDGET CHECK FAILED:", "; ".join(failures), file=sys.stderr)
     sys.exit(1)
 PY
+}
+
+if [[ "$RUN_RELEASE" -eq 1 ]]; then
+  # As in the workspace test above, finish writing build artifacts before
+  # measuring durable commits. Execute the timing suite exactly once.
+  perf=(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test perf_budgets)
+  "${perf[@]}" --no-run
+  sync
+  PERF_OUT="$("${perf[@]}" -- --nocapture)"
+  printf '%s\n' "$PERF_OUT"
+  check_budgets timings
+  qualify_release
+fi
+
+check_budgets all

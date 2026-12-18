@@ -579,7 +579,7 @@ When telemetry is on, `vapord` requests `https://vapor.town/t/config` by default
 ## Limits
 
 - **Provider limits apply.** Each client uses its own sign-in. Two profiles with the same subscription share its quota.
-- **A replacement is a new process.** Vapor can switch Claude Code, Codex, and Antigravity sessions at a limit. For Antigravity, the “Individual quota reached” notice, reset time, and error ID must appear above an empty editor. A quota error in the Antigravity log alone cannot start a switch.
+- **A replacement is a new process.** Vapor can switch Claude Code, Codex, and Antigravity sessions at a limit. In Antigravity, Vapor looks for “Individual quota reached” or the Google AI Pro quota limit notice, a reset time, and an error ID above an empty editor. A quota error in the Antigravity log alone cannot start a switch.
 - **Rex is optional for direct launches.** Use `vapor claude`, `vapor codex`, or `vapor agy` in a terminal or over SSH. Mission passes, `vapor dispatch`, and the Mac app launcher require [Rex](https://www.superlogical.com/rex/docs/installation).
 
 ## Vapor suite
@@ -683,7 +683,7 @@ Use `vapor prs track <url>` when you care about the result after the session end
 
 ### How does `vapor msg --mode btw` avoid interrupting a running agent?
 
-If the recipient supports side conversations, Vapor sends the question with `/btw`. Otherwise the message waits for a free prompt and arrives as a regular turn. Even urgent messages wait while the person types or reviews an approval. [See the delivery rules](docs/session-messaging-and-pr-shepherd.md).
+If the recipient supports side conversations, Vapor sends the question with `/btw`. Otherwise the message waits for a free prompt and arrives as a regular turn. Side questions and urgent messages expire after two minutes. Use `--mode main` for work that can wait longer. Every mode waits while the person types or reviews an approval. [See the delivery rules](docs/session-messaging-and-pr-shepherd.md).
 
 ### How does Vapor pool Claude Code, Codex, and Antigravity subscriptions?
 

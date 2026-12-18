@@ -81,6 +81,7 @@ pub enum TuiAction {
     ReadOriginal(std::sync::Arc<vapor_proto::chapters::TurnQuery>),
     OpenPanelDocs,
     MissionChat(std::sync::Arc<mission_chat::Question>),
+    MissionEdit(std::sync::Arc<vapor_proto::missions::edit::Request>),
     ReadAttachment {
         request: std::sync::Arc<vapor_proto::chapters::AttachmentQuery>,
         save: bool,
@@ -1737,7 +1738,9 @@ impl TuiState {
             && (modifiers.is_empty()
                 || (matches!(key, KeyCode::Char('+' | '<' | '>'))
                     && modifiers == KeyModifiers::SHIFT))
-            && (self.panel_focused() || matches!(key, KeyCode::Char('+' | 'v')))
+            && (self.panel_focused()
+                || matches!(key, KeyCode::Char('+' | 'v'))
+                || (key == KeyCode::Char('b') && self.temporary_reader()))
         {
             if self.panel_focused() && key == KeyCode::Char('q') {
                 self.should_quit = true;

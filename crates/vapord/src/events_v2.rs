@@ -984,6 +984,12 @@ async fn meta(
         });
     }
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        if vapor_os::import_file::directory::SUPPORTED {
+            meta.features.push(vapor_events::Feature {
+                name: vapor_files::preview::DIRECTORY_FEATURE.into(),
+                levels: Vec::new(),
+            });
+        }
         meta.features.push(vapor_events::Feature {
             name: vapor_store::notifications::paired::wire::DECISIONS_FEATURE.into(),
             levels: Vec::new(),
@@ -1072,10 +1078,16 @@ async fn meta(
         });
     }
     let local = state.clone();
-    let (shadow, effects) = crate::blocking::run(move || {
+    let (shadow, effects, limits) = crate::blocking::run(move || {
         local
             .vapor_store()
-            .map(|db| (db.mission_shadow_enabled(), db.mission_effects_enabled()))
+            .map(|db| {
+                (
+                    db.mission_shadow_enabled(),
+                    db.mission_effects_enabled(),
+                    db.mission_limit_edits_enabled(),
+                )
+            })
             .unwrap_or_default()
     })
     .await
@@ -1085,6 +1097,12 @@ async fn meta(
             name: vapor_proto::missions::local::FEATURE.into(),
             levels: Vec::new(),
         });
+        if limits {
+            meta.features.push(vapor_events::Feature {
+                name: vapor_store::mission_effects::limits::FEATURE.into(),
+                levels: Vec::new(),
+            });
+        }
     }
     if shadow {
         meta.features.push(vapor_events::Feature {
@@ -1354,6 +1372,11 @@ pub(crate) mod tests {
             HostRule::Relay,
         ] {
             let Json(reply) = meta(State(state.clone()), axum::Extension(rule), false).await;
+            assert_eq!(
+                reply.has_feature(vapor_files::preview::DIRECTORY_FEATURE),
+                vapor_os::import_file::directory::SUPPORTED
+                    && matches!(rule, HostRule::Socket | HostRule::Loopback(_))
+            );
             assert_eq!(
                 reply
                     .features

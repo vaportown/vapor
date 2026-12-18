@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Mission controls for people and scripts. The selected host owns each write.
+pub(crate) mod edit;
 use crate::VaporClient;
 use serde::de::DeserializeOwned;
 use std::io::{self, Read};
@@ -24,6 +25,7 @@ const HELP: &str = "Give a project continuing attention.
   vapor mission passes <id> [--after RUN_ID]
   vapor mission ask-question --text QUESTION
   vapor mission edit <id> --brief-stdin
+  vapor mission edit --json-stdin | --capabilities
   vapor mission migrate --plan --implicit
   vapor mission wake|pause|resume|end <id>
   vapor mission signal <id> <event-key> <event-id>
@@ -39,6 +41,7 @@ const HELP: &str = "Give a project continuing attention.
   vapor mission keep --json-stdin
   vapor mission kept [--after <mission-id>]
   vapor mission prompt <mission-id> --json-stdin
+  vapor mission limits <mission-id> --json-stdin
   vapor mission start --json-stdin
   vapor mission command <mission-id> --json-stdin
   vapor mission request <mission-id|root> <request-id>
@@ -55,6 +58,17 @@ session_id. Only the person outside a session can keep it. Save the returned
 Mission ID. Use kept to find its current revision. Send prompt with host_id,
 request_id, expected_revision and prompt to start a new child. Repeat the
 same input to recover a lost reply. Check request for the launch result.
+
+On a host offering local-mission-limit-preview-v1, use limits with action
+preview, host_id, expected_revision and a lower starts_per_hour. Check the
+limit and project. Use accept, discard or status with the same host_id
+and proposal_id. A confirmed lower ceiling cannot be raised here.
+
+To review an edit on your own host, use edit --json-stdin with host, id,
+revision, a random 32-character lowercase hex request_id, action preview,
+and prompt. Opus can use up to 3 fuel. Read all proposed changes and the
+next run first. Only after confirmation, send action apply with the same
+identifiers and proposal_id. The preview expires in ten minutes.
 
 Set VAPOR_HOST_ID when selecting a paired host. The command form accepts a
 MissionCommand with a request ID and expected revision for repeatable writes.";
@@ -283,6 +297,12 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         println!("{HELP}");
         return Ok(0);
     }
+    if cmd == "edit"
+        && args.len() == 2
+        && matches!(args[1].as_str(), "--json-stdin" | "--capabilities")
+    {
+        return edit::cli(&args[1]).await;
+    }
     if cmd == "chat" {
         return chat_cli(&args[1..]).await;
     }
@@ -313,7 +333,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         .transpose()?;
     let tail = args.get(1..).unwrap_or_default();
     use crate::client::encode_path_segment;
-    if matches!(cmd, "keep" | "kept" | "prompt") {
+    if matches!(cmd, "keep" | "kept" | "prompt" | "limits") {
         crate::client::require_person_context("Local Missions")?;
         if !std::env::var(crate::client::AUTH_TOKEN_ENV).is_ok_and(|token| !token.trim().is_empty())
         {
@@ -333,6 +353,10 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             Some(format!("/v2/missions/{}/prompt", encode_path_segment(id)))
         }
         ("prompt", _) => return Err("usage: vapor mission prompt <mission-id> --json-stdin".into()),
+        ("limits", [id, flag]) if flag == "--json-stdin" => {
+            Some(format!("/v2/missions/{}/limits", encode_path_segment(id)))
+        }
+        ("limits", _) => return Err("usage: vapor mission limits <mission-id> --json-stdin".into()),
         ("start", [flag]) if flag == "--json-stdin" => Some("/v2/missions".to_owned()),
         ("command", [id, flag]) if flag == "--json-stdin" => {
             Some(format!("/v2/missions/{}/commands", encode_path_segment(id)))

@@ -1,6 +1,22 @@
 {
   "version": 1,
   "journeys": {
+    "browse-directory": {
+      "title":"Browse one selected folder without adding it to Vapor",
+      "start":"Run vapor tui --directory from a synthetic folder. The local host confirms the person and the folder for one visit.",
+      "steps":[
+        {"action":"Read the top level at 30 columns.","expect":"Drafts and a PNG are available. The selection is read only.","image":"directory-root.svg"},
+        {"action":"Open Drafts with Enter and widen the window.","expect":"The folder contains a Markdown file. Escape leads back.","image":"directory-drafts.svg"},
+        {"action":"Open the file and narrow the window.","expect":"The preview shows the note with no edit or copy controls.","image":"directory-preview.svg"},
+        {"action":"Return to Drafts, return to the selected folder and press Down.","expect":"The host confirms both levels. The PNG is selected.","image":"directory-return.svg"},
+        {"action":"Click the PNG in a terminal without graphics support.","expect":"A cell image appears above the Back action.","image":"directory-image.svg"},
+        {"action":"Move focus away from the window.","expect":"The preview and its name disappear.","image":"directory-hidden.svg"},
+        {"action":"Return after the host withdraws access.","expect":"The visit ends. The terminal tells you how to select the folder again.","image":"directory-ended.svg"},
+        {"action":"Open a new visit and page through sixteen items.","expect":"The next page shows later items. The previous page is available.","image":"directory-page.svg"}
+      ],
+      "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/tests/documents/directory.rs","crates/vapor-tui/src/directory.rs","crates/vapor-tui/src/directory/viewer.rs","crates/vapor/src/file_cli/directory.rs","crates/vapor/src/file_cli/directory/visit.rs","crates/vapor/src/file_cli/directory/wire.rs","crates/vapord/src/files.rs","crates/vapor-os/src/import_file/directory.rs"]
+    },
     "keep-terminal-mission": {
       "title": "Keep a session and send new work to its Mission",
       "start": "Open a synthetic live session on the local host. The host offers kept Missions to the person.",
@@ -63,12 +79,16 @@
         {"action":"Save the design and press s.","expect":"The preview shows the layout and reuse terms. The item stays private.","image":"apps-share.svg"},
         {"action":"Save a new file and open it on the second device.","expect":"The recipient reviews the app before adding it.","image":"apps-review.svg"},
         {"action":"Add the app on the second device.","expect":"The app opens empty with the same name and an option to add an item.","image":"apps-received.svg"},
-        {"action":"On the first device, focus the pinned reading tab and press Enter.","expect":"The correct local installation opens with its own private item.","image":"apps-pinned.svg"},
+        {"action":"On the first device, open a session and press + then End.","expect":"Custom apps appears alongside the built-in apps and guide.","image":"apps-choose.svg"},
+        {"action":"Press Enter to see installed apps.","expect":"Books appears by name without exposing any items.","image":"apps-installed.svg"},
+        {"action":"Add Sketches to this library from another visit, then press Enter on Books.","expect":"The panel asks to reload. No app is pinned from the expired list.","image":"apps-changed.svg"},
+        {"action":"Press r and move down to Books.","expect":"Both apps are shown. An early Enter before the new row is visible has no effect.","image":"apps-reloaded.svg"},
+        {"action":"Press Enter to pin Books, then Enter to open the saved tab.","expect":"Only the installation reference and a generic title reach shared tabs. The local app opens with its own private item.","image":"apps-pinned.svg"},
         {"action":"Add the field notes for survey 19. At 30 columns and five rows, press d.","expect":"The removal question starts with the item title and offers a way to scroll.","image":"apps-remove.svg"},
         {"action":"Press Enter, then End. Read the question, press Esc, and reopen the item.","expect":"Enter leaves the question open. End reveals the survey number and the rest of the question. The item is still available after Esc.","image":"apps-remove-end.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/local_apps.rs","crates/vapor-tui/src/local_apps/view.rs","crates/vapor-tui/src/local_apps/form.rs","crates/vapor-tui/src/local_apps/files.rs","crates/vapor-tui/src/local_apps/worker.rs","crates/vapor-tui/tests/session_journey.rs"]
+      "sources":["crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/panel/picker.rs","crates/vapor-tui/src/local_apps.rs","crates/vapor-tui/src/local_apps/view.rs","crates/vapor-tui/src/local_apps/form.rs","crates/vapor-tui/src/local_apps/files.rs","crates/vapor-tui/src/local_apps/worker.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
     "keep-session": {
       "title": "Keep a running session and start more work in its Mission",
@@ -81,6 +101,18 @@
       ],
       "run":["python3","scripts/test-mission-lifecycle.py","--case","keep","target/debug"],
       "sources":["scripts/test-mission-keep.py","scripts/test-mission-lifecycle.py","crates/vapor/src/mission.rs","crates/vapord/src/mission_commands/kept.rs","crates/vapor-store/src/mission_effects/admission/keep.rs"]
+    },
+    "mission-limits": {
+      "title": "Review a lower hourly limit for a kept Mission",
+      "start": "A disposable local host runs a scripted session with the limit preview enabled.",
+      "steps": [
+        {"action":"Keep the session and preview a lower limit as the person on the host.","expect":"The preview shows the selected project and the hourly limit. The running session keeps its history."},
+        {"action":"Queue another session and try the earlier preview. Discard a fresh proposal.","expect":"The host rejects the stale approval and the discarded proposal. The second session waits for capacity."},
+        {"action":"Review and accept one start per hour. Repeat the acceptance and release the first session.","expect":"One control step records the change. One queued child starts."},
+        {"action":"Restart the host and check the receipt. Restart with editing disabled and request another child.","expect":"The receipt survives the first restart. The hourly limit blocks another start after the second restart."}
+      ],
+      "run":["python3","scripts/test-mission-lifecycle.py","--case","limits","target/debug"],
+      "sources":["scripts/test-mission-limits.py","scripts/test-mission-keep.py","scripts/test-mission-lifecycle.py","crates/vapor/src/mission.rs","crates/vapord/src/mission_commands/kept.rs","crates/vapor-store/src/mission_effects/limits.rs","crates/vapor-store/src/mission_effects/limits/control.rs","crates/vapor-store/src/mission_effects/executor/session.rs"]
     },
     "nearby-file-source": {
       "title": "Read a session file for a nearby preview",
@@ -97,10 +129,12 @@
       "start": "A private temporary daemon owns a synthetic project, fixture provider, and real fuel ledger.",
       "steps": [
         {"action":"Give the project an ongoing brief, start a pass, and checkpoint its progress.","expect":"The host records one linked session and its reserved fuel."},
-        {"action":"Answer the pass's Forum question, then resume when the host has fuel.","expect":"The next pass receives the answer and its own session identity."}
+        {"action":"Answer the pass's Forum question, then resume when the host has fuel.","expect":"The next pass receives the answer and its own session identity."},
+        {"action":"Read the first chapter while the helper starts and finishes the next summary.","expect":"The session shows the pending turn, then its published summary, without an empty response."},
+        {"action":"Change the source of an earlier turn.","expect":"The session hides the chapter and the reply excerpt."}
       ],
       "run":["python3","scripts/test-mission-lifecycle.py","target/debug"],
-      "sources":["scripts/test-mission-lifecycle.py","crates/vapord/src/missions.rs","crates/vapor-store/src/missions.rs"]
+      "sources":["scripts/test-mission-lifecycle.py","scripts/test-turn-system-mission.py","crates/vapord/src/chapter_history.rs","crates/vapord/src/missions.rs","crates/vapor-store/src/missions.rs"]
     },
     "steer-mission": {
       "title": "Read a Mission and decide when it returns",
@@ -149,6 +183,11 @@
         {"action":"Reopen the map and replace the result before its reply.","expect":"The late PDF and old click no longer open. A URL in the summary adds no chip.","image":"mission-chip-withdrawn.svg"},
         {"action":"Open a paused Mission with no available fuel.","expect":"The bottom prompt invites a question or schedule or fuel edit.","image":"mission-chat.svg"},
         {"action":"Click the prompt and draft a schedule question.","expect":"The question remains below the Mission. Opening chat requires Enter.","image":"mission-chat-draft.svg"},
+        {"action":"Use Ctrl+E to review a request to update the brief, daily limit and interval.","expect":"The terminal lists what goes to Opus and the three fuel cap. Only Ctrl+P asks for a preview.","image":"mission-edit-offer.svg"},
+        {"action":"Ask for a preview and receive a metered synthetic answer.","expect":"The old and new values, paused state, exact first UTC deadline and helper cost are visible. Nothing has changed.","image":"mission-edit-review.svg"},
+        {"action":"Confirm the reviewed revision with Ctrl+S and receive its receipt.","expect":"The saved revision appears. The Mission remains paused and the draft is intact.","image":"mission-edit-saved.svg"},
+        {"action":"Review a proposal on another visit, then receive a newer revision before saving.","expect":"The terminal hides the save action and asks for a refresh.","image":"mission-edit-stale.svg"},
+        {"action":"Use Escape to return to the question.","expect":"The original words remain in the editor. The stale draft cannot send.","image":"mission-edit-draft.svg"},
         {"action":"Receive a newer revision before pressing Enter.","expect":"The draft remains visible and no request leaves the terminal.","image":"mission-chat-stale.svg"},
         {"action":"Review the ended Mission and reopen the draft.","expect":"The same question is available in read-only mode.","image":"mission-chat-ended.svg"},
         {"action":"Send the question and lose the response.","expect":"The terminal directs the person to Sessions and blocks repeated Enter.","image":"mission-chat-unknown.svg"},
@@ -189,7 +228,7 @@
         {"action":"Open the exited session and try i.","expect":"The session offers a way back without an input or send control.","image":"mission-session-read-only.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/app/panel/citations.rs","crates/vapor-tui/tests/documents/reading_chips.rs","crates/vapor-tui/src/app/mission_chat.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/mission.rs","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/voice.rs","crates/vapor-tui/tests/documents/new_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/command.rs","crates/vapor/src/mission_panel.rs","crates/vapor-tui/src/app/panel/title.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/tests/documents/tab_titles.rs","crates/vapor-tui/src/app/mission_jump.rs","crates/vapor-tui/src/app/guide.rs","crates/vapor-tui/src/app/passes.rs","crates/vapor/src/client.rs","crates/vapor-tui/tests/documents/mission_sessions.rs","crates/vapor-tui/tests/documents/mission_passes.rs","crates/vapor-tui/src/workspace/mission_overview.rs","crates/vapor-tui/tests/documents/mission_overview.rs"]
+      "sources":["crates/vapor-tui/src/app/panel/citations.rs","crates/vapor-tui/tests/documents/reading_chips.rs","crates/vapor-tui/src/app/mission_chat.rs","crates/vapor-tui/src/app/mission_chat/edit.rs","crates/vapor-tui/tests/documents/mission_edit.rs","crates/vapor/src/mission/edit.rs","crates/vapor-proto/src/missions/edit.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/mission.rs","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/voice.rs","crates/vapor-tui/tests/documents/new_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/command.rs","crates/vapor/src/mission_panel.rs","crates/vapor-tui/src/app/panel/title.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/tests/documents/tab_titles.rs","crates/vapor-tui/src/app/mission_jump.rs","crates/vapor-tui/src/app/guide.rs","crates/vapor-tui/src/app/passes.rs","crates/vapor/src/client.rs","crates/vapor-tui/tests/documents/mission_sessions.rs","crates/vapor-tui/tests/documents/mission_passes.rs","crates/vapor-tui/src/workspace/mission_overview.rs","crates/vapor-tui/tests/documents/mission_overview.rs"]
     },
     "trail-budget": {
       "title": "Check a fuel budget against a verified provider login meter",
@@ -225,6 +264,8 @@
         {"action":"Pause the Mission on the host while the guide is open. Press Esc and p before the workspace redraws.","expect":"The Mission stays paused. Only a new press after p resume appears can resume it."},
         {"action":"Read a session with pinned Notes at 30 columns.","expect":"The session owns n. The Meeting button remains clickable.","image":"keys-session.svg"},
         {"action":"Press v and click the previous New prompt button before the panel redraws.","expect":"Notes owns n. Pressing v returns to the session.","image":"keys-notes.svg"},
+        {"action":"Focus Forum in a session with only 30 columns and eight rows.","expect":"The header offers ? Keys and v Session. Each button works even without a footer.","image":"keys-session-short.svg"},
+        {"action":"Focus Forum in a Mission at the same size. Open and close the guide, then press v or click twice.","expect":"The header keeps ? Keys and v Mission. Both ways back leave focus on the Mission.","image":"keys-mission-short.svg"},
         {"action":"Focus the Forum tab of a session at 30 columns and click ? Keys.","expect":"The panel guide shows how to resize, collapse, rename, pin, move and close tabs. It points to the app documentation.","image":"keys-panel.svg"},
         {"action":"Try Delete in the guide and immediately after closing it. Press F2, paste Review and type a question mark.","expect":"The tab remains open. F1 leaves the title in the editor. Esc cancels and ? opens the guide again.","image":"keys-panel-title.svg"},
         {"action":"Press F1 with the Forum tab of a Mission focused at 128 columns.","expect":"The guide names the return key for the Mission. Esc returns to the tab, then + and d open app documentation.","image":"keys-panel-wide.svg"},
@@ -289,8 +330,15 @@
         {"action":"Press Escape.","expect":"The same chapter and both turn summaries return.","image":"chapter-return.svg"},
         {"action":"Press Tab and x to read the second turn, then receive a response for the first.","expect":"The reader rejects the mismatched response and offers to retry or collapse.","image":"chapter-stale.svg"},
         {"action":"Collapse, move right, and expand the current chapter.","expect":"The latest turn appears once.","image":"chapter-latest.svg"},
+        {"action":"Expand two turns in the latest chapter at 30 columns and eight rows.","expect":"The footer shows the earlier chapter, turn selection and original text controls.","image":"chapter-latest-short.svg"},
+        {"action":"Read that chapter after a newer chapter arrives. Follow each direction and return.","expect":"Both arrows remain available. Tab and x open the selected fourth turn.","image":"chapter-middle-short.svg"},
         {"action":"In a narrow terminal, select turn two of an earlier chapter and scroll to the end as a new summary arrives.","expect":"The reader stays on the same lines and x opens turn two after the host confirms the chapter.","image":"chapter-kept.svg"},
         {"action":"Close the original, widen the terminal and move right.","expect":"The current chapter shows the new result from the third size.","image":"chapter-advanced.svg"},
+        {"action":"Read the end of an older chapter at 30 columns and 8 rows.","expect":"Reading files stays above the selected second turn.","image":"chapter-live-reading.svg"},
+        {"action":"Receive an approval request without a new summary.","expect":"Approval replaces the activity. The turn and reading position stay put.","image":"chapter-live-approval.svg"},
+        {"action":"Open the second original and widen to 128 columns as a question arrives.","expect":"Question appears above the selected original without revealing the private request.","image":"chapter-live-question.svg"},
+        {"action":"Return to the older chapter while the session resumes.","expect":"Working replaces Question. Both turn summaries remain readable.","image":"chapter-live-resumed.svg"},
+        {"action":"Open the same turn, withdraw access to summaries and narrow to 30 columns.","expect":"The reader closes. A late summary restores neither the chapter nor its status line.","image":"chapter-live-withdrawn.svg"},
         {"action":"Open a Mission chapter, lose the reply while expanding it, and retry with a different Trail.","expect":"The reader offers a retry and hides both conversations.","image":"chapter-retry.svg"},
         {"action":"Retry when the original Trail returns.","expect":"The reader shows the original chapter again.","image":"chapter-recovered.svg"},
         {"action":"Attach a new session to the same row.","expect":"Editing files replaces Waiting. A late reply cannot restore the previous summary.","image":"summary-rebound.svg"},
@@ -336,7 +384,9 @@
         {"action":"Open a cited reply.","expect":"The chip offers a guide and another reference.","image":"chip-open.svg"},
         {"action":"Scroll to the end.","expect":"Guide and its source fit above the last line.","image":"chip-turn.svg"},
         {"action":"Click Guide.","expect":"Links offers a single Back control and the list. Pin and move shortcuts stay hidden.","image":"chip-reader.svg"},
-        {"action":"Choose Back.","expect":"The same reply and reading position return.","image":"chip-return.svg"},
+        {"action":"Press Space and shrink the terminal to 30 columns and eight rows.","expect":"The article folds away. The header keeps b Back available.","image":"chip-folded.svg"},
+        {"action":"Open ? Keys and press Esc.","expect":"The guide explains how to leave Links with b or v. A b queued before the next frame leaves Links in place.","image":"chip-folded-keys.svg"},
+        {"action":"Press b after folding or click Back with Links open.","expect":"Both return to the same reply and reading position.","image":"chip-return.svg"},
         {"action":"Press F7 and l before repaint, then widen.","expect":"Map stays selected and waits for another key to open.","image":"chip-wide.svg"},
         {"action":"Press l without host access.","expect":"Retry replaces the reading.","image":"chip-offline.svg"},
         {"action":"Reconnect and press r.","expect":"The cited PDF page opens.","image":"chip-pdf.svg"},
@@ -596,7 +646,10 @@
       "title": "Keep a session going across usage limits",
       "start": "A temporary pool launches synthetic clients in local terminal processes. Each client has its own profile.",
       "steps": [
+        {"action":"Submit a request in Codex. Show a refusal above the weekly meter at 8% and again at 5% with an empty editor.","expect":"The next client receives the handoff once. The meter alone cannot start a switch."},
+        {"action":"Press y at a Codex command approval without pressing Enter. Let work resume before a refusal.","expect":"Vapor switches once and sends one handoff."},
         {"action":"Show the Codex picker after the first of two builds.","expect":"The new client recaps the result. Vapor reviews the request and asks once for the second build."},
+        {"action":"Put a question about buying another runner in the middle of a long answer. Repeat with an answer too large for review.","expect":"The reviewer sees the whole question or skips the review. The saved answer stays intact and the editor stays empty."},
         {"action":"Answer the first question. Scroll the form out of view with a large tool result. On the next turn, replay that reply and answer the second question. Scroll both replies off screen.","expect":"The handoff and review keep each choice once with the original request. The second build runs once."},
         {"action":"Submit both choices on one Codex form. Repeat the turn start after a large tool result. Try again after a result over 2 MiB with an earlier completion and an echoed request.","expect":"The next client and reviewer get the matching choices. Unrelated tool data stays out."},
         {"action":"Log a final answer separately. Repeat its completion with a different answer and hit a hard limit.","expect":"Vapor switches and keeps the first answer. The new client recaps it and receives no further input."},
@@ -604,12 +657,14 @@
         {"action":"Repeat the same request and result after a large tool output. Leave a question open and replay the earlier turn at a limit.","expect":"Vapor switches and recaps the answer. It sends no review or further work while the question waits."},
         {"action":"Cover a delivery warning with a question. Close it.","expect":"The warning returns until delivery is confirmed. Vapor sends nothing."},
         {"action":"Redraw the picker in pieces. Leave a log record open.","expect":"Vapor switches once when the menu and record settle."},
-        {"action":"Cover a logged refusal with a question.","expect":"Vapor waits and checks again when the panel closes."},
-        {"action":"Change the title. Finish the recap between frames or log it after the warning and normal checks end.","expect":"A matching reply clears the warning and permits review without a second paste."},
+        {"action":"Cover a logged refusal with a question. Repeat with the question collapsed above the idle editor.","expect":"Vapor waits for an answer without switching or typing. The alert clears when the client resumes."},
+        {"action":"Start with a long request that requires approval, then ask for a short check. Repeat with a request too long to review in full.","expect":"The review keeps the original condition. When it cannot fit, the recap finishes without a review or follow-up."},
+        {"action":"Ask Codex to wait for approval. Steer the same turn with a shorter request, then hit the limit. Repeat with a first request too long for review.","expect":"The reviewer sees the approval condition or skips review when it cannot fit. The new client stops after the recap."},
+        {"action":"Change the title. Log the recap between frames, after the warning or silently after the spinner stops.","expect":"A match clears the warning. Vapor reviews the original answer and sends one follow-up before exit."},
         {"action":"Clear the handoff without starting work.","expect":"Vapor shows the saved path, asks you to check delivery and sends nothing else."},
         {"action":"Repaint the draft after a logged reply. Try its first paint after Enter.","expect":"Vapor recognizes the reply without a second Enter or a request to resubmit."},
         {"action":"Keep the draft visible, then edit and submit it.","expect":"Vapor sends one Enter and warns before showing idle. Your work clears the warning."},
-        {"action":"Let Claude consume Enter before showing the draft. Keep log and status unchanged.","expect":"Vapor sends one separate Enter."},
+        {"action":"Delay Claude’s echo until after Enter. Try clipping it, then shortening a longer draft.","expect":"Only a stable first echo with unchanged log and status permits a retry."},
         {"action":"Start work while a retry sits in the editor.","expect":"The draft stays untouched."},
         {"action":"Add a harness before or after the wait notice. Repeat with a reset alone.","expect":"The pane stays open. Vapor counts one refusal and sends one handoff."},
         {"action":"Hit another limit on the first replacement.","expect":"The next harness gets the original request and answer. The picker spends no reset or quota."},
@@ -622,6 +677,7 @@
         {"action":"Dismiss a limit menu. Submit 2 at the empty prompt. Hit a new limit.","expect":"The new request switches once, even without a spinner."},
         {"action":"Press Down as the picker draws. Redraw it.","expect":"You keep the picker and the client."},
         {"action":"Show Claude's limit menu. Redraw the new welcome screen.","expect":"Vapor waits for an empty editor and sends one handoff."},
+        {"action":"Draw the first words of the Codex handoff at 67 columns, then wrap the full draft. Repeat with focus and color replies.","expect":"The terminal replies reach the client. Only the matching draft receives Enter."},
         {"action":"Redraw Codex after paste. Restore the draft, then try a blank editor.","expect":"Only a matching draft gets Enter. A blank editor keeps the file available."},
         {"action":"Reopen the Codex log during a refusal or replacement. Try without an error code and after a final tool result over 2 MiB.","expect":"The new client gets the last answer and request from the main log. Vapor reports one refusal."},
         {"action":"Start a turn, run a command or type as the log reopens under the refusal or picker.","expect":"The original client keeps your input. The replacement gets nothing."},
@@ -629,7 +685,8 @@
         {"action":"Redraw a refusal in pieces after reset. Hit a limit on another turn.","expect":"Vapor redeems one reset per refused turn."},
         {"action":"Clear Claude after refusal with two logs in one folder. Retry with --continue.","expect":"Only a current refusal in the idle client's own log starts a switch."},
         {"action":"Answer one of Claude's two questions before a limit. Repeat with both answers.","expect":"Vapor keeps your choices. The new client recaps the partial form and resumes work after both answers."},
-        {"action":"Wrap Antigravity's quota notice at an empty prompt. Try finished work and continuation off.","expect":"Codex resumes or recaps the last edit. The native log stays behind."},
+        {"action":"Write an Antigravity answer to the full log first. Try a new request there and let the preview catch up without a redraw.","expect":"A finished answer prevents replay. A new request waits for the preview, then resumes once. Private log text stays on the Mac."},
+        {"action":"Wrap Antigravity's quota notice at an empty prompt. Try a finished answer, a shortened answer followed by a quota error in the log and continuation off.","expect":"Codex resumes or recaps the last edit. The native log stays behind."},
         {"action":"Type, paste or submit before Antigravity echoes input at a limit.","expect":"Antigravity keeps the session and your input."},
         {"action":"Exit the original with an error during the switch after the log and screen agree on a hard limit. Repeat with a message-only error and a clean exit.","expect":"Only the failed client passes its verified request and previous answer to the replacement. The clean exit closes the session."},
         {"action":"Change the request in place during the switch. Keep the file length and modification time.","expect":"The original stays in the pane and the replacement gets no request."},
@@ -643,7 +700,7 @@
         {"action":"Replace the admitted editor with a draft.","expect":"Vapor preserves it and shows the saved handoff path."}
       ],
       "run":["cargo","test","--locked","-p","vapor","--test","e2e_pty_rotation","--","--include-ignored","moves_to_a_new_harness","waits_at_the_limit","limit_menu_yields_to_input","claude_menu_after_a_submitted_turn","claude_menu_allows_a_fresh_submission","codex_warning","codex_question","continuation_enter","replaced_continuation","continues_a_turn","follows_up_after","welcome_redraw","codex_welcome","first_refusal_keeps","rebuilds_a_handoff","codex_refusal_","original_progress_during_admission","original_fails_during_admission","message_only_error_can_confirm","a_clean_exit_during_admission","a_rewrite_with_the_same_size","real_pty_rechecks_a_","redeems_one_reset","limit_dialog_with_native","claude_rechecks","claude_recaps_a_limit","antigravity_quota","retains_an_untyped_handoff","reports_an_unsent_handoff","sends_the_handoff_with_an_enter","gemini_limit_leaves_a_changed_draft"],
-      "sources":["crates/vapor/src/swap.rs","crates/vapor/src/swap/admission.rs","crates/vapor/src/swap/recap.rs","crates/vapor/src/swap/availability.rs","crates/vapor/src/swap/limit.rs","crates/vapor/src/swap/limit_input.rs","crates/vapor/src/swap/delivery.rs","crates/vapor/src/swap/health.rs","crates/vapor-core/src/followup.rs","crates/vapor/src/followup.rs","crates/vapor/src/autopilot.rs","crates/vapor-vt/src/dialog.rs","crates/vapor-providers/src/completed_turn.rs","crates/vapor-providers/src/questions.rs","crates/vapor-providers/src/interrupted.rs","crates/vapor-providers/src/stage.rs","crates/vapor-providers/src/codex.rs","crates/vapor-providers/src/codex/turn_status.rs","crates/vapor-providers/src/claude.rs","crates/vapor-providers/src/antigravity.rs","crates/vapor-vt/src/codex_screen.rs","crates/vapor-vt/src/claude_screen.rs","crates/vapor-vt/src/antigravity_screen.rs","crates/vapor/tests/e2e_pty_rotation.rs"]
+      "sources":["crates/vapor/src/swap.rs","crates/vapor/src/swap/admission.rs","crates/vapor/src/swap/recap.rs","crates/vapor/src/swap/availability.rs","crates/vapor/src/swap/limit.rs","crates/vapor/src/swap/limit_input.rs","crates/vapor/src/swap/delivery.rs","crates/vapor/src/swap/prompt.rs","crates/vapor/src/swap/health.rs","crates/vapor-core/src/followup.rs","crates/vapor/src/followup.rs","crates/vapor/src/autopilot.rs","crates/vapor-vt/src/dialog.rs","crates/vapor-providers/src/completed_turn.rs","crates/vapor-providers/src/questions.rs","crates/vapor-providers/src/interrupted.rs","crates/vapor-providers/src/stage.rs","crates/vapor-providers/src/codex.rs","crates/vapor-providers/src/codex/turn_status.rs","crates/vapor-providers/src/claude.rs","crates/vapor-providers/src/antigravity.rs","crates/vapor-vt/src/codex_screen.rs","crates/vapor-vt/src/claude_screen.rs","crates/vapor-vt/src/antigravity_screen.rs","crates/vapor/tests/e2e_pty_rotation.rs"]
     },
     "inspect-pool": {
       "title": "Check harness readiness and the active session",
@@ -653,7 +710,7 @@
         {"action":"Load a ready harness and a limited harness.","expect":"The summary, meters, and active session share the same snapshot.","image":"pool-wide.svg"},
         {"action":"Compare three clients in a 54 by 30 pane.","expect":"Each harness shows a distinct provider symbol, name, readiness, and remaining quota.","image":"side-pool.svg"},
         {"action":"Select the limited harness at 54 columns.","expect":"The earned reset, 5% left, and reset shortcut fit.","image":"pool-reset.svg"},
-        {"action":"Press Tab and switch to a 30-column terminal.","expect":"The session ID and time on this harness fit. The inactive harness has no reset action.","image":"pool-active.svg"},
+        {"action":"Press Tab and switch to a 30-column terminal.","expect":"The two small gauges compare 5% and 40% left. The session ID and time fit. The inactive harness has no reset action.","image":"pool-active.svg"},
         {"action":"Try r from the active session pane, then return to the harness and try again.","expect":"Only the focused harness returns an open-link request."},
         {"action":"Change quota and lease order through a full refresh and through live events.","expect":"The same harness and session stay selected. A reset targets the selected harness."},
         {"action":"Sign out the selected harness at 58 columns and press r.","expect":"Both readings show n/a. The reset shortcut disappears and opens no link. A new reading restores the shortcut.","image":"pool-signed-out.svg"},

@@ -700,6 +700,13 @@ impl PoolTransport for LocalPoolStore {
     }
 }
 
+/// Whether the host retired messages from the previous conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxReset {
+    Cleared,
+    Unsupported,
+}
+
 /// Client for `vapord` over HTTP/1.1 (TCP, TLS/HTTPS, or Unix socket) with optional local fallback.
 #[derive(Clone)]
 pub struct VaporClient {
@@ -2604,12 +2611,22 @@ impl VaporClient {
             inbox_path(session, None),
             readiness.as_str()
         );
+        let requested = now_secs();
         let resp = self.req_async(ep, "GET", &path, None).await?;
         if resp.status != 200 {
             return Err(format!("vapord inbox returned HTTP {}", resp.status));
         }
-        serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid inbox JSON from vapord: {e}"))
+        let mut message: Option<vapor_proto::InboxMessage> = serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid inbox JSON from vapord: {e}"))?;
+        // Older hosts omit queue age. Bound the time held by this wrapper
+        // from the request, including a delayed response or channel handoff.
+        if let Some(m) = &mut message
+            && let Some(end) =
+                vapor_proto::InboxMessage::live_deadline(&m.id, m.delivery_mode, requested)
+        {
+            m.expires_at_secs = Some(m.expires_at_secs.unwrap_or(end).min(end));
+        }
+        Ok(message)
     }
 
     /// Evaluates a native harness approval hook (`POST /v1/sessions/{id}/approve-hook`)
@@ -2893,18 +2910,19 @@ impl VaporClient {
     /// Retires queued or claimed inbox messages and mutes earlier landings for
     /// `session` after an in-place conversation reset (`DELETE /v1/sessions/{id}/inbox`).
     ///
-    /// An older daemon that does not serve `DELETE` on this route returns 404 or 405;
-    /// treat that as a no-op so newer wrappers do not loop against older daemons.
-    pub async fn reset_session_inbox(&self, session: &str) -> Result<(), String> {
+    /// An older host can serve notices without supporting a reset. Its
+    /// queued messages cannot be tied to the new conversation.
+    pub async fn reset_session_inbox(&self, session: &str) -> Result<InboxReset, String> {
         let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
-            return Ok(());
+            return Ok(InboxReset::Unsupported);
         };
         let path = inbox_path(session, None);
         let resp = self.req_async(ep, "DELETE", &path, None).await?;
-        if matches!(resp.status, 200 | 204 | 404 | 405) {
-            return Ok(());
+        match resp.status {
+            200 | 204 => Ok(InboxReset::Cleared),
+            404 | 405 => Ok(InboxReset::Unsupported),
+            _ => Err(format!("vapord inbox reset returned HTTP {}", resp.status)),
         }
-        Err(format!("vapord inbox reset returned HTTP {}", resp.status))
     }
 
     /// Publishes a lifecycle `PoolEvent` to `vapord`: a wrapper report goes on
@@ -3954,7 +3972,12 @@ where
     // response before parsing headers or decoding chunks. Allow 1 MiB for
     // framing above the largest decoded mailbox page. Other callers, including
     // snapshots and downloads, keep their own response contracts.
-    let bounded = raw_req.starts_with(b"GET /api/native/spaces ")
+    let mission = raw_req
+        .strip_prefix(b"GET /v2/missions")
+        .or_else(|| raw_req.strip_prefix(b"POST /v2/missions"))
+        .is_some_and(|rest| matches!(rest.first(), Some(b' ' | b'?' | b'/')));
+    let bounded = mission
+        || raw_req.starts_with(b"GET /api/native/spaces ")
         || raw_req.starts_with(b"POST /api/native/spaces ")
         || raw_req.starts_with(b"POST /v2/dispatch ")
         || raw_req.starts_with(b"POST /v2/dispatch?")
@@ -3966,6 +3989,7 @@ where
         || raw_req.starts_with(b"POST /v2/session-views/")
         || raw_req.starts_with(b"POST /v2/selection-effects/")
         || raw_req.starts_with(b"POST /v2/field/fuel-marks/")
+        || raw_req.starts_with(b"GET /v2/files/preview/visit ")
         || raw_req.starts_with(b"GET /v2/notifications?mailbox_for=mac&")
         || raw_req.starts_with(b"GET /v2/notifications/")
         || raw_req.starts_with(b"POST /v2/paired-notifications/")
@@ -5067,6 +5091,16 @@ exit 1
         for (method, path) in [
             ("POST", "/v2/dispatch"),
             ("GET", "/v2/meta"),
+            ("GET", "/v2/missions"),
+            ("GET", "/v2/missions?host_id=local"),
+            ("GET", "/v2/missions/kept?host_id=local&after=m_one"),
+            ("GET", "/v2/missions/root/requests/keep"),
+            ("GET", "/v2/missions/m_one/requests/work"),
+            ("POST", "/v2/missions"),
+            ("POST", "/v2/missions?host_id=local"),
+            ("POST", "/v2/missions/keep"),
+            ("POST", "/v2/missions/m_one/prompt"),
+            ("POST", "/v2/missions/m_one/commands"),
             ("POST", "/v2/session-approval/sync"),
             ("POST", "/v2/session-input/receive"),
             ("POST", "/v2/paired-session-input/approve"),
@@ -5074,6 +5108,7 @@ exit 1
             ("POST", "/v2/session-approval/launch-choice"),
             ("POST", "/v2/selection-effects/confirm"),
             ("POST", "/v2/field/fuel-marks/prepare"),
+            ("GET", "/v2/files/preview/visit"),
             ("GET", "/v2/notifications?mailbox_for=mac&limit=32"),
             ("GET", "/v2/notifications/ntf_one"),
             ("POST", "/v2/notifications/ntf_one/answer"),
@@ -5098,12 +5133,18 @@ exit 1
                     }
                 }
             });
-            let reply = exchange_http_async(stream, &request).await;
-            task.await.unwrap();
+            let wait = Duration::from_secs(5);
+            let reply = tokio::time::timeout(wait, exchange_http_async(stream, &request))
+                .await
+                .expect("bounded duplex reply");
             assert!(
                 reply.is_err_and(|error| error.contains("response exceeded")),
                 "{path}"
             );
+            tokio::time::timeout(wait, task)
+                .await
+                .expect("bounded mock server join")
+                .unwrap();
         }
     }
 
@@ -5534,6 +5575,14 @@ exit 1
                 ("204 No Content", ""),
                 ("404 Not Found", ""),
                 ("404 Not Found", ""),
+                (
+                    "200 OK",
+                    r#"{"id":"msg/q","text":"Status?","delivery_mode":"urgent_interrupt"}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"id":"reply/q/2","text":"Done.","delivery_mode":"btw_side_chat","expires_at_secs":7}"#,
+                ),
             ];
             let mut seen = Vec::new();
             for (status, body) in answers {
@@ -5569,6 +5618,16 @@ exit 1
                 .await
                 .is_err()
         );
+        let next = || {
+            client.session_inbox_with_readiness(
+                "wrap-1",
+                vapor_proto::SessionDeliveryState::ActivelyWorking,
+                true,
+            )
+        };
+        let legacy = next().await.unwrap().unwrap();
+        assert!(legacy.expires_at_secs.is_some());
+        assert_eq!(next().await.unwrap().unwrap().expires_at_secs, Some(7));
 
         let seen = join_bounded(server).await;
         assert_eq!(seen[0].0, "GET /v1/sessions/wrap-1/inbox HTTP/1.1");
@@ -5590,8 +5649,9 @@ exit 1
         standalone.reset_session_inbox("wrap-1").await.unwrap();
     }
 
+    // spec[verify session.commands.durable+2]
     #[tokio::test]
-    async fn reset_session_inbox_sends_delete_and_tolerates_older_daemons() {
+    async fn reset_session_inbox_distinguishes_an_older_host_from_a_cleared_queue() {
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(l) => l,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
@@ -5610,7 +5670,13 @@ exit 1
             let answers = [
                 ("204 No Content", ""),
                 ("405 Method Not Allowed", ""),
+                ("404 Not Found", ""),
                 ("500 Internal Server Error", "boom"),
+                ("200 OK", ""),
+                (
+                    "200 OK",
+                    r#"{"id":"landing/fresh/merged","text":"Merged."}"#,
+                ),
             ];
             let mut seen = Vec::new();
             for (status, body) in answers {
@@ -5630,13 +5696,51 @@ exit 1
         });
 
         let client = VaporClient::new(&format!("http://{addr}"), None).unwrap();
-        client.reset_session_inbox("wrap-1").await.unwrap();
-        client.reset_session_inbox("wrap-1").await.unwrap();
-        assert!(client.reset_session_inbox("wrap-1").await.is_err());
+        let watch = crate::swap::InboxWatch::default();
+        let reset = || async {
+            let epoch = watch.pending_reset().unwrap();
+            let outcome = client.reset_session_inbox("wrap-1").await?;
+            watch.complete_reset(epoch, outcome);
+            Ok::<(), String>(())
+        };
+        let claim = || async {
+            let epoch = watch.current_reset_epoch();
+            watch
+                .claim_notice(
+                    &client,
+                    "wrap-1",
+                    epoch,
+                    vapor_proto::SessionDeliveryState::IdlePrompt,
+                    true,
+                )
+                .await
+                .unwrap()
+        };
+        assert!(watch.accepts_notices(0));
+        watch.request_reset();
+        reset().await.unwrap();
+        assert!(watch.accepts_notices(1));
+        assert!(!watch.accepts_notices(0));
+        for _ in 0..2 {
+            watch.request_reset();
+            reset().await.unwrap();
+            assert_eq!(watch.pending_reset(), None, "do not loop on an old host");
+            assert!(claim().await.is_none());
+            assert!(claim().await.is_none());
+        }
+        watch.request_reset();
+        assert!(reset().await.is_err());
+        assert_eq!(watch.pending_reset(), Some(4));
+        assert!(claim().await.is_none());
+        reset().await.unwrap();
+        assert_eq!(claim().await.unwrap().id, "landing/fresh/merged");
 
         let seen = join_bounded(server).await;
-        assert_eq!(seen[0], "DELETE /v1/sessions/wrap-1/inbox HTTP/1.1");
-        assert_eq!(seen[1], "DELETE /v1/sessions/wrap-1/inbox HTTP/1.1");
+        assert_eq!(seen[..5], ["DELETE /v1/sessions/wrap-1/inbox HTTP/1.1"; 5]);
+        assert_eq!(
+            seen[5],
+            "GET /v1/sessions/wrap-1/inbox?readiness=idle_prompt&supports_btw=true HTTP/1.1"
+        );
     }
 
     #[cfg(unix)]

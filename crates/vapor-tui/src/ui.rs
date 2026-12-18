@@ -210,7 +210,7 @@ fn draw_surface(frame: &mut Frame, state: &TuiState) {
     }
 
     let root = workspace_areas(state, area);
-    draw_header(frame, root[0], state, keyboard);
+    draw_header(frame, root[0], state, keyboard, root[2].is_empty());
     let mut can_reset = false;
     if state.workspace == WorkspaceTab::Pool {
         let ranked = state.ranked_accounts();
@@ -290,13 +290,7 @@ fn pool_gauge(state: &TuiState, area: Rect, out: &mut Overlay) {
 }
 
 // spec[impl ui.action.gesture]
-fn session_shortcuts(
-    frame: &mut Frame,
-    area: Rect,
-    state: &TuiState,
-    used: usize,
-    keyboard: KeyboardOwner,
-) {
+fn session_shortcuts(frame: &mut Frame, area: Rect, state: &TuiState, keyboard: KeyboardOwner) {
     use crate::pointer::WidgetId;
     if state.editor != InputMode::Normal || state.sessions.total_matching == 0 || area.height < 3 {
         return;
@@ -308,16 +302,6 @@ fn session_shortcuts(
         KeyboardOwner::Panel => {
             // Clicking an action releases the panel. A keyboard shortcut at
             // this point would instead belong to the app above the session.
-            if used + SESSION_RETURN.len() + 2 <= usize::from(area.width) {
-                let hit = Rect::new(
-                    area.right() - SESSION_RETURN.len() as u16 - 1,
-                    area.y,
-                    SESSION_RETURN.len() as u16,
-                    1,
-                );
-                state.record(hit, WidgetId::FocusSession);
-                frame.render_widget(shortcuts(hit.width, &[SESSION_RETURN]), hit);
-            }
             (
                 prompt.trim_start_matches("n "),
                 "Open in Rex",
@@ -342,11 +326,27 @@ fn session_shortcuts(
     frame.render_widget(Paragraph::new(lines), row);
 }
 
-const SESSION_RETURN: &str = "v Session";
-
-fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState, keyboard: KeyboardOwner) {
+fn draw_header(
+    frame: &mut Frame,
+    area: Rect,
+    state: &TuiState,
+    keyboard: KeyboardOwner,
+    no_footer: bool,
+) {
     if state.workspace != WorkspaceTab::Pool {
         let mut text = format!(" VAPOR   {}", state.workspace.label());
+        // A short screen can lose both the second header row and the footer.
+        let back = match (keyboard, state.workspace) {
+            (KeyboardOwner::Panel, WorkspaceTab::Sessions) => Some("v Session"),
+            (KeyboardOwner::Panel, WorkspaceTab::Missions) => Some("v Mission"),
+            _ => None,
+        }
+        .filter(|_| state.editor == InputMode::Normal && area.height >= 2);
+        let guide = back.is_some() && no_footer && state.can_show_keys();
+        let reserve = back.map_or(0, |label| label.len() + 2) + if guide { 8 } else { 0 };
+        if guide && text.len() + reserve > usize::from(area.width) {
+            text = format!(" {}", state.workspace.label());
+        }
         if state.workspace == WorkspaceTab::Forum {
             text.push_str(" · ");
             if state.forum_project().is_empty() {
@@ -361,11 +361,6 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState, keyboard: Keyboa
                 format!(" ({total})")
             } else {
                 format!(" ({} of {total})", state.sessions.total_matching)
-            };
-            let reserve = if keyboard == KeyboardOwner::Panel {
-                SESSION_RETURN.len() + 2
-            } else {
-                0
             };
             if text.len() + count.len() + reserve <= usize::from(area.width) {
                 text.push_str(&count);
@@ -383,8 +378,19 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState, keyboard: Keyboa
                 ),
             area,
         );
+        if let Some(label) = back
+            && used + label.len() + 2 <= usize::from(area.width)
+        {
+            let width = label.len() as u16;
+            let hit = Rect::new(area.right() - width - 1, area.y, width, 1);
+            state.record(hit, crate::pointer::WidgetId::FocusDetail);
+            frame.render_widget(shortcuts(width, &[label]), hit);
+            if guide && used + reserve <= usize::from(area.width) {
+                state.panel_keys_trigger(frame, Rect::new(area.x, area.y, hit.x - area.x, 1));
+            }
+        }
         if state.workspace == WorkspaceTab::Sessions {
-            session_shortcuts(frame, area, state, used, keyboard);
+            session_shortcuts(frame, area, state, keyboard);
         }
         state.draw_keys_trigger(frame, area, used);
         return;
@@ -559,15 +565,21 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
         note.push_str(provider(selected.provider).1);
     }
     if !meters {
-        let [short, week] = meter_values(selected, state.pool_now_secs());
+        let [short, week] = meter_values(selected, state.pool_now_secs()).map(compact_quota);
         if !note.is_empty() {
             note.push(' ');
         }
-        note.push_str(&format!(
-            "5h {} 7d {}",
-            remaining_text(short),
-            remaining_text(week)
-        ));
+        // Preserve both complete readings, including the maximum "100%".
+        let width = usize::from(area.width);
+        let total = note.len() + short.chars().count() + week.chars().count() + 7;
+        if total > width + 2 {
+            note.clear();
+        }
+        if total > width && !note.is_empty() {
+            note.push_str(&format!("5h{short} 7d{week}"));
+        } else {
+            note.push_str(&format!("5h {short} 7d {week}"));
+        }
     }
     if !reset && meters && is_active && state.can_reset(selected) {
         if !note.is_empty() {
@@ -580,6 +592,8 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
     }
     let block = if note.is_empty() {
         block
+    } else if note.chars().count() + 2 > usize::from(area.width) {
+        block.title_bottom(note)
     } else {
         block.title_bottom(format!(" {note} "))
     };
@@ -876,7 +890,7 @@ const KEPT_MISSION: &str = "F8 Kept Mission";
 const REVIEW_KEPT: &str = "F8 Review send";
 const KEEP_SESSION: &str = "F8 Keep Mission";
 
-const SEPARATOR: &str = " · ";
+pub(crate) const SEPARATOR: &str = " · ";
 
 fn composer_controls(state: &TuiState) -> &'static [&'static str] {
     match state.voice.phase {
@@ -955,8 +969,13 @@ fn wrap_composer_controls(state: &TuiState, width: u16) -> bool {
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool) {
+    if state.editing_mission() {
+        return;
+    }
     if state.replying() {
-        let actions: &[&str] = if let Some(delivery) = state.delivery_actions() {
+        let actions: &[&str] = if area.width < 37 && state.can_offer_mission_edit() {
+            &["Ctrl+E edit", "Ctrl+Z undo"]
+        } else if let Some(delivery) = state.delivery_actions() {
             delivery
         } else if state.has_reply_tab() {
             &["Esc keep draft", "Tab grid", "Ctrl+Z undo", "Ctrl+Y redo"]
@@ -971,7 +990,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
             Paragraph::new(shortcut_rows_with_targets(
                 area.width,
                 area.height,
-                &["Esc back", "↑↓ select", "Enter choose", "Home/End jump"],
+                state.picker_shortcuts(),
                 |_, _| {},
             )),
             area,
@@ -1142,6 +1161,16 @@ pub(crate) fn shortcut_rows_with_targets(
     width: u16,
     max_rows: u16,
     actions: &[&'static str],
+    register: impl FnMut(usize, Rect),
+) -> Vec<Line<'static>> {
+    shortcut_rows_with_separator(width, max_rows, actions, SEPARATOR, register)
+}
+
+pub(crate) fn shortcut_rows_with_separator(
+    width: u16,
+    max_rows: u16,
+    actions: &[&'static str],
+    separator: &'static str,
     mut register: impl FnMut(usize, Rect),
 ) -> Vec<Line<'static>> {
     use unicode_width::UnicodeWidthStr;
@@ -1154,7 +1183,7 @@ pub(crate) fn shortcut_rows_with_targets(
         if action.width() > width {
             continue;
         }
-        if !spans.is_empty() && action.width() + SEPARATOR.width() > remaining {
+        if !spans.is_empty() && action.width() + separator.width() > remaining {
             if rows.len() + 1 == max_rows {
                 continue;
             }
@@ -1163,8 +1192,8 @@ pub(crate) fn shortcut_rows_with_targets(
         }
         remaining -= action.width();
         if !spans.is_empty() {
-            remaining -= SEPARATOR.width();
-            spans.push(Span::styled(SEPARATOR, Style::new().fg(TEXT_MUTED)));
+            remaining -= separator.width();
+            spans.push(Span::styled(separator, Style::new().fg(TEXT_MUTED)));
         }
         register(
             index,
@@ -1482,15 +1511,34 @@ fn remaining_text(used: Option<BasisPoints>) -> String {
     }
 }
 
+// spec[impl ui.stats.compact]
+// One terminal cell shows how much remains, even with color disabled.
+// Reserve the baseline and full block for exactly empty and exactly full.
+fn compact_quota(used: Option<BasisPoints>) -> String {
+    let mut value = remaining_text(used);
+    if let Some(used) = used {
+        let left = 10_000_u16.saturating_sub(used.0);
+        let level = if left == 0 { 0 } else { (left / 1250).max(1) };
+        value.push(['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][usize::from(level)]);
+    }
+    value
+}
+
 fn quota_cell(used: Option<BasisPoints>, full: bool) -> Cell<'static> {
     let Some(bps) = used else {
         return Cell::from(" n/a").style(Style::default().fg(TEXT_MUTED));
     };
-    let left = remaining_text(used);
     let text = if full {
-        format!("{} {left:>4}", unicode_bar(10_000 - bps.0, 8))
+        format!(
+            "{} {:>4}",
+            unicode_bar(10_000 - bps.0, 8),
+            remaining_text(used)
+        )
+    } else if bps.0 == 0 {
+        // Four cells fit the full percentage alone.
+        remaining_text(used)
     } else {
-        format!("{left:>4}")
+        format!("{:>4}", compact_quota(used))
     };
     Cell::from(text).style(Style::default().fg(bps_color(bps.0)))
 }

@@ -89,6 +89,12 @@ pub(crate) fn record_ms(timestamp: &Value) -> Option<u64> {
     Some(record_interval(timestamp)?.start)
 }
 
+/// Latest possible millisecond for a record with limited precision.
+/// Use only to prevent a replay. Authorizing work requires the lower bound.
+pub(crate) fn record_latest_ms(timestamp: &Value) -> Option<u64> {
+    record_interval(timestamp)?.next_back()
+}
+
 /// The milliseconds consistent with the precision of a recorded timestamp.
 /// A whole second can contain both a refusal and work that follows it.
 fn record_interval(timestamp: &Value) -> Option<std::ops::Range<u64>> {
@@ -543,7 +549,67 @@ pub(crate) fn codex_failure_candidate(tail: &str) -> bool {
     scan_codex_failure(tail, true).is_some()
 }
 
+/// A background command can exit after Codex has closed its turn. Ignore
+/// only a contiguous suffix of those exits directly after a structured
+/// refusal on that turn. Every command must predate the refusal. Keep the
+/// records for activity, replay, and completion checks everywhere else.
+// spec[impl session.rotation.at-limit]
+fn before_late_codex_exits(tail: &str) -> Option<&str> {
+    let mut turn = None::<String>;
+    let mut latest_start = 0;
+    let mut earliest_exit = u64::MAX;
+    let mut prefix = tail;
+    for line in tail.split_inclusive('\n').rev() {
+        if turn.is_none() && !line.contains("item_completed") {
+            return None;
+        }
+        let row: Value = serde_json::from_str(line.strip_suffix('\n')?).ok()?;
+        let event = &row["payload"];
+        let id = event["turn_id"].as_str()?;
+        let stamp = record_interval(&row["timestamp"])?;
+        let at = stamp.start;
+        if row["type"] != "event_msg"
+            || id.trim().is_empty()
+            || turn.as_deref().is_some_and(|t| t != id)
+            || stamp.end - at != 1
+            || at > earliest_exit
+        {
+            return None;
+        }
+        if matches!(
+            event["type"].as_str(),
+            Some("task_complete" | "turn_complete")
+        ) {
+            return (turn.is_some()
+                && latest_start < at
+                && at < earliest_exit
+                && event.get("last_agent_message") == Some(&Value::Null)
+                && codex_usage_limit(&event["error"]))
+            .then_some(prefix);
+        }
+        let item = &event["item"];
+        let start = event["started_at_ms"].as_u64()?;
+        if event["type"] != "item_completed"
+            || item["type"] != "CommandExecution"
+            || item["status"] != "completed"
+            || item["source"] != "unified_exec_startup"
+            || item["id"].as_str()?.trim().is_empty()
+            || item["process_id"].as_str()?.trim().is_empty()
+            || event["completed_at_ms"].as_u64()? != at
+            || start == 0
+        {
+            return None;
+        }
+        turn.get_or_insert_with(|| id.to_owned());
+        latest_start = latest_start.max(start);
+        earliest_exit = at;
+        prefix = &prefix[..prefix.len() - line.len()];
+    }
+    None
+}
+
 fn scan_codex_failure(rollout_tail: &str, look_past_echoes: bool) -> Option<TurnFailure> {
+    let rollout_tail = before_late_codex_exits(rollout_tail).unwrap_or(rollout_tail);
     let mut latest: Option<TurnFailure> = None;
     // An older Codex records the error first and then completes the turn without one.
     let mut bare_completion = false;
@@ -692,6 +758,7 @@ pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>
     else {
         return false;
     };
+    let tail = before_late_codex_exits(&tail).unwrap_or(&tail);
     let mut undated_request = false;
     for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
@@ -757,9 +824,7 @@ pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             return false;
         };
-        if agy_checkpoint(&row)
-            || agy_cause(&row).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
-        {
+        if agy_checkpoint(&row) || agy_quota(&row) {
             continue;
         }
         return row["status"] == "DONE"
@@ -981,9 +1046,7 @@ enum AgyStep<'a> {
 
 fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
     use crate::completed_turn::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
-    if agy_checkpoint(row)
-        || agy_cause(row).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
-    {
+    if agy_checkpoint(row) || agy_quota(row) {
         return Some(AgyStep::Ignore);
     }
     record_ms(&row["created_at"])?;
@@ -1037,8 +1100,16 @@ const AGY_TRANSIENT_CAUSES: &[(&str, &str)] = &[
 ];
 
 /// The service may checkpoint after a turn. A checkpoint says nothing about it.
-fn agy_checkpoint(step: &Value) -> bool {
-    step["type"] == "CHECKPOINT" && step["source"] == "SYSTEM" && step["status"] == "DONE"
+pub(crate) fn agy_checkpoint(step: &Value) -> bool {
+    step["type"] == "CHECKPOINT"
+        && step["source"] == "SYSTEM"
+        && step["status"] == "DONE"
+        && step["error"].is_null()
+        && !crate::completed_turn::agy_has_tool_calls(step)
+}
+
+pub(crate) fn agy_quota(step: &Value) -> bool {
+    agy_cause(step).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
 }
 
 /// What an Antigravity step says went wrong, when it is the service's own finished error.

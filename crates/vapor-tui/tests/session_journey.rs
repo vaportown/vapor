@@ -4,6 +4,8 @@
 //! Replays keypresses against the production reducer and Ratatui renderer.
 use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend};
+#[path = "documents/directory.rs"]
+mod directory;
 #[path = "documents/forum_full.rs"]
 mod forum_full;
 #[path = "documents/generated_summary.rs"]
@@ -12,6 +14,8 @@ mod generated_summary;
 mod kept_mission;
 #[path = "documents/keyboard.rs"]
 mod keyboard;
+#[path = "documents/mission_edit.rs"]
+mod mission_edit;
 #[path = "documents/mission_overview.rs"]
 mod mission_overview;
 #[path = "documents/mission_sessions.rs"]
@@ -2547,6 +2551,7 @@ mod documents;
 
 // spec[verify app.share.definition]
 // spec[verify app.install.binding]
+// spec[verify app.panel.custom]
 #[test]
 fn native_apps_share_a_design_between_devices() {
     use KeyCode::{Char, Enter, Right, Tab};
@@ -2636,7 +2641,7 @@ fn native_apps_share_a_design_between_devices() {
     assert!(!received.contains("Private title"));
 
     use vapor_app_core::local_apps::{AppsCommand, AppsRequest, execute};
-    use vapor_proto::panel::{App, Panel, Tab as PanelTab};
+    use vapor_proto::panel::{App, Panel};
     use vapor_tui::app::panel::{Answer, Request};
     let directory = folder.path().join("sender");
     let library = execute(
@@ -2648,28 +2653,77 @@ fn native_apps_share_a_design_between_devices() {
     )
     .unwrap();
     let mut conversation =
-        compact_sessions(vec![host_session("studio")]).with_local_apps(directory);
+        compact_sessions(vec![host_session("studio")]).with_local_apps(directory.clone());
+    conversation.set_terminal_width(30);
     conversation.handle_key(Enter);
     let now = Instant::now();
     let query = conversation.panel_request(now, true).unwrap();
     let Request::Read(subject) = &*query else {
         panic!()
     };
-    let panel = Panel {
-        subject: subject.clone(),
-        revision: 1,
-        focus: Some("books".into()),
-        tabs: vec![PanelTab {
-            id: "books".into(),
-            title: "Reading".into(),
-            app: App::Custom,
-            pinned: true,
-            target: Some(library.apps[0].id.clone()),
-        }],
+    conversation.finish_panel(&query, Some(Answer::Panel(Panel::initial(subject.clone()))));
+    conversation.handle_key(Char('+'));
+    conversation.handle_key(KeyCode::End);
+    let apps = checkpoint(&conversation, 30, "apps-choose.svg");
+    assert!(apps.contains("Custom apps"), "{apps}");
+    conversation.handle_key(Enter);
+    conversation.wait_for_apps();
+    let choices = checkpoint(&conversation, 30, "apps-installed.svg");
+    assert!(
+        choices.contains("Books")
+            && choices.contains("Enter pin")
+            && !choices.contains("Private title"),
+        "{choices}"
+    );
+    execute(
+        &directory,
+        AppsRequest {
+            revision: Some(library.revision),
+            command: AppsCommand::Create {
+                name: "Sketches".into(),
+            },
+        },
+    )
+    .unwrap();
+    conversation.handle_key(Enter);
+    conversation.wait_for_apps();
+    let stale = checkpoint(&conversation, 30, "apps-changed.svg");
+    assert!(
+        stale.contains("Apps changed")
+            && stale.contains("r Reload")
+            && !stale.contains("Enter pin")
+            && !stale.contains("Sketches"),
+        "{stale}"
+    );
+    conversation.handle_key(Char('r'));
+    conversation.wait_for_apps();
+    conversation.handle_key(KeyCode::Down);
+    conversation.handle_key(Enter);
+    conversation.wait_for_apps();
+    let again = checkpoint(&conversation, 30, "apps-reloaded.svg");
+    assert!(
+        again.contains("Sketches") && again.contains("Books"),
+        "{again}"
+    );
+    conversation.handle_key(Enter);
+    conversation.wait_for_apps();
+    let write = conversation.panel_request(now, true).unwrap();
+    let Request::Set(next) = &*write else {
+        panic!("{write:?}")
     };
-    conversation.finish_panel(&query, Some(Answer::Panel(panel)));
+    let tab = next.tabs.last().unwrap();
+    assert_eq!(next.subject, *subject);
+    assert_eq!(next.tabs.len(), 2);
+    assert_eq!(next.focus.as_ref(), Some(&tab.id));
+    assert_eq!(tab.app, App::Custom);
+    assert_eq!(tab.title, "Custom app");
+    assert!(tab.pinned);
+    assert_eq!(tab.target.as_ref(), Some(&library.apps[0].id));
+    let mut saved = next.clone();
+    saved.revision += 1;
+    conversation.finish_panel(&write, Some(Answer::Panel(saved)));
     assert!(conversation.panel_request(now, true).is_none());
-    conversation.handle_key(Char('v'));
+    conversation.set_terminal_width(54);
     conversation.handle_key(Enter);
     conversation.wait_for_apps();
     let pinned = checkpoint(&conversation, 54, "apps-pinned.svg");
@@ -7336,8 +7390,30 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     );
     assert_eq!(state.handle_key(KeyCode::Char('i')), None);
     assert!(session_frame(&state).contains("b Back"));
+    let mut folded = state.clone();
+    folded.handle_key(KeyCode::Char(' '));
+    // A refresh reveals the parent Mission while the citation is folded.
+    let mut child = folded.selected_task().unwrap().clone();
+    child.facets.insert(
+        "vapor.mission".into(),
+        serde_json::json!({"mission_id":"guides","run_id":child.id}),
+    );
+    folded.update_tasks(vec![child]);
+    let fold = scrolling::screen(&folded, 54, 22);
+    assert!(
+        fold.contains("b Back") && !fold.contains("b Mission"),
+        "{fold}"
+    );
+    folded.handle_key(KeyCode::Char('b'));
+    assert_eq!(folded.handle_key(KeyCode::Char('b')), None);
     state.handle_key(KeyCode::Char('b'));
     assert_eq!(checkpoint(&state, 54, "forum-citation-return.svg"), chosen);
+    assert_eq!(
+        scrolling::screen(&folded, 54, 22),
+        scrolling::screen(&state, 54, 22)
+    );
+    folded.handle_key(KeyCode::Char('v'));
+    assert!(scrolling::screen(&folded, 54, 22).contains("b Missions"));
     state.handle_key(KeyCode::F(7));
     click_label(&mut state, &before, "Search");
     state.paste_reading("quiet cove");

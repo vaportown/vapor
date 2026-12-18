@@ -43,22 +43,28 @@ vapor health --session "$SESSION_ID" --json | jq '.development.current.recovery'
 ```
 
 <!-- claim[health.recovery] -->
-Start with `limit_check`. This counts limits Vapor could act on. `detected_by` shows what started each check. Look for `picker` for a rate limit choice, `screen` for a limit on screen or `transcript` for a limit in the client’s log. A retry keeps the first signal. `retrying` means Vapor checked again while waiting for the client to finish writing. `verified` means Vapor had enough evidence to decide what to do. It can still run out of harnesses. Check `switches` to see whether one took over. A screen Vapor never recognized leaves no observation.
+Start with `limit_check`. This counts limits Vapor could act on. `detected_by` shows what started each check. Look for `picker` for a rate limit choice, `screen` for a limit on screen or `transcript` for a limit in the client’s log. In Codex, the weekly meter can sit between a refusal and the editor. A low percentage alone never triggers a switch. A question queued above the idle editor keeps the original session waiting for your answer. A retry keeps the first signal. `retrying` means Vapor checked again while waiting for the client to finish writing. `verified` means Vapor had enough evidence to decide what to do. It can still run out of harnesses. Check `switches` to see whether one took over. A screen Vapor never recognized leaves no observation.
 
 <!-- claim[health.recovery] -->
 Look at `resume` for interrupted work and `recap` for a finished answer. Under `saved`, check whether Vapor found the request, the last final answer, both, or neither. A first request might have no answer yet. Terminal lines can still help when both fields are missing.
 
 <!-- claim[health.recovery] -->
-A handoff stays at `submitted` until Vapor sees work begin or finds the matching answer in the new conversation. If the editor clears and neither signal arrives in time, the attempt counts as `unconfirmed`. Vapor keeps checking without sending more input. An answer to the exact handoff can still change that attempt to `started` and the original switch to `continued`. A new limit or your own input ends the check.
+At a limit, Vapor can recognize a finished Antigravity answer even when the preview is short, the full log arrives first or the service logs a quota error immediately afterward. If only the full log shows a newer request, Vapor waits for the preview and checks again even if the screen stays still. The next client gets a recap request based on the visible terminal. The private log stays behind. For an automatic review in Antigravity, Vapor looks back up to 2 MiB for the request and checks shortened text against the full log. If the request fell outside that window, the records disagree, or the full log already shows another request, Vapor waits. A newer step in the full log also prevents a retry of an earlier error.
 
 <!-- claim[health.recovery] -->
-When automatic follow-ups are on, `recap_review` shows what happened to the original answer after the recap. A `done` decision means the reviewer found no work to continue. With `needs_person`, the decision belongs to you. Both leave the editor alone. A `withheld` review can mean the log is missing the start of a turn, a question is still open or a repeated result belongs to an earlier turn. Vapor can still switch and recap the saved answer.
+A handoff stays at `submitted` until Vapor sees work begin or finds the matching answer in the new conversation. If the editor clears and neither signal arrives in time, the attempt counts as `unconfirmed`. Vapor keeps checking without sending more input. An answer to the exact handoff can still change that attempt to `started` and the original switch to `continued`. A new limit or your own input ends the check. Starting with 0.7.63, Vapor looks for a new Codex log during startup even while the spinner is visible. A change in the log can bring the next check forward when the terminal stays still.
+
+<!-- claim[health.recovery] -->
+When automatic follow-ups are on, `recap_review` shows what happened to the original answer after the recap. A `done` decision means the reviewer found no work to continue. With `needs_person`, the decision belongs to you. Both leave the editor alone. A `withheld` review can mean the log is missing the start of a turn, a question is still open or a repeated result belongs to an earlier turn. Vapor can still switch and recap the saved answer. When a session starts with a request, the review keeps that goal through title changes and harness switches. Starting a new conversation with `/new` or `/clear` retires the goal and pending decisions. When you steer a Codex turn, the review includes your earlier instructions from that turn in order. This also applies when you answer a form on the next turn. If the goal or any of those instructions cannot fit, Vapor skips the review.
 
 <!-- claim[health.recovery] -->
 Check `followup` for ordinary reviews. If a client takes longer than expected to record a follow-up, Vapor releases the editor. A later reply to that exact line can still confirm the attempt. Vapor never sends another Enter for that submission. Starting with 0.7.50, `confirmed_late` counts starts that replaced an unconfirmed attempt. They count once in `started`. Waiting longer adds no retry.
 
 <!-- claim[health.recovery] -->
-If you see `answers_too_long`, the matching form replies together exceeded the review budget. Vapor skips the follow-up to avoid dropping one of your choices. Under `question`, a cleared panel means it left the screen. Vapor cannot tell which answer you gave from that change. Check `transient` for retries after temporary errors.
+If you see `answers_too_long`, Vapor skipped a follow-up because the review would omit part of the session goal, your request, the final response or your form answers. They share a limit of 19,000 characters after redaction. Form answers can use up to 6,000 of those characters and take priority over earlier conversation.
+
+<!-- claim[health.recovery] -->
+Under `question`, a cleared panel means it left the screen. Vapor cannot tell which answer you gave from that change. Check `transient` for retries after temporary errors.
 
 <!-- claim[health.recovery] -->
 If Codex hits another limit while recapping, check `recap_review` after the next switch. Vapor can still review the original answer when the log shows the exact recap request followed only by dated progress messages before the refusal. A missing request time or a tool call during that progress leaves the review on hold.
@@ -225,6 +231,9 @@ With fewer than 20 matched observations per build, Vapor reports too few samples
 
 <!-- claim[health.approval-retention] -->
 Within the 8,192 slots, Vapor protects up to 1,024 recent approvals, 512 switches and 512 automatic recovery attempts. Other observations can use any unfilled slots. Once the updated writer opens the database, the limit applies to older wrappers that keep writing during the update too.
+
+<!-- claim[health.recovery] -->
+Starting with 0.7.63, a session retries a busy Health database for up to 15 milliseconds at startup. If it still cannot open the database, the session runs without recording observations. A missing switch in Health alone cannot tell you whether a pane continued.
 
 Development capture starts off. Vapor stores at most 8,192 observations in a private database under the local state directory. The report covers seven days. Reads and writes expire older observations. Session, Mission, harness, model, and client filters use identifiers hashed with a value specific to this capture period. The observation payload contains counts, times, and fixed outcomes. It excludes prompt text, commands, paths, and replies. Observations stay out of sync and product analytics.
 

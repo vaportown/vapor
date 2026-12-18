@@ -75,6 +75,12 @@ Put flags before `--` when the message begins with a dash, as in `vapor msg send
 | `main` | A new instruction that should wait its turn | After the foreground turn finishes, even if background work continues. |
 | `urgent` | A blocker that requires attention during a turn | During foreground work when the person is free. |
 
+<!-- claim[messaging.fallback] -->
+For `btw` and `urgent`, the host wakes the recipient when it queues a message. The wrapper can type into the first free editor it recognizes during a turn. It checks the full draft before pressing Enter. If the editor stays busy for two minutes, Vapor keeps the message in the local inbox with the outcome `expired`. Use `--mode main` for work that can wait longer.
+
+<!-- claim[messaging.fallback] -->
+The two minutes start when the host queues the message, including a side question that falls back to a main prompt. An older host can omit the deadline. In that case, an updated wrapper can limit only the time it holds a message marked `btw` or `urgent`. A running wrapper keeps its launch version.
+
 ### Delivery readiness states
 
 The [delivery rules](../crates/vapor-core/src/messaging.rs) use the state the wrapper reports to `GET /v1/sessions/{id}/inbox`. Every mode waits while the person types, has a draft in the composer, or has an approval open.
@@ -85,3 +91,6 @@ The [delivery rules](../crates/vapor-core/src/messaging.rs) use the state the wr
 | `turn_done_background_running` | All modes can arrive if the wrapper reports that the foreground prompt is free. |
 | `actively_working` | Only supported side questions and urgent messages can arrive. |
 | `human_active` | Every message waits. |
+
+<!-- claim[messaging.reset] -->
+When Vapor detects `/new` in Codex or Antigravity, or `/clear` in Claude Code, the host retires queued messages and mutes earlier pull request notices for that conversation. The watches continue. If the host lacks inbox reset support, the wrapper pauses session messages and pull request notices, including new ones. Check `vapor land --list` and the forge. Delivery can resume after a conversation reset succeeds on an updated host.
