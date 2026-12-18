@@ -12994,8 +12994,22 @@
     },
     "mission.preview-retry": {
       "path": "crates/vapor-providers/src/mission_routing.rs",
-      "before": ".max(window.and_then(|w| w.resets_at_secs));",
-      "after": ".max(None);",
+      "before": "Some(window) => deadline.max(Some(window.resets_at_secs?)),",
+      "after": "Some(_) => deadline,",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.preview-hidden-provider": {
+      "path": "crates/vapord/src/routing_preview.rs",
+      "before": ".accounts()",
+      "after": ".snapshot()",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.preview-priority": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "ranked.sort_by_cached_key(|a| waiting_only(a));",
+      "after": "ranked.sort_by_cached_key(|a| !waiting_only(a));",
       "expect": ["mission.families"],
       "expectBroken": []
     },
@@ -13246,8 +13260,8 @@
     },
     "mission.family-fable": {
       "path": "crates/vapor-providers/src/mission_routing.rs",
-      "before": "ModelFamily::Fable => Some(\"fable\"),",
-      "after": "ModelFamily::Fable => None,",
+      "before": "ModelFamily::Fable => \"fable\",",
+      "after": "ModelFamily::Fable => return None,",
       "expect": ["mission.families"],
       "expectBroken": []
     },

@@ -696,8 +696,59 @@ fn can_explain_limit(account: &AccountRecord, now: u64) -> bool {
         } => {
             matches!(reason.as_str(), LIMIT_SEEN | METER_LIMIT)
                 && resets_at_secs.is_none_or(|at| at > now)
+                && *vapor_core::lease::provider_readiness(account) == AccountReadiness::Ready
         }
         _ => false,
+    }
+}
+
+/// All current Antigravity Mission families use Gemini quota. A third-party
+/// reset can free the harness without freeing any of those models.
+fn family_limit(
+    account: &AccountRecord,
+    family: ModelFamily,
+    now: u64,
+) -> Option<&vapor_proto::QuotaWindow> {
+    let name = match family {
+        ModelFamily::Fable => "fable",
+        ModelFamily::Opus => "opus",
+        ModelFamily::Sonnet => "sonnet",
+        ModelFamily::Carbon | ModelFamily::Neon | ModelFamily::Hydrogen => {
+            let usage = account.usage.as_ref()?;
+            return usage
+                .groups
+                .iter()
+                .filter(|g| antigravity::is_gemini_group(g))
+                .flat_map(|g| g.five_hour.iter().chain(&g.weekly))
+                .filter(|w| vapor_core::ranking::window_limited(w, usage.observed_at_secs, now))
+                .max_by_key(|w| (w.resets_at_secs.is_none(), w.resets_at_secs));
+        }
+        ModelFamily::Astra | ModelFamily::Sol | ModelFamily::Terra => return None,
+    };
+    claude_usage::model_limit_window(account, Some(name), now)
+}
+
+fn retry_at(
+    account: &AccountRecord,
+    family_window: Option<&vapor_proto::QuotaWindow>,
+    now: u64,
+) -> Option<u64> {
+    use vapor_core::ranking::{account_limit_until, lifts_at, window_limited};
+    // An undated meter has a freshness deadline, not a provider reset time.
+    if let Some(usage) = &account.usage
+        && (account.provider != ProviderKind::Antigravity || usage.groups.is_empty())
+        && usage
+            .five_hour
+            .iter()
+            .chain(&usage.weekly)
+            .any(|w| w.resets_at_secs.is_none() && window_limited(w, usage.observed_at_secs, now))
+    {
+        return None;
+    }
+    let deadline = lifts_at(&account.readiness).max(account_limit_until(account, now));
+    match family_window {
+        Some(window) => deadline.max(Some(window.resets_at_secs?)),
+        None => deadline,
     }
 }
 
@@ -729,7 +780,19 @@ fn collect_routes(
     let mut jobs = Vec::new();
     let install = crate::host_identity::load_host_id(home);
     let hostname = crate::host_identity::local_hostname();
-    for a in vapor_core::rank_accounts(accounts, now) {
+    let waiting_only = |a: &AccountRecord| {
+        a.readiness != AccountReadiness::Ready
+            || vapor_core::ranking::account_limit(a, now)
+            || !order.iter().any(|&family| {
+                family.provider() == a.provider && family_limit(a, family, now).is_none()
+            })
+    };
+    let mut ranked = vapor_core::rank_accounts(accounts, now);
+    if waiting.is_some() {
+        // Queue launch candidates first. Preserve pool order within each class.
+        ranked.sort_by_cached_key(|a| waiting_only(a));
+    }
+    for a in ranked {
         if !crate::host_identity::local_enrollment(a, install.as_ref(), &hostname)
             || !order.iter().any(|f| f.provider() == a.provider)
         {
@@ -737,15 +800,14 @@ fn collect_routes(
         }
         if waiting.is_some() {
             if !can_explain_limit(a, now)
+                || (jobs.len() >= catalog::MAX_JOBS && waiting_only(a))
                 || (a.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET)
                     && vapor_proto::ExclusiveSlotMeta::from_record(a)
                         .is_none_or(|slot| slot.state != vapor_proto::ExclusiveSlotState::Active))
             {
                 continue;
             }
-        } else if a.readiness != AccountReadiness::Ready
-            || vapor_core::ranking::account_limit(a, now)
-        {
+        } else if waiting_only(a) {
             continue;
         }
         let Ok(spec) = adapter_for(a.provider).build_spawn_spec(a, ".", None, &[]) else {
@@ -800,13 +862,7 @@ fn collect_routes(
             if !order.contains(&o.family) || !seen.insert(o.family) {
                 continue;
             }
-            let window = match o.family {
-                ModelFamily::Fable => Some("fable"),
-                ModelFamily::Opus => Some("opus"),
-                ModelFamily::Sonnet => Some("sonnet"),
-                _ => None,
-            }
-            .and_then(|family| claude_usage::model_limit_window(a, Some(family), now));
+            let window = family_limit(a, o.family, now);
             if !account_limited && window.is_none() {
                 routes.push((
                     o.version,
@@ -822,9 +878,7 @@ fn collect_routes(
                     },
                 ));
             } else if let Some(rows) = &mut waiting {
-                let retry_at_secs = vapor_core::ranking::lifts_at(&a.readiness)
-                    .max(vapor_core::ranking::account_limit_until(a, now))
-                    .max(window.and_then(|w| w.resets_at_secs));
+                let retry_at_secs = retry_at(a, window, now);
                 let Offer {
                     family,
                     model,

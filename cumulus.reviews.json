@@ -350,8 +350,8 @@
   "mission.draft": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared MainSidebarView, MainWindowView, MissionWorkspaceModel, and MissionRecoveryTests in Mac 0.14.80 with CI 50197375267 job 154809974447. All four files matched and 39 tests passed, including compact and wide editors, unsent text, attachments, and submitted prompts. The terminal tests covered cancelled review, rejected projects, changed folders, and lost replies. The private restart replay recovered both replies with one new child. Unrecognized host text stayed out of the preview error. In the combined terminal list, the kept Mission chooser from #638 checks authority and revision before sending a draft.",
-    "fingerprint": "67cbe5df8d80e9f3860784f84f41721109e04a387007ae6ee493a55c6d7bfe71"
+    "evidence": "Compared MainSidebarView, MainWindowView, MissionWorkspaceModel, and MissionRecoveryTests in Mac 0.14.80 with CI 50197375267 job 154809974447. All four files matched and 39 tests passed, including compact and wide editors, unsent text, attachments, and submitted prompts. The terminal tests covered cancelled review, rejected projects, changed folders, and lost replies. The private restart replay recovered both replies with one new child. Unrecognized host text stayed out of the preview error. In the combined terminal list, the kept Mission chooser from #638 checks authority and revision before sending a draft. The project error fixture rejected unknown text. The private host accepted the complete preview command from a matching project and returned the same result with project and directory supplied.",
+    "fingerprint": "f48a45d1a50d59558ec75e389dde28edc15daaa34a972ddccf664148ed496c07"
   },
   "mission.effort": {
     "assessment": "supported",
@@ -362,8 +362,8 @@
   "mission.families": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared all three family orders with vapor-core and ran the simulated native catalogs. The newest supported numeric release won. Reversing the output broke both routing claims. In a private daemon, a capped Codex login listed Astra only under waiting. Adding a ready login kept it under routes. A Claude model cap left Opus eligible. Manual holds and signed-out profiles were skipped before discovery.",
-    "fingerprint": "92587049e072c29f731291ec2a76bfe798f32866b349d056e05cc96b41e5b4bc"
+    "evidence": "Compared all three family orders with vapor-core and tested numeric releases and family order in the native CLI fixtures. Reversing the final list broke both routing claims. Verified available and limited Astra, a Claude family with an unknown reset, different Gemini and third-party resets, a stale sign-in under a session limit, and a held Antigravity slot. A private daemon queried only the eligible and capped profiles. The sole ready route survived 256 waiting profiles.",
+    "fingerprint": "4c0dad1d1683cc1c8e653037aae9707fe4759cfdeaacaf3d76ba284636e8ad0f"
   },
   "mission.fuel": {
     "assessment": "supported",

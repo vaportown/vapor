@@ -104,6 +104,14 @@ pub fn parse_agy_models(output: &str) -> Vec<AntigravityModel> {
     models
 }
 
+pub(crate) fn is_gemini_group(g: &QuotaGroup) -> bool {
+    let lower = g.name.trim().to_ascii_lowercase();
+    lower == "gemini"
+        || lower.starts_with("gemini ")
+        || lower.starts_with("gemini-")
+        || lower.starts_with("gemini_")
+}
+
 /// Parses `agy usage --json` output into a canonical [`UsageSnapshot`].
 ///
 /// Unwraps `{"command": {"data": ...}}` and `{"data": ...}` envelopes when
@@ -178,13 +186,6 @@ pub fn parse_agy_usage_json(json: &str, now_secs: u64) -> Result<UsageSnapshot, 
     }
 
     let groups: Vec<QuotaGroup> = groups_by_name.into_values().collect();
-    let is_gemini_group = |g: &QuotaGroup| {
-        let lower = g.name.trim().to_ascii_lowercase();
-        lower == "gemini"
-            || lower.starts_with("gemini ")
-            || lower.starts_with("gemini-")
-            || lower.starts_with("gemini_")
-    };
     let source_groups: Vec<&QuotaGroup> = if groups.iter().any(is_gemini_group) {
         groups.iter().filter(|g| is_gemini_group(g)).collect()
     } else {

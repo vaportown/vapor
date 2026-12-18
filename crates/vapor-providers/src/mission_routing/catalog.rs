@@ -48,6 +48,7 @@ type Answer<'a> = (PathBuf, &'a AccountRecord, Read);
 type Cache = BTreeMap<Key, (Instant, Vec<Offer>)>;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
 const PARALLEL: usize = 4;
+pub(super) const MAX_JOBS: usize = 256;
 const TTL: Duration = Duration::from_secs(60);
 
 fn read(
@@ -124,8 +125,10 @@ pub(super) fn probe_all<'a>(
     jobs: Vec<Job<'a>>,
     discovery: Discovery,
 ) -> Result<Vec<Answer<'a>>, String> {
-    if jobs.len() > 256 {
-        return Err("Model discovery supports up to 256 harnesses".into());
+    if jobs.len() > MAX_JOBS {
+        return Err(format!(
+            "Model discovery supports up to {MAX_JOBS} harnesses"
+        ));
     }
     let deadline = Instant::now() + Duration::from_secs(20);
     let total = jobs.len();

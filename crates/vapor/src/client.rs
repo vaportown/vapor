@@ -3678,7 +3678,7 @@ fn mission_project_hint(
         };
         return match (response.status, error) {
             (400, "Select a project and its matching directory on this host.") => Some(
-                "Run `vapor routing preview` from a Git project directly under ~/src or a folder open in Rex, or pass `--project NAME --cwd PATH` for one.",
+                "Run `vapor routing preview taste` from a Git project directly under ~/src or a folder open in Rex, or pass `--project NAME --cwd PATH` for one.",
             ),
             (400, "Choose an absolute project directory.") => {
                 Some("Pass `--project NAME --cwd PATH` with an absolute folder path on the host.")

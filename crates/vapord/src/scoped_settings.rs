@@ -395,8 +395,15 @@ impl DaemonState {
         &self,
         cwd: PathBuf,
         class: WorkClass,
-        accounts: Vec<AccountRecord>,
+        mut accounts: Vec<AccountRecord>,
     ) -> Result<RoutePreview, String> {
+        // spec[impl harness.slot.exclusive-switching]
+        // All Antigravity rows use one native login. Determine its owner
+        // before filtering holds, including a held owner with a legacy alias.
+        let owner = crate::probe::antigravity_meter_owner(accounts.iter()).cloned();
+        accounts.retain(|a| {
+            a.provider != vapor_proto::ProviderKind::Antigravity || Some(&a.id) == owner.as_ref()
+        });
         let scoped = self.scoped_snapshot().await;
         let orders = scoped.as_ref().map(|s| s.preferences.clone());
         #[cfg(test)]
@@ -563,7 +570,7 @@ fi
                 &root.join("none"),
             ));
         let account = AccountRecord {
-            id: AccountId("fixture".into()),
+            id: AccountId("antigravity:local".into()),
             label: "fixture".into(),
             provider: ProviderKind::Antigravity,
             host_id: None,
@@ -581,6 +588,24 @@ fi
             .await
             .unwrap();
         assert_eq!(preview.routes[0].model, "gemini-9-neon-high");
+        let mut active = account.clone();
+        active.id = AccountId("antigravity:named".into());
+        active.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"active"}),
+        );
+        active.readiness = AccountReadiness::Held {
+            reason: "manual".into(),
+        };
+        let preview = state
+            .model_preview(
+                root.clone(),
+                WorkClass::Taste,
+                vec![account.clone(), active],
+            )
+            .await
+            .unwrap();
+        assert!(preview.routes.is_empty() && preview.waiting.is_empty());
         std::fs::write(root.join("new"), "").unwrap();
         let (routes, _) = state
             .model_routes_under_pressure(

@@ -117,7 +117,7 @@ pub(crate) fn model_limit_window<'a>(
         })
         .filter_map(|group| group.weekly.as_ref())
         .filter(|window| window_limited(window, usage.observed_at_secs, now_secs))
-        .max_by_key(|window| window.resets_at_secs)
+        .max_by_key(|window| (window.resets_at_secs.is_none(), window.resets_at_secs))
 }
 
 /// Whether this Claude harness's meters put its usage limit on some models alone: the
