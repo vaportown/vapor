@@ -4,6 +4,10 @@
     "exclude": ["STYLE.md", "WRITING.md"]
   },
   "evidence": {
+    "view.browser.pin": [
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "pin-browser-session"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "pin-browser-tab"}
+    ],
     "platform.launch.mvp": [{"kind": "journey", "file": "vlint.journeys.json", "key": "launch-terminal"}],
     "files.preview.from-paired-host": [{"kind": "journey", "file": "vlint.journeys.json", "key": "preview-paired-file"}],
     "forum.page.rich": [

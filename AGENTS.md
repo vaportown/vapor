@@ -204,6 +204,8 @@ bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vapo
 bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vaportown-vlint-0.10.0.tgz vlint walk find-session
 ```
 
+Use `vlint walk pin-browser-tab` on any terminal platform to inspect the Browser tab at 42 and 136 columns. The receipt comes from `vlint walk pin-browser-session`. Run that replay on macOS with `VAPOR_BROWSER_CORE` pointing to a matching build of `VaporBrowserCore.swiftmodule` and `libVaporBrowserCore.a`. Put `vapor`, `vapord` and `vapor-plugin-host` in `target/debug` or set `VAPOR_TERMINAL_BINARIES` to their directory. The replay uses a private Unix socket and a synthetic Browser reply. It checks the pin, ordering and manual unpin without opening a page or authorizing input.
+
 For a native terminal on macOS, Linux or Windows, run `cargo build --locked -p vapor -p vapor-plugin-host` and `vlint walk launch-terminal`. To check an extracted package, set `VAPOR_TERMINAL_BINARIES` to its directory. The fixture needs a PTY or ConPTY and private loopback access. It clears inherited credentials and uses a disposable home. Windows CI runs the same fixture against its extracted preview.
 
 Use `vlint walk preview-paired-file` to exercise the opt-in paired reader and the local preview source. The replay uses disposable host state and synthetic device grants. It needs neither a signed app nor a physical device. The release binaries keep their existing feature selection.

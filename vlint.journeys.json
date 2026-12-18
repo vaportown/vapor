@@ -1,6 +1,29 @@
 {
   "version": 1,
   "journeys": {
+    "pin-browser-session": {
+      "title": "Pin a new Browser tab after another edit to the session panel",
+      "start": "An enrolled session in a disposable home uses the built Vapor Browser client. A synthetic browser_open reply names a tab.",
+      "steps": [
+        {"action":"Send a failed reply, a reply for a different request and a URL in place of a tab.","expect":"The Browser client declines all three."},
+        {"action":"Open tab_17 while another edit adds Sources.","expect":"A fresh read recovers the conflict. Forum and Sources stay in order, with one focused Browser tab."},
+        {"action":"Rename the Browser tab, unpin it and report the same page again. Try a different session.","expect":"The manual choice stands and no other session can edit this panel."}
+      ],
+      "run":["python3","scripts/test-browser-panel.py"],
+      "sources":["scripts/test-browser-panel.py","scripts/test-browser-panel.swift","scripts/test-session-approval.py","crates/vapor/src/panel.rs","crates/vapor-tui/tests/documents/browser-panel.json"]
+    },
+    "pin-browser-tab": {
+      "title": "Read the Browser pin in the originating session",
+      "start": "A running session receives the panel confirmed by the Browser client after the concurrent edit.",
+      "steps": [
+        {"action":"Open the updated panel on a narrow screen.","expect":"The selected Browser tab identifies tab_17.","image":"browser-pinned.svg"},
+        {"action":"Widen the terminal and check the other two tabs.","expect":"Forum and Sources still precede Browser.","image":"browser-wide.svg"},
+        {"action":"Unpin the selected tab.","expect":"The footer switches from unpin to pin and no other tab changes.","image":"browser-unpinned.svg"},
+        {"action":"Lose access to the panel.","expect":"The stale target disappears."}
+      ],
+      "run":["cargo","test","--locked","-p","vapor-tui","--test","session_journey","browser_tab_survives"],
+      "sources":["crates/vapor-tui/tests/documents/tab_titles.rs","crates/vapor-tui/tests/documents/browser-panel.json","crates/vapor-tui/src/app/panel.rs"]
+    },
     "launch-terminal": {
       "title": "Open Sessions in a native terminal and find work after a resize",
       "start": "A disposable profile, a private loopback host, a packaged Vapor CLI and its network helper run on macOS, Linux or Windows.",

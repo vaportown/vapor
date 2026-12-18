@@ -705,6 +705,10 @@ impl TuiState {
         }
     }
 
+    pub(crate) fn panel_tab(&self) -> Option<&Tab> {
+        self.panel.active()
+    }
+
     pub(crate) fn panel_focused(&self) -> bool {
         self.panel.focused && !self.panel.collapsed && self.owns_panel()
     }
@@ -1379,7 +1383,7 @@ impl TuiState {
                     self.record(body, WidgetId::Panel(Control::Custom));
                 } else {
                     let hint = match tab.app {
-                        App::Browser => "Browser · Open the shared page in Vapor Browser.",
+                        App::Browser => "Continue in Vapor Browser.",
                         _ => "Open this app on its host.",
                     };
                     let mut lines = vec![Line::styled(hint, muted)];
