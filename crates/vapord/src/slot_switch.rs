@@ -60,8 +60,6 @@ impl Default for SlotSwitchNotes {
     }
 }
 
-impl SlotSwitchNotes {}
-
 fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -461,6 +459,22 @@ impl DaemonState {
                 let _ = state.switch_exclusive_slot(&to, false).await;
             });
         }
+    }
+
+    // Called with the ledger write lock. A full enrollment can carry an
+    // old Switching marker or infer Active while both logins are Switching.
+    // Keep the new identity, but only the verified switch may activate it.
+    pub(crate) fn park_during_switch(&self, row: &mut AccountRecord) -> bool {
+        if row.provider.concurrency_mode() != ProviderConcurrency::ExclusiveHostSlot
+            || !lock(&self.slot_switches().switching).contains(&row.provider)
+            || !crate::trail::local_enrollment(row, self.host_id())
+        {
+            return false;
+        }
+        let mut meta = slot_meta(row);
+        meta.state = ExclusiveSlotState::Parked;
+        meta.apply_to_record(row);
+        true
     }
 
     /// Switches this host's exclusive login slot to `target_id` using Vapor Browser.
@@ -1294,6 +1308,121 @@ mod tests {
                     .accounts()
                     .all(|row| slot_meta(row).state != ExclusiveSlotState::Switching)
             );
+        }
+    }
+
+    // spec[verify harness.slot.exclusive-switching]
+    #[tokio::test]
+    async fn an_import_during_a_switch_parks_only_the_local_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = switch_fixture(dir.path()).await;
+        let _guard = begin_switch(&state, ProviderKind::Antigravity).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        let (response, _) = state
+            .reconcile_local_accounts(&home, vapor_providers::onboarding::Reconcile::Import)
+            .await
+            .unwrap();
+        let local = response
+            .imported
+            .iter()
+            .find(|row| row.id.0 == "antigravity:local")
+            .unwrap();
+        assert_eq!(slot_meta(local).state, ExclusiveSlotState::Parked);
+        assert_eq!(
+            state.ledger().read().await.get_account(&local.id),
+            Some(local)
+        );
+
+        let other = make_agy(
+            "antigravity:other",
+            "other@example.com",
+            &HostId("another-installation".into()),
+            ExclusiveSlotState::Active,
+            0,
+        );
+        let stored = state.upsert_account(other).await.unwrap();
+        assert_eq!(slot_meta(&stored).state, ExclusiveSlotState::Active);
+    }
+
+    // spec[verify harness.slot.exclusive-switching]
+    #[tokio::test]
+    async fn editing_the_profile_during_sign_in_cannot_leave_it_switching() {
+        edit_during_switch(false).await;
+    }
+
+    // spec[verify harness.slot.exclusive-switching]
+    #[tokio::test]
+    async fn adding_a_login_during_sign_in_cannot_activate_it() {
+        edit_during_switch(true).await;
+    }
+
+    async fn edit_during_switch(replace: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, target) = switch_fixture(dir.path()).await;
+        let observe = {
+            let state = state.clone();
+            let id = target.clone();
+            Arc::new(move || {
+                let state = state.clone();
+                let id = id.clone();
+                Box::pin(async move {
+                    let mut row = state
+                        .ledger()
+                        .read()
+                        .await
+                        .get_account(&id)
+                        .unwrap()
+                        .clone();
+                    if replace {
+                        state.remove_account(&id, false).await.unwrap();
+                        // A new registration can see no Active peer during the switch.
+                        row = make_agy(
+                            &id.0,
+                            "new@example.com",
+                            state.host_id(),
+                            ExclusiveSlotState::Active,
+                            0,
+                        );
+                    } else {
+                        row.facets.clear();
+                        row.config_dir = Some("edited-profile".into());
+                    }
+                    let saved = state.upsert_account(row).await.unwrap();
+                    assert_ne!(slot_meta(&saved).state, ExclusiveSlotState::Active);
+                    confirmed().await
+                }) as Email
+            })
+        };
+        let result = state
+            .switch_exclusive_slot_with(
+                &target,
+                true,
+                Arc::new(FakeDriver::default()),
+                || Box::new(DummyBrowser::Online),
+                observe,
+            )
+            .await
+            .unwrap();
+        assert!(!result.switched);
+        // Loading a daemon parks abandoned switches. Inspect the raw file
+        // and live ledger so that restart recovery cannot mask a stale edit.
+        let stored = crate::state::load_snapshot(&dir.path().join("pool.json")).unwrap();
+        let ledger = state.ledger().read().await;
+        for row in [
+            ledger.get_account(&target).unwrap(),
+            stored.accounts.iter().find(|row| row.id == target).unwrap(),
+        ] {
+            let meta = slot_meta(row);
+            assert_eq!(meta.state, ExclusiveSlotState::Parked);
+            assert!(meta.last_switch_error.is_none());
+            assert_eq!(row.readiness, AccountReadiness::Ready);
+            if replace {
+                assert_eq!(meta.email.as_deref(), Some("new@example.com"));
+            } else {
+                assert_eq!(row.config_dir.as_deref(), Some("edited-profile"));
+                assert_eq!(meta.email.as_deref(), Some("two@example.com"));
+            }
         }
     }
 

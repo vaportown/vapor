@@ -4633,10 +4633,14 @@ impl DaemonState {
             // Preserve previously stored exclusive-slot metadata if the edit omitted it.
             if vapor_proto::ExclusiveSlotMeta::from_record(&account).is_none()
                 && let Some(prev) = ledger.get_account(&account_id)
+                && prev.provider == account.provider
                 && let Some(meta) = vapor_proto::ExclusiveSlotMeta::from_record(prev)
+                && (meta.state != vapor_proto::ExclusiveSlotState::Switching
+                    || crate::trail::local_enrollment(&account, self.host_id()))
             {
                 meta.apply_to_record(&mut account);
             }
+            self.park_during_switch(&mut account);
             ledger.upsert_account(account);
             ledger.sync_meter_readiness(&account_id, Self::now_secs());
             let stored = ledger
@@ -4710,9 +4714,20 @@ impl DaemonState {
             .map_err(io::Error::other)?;
         let applied = {
             let mut ledger = self.inner.ledger.write().await;
-            discovered.reconcile(&mut ledger, scope, Self::now_secs(), |row| {
+            let mut applied = discovered.reconcile(&mut ledger, scope, Self::now_secs(), |row| {
                 crate::trail::local_enrollment(row, self.host_id())
-            })
+            });
+            // Only new registrations can claim the slot. A provider
+            // observation on an existing row must keep the switch intact.
+            for row in &mut applied.response.imported {
+                if self.park_during_switch(row) {
+                    ledger.upsert_account(row.clone());
+                    if let Some(event) = applied.changed.iter_mut().find(|a| a.id == row.id) {
+                        event.clone_from(row);
+                    }
+                }
+            }
+            applied
         };
         *self.inner.runtime.native_codex_displays.write().await = applied.native_displays;
         if !applied.changed.is_empty() {
