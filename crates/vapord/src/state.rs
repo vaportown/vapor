@@ -43,6 +43,7 @@ use crate::rex_client::{
 };
 use crate::tasks::TaskStore;
 use vapor_store::VaporStore;
+use vapor_store::landings::{LandingReaders, LandingRow};
 
 use crate::spawn_background;
 
@@ -1167,6 +1168,25 @@ impl DaemonState {
     /// The landing supervisor's in-memory notes.
     pub(crate) fn landing_notes(&self) -> &crate::landing::LandingNotes {
         &self.inner.runtime.landing
+    }
+
+    /// A recovered session can have a new wrapper on the same record. Capture
+    /// the wrapper that owns each notice before publishing it. Lock tasks
+    /// before the store, in the same order as session recovery.
+    // spec[impl session.commands.durable+2]
+    pub(crate) fn landing_with_readers(
+        &self,
+        db: &VaporStore,
+        id: &str,
+    ) -> Result<Option<(LandingRow, LandingReaders)>, String> {
+        let tasks = self
+            .inner
+            .tasks
+            .read()
+            .map_err(|_| "task store lock poisoned")?;
+        db.landing_with_readers(id, |record| {
+            Some(tasks.by_id(record)?.session_id.as_ref()?.0.as_str())
+        })
     }
 
     /// Sets one facet of a session record and publishes the change. Returns whether

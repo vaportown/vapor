@@ -4,7 +4,6 @@
 //! A refused Gemini turn can use a second allowance in the same Antigravity
 //! conversation. The one-turn command leaves the person's preferred model alone.
 use super::*;
-use vapor_proto::TranscriptWatermark;
 
 pub(super) struct Client {
     program: String,
@@ -63,7 +62,7 @@ pub(super) struct Refusal<'a> {
     pub input: u64,
     pub reader: &'a FailureReader,
     pub source: Option<&'a Path>,
-    pub watermark: Option<&'a TranscriptWatermark>,
+    pub snapshot: Option<&'a AntigravityLimitSnapshot>,
 }
 
 impl Refusal<'_> {
@@ -71,9 +70,9 @@ impl Refusal<'_> {
         self.reader
             .antigravity_conversation()
             .is_ok_and(|path| self.source == path.as_deref())
-            && match (self.source, self.watermark) {
+            && match (self.source, self.snapshot) {
                 (None, None) => true,
-                (Some(_), Some(w)) => stage::watermark_unchanged(w).unwrap_or(false),
+                (Some(_), Some(logs)) => logs.unchanged(),
                 _ => false,
             }
     }

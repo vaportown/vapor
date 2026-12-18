@@ -5,6 +5,115 @@
 
 use super::*;
 
+// spec[verify session.rotation.at-limit]
+#[test]
+fn only_complete_terminal_replies_preserve_the_handoff() {
+    let reports: &[&[u8]] = &[
+        b"\x1b[I",
+        b"\x1b[O",
+        b"\x1b]10;rgb:FF/0b/12\x07",
+        b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\",
+        b"\x1b]12;rgb:f/F/f\x07",
+    ];
+    let router = || InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
+    for report in reports.iter().copied().chain([reports.concat().as_slice()]) {
+        let r = router();
+        r.forward(b"previous input");
+        r.forward(b"\x1b[O");
+        let before = r.input_generation();
+        let replies = r.input.handoff_replies.load(Ordering::SeqCst);
+        r.forward(report);
+        assert!(
+            !r.input_current(before),
+            "a read must cancel a pending switch"
+        );
+        assert!(r.handoff_current(before, replies));
+        let key = r.input.observe(b"x".as_slice());
+        assert!(!r.handoff_current(before, replies), "the key is queued");
+        r.forward_observed(key);
+        r.forward(report);
+        assert!(!r.handoff_current(before, replies));
+    }
+    for &report in reports {
+        for end in 0..report.len() {
+            assert!(!limit_input::handoff_replies_only(&report[..end]));
+        }
+        for other in [
+            b"\r".as_slice(),
+            b"x",
+            b"\x1b[B",
+            b"\x1b[<0;2;4M",
+            b"\x1b[200~",
+            b"\x1b[1;2R",
+            b"\x1b]11;rgb:f/0/g\x07",
+            b"\x1b]10;rgb:aaaaa/0/0\x07",
+            b"\x1b]10;rgb:0//0\x07",
+            b"\x1b]12;rgb:0/0/0\r\x07",
+            b"\x1b]0;title\x07",
+        ] {
+            for input in [[report, other].concat(), [other, report].concat()] {
+                let r = router();
+                r.forward(&input);
+                assert!(!r.handoff_current(0, 0), "{input:?}");
+            }
+        }
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_changed_codex_prefix_cannot_authorize_a_later_matching_draft() {
+    let prompt = "You are continuing an active session with a pending request";
+    let idle = vapor_vt::samples::CODEX_IDLE;
+    let draft = |text: &str| idle.replace("Ask Codex to do anything", text);
+    let prefix = draft("You are continuing");
+    let full = draft(prompt);
+    for conflict in [
+        idle.to_owned(),
+        draft("You are"),
+        draft("Another draft"),
+        vapor_vt::samples::CODEX_WORKING.to_owned(),
+        vapor_vt::samples::CODEX_FOLDER_QUESTION.to_owned(),
+        vapor_vt::samples::CODEX_USAGE_LIMIT.to_owned(),
+    ] {
+        for separate_reads in [true, false] {
+            let (mut pty, tx, written, pace) = idle_handoff_client();
+            pty.provider = ProviderKind::Codex;
+            pty.draw(idle.as_bytes());
+            let queued = Cell::new(false);
+            let outcome = pty
+                .deliver_prompt(
+                    prompt,
+                    &mut Vec::new(),
+                    &pace,
+                    false,
+                    &mut health::RecoveryWatch::default(),
+                    || {
+                        if !written.text().is_empty() && !queued.replace(true) {
+                            let frames = [&prefix, &conflict, &full];
+                            if separate_reads {
+                                for frame in frames {
+                                    tx.send(PtyEvent::Output(frame.as_bytes().to_vec()))
+                                        .unwrap();
+                                }
+                            } else {
+                                tx.send(PtyEvent::Output(
+                                    format!("{prefix}{conflict}{full}").into_bytes(),
+                                ))
+                                .unwrap();
+                            }
+                        }
+                        false
+                    },
+                )
+                .unwrap();
+            assert!(queued.get(), "{outcome:?}");
+            assert_eq!(written.text(), prompt, "{outcome:?} {conflict:?}");
+            assert_eq!(pty.enters_written.get(), 0);
+        }
+    }
+}
+
 // spec[verify session.rotation.none-left]
 #[test]
 fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
@@ -63,6 +172,73 @@ fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
             assert!(written.0.lock().unwrap().is_empty());
         }
     }
+}
+
+// spec[verify approval-request.reread] spec[verify session.rotation.at-limit]
+#[test]
+fn only_an_advertised_approval_key_can_leave_the_editor_after_confirmed_work() {
+    let (mut pty, _reader, _written, _) = idle_handoff_client();
+    let (provider, menu, work, _) = approval_screens()[1];
+    pty.provider = provider;
+    let start = Instant::now();
+    let mut input =
+        |menu: &str, prior: &[u8], key: &[u8], later: &[u8], answered: bool, work: &str| {
+            let router = InputRouter::new(Arc::clone(&pty.writer));
+            let mut turns = LimitTurns::default();
+            router.forward(prior);
+            turns.observe(router.selection(), || false);
+            pty.draw(menu.as_bytes());
+            let view = ScreenView::read(&pty);
+            assert!(matches!(
+                pty.approval_frame(&view, start),
+                ApprovalFrame::Visible(..)
+            ));
+            router.forward(key);
+            assert!(!turns.observe_screen(router.selection(), &view, &pty, answered));
+            pty.draw(work.as_bytes());
+            let view = ScreenView::read(&pty);
+            let frame = pty.approval_frame(&view, start);
+            assert!(matches!(frame, ApprovalFrame::SettlingProgress(_)));
+            turns.finish_approval(frame, &view, &router);
+            assert!(router.has_draft(), "the first redraw cannot release a key");
+            router.forward(later);
+            let frame = pty.approval_frame(&view, start + APPROVAL_REDRAW_SETTLE);
+            assert!(matches!(frame, ApprovalFrame::Progress));
+            turns.finish_approval(frame, &view, &router);
+            router
+        };
+    let wrapped = menu.replace(
+        "  2. No,",
+        "  2. Yes, and don't ask again for commands that start with\r\n     `cargo test` (p)\r\n  3. No,",
+    );
+    let router = input(&wrapped, b"", b"p", b"", false, work);
+    assert!(!router.has_draft(), "shortcut on a continuation row");
+    router.forward(b"/new\r");
+    assert_eq!(router.conversation_resets(provider), 1);
+    let quoted = wrapped.replace("with\r\n", "with (x)\r\n");
+    assert!(input(&quoted, b"", b"x", b"", false, work).has_draft());
+    for key in [
+        b"x".as_slice(),
+        b"p",
+        b"yy",
+        b"\x15y",
+        b"\x1b[200~y\x1b[201~",
+    ] {
+        assert!(
+            input(menu, b"", key, b"", false, work).has_draft(),
+            "{key:?}"
+        );
+    }
+    assert!(input(menu, b"draft", b"y", b"", false, work).has_draft());
+    assert!(input(menu, b"", b"y", b"next draft", false, work).has_draft());
+    assert!(input(menu, b"", b"y", b"", true, work).has_draft());
+    let occupied = work.replace("Ask Codex to do anything", "y");
+    assert!(input(menu, b"", b"y", b"", false, &occupied).has_draft());
+    let router = input(menu, b"", b"y", b"\x1b[I", false, work);
+    assert!(!router.has_draft());
+    assert_eq!(router.enters(), 0);
+    router.forward(b"/new\r");
+    assert_eq!(router.conversation_resets(provider), 1);
 }
 
 // spec[verify session.rotation.at-limit]
@@ -452,15 +628,139 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
 }
 
 #[test]
+fn only_a_delayed_first_echo_can_retry_enter() {
+    struct LateEcho {
+        output: ScriptedReader,
+        frames: Vec<Vec<u8>>,
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Write for LateEcho {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes == b"\r" {
+                self.entered.store(true, Ordering::Release);
+                for frame in &self.frames {
+                    self.output.send(PtyEvent::Output(frame.clone())).unwrap();
+                }
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let menu = vapor_vt::samples::CLAUDE_LIMIT_MENU;
+    let draft = vapor_vt::samples::CLAUDE_IDLE.replace("❯ ", "❯ Resume the guide check");
+    let idle = vapor_vt::samples::CLAUDE_IDLE;
+    let working = vapor_vt::samples::CLAUDE_WORKING;
+    let cases = [
+        (String::new(), 2),
+        (format!("\x1b[?2026h{menu}\x1b[?2026l"), 1),
+        (menu.to_owned(), 1),
+        (format!("{draft}{}", vapor_vt::samples::CLAUDE_IDLE), 1),
+        (
+            format!(
+                "\x1b[?2026h{draft}\x1b[?2026l\x1b[?2026h{}\x1b[?2026l",
+                vapor_vt::samples::CLAUDE_IDLE
+            ),
+            1,
+        ),
+        (
+            "\x1b]7501;state=blocked:kind=question\x07\x1b]7501;state=idle\x07".to_owned(),
+            1,
+        ),
+    ];
+    let standard = cases
+        .into_iter()
+        .map(|(p, n)| (p, None, n))
+        .chain([
+            (String::new(), Some(working), 1),
+            (String::new(), Some(idle), 1),
+            (String::new(), Some(menu), 1),
+        ])
+        .map(|(prefix, before, n)| (vec![format!("{prefix}{draft}").into_bytes()], before, n));
+    let partial = b"\x1b[4;3HResume ".to_vec();
+    let rest = b"the guide check".to_vec();
+    let split = [
+        (vec![partial.clone(), rest], None, 2),
+        (vec![partial.clone()], None, 1),
+        (
+            vec![partial, idle.as_bytes().to_vec(), draft.as_bytes().to_vec()],
+            None,
+            1,
+        ),
+        (
+            vec![b"\x1b[4;3HOther".to_vec(), draft.as_bytes().to_vec()],
+            None,
+            1,
+        ),
+    ];
+    let clipped = idle.replace("❯ ", "❯ You are continuing an active coding session");
+    let full = clipped.replace(
+        "coding session",
+        "coding session\r\n  and should not publish",
+    );
+    let long_line = "You are continuing an active coding session and should not publish";
+    let long = [
+        (vec![clipped.as_bytes().to_vec()], None, 2),
+        (
+            vec![full.as_bytes().to_vec(), clipped.as_bytes().to_vec()],
+            None,
+            1,
+        ),
+        (vec![full.as_bytes().to_vec()], Some(clipped.as_str()), 1),
+    ];
+    let short = standard
+        .chain(split)
+        .map(|case| ("Resume the guide check", draft.as_str(), case));
+    let long = long
+        .into_iter()
+        .map(|case| (long_line, full.as_str(), case));
+    for (index, (line, echo, (frames, before_retry, expected))) in short.chain(long).enumerate() {
+        let (mut pty, tx, _, pace) = idle_handoff_client();
+        assert!(pty.may_retry_first_echo());
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        pty.writer = Arc::new(Mutex::new(Box::new(LateEcho {
+            output: tx.clone(),
+            frames,
+            entered: Arc::clone(&entered),
+        })));
+        let outcome = pty
+            .deliver_prompt(
+                line,
+                &mut Vec::new(),
+                &pace,
+                false,
+                &mut health::RecoveryWatch::default(),
+                || {
+                    if let Some(frame) = before_retry
+                        && entered.swap(false, Ordering::AcqRel)
+                    {
+                        for text in [frame, echo] {
+                            tx.send(PtyEvent::Output(text.as_bytes().to_vec())).unwrap();
+                        }
+                    }
+                    false
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            pty.enters_written.get(),
+            expected,
+            "case {index}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
 fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
     struct Reports {
         tx: ScriptedReader,
-        after_enter: &'static [u8],
+        after_enter: Vec<u8>,
     }
     impl Write for Reports {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             let output = if bytes == b"\r" {
-                self.after_enter
+                self.after_enter.as_slice()
             } else {
                 "\x1b[2J\x1b[H› Resume the guide check\r\n\r\n  GPT-6.2-Astra ultra · ~/src/demo\r\n".as_bytes()
             };
@@ -474,7 +774,9 @@ fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
     let working = b"\x1b]7501;state=working:app=fixture\x07";
     let blocked = b"\x1b]7501;state=blocked:kind=question\x07";
     let done = b"\x1b]7501;state=working\x07\x1b]7501;state=done\x07";
+    let redraw = format!("\x1b[2J\x1b[Hsent\r\n{}", vapor_vt::samples::CODEX_WORKING);
     for (report, expected) in [
+        (redraw.as_bytes(), PromptDelivery::Sent { enters: 1 }),
         (working.as_slice(), PromptDelivery::Sent { enters: 1 }),
         (blocked.as_slice(), PromptDelivery::Unconfirmed),
         (done.as_slice(), PromptDelivery::Unconfirmed),
@@ -491,7 +793,7 @@ fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
         pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
         pty.writer = Arc::new(Mutex::new(Box::new(Reports {
             tx,
-            after_enter: report,
+            after_enter: report.to_vec(),
         })));
         let delivery = pty
             .deliver_prompt(
@@ -506,6 +808,429 @@ fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
         assert_eq!(pty.enters_written.get(), 1, "{delivery:?}");
         assert_eq!(delivery, expected);
     }
+}
+
+// spec[verify session.rotation.at-limit] spec[verify health.sample.evidence]
+#[test]
+fn an_overdue_handoff_sees_the_receipt_before_the_next_idle_poll() {
+    for signal in ["silent", "redraw", "idle_reader"] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("rollout.jsonl");
+        let (mut pty, _tx, written, pace) = idle_handoff_client();
+        let source = pty.account.clone();
+        pty.provider = ProviderKind::Codex;
+        pty.account.provider = ProviderKind::Codex;
+        pty.account.id = AccountId("codex:late".into());
+        pty.started_at = UNIX_EPOCH;
+        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        let action = stage::HandoffAction::Recap;
+        let mut bundle = claude::ClaudeAdapter::build_session_handoff(
+            &SessionId("fixture".into()),
+            &pty.cwd,
+            &source,
+            &pty.account,
+            "Check both builds.",
+            dir.path(),
+            stage::HandoffSource {
+                path: None,
+                action,
+                previous: None,
+            },
+        )
+        .unwrap();
+        bundle.continuation_prompt = "Read the saved answer.".into();
+        let health = health::Health::default();
+        let mut timing = health.switching(0, false);
+        let check = DeliveryCheck::after(
+            health.watch(),
+            &mut timing,
+            PromptDelivery::Sent { enters: 1 },
+            &pty,
+            pace,
+            true,
+        );
+        assert!(check.is_some());
+        let mut pending = PendingHandoff {
+            bundle: Box::new(bundle),
+            check,
+            action,
+            completed: None,
+            generation: 0,
+            submission: Submission::Submitted,
+        };
+        let mut reader = FailureReader::new(&pty, &pty.cwd);
+        reader.child_pid = Some(42);
+        reader.probed_output = Some(pty.last_change);
+        reader.tree_path = Some(log.clone());
+        let idle = ScreenView::read(&pty);
+        let now = Instant::now();
+        let write = |prompt: &str| {
+            let user = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":prompt}});
+            let end = serde_json::json!({"type":"event_msg","timestamp":"2026-12-12T01:00:12.000Z","payload":{"type":"task_complete","turn_id":"new","last_agent_message":"The first build passed."}});
+            fs::write(&log, format!("{user}\n{end}\n")).unwrap();
+        };
+        write("A different request.");
+        let due = now + Duration::from_secs(88);
+        assert!(matches!(
+            pending.verify(&pty, &idle, &mut reader, due, pace),
+            HandoffNotice::Show
+        ));
+        assert!(pending.check.is_some());
+        // Default pacing has switched from the first 86 seconds of watching
+        // to a 20 second idle delay. The client can finish during that gap.
+        write("Read the saved answer.");
+        let arrived = now + Duration::from_secs(94);
+        let probe = match signal {
+            "silent" => arrived,
+            "redraw" => {
+                pty.last_output = due + Duration::from_secs(1);
+                pty.last_output + pace.output_quiet
+            }
+            _ => {
+                assert!(reader.read_fresh_usage_limit(pty.last_change).is_none());
+                due + Duration::from_secs(1)
+            }
+        };
+        assert!(
+            matches!(
+                pending.verify(&pty, &idle, &mut reader, probe, pace),
+                HandoffNotice::Clear
+            ),
+            "{signal}"
+        );
+        assert!(pending.check.is_none());
+        assert!(written.text().is_empty());
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_logged_limit_must_wait_for_the_first_visible_frame() {
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.screen = VtScreen::new(24, 100, SCREEN_SCROLLBACK);
+    pty.draw(b"\x1b]2;Starting\x07");
+    assert!(!pty.transcript_limit_current(u64::MAX));
+    pty.draw(b"Unrecognized layout");
+    assert!(pty.transcript_limit_current(u64::MAX));
+    pty.draw(b"\x1b[2J\x1b[H");
+    assert!(!pty.transcript_limit_current(u64::MAX));
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_known_full_writer_prevents_screen_review_while_the_preview_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Antigravity;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    reader.child_pid = None;
+    reader.agy_brain = Some(dir.path().to_owned());
+    let id = "11111111-2222-4333-8444-000000000003";
+    let logs = dir.path().join(id).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let full = logs.join("transcript_full.jsonl");
+    let output = pty.last_change;
+    assert!(matches!(
+        reader.read_completed_turn(output),
+        CompletedTurnRead::NoTranscript
+    ));
+    let request = serde_json::json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+        "step_index":3,"content":"Wait for me."});
+    fs::write(&full, format!("{request}\n")).unwrap();
+    assert!(matches!(
+        reader.antigravity_writer(vec![full.clone()]),
+        Err(AntigravityWriterError::WaitingForPreview)
+    ));
+    // The earlier miss is cached. Neither the cache nor a closed writer
+    // can turn the old answer on screen into the latest completed turn.
+    for frame in [output, output + Duration::from_secs(1)] {
+        assert!(matches!(
+            reader.read_completed_turn(frame),
+            CompletedTurnRead::NotCompleted
+        ));
+    }
+    let primary = logs.join("transcript.jsonl");
+    let reply = serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "step_index":4,"created_at":"2026-12-13T01:00:02Z","content":"Waiting."});
+    for file in [&primary, &full] {
+        fs::write(file, format!("{request}\n{reply}\n")).unwrap();
+    }
+    assert!(matches!(
+        reader.read_completed_turn(output + Duration::from_secs(2)),
+        CompletedTurnRead::Found(turn) if turn.assistant_response == "Waiting."
+    ));
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_newer_full_step_vetoes_an_antigravity_retry_at_paste_and_enter() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Antigravity;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    reader.child_pid = None;
+    reader.agy_brain = Some(dir.path().to_owned());
+    let id = "11111111-2222-4333-8444-000000000003";
+    reader.set_native_id(Some(id));
+    let logs = dir.path().join(id).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let primary = logs.join("transcript.jsonl");
+    let full = logs.join("transcript_full.jsonl");
+    let error = serde_json::json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE",
+        "step_index":2,"created_at":"2026-12-13T01:00:02Z","error":"UNAVAILABLE (code 503)"});
+    fs::write(&primary, format!("{error}\n")).unwrap();
+    let output = pty.last_change;
+    for later in [
+        serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "step_index":3,"created_at":"2026-12-13T01:00:03Z","content":"Finished."}),
+        serde_json::json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+            "step_index":3,"content":"Wait for me."}),
+        serde_json::json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE",
+            "step_index":3,"error":"quota exceeded"}),
+    ] {
+        fs::write(&full, format!("{error}\n")).unwrap();
+        assert!(matches!(
+            reader.continuation_failure(output),
+            FailureRead::Ready(Some(f)) if f.kind == FailureKind::Transient
+        ));
+        fs::write(&full, format!("{error}\n{later}\n")).unwrap();
+        assert!(matches!(
+            reader.continuation_failure(output),
+            FailureRead::Ready(None)
+        ));
+    }
+    fs::write(&full, format!("{error}\n{{")).unwrap();
+    assert!(matches!(
+        reader.continuation_failure(output),
+        FailureRead::Ready(None)
+    ));
+}
+
+// spec[verify session.rotation.at-limit] spec[verify health.sample.evidence]
+#[test]
+fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Antigravity;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    let id = "11111111-2222-4333-8444-000000000003";
+    reader.child_pid = None;
+    reader.agy_brain = Some(dir.path().to_owned());
+    reader.set_native_id(Some(id));
+    let output = pty.last_change;
+    let now = Instant::now();
+    let mut watch = TranscriptWatch::default();
+    assert!(matches!(
+        reader.read_completed_turn(output),
+        CompletedTurnRead::NoTranscript
+    ));
+    assert!(!watch.changed(&mut reader, output, now, pace));
+
+    let logs = dir.path().join(id).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let primary = logs.join("transcript.jsonl");
+    let full = logs.join("transcript_full.jsonl");
+    let request = serde_json::json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+        "step_index":1,"content":"Check both builds."});
+    let mut reply = serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "step_index":2,"created_at":"2026-12-13T01:00:02Z",
+        "content":"Passed.","truncated_fields":["content"]});
+    fs::write(&primary, format!("{request}\n{reply}\n")).unwrap();
+    reader.probe_finished = now.checked_sub(Duration::from_secs(6));
+    assert!(watch.changed(&mut reader, output, now + Duration::from_secs(6), pace));
+    assert!(matches!(
+        reader.read_completed_turn(output),
+        CompletedTurnRead::NotCompleted
+    ));
+    let revision = stage::TranscriptRevision::read(&primary).unwrap();
+    assert!(
+        AntigravityLimitSnapshot::read(&revision)
+            .unwrap()
+            .answer_ms
+            .is_some()
+    );
+    reply["truncated_fields"] = serde_json::json!([]);
+    reply["content"] = serde_json::json!("Passed. Which target should I deploy?");
+    fs::write(&full, reply.to_string()).unwrap();
+    assert!(matches!(
+        reader.read_completed_turn(output),
+        CompletedTurnRead::NotCompleted
+    ));
+    fs::write(&full, format!("{reply}\n")).unwrap();
+    assert!(watch.changed(&mut reader, output, now + Duration::from_secs(7), pace));
+    let CompletedTurnRead::Found(turn) = reader.read_completed_turn(output) else {
+        panic!("waiting despite the full reply")
+    };
+    assert_eq!(turn.assistant_response, reply["content"]);
+    assert!(!watch.changed(&mut reader, output, now + Duration::from_secs(8), pace));
+    assert!(written.text().is_empty());
+}
+
+// spec[verify session.commands.durable+2] spec[verify session.rotation.at-limit]
+#[test]
+fn resetting_the_goal_discards_queued_and_partly_drawn_titles() {
+    let mut config = RunnerConfig::new(ProviderKind::Codex, ".");
+    config.initial_prompt = Some("x".repeat(19_001));
+    let mut context = ConversationContext::new(&config);
+    let mut followup = AutoFollowup::new(true, 1, 0, config.pace);
+    let mut continuation = Continuation::new(true, 0);
+    let mut inbox = InboxAtExit {
+        inbox: Inbox::new(config.pace),
+        link: None,
+    };
+    context
+        .titles
+        .feed(b"\x1b]2;Prior task\x07\x1b]2;Still old");
+    followup.client_replaced(1, 0);
+    assert_eq!(context.followup_goal(), config.initial_prompt.as_deref());
+    context.reset(&mut inbox, &mut continuation, &mut followup, &mut None);
+    context.titles.feed(b" text\x07");
+    assert!(context.take_title(None).is_none());
+    assert!(context.followup_goal().is_none());
+    context.titles.feed(b"\x1b]2;New task\x07");
+    context.facts.task = context.take_title(Some(Instant::now()));
+    assert_eq!(context.followup_goal(), Some("New task"));
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn the_session_goal_survives_title_changes_and_respects_private_mailboxes() {
+    let mut config = RunnerConfig::new(ProviderKind::Claude, ".");
+    let title = Some("Build complete");
+    let goal = |config: &RunnerConfig| {
+        let mut context = ConversationContext::new(config);
+        context.facts.task = title.map(str::to_owned);
+        context.followup_goal().map(str::to_owned)
+    };
+    assert_eq!(goal(&config).as_deref(), title);
+    config.initial_prompt = Some("  ".into());
+    assert_eq!(goal(&config).as_deref(), title);
+    config.initial_prompt = Some(format!("{} Ask first.", "line ".repeat(500)));
+    assert_eq!(goal(&config), config.initial_prompt);
+    config.private_mailbox = true;
+    for tick in [Some(Instant::now()), None] {
+        let mut context = ConversationContext::new(&config);
+        assert!(context.facts.task.is_none());
+        context.titles.feed(b"\x1b]2;Private title\x07");
+        assert!(context.take_title(tick).is_none());
+    }
+    assert!(goal(&config).is_none());
+    config.initial_prompt = None;
+    assert!(goal(&config).is_none());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn the_first_writer_can_close_while_the_terminal_is_still_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("rollout.jsonl");
+    fs::write(&log, "{}\n").unwrap();
+    let (mut pty, _tx, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    let now = Instant::now();
+    let output = pty.last_change;
+    reader.child_pid = Some(42);
+    reader.probe_finished = Some(now);
+    reader.probed_output = Some(output);
+    let (tx, result) = mpsc::sync_channel(1);
+    reader.probe = Some(ConversationProbe { output, result });
+    tx.send(Some(log.clone())).unwrap();
+    reader.watch_first_writer(false, output, now);
+    assert!(reader.last_verified_codex.is_none());
+    // Redrawing cannot bypass the retry throttle or consume an older
+    // generation. A result for the current frame is immediately usable.
+    let repaint = output + Duration::from_millis(2);
+    reader.watch_first_writer(true, repaint, now + Duration::from_millis(2));
+    assert!(reader.last_verified_codex.is_none());
+    assert!(reader.probe.is_some());
+    let (tx, result) = mpsc::sync_channel(1);
+    reader.probe = Some(ConversationProbe {
+        output: repaint,
+        result,
+    });
+    tx.send(Some(log.clone())).unwrap();
+    reader.watch_first_writer(true, repaint, now + Duration::from_millis(4));
+    assert!(reader.probe.is_none());
+    assert_eq!(reader.last_verified_codex.as_ref(), Some(&log));
+    // Another repaint after discovery cannot launch a background scan.
+    reader.watch_first_writer(
+        true,
+        repaint + Duration::from_secs(1),
+        now + Duration::from_secs(1),
+    );
+    assert!(reader.probe.is_none());
+    assert!(reader.waiting_for_writer.is_none());
+    assert!(written.text().is_empty());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn only_a_submission_can_shorten_a_missing_writer_retry() {
+    let (mut pty, _tx, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    let now = Instant::now();
+    let idle = Duration::from_secs(5);
+    assert_eq!(reader.writer_retry_after(now), idle);
+    for (elapsed, delay_ms) in [(0, 200), (6, 200), (12, 1_000), (94, 1_000), (120, 5_000)] {
+        let at = now + Duration::from_secs(elapsed);
+        reader.watch_first_writer(true, now, at);
+        assert_eq!(
+            reader.writer_retry_after(at),
+            Duration::from_millis(delay_ms)
+        );
+    }
+    let at = now + Duration::from_secs(121);
+    reader.watch_first_writer(false, now, at);
+    reader.watch_first_writer(true, now, at);
+    assert_eq!(reader.writer_retry_after(at), Duration::from_millis(200));
+    reader.watch_first_writer(false, now, at);
+    assert_eq!(reader.writer_retry_after(at), idle);
+    reader.last_verified_codex = Some(PathBuf::from("known.jsonl"));
+    reader.watch_first_writer(true, now, at);
+    assert_eq!(reader.writer_retry_after(at), idle);
+    assert!(written.text().is_empty());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_late_write_to_a_verified_log_after_close_wakes_once_without_new_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("rollout.jsonl");
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    reader.child_pid = Some(42);
+    let now = Instant::now();
+    let output = pty.last_change;
+    reader.probed_output = Some(output);
+    reader.probe_finished = Some(now);
+    reader.last_verified_codex = Some(log.clone());
+    // A previous scan verified this file. The process no longer holds it
+    // open, so a failure lookup alone cannot report the new revision.
+    let mut watch = TranscriptWatch::default();
+    let step = Duration::from_secs(1);
+    fs::write(&log, "first\n").unwrap();
+    assert!(watch.changed(&mut reader, output, now, pace));
+    assert!(!watch.changed(&mut reader, output, now + step, pace));
+    fs::write(&log, "second\n").unwrap();
+    for ms in 1..1_000 {
+        assert!(!watch.changed(
+            &mut reader,
+            output,
+            now + step + Duration::from_millis(ms),
+            pace
+        ));
+    }
+    assert!(watch.changed(&mut reader, output, now + step * 2, pace));
+    assert!(!watch.changed(&mut reader, output, now + step * 3, pace));
+    reader.last_verified_codex = None;
+    fs::write(&log, "unowned\n").unwrap();
+    assert!(!watch.changed(&mut reader, output, now + step * 4, pace));
+    assert!(reader.last.is_none());
+    assert!(written.text().is_empty());
 }
 
 // spec[verify session.rotation.at-limit]
@@ -552,6 +1277,7 @@ fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
     reader.probed_output = Some(output);
     reader.probe = Some(ConversationProbe { output, result });
     reader.probe_finished = Some(output);
+    reader.waiting_for_writer = Some(output);
     let dir = unique_temp_dir("previous-conversation");
     let previous = dir.join("previous.jsonl");
     fs::write(&previous, "{}\n").unwrap();
@@ -561,6 +1287,7 @@ fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
     reader.set_native_id(Some("second"));
     assert!(reader.tree_path.is_none() && reader.last_verified_codex.is_none());
     assert!(reader.probe.is_none() && reader.probe_finished.is_none());
+    assert!(reader.waiting_for_writer.is_none());
     assert!(reader.probed_output.is_none() && reader.last.is_none());
 }
 
@@ -711,6 +1438,217 @@ fn a_rollout_check_rejects_an_old_worker_after_changing_files_or_appending() {
     ));
 }
 
+#[test]
+fn two_writable_codex_roots_are_ambiguous_even_when_one_is_newer() {
+    let dir = unique_temp_dir("active-roots");
+    let sessions = dir.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let make = |name: &str, source: &str, time| {
+        let path = sessions.join(format!("rollout-{name}.jsonl"));
+        fs::write(&path, format!(r#"{{"type":"session_meta","payload":{{"source":"cli","thread_source":"{source}","cwd":"/app"}}}}"#)).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(time))
+            .unwrap();
+        path.canonicalize().unwrap()
+    };
+    let primary = make("one", "user", 1);
+    let second = make("two", "user", 2);
+    let side = make("side", "tui_side_chat", 3);
+    let choose = |files| owned_conversation(files, ProviderKind::Codex, "/app");
+    assert_eq!(
+        choose(vec![primary.clone(), primary.clone(), side.clone()]),
+        Some(primary.clone())
+    );
+    assert_eq!(choose(vec![second, side, primary]), None);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
+    let dir = unique_temp_dir("router-drafts-and-stale-limit");
+    let mut retired = codex_account(
+        &format!("codex:managed:{}", "a".repeat(64)),
+        "Retired",
+        &dir,
+        true,
+    );
+    retired.config_dir = None;
+    assert_eq!(provider_config_dir(&retired, ProviderKind::Codex), None);
+    let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
+    let router = InputRouter::new(sink);
+    assert!(!router.has_draft());
+    router.forward(b"\x1b[A");
+    assert!(!router.has_draft(), "navigation keys draft nothing");
+    router.forward(b"draft text");
+    assert!(router.has_draft(), "printable input sets draft guard");
+    router.forward(b"\x03");
+    assert!(!router.has_draft(), "Ctrl+C clears draft guard");
+    router.forward(b"draft again");
+    assert!(router.has_draft());
+    router.forward(b"\x15");
+    assert!(!router.has_draft(), "Ctrl+U clears draft guard");
+    router.forward(b"final draft");
+    assert!(router.has_draft());
+    router.forward(b"\r");
+    assert!(!router.has_draft(), "submitting clears draft guard");
+
+    // Pre-existing UsageLimit at the tail of a resumed conversation is ignored at launch,
+    // while a newer UsageLimit written after launch is reported.
+    let sessions = dir.join("sessions/2026/12/12");
+    fs::create_dir_all(&sessions).unwrap();
+    let rollout =
+        sessions.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
+    let cwd_str = dir.to_string_lossy().into_owned();
+    fs::write(
+        &rollout,
+        format!(
+            "{{\"timestamp\":\"2026-12-12T01:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000001\",\"cwd\":\"{cwd_str}\",\"source\":\"cli\"}}}}\n\
+             {{\"timestamp\":\"2026-12-12T01:00:05.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"limit\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}\n"
+        ),
+    )
+    .unwrap();
+    let initial_tail = read_tail(&rollout, DEFAULT_TAIL_BYTES).unwrap();
+    let initial_failure = parse_provider_failure(ProviderKind::Codex, &initial_tail).unwrap();
+    let started_after = UNIX_EPOCH + Duration::from_millis(initial_failure.at_ms + 1_000);
+    let (wake_tx, _wake_rx) = mpsc::channel();
+    let mut reader = FailureReader {
+        provider: ProviderKind::Codex,
+        child_pid: None,
+        config_dir: Some(dir.to_path_buf()),
+        agy_brain: None,
+        agy_pending_full: RefCell::default(),
+        agy_scan_blocked: false,
+        native_id: None,
+        wake_tx,
+        cwd: cwd_str.clone(),
+        started_at: started_after,
+        probed_output: None,
+        probe: None,
+        probe_finished: None,
+        waiting_for_writer: None,
+        tree_path: None,
+        last_verified_codex: None,
+        validation: RolloutValidation::default(),
+        last: None,
+    };
+    // An unnamed Claude log and an Antigravity log cannot start a walk.
+    reader.started_at = UNIX_EPOCH;
+    for other in [ProviderKind::Claude, ProviderKind::Antigravity] {
+        reader.provider = other;
+        assert!(reader.fresh_limit(initial_failure.clone(), 1024).is_none());
+    }
+    reader.provider = ProviderKind::Codex;
+    reader.started_at = started_after;
+    assert!(reader.fresh_limit(initial_failure.clone(), 1024).is_none());
+    let file = fs::File::options().write(true).open(&rollout).unwrap();
+    file.set_modified(started_after).unwrap();
+    drop(file);
+    assert_eq!(
+        reader.read_fresh_usage_limit(Instant::now()),
+        None,
+        "pre-existing UsageLimit from before launch must not trigger rotation"
+    );
+
+    // Append a new turn and a new UsageLimit stamped after `started_after`.
+    let mut append = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+    writeln!(
+        append,
+        "{{\"timestamp\":\"2026-12-12T01:00:10.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\"}}}}\n\
+         {{\"timestamp\":\"2026-12-12T01:00:12.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"limit\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}"
+    )
+    .unwrap();
+    append
+        .set_modified(started_after + Duration::from_secs(5))
+        .unwrap();
+    drop(append);
+    let output = Instant::now();
+    // A completed process query is the only source of a Codex path.
+    reader.child_pid = Some(42);
+    let (tx, result) = mpsc::sync_channel(1);
+    tx.send(Some(rollout.clone())).unwrap();
+    reader.probe = Some(ConversationProbe { output, result });
+    let fresh = reader
+        .read_fresh_usage_limit(output)
+        .expect("fresh UsageLimit after launch must be reported");
+    let mut undated = fresh.clone();
+    undated.at_ms = 0;
+    assert!(reader.fresh_limit(undated, 1024).is_none());
+    assert_eq!(reader.active_path().as_deref(), Some(rollout.as_path()));
+    let (tx, result) = mpsc::sync_channel(1);
+    tx.send(None).unwrap();
+    reader.probe = Some(ConversationProbe { output, result });
+    assert!(reader.read_fresh_usage_limit(output).is_none());
+    assert!(
+        reader.active_path().is_none(),
+        "lost ownership invalidates the cached file"
+    );
+    reader.child_pid = None;
+    assert_ne!(fresh.id, initial_failure.id);
+    assert_eq!(fresh.kind, FailureKind::UsageLimit);
+    assert_eq!(
+        reader.resolve_path(Instant::now()),
+        None,
+        "a profile directory does not prove that this client owns the recording"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn agy_brain_dir_never_falls_through_from_custom_config_dir() {
+    let mut custom = claude_account(
+        "agy:isolated",
+        Path::new("/tmp/vapor-isolated-agy"),
+        AccountReadiness::Ready,
+    );
+    custom.provider = ProviderKind::Antigravity;
+    assert_eq!(agy_brain_dir(&custom), None);
+
+    let mut standard = claude_account(
+        "agy:standard",
+        Path::new("/Users/dev/.gemini/antigravity-cli"),
+        AccountReadiness::Ready,
+    );
+    standard.provider = ProviderKind::Antigravity;
+    assert_eq!(
+        agy_brain_dir(&standard),
+        Some(PathBuf::from("/Users/dev/.gemini/antigravity-cli/brain"))
+    );
+}
+
+#[test]
+fn codex_in_flight_probe_returns_pending_not_no_transcript() {
+    let output = Instant::now();
+    let (_tx, result) = mpsc::sync_channel::<Option<PathBuf>>(1);
+    let (wake_tx, _wake_rx) = mpsc::channel();
+    let mut reader = FailureReader {
+        provider: ProviderKind::Codex,
+        child_pid: Some(42),
+        config_dir: None,
+        agy_brain: None,
+        agy_pending_full: RefCell::default(),
+        agy_scan_blocked: false,
+        native_id: None,
+        wake_tx,
+        cwd: "/Users/dev/src/vapor".into(),
+        started_at: UNIX_EPOCH,
+        probed_output: Some(output),
+        probe: Some(ConversationProbe { output, result }),
+        probe_finished: Some(output),
+        waiting_for_writer: None,
+        tree_path: None,
+        last_verified_codex: Some(PathBuf::from("/Users/dev/stale-rollout.jsonl")),
+        validation: RolloutValidation::default(),
+        last: None,
+    };
+    assert!(matches!(
+        reader.read_completed_turn(output),
+        CompletedTurnRead::Pending
+    ));
+}
+
 // spec[verify notification.needs-you.detected]
 #[test]
 fn idle_mission_after_a_confirmed_switch_needs_no_person_input() {
@@ -764,4 +1702,413 @@ fn idle_mission_after_a_confirmed_switch_needs_no_person_input() {
     assert!(matches!(poll(7203), Some(PoolEvent::SessionStatus {
         activity: SessionActivity::NeedsYou, attention: Some(note), ..
     }) if note.kind == AttentionKind::Error));
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_conflict_cannot_hide_behind_idle_before_a_paste_or_enter() {
+    let idle = vapor_vt::samples::CLAUDE_IDLE;
+    let menu = vapor_vt::samples::CLAUDE_LIMIT_MENU;
+    for data in [
+        "\x1b]7501;state=blocked:kind=question\x07\x1b]7501;state=idle\x07".to_owned(),
+        format!("\x1b[?2026h{menu}\x1b[?2026l{idle}"),
+        format!("{menu}{idle}"),
+        format!("{menu}\x1b[?2026h{idle}\x1b[?2026l"),
+        format!("{menu}{}", idle.replace("\x1b[2J\x1b[H", "\x1b[H\x1b[J")),
+    ] {
+        for after_paste in [false, true] {
+            let (mut pty, tx, written, pace) = idle_handoff_client();
+            let sent = Cell::new(false);
+            let outcome = pty
+                .deliver_prompt(
+                    "Resume the guide check",
+                    &mut Vec::new(),
+                    &pace,
+                    false,
+                    &mut health::RecoveryWatch::default(),
+                    || {
+                        if written.text().is_empty() != after_paste && !sent.replace(true) {
+                            tx.send(PtyEvent::Output(data.as_bytes().to_vec())).unwrap();
+                        }
+                        false
+                    },
+                )
+                .unwrap();
+            assert!(sent.get());
+            assert_eq!(written.text().is_empty(), !after_paste, "{outcome:?}");
+            assert_eq!(pty.enters_written.get(), 0, "{outcome:?}");
+        }
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_blank_between_two_codex_editor_frames_is_not_a_failed_replacement() {
+    let idle = vapor_vt::samples::CODEX_IDLE;
+    let draft = idle.replace("Ask Codex to do anything", "Keep my draft");
+    for (extra, finish, expected) in [
+        ("", idle, true),
+        ("", "", false),
+        (draft.as_str(), idle, false),
+        (vapor_vt::samples::CODEX_WORKING, idle, false),
+        (vapor_vt::samples::CODEX_USAGE_LIMIT, idle, false),
+        (vapor_vt::samples::CODEX_FOLDER_QUESTION, idle, false),
+        ("\x1b]7501;state=blocked:kind=question\x07", idle, false),
+    ] {
+        let (mut client, tx, output, _) = idle_handoff_client();
+        client.provider = ProviderKind::Codex;
+        client.draw(idle.as_bytes());
+        assert!(client.ready_for_swap().unwrap());
+        for frame in [
+            extra,
+            "\x1b[2J",
+            "\x1b[H",
+            finish.trim_start_matches("\x1b[2J\x1b[H"),
+        ] {
+            if !frame.is_empty() {
+                tx.send(PtyEvent::Output(frame.as_bytes().to_vec()))
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            client.ready_for_swap().unwrap(),
+            expected,
+            "{extra:?} {finish:?}"
+        );
+        assert!(output.text().is_empty());
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_conflict_cannot_hide_behind_idle_in_one_read_after_admission() {
+    let idle = vapor_vt::samples::CLAUDE_IDLE;
+    let menu = vapor_vt::samples::CLAUDE_LIMIT_MENU;
+    let draft = idle.replace("❯ ", "❯ My draft");
+    for (kind, data, expected) in [
+        (
+            "question",
+            "\x1b]7501;state=blocked:kind=question\x07\x1b]7501;state=idle\x07".to_owned(),
+            false,
+        ),
+        (
+            "working",
+            "\x1b]7501;state=working\x07\x1b]7501;state=idle\x07".to_owned(),
+            false,
+        ),
+        ("menu", format!("\x1b[?2026h{menu}\x1b[?2026l{idle}"), false),
+        ("clear", format!("{menu}{idle}"), false),
+        (
+            "clear",
+            format!("{menu}\x1b[?2026h{idle}\x1b[?2026l"),
+            false,
+        ),
+        (
+            "clear",
+            format!("{menu}\x1b[?25;2026h{idle}\x1b[?2026l"),
+            false,
+        ),
+        (
+            "clear",
+            format!("{menu}{}", idle.replace("\x1b[2J\x1b[H", "\x1b[H\x1b[J")),
+            false,
+        ),
+        (
+            "clear",
+            format!(
+                "{menu}{}",
+                idle.replace("\x1b[2J\x1b[H", "\x1b[1;1f\x1b[0J")
+            ),
+            false,
+        ),
+        (
+            "draft",
+            format!("\x1b[?2026h{draft}\x1b[?2026l{idle}"),
+            false,
+        ),
+        (
+            "one repaint",
+            format!("\x1b[?2026h{menu}{idle}\x1b[?2026l"),
+            true,
+        ),
+        ("title", format!("\x1b]0;waiting 1\x07{idle}"), true),
+    ] {
+        let mut splits = vec![0, 1, data.len() / 2, data.len() - 1];
+        if kind == "clear" {
+            splits.extend(menu.len()..=menu.len() + 12);
+        }
+        for split in splits {
+            let (mut client, tx, output, _) = idle_handoff_client();
+            assert!(client.ready_for_swap().unwrap());
+            let (first, second) = data.as_bytes().split_at(split);
+            for chunk in [first, second]
+                .into_iter()
+                .filter(|chunk| !chunk.is_empty())
+            {
+                tx.send(PtyEvent::Output(chunk.to_vec())).unwrap();
+            }
+            assert_eq!(
+                client.ready_for_swap().unwrap(),
+                expected,
+                "{kind} at {split}"
+            );
+            assert!(output.0.lock().unwrap().is_empty());
+        }
+    }
+}
+
+const MODEL_CHANGE: &str = "\x1b[2J\x1b[H\r\n  GPT-5.4 is no longer available\r\n\r\n  Codex now uses GPT-6 Sol in place of GPT-5.4. Switch to GPT-6 Sol to continue.\r\n  enter/esc continue · ⌃c quit";
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question() {
+    for (enabled, allowed) in [(true, "/other"), (false, "/tmp/vapor-fixture/project")] {
+        let (mut pty, reader, written, pace) = idle_handoff_client();
+        reader
+            .send(PtyEvent::Output(
+                vapor_vt::samples::CLAUDE_FOLDER_QUESTION
+                    .as_bytes()
+                    .to_vec(),
+            ))
+            .unwrap();
+        // A wake marks the next loop iteration without changing the screen.
+        // Leave it unread when the displayed question cannot be answered.
+        reader.send(PtyEvent::Wake).unwrap();
+        drop(reader);
+        let result = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::new(enabled, vec![allowed.into()], Instant::now(), pace),
+        );
+        assert!(matches!(result, AdmissionResult::TimedOut));
+        assert!(written.0.lock().unwrap().is_empty());
+        assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_newer_frame_can_clear_a_hidden_replacements_folder_question() {
+    let (mut pty, reader, written, pace) = idle_handoff_client();
+    for frame in [
+        vapor_vt::samples::CLAUDE_FOLDER_QUESTION,
+        vapor_vt::samples::CLAUDE_IDLE,
+    ] {
+        reader
+            .send(PtyEvent::Output(frame.as_bytes().to_vec()))
+            .unwrap();
+    }
+    drop(reader);
+    let result = wait_for_replacement_admission(
+        &mut pty,
+        Duration::from_secs(1),
+        &SessionApproval::new(true),
+        FolderAnswerer::new(true, vec!["/other".into()], Instant::now(), pace),
+    );
+    assert!(matches!(result, AdmissionResult::Admitted));
+    assert!(written.0.lock().unwrap().is_empty());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_queued_redraw_cannot_turn_a_hidden_advisory_into_a_quota_refusal() {
+    use vapor_vt::samples::{CODEX_IDLE, CODEX_RATE_WARNING};
+    for redraw in [false, true] {
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        reader
+            .send(PtyEvent::Output(CODEX_RATE_WARNING.as_bytes().to_vec()))
+            .unwrap();
+        if redraw {
+            reader
+                .send(PtyEvent::Output(CODEX_IDLE.as_bytes().to_vec()))
+                .unwrap();
+        }
+        drop(reader);
+        let admission = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+        );
+        assert!(written.text().is_empty());
+        assert!(matches!(
+            (redraw, admission),
+            (true, AdmissionResult::Admitted) | (false, AdmissionResult::ModelChange)
+        ));
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn codex_model_change_on_the_hidden_replacement_cannot_be_answered() {
+    let (mut pty, reader, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    reader
+        .send(PtyEvent::Output(MODEL_CHANGE.as_bytes().to_vec()))
+        .unwrap();
+    drop(reader);
+    let admission = wait_for_replacement_admission(
+        &mut pty,
+        Duration::from_secs(1),
+        &SessionApproval::new(true),
+        FolderAnswerer::finished(Instant::now()),
+    );
+    assert!(written.text().is_empty());
+    assert!(
+        matches!(admission, AdmissionResult::ModelChange),
+        "identify the model prompt before waiting for more output"
+    );
+}
+
+// spec[verify notification.needs-you.withdrawn]
+// spec[verify session.commands.durable+2]
+#[test]
+fn codex_model_change_waits_for_the_person_and_clears_at_the_editor() {
+    let (mut pty, _reader, written, pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+
+    pty.draw(MODEL_CHANGE.as_bytes());
+    let start = Instant::now();
+    let view = ScreenView::read(&pty);
+    assert!(matches!(
+        pty.approval_frame(&view, start),
+        ApprovalFrame::OtherDialog
+    ));
+    let mut tracker = StatusTracker::new(SessionId("fixture".into()), start, pace);
+    let mut last = None;
+    let mut out = Vec::new();
+    let mut poll = |pty: &mut LivePty, seconds| {
+        let view = ScreenView::read(pty);
+        assert!(view.approval.is_none() && view.folder_question.is_none());
+        assert!(is_limit_state(view.classification).is_none());
+        if let Some(base) = pty.supervision_status(&view) {
+            tracker.set_base(base);
+        }
+        pty.sync_permission(
+            &mut tracker,
+            pty.pending_question(&view, false),
+            None,
+            &mut out,
+            &mut last,
+        )
+        .unwrap();
+        tracker.poll(start + Duration::from_secs(seconds), seconds, false)
+    };
+    assert!(!pty.ready_for_swap().unwrap());
+    assert!(poll(&mut pty, 0).is_none());
+    let Some(PoolEvent::SessionStatus {
+        activity: SessionActivity::NeedsYou,
+        attention: Some(why),
+        ..
+    }) = poll(&mut pty, 1)
+    else {
+        panic!("Codex is waiting for a model decision");
+    };
+    assert!(why.message.contains("model") && why.message.contains("terminal"));
+    assert!(poll(&mut pty, 2).is_none());
+    pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+    assert!(matches!(
+        poll(&mut pty, 3),
+        Some(PoolEvent::SessionStatus {
+            activity: SessionActivity::Idle,
+            attention: None,
+            ..
+        })
+    ));
+    assert!(pty.ready_for_swap().unwrap());
+    assert!(written.text().is_empty());
+}
+
+#[test]
+fn a_completed_read_before_enqueue_withholds_a_paste_or_enter() {
+    // spec[verify session.rotation.at-limit]
+    for typed in [false, true] {
+        let (mut pty, reader, written, pace) = idle_handoff_client();
+        let target = Arc::clone(&pty.writer);
+        let injected = std::cell::Cell::new(false);
+        let outcome = pty
+            .deliver_prompt(
+                "Resume the guide check",
+                &mut Vec::new(),
+                &pace,
+                false,
+                &mut health::RecoveryWatch::default(),
+                || {
+                    // The writer has the lock and the reader just returned a
+                    // new frame. It has not sent that frame to the channel.
+                    if written.text().is_empty() != typed
+                        && target.try_lock().is_err()
+                        && !injected.replace(true)
+                    {
+                        reader.reads.fetch_add(1, Ordering::Release);
+                    }
+                    false
+                },
+            )
+            .unwrap();
+        assert!(injected.get());
+        assert_eq!(pty.enters_written.get(), 0, "{outcome:?}");
+        assert_eq!(written.text().is_empty(), !typed);
+        assert_eq!(outcome, PromptDelivery::Withheld { typed });
+    }
+}
+
+#[test]
+fn native_work_or_a_question_before_the_handoff_gets_no_keys() {
+    for report in [
+        b"\x1b]7501;state=working\x07".as_slice(),
+        b"\x1b]7501;state=blocked:kind=question\x07".as_slice(),
+    ] {
+        let (mut pty, _tx, written, pace) = idle_handoff_client();
+        pty.draw(report);
+        let outcome = pty
+            .deliver_prompt(
+                "Resume the guide check",
+                &mut Vec::new(),
+                &pace,
+                false,
+                &mut health::RecoveryWatch::default(),
+                || false,
+            )
+            .unwrap();
+        assert!(written.text().is_empty(), "{outcome:?}");
+        assert_eq!(outcome, PromptDelivery::EditorChanged { typed: false });
+    }
+}
+
+#[test]
+fn a_queued_paid_menu_cancels_the_handoff_before_the_first_enter() {
+    // The reader thread already delivered the frame. Force the scheduler
+    // interleaving between the settling predicate and the first key write.
+    let (mut pty, tx, written, pace) = idle_handoff_client();
+    let mut host = Vec::new();
+    let outcome = pty
+        .deliver_prompt(
+            "Resume the guide check",
+            &mut host,
+            &pace,
+            false,
+            &mut health::RecoveryWatch::default(),
+            || {
+                if !written.text().is_empty() {
+                    tx.send(PtyEvent::Wake).unwrap();
+                    tx.send(PtyEvent::Output(
+                        vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes().to_vec(),
+                    ))
+                    .unwrap();
+                }
+                false
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        pty.enters_written.get(),
+        0,
+        "Enter reached a menu the reader had already delivered"
+    );
+    assert_eq!(outcome, PromptDelivery::Withheld { typed: true });
+    assert!(offers_paid_usage(&pty.screen));
+    assert_eq!(host, vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
 }

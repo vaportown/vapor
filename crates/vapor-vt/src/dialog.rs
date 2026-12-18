@@ -12,7 +12,7 @@ use crate::{ProviderKind, codex_screen};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientDialog {
-    /// An answer panel with the client's heading, choices and submit keys.
+    /// An answer panel or a queued question waiting at an idle Codex editor.
     Question,
     /// An editor underneath a menu is not safe for typing.
     Other,
@@ -36,7 +36,9 @@ pub fn client_dialog_lines(provider: ProviderKind, lines: &[String]) -> Option<C
 }
 
 fn pane_dialog(provider: ProviderKind, lines: &[String]) -> Option<ClientDialog> {
-    if answer_panel(provider, lines) {
+    if answer_panel(provider, lines)
+        || (provider == ProviderKind::Codex && codex_screen::queued_question(lines))
+    {
         Some(ClientDialog::Question)
     } else if provider == ProviderKind::Codex && codex_screen::pane_has_dialog(lines) {
         Some(ClientDialog::Other)
@@ -235,6 +237,52 @@ mod tests {
         ] {
             let lines = bad.lines().map(str::to_owned).collect::<Vec<_>>();
             assert_eq!(client_dialog_lines(ProviderKind::ClaudeCode, &lines), None);
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_queued_question_keeps_an_idle_editor_until_the_person_responds() {
+        let queued = "• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer";
+        let meter = "                         ⚠ weekly limit: 8% left · /status";
+        let screen = |body: &str| {
+            let text =
+                format!("{body}\n\n› Ask Codex to do anything\n\n  GPT-6.3-Astra persistent · ~");
+            text.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        for text in [
+            queued.to_owned(),
+            queued.replace("\n  ", "\n   "),
+            format!("■ You've hit your usage limit.\n{queued}\n{meter}"),
+            queued.replace("1 question", "3 questions"),
+        ] {
+            let rows = screen(&text);
+            assert_eq!(
+                client_dialog_lines(ProviderKind::Codex, &rows),
+                Some(ClientDialog::Question),
+                "{text}"
+            );
+            assert_ne!(
+                crate::classify_codex_lines(&rows),
+                crate::CodexState::EmptyInputBox
+            );
+        }
+        for text in [
+            format!("• Working (4s · esc to interrupt)\n{queued}\n{meter}"),
+            format!("{queued}\n• Finished."),
+            format!("{queued}\n› A new request."),
+            queued.replace("1 question", "0 questions"),
+            queued.replace("1 question", "3 questions left"),
+            queued.replace("⇧← to answer", "← to edit"),
+            queued.replace("\n    ⇧", "\n ⇧"),
+            queued.replace("\n  ?", "\n?"),
+            queued.replace("• Queued", "• The queued"),
+        ] {
+            assert_eq!(
+                client_dialog_lines(ProviderKind::Codex, &screen(&text)),
+                None,
+                "{text}"
+            );
         }
     }
 

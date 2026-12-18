@@ -89,6 +89,12 @@ pub(crate) fn record_ms(timestamp: &Value) -> Option<u64> {
     Some(record_interval(timestamp)?.start)
 }
 
+/// Latest possible millisecond for a record with limited precision.
+/// Use only to prevent a replay. Authorizing work requires the lower bound.
+pub(crate) fn record_latest_ms(timestamp: &Value) -> Option<u64> {
+    record_interval(timestamp)?.next_back()
+}
+
 /// The milliseconds consistent with the precision of a recorded timestamp.
 /// A whole second can contain both a refusal and work that follows it.
 fn record_interval(timestamp: &Value) -> Option<std::ops::Range<u64>> {
@@ -757,9 +763,7 @@ pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             return false;
         };
-        if agy_checkpoint(&row)
-            || agy_cause(&row).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
-        {
+        if agy_checkpoint(&row) || agy_quota(&row) {
             continue;
         }
         return row["status"] == "DONE"
@@ -981,9 +985,7 @@ enum AgyStep<'a> {
 
 fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
     use crate::completed_turn::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
-    if agy_checkpoint(row)
-        || agy_cause(row).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
-    {
+    if agy_checkpoint(row) || agy_quota(row) {
         return Some(AgyStep::Ignore);
     }
     record_ms(&row["created_at"])?;
@@ -1037,8 +1039,16 @@ const AGY_TRANSIENT_CAUSES: &[(&str, &str)] = &[
 ];
 
 /// The service may checkpoint after a turn. A checkpoint says nothing about it.
-fn agy_checkpoint(step: &Value) -> bool {
-    step["type"] == "CHECKPOINT" && step["source"] == "SYSTEM" && step["status"] == "DONE"
+pub(crate) fn agy_checkpoint(step: &Value) -> bool {
+    step["type"] == "CHECKPOINT"
+        && step["source"] == "SYSTEM"
+        && step["status"] == "DONE"
+        && step["error"].is_null()
+        && !crate::completed_turn::agy_has_tool_calls(step)
+}
+
+pub(crate) fn agy_quota(step: &Value) -> bool {
+    agy_cause(step).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
 }
 
 /// What an Antigravity step says went wrong, when it is the service's own finished error.
