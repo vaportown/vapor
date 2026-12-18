@@ -119,7 +119,7 @@ enum Command {
     },
     PoolLs,
     PoolAdd {
-        id: String,
+        id: Option<String>,
         provider: ProviderKind,
         label: String,
         config_dir: Option<String>,
@@ -702,12 +702,23 @@ where
                 }
             }
 
-            let id = id.ok_or_else(|| "missing required flag `--id <id>`".to_string())?;
             let provider = provider.ok_or_else(|| {
                 "missing required flag `--provider <claude|codex|agy>`".to_string()
             })?;
-            let label =
-                label.ok_or_else(|| "missing required flag `--label <label>`".to_string())?;
+            let label = label.or_else(|| email.clone()).ok_or_else(|| {
+                "missing required flag `--label <label>` (or pass `--email <email>`)".to_string()
+            })?;
+            if id.is_none()
+                && vapor_providers::import::slugify_email(email.as_deref().unwrap_or(&label))
+                    .is_none()
+            {
+                let msg = if email.is_some() {
+                    "cannot derive a harness id from `--email`: pass a valid email or specify `--id <id>`"
+                } else {
+                    "missing required flag `--id <id>` (or pass `--email <email>` to derive one)"
+                };
+                return Err(msg.to_string());
+            }
 
             Ok(Command::PoolAdd {
                 id,
@@ -1429,7 +1440,7 @@ USAGE:
       For Codex, exit the client first. Run codex resume <conversation-id> in the original
       Codex profile with the ID from Codex.
   vapor harness ls
-  vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
+  vapor harness add [--id <id>] --provider <claude|codex|agy> [--label <label>] [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
   vapor harness import
   vapor harness status
   vapor harness health [--provider <claude|codex|agy>] [--json]
@@ -1990,9 +2001,18 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             browser_profile,
         } => {
             let client = VaporClient::from_env()?;
+            let automatic = id.is_none();
+            let resolved_id = match id {
+                Some(explicit) => AccountId(explicit),
+                None => vapor_providers::import::default_harness_id(
+                    provider,
+                    email.as_deref().unwrap_or(&label),
+                )
+                .ok_or("Pass a valid email or specify --id.")?,
+            };
             let mut record = AccountRecord {
                 facets: Default::default(),
-                id: AccountId(id),
+                id: resolved_id,
                 label,
                 provider,
                 host_id: None,
@@ -2006,37 +2026,47 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             };
             if provider.concurrency_mode() == vapor_proto::ProviderConcurrency::ExclusiveHostSlot {
                 let target_host = record.pinned_host.as_ref();
-                let has_active_peer = client.snapshot().await.ok().is_some_and(|snap| {
-                    snap.accounts.iter().any(|acc| {
-                        acc.provider == provider
-                            && acc.id != record.id
-                            && (target_host.is_none()
-                                || acc.pinned_host.as_ref() == target_host
-                                || acc.host_id.as_ref() == target_host)
-                            && vapor_proto::ExclusiveSlotMeta::from_record(acc)
-                                .is_none_or(|m| m.state == vapor_proto::ExclusiveSlotState::Active)
-                    })
-                });
+                let has_active_peer = !automatic
+                    && client.snapshot().await.ok().is_some_and(|snap| {
+                        snap.accounts.iter().any(|acc| {
+                            acc.provider == provider
+                                && acc.id != record.id
+                                && (target_host.is_none()
+                                    || acc.pinned_host.as_ref() == target_host
+                                    || acc.host_id.as_ref() == target_host)
+                                && vapor_proto::ExclusiveSlotMeta::from_record(acc).is_none_or(
+                                    |m| m.state == vapor_proto::ExclusiveSlotState::Active,
+                                )
+                        })
+                    });
                 let state = if has_active_peer {
                     vapor_proto::ExclusiveSlotState::Parked
                 } else {
                     vapor_proto::ExclusiveSlotState::Active
                 };
+                let slot_email = email
+                    .or_else(|| {
+                        vapor_providers::import::slugify_email(&record.label)
+                            .map(|_| record.label.clone())
+                    })
+                    .map(|e| e.trim().to_ascii_lowercase());
                 vapor_proto::ExclusiveSlotMeta {
                     state,
-                    email: email.map(|e| e.trim().to_ascii_lowercase()),
-                    browser_profile: Some(
-                        browser_profile
-                            .map(|p| p.trim().to_string())
-                            .filter(|p| !p.is_empty())
-                            .unwrap_or_else(|| record.id.0.clone()),
-                    ),
+                    email: slot_email,
+                    browser_profile: browser_profile
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .or_else(|| (!automatic).then(|| record.id.0.clone())),
                     last_active_at_secs: None,
                     last_switch_error: None,
                 }
                 .apply_to_record(&mut record);
             }
-            let stored = client.upsert_account(&record).await?;
+            let stored = if automatic {
+                client.add_harness(&record).await?
+            } else {
+                client.upsert_account(&record).await?
+            };
             println!(
                 "Added harness `{}` ({}, label: {})",
                 stored.id.0,
@@ -4605,7 +4635,7 @@ mod tests {
             ]))
             .unwrap(),
             Command::PoolAdd {
-                id: "claude:work".to_string(),
+                id: Some("claude:work".to_string()),
                 provider: ProviderKind::Claude,
                 label: "Work".to_string(),
                 config_dir: Some("/tmp/work".to_string()),
@@ -4664,7 +4694,7 @@ mod tests {
             ]))
             .unwrap(),
             Command::PoolAdd {
-                id: "antigravity:two".to_string(),
+                id: Some("antigravity:two".to_string()),
                 provider: ProviderKind::Antigravity,
                 label: "Work AGY".to_string(),
                 config_dir: None,
@@ -4673,6 +4703,48 @@ mod tests {
                 browser_profile: Some("antigravity:two".to_string()),
             }
         );
+        // Omitting --id and --label succeeds when --email is provided, and fails without an email.
+        assert_eq!(
+            parse_args(vec_s(&[
+                "harness",
+                "add",
+                "--provider",
+                "agy",
+                "--email",
+                "two@example.com",
+            ]))
+            .unwrap(),
+            Command::PoolAdd {
+                id: None,
+                provider: ProviderKind::Antigravity,
+                label: "two@example.com".to_string(),
+                config_dir: None,
+                host: None,
+                email: Some("two@example.com".to_string()),
+                browser_profile: None,
+            }
+        );
+        assert!(
+            parse_args(vec_s(&[
+                "harness",
+                "add",
+                "--provider",
+                "agy",
+                "--label",
+                "Work"
+            ]))
+            .is_err()
+        );
+        let bad_email = parse_args(vec_s(&[
+            "harness",
+            "add",
+            "--provider",
+            "agy",
+            "--email",
+            "not-an-email",
+        ]))
+        .unwrap_err();
+        assert!(bad_email.contains("valid email"), "{bad_email}");
         assert!(parse_args(vec_s(&["pool", "hold"])).is_err());
         assert!(parse_args(vec_s(&["pool", "unhold"])).is_err());
         assert!(parse_args(vec_s(&["pool", "rm"])).is_err());

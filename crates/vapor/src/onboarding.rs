@@ -175,7 +175,7 @@ fn next(home: &Path, action: Action, pool: PoolSnapshot) -> Step {
         // fresh observation. Retry reads it without repeating the import.
         .filter(|row| {
             row.provider != ProviderKind::Antigravity
-                || row.id.0 != "antigravity:local"
+                || !vapor_providers::import::is_local_antigravity_id(&row.id.0)
                 || row.facets.contains_key("vapor-native-login")
         })
         .map(|row| row.provider)

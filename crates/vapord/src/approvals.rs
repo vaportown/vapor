@@ -822,10 +822,12 @@ async fn review_hook(
         }
     }
 
-    let session_account = task
-        .account_id
-        .clone()
-        .unwrap_or_else(|| AccountId(format!("{}:local", req.provider.as_str())));
+    let session_account = task.account_id.clone().unwrap_or_else(|| {
+        AccountId(format!(
+            "{}:local",
+            vapor_providers::import::provider_id_prefix(req.provider)
+        ))
+    });
     let home_str = home_dir.to_str();
     let (effective_cwd, within_task_workspace) =
         resolve_hook_cwd(task_cwd, req.cwd.as_deref(), home_str);

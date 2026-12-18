@@ -166,6 +166,7 @@ fn scoped_router(
         .route("/v1/pool/snapshot", snapshot_route)
         .route("/v1/pool/horizon", get(pool_horizon))
         .route("/v1/accounts", post(upsert_account))
+        .route("/v1/accounts/new", post(add_harness))
         .route("/v1/accounts/health", get(account_health_report))
         .route("/v1/harnesses/health", get(account_health_report))
         .route("/v1/accounts/import", post(import_accounts))
@@ -593,6 +594,18 @@ async fn upsert_account(
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
     state
         .upsert_account(account)
+        .await
+        .map(Json)
+        .map_err(internal_error)
+}
+
+// Older hosts must reject this operation rather than update the original ID.
+async fn add_harness(
+    State(state): State<DaemonState>,
+    PrivateJson(account): PrivateJson<AccountRecord>,
+) -> Result<Json<AccountRecord>, (StatusCode, String)> {
+    state
+        .save_account(account, true)
         .await
         .map(Json)
         .map_err(internal_error)
@@ -1397,6 +1410,39 @@ fn internal_error(err: io::Error) -> (StatusCode, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec[verify harness.identity.not-fungible]
+    #[tokio::test]
+    async fn concurrent_adds_with_the_same_slug_preserve_both_harnesses() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person".into());
+        let app = router(state.clone());
+        let add = |label: &str| {
+            let body = serde_json::json!({
+                "id":"codex:dev-example", "label":label, "provider":"codex", "readiness":"ready",
+                "active_sessions":0, "active_frontier_sessions":0, "supports_images":true
+            });
+            app.clone().oneshot(
+                Request::post("/v1/accounts/new")
+                    .header("authorization", "Bearer person")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let (a, b) = tokio::join!(add("dev@example.org"), add("dev@example.net"));
+        assert_eq!(a.unwrap().status(), StatusCode::OK);
+        assert_eq!(b.unwrap().status(), StatusCode::OK);
+        let mut rows = state.snapshot().await.accounts;
+        rows.sort_by_key(|row| row.id.clone());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id.0, "codex:dev-example");
+        assert_eq!(rows[1].id.0, "codex:dev-example-2");
+        assert_ne!(rows[0].label, rows[1].label);
+    }
 
     #[tokio::test]
     async fn remote_listener_does_not_offer_forum_post_reads_or_starts() {

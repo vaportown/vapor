@@ -99,14 +99,7 @@ fn push_unique(
     }
 
     let mut candidate = record;
-    if seen_ids.contains(&candidate.id) {
-        let base = candidate.id.0.clone();
-        let mut idx = 2usize;
-        while seen_ids.contains(&AccountId(format!("{base}-{idx}"))) {
-            idx += 1;
-        }
-        candidate.id = AccountId(format!("{base}-{idx}"));
-    }
+    candidate.id = next_unique_account_id(candidate.id, seen_ids);
     seen_ids.insert(candidate.id.clone());
     accounts.push(candidate);
 }
@@ -139,7 +132,7 @@ fn discover_default_claude(
                 "Claude (default)".to_string()
             }
         });
-        let slug = sanitize_id_component(&label);
+        let slug = slugify_email(&label).unwrap_or_else(|| sanitize_id_component(&label));
         let id = if slug == "claude-default" {
             AccountId("claude:default".to_string())
         } else {
@@ -247,7 +240,7 @@ fn discover_local_antigravity(
     push_unique(
         AccountRecord {
             facets: Default::default(),
-            id: AccountId("antigravity:local".to_string()),
+            id: AccountId("agy:local".to_string()),
             label: "Antigravity (local)".to_string(),
             provider: ProviderKind::Antigravity,
             host_id: None,
@@ -310,7 +303,7 @@ fn discover_vapor_profiles(
             push_unique(
                 AccountRecord {
                     facets: Default::default(),
-                    id: AccountId(format!("{}:{slug}", provider.as_str())),
+                    id: AccountId(format!("{}:{slug}", provider_id_prefix(provider))),
                     label: name.to_string(),
                     provider,
                     host_id: None,
@@ -384,6 +377,58 @@ pub fn local_hostname() -> String {
     "local".to_string()
 }
 
+/// Short prefix used in default harness IDs (`claude`, `codex`, `agy`).
+/// Wire/JSON records continue to use [`ProviderKind::as_str`].
+pub const fn provider_id_prefix(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Antigravity => "agy",
+    }
+}
+
+/// Whether `id` is the default or legacy local Antigravity harness ID.
+pub fn is_local_antigravity_id(id: &str) -> bool {
+    matches!(id, "agy:local" | "antigravity:local")
+}
+
+/// Deterministically turns an email address into a short, readable ID slug
+/// (for example `alice@example.com` -> `alice-example`, `ops@mail.example` -> `ops-mail`).
+/// Strips the final domain TLD label when present. Returns `None` for non-email input.
+pub fn slugify_email(raw: &str) -> Option<String> {
+    let (local, domain) = vapor_proto::login_address(raw)?.split_once('@')?;
+    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+        return None;
+    }
+    let host = domain.rsplit_once('.').map_or(domain, |(head, _)| head);
+    if !local.chars().any(|c| c.is_ascii_alphanumeric())
+        || !host.chars().any(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(sanitize_id_component(&format!("{local}-{host}")))
+}
+
+/// Builds the default harness ID for `provider` from `email` (e.g. `agy:alice-example`).
+pub fn default_harness_id(provider: ProviderKind, email: &str) -> Option<AccountId> {
+    slugify_email(email).map(|slug| AccountId(format!("{}:{slug}", provider_id_prefix(provider))))
+}
+
+/// Returns `base` if unused in `used`, otherwise `base-2`, `base-3`, ...
+pub(crate) fn next_unique_account_id(base: AccountId, used: &BTreeSet<AccountId>) -> AccountId {
+    if !used.contains(&base) {
+        return base;
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = AccountId(format!("{}-{idx}", base.0));
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
 pub fn sanitize_id_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut last_dash = false;
@@ -455,6 +500,7 @@ mod tests {
             .iter()
             .find(|a| a.provider == ProviderKind::Claude)
             .unwrap();
+        assert_eq!(claude.id, AccountId("claude:dev-example".to_string()));
         assert_eq!(claude.label, "dev@example.com");
         assert_eq!(
             claude.config_dir.as_deref(),
@@ -475,7 +521,7 @@ mod tests {
             .iter()
             .find(|a| a.provider == ProviderKind::Antigravity)
             .unwrap();
-        assert_eq!(agy.id, AccountId("antigravity:local".to_string()));
+        assert_eq!(agy.id, AccountId("agy:local".to_string()));
         assert!(!agy.supports_images);
         assert!(agy.pinned_host.is_some());
 
@@ -508,10 +554,91 @@ mod tests {
         assert!(
             accounts
                 .iter()
-                .any(|a| a.id == AccountId("antigravity:local".to_string()))
+                .any(|a| a.id == AccountId("agy:local".to_string()))
         );
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn slugify_email_produces_short_deterministic_ids() {
+        for (input, expected) in [
+            ("alice@example.com", Some("alice-example")),
+            ("bob@mail.example", Some("bob-mail")),
+            ("studio.ops@example.net", Some("studio-ops-example")),
+            ("  Dev+Tag@Sub.Example.ORG ", Some("dev-tag-sub-example")),
+            ("user@localhost", Some("user-localhost")),
+            ("not-an-email", None),
+            ("@example.com", None),
+            ("user@", None),
+            ("a@b@c.com", None),
+            ("user name@example.com", None),
+            ("...@example.com", None),
+            ("user@.com", None),
+            ("user@example.com.", None),
+            ("user@a..example.com", None),
+        ] {
+            assert_eq!(slugify_email(input).as_deref(), expected, "input={input}");
+        }
+        assert_eq!(
+            default_harness_id(ProviderKind::Antigravity, "alice@example.com"),
+            Some(AccountId("agy:alice-example".into()))
+        );
+        assert_eq!(
+            default_harness_id(ProviderKind::Codex, "bob@mail.example"),
+            Some(AccountId("codex:bob-mail".into()))
+        );
+        let mut used = BTreeSet::new();
+        used.insert(AccountId("agy:alice-example".into()));
+        used.insert(AccountId("agy:alice-example-2".into()));
+        assert_eq!(
+            next_unique_account_id(AccountId("agy:alice-example".into()), &used),
+            AccountId("agy:alice-example-3".into())
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(128))]
+
+        #[test]
+        fn slugify_email_is_deterministic_and_strictly_normalized(
+            local in "[a-zA-Z0-9._+-]{1,24}",
+            domain in "[a-zA-Z0-9-]{1,16}\\.[a-zA-Z]{2,8}"
+        ) {
+            let email = format!("{local}@{domain}");
+            let first = slugify_email(&email);
+            let second = slugify_email(&format!("  {}  ", email.to_uppercase()));
+            proptest::prop_assert_eq!(&first, &second);
+            if let Some(slug) = first {
+                proptest::prop_assert!(!slug.is_empty());
+                proptest::prop_assert!(!slug.starts_with('-'));
+                proptest::prop_assert!(!slug.ends_with('-'));
+                proptest::prop_assert!(!slug.contains("--"));
+                proptest::prop_assert!(slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+                // Idempotent through sanitize_id_component.
+                proptest::prop_assert_eq!(sanitize_id_component(&slug), slug);
+            }
+        }
+
+        #[test]
+        fn next_unique_account_id_never_collides(
+            base in "[a-z]{1,8}:[a-z0-9-]{1,12}",
+            existing_suffixes in proptest::collection::vec(0usize..8, 0..10)
+        ) {
+            let base_id = AccountId(base.clone());
+            let mut used = BTreeSet::new();
+            for s in existing_suffixes {
+                if s == 0 {
+                    used.insert(base_id.clone());
+                } else {
+                    used.insert(AccountId(format!("{base}-{s}")));
+                }
+            }
+            let picked = next_unique_account_id(base_id.clone(), &used);
+            let prefix = format!("{base}-");
+            proptest::prop_assert!(!used.contains(&picked));
+            proptest::prop_assert!(picked == base_id || picked.0.starts_with(&prefix));
+        }
     }
 
     #[test]

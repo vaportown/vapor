@@ -487,12 +487,30 @@ impl LocalPoolStore {
     }
 
     /// Inserts or updates an account and persists to disk if a path is configured.
-    pub fn upsert_account(&self, mut account: AccountRecord) -> Result<AccountRecord, String> {
+    pub fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
+        self.save_account(account, false)
+    }
+
+    fn save_account(
+        &self,
+        mut account: AccountRecord,
+        allocate: bool,
+    ) -> Result<AccountRecord, String> {
         account.facets.remove(vapor_proto::NATIVE_LOGIN);
         let mut guard = self
             .state
             .lock()
             .map_err(|_| "pool mutex poisoned".to_string())?;
+        if allocate {
+            let _ = vapor_providers::onboarding::prepare_add(
+                &mut guard.ledger,
+                &mut account,
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .and_then(|home| vapor_providers::host_identity::load_host_id(&home))
+                    .as_ref(),
+            );
+        }
         let id = account.id.clone();
         guard.ledger.upsert_account(account);
         let stored = guard
@@ -1053,6 +1071,49 @@ impl VaporClient {
             .as_ref()
             .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
             .upsert_account(account.clone())
+    }
+
+    /// A new harness may need a suffix. A lost reply cannot be retried as an upsert.
+    pub(crate) async fn add_harness(
+        &self,
+        account: &AccountRecord,
+    ) -> Result<AccountRecord, String> {
+        if let Some(ep) = &self.endpoint {
+            let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
+            match dispatch_http(
+                ep,
+                "POST",
+                "/v1/accounts/new",
+                Some(&body),
+                self.bearer_token.as_deref(),
+                CONNECT_TIMEOUT,
+                Duration::from_secs(30),
+            )
+            .await
+            {
+                Ok(response) if (200..300).contains(&response.status) => {
+                    return serde_json::from_slice(&response.body)
+                        .map_err(|_| "Invalid harness response.".to_owned());
+                }
+                Ok(response) => {
+                    return Err(format!(
+                        "vapord /v1/accounts/new returned HTTP {}",
+                        response.status
+                    ));
+                }
+                Err(RequestFailure::Connect(error))
+                    if self.allows_standalone_view()
+                        && matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                        ) => {}
+                Err(error) => return Err(error.message()),
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or("No local pool configured")?
+            .save_account(account.clone(), true)
     }
 
     /// Triggers insert-only local account discovery and import (`POST /v1/accounts/import`),
