@@ -59,9 +59,69 @@ pub(super) struct LimitTurns {
     seen: u64,
     /// Last successfully delivered draft submitted at a client prompt.
     submitted: u64,
+    /// A shortcut delivered to the visible Codex menu. Retire its draft
+    /// only when the client has confirmed an empty editor on a reread.
+    shortcut: Option<u64>,
 }
 
 impl LimitTurns {
+    /// An earlier client's input cannot be an answer to its replacement.
+    pub(super) fn client_switched(&mut self, input: MenuSelection<'_>) {
+        self.seen = input.read;
+        self.shortcut = None;
+    }
+
+    // spec[impl approval-request.reread]
+    pub(super) fn observe_screen(
+        &mut self,
+        before: MenuSelection<'_>,
+        view: &ScreenView,
+        active: &LivePty,
+        already_answered: bool,
+    ) -> bool {
+        if before.read != self.seen {
+            self.shortcut = None;
+            if !already_answered
+                && before.generation == self.seen.wrapping_add(1)
+                && let Some(menu) = &view.approval
+                && active.provider == ProviderKind::Codex
+                && let Some(key) = before
+                    .router
+                    .keys
+                    .lock()
+                    .ok()
+                    .and_then(|keys| keys.lone_letter)
+                && before.current()
+                && codex_choice_key(&active.screen, menu, key)
+            {
+                self.shortcut = Some(before.generation);
+            }
+        }
+        self.observe(before, || view.accepts_request(active))
+    }
+
+    pub(super) fn finish_approval(
+        &mut self,
+        frame: ApprovalFrame<'_>,
+        view: &ScreenView,
+        router: &InputRouter,
+    ) {
+        match frame {
+            ApprovalFrame::OtherDialog => self.shortcut = None,
+            ApprovalFrame::Progress => {
+                if let Some(pressed) = self.shortcut.take()
+                    && (view.at_empty_working_composer || view.at_empty_prompt)
+                {
+                    let flushed = router.input_generation();
+                    if router.selection().generation == pressed {
+                        router.forget_draft_at(flushed);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Call before forwarding the next output chunk. A late write of a key
     /// queued under a dialog cannot count as a submission at a new prompt.
     pub(super) fn observe(
@@ -87,6 +147,31 @@ impl LimitTurns {
             .unwrap_or(before.generation)
             .max(self.submitted.min(before.generation))
     }
+}
+
+/// A letter in the command, reason or scrollback cannot be a shortcut.
+/// Inspect only the numbered choices of a recognized Codex request.
+fn codex_choice_key(screen: &VtScreen, menu: &ApprovalRequest, key: u8) -> bool {
+    let lines = screen.visible_lines();
+    let mut rows = lines.iter().rev().filter_map(|line| {
+        let row = line.trim().trim_start_matches('›').trim_start();
+        let (number, label) = row.split_once(". ")?;
+        Some((number.parse::<usize>().ok()?, label))
+    });
+    for n in (1..=menu.choice_count).rev() {
+        let Some((number, label)) = rows.next() else {
+            return false;
+        };
+        if n != number {
+            return false;
+        }
+        if (label.starts_with("Yes, ") || label.starts_with("No, "))
+            && label.as_bytes().ends_with(&[b' ', b'(', key, b')'])
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl ScreenView {

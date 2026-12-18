@@ -347,6 +347,97 @@ fn a_completed_read_before_enqueue_withholds_an_inbox_turn() {
     assert!(written.text().is_empty());
 }
 
+// spec[verify session.commands.durable+2]
+#[test]
+fn backspace_releases_only_an_erased_plain_draft() {
+    for erase in [0x7f, 0x08] {
+        let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
+        router.forward(b"x");
+        router.forward(&[erase]);
+        assert!(!router.has_draft());
+        router.forward(b"\r");
+        assert_eq!(router.enters(), 0);
+        for keys in [
+            b"ab".as_slice(),
+            b"x\x1b[D",
+            b"x\x1b[M\x20\x29\x28",
+            b"\x1b[200~x\x1b[201~",
+            "ñ".as_bytes(),
+            b"0123456789abcdefg",
+        ] {
+            router.forward(keys);
+            router.forward(&[erase]);
+            assert!(router.has_draft(), "{keys:?}");
+            router.forward(b"\x15");
+        }
+    }
+}
+
+// spec[verify session.commands.durable+2] spec[verify approval-request.reread]
+#[test]
+fn an_approval_repaint_cannot_offer_the_working_editor_to_the_inbox() {
+    use crate::approvals::ApprovalMode;
+    let (mut pty, _reader, _written, pace) = idle_handoff_client();
+    let (provider, menu, work, _) = approval_screens()[1];
+    pty.provider = provider;
+    let start = Instant::now();
+    let session = SessionId("approval".into());
+    let mut approver = Approver::new(ApprovalMode::Auto, session.clone(), pace);
+    let mut tracker = StatusTracker::new(session, start, pace);
+    tracker.set_base(Status::working());
+    let mut inbox = Inbox::new(pace);
+    let mut message = InboxMessage::simple("msg/approval", "Status?");
+    message.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+    pty.draw(menu.as_bytes());
+    assert!(
+        terminal_step(&mut approver, &mut pty, start)
+            .judge
+            .is_some()
+    );
+    inbox.offer(message);
+    for (ms, screen, ready) in [
+        (2, work, false),
+        (4, menu, false),
+        (8, work, false),
+        (25, work, true),
+    ] {
+        let now = start + Duration::from_millis(ms);
+        pty.draw(screen.as_bytes());
+        terminal_step(&mut approver, &mut pty, now);
+        tracker.sync_permission(None, approver.notice(), true);
+        let view = ScreenView::read(&pty);
+        let observed = Observed {
+            now,
+            now_ms: 10_000 + ms,
+            at_empty_prompt: false,
+            working: true,
+            last_typed_ms: None,
+            clear_to_submit: false,
+        };
+        let (seen, state, poll) = compute_inbox_readiness(
+            observed,
+            view.at_empty_prompt,
+            view.at_empty_working_composer,
+            pty.screen.frame_complete(),
+            view.inbox_open(&tracker, approver.engaged()),
+            tracker.is_idle(),
+            tracker.is_working(),
+            false,
+            true,
+        );
+        assert_eq!(poll, ready, "{ms} ms, {state:?}");
+        assert_eq!(
+            inbox.tick(seen, &pty.modes, &mut |_| false),
+            if ready {
+                InboxAction::Type(b"/btw Vapor: Status?".to_vec())
+            } else {
+                InboxAction::Nothing
+            },
+            "{ms} ms",
+        );
+    }
+}
+
 #[test]
 fn input_router_detects_new_and_clear_conversation_reset_commands() {
     let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));

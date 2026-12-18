@@ -484,12 +484,16 @@ struct TurnKeys {
     line: [u8; 16],
     line_len: u8,
     line_dirty: bool,
+    /// A single printable key can answer a menu without Enter. Only a key
+    /// read alone at an empty editor can qualify.
+    lone_letter: Option<u8>,
 }
 
 impl TurnKeys {
     fn clear_line(&mut self) {
         self.line_len = 0;
         self.line_dirty = false;
+        self.lone_letter = None;
     }
 
     fn push_line_byte(&mut self, b: u8) {
@@ -533,6 +537,18 @@ impl TurnKeys {
     /// Reads `bytes` from the person and returns how many Enters submitted a turn
     /// or an in-place conversation reset (`/new` or `/clear`).
     fn read(&mut self, bytes: &[u8], at_limit: bool) -> TurnKeysRead {
+        self.lone_letter = match bytes {
+            [key @ b'a'..=b'z']
+                if !self.drafted
+                    && !self.in_paste
+                    && !self.line_dirty
+                    && self.escape == 0
+                    && self.mouse_bytes == 0 =>
+            {
+                Some(*key)
+            }
+            _ => None,
+        };
         let mut out = TurnKeysRead::default();
         for &b in bytes {
             if self.mouse_bytes > 0 {
@@ -563,6 +579,7 @@ impl TurnKeys {
                     0x7f | 0x08 if !self.in_paste => {
                         if !self.line_dirty && self.line_len > 0 {
                             self.line_len -= 1;
+                            self.drafted = self.line_len != 0;
                         }
                     }
                     0x20..=0x7e => {
@@ -614,6 +631,7 @@ impl TurnKeys {
                         } else if b == b'~' && params == b"201" {
                             self.in_paste = false;
                         } else if b == b'M' && params.is_empty() && !self.in_paste {
+                            self.line_dirty |= self.line_len > 0;
                             self.mouse_bytes = 3;
                         } else if self.line_len > 0 {
                             self.line_dirty = true;
@@ -3587,7 +3605,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             match output {
                 Ok(PtyEvent::Output(chunk)) => {
                     let before_display = router.input_generation();
-                    if limit_turns.observe(before_selection, || view.accepts_request(&active)) {
+                    if limit_turns.observe_screen(
+                        before_selection,
+                        &view,
+                        &active,
+                        approver.written_answer().is_some(),
+                    ) {
                         // A fresh request can be refused without a working
                         // frame. Release ownership of the dismissed menu.
                         limit_input = None;
@@ -3634,7 +3657,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         parked_transcript_failure = None;
                         // A working editor accepts the person's next draft.
                         // Redraws can split both its echo and a reset command.
-                        // Only a submit or clear ends that draft.
+                        // Retire a menu shortcut only after a confirmed reread.
                     }
                     let limit_reason = is_limit_state(cls);
                     if limit_reason.is_some() {
@@ -4450,6 +4473,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     park = None;
                     limit_input = None;
                     warning_selection = None;
+                    limit_turns.client_switched(router.selection());
                     last_work_input = input_before_walk;
                     suppressed_limit_epoch = None;
                     parked_transcript_failure = None;
@@ -4828,6 +4852,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if self.approval_control.current() == policy {
                 let stamp = now_secs();
                 let frame = active.approval_frame(&view, now);
+                limit_turns.finish_approval(frame, &view, &router);
                 // Input before this frame belongs to the request being replaced.
                 // During an unfinished redraw input immediately stops the review.
                 let before = if matches!(
@@ -5267,12 +5292,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             let inbox_no_dialogs_base = !verifying_handoff
                 && !router.has_draft()
-                && view.dialog.is_none()
-                && view.folder_question.is_none()
-                && view.account_copy.is_none()
-                && view.approval.is_none()
-                && osc_status_for_screen(view.classification) != Some(ProgramStatus::Blocked)
-                && tracker.hold_kind().is_none()
+                && view.inbox_open(&tracker, answering)
                 && rotation.phase() == RotationPhase::Running
                 && !continuation.typing()
                 && !reminder_owns_frame
@@ -7482,6 +7502,18 @@ impl Default for ScreenView {
 }
 
 impl ScreenView {
+    // A permission review can keep the session working while the menu
+    // disappears for one frame. Wait until the client confirms progress.
+    fn inbox_open(&self, tracker: &StatusTracker, answering: bool) -> bool {
+        !answering
+            && self.dialog.is_none()
+            && self.folder_question.is_none()
+            && self.account_copy.is_none()
+            && self.approval.is_none()
+            && osc_status_for_screen(self.classification) != Some(ProgramStatus::Blocked)
+            && tracker.hold_kind().is_none()
+    }
+
     fn person_question(&self) -> bool {
         self.dialog == Some(vapor_vt::ClientDialog::Question)
     }

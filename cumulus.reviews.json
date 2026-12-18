@@ -595,9 +595,9 @@
   },
   "rotation.signals": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Traced the refusal and warning state through redraws, user input, resumed work, and a move from the advisory to a hard limit. Screen and log replays covered a fresh native failure after a delayed user message and a cancellation behind a large tool result. Replacing a cached file with the same length and mtime exposed the new error. The verified path, inode, change time and modification time now fence the cache.",
-    "fingerprint": "8f35e943295e942e50e41732b56cd0802386f5a615fcffb55b16312f12ab2b14"
+    "date": "2026-12-18",
+    "evidence": "I traced the 0.7.61 screen and log checks for all three clients and ran 28 PTY tests. Codex switched once after a one-key approval and a refusal. A split redraw preserved the draft. Antigravity required the quota notice, reset time, error ID, and empty editor. A log entry alone could not trigger a switch.",
+    "fingerprint": "678345a9aea6552cb7504b0bca91fd87e0b8c472222f712a5166d7203f2ef1da"
   },
   "routing.threshold": {
     "assessment": "supported",

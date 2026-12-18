@@ -174,6 +174,59 @@ fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
     }
 }
 
+// spec[verify approval-request.reread] spec[verify session.rotation.at-limit]
+#[test]
+fn only_an_advertised_approval_key_can_leave_the_editor_after_confirmed_work() {
+    let (mut pty, _reader, _written, _) = idle_handoff_client();
+    let (provider, menu, work, _) = approval_screens()[1];
+    pty.provider = provider;
+    let start = Instant::now();
+    let mut input = |prior: &[u8], key: &[u8], later: &[u8], answered: bool, work: &str| {
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let mut turns = LimitTurns::default();
+        router.forward(prior);
+        turns.observe(router.selection(), || false);
+        pty.draw(menu.as_bytes());
+        let view = ScreenView::read(&pty);
+        assert!(matches!(
+            pty.approval_frame(&view, start),
+            ApprovalFrame::Visible(..)
+        ));
+        router.forward(key);
+        assert!(!turns.observe_screen(router.selection(), &view, &pty, answered));
+        pty.draw(work.as_bytes());
+        let view = ScreenView::read(&pty);
+        let frame = pty.approval_frame(&view, start);
+        assert!(matches!(frame, ApprovalFrame::SettlingProgress(_)));
+        turns.finish_approval(frame, &view, &router);
+        assert!(router.has_draft(), "the first redraw cannot release a key");
+        router.forward(later);
+        let frame = pty.approval_frame(&view, start + APPROVAL_REDRAW_SETTLE);
+        assert!(matches!(frame, ApprovalFrame::Progress));
+        turns.finish_approval(frame, &view, &router);
+        router
+    };
+    for key in [
+        b"x".as_slice(),
+        b"p",
+        b"yy",
+        b"\x15y",
+        b"\x1b[200~y\x1b[201~",
+    ] {
+        assert!(input(b"", key, b"", false, work).has_draft(), "{key:?}");
+    }
+    assert!(input(b"draft", b"y", b"", false, work).has_draft());
+    assert!(input(b"", b"y", b"next draft", false, work).has_draft());
+    assert!(input(b"", b"y", b"", true, work).has_draft());
+    let occupied = work.replace("Ask Codex to do anything", "y");
+    assert!(input(b"", b"y", b"", false, &occupied).has_draft());
+    let router = input(b"", b"y", b"\x1b[I", false, work);
+    assert!(!router.has_draft());
+    assert_eq!(router.enters(), 0);
+    router.forward(b"/new\r");
+    assert_eq!(router.conversation_resets(provider), 1);
+}
+
 // spec[verify session.rotation.at-limit]
 #[test]
 fn only_a_flushed_submission_advances_the_limit_menu_boundary() {

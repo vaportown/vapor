@@ -4467,6 +4467,19 @@
       "expect": ["rotation.pane"],
       "expectBroken": []
     },
+    "rotation.signals-approval-shortcut": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "limit_turns.finish_approval(frame, &view, &router);",
+      "after": "let _ = frame;",
+      "expect": ["rotation.signals"],
+      "expectBroken": ["rotation.signals"]
+    },
+    "rotation.signals-approval-control": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "Input before this frame belongs to the request being replaced.",
+      "after": "Earlier input belongs to the previous request.",
+      "expect": []
+    },
     "rotation.signals-editor": {
       "path": "crates/vapor/src/swap/limit_input.rs",
       "before": "if submit <= previous || submit > before.generation || !editor() {",

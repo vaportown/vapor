@@ -5955,7 +5955,7 @@ printf x >> attempts"#,
             ProviderKind::Codex,
             samples::CODEX_IDLE,
             samples::CODEX_RATE_WARNING,
-            false,
+            BeforeLimit::Submit,
         );
     }
 
@@ -5965,7 +5965,12 @@ printf x >> attempts"#,
             "› Ask Codex",
             "                          ⚠ weekly limit: only 0% left · /status\r\n› Ask Codex",
         );
-        immediate_limit(ProviderKind::Codex, samples::CODEX_IDLE, &screen, false);
+        immediate_limit(
+            ProviderKind::Codex,
+            samples::CODEX_IDLE,
+            &screen,
+            BeforeLimit::Submit,
+        );
     }
 
     fn real_pty_claude_menu_after_a_submitted_turn_without_a_spinner() {
@@ -5973,7 +5978,7 @@ printf x >> attempts"#,
             ProviderKind::Claude,
             samples::CLAUDE_IDLE,
             samples::CLAUDE_LIMIT_MENU,
-            false,
+            BeforeLimit::Submit,
         );
     }
 
@@ -5982,7 +5987,7 @@ printf x >> attempts"#,
             ProviderKind::Claude,
             samples::CLAUDE_IDLE,
             samples::CLAUDE_LIMIT_MENU,
-            true,
+            BeforeLimit::Dismiss,
         );
     }
 
@@ -5991,11 +5996,29 @@ printf x >> attempts"#,
             ProviderKind::Codex,
             samples::CODEX_IDLE,
             samples::CODEX_RATE_WARNING,
-            true,
+            BeforeLimit::Dismiss,
         );
     }
 
-    fn immediate_limit(provider: ProviderKind, prompt: &str, refusal: &str, dismiss: bool) {
+    // spec[verify session.rotation.at-limit] spec[verify approval-request.reread]
+    fn real_pty_codex_refusal_after_an_approval_shortcut_switches_once() {
+        immediate_limit(
+            ProviderKind::Codex,
+            samples::CODEX_IDLE,
+            samples::CODEX_USAGE_LIMIT,
+            BeforeLimit::Approve,
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum BeforeLimit {
+        Submit,
+        Dismiss,
+        Approve,
+    }
+
+    fn immediate_limit(provider: ProviderKind, prompt: &str, refusal: &str, action: BeforeLimit) {
+        let dismiss = matches!(action, BeforeLimit::Dismiss);
         let dir = unique_temp_dir("immediate-limit");
         let store = LocalPoolStore::in_memory();
         for id in ["a", "b"] {
@@ -6035,12 +6058,27 @@ printf x >> attempts"#,
              n=0\nwhile [ ! -f 'start.ok' ]; do n=$((n+1)); [ $n -lt 500 ] || exit 2; sleep 0.01; done\n".to_string()
         };
         let request = if dismiss { "2" } else { "Check both builds" };
+        let approval = if matches!(action, BeforeLimit::Approve) {
+            let menu = frame_file(
+                &dir,
+                "approval",
+                "\x1b[2J\x1b[H  Would you like to run the following command?\r\n\r\n  $ cargo test\r\n\r\n› 1. Yes, proceed (y)\r\n  2. No, and tell Codex what to do differently (esc)",
+            );
+            let working = frame_file(&dir, "work", samples::CODEX_WORKING);
+            format!(
+                "stty raw -echo min 0 time 40\ncat '{menu}'\n\
+                 [ \"$(dd bs=1 count=1 2>/dev/null)\" = y ] || exit 10\n\
+                 cat '{working}'\nsleep 0.1\n"
+            )
+        } else {
+            String::new()
+        };
         write_executable_script(
             &a,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty -echo\n{entry}cat '{idle}'\n\
              printf '\\033]0;ENTER_PROMPT\\007'\nIFS= read -r line || exit 3\n\
-             [ \"$line\" = '{request}' ] || exit 4\ncat '{limit}'\nsleep 12\nexit 5\n"
+             [ \"$line\" = '{request}' ] || exit 4\n{approval}cat '{limit}'\nsleep 12\nexit 5\n"
             ),
         );
         write_executable_script(
@@ -6052,6 +6090,9 @@ printf x >> attempts"#,
         );
         let start = dir.join("start.ok");
         let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
+        if matches!(action, BeforeLimit::Approve) {
+            config.approvals.mode = ApprovalMode::Off;
+        }
         config.handoff_dir = dir.join("handoffs");
         config.pace = fast_pace();
         let host = SharedBuf::default();
@@ -6076,6 +6117,10 @@ printf x >> attempts"#,
             }
             wait("ENTER_PROMPT");
             tx.send(format!("{request}\r").into_bytes()).unwrap();
+            if matches!(action, BeforeLimit::Approve) {
+                wait("what to do differently (esc)");
+                tx.send(b"y".to_vec()).unwrap();
+            }
         });
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |harness, mut spec| {
@@ -8648,6 +8693,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_waits_at_the_limit_and_moves_when_a_harness_resets,
         real_pty_codex_warning_after_a_submitted_turn_without_a_spinner,
         real_pty_codex_refusal_above_the_weekly_meter_switches_once,
+        real_pty_codex_refusal_after_an_approval_shortcut_switches_once,
         real_pty_claude_menu_after_a_submitted_turn_without_a_spinner,
         real_pty_claude_menu_allows_a_fresh_submission_after_dismissal,
         real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,
