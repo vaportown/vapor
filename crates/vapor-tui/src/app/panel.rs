@@ -689,6 +689,10 @@ impl TuiState {
         self.panel.focused && !self.panel.collapsed && self.owns_panel()
     }
 
+    pub(super) fn temporary_reader(&self) -> bool {
+        self.panel.return_to_turn.is_some() && self.owns_panel()
+    }
+
     pub(super) fn can_show_tab_keys(&self) -> bool {
         self.can_suspend_panel() && self.panel.active().is_some() && !self.reading_full_forum()
     }
@@ -756,12 +760,15 @@ impl TuiState {
             return None;
         }
         let panel = &mut self.panel;
+        if control == Control::ReturnToTurn {
+            if panel.return_to_turn.is_some() {
+                panel.restore_turn();
+                self.frame.borrow_mut().clear();
+            }
+            return None;
+        }
         if panel.return_to_turn.is_some() {
             match control {
-                Control::ReturnToTurn => {
-                    panel.restore_turn();
-                    return None;
-                }
                 Control::ReadKey(_)
                 | Control::ReadRow(_)
                 | Control::Taller
@@ -906,8 +913,7 @@ impl TuiState {
             return None;
         }
         if self.panel.return_to_turn.is_some() && matches!(key, Key::Char('b' | 'v')) {
-            self.panel.restore_turn();
-            return None;
+            return self.panel_control(Control::ReturnToTurn);
         }
         if key == Key::Char('+') {
             return self.panel_control(Control::Add);
@@ -972,7 +978,9 @@ impl TuiState {
         }
         match key {
             Key::Esc if panel.forum.thread.is_some() => panel.load_forum(None),
-            Key::Esc if panel.return_to_turn.is_some() => panel.restore_turn(),
+            Key::Esc if panel.return_to_turn.is_some() => {
+                return self.panel_control(Control::ReturnToTurn);
+            }
             Key::Esc => panel.focused = false,
             Key::Left | Key::Right | Key::Char('p') if panel.return_to_turn.is_some() => {}
             Key::Char('r') => {
@@ -1168,7 +1176,10 @@ impl TuiState {
             } else {
                 " b Back"
             };
-            if !panel.reader.editing() || self.reader_control_allowed(&Control::ReturnToTurn) {
+            if !self.replying()
+                && self.editor == InputMode::Normal
+                && (!panel.reader.editing() || self.reader_control_allowed(&Control::ReturnToTurn))
+            {
                 self.panel_item(frame, add, Control::ReturnToTurn, back, false);
             }
         } else {

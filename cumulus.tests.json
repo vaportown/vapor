@@ -2250,13 +2250,13 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 18.25 | 24.75 |",
+      "before": "| Linux ARM64 (musl) | 18.5 | 25 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.25",
+      "before": "\"imageMiB\": 18.5",
       "after": "\"imageMiB\": 15.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -3641,7 +3641,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 24.75",
+      "before": "\"executablesMiB\": 25.0",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -8756,28 +8756,28 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 21.25",
+      "before": "\"imageMiB\": 21.75",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 27.5",
+      "before": "\"executablesMiB\": 28.0",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 22.5",
+      "before": "\"imageMiB\": 23.0",
       "after": "\"imageMiB\": 19.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 30.0",
+      "before": "\"executablesMiB\": 30.5",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8805,14 +8805,14 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 18.25 | 24.75 |",
+      "before": "| Linux ARM64 (musl) | 18.5 | 25 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.25",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.5",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]
@@ -12374,6 +12374,39 @@
       "after": "### Retry after a lost reply",
       "expect": []
     },
+    "mission.limits-case": {
+      "path": "vlint.journeys.json",
+      "before": "\"--case\",\"limits\",\"target/debug\"",
+      "after": "\"--case\",\"spare\",\"target/debug\"",
+      "expect": ["mission.limits"],
+      "expectBroken": ["mission.limits"]
+    },
+    "mission.limits-stale": {
+      "path": "crates/vapor-store/src/mission_effects/limits.rs",
+      "before": "if review != stored {",
+      "after": "if review.mission != stored.mission {",
+      "expect": ["mission.limits"]
+    },
+    "mission.limits-dispatch": {
+      "path": "crates/vapor-store/src/mission_effects/executor/session.rs",
+      "before": "limit.max_parallel(policy.max_parallel)",
+      "after": "policy.max_parallel",
+      "expect": ["mission.limits"]
+    },
+    "mission.limits-doc": {
+      "kind": "document",
+      "path": "docs/mission-actor.md",
+      "before": "You cannot raise an approved limit here.",
+      "after": "You can raise an approved limit here.",
+      "expect": ["mission.limits"]
+    },
+    "mission.limits-heading": {
+      "kind": "document",
+      "path": "docs/mission-actor.md",
+      "before": "## Test a lower hourly limit",
+      "after": "## Test the hourly limit",
+      "expect": []
+    },
     "mission.keep-case": {
       "path": "vlint.journeys.json",
       "before": "\"--case\",\"keep\",\"target/debug\"",
@@ -12427,7 +12460,7 @@
       "path": "docs/mission-actor.md",
       "before": "vapor mission command ID --json-stdin",
       "after": "vapor mission command --json-stdin",
-      "expect": ["mission.admission", "mission.keep"]
+      "expect": ["mission.admission", "mission.keep", "mission.limits"]
     },
     "mission.actor-record": {
       "kind": "document",

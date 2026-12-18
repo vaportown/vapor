@@ -28,7 +28,7 @@ pub struct AdmissionAnswer {
 }
 
 impl AdmissionAnswer {
-    fn refused(status: u16, reason: &str) -> Self {
+    pub(super) fn refused(status: u16, reason: &str) -> Self {
         Self {
             status,
             body: serde_json::json!({"reason":reason}),

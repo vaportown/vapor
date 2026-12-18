@@ -146,7 +146,8 @@ impl TuiState {
         }
         match self.workspace {
             WorkspaceTab::Missions if self.mission_detail => self.latest_child(),
-            WorkspaceTab::Sessions => self.parent_mission(),
+            // Even folded, a temporary reader owns b until Back restores the panel.
+            WorkspaceTab::Sessions if !self.temporary_reader() => self.parent_mission(),
             _ => None,
         }
     }

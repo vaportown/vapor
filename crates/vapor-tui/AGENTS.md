@@ -27,6 +27,7 @@
 | `src/wrapped.rs` | Width-aware wrapped document coordinates independent of 16-bit terminal geometry | `Wrapped` |
 | `src/session_detail.rs` | Session transcript reader keeping the latest turn in view with scroll clamping | `Sections`, `Reader`, `draw` |
 | `src/sessions_view.rs` | Standalone read-only Sessions reader mode | `SessionsPanel`, `SessionsNavigation`, `run` |
+| `src/directory.rs` and `src/directory/viewer.rs` | Read one explicitly selected folder for a single visit | `Viewer`, `Request`, `Response` |
 | `src/forum_panel.rs` | Read-only Forum profile of `ViewNode` and text sanitization | `clean` |
 | `src/forum_thread.rs` | Width-indexed Forum thread view so idle repaints visit only visible rows | `ThreadView`, `Role` |
 | `src/app/panel/thread.rs` | Session and search readers that load a thread in either direction | `ThreadPages`, `Step` |
@@ -97,6 +98,7 @@ With `just` 1.29 or later, run every journey that names `vapor-tui` in its repla
 ```bash
 just vlint-walks
 just vlint-walks keyboard-focus
+just vlint-walks browse-directory
 just vlint-walks terminal-monochrome
 just vlint-walks find-session inspect-pool read-forum
 just vlint-walks find-session terminal-pointer steer-mission scroll-terminal review-sessions
@@ -105,6 +107,10 @@ just vlint-walks find-session terminal-pointer steer-mission scroll-terminal rev
 Run `just vlint-walks keyboard-focus` to check the shortcuts that disappear from a short footer. Click `? Keys` or press `?` or `F1` in a workspace. Wheel, page and drag to the last line, resize, then press `Esc`. Check the same selection, reply and saved prompt on return. Press `v` to focus an app tab and `?` to read the panel shortcuts. Try Delete during the guide and immediately after Escape, then type `?` in the tab title. The guide reuses the original turn reader. It owns input until closed and clears pointer targets, Kitty images and OSC 8 links. Editors keep `?` as text.
 
 Use `just vlint-walks terminal-monochrome` to inspect Pool selection, the moving scroll thumb, chart shading and typed block characters at narrow widths. This headless journey uses synthetic data and needs no graphics terminal.
+
+Run `just vlint-walks browse-directory` to open Drafts at 30 columns, read a note, and use Escape twice to return to the selected folder at 128 columns. Check the PNG fallback, focus loss, withdrawn access and paging. A fresh read restores each parent by handle. The terminal labels previews limited to the first 64 KiB. These headless checks use synthetic content and need no installed host.
+
+Run `just vlint-walks find-session` to follow activity while reading an older chapter. Check Approval at 30 columns and 8 rows, then open the second turn and widen to 128 columns. The status line should track the same session. Withdrawing summary access closes the reader.
 
 Run `just vlint-walks steer-mission` to open a daily report at 30 columns. Check its schedule, fuel balance and newest result, then start a question. After a pause and a resize, the corrected result should appear with the question still unsent. The same walk shows a fuel debt and an ended Mission.
 
