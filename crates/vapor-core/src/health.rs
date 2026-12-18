@@ -355,6 +355,50 @@ mod tests {
             rank_accounts_with_health(&accounts, &map, DrainStrategy::SequentialDrain, 1_000);
         assert_eq!(ranked[0].id, started.id);
         assert_eq!(ranked[1].id, reserve.id);
+        assert!(!health_rank_key(&reserve, None, DrainStrategy::Spread, 1_000).untouched_reserve);
+    }
+
+    #[test]
+    fn each_health_window_includes_its_cutoff_and_excludes_future_or_unrelated_events() {
+        use HarnessHealthEventKind::*;
+        let a = sample_harness("work", 10, 0);
+        let now = LONG_HEALTH_WINDOW_SECS + 1;
+        let event = |kind, recorded_at_secs, value| HarnessHealthEvent {
+            account_id: a.id.clone(),
+            provider: a.provider,
+            kind,
+            recorded_at_secs,
+            value,
+        };
+        let short = now - SHORT_HEALTH_WINDOW_SECS;
+        let other = HarnessHealthEvent {
+            account_id: AccountId("other".into()),
+            ..event(Attempt, now, 1)
+        };
+        let summary = summarize_harness_health(
+            &a,
+            &[
+                event(Attempt, short, 1),
+                event(Attempt, short - 1, 1),
+                event(Attempt, 1, 1),
+                event(Attempt, 0, 1),
+                event(Attempt, now + 1, 1),
+                other,
+                event(EarlyRateLimit, short, 1),
+                event(Stall, now, 1),
+                event(Stall, short - 1, 1),
+                event(ResetObserved, 1, 1),
+                event(CooldownSecs, now, 15),
+                event(CooldownSecs, now, -1),
+            ],
+            now,
+        );
+        assert_eq!(summary.attempts_5m, 1);
+        assert_eq!(summary.completed_attempts_7d, 3);
+        assert_eq!(summary.stalls_5m, 1);
+        assert_eq!(summary.early_rate_limits_5m, 1);
+        assert_eq!(summary.resets_observed_7d, 1);
+        assert_eq!(summary.cooldown_secs_7d, 15);
     }
 
     #[test]

@@ -613,9 +613,9 @@
   },
   "routing.threshold": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "I traced the 0.7.48 lease request to default and Mission routing. The readme_claude_launch test and ranking and lease properties passed. At 89% A won and at 90% B won on both strategies. With a 10-fuel reserve B took Frontier at 79% weekly use and A took it at 80%. With the default reserve the latter case chose B on Standard.",
-    "fingerprint": "0806d51605603739b38ebd939216079400ad3ea433c0f6218beeefeb9856883b"
+    "date": "2026-12-18",
+    "evidence": "On 0.7.71 I ran readme_claude_launch and the ranking and lease tests. For both routing strategies, the five-hour change from 89% to 90% moved the lease from A to B. With a 10-fuel reserve B received Frontier at 79% weekly use and A at 80%. With the default reserve the 80% case gave B Standard. The counter update follows the choice.",
+    "fingerprint": "1a5cc8345c322836cefcf553482b03d4b90539cb8a6455343b1b7280b4436955"
   },
   "session.continuation": {
     "assessment": "supported",

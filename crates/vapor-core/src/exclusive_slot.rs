@@ -124,11 +124,7 @@ pub fn plan_slot_switch(
 
     let active = active_slot_account(&local, provider, host_id);
     if let Some(current) = active
-        && !is_exhausted_without_reset(current, now_secs)
-        && !matches!(
-            current.readiness,
-            AccountReadiness::SignedOut | AccountReadiness::Held { .. }
-        )
+        && can_keep_active(current, now_secs)
         && !excluded.contains(&current.id)
     {
         return SlotSwitchPlan::KeepActive {
@@ -143,11 +139,8 @@ pub fn plan_slot_switch(
     let candidate = ranked.into_iter().find(|acc| {
         active_id.as_ref() != Some(&acc.id)
             && !excluded.contains(&acc.id)
-            && !matches!(acc.readiness, AccountReadiness::Held { .. })
-            && !ExclusiveSlotMeta::from_record(acc)
-                .is_some_and(|meta| meta.state == ExclusiveSlotState::Switching)
-            && ExclusiveSlotMeta::email_for(acc).is_some()
             && has_available_or_reset_quota(acc, now_secs)
+            && ExclusiveSlotMeta::email_for(acc).is_some()
     });
 
     let Some(target) = candidate else {
@@ -202,30 +195,17 @@ fn is_local_slot_member(acc: &AccountRecord, provider: ProviderKind, host_id: &H
     true
 }
 
-fn is_exhausted_without_reset(acc: &AccountRecord, now_secs: u64) -> bool {
-    if acc
+fn can_keep_active(acc: &AccountRecord, now_secs: u64) -> bool {
+    let earned_reset = acc
         .usage
         .as_ref()
-        .is_some_and(|usage| usage.earned_reset_available)
-    {
-        return false;
-    }
+        .is_some_and(|usage| usage.earned_reset_available);
     match &acc.readiness {
+        AccountReadiness::SignedOut | AccountReadiness::Held { .. } => false,
+        AccountReadiness::Ready => earned_reset || has_available_or_reset_quota(acc, now_secs),
         AccountReadiness::Limited { resets_at_secs, .. } => {
-            resets_at_secs.is_none_or(|reset| reset > now_secs)
-        }
-        AccountReadiness::SignedOut | AccountReadiness::Held { .. } => true,
-        AccountReadiness::Ready => {
-            let Some(usage) = &acc.usage else {
-                return false;
-            };
-            let window_exhausted = |window: Option<&vapor_proto::QuotaWindow>| {
-                window.is_some_and(|w| {
-                    w.used >= BasisPoints::FULL
-                        && w.resets_at_secs.is_none_or(|reset| reset > now_secs)
-                })
-            };
-            window_exhausted(usage.five_hour.as_ref()) || window_exhausted(usage.weekly.as_ref())
+            resets_at_secs.is_some_and(|reset| reset <= now_secs)
+                || (earned_reset && !crate::ranking::timed_hold(&acc.readiness))
         }
     }
 }
@@ -331,6 +311,105 @@ mod tests {
         }
         .apply_to_record(&mut record);
         record
+    }
+
+    #[test]
+    fn local_identity_never_uses_another_host_or_an_ambiguous_legacy_slot() {
+        let provider = ProviderKind::Antigravity;
+        let host = HostId("mac".into());
+        let active = |rows: &[AccountRecord]| {
+            active_slot_account(rows, provider, &host).map(|a| a.id.clone())
+        };
+        let a = agy_harness(
+            "a",
+            "one@example.com",
+            ExclusiveSlotState::Active,
+            0,
+            false,
+            None,
+        );
+        let mut remote = a.clone();
+        remote.host_id = Some(HostId("other".into()));
+        let mut pinned = a.clone();
+        pinned.pinned_host = remote.host_id.clone();
+        let mut different = a.clone();
+        different.provider = ProviderKind::Claude;
+        let mut accounts = vec![remote, pinned, different];
+        assert_eq!(active(&accounts), None);
+        assert!(match_slot_by_email(&accounts, provider, &host, "one@example.com").is_none());
+        accounts.push(a.clone());
+        assert_eq!(
+            match_slot_by_email(&accounts, provider, &host, " ONE@EXAMPLE.COM "),
+            Some(&a)
+        );
+        assert!(match_slot_by_email(&accounts, provider, &host, "  ").is_none());
+        let mut first = a;
+        first.facets.clear();
+        assert_eq!(active(std::slice::from_ref(&first)), Some(first.id.clone()));
+        let mut second = first.clone();
+        second.id = AccountId("b".into());
+        assert_eq!(active(&[first, second]), None);
+    }
+
+    #[test]
+    fn a_switch_waits_for_the_local_slot_and_the_targets_reset() {
+        use ExclusiveSlotState::*;
+        use ProviderKind::Antigravity;
+        use SlotSwitchPlan::*;
+        let plan = |rows: &[AccountRecord], provider, now| {
+            plan_slot_switch(
+                rows,
+                &[],
+                &BTreeMap::new(),
+                provider,
+                &HostId("mac".into()),
+                now,
+                &[],
+            )
+        };
+        let waiting = WaitForReset {
+            earliest_reset_secs: None,
+        };
+        assert_eq!(plan(&[], ProviderKind::Claude, 1_000), NotExclusiveProvider);
+        assert_eq!(plan(&[], Antigravity, 1_000), waiting);
+        let mut a = agy_harness("a", "one@example.com", Active, 100, false, Some(2_000));
+        let b = agy_harness("b", "two@example.com", Parked, 100, false, Some(1_500));
+        let changing = agy_harness("c", "three@example.com", Switching, 0, false, None);
+        assert_eq!(plan(&[a.clone(), changing], Antigravity, 1_000), waiting);
+        a.readiness = AccountReadiness::Ready;
+        let mut accounts = [a, b];
+        assert_eq!(
+            plan(&accounts, Antigravity, 1_499),
+            WaitForReset {
+                earliest_reset_secs: Some(1_500)
+            }
+        );
+        assert!(
+            matches!(plan(&accounts, Antigravity, 1_500), SwitchTo { to, .. } if to == accounts[1].id)
+        );
+        // An earned reset can clear a quota limit, never an operator's hold.
+        accounts[0].usage.as_mut().unwrap().earned_reset_available = true;
+        accounts[0].readiness = crate::ranking::hold_readiness("pause".into(), Some(1_600));
+        assert!(
+            matches!(plan(&accounts, Antigravity, 1_599), SwitchTo { to, .. } if to == accounts[1].id)
+        );
+        assert!(
+            matches!(plan(&accounts, Antigravity, 1_600), KeepActive { account_id } if account_id == accounts[0].id)
+        );
+        accounts[0].readiness = AccountReadiness::SignedOut;
+        accounts[1].readiness = AccountReadiness::Held {
+            reason: "paused".into(),
+        };
+        assert!(matches!(
+            plan(&accounts, Antigravity, 1_500),
+            WaitForReset { .. }
+        ));
+        accounts[0].readiness = AccountReadiness::Ready;
+        accounts[0].usage = None;
+        assert!(matches!(
+            plan(&accounts, Antigravity, 1_500),
+            KeepActive { .. }
+        ));
     }
 
     #[test]
@@ -451,9 +530,10 @@ mod tests {
     proptest! {
         #[test]
         fn never_switches_into_held_or_excluded_harness(
-            active_used in 0u8..=100,
+            active_used in prop_oneof![Just(100u8), 0u8..100],
             parked_used in 0u8..=100,
             hold_parked in any::<bool>(),
+            exclude_parked in any::<bool>(),
         ) {
             let a = agy_harness(
                 "antigravity:one",
@@ -474,6 +554,7 @@ mod tests {
             if hold_parked {
                 b.readiness = AccountReadiness::Held { reason: "paused".into() };
             }
+            let excluded = if exclude_parked { std::slice::from_ref(&b.id) } else { &[] };
             let plan = plan_slot_switch(
                 &[a, b.clone()],
                 &[],
@@ -481,13 +562,10 @@ mod tests {
                 ProviderKind::Antigravity,
                 &HostId("mac".into()),
                 1_000,
-                &[],
+                excluded,
             );
-            if hold_parked {
-                let switched_to_b =
-                    matches!(plan, SlotSwitchPlan::SwitchTo { ref to, .. } if *to == b.id);
-                prop_assert!(!switched_to_b);
-            }
+            let switched_to_b = matches!(plan, SlotSwitchPlan::SwitchTo { ref to, .. } if *to == b.id);
+            prop_assert_eq!(switched_to_b, active_used == 100 && parked_used < 100 && !hold_parked && !exclude_parked);
         }
     }
 }

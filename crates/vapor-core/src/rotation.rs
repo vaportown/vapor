@@ -414,11 +414,22 @@ mod tests {
         });
         assert_eq!(sm.queued_prompts().len(), 2);
 
-        let (eff, trace) = sm.step(RotationInput::LimitDetected {
+        let mark = TranscriptWatermark {
+            path: "log".into(),
+            inode: 17,
+            byte_len: 256,
+        };
+        let observed = sm.observe(RotationInput::LimitDetected {
             now_secs: 100,
-            watermark: None,
+            watermark: Some(mark.clone()),
             reason: "5h limit".into(),
         });
+        assert_eq!(sm.watermark(), Some(&mark));
+        assert_eq!(
+            observed.queued,
+            [make_prompt("p1", "first"), make_prompt("p2", "second")]
+        );
+        let (eff, trace) = (observed.effects, observed.trace);
         assert_eq!(trace.phase_before, RotationPhase::Running);
         assert_eq!(trace.phase_after, RotationPhase::LookingForAccount);
         assert!(eff.iter().any(|e| matches!(
@@ -441,12 +452,20 @@ mod tests {
         assert_eq!(trace.phase_after, RotationPhase::ConfirmingOriginal);
         assert_eq!(eff, vec![RotationEffect::CheckOriginalBeforeStop]);
 
-        let (eff, trace) = sm.step(RotationInput::OriginalCheckResult {
+        let commit_step = sm.observe(RotationInput::OriginalCheckResult {
             now_secs: 103,
             still_limited: true,
             transcript_advanced: false,
             quota_renewed: false,
         });
+        assert_eq!(commit_step.active_before, Some(make_lease(1, "acc-a")));
+        assert_eq!(commit_step.trace.active_lease, Some(LeaseToken(2)));
+        assert!(commit_step.queued.is_empty());
+        assert!(!commit_step.replacement_typed);
+        assert_eq!(sm.step_count(), 7);
+        assert_eq!(commit_step.trace.step, sm.step_count());
+        assert_eq!(sm.watermark(), None);
+        let (eff, trace) = (commit_step.effects, commit_step.trace);
         assert_eq!(trace.phase_after, RotationPhase::Running);
         assert_eq!(trace.swap_epoch, SwapEpoch(1));
         assert_eq!(sm.active_lease().unwrap().token, LeaseToken(2));

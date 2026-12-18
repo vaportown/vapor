@@ -293,33 +293,26 @@ pub fn lifts_at(readiness: &AccountReadiness) -> Option<u64> {
 /// showed outranks a meter that says there is room without locking a harness out for days
 /// when no meter is full.
 pub fn limit_seen_until(account: &AccountRecord, now_secs: u64) -> u64 {
-    let windows: Vec<&QuotaWindow> = account
-        .usage
+    let mut earliest = now_secs.saturating_add(LIMIT_SEEN_SECS);
+    let Some(usage) = &account.usage else {
+        return earliest;
+    };
+    let grouped = usage
+        .groups
         .iter()
-        .flat_map(|usage| {
-            usage.five_hour.iter().chain(&usage.weekly).chain(
-                usage
-                    .groups
-                    .iter()
-                    .flat_map(|group| group.five_hour.iter().chain(&group.weekly)),
-            )
-        })
-        .filter(|window| window.resets_at_secs.is_some_and(|at| at > now_secs))
-        .collect();
-    let reset = |w: &&QuotaWindow| w.resets_at_secs.unwrap_or_default();
-    let fallback = now_secs.saturating_add(LIMIT_SEEN_SECS);
-    windows
-        .iter()
-        .filter(|w| w.used >= BasisPoints::FULL)
-        .map(reset)
-        .max()
-        .unwrap_or_else(|| {
-            windows
-                .iter()
-                .map(reset)
-                .min()
-                .map_or(fallback, |earliest| earliest.min(fallback))
-        })
+        .flat_map(|g| g.five_hour.iter().chain(&g.weekly));
+    let mut latest_full = None;
+    for window in usage.five_hour.iter().chain(&usage.weekly).chain(grouped) {
+        let Some(at) = window.resets_at_secs.filter(|&at| at > now_secs) else {
+            continue;
+        };
+        if window.used >= BasisPoints::FULL {
+            latest_full = latest_full.max(Some(at));
+        } else {
+            earliest = earliest.min(at);
+        }
+    }
+    latest_full.unwrap_or(earliest)
 }
 
 /// Returns `true` if `account` satisfies basic eligibility constraints for a request.
@@ -391,10 +384,8 @@ pub fn decide_on_limit(
     // 1) Earned reset on the same account if available and not yet tried.
     if !ctx.earned_reset_tried
         && let Some(current) = accounts.iter().find(|a| a.id == ctx.current_account)
-        && !matches!(
-            current.readiness,
-            AccountReadiness::Held { .. } | AccountReadiness::SignedOut
-        )
+        && !operator_hold(&current.readiness)
+        && current.readiness != AccountReadiness::SignedOut
         && current
             .usage
             .as_ref()
@@ -509,6 +500,7 @@ mod tests {
         };
         // No meter: an hour.
         assert_eq!(limit_seen_until(&account, 100), 3_700);
+        assert_eq!(limit_seen_until(&account, u64::MAX - 1), u64::MAX);
         // The meter that says there is room is wrong, and a model meter is full: its reset.
         account.usage = Some(UsageSnapshot {
             observed_at_secs: 100,
@@ -523,9 +515,15 @@ mod tests {
             earned_reset_available: false,
         });
         assert_eq!(limit_seen_until(&account, 100), 80_000);
+        // A full model window outlasts a full summary. Neither holds past its reset.
+        account.usage.as_mut().unwrap().five_hour = Some(window(10_000, Some(1_000)));
+        assert_eq!(limit_seen_until(&account, 100), 80_000);
+        assert_eq!(limit_seen_until(&account, 80_000), 83_600);
+        account.usage.as_mut().unwrap().five_hour = Some(window(2_000, Some(1_000)));
         // No meter is full: earliest reset if within an hour, otherwise capped at an hour.
         account.usage.as_mut().unwrap().groups.clear();
         assert_eq!(limit_seen_until(&account, 100), 1_000);
+        assert_eq!(limit_seen_until(&account, 1_000), 4_600);
         // Only a multi-day weekly meter with headroom: cap cooldown at an hour, not days.
         account.usage.as_mut().unwrap().five_hour = None;
         assert_eq!(limit_seen_until(&account, 100), 3_700);
@@ -662,6 +660,19 @@ mod tests {
             earned_reset_available: earned_reset,
         });
         acc
+    }
+
+    #[test]
+    fn zero_duration_cannot_predict_a_rate_even_with_a_reset_time() {
+        let window = QuotaWindow {
+            used: BasisPoints(2_500),
+            resets_at_secs: Some(110),
+            window_secs: 0,
+        };
+        assert_eq!(
+            project_window(&window, 100, 1),
+            (QuotaBucket::Unknown, 0, 7_500)
+        );
     }
 
     #[test]
@@ -805,6 +816,47 @@ mod tests {
         let ranked = rank_accounts(&accounts, now);
         assert_eq!(ranked[0].id, AccountId("idle".into()));
         assert_eq!(ranked[1].id, AccountId("loaded".into()));
+    }
+
+    // spec[ref session.rotation.at-limit]
+    #[test]
+    fn a_hold_never_spends_an_earned_reset() {
+        let mut current = make_account("paused", ProviderKind::Claude);
+        current.usage = Some(UsageSnapshot {
+            earned_reset_available: true,
+            ..Default::default()
+        });
+        let alt = make_account("available", current.provider);
+        let ctx = LimitContext {
+            current_account: current.id.clone(),
+            current_provider: current.provider,
+            current_tier: ModelTier::Standard,
+            host_id: HostId("host".into()),
+            exclude_accounts: vec![],
+            earned_reset_tried: false,
+            has_queued_images: false,
+            now_secs: 100,
+        };
+        let policy = RoutingPolicy::default();
+        for state in [
+            hold_readiness("pause".into(), Some(200)),
+            hold_readiness("pause".into(), None),
+            AccountReadiness::SignedOut,
+        ] {
+            current.readiness = state;
+            assert_eq!(
+                decide_on_limit(&[current.clone(), alt.clone()], &ctx, &policy),
+                LimitDecision::SwitchAccount {
+                    account_id: alt.id.clone(),
+                    provider: alt.provider,
+                    tier: ctx.current_tier,
+                }
+            );
+            assert!(matches!(
+                decide_on_limit(std::slice::from_ref(&current), &ctx, &policy),
+                LimitDecision::Wait { .. }
+            ));
+        }
     }
 
     #[test]
