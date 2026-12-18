@@ -476,15 +476,27 @@ impl LocalAccountInventory {
         // enrollment, or bring back a profile removed during an import.
         // spec[impl harness.identity.not-fungible]
         let mut rejected = BTreeSet::new();
+        let conflicts = |row: &AccountRecord, record: &AccountRecord| {
+            !local(row)
+                || row.provider != record.provider
+                || (matches!(record.provider, ProviderKind::Claude | ProviderKind::Codex)
+                    && !same_directory(row, record))
+        };
+        let mut conflict_notice = |candidate: &Candidate| {
+            if candidate.record.provider == ProviderKind::Codex {
+                rejected.insert(candidate.record.id.clone());
+            }
+            ImportInventoryRow {
+                provider: candidate.record.provider,
+                source: candidate.source,
+                status: ImportStatus::Unavailable,
+                account_id: None,
+                reason: Some("conflict".into()),
+            }
+        };
         self.candidates.retain(|candidate| {
             let record = &candidate.record;
             let known = existing(ledger, record).and_then(|id| ledger.get_account(&id));
-            let conflict = known.is_some_and(|row| {
-                !local(row)
-                    || row.provider != record.provider
-                    || (matches!(record.provider, ProviderKind::Claude | ProviderKind::Codex)
-                        && !same_directory(row, record))
-            });
             let stale = record.provider == ProviderKind::Codex && {
                 let original = enrollment(&self.native_baseline, record);
                 original.is_some_and(|old| known.is_none_or(|row| row.id != old.id))
@@ -494,23 +506,13 @@ impl LocalAccountInventory {
                         })
                     })
             };
-            if !conflict && !stale {
+            if !stale && !known.is_some_and(|row| conflicts(row, record)) {
                 return known.is_some() || matches!(scope, Reconcile::Import);
             }
-            if record.provider == ProviderKind::Codex {
-                rejected.insert(record.id.clone());
-            }
             skipped.push(record.id.clone());
-            self.notices.push(ImportInventoryRow {
-                provider: record.provider,
-                source: candidate.source,
-                status: ImportStatus::Unavailable,
-                account_id: None,
-                reason: Some("conflict".into()),
-            });
+            self.notices.push(conflict_notice(candidate));
             false
         });
-        self.native_displays.retain(|d| !rejected.contains(d.id()));
         // An existing alias can only be released when other potentially local seats
         // have been accounted for. A timed-out or undiscovered canonical login is unknown.
         let mut checked = std::collections::BTreeSet::new();
@@ -581,6 +583,18 @@ impl LocalAccountInventory {
         let mut imported = Vec::new();
         let mut changed = Vec::new();
         for candidate in self.candidates {
+            // An earlier import in this pass may have claimed the ID or path.
+            // Check again before assigning a login or restricting a duplicate.
+            let known = existing(ledger, &candidate.record);
+            if known
+                .as_ref()
+                .and_then(|id| ledger.get_account(id))
+                .is_some_and(|row| conflicts(row, &candidate.record))
+            {
+                self.notices.push(conflict_notice(&candidate));
+                skipped.push(candidate.record.id);
+                continue;
+            }
             let Candidate {
                 mut record,
                 source,
@@ -589,7 +603,6 @@ impl LocalAccountInventory {
                 login,
             } = candidate;
             let provider = record.provider;
-            let known = existing(ledger, &record);
             let mut id = known.clone().unwrap_or_else(|| record.id.clone());
             // An explicit removal during discovery wins over the old native reading.
             if provider == ProviderKind::Claude
@@ -746,6 +759,7 @@ impl LocalAccountInventory {
                 reason,
             });
         }
+        self.native_displays.retain(|d| !rejected.contains(d.id()));
         AppliedImport {
             response: ImportAccountsResponse {
                 imported,

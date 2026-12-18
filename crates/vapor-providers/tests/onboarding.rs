@@ -143,6 +143,37 @@ fn a_foreign_provider_with_same_path_cannot_consume_a_verified_alias() {
     );
 }
 
+// spec[verify harness.identity.not-fungible]
+#[test]
+fn a_conflicting_directory_added_in_the_same_import_cannot_claim_a_codex_login() {
+    for work_first in [false, true] {
+        let mut ledger = PoolLedger::new();
+        let mut other = local();
+        other.provider = ProviderKind::Claude;
+        other.id = AccountId("claude:new".into());
+        let mut inv = LocalAccountInventory::default();
+        inv.add_native(other.clone(), None, false);
+        let mut rows = [(local(), false), (profile("work"), true)];
+        if work_first {
+            rows.reverse();
+        }
+        for (account, managed) in rows {
+            inv.add_native(account, Some("a".repeat(64)), managed);
+        }
+        let result = inv.apply(&mut ledger, 0);
+        assert_eq!(result.response.imported.len(), 2);
+        assert_eq!(ledger.get_account(&other.id), Some(&other));
+        assert!(ledger.get_account(&profile("work").id).is_some());
+        assert!(
+            result
+                .response
+                .inventory
+                .iter()
+                .any(|row| row.reason.as_deref() == Some("conflict"))
+        );
+    }
+}
+
 #[test]
 fn previously_enrolled_native_alias_stays_unroutable_until_new_identity_proof() {
     let mut original = local();
