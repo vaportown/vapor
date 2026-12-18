@@ -530,8 +530,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "PR 642 CI run 50229452509 measured 29,623,168 bytes in the GNU package and 28.306358 MiB installed. The sync and release_limits tests passed. Checked both archive modes, all four target rows and the separate Trail limit. Verified hard-linked commands with a distinct plugin host at all 16 exact and one-byte-over boundaries.",
-    "fingerprint": "800606a7530048400eb121d8946feacf5fa14278b575e808ec7c6bf8e6e2775a"
+    "evidence": "PR 645 CI run 50234540588 measured 32,256,384 bytes for the x86-64 musl native installation. The all-target sync raised only that combined limit to 31 MiB. The sync and release_limits tests passed. Traced both archive modes and checked 16 exact and one-byte-over cases across four platforms with a separate Trail limit.",
+    "fingerprint": "57f25c77b19cf70d69f8b5c69a94bf6ad76546e7749c027a2dfe7bc74ff06197"
   },
   "release.shares": {
     "assessment": "supported",
