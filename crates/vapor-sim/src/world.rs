@@ -899,6 +899,92 @@ mod tests {
         world.verify_all_invariants();
     }
 
+    // spec[ref routing.explain.output] Check the lease a preview can actually obtain.
+    #[test]
+    fn grouped_quota_and_sign_out_survive_each_restart_boundary() {
+        use vapor_core::ranking::hold_readiness;
+        use vapor_proto::QuotaGroup;
+
+        let id = AccountId("agy-laptop".into());
+        let request = AcquireLeaseRequest {
+            session_id: SessionId("attempt".into()),
+            host_id: HostId("mac-laptop".into()),
+            provider: ProviderKind::Antigravity,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: DEFAULT_LEASE_TTL_SECS,
+        };
+        let world = SimWorld::new(42, FaultConfig::none());
+        let start = world.clock.now_secs();
+        let full = |name: &str, delay| QuotaGroup {
+            name: name.into(),
+            models: vec![],
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(start + delay),
+                window_secs: WEEK_SECS,
+            }),
+        };
+        let mut initial = world.ledger;
+        initial
+            .update_account_usage(
+                &id,
+                UsageSnapshot {
+                    observed_at_secs: start,
+                    groups: vec![full("Gemini Models", 3600), full("3p", 60)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        initial.sync_meter_readiness(&id, start);
+
+        // The lease covers a harness. The provider decides which models it can run.
+        // Drop the in-memory pool at each cut, including either side of sign-out.
+        let times = [0, 59, 60, 61, 62, 3600, 3699, 3700];
+        for signed_out in [false, true] {
+            for cut in times {
+                let mut pool = initial.clone();
+                for elapsed in times {
+                    let now = start + elapsed;
+                    if elapsed == 61 {
+                        pool.set_account_readiness(
+                            &id,
+                            hold_readiness("pause".into(), Some(start + 3700)),
+                        )
+                        .unwrap();
+                    }
+                    if signed_out && elapsed == 62 {
+                        pool.observe_account_readiness(&id, AccountReadiness::SignedOut)
+                            .unwrap();
+                    }
+                    if elapsed == cut {
+                        let saved = serde_json::to_vec(&pool.snapshot(now)).unwrap();
+                        let snapshot: PoolSnapshot = serde_json::from_slice(&saved).unwrap();
+                        pool = PoolLedger::new();
+                        for row in snapshot.accounts {
+                            pool.upsert_account(row);
+                        }
+                        pool.restore_leases(snapshot.leases, now);
+                    }
+                    let expected = elapsed == 60 || (elapsed == 3700 && !signed_out);
+                    // Probe a copy so a granted lease cannot change the next decision.
+                    let mut probe = pool.clone();
+                    let grant = probe.acquire(&request, now, &world.policy);
+                    assert_eq!(
+                        grant.as_ref().map(|l| &l.account_id),
+                        expected.then_some(&id),
+                        "restart at +{cut}, request at +{elapsed}, signed out {signed_out}"
+                    );
+                    probe.verify_invariants().unwrap();
+                }
+            }
+        }
+    }
+
     #[test]
     fn retry_finishes_after_network_heals_and_preserves_the_destination() {
         for recovered in [false, true] {

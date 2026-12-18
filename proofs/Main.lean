@@ -1,5 +1,5 @@
 import VaporProofs.Ranking
-import VaporProofs.Lease
+import VaporProofs.Meter
 
 /-!
 # Vapor Lean 4 Differential Oracle CLI
@@ -150,6 +150,13 @@ private def handleCommand (state : PoolState) (parts : List String) :
   | ["METER", id] =>
     let some acc := state.accounts.find? (·.id == id) | throw "MISSING_ACCOUNT"
     return (state, s!"OK\tMETER\t{acc.groups.length}\t{acc.observedAtSecs}\t{meterEnd acc}")
+  | ["METER_DIFF", left, right] =>
+    let some a := state.accounts.find? (·.id == left) | throw "MISSING_ACCOUNT"
+    let some b := state.accounts.find? (·.id == right) | throw "MISSING_ACCOUNT"
+    let render := fun (t : Option Nat) => (t.map toString).getD "-"
+    let blocked := firstMeterDifference (fun _ limited => limited) a b
+    let deadline := firstMeterDifference meterDeadline a b
+    return (state, s!"OK\tMETER_DIFF\t{render blocked}\t{render deadline}")
   | ["RANK_POOL", nowStr] =>
     let some nowSecs := parseNat? nowStr | throw "BAD_NOW"
     let ranked := rankAccounts state nowSecs
