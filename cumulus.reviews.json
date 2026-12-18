@@ -206,8 +206,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "crates/vapor-vt/src/codex_screen.rs on fix/codex-limit-after-tool-summary (based on c9c186817): limit_notice_above skips four-space-indented collapsed command summary rows directly under a Codex usage-limit refusal without altering history_bottom, waiting_above, quota_meter, or health counters; all health.recovery passages remain accurate. Verified with cargo test -p vapor-vt (196 unit tests plus proptest and integration suites), cargo clippy -p vapor-vt --all-targets -- -D warnings, cargo fmt --all -- --check, verify-repo.sh, and vapor-spec ci-check.sh.",
-    "fingerprint": "492b5a4b422c5edb9d7621add37204a8f9923c729e016ccf63d1bbb02f8f6290"
+    "evidence": "Against dc95a95c, 487 provider and 180 extended PTY tests passed. A cleared editor without work remained unconfirmed. The delayed receipt case recovered without typing twice. Long turns retained request and refusal evidence. An open question prevented review, and a worker preceding the next request remained visible. Health counters and attribution did not change.",
+    "fingerprint": "8e38e25310251065d5d27400c01f008644166ab119cfd1ff6e81925ed7b89ae0"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -577,9 +577,9 @@
   },
   "rotation.handoff": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Verified native and asynchronous forms, 24 choices, conflicting answers and delayed messages. Replayed 32768 later completions. A cancelled turn remains closed. Explicit resubmission under a new ID can proceed, even with identical text. An old tagged request cannot replace the current one. Checked the staged Codex copy and public-only Claude Code and Antigravity transfers. Fourteen completed-answer cases sent one review and one follow-up for the right request, including after a cancelled form and across a large result. The terminal journey preserved the recap with a shortened Antigravity answer followed by the native quota error, without transferring the private answer. Tested full and compact disagreement, delayed questions, mismatched sources and new user requests. A title change retained the launch condition. The large-goal test saved the answer without sending follow-up input. The steering cases covered alternating user record types and repeated messages, a request repeated after a different request, eight intervening corrections and the 19,000 character review limit. In a simulated pool of two harnesses, six of eleven clients reached a limit. All six switched once. Five kept their original editors and saw no input. Checked the merged Codex handoff path with a reference to the saved file and a wrapped model footer. The receipt still requires the original submitted text and no extra instructions. Reproduced a matched form answer on the next turn losing the first instruction. The regression covers both forms of Codex input, a later correction, adjacent duplicate entries, repeated nonadjacent requests, a new request and a missing start marker. Only records owned by the resumed exchange are required input. The prior implementation sent a second Enter after a brief menu and a delayed first echo. Verified one Enter in that case and two only for a fresh client with the genuinely delayed first echo. The same menu or a native question before the paste or Enter stopped input. Replayed a delayed echo, a cleared echo followed by the same draft, a native question and working, idle and menu redraws delivered before the retry. A second Enter required continuous evidence of the first draft. A menu before a new synchronized update or a cursor-home and erase pair withdrew both admission and the pending input. A split echo originally stranded the draft. The terminal parser test replayed the input one byte at a time. A short prefix on its own cannot authorize a retry. A complete echo or a sufficiently long matching prefix that reaches the editor edge can. A growing matching prefix reached the same result as one write. An incomplete, cleared or different prefix got no second Enter. The real terminal regression reproduced a clipped Claude echo. All six terminal checks for a delayed handoff and human menu input passed. The menu fixture sends the key on the first visible option instead of starting the timeout before spawning the client. Reproduced a complete echo followed by a shorter matching edge. The old code sent two Enters. Retested shrinking during the wait and during the final drain, with a restored draft queued behind the shrink. Both wrote once. The unchanged clipped first echo can still retry.",
-    "fingerprint": "5331139efe3dd41c07d2d50d5f35c87ecb7064857516bc7a287db202126e625f"
+    "date": "2026-12-18",
+    "evidence": "Against dc95a95c, the oversized rollout and build_handoff tests passed, including staged transcript selection and the original watermark. Both Codex user record formats excluded refreshed instructions and preserved a prompt about AGENTS.md. The 20-message public history and 2 MiB public record cap are unchanged. Only the decision reader reduces tool data.",
+    "fingerprint": "b5a7bb6e7542cf43669311582cdcfd68d86e4e155643989e88f01dc43fe5446c"
   },
   "rotation.opus": {
     "assessment": "supported",
@@ -590,8 +590,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Traced replacement admission and the final check in swap.rs blob dd6e99a002ea and rotation.rs. The progress test caught an exit before reader EOF. With the child status rechecked before retargeting, 36 runs each of the clean exit and both confirmed error PTY cases kept the original on a clean exit and transferred only the refused request.",
-    "fingerprint": "f1f1af8d3076ee58f0e627de7107a76911e5ac8340e49d68dfac8b913a09c175"
+    "evidence": "Against dc95a95c, eight rotation tests and 180 extended PTY cases passed. Original progress during admission cancelled the switch. The CLI fixture retained the refusal time across a failed command reported eight milliseconds late. The provider tests rejected foreign turns, later starts, and activity after a refusal.",
+    "fingerprint": "1bc9a531cb0675a715c58141b0c4024e5555f953154addb2fd1ca8d54f8431bc"
   },
   "rotation.pane": {
     "assessment": "supported",

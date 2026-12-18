@@ -318,14 +318,10 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 }
             }
             Some("user_message") => {
-                assistant_response.as_ref()?;
-                let Some(text) = ev["message"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
+                let Some(text) = crate::codex::event_request(ev) else {
                     continue;
                 };
+                assistant_response.as_ref()?;
                 // Add only matched form answers below, in delivery order.
                 if vapor_core::followup::is_question_reply(text) {
                     continue;

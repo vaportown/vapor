@@ -558,6 +558,7 @@ fn before_late_codex_exits(tail: &str) -> Option<&str> {
     let mut turn = None::<String>;
     let mut latest_start = 0;
     let mut earliest_exit = u64::MAX;
+    let mut earliest_completed = u64::MAX;
     let mut prefix = tail;
     for line in tail.split_inclusive('\n').rev() {
         if turn.is_none() && !line.contains("item_completed") {
@@ -582,27 +583,30 @@ fn before_late_codex_exits(tail: &str) -> Option<&str> {
         ) {
             return (turn.is_some()
                 && latest_start < at
-                && at < earliest_exit
+                && at < earliest_completed
                 && event.get("last_agent_message") == Some(&Value::Null)
                 && codex_usage_limit(&event["error"]))
             .then_some(prefix);
         }
         let item = &event["item"];
         let start = event["started_at_ms"].as_u64()?;
+        let completed = event["completed_at_ms"].as_u64()?;
         if event["type"] != "item_completed"
             || item["type"] != "CommandExecution"
-            || item["status"] != "completed"
+            || !matches!(item["status"].as_str(), Some("completed" | "failed"))
             || item["source"] != "unified_exec_startup"
             || item["id"].as_str()?.trim().is_empty()
             || item["process_id"].as_str()?.trim().is_empty()
-            || event["completed_at_ms"].as_u64()? != at
             || start == 0
+            || completed < start
+            || completed > at
         {
             return None;
         }
         turn.get_or_insert_with(|| id.to_owned());
         latest_start = latest_start.max(start);
         earliest_exit = at;
+        earliest_completed = earliest_completed.min(completed);
         prefix = &prefix[..prefix.len() - line.len()];
     }
     None

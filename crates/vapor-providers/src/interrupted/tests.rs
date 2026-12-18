@@ -523,6 +523,35 @@ fn late_codex_command_exits_keep_the_same_turns_usage_limit() {
 
 // spec[verify session.rotation.at-limit]
 #[test]
+fn late_codex_command_exits_allow_rollout_write_skew_and_failed_exit_status() {
+    let mut skewed = prior_command_exit(500, 7);
+    // Process exited 8 ms before the rollout writer stamped the JSON line.
+    skewed["payload"]["completed_at_ms"] = json!(NOW_MS - 508);
+    let mut failed_cmd = prior_command_exit(250, 8);
+    failed_cmd["payload"]["completed_at_ms"] = json!(NOW_MS - 254);
+    failed_cmd["payload"]["item"]["status"] = json!("failed");
+
+    let rows = vec![
+        codex(5_000, json!({"type":"task_started","turn_id":"build"})),
+        codex_quota_end(),
+        skewed,
+        failed_cmd,
+    ];
+    let refusal = codex_turn_failure(&lines(&rows[..2])).unwrap();
+    let tail = lines(&rows);
+    assert_eq!(codex_turn_failure(&tail).as_ref(), Some(&refusal));
+    assert!(codex_failure_candidate(&tail));
+    assert!(codex_limit_still_current(&tail, refusal.at_ms, None));
+
+    // A completion timestamp earlier than the command's own start is still rejected.
+    let mut inverted = prior_command_exit(500, 9);
+    inverted["payload"]["completed_at_ms"] = json!(NOW_MS - 4_001);
+    let bad_tail = lines(&[codex_quota_end(), inverted]);
+    assert!(codex_turn_failure(&bad_tail).is_none());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
 fn late_codex_command_exits_require_a_matching_complete_refusal_and_prior_start() {
     let end = codex_quota_end();
     let exit = prior_command_exit(500, 2);

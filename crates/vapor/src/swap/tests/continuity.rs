@@ -1719,16 +1719,22 @@ fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
         "pre-existing UsageLimit from before launch must not trigger rotation"
     );
 
-    // Append a new turn and a new UsageLimit stamped after `started_after`.
+    // spec[verify session.rotation.at-limit]
+    // A command started before the refusal fails one second later. Its
+    // rollout row arrives another eight milliseconds after the exit.
+    let refusal_ms = initial_failure.at_ms + 7_000;
+    let command_start = refusal_ms - 1_000;
+    let command_end = refusal_ms + 1_000;
     let mut append = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
     writeln!(
         append,
-        "{{\"timestamp\":\"2026-12-12T01:00:10.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\"}}}}\n\
-         {{\"timestamp\":\"2026-12-12T01:00:12.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"limit\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}"
+        r#"{{"timestamp":"2026-12-12T01:00:10.000Z","type":"event_msg","payload":{{"type":"task_started","turn_id":"new"}}}}
+{{"timestamp":"2026-12-12T01:00:12.000Z","type":"event_msg","payload":{{"type":"task_complete","turn_id":"new","last_agent_message":null,"error":{{"message":"limit","codex_error_info":"usage_limit_exceeded"}}}}}}
+{{"timestamp":"2026-12-12T01:00:13.008Z","type":"event_msg","payload":{{"type":"item_completed","turn_id":"new","started_at_ms":{command_start},"completed_at_ms":{command_end},"item":{{"type":"CommandExecution","source":"unified_exec_startup","status":"failed","id":"build","process_id":"123"}}}}}}"#
     )
     .unwrap();
     append
-        .set_modified(started_after + Duration::from_secs(5))
+        .set_modified(UNIX_EPOCH + Duration::from_millis(command_end + 8))
         .unwrap();
     drop(append);
     let output = Instant::now();
@@ -1740,6 +1746,7 @@ fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
     let fresh = reader
         .read_fresh_usage_limit(output)
         .expect("fresh UsageLimit after launch must be reported");
+    assert_eq!(fresh.at_ms, refusal_ms);
     let mut undated = fresh.clone();
     undated.at_ms = 0;
     assert!(reader.fresh_limit(undated, 1024).is_none());
