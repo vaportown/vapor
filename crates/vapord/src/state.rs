@@ -7,6 +7,8 @@ pub(crate) mod archive;
 mod browser_needs;
 #[cfg(test)]
 mod codex_reset_tests;
+mod confirmed_focus;
+pub(crate) use confirmed_focus::ConfirmedFocus;
 mod health;
 mod lease_origins;
 pub(crate) use lease_origins::LocalLeases;
@@ -329,6 +331,12 @@ impl std::fmt::Display for FocusError {
 }
 
 impl std::error::Error for FocusError {}
+
+enum FocusSelection {
+    Session,
+    Pane,
+    Confirmed(Box<ConfirmedFocus>),
+}
 
 /// Thread-safe, cheaply cloneable coordinator state shared across HTTP/WS handlers and background tasks.
 #[derive(Clone)]
@@ -3609,6 +3617,19 @@ impl DaemonState {
                 "focus this session on its owning host".into(),
             ));
         }
+        let selection = if expected.is_some() {
+            FocusSelection::Pane
+        } else {
+            FocusSelection::Session
+        };
+        self.queue_focus(task, selection).await.map(Some)
+    }
+
+    async fn queue_focus(
+        &self,
+        task: TaskRecord,
+        selection: FocusSelection,
+    ) -> Result<FocusTaskResponse, FocusError> {
         let request = self
             .inner
             .runtime
@@ -3617,11 +3638,9 @@ impl DaemonState {
             + 1;
         let arrived = tokio::time::Instant::now();
         let state = self.clone();
-        let guarded = expected.is_some();
-        tokio::spawn(async move { state.focus_in_turn(task, request, arrived, guarded).await })
+        tokio::spawn(async move { state.focus_in_turn(task, request, arrived, selection).await })
             .await
             .map_err(|e| FocusError::Failed(format!("focus task panicked: {e}")))?
-            .map(Some)
     }
 
     async fn focus_in_turn(
@@ -3629,11 +3648,12 @@ impl DaemonState {
         task: TaskRecord,
         request: u64,
         arrived: tokio::time::Instant,
-        guarded: bool,
+        selection: FocusSelection,
     ) -> Result<FocusTaskResponse, FocusError> {
         let notes = &self.inner.runtime;
         let mut recent = notes.focus_turn.lock().await;
-        if guarded {
+        let guarded = !matches!(selection, FocusSelection::Session);
+        if matches!(selection, FocusSelection::Pane) {
             let store = self.inner.tasks.read().map_err(|_| FocusError::Changed)?;
             if store
                 .current_pane_owner(&task, self.host_id())
@@ -3642,7 +3662,8 @@ impl DaemonState {
                 return Err(FocusError::Changed);
             }
         }
-        if let Some(shown) = recent.as_ref()
+        if !matches!(selection, FocusSelection::Confirmed(_))
+            && let Some(shown) = recent.as_ref()
             && shown.task == task.id
             && (!guarded
                 || (shown.response.focused_block && shown.response.rex_block == task.rex_block))
@@ -3653,22 +3674,12 @@ impl DaemonState {
         if notes.focus_requests.load(Ordering::SeqCst) != request {
             return Err(FocusError::Superseded);
         }
-        let rex = Arc::clone(&self.inner.rex_client);
         let shown = task.id.clone();
         let expected_block = task.rex_block.clone();
-        let response = crate::blocking::run(move || {
-            if guarded {
-                return rex.focus_exact_block(task.rex_block.as_deref().unwrap_or_default());
-            }
-            rex.focus_block(
-                &task.rex_session,
-                task.rex_window.as_deref(),
-                task.rex_block.as_deref(),
-            )
-        })
-        .await
-        .map_err(|e| FocusError::Failed(format!("focus task panicked: {e}")))?
-        .map_err(FocusError::Failed)?;
+        let owner = self.clone();
+        let response = crate::blocking::run(move || selection.execute(&owner, &task))
+            .await
+            .map_err(|e| FocusError::Failed(format!("focus task panicked: {e}")))??;
         if guarded && (!response.focused_block || response.rex_block != expected_block) {
             return Err(FocusError::Changed);
         }

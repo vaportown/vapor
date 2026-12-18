@@ -26,6 +26,7 @@ python3 -I "$ROOT_DIR/scripts/test-check-tracked-files.py" || FAIL=1
 sh "$ROOT_DIR/scripts/test-pull-image.sh" || FAIL=1
 python3 -I "$ROOT_DIR/scripts/test-release-package.py" || FAIL=1
 python3 -I -B "$ROOT_DIR/scripts/test-runtime-suites.py" || FAIL=1
+python3 -I -B "$ROOT_DIR/scripts/test-sdk-notices.py" || FAIL=1
 python3 -I -B "$ROOT_DIR/scripts/test-plugin-contents.py" || FAIL=1
 python3 -I "$ROOT_DIR/scripts/test-turn-digest-eval.py" || FAIL=1
 python3 -I -B "$ROOT_DIR/scripts/test-field-retrieval-eval.py" || FAIL=1

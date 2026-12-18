@@ -19,6 +19,7 @@ const INSTANCE: &str = "11111111111111111111111111111111";
 
 pub(super) struct Host {
     pub(super) state: DaemonState,
+    router: axum::Router,
     pub(super) subject: Subject,
     wrapper: String,
     task: TaskRecord,
@@ -84,7 +85,10 @@ impl Host {
         };
         synchronize(&state, Some(Peer::Process(pid)), &sync, true).unwrap();
         let subject = binding(&state, &task).unwrap().0;
+        // A host serves every request through one router. Token, grant and
+        // delivery checks run against its shared state on each request.
         let mut host = Self {
+            router: http::router(state.clone()),
             state,
             wrapper,
             task,
@@ -108,10 +112,7 @@ impl Host {
             .header("content-type", "application/json")
             .body(Body::from(data.to_string()))
             .unwrap();
-        let reply = http::router(self.state.clone())
-            .oneshot(request)
-            .await
-            .unwrap();
+        let reply = self.router.clone().oneshot(request).await.unwrap();
         let code = reply.status();
         let bytes = to_bytes(reply.into_body(), 8192).await.unwrap();
         (code, serde_json::from_slice(&bytes).unwrap_or(Value::Null))

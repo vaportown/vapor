@@ -28,6 +28,7 @@ pub(crate) struct Reading {
     offset: usize,
     last: usize,
     step: usize,
+    pending_end: bool,
 }
 
 impl Reading {
@@ -41,8 +42,8 @@ impl Reading {
     }
 
     pub(super) fn start_at_end(&mut self) {
-        self.offset = usize::MAX;
-        self.last = usize::MAX;
+        self.offset = self.last;
+        self.pending_end = true;
     }
 
     pub(crate) fn key(&mut self, key: Key) -> bool {
@@ -55,13 +56,17 @@ impl Reading {
             Key::Up => self.offset.saturating_sub(1),
             _ => return false,
         };
+        // A resize can arrive just before End, while the last painted
+        // frame still fits on one screen and has no scroll range.
+        self.pending_end = key == Key::End;
         true
     }
 
     pub(super) fn layout(&mut self, area: Rect, body: &Document) {
         let width = usize::from(area.width);
         let body = body.for_width(width);
-        let bottom = self.offset > 0 && self.offset == self.last;
+        let bottom =
+            std::mem::take(&mut self.pending_end) || (self.offset > 0 && self.offset == self.last);
         if self.width != width {
             let byte = self.starts.get(self.offset).copied().unwrap_or_default();
             let text = body.text();
@@ -83,6 +88,7 @@ impl Reading {
     }
 
     pub(super) fn seek(&mut self, offset: usize) {
+        self.pending_end = false;
         self.offset = offset.min(self.last);
     }
 
@@ -122,6 +128,7 @@ pub(crate) struct Original {
     report: Option<Arc<TurnReport>>,
     body: Option<Arc<Document>>,
     reading: RefCell<Reading>,
+    caption: Option<Box<Caption>>,
     index: usize,
     files: Vec<String>,
     file_index: usize,
@@ -131,6 +138,12 @@ pub(crate) struct Original {
     media: Option<Arc<AttachmentQuery>>,
     saving: bool,
     preview: Option<Arc<Preview>>,
+}
+
+#[derive(Clone)]
+struct Caption {
+    body: Document,
+    reading: RefCell<Reading>,
 }
 
 impl std::fmt::Debug for Original {
@@ -237,6 +250,14 @@ fn referenced_files(text: &str) -> Vec<String> {
 }
 
 impl Original {
+    fn reference_index(&self, key: Key) -> usize {
+        if matches!(key, Key::Char('f') | Key::F(6)) {
+            self.file_index
+        } else {
+            self.reading_index
+        }
+    }
+
     fn diagram(&self) -> Option<&diagram::Diagram> {
         match self.preview.as_deref()? {
             Preview::Diagram(diagram) => Some(diagram),
@@ -245,7 +266,9 @@ impl Original {
     }
 
     fn active_reader(&self) -> &RefCell<Reading> {
-        if self.diagram().is_some() {
+        if let Some(caption) = &self.caption {
+            &caption.reading
+        } else if self.diagram().is_some() {
             &self.diagram_reading
         } else {
             &self.reading
@@ -324,9 +347,9 @@ impl TuiState {
             .then_some(reading)
     }
 
-    pub(super) fn viewing_diagram(&self) -> bool {
+    pub(super) fn viewing_attachment_detail(&self) -> bool {
         self.current_original()
-            .is_some_and(|o| o.diagram().is_some())
+            .is_some_and(|o| o.caption.is_some() || o.diagram().is_some())
     }
 
     pub(super) fn recheck_original(&mut self) {
@@ -363,6 +386,7 @@ impl TuiState {
             loading: true,
             report: None,
             body: None,
+            caption: None,
             reading: Default::default(),
             index: 0,
             files: Vec::new(),
@@ -384,7 +408,7 @@ impl TuiState {
         index: usize,
     ) -> Option<TuiAction> {
         let open = self.current_original()?;
-        if !Arc::ptr_eq(&open.query, query) || open.reading_index != index {
+        if !Arc::ptr_eq(&open.query, query) || open.reference_index(key) != index {
             return None;
         }
         self.handle_key(key)
@@ -406,6 +430,41 @@ impl TuiState {
 
     pub(crate) fn original_key(&mut self, key: Key) -> Option<TuiAction> {
         self.recheck_original();
+        let original = self.original.as_mut()?;
+        if original.caption.is_some() || key == Key::Char('c') {
+            if key == Key::Char('c') {
+                let item = original.report.as_ref()?.attachments.get(original.index)?;
+                if !self
+                    .frame
+                    .borrow()
+                    .contains(&WidgetId::Attachment(key, item.id.clone()))
+                {
+                    return None;
+                }
+                if original.caption.is_none() {
+                    // A caption is untrusted plain text, never another source
+                    // of links, file references or input instructions.
+                    let mut body = Document::default();
+                    body.push(
+                        &crate::forum_panel::clean(&item.label, false),
+                        Style::default(),
+                    );
+                    original.caption = Some(Box::new(Caption {
+                        body,
+                        reading: RefCell::default(),
+                    }));
+                    self.frame.borrow_mut().clear();
+                    return None;
+                }
+            }
+            if matches!(key, Key::Esc | Key::Char('c')) {
+                original.caption = None;
+                self.frame.borrow_mut().clear();
+            } else {
+                original.active_reader().borrow_mut().key(key);
+            }
+            return None;
+        }
         if key == Key::Esc {
             if let Some(original) = self.original.as_mut()
                 && original.diagram().is_some()
@@ -422,7 +481,14 @@ impl TuiState {
             return self.retry_original(&shown);
         }
         let original = self.original.as_mut()?;
-        if original.diagram().is_none()
+        if matches!(key, Key::Char('f') | Key::F(6) | Key::Char('l') | Key::F(7)) {
+            let shown =
+                WidgetId::ReadingChip(key, original.query.clone(), original.reference_index(key));
+            if original.diagram().is_some() || !self.frame.borrow().contains(&shown) {
+                return None;
+            }
+        }
+        if matches!(key, Key::Char('f') | Key::F(6))
             && let Some(id) = original.files.get(original.file_index)
         {
             if key == Key::Char('f') {
@@ -438,10 +504,6 @@ impl TuiState {
         if matches!(key, Key::Char('l') | Key::F(7))
             && let Some(chip) = original.readings.get(original.reading_index)
         {
-            let shown = WidgetId::ReadingChip(key, original.query.clone(), original.reading_index);
-            if !self.frame.borrow().contains(&shown) {
-                return None;
-            }
             if key == Key::F(7) {
                 original.reading_index = (original.reading_index + 1) % original.readings.len();
             } else {
@@ -501,7 +563,12 @@ impl TuiState {
                 reading.files = referenced_files(&report.response);
                 reading.readings = vapor_library::references::readings(&report.response);
             }
-            reading.body = Some(Arc::new(Document::read(&report.response)));
+            let body = if reading.readings.is_empty() {
+                Document::read(&report.response)
+            } else {
+                Document::reply(&report.response)
+            };
+            reading.body = Some(Arc::new(body));
             reading.report = Some(Arc::new(report));
         }
     }
@@ -565,6 +632,39 @@ impl TuiState {
             .and_then(|r| r.attachments.get(reading.index));
         let buttons = self.detail_buttons();
         let keys = self.detail_shortcuts();
+        if let Some(caption) = &reading.caption
+            && let Some(item) = item
+        {
+            if area.height > 1 {
+                let header = Rect { height: 1, ..area };
+                frame.render_widget(
+                    Line::styled(format!("{} · Caption", reading.index + 1), accent),
+                    header,
+                );
+                let back = if keys { "c Back" } else { "Back" };
+                if buttons && area.width >= back.len() as u16 {
+                    let rect = Rect::new(
+                        area.right() - back.len() as u16,
+                        area.y,
+                        back.len() as u16,
+                        1,
+                    );
+                    frame.render_widget(Line::styled(back, accent), rect);
+                    self.record(rect, WidgetId::Attachment(Key::Char('c'), item.id.clone()));
+                }
+                area.y += 1;
+                area.height -= 1;
+            }
+            self.record(area, WidgetId::Original);
+            caption.reading.borrow_mut().draw_scrollable(
+                self,
+                frame,
+                crate::scroll::Pane::Original,
+                area,
+                &caption.body,
+            );
+            return true;
+        }
         // On a short terminal prioritize the attachment and one line of
         // the response. The bottom border can hold its controls.
         if area.height >= 3 || (area.height == 2 && item.is_none()) {
@@ -603,24 +703,42 @@ impl TuiState {
             && area.width >= 18
         {
             let count = report.attachments.len();
+            let kind = if item.kind == "document" {
+                "PDF"
+            } else {
+                &item.kind
+            };
             let label = format!(
                 "{}/{} · {} · {}",
                 reading.index + 1,
                 count,
-                item.kind,
+                kind,
                 crate::forum_panel::clean(&item.label, false)
             );
             // Keep the description with its media even on a phone-sized
             // terminal. Leave room for the controls and the response text.
             let caption = Paragraph::new(Line::styled(label, accent))
                 .wrap(ratatui::widgets::Wrap { trim: true });
-            let rows = caption
-                .line_count(area.width)
-                .min(usize::from((area.height / 3).max(1))) as u16;
+            let total = caption.line_count(area.width);
+            let rows = total.min(usize::from((area.height / 3).max(1))) as u16;
+            let mut width = area.width;
+            if buttons && total > usize::from(rows) {
+                let action = if keys { "c More" } else { "More" };
+                let rect = Rect::new(
+                    area.right() - action.len() as u16,
+                    area.y,
+                    action.len() as u16,
+                    1,
+                );
+                frame.render_widget(Line::styled(action, accent), rect);
+                self.record(rect, WidgetId::Attachment(Key::Char('c'), item.id.clone()));
+                width -= rect.width + 1;
+            }
             frame.render_widget(
                 caption,
                 Rect {
                     height: rows,
+                    width,
                     ..area
                 },
             );
@@ -629,13 +747,6 @@ impl TuiState {
             let preview = reading.preview.as_deref();
             let compact = area.width < 32;
             let gap = if compact { " " } else { "  " };
-            let next = if !keys {
-                "Next"
-            } else if compact {
-                "[]"
-            } else {
-                "[] Next"
-            };
             let diagram = item.kind == "diagram";
             let missing = matches!(preview, Some(Preview::Missing));
             let save = if missing
@@ -688,6 +799,19 @@ impl TuiState {
                 _ if item.kind != "image" && !diagram => save.to_owned(),
                 _ => format!("{open}{gap}{save}"),
             };
+            // Preserve the whole primary action on a short line. A bare
+            // bracket is the last resort when the longer hint cannot fit.
+            use unicode_width::UnicodeWidthStr;
+            let available = usize::from(area.width).saturating_sub(hint.width() + gap.len());
+            let next = if !keys {
+                "Next"
+            } else if available >= 6 {
+                "] Next"
+            } else {
+                "[]"
+            };
+            let prev = if keys { "[ Prev" } else { "Prev" };
+            let show_prev = available >= prev.len() + next.len() + gap.len();
             let controls = if !buttons
                 && reading.media.is_none()
                 && !matches!(preview, Some(Preview::Saved(_)))
@@ -697,6 +821,8 @@ impl TuiState {
                 } else {
                     String::new()
                 }
+            } else if buttons && count > 1 && show_prev {
+                format!("{prev}{gap}{next}{gap}{hint}")
             } else if buttons && count > 1 {
                 format!("{next}{gap}{hint}")
             } else {
@@ -713,7 +839,6 @@ impl TuiState {
             );
             let mut button = |text: &str, command| {
                 if let Some(start) = controls.find(text) {
-                    use unicode_width::UnicodeWidthStr;
                     let width = text.width();
                     let col = controls[..start].width();
                     if col + width <= usize::from(area.width) {
@@ -728,6 +853,9 @@ impl TuiState {
                 }
             };
             if buttons && count > 1 {
+                if show_prev {
+                    button(prev, '[');
+                }
                 button(next, ']');
             }
             if buttons && reading.media.is_none() && !matches!(preview, Some(Preview::Saved(_))) {
@@ -753,28 +881,45 @@ impl TuiState {
         }
         if buttons
             && area.height >= 2
-            && area.width >= 12
+            && area.width >= 18
             && self.can_pin_reference()
             && let Some(file) = reading.files.get(reading.file_index)
         {
-            let mut chip = Rect::new(area.x, area.y, area.width.min(20), 1);
-            let action = if keys { "f Pin file" } else { "Pin file" };
-            let label = format!("{action} …{}", &file[file.len() - 8..]);
-            frame.render_widget(Line::styled(label, accent), chip);
-            self.record(chip, WidgetId::DetailPage(Key::Char('f')));
-            if reading.files.len() > 1 && area.width > 24 {
-                chip.x += 21;
-                chip.width = (area.width - 21).min(17);
-                let next = if keys { "F6 Next" } else { "Next" };
-                frame.render_widget(
-                    Line::styled(
-                        format!("{next} {}/{}", reading.file_index + 1, reading.files.len()),
-                        accent,
-                    ),
-                    chip,
+            let mut chip = |x, text: String, key| {
+                let rect = Rect::new(x, area.y, text.chars().count() as u16, 1);
+                frame.render_widget(Line::styled(text, accent), rect);
+                self.record(
+                    rect,
+                    WidgetId::ReadingChip(key, reading.query.clone(), reading.file_index),
                 );
-                self.record(chip, WidgetId::DetailPage(Key::F(6)));
+            };
+            let mut width = area.width;
+            if reading.files.len() > 1 {
+                let action = match (keys, width) {
+                    (true, 34..) => "F6 Next",
+                    (true, _) => "F6",
+                    _ => "Next",
+                };
+                let next = format!(
+                    "{action} {}/{}",
+                    reading.file_index + 1,
+                    reading.files.len()
+                );
+                width -= next.len() as u16 + 1;
+                chip(area.x + width + 1, next, Key::F(6));
             }
+            let action = match (keys, width) {
+                (true, 20..) => "f Pin file",
+                (false, 18..) => "Pin file",
+                (true, _) => "f Pin",
+                (false, _) => "Pin",
+            };
+            let suffix = (usize::from(width) - action.len() - 2).min(8);
+            chip(
+                area.x,
+                format!("{action} …{}", &file[file.len() - suffix..]),
+                Key::Char('f'),
+            );
             area.y += 1;
             area.height -= 1;
         }
@@ -787,7 +932,8 @@ impl TuiState {
         {
             let next = if reading.readings.len() > 1 {
                 format!(
-                    "F7 {}/{}",
+                    "{} {}/{}",
+                    if keys { "F7" } else { "Next" },
                     reading.reading_index + 1,
                     reading.readings.len()
                 )
@@ -795,15 +941,22 @@ impl TuiState {
                 String::new()
             };
             let w = next.len() as u16;
-            let rect = Rect::new(area.x, area.y, area.width - w, 1);
+            let room = area.width - w - u16::from(w > 0);
+            let rect = Rect::new(area.x, area.y, room, 1);
             let label = crate::forum_panel::clean(&chip.label, false);
-            frame.render_widget(Line::styled(format!("l ↗ {label}"), accent), rect);
+            let prefix = match (keys, room) {
+                (true, 7..) => "l ↗ ",
+                (true, 3..) => "l ",
+                (false, 3..) => "↗ ",
+                _ => "",
+            };
+            frame.render_widget(Line::styled(format!("{prefix}{label}"), accent), rect);
             self.record(
                 rect,
                 WidgetId::ReadingChip(Key::Char('l'), reading.query.clone(), reading.reading_index),
             );
             if w != 0 {
-                let rect = Rect::new(rect.right(), area.y, w, 1);
+                let rect = Rect::new(area.right() - w, area.y, w, 1);
                 frame.render_widget(Line::styled(next, accent), rect);
                 self.record(
                     rect,

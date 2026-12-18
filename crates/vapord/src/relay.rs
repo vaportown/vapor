@@ -1119,7 +1119,7 @@ pub async fn execute_rpc(
             sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit())
         }
         ("POST", ["", "v1", "dispatch" | "probe"]) => true,
-        ("POST", ["", "v1", "tasks", id, "archive"]) => {
+        ("POST", ["", "v1", "tasks", id, "archive" | "focus-confirmed"]) => {
             !id.is_empty()
                 && body
                     .as_ref()
@@ -1269,6 +1269,7 @@ mod tests {
             );
         for (method, path, expected) in [
             ("POST", "/v1/dispatch", 403),
+            ("POST", "/v1/tasks/chat/focus-confirmed", 403),
             ("GET", "/v1/tasks?host_id=studio", 409),
             ("GET", "/v1/snapshot", 502),
         ] {

@@ -456,6 +456,12 @@ impl SqliteConn {
     /// Observation writers must never queue behind a lock held by the workload.
     /// Only the explicit opt-in command creates this database or configures WAL.
     pub(crate) fn open_observer(path: &Path) -> Result<Self, String> {
+        Self::open_private(path, std::time::Duration::ZERO)
+    }
+
+    /// Open a prepared private file, without creating it or following links.
+    /// Even the first connection pragmas may need to wait for WAL cleanup.
+    pub(crate) fn open_private(path: &Path, timeout: std::time::Duration) -> Result<Self, String> {
         sqlite_init();
         let db = Self(
             Connection::open_with_flags(
@@ -466,7 +472,7 @@ impl SqliteConn {
             )
             .map_err(text)?,
         );
-        db.set_busy_timeout(std::time::Duration::ZERO)?;
+        db.set_busy_timeout(timeout)?;
         db.exec_batch("PRAGMA synchronous=NORMAL; PRAGMA trusted_schema=OFF;")?;
         Ok(db)
     }

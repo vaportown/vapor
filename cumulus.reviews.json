@@ -103,9 +103,9 @@
   },
   "field.management": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "session_views.rs blob 9df3c9369a4e renews the paired sign-in counter on a mismatched stamp and preserves the Field grant reset. Workspace tests covered person and pass routes, revocation, replay, and restored history. An old write stayed unavailable and a new observation succeeded.",
-    "fingerprint": "f4d9406bb9a05af79baa1cbcfde460a36048fc6c9baf1cb60abd55a407f19bcf"
+    "date": "2026-12-18",
+    "evidence": "Reviewed session_views.rs blob 4166dd2a9f2c. The witness SQL moved to shared constants. Production still checks VALID_EPOCH and resets grants on a missing or mismatched witness. Fresh test copies each get an independent stamp and trigger. All 603 store cases passed including restored_primary_without_its_witness_quarantines_history_and_fences_old_writes. Both daemon field_memory tests passed, including the local pass capability and grant check.",
+    "fingerprint": "565adb9705dcd8d31a77ba5712c5e2e32f3b25512beeeb6f9d65412bc85c4586"
   },
   "field.portable-app": {
     "assessment": "supported",
@@ -224,8 +224,8 @@
   "history.original": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Ran scripts/test-chapter-reader.py with the 0.7.69 candidate and attested Trail 0.6.13 under a disposable host. Checked the Claude long answer and image, the Codex text receipt following three media, and an Antigravity media-only reply with a hidden block. The old reader leaked the synthetic marker into the compact text. The new one showed the caption and returned each exact payload only on the separate bound read. Wrong subject, revision, source edits, withdrawal and session credentials failed closed. The session approval fixture passed.",
-    "fingerprint": "3e3b8757123d173985f21b1fb14091de69a78d23113c6668fdc3700cc2dea562"
+    "evidence": "The turn reader still redacts final text and labels, and returns references without file bytes. AttachmentQuery::accepts still checks all six turn identifiers, source revision and file ID. It shares the same sixteen kind and media type pairs with Save copy. The exact-source protocol test and 48 copy cases passed. The packaged chapter reader on signed 0.7.70 and Trail 0.6.13 verified a long reply and separate image, stale and missing sources, refusal of the wrapper credential and withdrawal. The daemon reader and that fixture are unchanged here.",
+    "fingerprint": "fe97f930372f39336ff04e904e9c9622c0ccf3759048dd27809e1f8a2b7ec4cd"
   },
   "history.timeline": {
     "assessment": "supported",
@@ -530,8 +530,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Run 50239450557 on PR 646 measured 23,093,792 bytes for the installed runtime. Recalculated the five exceeded target limits and the installed runtime limit in quarter-MiB steps. After the reporting change, all 12 sync tests passed. In both build modes the producer reported exact sizes for four targets and flagged each one-byte overflow. The independent Trail check held. Workspace reports matched measured shares with odd and even savings.",
-    "fingerprint": "5cfb9d6ff4321da3218a9704036e7d586a692a2fbefea3e24a577d59adb5304d"
+    "evidence": "CI run 50275993725 measured a 19,693,912-byte ARM Linux runtime. The sync script raised its limit to 19 MiB. I checked the four table rows and separate 6.25 MiB Trail limit against budgets.json, then ran both release_limits tests and all 12 sync cases. With hard-linked command names and a separate plugin host, the archive check passed each exact limit and caught one extra byte for the runtime, combined size or Trail on each target in standard and official modes. Workspace checks matched four link savings, including odd counts. Both the producing workflow and extracted package check call runtime-sizes.py. Earlier release measurements are unchanged.",
+    "fingerprint": "d5c141c68021d1b9b83031ac69d4e132ec619bf10447f19ddd287d320eb00b36"
   },
   "release.shares": {
     "assessment": "supported",
@@ -584,8 +584,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On 3866611b with the handoff changes, traced admission and the last original progress check in swap.rs and interrupted.rs. The original progress PTY cancelled the replacement, and the arbitrary rotation sequence and stale stop tests preserved queued prompts. Late command exits skip only the matching failed turn.",
-    "fingerprint": "4780891af8161ca0d6878347fac0476cf6a7065f5740290e1b9054e77f8611ec"
+    "evidence": "Traced replacement admission and the final check in swap.rs blob dd6e99a002ea and rotation.rs. The progress test caught an exit before reader EOF. With the child status rechecked before retargeting, 36 runs each of the clean exit and both confirmed error PTY cases kept the original on a clean exit and transferred only the refused request.",
+    "fingerprint": "f1f1af8d3076ee58f0e627de7107a76911e5ac8340e49d68dfac8b913a09c175"
   },
   "rotation.pane": {
     "assessment": "supported",
