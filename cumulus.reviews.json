@@ -512,8 +512,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Run 50162068371 measured 21.120682 MiB in Fast. Archive runtime and installed bytes were 22,134,040 and 28,793,152 on GNU, 23,450,688 and 31,400,320 on x86-64 musl, 18,907,480 and 25,820,080 on ARM64 musl, and 16,878,320 and 22,625,744 on Apple silicon. Both release_limits tests and all seven sync tests passed. Both release-build modes call test-release-archive.py with the archive size check. Checked each table row with hard-linked commands and a distinct helper. Exact limits passed. One byte over the runtime, combined installation or 6.25 MiB Trail limit failed separately on all four targets. The individual CLI and daemon shares are unchanged.",
-    "fingerprint": "8905974a98b562c7bbe480a713a26f535ff9779674fa5f67aab4bd07ab6db055"
+    "evidence": "Checked the verification changes on 96c9ed61 with both release_limits tests, 12 size report tests and the guide's four target rows. Both release paths run test-release-archive.py. It measures the extracted hard-linked commands and separate plugin host before the smoke tests and checks the result afterward. In both report modes every target passed at the exact limits. One extra byte in the runtime, combined installation or 6.25 MiB Trail companion failed with the matching metric in all 24 cases. Run 50162068371 measured 22,134,040 runtime bytes on GNU, 23,450,688 on x86-64 musl, 18,907,480 on ARM64 musl and 16,878,320 on Apple silicon.",
+    "fingerprint": "66eff24e41771f8e16e70ed4891a375e8f522d622af94f8705ad213731a66a1e"
   },
   "release.shares": {
     "assessment": "supported",

@@ -11,6 +11,25 @@ use vapord::DaemonState;
 mod support;
 use support::rerun_in_installed_layout;
 
+#[test]
+fn overlapping_runs_share_the_layout_until_the_last_user_finishes() {
+    use std::sync::{Arc, Mutex, Weak};
+
+    // A private slot exercises the lifetime without copying any executables.
+    let slot = Mutex::new(Weak::new());
+    let create = || support::TempDir::new("workspace-layout");
+    let first = support::shared_layout(&slot, create);
+    let path = first.to_path_buf();
+    let second = support::shared_layout(&slot, || panic!("rebuilt a live layout"));
+    assert!(Arc::ptr_eq(&first, &second));
+    drop(first);
+    assert!(path.is_dir());
+    drop(second);
+    assert!(!path.exists());
+    let next = support::shared_layout(&slot, create);
+    assert_ne!(next.to_path_buf(), path);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approved_plugin_page_is_discoverable_over_host_rpc_and_renders_on_demand() {
     if rerun_in_installed_layout(

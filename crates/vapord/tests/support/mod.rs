@@ -1,6 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+use std::sync::{Arc, Mutex, Weak};
+
 #[must_use]
 #[allow(dead_code)]
 pub struct TempDir(std::path::PathBuf);
@@ -71,15 +73,23 @@ pub fn rerun_tests_in_installed_layout(tests: &[&str]) -> bool {
     true
 }
 
-/// Runs `tests` in one copy of this binary in the installed layout and fails
-/// unless each of them ran there and passed. The error holds the copy's output.
-#[allow(dead_code)]
-pub fn installed_copy(tests: &[&str]) -> Result<(), String> {
+/// Only active users keep the directory alive. The last one removes it.
+pub(super) fn shared_layout(
+    slot: &Mutex<Weak<TempDir>>,
+    create: impl FnOnce() -> TempDir,
+) -> Arc<TempDir> {
+    let mut slot = slot.lock().unwrap();
+    if let Some(dir) = slot.upgrade() {
+        return dir;
+    }
+    let dir = Arc::new(create());
+    *slot = Arc::downgrade(&dir);
+    dir
+}
+
+fn installed_layout() -> TempDir {
     let exe = std::env::current_exe().unwrap();
-    let dir = TempDir::new(&format!(
-        "vapor-installed-test-{}",
-        tests[0].replace("::", "-")
-    ));
+    let dir = TempDir::new("vapor-installed-test");
     let installed = dir.join("vapord");
     let helper = std::path::Path::new(env!("CARGO_BIN_EXE_vapor-plugin-host"));
     for (source, target) in [
@@ -90,8 +100,19 @@ pub fn installed_copy(tests: &[&str]) -> Result<(), String> {
             vapor_test_support::copy_executable(source, target);
         }
     }
-    // Those tests are ignored, so the copy names ignored tests too.
-    let output = std::process::Command::new(installed)
+    dir
+}
+
+/// Runs `tests` in one copy of this binary in the installed layout and fails
+/// unless each of them ran there and passed. The error holds the copy's output.
+#[allow(dead_code)]
+pub fn installed_copy(tests: &[&str]) -> Result<(), String> {
+    // Keep each invocation in its own process. Share the two executables while
+    // tests overlap so separate build and temp filesystems cost one pair of copies.
+    static LAYOUT: Mutex<Weak<TempDir>> = Mutex::new(Weak::new());
+    let dir = shared_layout(&LAYOUT, installed_layout);
+    // Include the ignored tests named by the long run.
+    let output = std::process::Command::new(dir.join("vapord"))
         .args(["--exact", "--include-ignored"])
         .args(tests)
         .output()
