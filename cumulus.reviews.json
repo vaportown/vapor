@@ -206,8 +206,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Against dc95a95c, 487 provider and 180 extended PTY tests passed. A cleared editor without work remained unconfirmed. The delayed receipt case recovered without typing twice. Long turns retained request and refusal evidence. An open question prevented review, and a worker preceding the next request remained visible. Health counters and attribution did not change.",
-    "fingerprint": "8e38e25310251065d5d27400c01f008644166ab119cfd1ff6e81925ed7b89ae0"
+    "evidence": "On dc95a95c with the Codex changes, 180 extended PTY tests passed, including a cleared editor without work, a delayed receipt without duplicate input, and an open question preventing review. All 488 provider tests passed after the malformed-input fix. A missing user message prevented fallback to an earlier answer, and the long-turn reader preserved a running worker. Health counters and attribution did not change.",
+    "fingerprint": "a39d1dd7badf52e79d9cc180a5986cd7ad8cdc74bcf6a657740628ec92fcabb0"
   },
   "health.screen-labels": {
     "assessment": "supported",

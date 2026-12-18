@@ -318,10 +318,10 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 }
             }
             Some("user_message") => {
+                assistant_response.as_ref()?;
                 let Some(text) = crate::codex::event_request(ev) else {
                     continue;
                 };
-                assistant_response.as_ref()?;
                 // Add only matched form answers below, in delivery order.
                 if vapor_core::followup::is_question_reply(text) {
                     continue;
@@ -1300,6 +1300,20 @@ mod tests {
         assert!(!pending(&[
             json!({"type":"event_msg","payload":{"type":"task_started"}})
         ]));
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn malformed_input_after_an_answer_blocks_fallback_to_that_answer() {
+        for message in [Value::Null, json!(" "), json!({"unexpected":true})] {
+            let rows = [
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"Check the build"}}),
+                json!({"type":"event_msg","payload":{"type":"agent_message","message":"Done."}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":message}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":null}}),
+            ];
+            assert!(codex_completed_turn(&lines(&rows)).is_none());
+        }
     }
 
     // spec[verify session.rotation.at-limit]
