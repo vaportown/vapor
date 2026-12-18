@@ -368,8 +368,22 @@ fn individual_quota(rows: &[String]) -> bool {
     time.is_empty()
 }
 
-/// The Pro client gives a local clock time and a wrapped upgrade link
-/// instead of a countdown. Neither one by itself identifies a refusal.
+/// The notice omits the year, so February can have 29 days. The date
+/// identifies the refusal on screen. The provider meter supplies the reset.
+fn pro_reset_date(month: &str, day: &str) -> bool {
+    let last = match month {
+        "Feb" => 29,
+        "Apr" | "Jun" | "Sep" | "Nov" => 30,
+        "Jan" | "Mar" | "May" | "Jul" | "Aug" | "Oct" | "Dec" => 31,
+        _ => return false,
+    };
+    day.len() <= 2
+        && day.bytes().all(|b| b.is_ascii_digit())
+        && day.parse::<u8>().is_ok_and(|d| (1..=last).contains(&d))
+}
+
+/// The Pro client gives a local clock time, sometimes with a date, and a
+/// wrapped upgrade link. The picker must repeat the complete reset.
 fn pro_quota(rows: &[String], picker_reset: Option<&str>) -> bool {
     let Some(offer) = rows
         .iter()
@@ -389,7 +403,21 @@ fn pro_quota(rows: &[String], picker_reset: Option<&str>) -> bool {
     let Some((hours, minutes)) = clock.split_once(':') else {
         return false;
     };
-    picker_reset.is_none_or(|reset| reset.split_whitespace().eq([clock, period]))
+    let matches_picker = if words.clone().next_back() == Some("at") {
+        words.next_back();
+        let (Some(day), Some(month)) = (words.next_back(), words.next_back()) else {
+            return false;
+        };
+        pro_reset_date(month, day)
+            && picker_reset.is_none_or(|reset| {
+                reset
+                    .split_whitespace()
+                    .eq([month, day, "at", clock, period])
+            })
+    } else {
+        picker_reset.is_none_or(|reset| reset.split_whitespace().eq([clock, period]))
+    };
+    matches_picker
         && hours.len() <= 2
         && hours.bytes().all(|b| b.is_ascii_digit())
         && matches!(hours.parse::<u8>(), Ok(1..=12))
