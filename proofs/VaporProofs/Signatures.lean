@@ -1,9 +1,9 @@
 import VaporProofs.Ranking
-import VaporProofs.Lease
+import VaporProofs.Meter
 
 /-!
 These are reviewed consumer types for the specification theorems. Together with
-the seven types in `Witnesses.auditSignaturePin`, they cover the 42 results in
+the seven types in `Witnesses.auditSignaturePin`, they cover the 43 results in
 `Audit.requiredTheorems`. The kernel must accept each named theorem directly at
 its expected type. Keep the expected types independent of the declarations.
 -/
@@ -20,6 +20,12 @@ example : ∀ (a : AccountEntry) (now deadline : Nat),
         (∀ u, now ≤ u → u < deadline → accountLimited a u = true) ∧
         (deadline < 2 ^ 64 - 1 → accountLimited a deadline = false)) :=
   @VaporProofs.meter_deadline_iff
+example : ∀ {α : Type} [DecidableEq α] (view : AccountEntry → Bool → α)
+    (a b : AccountEntry) (through : Nat),
+    (∃ first, firstMeterDifference view a b = some first ∧ first ≤ through) ↔
+    ∃ now, now ≤ through ∧ now < 2 ^ 64 ∧
+      view a (accountLimited a now) ≠ view b (accountLimited b now) :=
+  @VaporProofs.meter_first_difference
 
 example : ∀ bp : BasisPoints, bp.val < bpNinetyPercent → bp.isDemoted = false :=
   @VaporProofs.BasisPoints.isDemoted_false_of_lt

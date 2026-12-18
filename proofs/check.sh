@@ -153,6 +153,7 @@ for test in \
   differential_rank_key_and_pool_order_match_lean_oracle \
   differential_issued_lease_handoffs_match_lean_oracle \
   meter::every_two_group_pattern_and_summary \
+  meter::first_changed_meter_answers \
   meter::grouped_meter_and_lease_boundaries \
   ledger_comparison_rejects_corrupt_fields \
   oracle_lease_handoff_and_deadline_boundaries \
@@ -168,5 +169,9 @@ done
 # The workspace permits a missing oracle. Here a skipped comparison must fail.
 if ! grep -Fxq "96 grouped readings compared against Lean" "$TMP_AUDIT/oracle.log"; then
   echo "FAIL: no grouped meter comparisons ran" >&2
+  exit 1
+fi
+if ! grep -Fxq "4 meter pairs compared against Lean" "$TMP_AUDIT/oracle.log"; then
+  echo "FAIL: missing first-difference comparisons" >&2
   exit 1
 fi

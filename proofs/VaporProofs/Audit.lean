@@ -14,9 +14,9 @@ Compile-time audit inspired by `dafny audit`:
    (`._native.native_decide.*`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
 2. Rejects `unsafe` definitions and native code-generation overrides
    (`@[implemented_by]`, `@[extern]`, and `@[csimp]`) in the audited namespace.
-3. Checks the names and declaration kind of 42 specification theorems and three
-   witnesses. `Signatures` and `auditSignaturePin` independently check the 42
-   expected types. The two concrete examples are proved here.
+3. Checks the names and declaration kind of 43 specification theorems and four
+   witnesses. `Signatures` and `auditSignaturePin` independently check the 43
+   expected types. The examples cover ranking, selection, and meter differences.
 
 These checks depend on the definitions used in the statements. They do not
 verify code generation or Rust. `proofs/check.sh` separately compares the
@@ -141,6 +141,7 @@ def requiredTheorems : List Name :=
   , ``VaporProofs.higher_remaining_breaks_load_ties
   , ``VaporProofs.meter_interval
   , ``VaporProofs.meter_deadline_iff
+  , ``VaporProofs.meter_first_difference
   , ``VaporProofs.emptyPoolState_invariants
   , ``VaporProofs.activeFrontier_le_activeSessions
   , ``VaporProofs.acquire_preserves_fencing_monotonic
@@ -159,6 +160,7 @@ def requiredTheorems : List Name :=
   , ``VaporProofs.expire_preserves_tokensUnique
   , ``VaporProofs.expire_preserves_frontier_cap
   , ``VaporProofs.Witnesses.auditSignaturePin
+  , ``VaporProofs.Witnesses.witness_meter_differences
   , ``VaporProofs.Witnesses.witness_projectWindow_bands_and_signs
   , ``VaporProofs.Witnesses.witness_selectCandidate_three_passes
   ]

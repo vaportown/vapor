@@ -4,6 +4,18 @@
     "exclude": ["STYLE.md", "WRITING.md"]
   },
   "evidence": {
+    "routing.explain.output": [
+      {"kind": "test", "file": "crates/vapor-providers/src/mission_routing/tests/quota.rs"},
+      {"kind": "test", "file": "specs/observations/routing.explain.output.json", "key": "expect"}
+    ],
+    "session.rotation.at-limit": [
+      {"kind": "model", "file": "specs/InPlaceRotation.tla"},
+      {"kind": "test", "file": "specs/rotation-replay.py"}
+    ],
+    "journal.unknown-no-repeat": [
+      {"kind": "model", "file": "specs/MissionActorEffects.tla"},
+      {"kind": "test", "file": "crates/vapor-store/src/mission_effects/tests/recovery.rs"}
+    ],
     "view.browser.embedded": [{"kind": "journey", "file": "vlint.journeys.json", "key": "verify-embedded-browser"}],
     "view.browser.expand": [{"kind": "journey", "file": "vlint.journeys.json", "key": "expand-browser-tab"}],
     "view.browser.pin": [
