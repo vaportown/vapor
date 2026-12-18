@@ -5311,6 +5311,11 @@ impl DaemonState {
                     let clear_claude_model_limit = native_claude
                         && current.readiness == before.readiness
                         && crate::probe::claude_model_only_session_limit(current, &account, now);
+                    let clear_agy_third_party_limit = native_agy
+                        && current.readiness == before.readiness
+                        && crate::probe::antigravity_third_party_only_session_limit(
+                            current, &account, now,
+                        );
                     let renewed_agy = native_agy
                         && current.readiness == before.readiness
                         && account.usage.as_ref().is_some_and(|usage| {
@@ -5321,7 +5326,7 @@ impl DaemonState {
                     let mut updated = update_claude_readiness
                         .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
-                    if clear_claude_model_limit || renewed_agy {
+                    if clear_claude_model_limit || clear_agy_third_party_limit || renewed_agy {
                         updated = ledger.confirm_account_quota_reset(&account.id);
                     }
                     if clear_stale_codex_limit {
@@ -7842,6 +7847,39 @@ mod tests {
                 row.readiness
             );
         }
+
+        // spec[verify session.rotation.at-limit]
+        // A session saw a refusal, then a fresh post-limit native reading puts the
+        // limit on Antigravity's third-party (`3p`) group alone while Gemini has room.
+        state
+            .inner
+            .ledger
+            .write()
+            .await
+            .note_account_limit(id, end, now - 22 * 3600)
+            .unwrap();
+        let third_party_only = serde_json::json!({"buckets":[
+            {"id":"gemini-5h","remaining_fraction":0.92,"reset_time":now + 4 * 3600},
+            {"id":"gemini-weekly","remaining_fraction":0.71,"reset_time":now + 6 * 86400},
+            {"id":"3p-5h","disabled":true,"remaining_fraction":1.0},
+            {"id":"3p-weekly","remaining_fraction":0.0,"reset_time":end},
+        ]});
+        vapor_test_support::write_executable(
+            &mock_agy,
+            format!("#!/bin/sh\nprintf '%s\\n' '{third_party_only}'\n"),
+            0o755,
+        );
+        let snapshot = state
+            .probe_local_usage_with_home_and_bins(
+                &home,
+                mock_agy.to_str().unwrap(),
+                "/nonexistent/claude",
+                "/nonexistent/codex",
+            )
+            .await
+            .unwrap();
+        let row = snapshot.accounts.iter().find(|a| a.id == *id).unwrap();
+        assert_eq!(row.readiness, AccountReadiness::Ready);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
