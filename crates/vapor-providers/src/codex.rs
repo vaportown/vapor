@@ -176,6 +176,13 @@ fn read_public_turns(path: &Path) -> std::io::Result<CodexHistory> {
     Ok(turns)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewRowKind {
+    Keep,
+    OrdinaryWork,
+    Metadata,
+}
+
 // Keep a bounded sequence of whole records for decision readers. It
 // may start only at the beginning of the file or at a real, independent
 // exchange identified by the streaming reader. A replayed start or a
@@ -184,7 +191,11 @@ fn read_public_turns(path: &Path) -> std::io::Result<CodexHistory> {
 struct ReviewWindow {
     records: String,
     boundary: usize,
+    // A start carrying an async form becomes independent only when a
+    // new request arrives. Keep activity between the two records.
+    carried_start: Option<usize>,
     first_answer: Option<usize>,
+    last_work_start: Option<usize>,
     incomplete: bool,
 }
 
@@ -192,7 +203,9 @@ impl ReviewWindow {
     fn invalidate(&mut self) {
         self.records.clear();
         self.boundary = 0;
+        self.carried_start = None;
         self.first_answer = None;
+        self.last_work_start = None;
         self.incomplete = true;
     }
 
@@ -201,6 +214,7 @@ impl ReviewWindow {
     /// of the same message. Keep intervening activity and questions.
     fn reject_answer(&mut self) {
         if let Some(offset) = self.first_answer.take() {
+            self.last_work_start = None;
             let suffix = self.records.split_off(offset);
             for line in suffix.split_inclusive('\n') {
                 if serde_json::from_str(line).is_ok_and(|row| final_message(&row).is_none()) {
@@ -210,16 +224,34 @@ impl ReviewWindow {
         }
     }
 
-    fn append(&mut self, line: &str, independent: bool) {
+    fn append(&mut self, line: &str, independent: bool, kind: ReviewRowKind) {
         if independent {
+            if self.incomplete {
+                self.invalidate();
+            }
+            self.carried_start = None;
             self.boundary = self.records.len();
             self.incomplete = false;
+            self.last_work_start = None;
         }
-        if self.incomplete {
+        if self.incomplete && self.carried_start.is_none() {
             return;
+        }
+        if kind == ReviewRowKind::Metadata && self.last_work_start.is_some() {
+            return;
+        }
+        if kind == ReviewRowKind::OrdinaryWork {
+            if let Some(offset) = self.last_work_start.take() {
+                self.records.truncate(offset);
+            }
+        } else {
+            self.last_work_start = None;
         }
         if self.records.len() + line.len() > RECORD_LIMIT && self.boundary > 0 {
             self.records.drain(..self.boundary);
+            self.carried_start = self
+                .carried_start
+                .and_then(|offset| offset.checked_sub(self.boundary));
             self.first_answer = self
                 .first_answer
                 .and_then(|offset| offset.checked_sub(self.boundary));
@@ -229,11 +261,109 @@ impl ReviewWindow {
             self.invalidate();
             return;
         }
+        if kind == ReviewRowKind::OrdinaryWork {
+            self.last_work_start = Some(self.records.len());
+        }
         self.records.push_str(line);
     }
 }
 
 const RECORD_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Keep the activity marker for ordinary work. Messages, questions and
+/// subagent state need their own records, as do all exits after a refusal.
+// spec[impl session.rotation.at-limit]
+fn compact_review_row(row: &mut Value, ordinary_output: bool) -> ReviewRowKind {
+    use ReviewRowKind::{Keep, Metadata, OrdinaryWork};
+    fn retain_fields(value: &mut Value, keys: &[&str]) {
+        if let Some(fields) = value.as_object_mut() {
+            fields.retain(|key, _| keys.contains(&key.as_str()));
+        }
+    }
+
+    let item = &row["payload"];
+    match (row["type"].as_str(), item["type"].as_str()) {
+        (Some("response_item"), Some("function_call_output")) if ordinary_output => {
+            row["payload"]["output"] = Value::Null;
+        }
+        (Some("response_item"), Some("function_call")) => {
+            if matches!(
+                item["name"].as_str(),
+                Some(
+                    "request_user_input"
+                        | "request_user_input_async"
+                        | "followup_task"
+                        | "spawn_agent"
+                )
+            ) {
+                return Keep;
+            }
+            row["payload"]["arguments"] = Value::Null;
+        }
+        (
+            Some("response_item"),
+            Some("custom_tool_call" | "custom_tool_call_output" | "reasoning" | "web_search_call"),
+        )
+        | (Some("event_msg"), Some("exec_command_begin" | "exec_command_end")) => {
+            retain_fields(
+                &mut row["payload"],
+                &["type", "turn_id", "call_id", "status"],
+            );
+        }
+        (Some("event_msg"), Some("item_started" | "item_completed"))
+            if matches!(
+                item["item"]["type"].as_str(),
+                Some(
+                    "CommandExecution"
+                        | "McpToolCall"
+                        | "FileChange"
+                        | "Reasoning"
+                        | "DynamicToolCall"
+                        | "WebSearch"
+                        | "ImageView"
+                        | "ImageGeneration"
+                        | "Plan"
+                        | "ContextCompaction"
+                        | "Extension"
+                )
+            ) =>
+        {
+            // The refusal reader also needs both event times and the
+            // command identity to verify a late background exit.
+            retain_fields(
+                &mut row["payload"]["item"],
+                &["type", "id", "process_id", "status", "source"],
+            );
+        }
+        (Some("response_item"), Some("message"))
+            if matches!(item["role"].as_str(), Some("developer" | "system")) =>
+        {
+            row["payload"]["content"] = Value::Null;
+            return Metadata;
+        }
+        (
+            Some("event_msg"),
+            Some("token_count" | "raw_response_completed" | "thread_settings_applied"),
+        ) => {
+            retain_fields(&mut row["payload"], &["type"]);
+            return Metadata;
+        }
+        (
+            Some(
+                "compacted"
+                | "world_state"
+                | "token_usage_record"
+                | "inter_agent_communication_metadata",
+            ),
+            _,
+        ) => {
+            row["payload"] = Value::Null;
+            return Metadata;
+        }
+        _ => return Keep,
+    }
+    OrdinaryWork
+}
 
 fn read_records(turns: &mut CodexHistory, input: impl std::io::Read) -> std::io::Result<()> {
     use std::io::{BufRead, BufReader, Read};
@@ -274,15 +404,19 @@ fn read_records(turns: &mut CodexHistory, input: impl std::io::Read) -> std::io:
             }
             continue;
         };
-        let ordinary_output = turns.review.is_some()
-            && row["type"] == "response_item"
-            && row["payload"]["type"] == "function_call_output"
-            && !turns.forms.expects_output(&row["payload"]);
-        if ordinary_output {
-            row["payload"]["output"] = Value::Null;
-            line.clear();
-            serde_json::to_writer(&mut line, &row)?;
-            line.push(b'\n');
+        let mut kind = ReviewRowKind::Keep;
+        if turns.review.is_some() {
+            let ordinary_output = !turns.forms.expects_output(&row["payload"]);
+            kind = compact_review_row(&mut row, ordinary_output);
+            if kind != ReviewRowKind::Keep {
+                line.clear();
+                serde_json::to_writer(&mut line, &row)?;
+                line.push(b'\n');
+                if turns.completed {
+                    // Never collapse rows across or after a completed turn.
+                    kind = ReviewRowKind::Keep;
+                }
+            }
         }
         if line.len() > RECORD_LIMIT {
             if let Some(window) = &mut turns.review {
@@ -292,7 +426,7 @@ fn read_records(turns: &mut CodexHistory, input: impl std::io::Read) -> std::io:
         }
         let text = std::str::from_utf8(&line)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        turns.record_line(&row, text);
+        turns.record_line(&row, text, kind);
     }
     Ok(())
 }
@@ -467,10 +601,10 @@ impl CodexHistory {
     }
 
     fn record(&mut self, record: &Value) {
-        self.record_line(record, "");
+        self.record_line(record, "", ReviewRowKind::Keep);
     }
 
-    fn record_line(&mut self, record: &Value, line: &str) {
+    fn record_line(&mut self, record: &Value, line: &str, row_kind: ReviewRowKind) {
         let item = record.get("payload").unwrap_or(record);
         let kind = item["type"].as_str();
         let end = matches!(kind, Some("task_complete" | "turn_complete"));
@@ -482,7 +616,7 @@ impl CodexHistory {
                 && matches!(kind, Some("task_started" | "turn_started"))
                 && let Some(window) = &mut self.review
             {
-                window.append(line, false);
+                window.append(line, false, ReviewRowKind::Keep);
             }
             if end {
                 if let Some(window) = &mut self.review {
@@ -518,13 +652,23 @@ impl CodexHistory {
         if self.completed && request {
             self.turn_id = None;
         }
+        let carried = self.forms.carrying_question();
         self.public
             .add_replies(self.forms.observe(record, self.turn_id.as_deref()));
         if let Some(window) = &mut self.review {
             let start = record["type"] == "event_msg"
                 && matches!(kind, Some("task_started" | "turn_started"));
             let independent =
-                (start && !self.forms.carrying_question()) || (self.completed && request);
+                !self.forms.carrying_question() && (start || (self.completed && request));
+            if start && !independent {
+                window.carried_start = Some(window.records.len());
+            } else if carried
+                && request
+                && let Some(offset) = window.carried_start.take()
+            {
+                window.boundary = offset;
+                window.incomplete = false;
+            }
             if start || request || end {
                 window.first_answer = None;
             } else if !window.incomplete
@@ -533,7 +677,7 @@ impl CodexHistory {
             {
                 window.first_answer = Some(window.records.len());
             }
-            window.append(line, independent);
+            window.append(line, independent, row_kind);
         }
         let repeated_end = end && same_turn(self.turn_id.as_deref(), item);
         if matches!(kind, Some("task_started" | "turn_started"))
@@ -702,10 +846,9 @@ fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {
 
     // Handle Codex `event_msg` user/agent message records.
     if item_type == Some("user_message") {
-        let text = target.get("message").and_then(Value::as_str)?.trim();
-        return (!text.is_empty()).then(|| PublicTurn {
+        return Some(PublicTurn {
             role: "user".to_string(),
-            text: text.to_string(),
+            text: event_request(target)?.to_owned(),
         });
     }
     if item_type == Some("agent_message") {
@@ -771,19 +914,33 @@ pub(crate) fn response_answer(row: &Value) -> Option<String> {
     extract_text_content(&item["content"], false)
 }
 
+// A client context refresh can also be echoed as a user_message.
+pub(crate) fn event_request(item: &Value) -> Option<&str> {
+    let text = item["message"].as_str()?.trim();
+    (!text.is_empty() && !is_agents_md_instructions(text)).then_some(text)
+}
+
+fn is_agents_md_instructions(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("# AGENTS.md instructions") else {
+        return false;
+    };
+    rest.starts_with(" for ")
+        || (rest.starts_with(['\n', '\r']) && rest.trim_start().starts_with("<INSTRUCTIONS>"))
+}
+
 fn public_text(s: &str, user: bool) -> bool {
     !s.is_empty()
         && !(user
-            && [
-                "<environment_context>",
-                "# AGENTS.md instructions for ",
-                "<permissions instructions>",
-                "<subagent_notification>",
-                "<turn_aborted>",
-                "<system-reminder>",
-            ]
-            .iter()
-            .any(|prefix| s.starts_with(prefix)))
+            && (is_agents_md_instructions(s)
+                || [
+                    "<environment_context>",
+                    "<permissions instructions>",
+                    "<subagent_notification>",
+                    "<turn_aborted>",
+                    "<system-reminder>",
+                ]
+                .iter()
+                .any(|prefix| s.starts_with(prefix))))
 }
 
 fn extract_text_content(content: &Value, user: bool) -> Option<String> {
@@ -1427,6 +1584,238 @@ mod tests {
                 assert_eq!(history.active_prompt.as_deref(), Some("Hold the release."));
             }
         }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn refreshed_agents_md_instructions_are_excluded_from_public_turns_and_active_prompt() {
+        use serde_json::json;
+        let dir = unique_temp_dir("agents-md-refresh");
+        let path = dir.join("rollout.jsonl");
+        let refreshed = "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nThese AGENTS.md instructions replace all previously provided AGENTS.md instructions.\n\n## Rules\nKeep tests fast.\n</INSTRUCTIONS>";
+        let real_prompt = "# AGENTS.md instructions\nPlease shorten the testing section.";
+        let rows = [
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Audit the verification setup."}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":refreshed}]}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":refreshed}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"Working on the audit."}}),
+        ];
+        let mut data = String::new();
+        for row in &rows {
+            data.push_str(&row.to_string());
+            data.push('\n');
+        }
+        fs::write(&path, &data).unwrap();
+        let history = read_public_turns(&path).unwrap();
+        assert_eq!(
+            history.active_prompt.as_deref(),
+            Some("Audit the verification setup.")
+        );
+        let (turns, _) = history.public.finish();
+        assert!(turns.iter().all(|t| !t.text.contains("<INSTRUCTIONS>")));
+        assert!(response_request(&rows[2]).is_none());
+        assert!(!turn_status::new_request(&rows[3]));
+        data.push_str(r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"Done."}}"#);
+        data.push('\n');
+        let completed = crate::completed_turn::codex_completed_turn(&data).unwrap();
+        assert_eq!(
+            completed.user_prompt.as_deref(),
+            Some("Audit the verification setup.")
+        );
+
+        let user_row = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":real_prompt}]}});
+        assert_eq!(response_request(&user_row).as_deref(), Some(real_prompt));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn rollout_check_retains_long_turn_across_bulk_tool_and_reasoning_rows() {
+        use serde_json::json;
+        let dir = unique_temp_dir("long-turn-review");
+        let path = dir.join("rollout.jsonl");
+        let mut data = String::new();
+        let mut push = |v: Value| {
+            data.push_str(&v.to_string());
+            data.push('\n');
+        };
+        push(
+            json!({"timestamp":"2026-12-18T10:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"long-1"}}),
+        );
+        push(
+            json!({"timestamp":"2026-12-18T10:00:00.100Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Finish the release audit."}]}}),
+        );
+        // Emit > 3 MiB of bulk reasoning, custom tool outputs, command summaries,
+        // compaction snapshots, and token counts inside a single turn.
+        let blob = "x".repeat(32_000);
+        for i in 0..30u64 {
+            let sec = format!("2026-12-18T10:01:{i:02}.000Z");
+            push(
+                json!({"timestamp":sec,"type":"event_msg","payload":{"type":"exec_command_end","aggregated_output":blob}}),
+            );
+            push(
+                json!({"timestamp":sec,"type":"response_item","payload":{"type":"web_search_call","action":{"query":blob}}}),
+            );
+            push(
+                json!({"timestamp":sec,"type":"response_item","payload":{"type":"reasoning","encrypted_content":blob,"summary":[{"type":"summary_text","text":"thinking"}]}}),
+            );
+            push(
+                json!({"timestamp":sec,"type":"response_item","payload":{"type":"custom_tool_call","call_id":format!("c{i}"),"name":"exec","input":blob}}),
+            );
+            push(
+                json!({"timestamp":sec,"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":format!("c{i}"),"output":blob}}),
+            );
+            push(
+                json!({"timestamp":sec,"type":"event_msg","payload":{"type":"item_completed","turn_id":"long-1","started_at_ms":1797588000000u64,"completed_at_ms":1797588060000u64 + i * 1000,"item":{"type":"CommandExecution","id":format!("exec-{i}"),"process_id":format!("{i}"),"status":"completed","source":"unified_exec_startup","aggregated_output":blob}}}),
+            );
+            push(
+                json!({"timestamp":sec,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":i}}}}),
+            );
+        }
+        push(
+            json!({"timestamp":"2026-12-18T10:02:00.000Z","type":"compacted","payload":{"message":"compacted","replacement_history":[blob, blob]}}),
+        );
+        push(
+            json!({"timestamp":"2026-12-18T10:03:00.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"long-1","last_agent_message":null,"error":{"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}),
+        );
+        // A late background command completes after the usage-limit refusal.
+        push(
+            json!({"timestamp":"2026-12-18T10:03:05.008Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"long-1","started_at_ms":1797588100000u64,"completed_at_ms":1797588185000u64,"item":{"type":"CommandExecution","id":"exec-late","process_id":"999","status":"completed","source":"unified_exec_startup","aggregated_output":blob}}}),
+        );
+        assert!(data.len() > 3 * 1024 * 1024);
+        fs::write(&path, &data).unwrap();
+
+        let mut check = RolloutCheck::default();
+        check.refresh(&path).unwrap();
+        let rev = Revision::read(&path).unwrap();
+        let records = match check.current(&rev) {
+            std::task::Poll::Ready(Some(records)) => records,
+            other => panic!(
+                "expected complete review window for long turn, got {:?}",
+                other.map(|o| o.map(str::len))
+            ),
+        };
+        assert!(!records.contains(&blob));
+        assert!(records.contains("exec-late"));
+        let failure = crate::interrupted::codex_turn_failure(records)
+            .expect("usage limit refusal should survive compaction and late exit");
+        assert_eq!(failure.kind, crate::interrupted::FailureKind::UsageLimit);
+        assert!(crate::interrupted::codex_limit_still_current(
+            records,
+            failure.at_ms,
+            None
+        ));
+        assert!(!turn_status(records).waiting());
+        // Intervening work prevents a later exit from looking like an
+        // uninterrupted suffix of background commands.
+        let mut resumed = records.to_owned();
+        resumed.push_str(concat!(
+            r#"{"type":"event_msg","payload":{"type":"exec_command_begin"}}"#,
+            "\n"
+        ));
+        resumed.push_str(records.lines().last().unwrap());
+        resumed.push('\n');
+        let reviewed = super::decision_records(&resumed, true).unwrap();
+        assert!(reviewed.contains("exec_command_begin"));
+        assert!(crate::interrupted::codex_turn_failure(&reviewed).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn an_ordinary_request_after_an_async_form_restores_review() {
+        use serde_json::json;
+        let dir = unique_temp_dir("answered-async-form");
+        let path = dir.join("rollout.jsonl");
+        let reply = format!(
+            "<send_user_message_question_reply>{}</send_user_message_question_reply>",
+            json!([{"questionItemId":json!(["request_user_input_async","ask",0]).to_string(),"question":"Run offscreen?","answer":"Yes"}])
+        );
+        let mut data = String::new();
+        let push = |out: &mut String, v: Value| {
+            out.push_str(&v.to_string());
+            out.push('\n');
+        };
+        // An unreadable record prevents review until an independent request.
+        push(
+            &mut data,
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        );
+        push(
+            &mut data,
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"First task"}}),
+        );
+        push(
+            &mut data,
+            json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask","arguments":{"questions":[{"title":"Run offscreen?"}]}}}),
+        );
+        push(
+            &mut data,
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"ask","output":"{\"accepted\":true}"}}),
+        );
+        push(
+            &mut data,
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":reply}]}}),
+        );
+        data.push_str("not valid json\n");
+        push(
+            &mut data,
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":null,"error":{"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}),
+        );
+        push(
+            &mut data,
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}),
+        );
+        // A duplicate reply or a late answer to an open question still
+        // depends on the previous turn. Neither can repair a missing row.
+        for mut prefix in [data.clone(), data.replace("Yes", " ")] {
+            push(
+                &mut prefix,
+                json!({"type":"event_msg","payload":{"type":"user_message","message":reply}}),
+            );
+            fs::write(&path, prefix).unwrap();
+            let mut check = RolloutCheck::default();
+            check.refresh(&path).unwrap();
+            assert_eq!(
+                check.current(&Revision::read(&path).unwrap()),
+                std::task::Poll::Ready(None)
+            );
+        }
+        push(
+            &mut data,
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Continue"}}),
+        );
+        push(
+            &mut data,
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t2","last_agent_message":null,"error":{"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}),
+        );
+        fs::write(&path, &data).unwrap();
+
+        let mut check = RolloutCheck::default();
+        check.refresh(&path).unwrap();
+        let rev = Revision::read(&path).unwrap();
+        let records = match check.current(&rev) {
+            std::task::Poll::Ready(Some(records)) => records,
+            other => panic!(
+                "answered async form must not poison next turn window: {:?}",
+                other.map(|o| o.map(str::len))
+            ),
+        };
+        assert!(!turn_status(records).has_pending_question);
+        assert!(records.contains("task_started"));
+
+        // Recovery must keep a worker that started before the new request.
+        let mut rows: Vec<_> = data.lines().collect();
+        rows.insert(rows.len() - 2, r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CollabAgentToolCall","agents_states":{"child":{"status":"running"}}}}}"#);
+        fs::write(&path, rows.join("\n") + "\n").unwrap();
+        check.refresh(&path).unwrap();
+        let std::task::Poll::Ready(Some(records)) = check.current(&Revision::read(&path).unwrap())
+        else {
+            panic!("the new exchange should be complete");
+        };
+        assert!(turn_status(records).has_active_background);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     // spec[verify session.rotation.at-limit]
