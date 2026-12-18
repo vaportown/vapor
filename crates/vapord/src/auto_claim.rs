@@ -120,6 +120,7 @@ while IFS= read -r line; do
     *'"method":"account/read"'*)
         reply='"result":{"account":{"type":"chatgpt","email":"seat@example.test","planType":"pro"}}' ;;
     *'"method":"account/rateLimits/read"'*)
+        if [ -f "$root/reads" ]; then echo 1 >> "$root/reads"; fi
         if [ -f "$root/restored" ]; then used=0; else setting used 100; used=$value; fi
         setting reset_in 86400
         if [ "$used" -lt 100 ]; then allowed=true; else allowed=false; fi
@@ -284,6 +285,50 @@ done
         let row = state.local_snapshot().await.accounts.remove(0);
         assert_eq!(row.label, "seat@example.test (local)");
         assert_eq!(row.facets["vapor-native-login"]["plan"], "pro");
+    }
+
+    // spec[verify harness.identity.not-fungible]
+    #[tokio::test]
+    #[ignore = "after the timed run: starts the mock app-server for reset checks (scripts/long-tests.sh)"]
+    async fn sessions_at_the_same_limit_share_only_the_outstanding_check() {
+        use vapor_proto::ClaimResetStatus;
+        use vapor_providers::codex_rpc::ClaimRequester::{Person, Unattended};
+        let fixture = Fixture::new();
+        let state = fixture.state().await;
+        let row = fixture.account();
+        let revision = state
+            .ledger()
+            .read()
+            .await
+            .account_revision(&row.id)
+            .unwrap();
+        fixture.set("reads", "");
+        fixture.set("no_credit", "");
+        let bin = fixture.bin.to_str().unwrap();
+        let check = |who| state.claim_codex_reset(row.clone(), revision, bin, who);
+        let reads = || {
+            fs::read_to_string(fixture.home.join("reads"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        for answer in join_all((0..9).map(|_| check(Unattended))).await {
+            assert_eq!(answer.unwrap().status, ClaimResetStatus::NotOffered);
+        }
+        assert_eq!(reads(), 1);
+        let (person, next) = tokio::join!(check(Person), check(Unattended));
+        assert_eq!(person.unwrap().status, ClaimResetStatus::NotOffered);
+        assert_eq!(next.unwrap().status, ClaimResetStatus::NotOffered);
+        assert_eq!(reads(), 3);
+        assert_eq!(fixture.consumed(), 0);
+        fs::remove_file(fixture.home.join("no_credit")).unwrap();
+        for answer in join_all((0..9).map(|_| check(Unattended))).await {
+            assert_eq!(answer.unwrap().status, ClaimResetStatus::Restored);
+        }
+        assert_eq!(fixture.consumed(), 1);
+        // One look before the claim and one to confirm it.
+        assert_eq!(reads(), 5);
+        state.ledger().read().await.verify_invariants().unwrap();
     }
 
     #[test]
