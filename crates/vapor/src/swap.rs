@@ -1758,6 +1758,18 @@ impl LivePty {
         answer_query: bool,
         observe: &mut dyn FnMut(&Self),
     ) -> bool {
+        self.absorb_before(chunk, answer_query, limit_input::Boundary::Frame, observe)
+    }
+
+    /// Observe a complete grid before the next terminal control can
+    /// replace it. The caller selects which controls matter for its check.
+    fn absorb_before(
+        &mut self,
+        chunk: &[u8],
+        answer_query: bool,
+        boundary: limit_input::Boundary,
+        observe: &mut dyn FnMut(&Self),
+    ) -> bool {
         self.absorbed_reads = self.absorbed_reads.wrapping_add(1);
         self.last_output = Instant::now();
         self.modes.feed(chunk);
@@ -1774,13 +1786,12 @@ impl LivePty {
                 client.observe(&self.screen);
             }
             let synchronized = self.screen.synchronized_since().is_some();
-            // Clients without synchronized updates separate screens with a
-            // clear. Observe the outgoing screen before the escape starts,
-            // even if the rest of the clear is in the next PTY read.
-            if byte == 0x1b
+            // Inspect the outgoing grid before an escape starts, even if
+            // the rest of the cursor move or clear is in another read.
+            if matches!(byte, 0x1b | 8..=13)
                 && remaining.len() != chunk.len()
                 && self.screen.frame_complete()
-                && limit_input::may_replace_frame(remaining)
+                && boundary.reached(&self.screen, remaining)
             {
                 observe(self);
             }

@@ -4548,6 +4548,19 @@
       "expect": ["rotation.pane"],
       "expectBroken": []
     },
+    "rotation.signals-approval-overwrite": {
+      "path": "crates/vapor/src/swap/limit_input.rs",
+      "before": "[8 | 9 | 13, ..] => return editing,",
+      "after": "[8 | 9 | 13, ..] => return false,",
+      "expect": ["rotation.signals"],
+      "expectBroken": []
+    },
+    "rotation.signals-approval-overwrite-control": {
+      "path": "crates/vapor/src/swap/limit_input.rs",
+      "before": "enum HandoffPaint {",
+      "after": "enum HandoffPixels {",
+      "expect": []
+    },
     "rotation.signals-approval-redraws": {
       "path": "crates/vapor/src/swap/limit_input.rs",
       "before": "if frames == 0 || shortcut.displaced(screen) {",

@@ -78,21 +78,28 @@ impl LimitTurns {
             return active.absorb(chunk, answer_query);
         }
         let mut frames = 128;
+        let mut last = None;
         let mut observe = |pty: &LivePty| {
             let Some(shortcut) = &self.shortcut else {
                 return;
             };
             let screen = &pty.screen;
-            if !screen.frame_complete() || !screen.drawn_since_resize() {
+            if !screen.frame_complete()
+                || !screen.drawn_since_resize()
+                || last == Some(screen.screen_epoch())
+            {
                 return;
             }
+            last = Some(screen.screen_epoch());
             if frames == 0 || shortcut.displaced(screen) {
                 self.shortcut = None;
             } else {
                 frames -= 1;
             }
         };
-        let reported = active.absorb_observing(chunk, answer_query, &mut observe);
+        // A cursor move, line erase, or backspace can overwrite the key
+        // without clearing the display.
+        let reported = active.absorb_before(chunk, answer_query, Boundary::Edit, &mut observe);
         observe(active);
         reported
     }
@@ -243,25 +250,48 @@ impl ScreenView {
     }
 }
 
-/// Called at an escape outside a synchronized update. The previous
-/// screen must be checked before an erase, reset or new synchronized
-/// update. A partial escape can still be any of these on the next read.
-pub(super) fn may_replace_frame(bytes: &[u8]) -> bool {
-    let Some(csi) = bytes.strip_prefix(b"\x1b[") else {
-        return bytes.len() == 1 || bytes.starts_with(b"\x1bc");
-    };
-    let Some(end) = csi.iter().take(64).position(|b| (0x40..=0x7e).contains(b)) else {
-        return true;
-    };
-    csi[end] == b'J'
-        || (csi[end] == b'h'
-            && csi.starts_with(b"?")
-            && csi[1..end].split(|&b| b == b';').any(|value| {
-                std::str::from_utf8(value)
-                    .ok()
-                    .and_then(|s| s.parse::<u16>().ok())
-                    == Some(2026)
-            }))
+#[derive(Clone, Copy)]
+pub(super) enum Boundary {
+    Frame,
+    Edit,
+}
+
+impl Boundary {
+    /// A partial escape can still clear the screen on the next read.
+    /// A shortcut also needs a check before an in-place edit. Advancing
+    /// to a blank line while drawing a menu does not replace the menu.
+    pub(super) fn reached(self, screen: &VtScreen, bytes: &[u8]) -> bool {
+        let editing = matches!(self, Self::Edit);
+        match bytes {
+            [0x1b, ..] => {}
+            [b'\r', b'\n', ..] => return false,
+            [8 | 9 | 13, ..] => return editing,
+            [10..=12, ..] => {
+                return editing
+                    && screen
+                        .grid()
+                        .get(screen.cursor().0 + 1)
+                        .is_none_or(|row| row.iter().any(|c| !c.is_whitespace()));
+            }
+            _ => return false,
+        }
+        let Some(csi) = bytes.strip_prefix(b"\x1b[") else {
+            return bytes.len() == 1 || bytes.starts_with(b"\x1bc");
+        };
+        let Some(end) = csi.iter().take(64).position(|b| (0x40..=0x7e).contains(b)) else {
+            return true;
+        };
+        csi[end] == b'J'
+            || (editing && matches!(csi[end], b'A'..=b'H' | b'K' | b'd' | b'f'))
+            || (csi[end] == b'h'
+                && csi.starts_with(b"?")
+                && csi[1..end].split(|&b| b == b';').any(|value| {
+                    std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        == Some(2026)
+                }))
+    }
 }
 
 #[derive(PartialEq, Eq)]

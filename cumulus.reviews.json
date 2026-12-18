@@ -602,8 +602,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On ba1ce493 with the revised shortcut guard, tested Antigravity failure parsing, chunked terminal input, and 26 Antigravity PTY cases. Clock and date notices switched. A quote, log alone, open paste, and draft did not. Signed 0.7.67 missed an immediate Codex refusal after a shortcut. In 62 and 147 columns, the revision delivered one continuation to Claude in 14 cases and held all 30 controls, including overwritten drafts and pickers, clipped text, and unfinished redraws.",
-    "fingerprint": "98232c4e9eb5b181eccae21e3376548b9aa8aeb18d11c76d81eefe6b8ca12d43"
+    "evidence": "On ba1ce493 with the shortcut guard, tested Antigravity failure parsing, chunked terminal input, and 26 Antigravity PTY cases. Clock and date notices switched. A quote, log alone, open paste, and draft did not. Signed 0.7.67 missed an immediate Codex refusal after a shortcut. At 62 and 147 columns, the revision delivered one continuation to Claude in 16 cases and held all 44 controls, including drafts overwritten in place, clipped text, pickers, and unfinished redraws.",
+    "fingerprint": "ad71547b0f307df8ac62c65be7ee768ee501abd4816df097077896b5a414b16f"
   },
   "routing.threshold": {
     "assessment": "supported",

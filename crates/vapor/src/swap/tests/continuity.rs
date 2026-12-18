@@ -330,6 +330,23 @@ fn a_refusal_can_replace_work_before_the_approval_reread() {
     assert!(check(work, CODEX_USAGE_LIMIT, b"next draft"));
     assert!(check(work, &draft, b""));
     assert!(check(&draft, CODEX_USAGE_LIMIT, b""));
+    for repaint in [
+        "\x1b[3;1H\x1b[2K› Ask Codex to do anything",
+        "\x1b[3;3HAsk Codex to do anything",
+        "\x1b[3;3fAsk Codex to do anything",
+        "\x1b[3d\x1b[3GAsk Codex to do anything",
+    ] {
+        assert!(check(&draft, repaint, b""));
+        assert!(check("", &format!("{draft}{repaint}"), b""), "{repaint:?}");
+    }
+    let row = draft.split_once("\r\n\r\n  GPT").unwrap().0;
+    for repaint in [
+        "\x08Ask Codex to do anything",
+        "\r› Ask Codex to do anything",
+    ] {
+        let combined = format!("{row}{repaint}\r\n\r\n{footer}");
+        assert!(check("", &combined, b""), "{repaint:?}");
+    }
     let busy = work.replace("Ask Codex to do anything", "y");
     assert!(check(&busy, CODEX_USAGE_LIMIT, b""));
     let hidden = format!("\x1b[?2026h{busy}");
