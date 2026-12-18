@@ -305,8 +305,7 @@ pub(crate) async fn probe_observations(
                                     login = Login::confirmed(
                                         stamp,
                                         a["email"].as_str(),
-                                        seat.plan.as_deref(),
-                                        Some(seat),
+                                        seat,
                                         now_secs,
                                     );
                                 }
@@ -343,15 +342,6 @@ pub(crate) async fn probe_observations(
                             } else {
                                 None
                             };
-                            if r.verified_chatgpt {
-                                login = Login::confirmed(
-                                    stamp,
-                                    r.email.as_deref(),
-                                    r.plan.as_deref(),
-                                    identity.as_ref(),
-                                    now_secs,
-                                );
-                            }
                             if r.verified_chatgpt
                                 && r.ordinary_usage_allowed
                                 && !r.rate_limit_reached

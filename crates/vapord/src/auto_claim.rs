@@ -116,8 +116,31 @@ while IFS= read -r line; do
     id=${line#'{"id":'}
     id=${id%%,*}
     case "$line" in
+    *'"method":"account/rateLimits/read"'*)
+        if [ -f "$root/display" ]; then
+            setting display normal
+            [ "$value" = notify ] && echo '{"method":"account/updated","params":{}}'
+            payer='"accountId":"seat",'
+            [ "$value" = missing ] && payer=''
+            printf '{"id":%s,"result":{%s"rateLimits":{"planType":"pro","primary":{"usedPercent":10,"windowDurationMins":10080,"resetsAt":%s}}}}\n' "$id" "$payer" "$((now + 86400))"
+            continue
+        fi
+        ;;
+    esac
+    case "$line" in
     *'"method":"initialize"'*) reply='"result":{}' ;;
     *'"method":"account/read"'*)
+        if [ -f "$root/display" ]; then
+            email=active
+            workspace=home
+            setting display normal
+            case "$value $*" in
+                store*cli_auth_credentials_store*) email=old ;;
+                workspace*) [ "$CODEX_HOME" = "$root/other" ] && workspace=other ;;
+            esac
+            printf '{"id":%s,"result":{"account":{"type":"chatgpt","accountId":"seat","email":"%s@example.test","planType":"pro","workspaceName":"%s"}}}\n' "$id" "$email" "$workspace"
+            continue
+        fi
         reply='"result":{"account":{"type":"chatgpt","email":"seat@example.test","planType":"pro"}}' ;;
     *'"method":"account/rateLimits/read"'*)
         if [ -f "$root/restored" ]; then used=0; else setting used 100; used=$value; fi
@@ -203,6 +226,45 @@ done
                 .probe_local_usage_with_home_and_bins(&self.home, "missing", "missing", bin)
                 .await
                 .unwrap();
+        }
+    }
+
+    // spec[verify harness.identity.not-fungible]
+    #[tokio::test]
+    #[ignore = "after the timed run: starts mock Codex profiles (scripts/long-tests.sh)"]
+    async fn login_display_uses_the_effective_store_and_onboarding_comparison() {
+        let mut cases = Vec::new();
+        for mode in ["normal", "missing", "notify", "workspace", "store"] {
+            let fixture = Fixture::new();
+            fixture.set("display", mode);
+            let state = fixture.state().await;
+            let profile = fixture.home.join("other");
+            fs::create_dir_all(&profile).unwrap();
+            fs::write(profile.join("auth.json"), "{}").unwrap();
+            let mut other = fixture.account();
+            other.config_dir = Some(profile.to_string_lossy().into_owned());
+            other.id = AccountId("codex:other".into());
+            other.label = "Other".into();
+            state.upsert_account(other).await.unwrap();
+            fixture.probe(&state).await;
+            let rows = state.local_snapshot().await.accounts;
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                cases.push((
+                    mode,
+                    row.login_email().map(str::to_owned),
+                    row.same_login_as().count(),
+                ));
+            }
+            assert_eq!(fixture.consumed(), 0);
+        }
+        for (mode, email, peers) in &cases {
+            assert_eq!(email.as_deref(), Some("active@example.test"), "{cases:?}");
+            assert_eq!(
+                *peers,
+                usize::from(matches!(*mode, "normal" | "store")),
+                "{cases:?}"
+            );
         }
     }
 

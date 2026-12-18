@@ -1070,6 +1070,9 @@ impl Shared {
             }
             return;
         }
+        if r.meeting_key(key, mods) {
+            return;
+        }
         if key == Key::F(2) || (key == Key::Esc && r.mic.active()) {
             r.record(std::time::Instant::now());
             return;
@@ -1193,7 +1196,7 @@ impl TuiState {
         if !reader.editing() {
             return None;
         }
-        if reader.busy || reader.mic.active() {
+        if reader.busy || reader.mic.active() || reader.mic.confirmation.is_some() {
             return Some(&[]);
         }
         Some(match &reader.editing {
@@ -1216,6 +1219,9 @@ impl TuiState {
                 Some(Edit::Confirm { token, .. } | Edit::Saving { token, .. }),
                 Control::ReadKey(Key::Enter),
             ) => Some(token),
+            (Some(Edit::Meeting { .. }), Control::ReadKey(Key::Enter)) => {
+                self.panel.reader.mic.confirmation.as_ref()
+            }
             (_, Control::ReadKey(Key::Enter)) => self.panel.reader.confirmation(),
             _ => None,
         };
@@ -1241,7 +1247,11 @@ impl TuiState {
             title.append(text);
         } else if self.panel_focused() && self.panel.forum.find.editing() {
             self.panel.forum.find.append(text);
-        } else if self.editing_reader() && !self.panel.reader.busy && !self.recording_note() {
+        } else if self.editing_reader()
+            && !self.panel.reader.busy
+            && !self.recording_note()
+            && self.panel.reader.mic.confirmation.is_none()
+        {
             self.panel.reader.append(text);
         }
     }

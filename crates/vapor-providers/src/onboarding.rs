@@ -152,24 +152,13 @@ fn include_enrolled_local_codex(
 
 fn probe_codex_logins(
     accounts: &[AccountRecord],
-    existing: &[AccountRecord],
     bin: &str,
-    host_id: Option<&HostId>,
-    hostname: &str,
     same_user: bool,
+    compare_profile: &dyn Fn(&str) -> bool,
 ) -> Vec<(
     Option<ProfileStamp>,
     Option<crate::codex_rpc::OnboardingLogin>,
 )> {
-    let multiple_codex = accounts
-        .iter()
-        .filter(|r| r.provider == ProviderKind::Codex)
-        .count()
-        > 1;
-    let retired_active = existing.iter().any(|row| {
-        crate::host_identity::local_enrollment(row, host_id, hostname) && retired_in_use(row)
-    });
-
     let mut stamps: Vec<Option<ProfileStamp>> = vec![None; accounts.len()];
     let mut unique_paths: Vec<(&Path, bool, Vec<usize>)> = Vec::new();
     let mut by_clean: BTreeMap<String, usize> = BTreeMap::new();
@@ -183,14 +172,7 @@ fn probe_codex_logins(
         let path = Path::new(raw_dir);
         stamps[idx] = ProfileStamp::read(path);
         if same_user {
-            // A former alias can be the last profile on disk. Its email alone
-            // cannot clear the block, even when there is no peer left to scan.
-            let compare = multiple_codex
-                || (existing.iter().any(|row| {
-                    row.provider == ProviderKind::Codex
-                        && row.config_dir.as_deref().map(clean_path) == Some(clean_path(raw_dir))
-                        && needs_verified_seat(&provider_readiness(row))
-                }) && !retired_active);
+            let compare = compare_profile(raw_dir);
             let cleaned = clean_path(raw_dir).to_owned();
             if let Some(&slot) = by_clean.get(&cleaned) {
                 unique_paths[slot].1 |= compare;
@@ -253,6 +235,21 @@ fn probe_codex_logins(
     stamps.into_iter().zip(logins).collect()
 }
 
+/// Refresh local displays in the same bounded batch as onboarding. Use
+/// the effective credential store. The billing probe pins a different one.
+pub fn codex_displays(
+    rows: &[AccountRecord],
+    bin: &str,
+    now: u64,
+    compare: bool,
+) -> Vec<NativeCodexDisplay> {
+    let results = probe_codex_logins(rows, bin, true, &|_| compare);
+    rows.iter()
+        .zip(results)
+        .filter_map(|(row, (stamp, login))| NativeCodexDisplay::capture(row, stamp?, &login?, now))
+        .collect()
+}
+
 /// Read the declared local profile sources. Other machines' directories and
 /// credential stores are never scanned. Import callers own the ledger mutation.
 pub fn discover_local_inventory(
@@ -291,8 +288,25 @@ fn discover_local_inventory_for_host(
         .cloned()
         .collect();
     let same_user = std::env::var_os("HOME").is_some_and(|value| Path::new(&value) == home);
-    let mut codex_results =
-        probe_codex_logins(&accounts, existing, &bin, host_id, &hostname, same_user);
+    let multiple_codex = accounts
+        .iter()
+        .filter(|r| r.provider == ProviderKind::Codex)
+        .count()
+        > 1;
+    let retired_active = existing.iter().any(|row| {
+        crate::host_identity::local_enrollment(row, host_id, &hostname) && retired_in_use(row)
+    });
+
+    let mut codex_results = probe_codex_logins(&accounts, &bin, same_user, &|raw_dir| {
+        // A former alias can be the last profile on disk. Its email alone
+        // cannot clear the block, even when there is no peer left to scan.
+        multiple_codex
+            || (existing.iter().any(|row| {
+                row.provider == ProviderKind::Codex
+                    && row.config_dir.as_deref().map(clean_path) == Some(clean_path(raw_dir))
+                    && needs_verified_seat(&provider_readiness(row))
+            }) && !retired_active)
+    });
     // Slow Codex profiles cannot spend Claude's sign-in budget.
     let claude_deadline = Instant::now() + Duration::from_secs(6);
     let root = home.join(".config/vapor/profiles");
@@ -317,19 +331,13 @@ fn discover_local_inventory_for_host(
             // report the candidate without attributing the current user's login to it.
             let (stamp, login) = std::mem::take(&mut codex_results[idx]);
             if let Some(login) = login {
-                key = login.identity;
+                key = login.identity.clone();
                 login_hint = Some(login.email.to_lowercase());
-                if !managed_by_vapor
-                    && let Some(stamp) = stamp
+                if let Some(stamp) = stamp
                     && let Ok(time) =
                         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    && let Some(display) = NativeCodexDisplay::capture(
-                        &record,
-                        stamp,
-                        login.email,
-                        login.plan,
-                        time.as_secs(),
-                    )
+                    && let Some(display) =
+                        NativeCodexDisplay::capture(&record, stamp, &login, time.as_secs())
                 {
                     out.native_displays.push(display);
                 }

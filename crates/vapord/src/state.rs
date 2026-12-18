@@ -4530,16 +4530,9 @@ impl DaemonState {
         {
             cached.present(&mut snapshot.accounts[idx]);
         }
-        {
-            let displays = self.inner.runtime.native_codex_displays.read().await;
-            for row in &mut snapshot.accounts {
-                for display in displays.iter() {
-                    display.present(row, snapshot.generated_at_secs);
-                }
-            }
-        }
         crate::signins::present(
             &*self.inner.runtime.local_logins.read().await,
+            &self.inner.runtime.native_codex_displays.read().await,
             &mut snapshot.accounts,
             &revisions,
             self.host_id(),
@@ -5003,7 +4996,6 @@ impl DaemonState {
         home: &Path,
         now: u64,
     ) {
-        use vapor_providers::native_codex_display::NativeCodexDisplay;
         // Native helpers consult the OS user's keychain, so another home is not inspected.
         if !cfg!(test) && std::env::var_os("HOME").is_none_or(|own| Path::new(&own) != home) {
             return;
@@ -5012,30 +5004,35 @@ impl DaemonState {
         let Ok(_import) = self.inner.runtime.account_import_lock.try_lock() else {
             return;
         };
-        for row in rows {
-            let current = self
-                .inner
-                .runtime
-                .native_codex_displays
-                .read()
-                .await
-                .iter()
-                .any(|display| display.fresh_for_probe(row, now));
-            if current {
-                continue;
-            }
-            let (row, home, bin) = (row.clone(), home.to_owned(), bin.to_owned());
-            let observed =
-                crate::blocking::run(move || NativeCodexDisplay::observe(&row, &home, &bin, now))
-                    .await
-                    .ok()
-                    .flatten();
-            if let Some(display) = observed {
-                let mut displays = self.inner.runtime.native_codex_displays.write().await;
-                displays.retain(|old| old.id() != display.id());
-                displays.push(display);
-            }
+        let displays = &self.inner.runtime.native_codex_displays;
+        let mut profiles: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row.provider == ProviderKind::Codex
+                    && row.readiness != AccountReadiness::SignedOut
+                    && row.config_dir.as_deref().is_some_and(|dir| {
+                        let path = Path::new(dir);
+                        path.is_absolute() && path.join("auth.json").is_file()
+                    })
+            })
+            .cloned()
+            .collect();
+        let compare = profiles.len() > 1;
+        {
+            let mut cached = displays.write().await;
+            cached.retain(|d| profiles.iter().any(|row| d.fresh_for_probe(row, now)));
+            profiles.retain(|row| !cached.iter().any(|d| d.id() == &row.id));
         }
+        if profiles.is_empty() {
+            return;
+        }
+        let bin = bin.to_owned();
+        let batch = crate::blocking::run(move || {
+            vapor_providers::onboarding::codex_displays(&profiles, &bin, now, compare)
+        })
+        .await
+        .unwrap_or_default();
+        displays.write().await.extend(batch);
     }
 
     /// Probes local usage for all enrolled accounts, upserts updated usage into the ledger,

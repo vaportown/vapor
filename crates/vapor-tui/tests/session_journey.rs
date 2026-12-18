@@ -16,6 +16,8 @@ mod generated_summary;
 mod kept_mission;
 #[path = "documents/keyboard.rs"]
 mod keyboard;
+#[path = "documents/meeting_transcript.rs"]
+mod meeting_transcript;
 #[path = "documents/mission_edit.rs"]
 mod mission_edit;
 #[path = "documents/mission_overview.rs"]
@@ -6382,10 +6384,15 @@ fn writing_a_personal_note_never_converts_a_transcript_or_a_draft() {
     }
     state.handle_key(KeyCode::Enter);
     state.handle_key(KeyCode::F(2));
+    state.handle_key(KeyCode::F(3));
+    assert!(state.note_capture(now).is_none());
     state.paste_reading("https://example.org/book");
     let draft = checkpoint(&state, 54, "personal-note-draft.svg");
     assert!(
-        draft.contains("Personal note") && draft.contains("Only you") && !draft.contains("F2"),
+        draft.contains("Personal note")
+            && draft.contains("Only you")
+            && !draft.contains("F2")
+            && !draft.contains("F3"),
         "{draft}"
     );
     assert!(state.panel_request(now, true).is_none());

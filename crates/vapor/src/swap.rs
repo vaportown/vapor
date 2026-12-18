@@ -398,7 +398,7 @@ impl InputProgress {
             from_person = !is_terminal_report(chunk);
             if from_person {
                 self.selections_read.fetch_add(1, Ordering::SeqCst);
-            } else if limit_input::handoff_replies_only(chunk) {
+            } else if vapor_vt::handoff_replies_only(chunk) {
                 self.handoff_replies.fetch_add(1, Ordering::SeqCst);
             }
         }

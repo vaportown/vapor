@@ -631,13 +631,28 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
     }
     let header = table_header(fields.iter().map(|(name, _)| *name));
     let widths = fields.iter().map(|(_, width)| *width);
+    let mut names = std::collections::BTreeSet::new();
+    let mut repeated = std::collections::BTreeSet::new();
+    for email in ranked.iter().filter_map(|row| row.login_email()) {
+        if !names.insert(email) {
+            repeated.insert(email);
+        }
+    }
     let rows = ranked.iter().map(|acc| {
         let mut row = Vec::with_capacity(fields.len());
         row.push(provider_cell(acc.provider, named));
-        row.push(
-            Cell::from(crate::forum_panel::clean(acc.display_name(), false))
-                .style(Style::new().fg(TEXT_PRIMARY)),
-        );
+        let name = acc.display_name();
+        let display = if repeated.contains(name) {
+            let id = acc
+                .id
+                .0
+                .split_once(':')
+                .map_or(acc.id.0.as_str(), |(_, id)| id);
+            crate::forum_panel::clean(&format!("{id} · {name}"), false)
+        } else {
+            crate::forum_panel::clean(name, false)
+        };
+        row.push(Cell::from(display).style(Style::new().fg(TEXT_PRIMARY)));
         row.push(readiness_badge_cell(&acc.readiness));
         if meters {
             for used in meter_values(acc, state.pool_now_secs()) {

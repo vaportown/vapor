@@ -588,7 +588,7 @@ fn forum_focus_routes_paste_repeated_keys_and_wheel_to_the_displayed_page() {
             .collect::<String>()
     };
     let mut recorder =
-        crate::dictation::VoiceDriver::new(Box::new(|| panic!("unexpected recorder")));
+        crate::dictation::VoiceDriver::new(Box::new(|_| panic!("unexpected recorder")));
     let mut send = |state: &mut TuiState, event| {
         assert!(crate::handle_event(state, &mut recorder, event, true).is_empty());
     };

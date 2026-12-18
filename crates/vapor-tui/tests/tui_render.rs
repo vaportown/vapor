@@ -157,6 +157,32 @@ fn pool_shows_the_verified_login_and_keeps_the_enrollment_selected() {
 }
 
 #[test]
+fn pool_distinguishes_two_harnesses_with_the_same_email() {
+    for width in [54, 130] {
+        let mut snap = sample_snapshot();
+        for (row, id) in snap.accounts.iter_mut().zip(["work", "home"]) {
+            row.id = AccountId(format!("claude:{id}"));
+            row.label = id.to_owned();
+            row.provider = ProviderKind::Claude;
+            row.facets.insert(
+                vapor_proto::NATIVE_LOGIN.into(),
+                serde_json::json!({"email":"ab@example.test","observed_at_secs":NOW}),
+            );
+        }
+        let state = TuiState::new(snap, GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal.draw(|frame| draw_frame(frame, &state)).unwrap();
+        let text = buffer_to_string(&terminal);
+        for id in ["work", "home"] {
+            assert!(
+                text.lines().any(|l| l.contains(id) && l.contains("ab@")),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn headless_render_with_accounts_and_sessions() {
     let backend = TestBackend::new(130, 30);
     let mut terminal = Terminal::new(backend).expect("create test terminal");

@@ -9,7 +9,7 @@ use super::{
     classify, health, is_admitted_state, osc_status_for_screen, shows_draft, to_vt_provider,
     typed_input,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ const PROMPT_SENT_STEPS: u32 = 14;
 const PROMPT_ENTER_ATTEMPTS: u32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PromptWait {
+pub(super) enum PromptWait {
     Ready,
     Incomplete,
     Changed,
@@ -63,6 +63,24 @@ impl LivePty {
         // draw the welcome screen in between two complete editor frames. Wait through
         // an unknown frame within the same deadline, without typing into it.
         let settle_from = Instant::now();
+        // Only a handoff into Codex can discount the welcome animation.
+        // Observe intermediate frames in a single read too. All other edits
+        // retain the normal quiet period, including a change of input mode.
+        let previous = RefCell::new(None);
+        let last_edit = |pty: &Self| {
+            if pty.provider != ProviderKind::Codex || !pty.screen.frame_complete() {
+                return pty.last_change;
+            }
+            let mut seen = previous.borrow_mut();
+            let frame = pty.handoff_frame();
+            if let Some((old, since)) = &*seen
+                && *old == frame
+            {
+                return pty.last_change.min(*since);
+            }
+            *seen = Some((frame, Instant::now()));
+            pty.last_change
+        };
         let ready = |pty: &LivePty| {
             if pty.delivery_refusal(false, false).is_some() {
                 return true;
@@ -74,14 +92,16 @@ impl LivePty {
                 return false;
             }
             let state = classify(provider, &pty.screen);
+            let edit = last_edit(pty);
             let now = Instant::now();
             now.duration_since(settle_from) >= step * PROMPT_SETTLE_STEPS
-                && now.duration_since(pty.last_change) >= step * PROMPT_SETTLE_STEPS
+                && now.duration_since(edit) >= step * PROMPT_SETTLE_STEPS
                 && (is_admitted_state(state) || person_typed())
         };
         let draw_window = step * PROMPT_DRAWN_STEPS;
         let progress = self.progress_seq;
         let before_key = |pty: &Self, typed| {
+            last_edit(pty);
             pty.progress_seq == progress && pty.delivery_refusal(typed, false).is_none()
         };
         let before_paste = |pty: &Self| before_key(pty, false);
@@ -163,7 +183,7 @@ impl LivePty {
         };
         let drawing = |pty: &Self| {
             before_key(pty, true)
-                && (pty.provider != ProviderKind::Codex
+                && (!matches!(pty.provider, ProviderKind::Codex | ProviderKind::Claude)
                     || !pty.screen.frame_complete()
                     || echo_current(pty, false)
                     // A partial echo can repaint through a bare prompt mark
@@ -185,8 +205,9 @@ impl LivePty {
                 if person_typed() || !drawing(pty) {
                     return true;
                 }
+                let edit = last_edit(pty);
                 let now = Instant::now();
-                let quiet = now.duration_since(pty.last_change) >= step;
+                let quiet = now.duration_since(edit) >= step;
                 if !quiet
                     || !pty.output_current()
                     || !pty.screen.frame_complete()
@@ -198,10 +219,11 @@ impl LivePty {
                 if unchanged(pty) {
                     return now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
                 }
-                // Codex can paint its logo and an empty editor after taking
-                // the paste. Neither is an echo. Wait for the draft within this
-                // deadline, without pasting twice or submitting a blank editor.
-                pty.provider != ProviderKind::Codex || echo_current(pty, true)
+                // Both clients can redraw their welcome banner after taking
+                // the paste. Wait for the draft within the same deadline,
+                // without pasting twice or submitting a blank editor.
+                !matches!(pty.provider, ProviderKind::Codex | ProviderKind::Claude)
+                    || echo_current(pty, true)
             },
             drawing,
         )?;
@@ -244,7 +266,9 @@ impl LivePty {
                 return Ok(PromptDelivery::EditorChanged { typed: true });
             }
             if !self.write_handoff_part(b"\r", host_out, answer_query, step * 3, |pty| {
-                (attempt == 1 || pty.may_retry_first_echo()) && !person_typed()
+                (attempt == 1 || pty.may_retry_first_echo())
+                    && (!unchanged_editor || unchanged(pty))
+                    && !person_typed()
             })? {
                 if person_typed() {
                     return Ok(PromptDelivery::PersonTook { typed: true });
@@ -344,7 +368,7 @@ impl LivePty {
 
     /// A veto inside a read is distinct from a timeout. Only a timeout
     /// may extend the settling window before the first paste.
-    fn pump_while<W: Write>(
+    pub(super) fn pump_while<W: Write>(
         &mut self,
         host_out: &mut W,
         answer_query: bool,

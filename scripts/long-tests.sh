@@ -22,6 +22,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # this list is exactly the ignored unit tests (but one needing a Rex install).
 VAPORD_LONG_RUN=(
   approvals::tests::a_trail_without_record_approvals_is_detected
+  auto_claim::tests::login_display_uses_the_effective_store_and_onboarding_comparison
   auto_claim::tests::managed_login_is_local_and_follows_the_profile_that_was_probed
   auto_claim::tests::probe_claims_once_for_an_exhausted_native_account
   auto_claim::tests::probe_keeps_the_credit_when_a_condition_is_missing
