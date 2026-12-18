@@ -1749,9 +1749,23 @@ pub const INBOX_REFUSED: &str = "refused";
 pub const INBOX_STALE: &str = "stale";
 /// Outcome of a message longer than the inline typing limit; nothing of it was typed.
 pub const INBOX_TOO_LONG: &str = InboxSettle::TOO_LONG;
-/// Outcome of a message whose Enter went in, after which the screen showed neither a
-/// turn, nor the message, nor an empty prompt the person had left alone.
+/// The wrapper wrote to the client but could not confirm delivery.
 pub const INBOX_UNCONFIRMED: &str = "unconfirmed";
+
+// Mission effect addresses survive a daemon upgrade. Older daemons send these
+// same IDs without any separate field for the delivery policy.
+fn mission_prompt(id: &str) -> bool {
+    id.starts_with("mission/") && id.contains("#fx=")
+}
+
+/// Only an untyped Mission prompt is safe to refuse when the session ends.
+pub(crate) fn untyped_on_exit(id: &str) -> &'static str {
+    if mission_prompt(id) {
+        INBOX_REFUSED
+    } else {
+        INBOX_SESSION_ENDED
+    }
+}
 
 /// What [`Inbox::tick`] wants done.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2035,7 +2049,12 @@ impl Inbox {
         self.unconfirmed = None;
         self.idle_since = None;
         if let Some(typing) = self.typing.take() {
-            self.settle(typing.message.id, INBOX_SESSION_ENDED);
+            let outcome = if mission_prompt(&typing.message.id) {
+                INBOX_UNCONFIRMED
+            } else {
+                INBOX_SESSION_ENDED
+            };
+            self.settle(typing.message.id, outcome);
         }
     }
 
@@ -2059,7 +2078,8 @@ impl Inbox {
     pub fn session_ended(&mut self) -> Vec<(String, &'static str)> {
         self.client_replaced();
         while let Some(message) = self.waiting.pop_front() {
-            self.settle(message.id, INBOX_SESSION_ENDED);
+            let outcome = untyped_on_exit(&message.id);
+            self.settle(message.id, outcome);
         }
         self.settled.drain(..).collect()
     }
@@ -2143,7 +2163,13 @@ impl Inbox {
                 }
                 InboxStep::Started { until } if now < until => return InboxAction::Nothing,
                 InboxStep::Started { .. } => {
-                    if draft_shown(&typing.message.text) {
+                    // spec[impl journal.unknown-no-repeat]
+                    // A stale frame can show the draft after the client accepted
+                    // Enter. A Mission prompt has no receiver-side deduplication.
+                    let draft = draft_shown(&typing.message.text);
+                    if draft && mission_prompt(&typing.message.id) {
+                        INBOX_UNCONFIRMED
+                    } else if draft {
                         // Enter was taken as part of a paste, or not at all: the
                         // message sits in the composer and the session waits on nobody.
                         if may_enter
@@ -4905,6 +4931,68 @@ mod tests {
             ),
             enter()
         );
+    }
+
+    #[test]
+    fn only_an_untyped_mission_prompt_can_be_refused_on_exit() {
+        let mut inbox = Inbox::new(Pace::default());
+        inbox.offer(message("mission/one#fx=1:1.0", "Check lint failed."));
+        inbox.offer(message("mission/one#fx=1:2.0", "Check docs."));
+        let start = Instant::now();
+        assert_eq!(
+            blind(&mut inbox, quiet(start, Duration::ZERO)),
+            InboxAction::Nothing
+        );
+        assert_eq!(
+            blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+            InboxAction::Type(INBOX_TYPED.as_bytes().to_vec())
+        );
+        assert_eq!(
+            inbox.session_ended(),
+            [
+                ("mission/one#fx=1:1.0".into(), INBOX_UNCONFIRMED),
+                ("mission/one#fx=1:2.0".into(), INBOX_REFUSED)
+            ]
+        );
+    }
+
+    // spec[verify journal.unknown-no-repeat]
+    #[test]
+    fn a_mission_prompt_gets_one_enter_even_if_the_receiver_has_not_redrawn() {
+        const PROMPT: &str = "mission/child#fx=1:1.0";
+        for replace in [false, true] {
+            let start = Instant::now();
+            let mut inbox = Inbox::new(Pace::default());
+            let offer = || message(PROMPT, "Check lint failed.");
+            inbox.offer(offer());
+            assert_eq!(
+                blind(&mut inbox, quiet(start, Duration::ZERO)),
+                InboxAction::Nothing
+            );
+            assert_eq!(
+                blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                InboxAction::Type(INBOX_TYPED.as_bytes().to_vec())
+            );
+            let entered = IDLE_SETTLE + ENTER_DELAY;
+            let send = || drafted(start, entered);
+            assert_eq!(step(&mut inbox, send(), true), enter());
+            // The writer refused this Enter before sending any bytes.
+            inbox.withheld();
+            assert_eq!(step(&mut inbox, send(), true), enter());
+
+            // The terminal received Enter. Its last frame still shows the draft.
+            if replace {
+                inbox.client_replaced();
+            }
+            let last = entered + ANSWER_GRACE;
+            assert_eq!(
+                step(&mut inbox, drafted(start, last), true),
+                settled(PROMPT, INBOX_UNCONFIRMED),
+                "client replaced: {replace}"
+            );
+            inbox.offer(offer());
+            assert_eq!(inbox.session_ended(), [(PROMPT.into(), INBOX_UNCONFIRMED)]);
+        }
     }
 
     #[test]

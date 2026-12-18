@@ -365,9 +365,9 @@ fn a_prompt_is_started_with_its_inbox_row_and_recovery_fences_only_untaken_reque
             .unwrap()
     );
     for (step, outcome, state, reason) in [
-        (3, "left_in_editor", "failed", "left_in_editor"),
+        (3, "too_long", "failed", "refused"),
         (4, "refused", "failed", "refused"),
-        (5, "session_ended", "failed", "ended"),
+        (5, "empty", "failed", "refused"),
         (6, "unconfirmed", "unknown", "unclear"),
     ] {
         add(step);
