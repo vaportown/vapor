@@ -536,8 +536,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "In CI run 50323360083 the GNU x86-64 runtime and plugin host totaled 29,887,528 bytes in standard mode and 29,887,656 in official mode. The budget sync raised only their combined ceiling to 28.75 MiB. I checked all four release rows and the separate 6.25 MiB Trail limit against the guide and traced both archive calls through runtime-sizes.py. In both modes on every target the check accepted hard-linked command names at the exact caps and rejected one extra byte separately for the runtime, combined size and Trail. Four workspace comparisons matched odd and even link savings. All 12 sync tests passed.",
-    "fingerprint": "c255dcc897303615a5c09a11d6253f1a7b76a5034417fea644e3bbcf1e2371f1"
+    "evidence": "CI run 50364860212 measured 23,347,496 GNU and 24,671,296 musl runtime bytes on x86-64. The sync helper raised only those runtime caps to 22.5 and 23.75 MiB. Both release_limits tests passed. Both archive modes call runtime-sizes.py. Hard-linked command fixtures with a separate plugin host passed at all four targets’ caps and failed one byte over each runtime, combined, and Trail limit.",
+    "fingerprint": "6e89f34cee555109d54ecd62fb550a2c9bff976d3a47f648809840b15293deeb"
   },
   "release.shares": {
     "assessment": "supported",
