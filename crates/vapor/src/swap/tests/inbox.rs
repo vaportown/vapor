@@ -1,0 +1,527 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Inbox delivery during a turn and across conversation resets.
+
+use super::*;
+
+// spec[verify session.commands.durable+2]
+#[tokio::test(start_paused = true)]
+async fn an_inbox_hint_during_a_draft_survives_until_the_next_free_editor() {
+    use SessionDeliveryState::{ActivelyWorking, HumanActive, IdlePrompt};
+    let watch = InboxWatch::default();
+    // Redraws alone cannot turn the working indicator into a polling loop.
+    assert!(!watch.retry_on_open(HumanActive, ActivelyWorking));
+    watch.host_hint();
+    tokio::time::timeout(Duration::from_secs(1), watch.wake.notified())
+        .await
+        .unwrap();
+    assert!(!watch.retry_on_open(HumanActive, HumanActive));
+    assert!(watch.retry_on_open(HumanActive, ActivelyWorking));
+    assert!(!watch.retry_on_open(ActivelyWorking, ActivelyWorking));
+    // A redraw can hide the free editor before the coalesced poll runs.
+    assert!(watch.retry_on_open(HumanActive, IdlePrompt));
+    let client = crate::client::VaporClient::standalone(LocalPoolStore::in_memory());
+    assert!(
+        watch
+            .claim_notice(&client, "recipient", 0, ActivelyWorking, true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!watch.retry_on_open(HumanActive, ActivelyWorking));
+}
+
+// spec[verify session.commands.durable+2]
+#[test]
+fn a_wrapped_codex_side_question_requires_the_whole_draft() {
+    let expected = "/btw Vapor: Which checks passed on the current branch before the next release?";
+    let screen = |draft: &str| {
+        let mut vt = VtScreen::new(30, 67, 0);
+        let (first, second) = draft.split_at(63);
+        vt.feed(format!(
+            "• Working (2m 31s • esc to interrupt) · 2 background terminals\r\n\
+             ──────────────────────────\r\n› {first}\r\n  {second}\r\n\
+             ──────────────────────────\r\n  GPT-6.3-Astra persistent · ~ · Review the build · Main\r\n  [default]\r\n  ← for agents       ∞ Persistent (2m 31s)"
+        ).as_bytes());
+        vt
+    };
+    for (text, complete) in [
+        (expected, true),
+        (expected.trim_end_matches('?'), false),
+        (expected.replace("current", "another").as_str(), false),
+    ] {
+        assert_eq!(
+            vapor_vt::prompt_echo_while_working(
+                vapor_vt::ProviderKind::Codex,
+                &screen(text),
+                expected
+            ) == Some(vapor_vt::PromptEcho::Complete),
+            complete,
+        );
+    }
+}
+
+#[test]
+fn actively_working_at_empty_composer_polls_and_types_btw_side_chat() {
+    let start = Instant::now();
+    let pace = Pace::default();
+    let mut inbox = Inbox::new(pace);
+    let mut btw = InboxMessage::simple("msg/btw-live", "Status on PR #295?");
+    btw.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+    inbox.offer(btw);
+
+    // Simulate swap.rs when tracker.is_working() == true (so tracker.is_idle() == false),
+    // which makes base `seen.at_empty_prompt` and `seen.clear_to_submit` false, while the
+    // composer itself is physically empty and no dialog is open.
+    let make_working = |after: Duration| {
+        let base_seen = Observed {
+            now: start + after,
+            now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
+            at_empty_prompt: false,
+            working: true,
+            last_typed_ms: None,
+            clear_to_submit: false,
+        };
+        compute_inbox_readiness(base_seen, false, true, true, true, false, true, false, true)
+    };
+
+    let (seen0, state0, poll0) = make_working(Duration::ZERO);
+    assert_eq!(state0, SessionDeliveryState::ActivelyWorking);
+    assert!(poll0, "wrapper must poll /inbox for /btw while working");
+    assert_eq!(
+        inbox.tick(seen0, &TermModes::default(), &mut |_| false),
+        InboxAction::Type(b"/btw Vapor: Status on PR #295?".to_vec())
+    );
+
+    // When an approval dialog is open (no_dialogs_or_block = false), readiness drops to
+    // HumanActive and polling stops.
+    let base_blocked = Observed {
+        now: start + Duration::from_secs(5),
+        now_ms: 15_000,
+        at_empty_prompt: false,
+        working: true,
+        last_typed_ms: None,
+        clear_to_submit: false,
+    };
+    let (_, blocked_state, blocked_poll) = compute_inbox_readiness(
+        base_blocked,
+        false,
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        true,
+    );
+    assert_eq!(blocked_state, SessionDeliveryState::HumanActive);
+    assert!(!blocked_poll);
+}
+
+#[test]
+fn antigravity_working_screen_delivers_and_submits_btw_with_real_vt_readback() {
+    check_working_side_question(80, "Quick status check on #478?");
+    let limit =
+        vapor_core::messaging::max_inbox_text_chars(vapor_proto::MessageDeliveryMode::BtwSideChat);
+    let body = format!(
+        "{}?",
+        &"Which checks passed on this build ".repeat(16)[..limit - 1]
+    );
+    for cols in [40, 64, 120] {
+        check_working_side_question(cols, &body);
+    }
+}
+
+fn check_working_side_question(cols: usize, body: &str) {
+    let start = Instant::now();
+    let pace = Pace::default();
+    let mut inbox = Inbox::new(pace);
+    let mut btw = InboxMessage::simple("msg/btw-agy", body);
+    btw.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+    inbox.offer(btw);
+
+    let rule = "─".repeat(cols - 1);
+    let working_footer = "esc to cancel · auto · Gemini 4";
+    let screen_for = |text: &str| {
+        let wrapped = text
+            .as_bytes()
+            .chunks(cols - 4)
+            .map(|part| std::str::from_utf8(part).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n  ");
+        let composer = format!("> {wrapped}");
+        let mut rows = vec!["● Ran 2 commands", &rule, &composer, &rule];
+        rows.push(working_footer);
+        let mut screen = VtScreen::new(24, cols, 16);
+        screen.feed(rows.join("\r\n").as_bytes());
+        screen
+    };
+
+    // 1. Working with empty composer -> ActivelyWorking, types /btw.
+    let empty_screen = screen_for("");
+    assert!(vapor_vt::has_empty_working_composer(
+        vapor_vt::ProviderKind::Antigravity,
+        &empty_screen
+    ));
+    let make_seen = |after: Duration, empty_working: bool, holding: bool| {
+        let base = Observed {
+            now: start + after,
+            now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
+            at_empty_prompt: false,
+            working: true,
+            last_typed_ms: None,
+            clear_to_submit: false,
+        };
+        compute_inbox_readiness(
+            base,
+            false,
+            empty_working,
+            true,
+            true,
+            false,
+            true,
+            holding,
+            true,
+        )
+    };
+
+    let (seen0, _, _) = make_seen(Duration::ZERO, true, inbox.holding());
+    let expected = format!("/btw Vapor: {body}");
+    assert_eq!(
+        inbox.tick(seen0, &TermModes::default(), &mut |_| false),
+        InboxAction::Type(expected.as_bytes().to_vec())
+    );
+    assert!(inbox.typing_allows_working());
+
+    // 2. Client draws the /btw draft while still working -> prompt_echo_while_working
+    // confirms it and Inbox presses Enter (previously stuck in LEFT_IN_EDITOR).
+    let draft_screen = screen_for(&expected);
+    assert!(!vapor_vt::has_empty_working_composer(
+        vapor_vt::ProviderKind::Antigravity,
+        &draft_screen
+    ));
+    let (seen2, _, _) = make_seen(pace.enter_delay, false, inbox.holding());
+    let draft_shown = |screen: &VtScreen, text: &str| {
+        matches!(
+            vapor_vt::prompt_echo_while_working(vapor_vt::ProviderKind::Antigravity, screen, text,),
+            Some(vapor_vt::PromptEcho::Complete)
+        )
+    };
+    // Withhold Enter until even the last character has been drawn.
+    let partial = screen_for(expected.strip_suffix('?').unwrap());
+    assert_eq!(
+        inbox.tick(seen2, &TermModes::default(), &mut |s| draft_shown(
+            &partial, s
+        )),
+        InboxAction::Nothing
+    );
+    assert_eq!(
+        inbox.tick(seen2, &TermModes::default(), &mut |s| draft_shown(
+            &draft_screen,
+            s
+        )),
+        InboxAction::Type(b"\r".to_vec())
+    );
+
+    // 3. After Enter, client clears composer while still working -> settles SENT.
+    let (seen3, _, _) = make_seen(pace.enter_delay + pace.answer_grace, true, inbox.holding());
+    let mut cleared = |text: &str| {
+        matches!(
+            vapor_vt::prompt_echo_while_working(
+                vapor_vt::ProviderKind::Antigravity,
+                &empty_screen,
+                text,
+            ),
+            Some(vapor_vt::PromptEcho::Complete)
+        )
+    };
+    assert_eq!(
+        inbox.tick(seen3, &TermModes::default(), &mut cleared),
+        InboxAction::Settled {
+            id: "msg/btw-agy".to_string(),
+            outcome: vapor_proto::InboxSettle::SENT,
+        }
+    );
+
+    // MainTurn must never slip into a working composer even if seen.working lags false.
+    let mut main_inbox = Inbox::new(pace);
+    main_inbox.offer(InboxMessage::simple("msg/main-wait", "Wait for idle."));
+    let lagging_base = Observed {
+        now: start + pace.idle_settle,
+        now_ms: 20_000,
+        at_empty_prompt: false,
+        working: false,
+        last_typed_ms: None,
+        clear_to_submit: false,
+    };
+    let (lagging_seen, lagging_state, _) = compute_inbox_readiness(
+        lagging_base,
+        false,
+        true,
+        true,
+        true,
+        true,
+        false,
+        false,
+        true,
+    );
+    assert_eq!(lagging_state, SessionDeliveryState::ActivelyWorking);
+    assert!(lagging_seen.working);
+    assert_eq!(
+        main_inbox.tick(lagging_seen, &TermModes::default(), &mut |_| false),
+        InboxAction::Nothing
+    );
+}
+
+#[test]
+fn inbox_reset_clears_recipient_claim_and_retires_pre_reset_stamped_messages() {
+    let watch = Arc::new(InboxWatch::default());
+    {
+        let mut rec = watch.recipient.lock().unwrap();
+        rec.observe(42, ProviderKind::Codex, "codex:a", true);
+    }
+    let seen = watch.snapshot();
+    assert!(watch.accept_claim(&seen, "person/req-1"));
+
+    let (tx, rx) = mpsc::channel();
+    let settled = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&settled);
+    let link = InboxLink {
+        inbox_recipient: Some(Arc::clone(&watch)),
+        messages: InboxReceiver::Stamped(rx),
+        settle: Box::new(move |id, outcome| sink.lock().unwrap().push((id, outcome))),
+        idle: Arc::new(AtomicBool::new(true)),
+        readiness: None,
+        supports_btw: None,
+    };
+
+    // Queue three pre-reset messages stamped at epoch 0: person input, selection, and landing.
+    let epoch0 = watch.current_reset_epoch();
+    tx.send((epoch0, InboxMessage::simple("person/req-1", "hi")))
+        .unwrap();
+    tx.send((epoch0, InboxMessage::simple("selection/req-2", "choose")))
+        .unwrap();
+    tx.send((epoch0, InboxMessage::simple("landing/l-1/merged", "merged")))
+        .unwrap();
+
+    // Request reset AND complete the daemon DELETE before `receive` runs.
+    link.request_reset();
+    let epoch1 = watch.pending_reset().unwrap();
+    watch.complete_reset(epoch1, crate::client::InboxReset::Cleared);
+    assert_eq!(watch.pending_reset(), None);
+    // Recipient claim must be cleared and revision bumped so new person input is accepted.
+    let after = watch.snapshot();
+    assert_ne!(after.revision, seen.revision);
+    assert!(watch.accept_claim(&after, "person/req-new"));
+
+    // Drain pre-reset messages: person/selection settle as `refused` (Untyped), landing as `stale`.
+    let mut inbox = Inbox::new(Pace::default());
+    link.receive(&mut inbox);
+    assert!(!inbox.holding());
+    assert_eq!(
+        *settled.lock().unwrap(),
+        vec![
+            ("person/req-1".to_owned(), crate::autopilot::INBOX_REFUSED),
+            (
+                "selection/req-2".to_owned(),
+                crate::autopilot::INBOX_REFUSED
+            ),
+            (
+                "landing/l-1/merged".to_owned(),
+                crate::autopilot::INBOX_STALE
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_completed_read_before_enqueue_withholds_an_inbox_turn() {
+    let (pty, reader, written, _) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    reader.reads.fetch_add(1, Ordering::Release);
+    assert!(
+        !pty.send_turn(b"Check the guide\r", &router, router.input_generation())
+            .unwrap()
+    );
+    assert!(written.text().is_empty());
+}
+
+// spec[verify session.commands.durable+2]
+#[test]
+fn backspace_releases_only_an_erased_plain_draft() {
+    for erase in [0x7f, 0x08] {
+        let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
+        router.forward(b"x");
+        router.forward(&[erase]);
+        assert!(!router.has_draft());
+        router.forward(b"\r");
+        assert_eq!(router.enters(), 0);
+        for keys in [
+            b"ab".as_slice(),
+            b"x\x1b[D",
+            b"x\x1b[M\x20\x29\x28",
+            b"\x1b[200~x\x1b[201~",
+            "ñ".as_bytes(),
+            b"0123456789abcdefg",
+        ] {
+            router.forward(keys);
+            router.forward(&[erase]);
+            assert!(router.has_draft(), "{keys:?}");
+            router.forward(b"\x15");
+        }
+    }
+}
+
+// spec[verify session.commands.durable+2] spec[verify approval-request.reread]
+#[test]
+fn an_approval_repaint_cannot_offer_the_working_editor_to_the_inbox() {
+    use crate::approvals::ApprovalMode;
+    for mode in [ApprovalMode::Auto, ApprovalMode::Off] {
+        check_approval_repaint(mode, ApprovalDraw::Complete);
+    }
+}
+
+// spec[verify session.commands.durable+2] spec[verify approval-request.reread]
+#[test]
+fn a_clipped_approval_owns_the_editor_before_review_starts() {
+    use crate::approvals::ApprovalMode;
+    for mode in [ApprovalMode::Auto, ApprovalMode::Off] {
+        check_approval_repaint(mode, ApprovalDraw::Clipped);
+    }
+}
+
+// spec[verify session.commands.durable+2] spec[verify approval-request.reread]
+#[test]
+fn a_queued_approval_redraw_stays_closed_until_the_client_confirms_progress() {
+    check_approval_repaint(
+        crate::approvals::ApprovalMode::Auto,
+        ApprovalDraw::RedrawQueued,
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApprovalDraw {
+    Complete,
+    Clipped,
+    RedrawQueued,
+}
+
+fn check_approval_repaint(mode: crate::approvals::ApprovalMode, draw: ApprovalDraw) {
+    use crate::approvals::ApprovalMode;
+    let (mut pty, reader, _written, pace) = idle_handoff_client();
+    let (provider, menu, work, _) = approval_screens()[1];
+    pty.provider = provider;
+    let start = Instant::now();
+    let session = SessionId("approval".into());
+    let mut approver = Approver::new(mode, session.clone(), pace);
+    let mut tracker = StatusTracker::new(session, start, pace);
+    tracker.set_base(Status::working());
+    let mut inbox = Inbox::new(pace);
+    let mut message = InboxMessage::simple("msg/approval", "Status?");
+    message.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+    let first = if draw == ApprovalDraw::Clipped {
+        menu.replace("$ cargo test", "$ cargo test\r\n  [… 3 lines] ⌃g view all")
+    } else {
+        menu.to_owned()
+    };
+    pty.draw(first.as_bytes());
+    ScreenView::read(&pty).track_menu_input(&mut approver, 0);
+    if draw == ApprovalDraw::RedrawQueued {
+        reader.reads.fetch_add(1, Ordering::Release);
+    }
+    let step = terminal_step(&mut approver, &mut pty, start);
+    assert_eq!(
+        step.judge.is_some(),
+        mode == ApprovalMode::Auto && draw == ApprovalDraw::Complete
+    );
+    if draw != ApprovalDraw::Complete && mode == ApprovalMode::Auto {
+        assert!(approver.notice().is_none());
+    }
+    inbox.offer(message);
+    for (ms, screen, ready) in [
+        (2, work, false),
+        (4, menu, false),
+        (8, work, false),
+        (25, work, true),
+    ] {
+        let now = start + Duration::from_millis(ms);
+        if draw == ApprovalDraw::RedrawQueued && ms == 2 {
+            pty.absorb(screen.as_bytes(), false);
+        } else {
+            pty.draw(screen.as_bytes());
+        }
+        ScreenView::read(&pty).track_menu_input(&mut approver, 0);
+        terminal_step(&mut approver, &mut pty, now);
+        tracker.sync_permission(None, approver.notice(), true);
+        let view = ScreenView::read(&pty);
+        let observed = Observed {
+            now,
+            now_ms: 10_000 + ms,
+            at_empty_prompt: false,
+            working: true,
+            last_typed_ms: None,
+            clear_to_submit: false,
+        };
+        let (seen, state, poll) = compute_inbox_readiness(
+            observed,
+            view.at_empty_prompt,
+            view.at_empty_working_composer,
+            pty.screen.frame_complete(),
+            view.inbox_open(&tracker, &approver),
+            tracker.is_idle(),
+            tracker.is_working(),
+            false,
+            true,
+        );
+        assert_eq!(poll, ready, "{mode:?} {draw:?} at {ms} ms, {state:?}");
+        assert_eq!(
+            inbox.tick(seen, &pty.modes, &mut |_| false),
+            if ready {
+                InboxAction::Type(b"/btw Vapor: Status?".to_vec())
+            } else {
+                InboxAction::Nothing
+            },
+            "{ms} ms",
+        );
+    }
+}
+
+#[test]
+fn input_router_detects_new_and_clear_conversation_reset_commands() {
+    let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
+    let router = InputRouter::new(sink);
+
+    // Plain `/new` and padded `/new`, plus Backspace correction and standalone Esc before `/new`.
+    router.forward(b"/new\r");
+    assert_eq!(router.conversation_resets(ProviderKind::Codex), 1);
+    assert_eq!(router.conversation_resets(ProviderKind::Antigravity), 1);
+    assert_eq!(router.conversation_resets(ProviderKind::Claude), 0);
+
+    router.forward(b"  /nex\x7fw  \r");
+    assert_eq!(router.conversation_resets(ProviderKind::Codex), 2);
+
+    // Pressing Esc to interrupt a turn and then typing `/new` still counts.
+    router.forward(b"\x1b");
+    router.forward(b"/new\r");
+    assert_eq!(router.conversation_resets(ProviderKind::Codex), 3);
+
+    // Claude uses `/clear`.
+    router.forward(b"/clear\r");
+    assert_eq!(router.conversation_resets(ProviderKind::Claude), 1);
+    assert_eq!(router.conversation_resets(ProviderKind::Codex), 3);
+
+    // Longer prompts, cancelled drafts, editing controls, bracketed paste, and limit pickers do not trigger resets.
+    router.forward(b"/new feature\r");
+    router.forward(b"/new\x03\r");
+    router.forward(b"/new\x15hello\r");
+    router.forward(b"/new\x17\r");
+    router.forward(b"/new\x1b\x7f\r");
+    router.forward(b"\x1b[200~/new\x1b[201~\r");
+    router.set_at_limit(true);
+    router.forward(b"/new\r");
+    router.forward(b"/clear\r");
+    router.set_at_limit(false);
+    assert_eq!(router.conversation_resets(ProviderKind::Codex), 3);
+    assert_eq!(router.conversation_resets(ProviderKind::Claude), 1);
+}

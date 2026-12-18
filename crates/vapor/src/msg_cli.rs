@@ -17,6 +17,9 @@ Delivery modes
   main    Wait until the foreground turn ends and the prompt is free.
   urgent  Flag a blocker during a turn. All modes wait while a person types or reviews a prompt.
 
+Side questions and urgent messages expire after two minutes. Use --mode main for work
+that can wait longer. A queue receipt confirms only that the host accepted the message.
+
 When run inside a Vapor session, --from defaults to VAPOR_SESSION_ID (or VAPOR_TASK_ID).
 Pass --expect-reply to include a correlation ID so the recipient can answer with
 `vapor msg reply <correlation-id> <answer>`.";

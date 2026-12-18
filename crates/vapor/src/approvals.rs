@@ -940,11 +940,20 @@ impl Approver {
     /// A menu can span a clear and a replacement without an open record.
     /// Keep its input until the client confirms progress or leaves.
     pub(crate) fn tracks_menu_input(&self) -> bool {
-        self.menu.first_seen.is_some() || self.menu.input_at_start.is_some()
+        self.menu_pending() || self.menu.input_at_start.is_some()
     }
 
-    pub(crate) fn begin_menu_input(&mut self, generation: u64) {
+    /// A recognized permission menu owns the editor until confirmed
+    /// progress, including a clipped first draw before a review exists.
+    pub(crate) fn menu_pending(&self) -> bool {
+        self.menu.first_seen.is_some()
+    }
+
+    pub(crate) fn begin_menu_input(&mut self, generation: u64, displayed: Option<Instant>) {
         self.menu.input_at_start.get_or_insert(generation);
+        if let Some(at) = displayed {
+            self.menu.first_seen.get_or_insert(at);
+        }
     }
 
     pub(crate) fn menu_input_start(&self) -> Option<u64> {

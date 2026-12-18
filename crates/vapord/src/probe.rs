@@ -169,10 +169,7 @@ pub(crate) async fn probe_observations(
     let logins: Arc<Mutex<LoginReadings>> = Arc::default();
     let capacity = Arc::new(load_vapor_usage_json(home_dir));
     let mut jobs = JoinSet::new();
-    let agy_count = accounts
-        .iter()
-        .filter(|a| a.provider == ProviderKind::Antigravity)
-        .count();
+    let agy_owner = antigravity_meter_owner(accounts.iter());
     for (idx, account) in accounts.iter().cloned().enumerate() {
         if vapor_providers::onboarding::is_retired_managed_codex(&account) {
             continue;
@@ -181,16 +178,7 @@ pub(crate) async fn probe_observations(
         let bin = match account.provider {
             ProviderKind::Claude => claude_bin,
             ProviderKind::Codex => codex_bin,
-            // agy usage has a single process-global login. Probe either the lone
-            // legacy antigravity:local row or the explicitly Active exclusive-slot harness.
-            ProviderKind::Antigravity
-                if (agy_count == 1 && account.id.0 == "antigravity:local")
-                    || vapor_proto::ExclusiveSlotMeta::from_record(&account).is_some_and(
-                        |meta| meta.state == vapor_proto::ExclusiveSlotState::Active,
-                    ) =>
-            {
-                agy_bin
-            }
+            ProviderKind::Antigravity if Some(&account.id) == agy_owner => agy_bin,
             ProviderKind::Antigravity => continue,
         }
         .to_owned();
@@ -422,6 +410,29 @@ pub(crate) fn claude_model_only_session_limit(
         .as_ref()
         .is_some_and(|u| noted_at.is_none_or(|noted| u.observed_at_secs > noted))
         && vapor_providers::claude_usage::only_model_limit(fresh, now_secs)
+}
+
+/// The native meter describes one host-wide login. Check ownership both
+/// before starting the client and before applying the asynchronous reply.
+// spec[impl harness.slot.exclusive-switching]
+pub(crate) fn antigravity_meter_owner<'a>(
+    local: impl Iterator<Item = &'a AccountRecord>,
+) -> Option<&'a vapor_proto::AccountId> {
+    use vapor_proto::{EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState};
+    let mut rows = local.filter(|a| a.provider == ProviderKind::Antigravity);
+    let first = rows.next()?;
+    if first.id.0 == "antigravity:local" && !first.facets.contains_key(EXCLUSIVE_SLOT_FACET) {
+        return rows.next().is_none().then_some(&first.id);
+    }
+    let mut owner = None;
+    for row in std::iter::once(first).chain(rows) {
+        match ExclusiveSlotMeta::from_record(row)?.state {
+            ExclusiveSlotState::Parked => {}
+            ExclusiveSlotState::Active if owner.is_none() => owner = Some(&row.id),
+            ExclusiveSlotState::Active | ExclusiveSlotState::Switching => return None,
+        }
+    }
+    owner
 }
 
 /// Antigravity does not identify the refused group in every session.
@@ -1359,7 +1370,7 @@ mod tests {
             "#!/bin/sh\necho '{\"buckets\":[{\"id\":\"gemini-weekly\",\"remaining_fraction\":0.5}]}'",
             0o755,
         );
-        let accounts = [
+        let mut accounts = [
             sample_account("antigravity:local", "local", ProviderKind::Antigravity),
             sample_account("antigravity:other", "other", ProviderKind::Antigravity),
         ];
@@ -1375,6 +1386,37 @@ mod tests {
             .await
             .is_empty()
         );
+        // spec[verify harness.slot.exclusive-switching]
+        for states in [
+            &["parked"][..],
+            &["switching"],
+            &["invalid"],
+            &["active", "active"],
+            &["active", "switching"],
+            &["parked", "active"],
+        ] {
+            for (row, state) in accounts.iter_mut().zip(states) {
+                row.facets.insert(
+                    vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+                    serde_json::json!({"state": state}),
+                );
+            }
+            let observed = probe_local_usage_with_bins(
+                &accounts[..states.len()],
+                &home,
+                7,
+                script.to_str().unwrap(),
+                "missing",
+                "missing",
+            )
+            .await;
+            if states == ["parked", "active"] {
+                assert_eq!(observed.len(), 1);
+                assert_eq!(observed[0].id, accounts[1].id);
+            } else {
+                assert!(observed.is_empty(), "{states:?}");
+            }
+        }
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -2271,6 +2313,15 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         let mut bad_span = open.clone();
         bad_span.groups[1].weekly.as_mut().unwrap().window_secs = 0;
         assert!(!renewed(&bad_span));
+
+        // Another session hit a limit in the replacement windows. A
+        // reading with room in those windows cannot lift that refusal.
+        let _ = ledger.note_account_limit(&id, now + 150_000, now - 10);
+        assert!(!antigravity_windows_renewed(
+            ledger.get_account(&id).unwrap(),
+            &open,
+            now
+        ));
     }
 
     #[test]
