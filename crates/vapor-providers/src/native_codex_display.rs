@@ -7,14 +7,14 @@ use std::time::SystemTime;
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct ProfileStamp {
+pub struct ProfileStamp {
     length: u64,
     modified: SystemTime,
     #[cfg(unix)]
     file: (u64, u64),
 }
 impl ProfileStamp {
-    pub(crate) fn read(path: &Path) -> Option<Self> {
+    pub fn read(path: &Path) -> Option<Self> {
         let meta = path.join("auth.json").symlink_metadata().ok()?;
         if !meta.is_file() {
             return None;
@@ -46,6 +46,7 @@ impl NativeCodexDisplay {
         plan: Option<String>,
         observed: u64,
     ) -> Option<Self> {
+        let email = vapor_proto::login_address(&email)?.to_owned();
         let profile = PathBuf::from(row.config_dir.as_deref()?);
         if ProfileStamp::read(&profile) != Some(stamp.clone()) {
             return None;
@@ -103,7 +104,7 @@ impl NativeCodexDisplay {
             return;
         }
         row.label = format!("{} (local)", self.email);
-        row.facets.insert("vapor-native-login".into(), serde_json::json!({"email":self.email,"plan":self.plan,"observed_at_secs":self.observed}));
+        row.facets.insert(vapor_proto::NATIVE_LOGIN.into(), serde_json::json!({"email":self.email,"plan":self.plan,"observed_at_secs":self.observed}));
     }
 }
 

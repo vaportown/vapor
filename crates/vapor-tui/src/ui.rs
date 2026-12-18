@@ -635,7 +635,7 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
         let mut row = Vec::with_capacity(fields.len());
         row.push(provider_cell(acc.provider, named));
         row.push(
-            Cell::from(crate::forum_panel::clean(&acc.label, false))
+            Cell::from(crate::forum_panel::clean(acc.display_name(), false))
                 .style(Style::new().fg(TEXT_PRIMARY)),
         );
         row.push(readiness_badge_cell(&acc.readiness));

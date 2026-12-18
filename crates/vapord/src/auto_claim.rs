@@ -206,6 +206,44 @@ done
         }
     }
 
+    // spec[verify harness.identity.not-fungible]
+    #[tokio::test]
+    #[ignore = "after the timed run: starts a local Codex usage probe (scripts/long-tests.sh)"]
+    async fn managed_login_is_local_and_follows_the_profile_that_was_probed() {
+        let fixture = Fixture::new();
+        fixture.set("used", "10");
+        let profile = fixture.home.join(".config/vapor/profiles/codex/work");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("auth.json"), "{}").unwrap();
+        let mut account = fixture.account();
+        account.id = AccountId("codex:work".into());
+        account.label = "Work".into();
+        account.config_dir = Some(profile.to_string_lossy().into_owned());
+        let state = DaemonState::new(Default::default(), None, None);
+        state.upsert_account(account).await.unwrap();
+        fixture.probe(&state).await;
+
+        let row = state.local_snapshot().await.accounts.remove(0);
+        assert_eq!(row.label, "Work");
+        let display = row
+            .facets
+            .get("vapor-native-login")
+            .expect("verified profile login");
+        assert_eq!(display["email"], "seat@example.test");
+        assert_eq!(display["plan"], "pro");
+        assert!(
+            !serde_json::to_string(&state.snapshot().await)
+                .unwrap()
+                .contains("seat@example.test")
+        );
+        fs::write(profile.join("auth.json"), "{}\n").unwrap();
+        assert!(
+            !state.local_snapshot().await.accounts[0]
+                .facets
+                .contains_key("vapor-native-login")
+        );
+    }
+
     #[tokio::test]
     #[ignore = "after the timed run: starts the mock app-server script for each probe (scripts/long-tests.sh)"]
     async fn probe_claims_once_for_an_exhausted_native_account() {

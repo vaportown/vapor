@@ -125,6 +125,37 @@ fn buffer_to_string(terminal: &Terminal<TestBackend>) -> String {
     out
 }
 
+// spec[verify harness.identity.not-fungible]
+#[test]
+fn pool_shows_the_verified_login_and_keeps_the_enrollment_selected() {
+    for width in [54, 130] {
+        let mut snap = sample_snapshot();
+        let selected = AccountId("claude-alpha".into());
+        let account = snap
+            .accounts
+            .iter_mut()
+            .find(|row| row.id == selected)
+            .unwrap();
+        account.facets.insert(
+            vapor_proto::NATIVE_LOGIN.into(),
+            serde_json::json!({"email":"a@b.test", "plan":"max_5x", "observed_at_secs":NOW}),
+        );
+        let mut state = TuiState::new(snap, GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal.draw(|frame| draw_frame(frame, &state)).unwrap();
+        let text = buffer_to_string(&terminal);
+        assert!(text.contains("a@b.test"), "{text}");
+        assert!(text.contains("READY"));
+        assert_eq!(state.selected_account_record().unwrap().id, selected);
+        state.update_snapshot(sample_snapshot());
+        terminal.draw(|frame| draw_frame(frame, &state)).unwrap();
+        let text = buffer_to_string(&terminal);
+        assert!(!text.contains("a@b.test"));
+        assert!(text.contains("claude-alpha"));
+        assert_eq!(state.selected_account_record().unwrap().id, selected);
+    }
+}
+
 #[test]
 fn headless_render_with_accounts_and_sessions() {
     let backend = TestBackend::new(130, 30);

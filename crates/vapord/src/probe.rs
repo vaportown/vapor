@@ -13,6 +13,7 @@
 //!   [`vapor_providers::codex_rpc::probe_codex_usage_sync`] (10s timeout), falling
 //!   back to `<home_dir>/.config/vapor/usage.json` if the native probe fails.
 
+use crate::signins::{Login, Profile};
 use crate::trail::Identity;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -59,16 +60,7 @@ pub(crate) struct ClaudeResetPayer {
 
 pub(crate) fn claude_reset_payer(status: &Value, profile: &Path) -> Option<ClaudeResetPayer> {
     let identity = crate::trail::claude_identity(status, profile)?;
-    let email = status["email"].as_str()?.trim();
-    let (name, domain) = email.split_once('@')?;
-    if name.is_empty()
-        || domain.is_empty()
-        || domain.contains('@')
-        || email.len() > 254
-        || email.bytes().any(|c| !c.is_ascii_graphic())
-    {
-        return None;
-    }
+    let email = vapor_proto::login_address(status["email"].as_str()?)?;
     Some(ClaudeResetPayer {
         key: identity.key,
         email: email.to_ascii_lowercase(),
@@ -150,7 +142,7 @@ pub async fn probe_local_usage_with_bins(
     .await
     .0
     .into_iter()
-    .map(|(account, ..)| account)
+    .map(|reading| reading.account)
     .collect()
 }
 
@@ -166,6 +158,24 @@ pub(crate) struct ProbeScope<'a> {
     pub rotation: Option<&'a BTreeSet<vapor_proto::AccountId>>,
 }
 
+pub(crate) struct Observation {
+    pub account: AccountRecord,
+    pub identity: Option<Identity>,
+    pub native: bool,
+    pub login: Option<Login>,
+}
+
+impl Observation {
+    fn without_meter(account: AccountRecord) -> Self {
+        Self {
+            account,
+            identity: None,
+            native: false,
+            login: None,
+        }
+    }
+}
+
 /// Only native evidence can link a reading to a billing identity. The legacy capacity
 /// file remains useful to the pool but cannot bind Trail meters to a signed-in seat.
 pub(crate) async fn probe_observations(
@@ -176,7 +186,7 @@ pub(crate) async fn probe_observations(
     claude_bin: &str,
     codex_bin: &str,
     scope: ProbeScope<'_>,
-) -> (Vec<(AccountRecord, Option<Identity>, bool)>, LoginReadings) {
+) -> (Vec<Observation>, LoginReadings) {
     if accounts.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -193,6 +203,9 @@ pub(crate) async fn probe_observations(
     });
     let mut jobs = JoinSet::new();
     let agy_owner = antigravity_meter_owner(accounts.iter());
+    // A helper can consult the OS user's keychain even if given a different home.
+    let show_logins = collect_identity
+        && (cfg!(test) || std::env::var_os("HOME").is_some_and(|own| Path::new(&own) == home_dir));
     for (idx, account) in accounts.iter().cloned().enumerate() {
         if rotation.is_some_and(|ids| !ids.contains(&account.id))
             || vapor_providers::onboarding::is_retired_managed_codex(&account)
@@ -221,6 +234,12 @@ pub(crate) async fn probe_observations(
             let mut account = account;
             let mut readiness_changed = false;
             let mut reset_payer = None;
+            let mut login = None;
+            let stamp = if show_logins && unique_profile {
+                Profile::read(&account)
+            } else {
+                None
+            };
             let profile = account.config_dir.as_deref().map(Path::new);
             let observed = match account.provider {
                 ProviderKind::Claude => {
@@ -282,6 +301,15 @@ pub(crate) async fn probe_observations(
                                 identity = crate::trail::claude_identity(a, path).filter(|first| {
                                     Some(first) == crate::trail::claude_identity(b, path).as_ref()
                                 });
+                                if let Some(seat) = &identity {
+                                    login = Login::confirmed(
+                                        stamp,
+                                        a["email"].as_str(),
+                                        seat.plan.as_deref(),
+                                        Some(seat),
+                                        now_secs,
+                                    );
+                                }
                             }
                         }
                     }
@@ -299,7 +327,7 @@ pub(crate) async fn probe_observations(
                         let had_usage = account.usage.take().is_some();
                         invalidate_claude_reset_cache(&account.id.0);
                         return (readiness_changed || had_usage)
-                            .then_some((idx, account, None, false));
+                            .then_some((idx, Observation::without_meter(account)));
                     }
                     usage.map(|u| (u, identity))
                 }
@@ -315,6 +343,15 @@ pub(crate) async fn probe_observations(
                             } else {
                                 None
                             };
+                            if r.verified_chatgpt {
+                                login = Login::confirmed(
+                                    stamp,
+                                    r.email.as_deref(),
+                                    r.plan.as_deref(),
+                                    identity.as_ref(),
+                                    now_secs,
+                                );
+                            }
                             if r.verified_chatgpt
                                 && r.ordinary_usage_allowed
                                 && !r.rate_limit_reached
@@ -352,7 +389,7 @@ pub(crate) async fn probe_observations(
             });
             let Some((mut usage, identity)) = result else {
                 account.usage = None;
-                return readiness_changed.then_some((idx, account, None, false));
+                return readiness_changed.then_some((idx, Observation::without_meter(account)));
             };
             if full && account.provider == ProviderKind::Claude {
                 usage.earned_reset_available = verify_claude_reset_offer(
@@ -365,7 +402,15 @@ pub(crate) async fn probe_observations(
                 .await;
             }
             account.usage = Some(usage);
-            Some((idx, account, identity, native))
+            Some((
+                idx,
+                Observation {
+                    account,
+                    identity,
+                    native,
+                    login,
+                },
+            ))
         });
     }
     let mut observations = Vec::new();
@@ -379,7 +424,7 @@ pub(crate) async fn probe_observations(
     (
         observations
             .into_iter()
-            .map(|(_, a, i, n)| (a, i, n))
+            .map(|(_, reading)| reading)
             .collect(),
         logins,
     )

@@ -34,6 +34,7 @@ mod session_approval;
 mod session_views;
 mod shared_pass;
 pub mod shepherd;
+mod signins;
 
 #[cfg(test)]
 #[must_use]

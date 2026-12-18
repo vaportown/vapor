@@ -63,14 +63,7 @@ pub fn status_login(status: Option<&Value>) -> StatusLogin {
         Some(true) => status
             .get("email")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|email| {
-                email.len() <= 254
-                    && email.split_once('@').is_some_and(|(name, domain)| {
-                        !name.is_empty() && !domain.is_empty() && !domain.contains('@')
-                    })
-                    && email.bytes().all(|b| b.is_ascii_graphic())
-            })
+            .and_then(vapor_proto::login_address)
             .map_or(StatusLogin::Unknown, |email| {
                 StatusLogin::SignedIn(email.to_owned())
             }),

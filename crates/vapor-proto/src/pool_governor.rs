@@ -89,7 +89,7 @@ impl ExclusiveSlotMeta {
         }
         record
             .facets
-            .get("vapor-native-login")
+            .get(crate::NATIVE_LOGIN)
             .and_then(|v| v.get("email"))
             .and_then(|v| v.as_str())
             .map(|e| e.trim().to_ascii_lowercase())

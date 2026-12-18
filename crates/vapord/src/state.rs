@@ -453,6 +453,7 @@ struct RuntimeNotes {
     applying_reports: tokio::sync::Mutex<()>,
     native_codex_displays: RwLock<Vec<vapor_providers::native_codex_display::NativeCodexDisplay>>,
     native_login: RwLock<crate::agy_login::LoginCache>,
+    local_logins: RwLock<crate::signins::Logins>,
     /// Each local Claude harness's sign-in expiry, and its renewals.
     claude_logins: crate::claude_login::LoginNotes,
     /// Host-exclusive login slot switch state (e.g., Antigravity).
@@ -533,6 +534,7 @@ impl Default for RuntimeNotes {
         Self {
             health: health::Health::default(),
             native_login: RwLock::default(),
+            local_logins: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
             slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
             native_codex_displays: RwLock::default(),
@@ -4489,6 +4491,8 @@ impl DaemonState {
                 .get(vapor_proto::EXCLUSIVE_SLOT_FACET)
                 .cloned();
             account.facets = bags.remove(&account.id.0).unwrap_or_default();
+            // Plugins cannot supply a provider's sign-in.
+            account.facets.remove(vapor_proto::NATIVE_LOGIN);
             if let Some(slot) = slot_facet {
                 account
                     .facets
@@ -4512,7 +4516,6 @@ impl DaemonState {
             .metadata
             .insert(panel::SNAPSHOT_KEY.into(), "1".into());
         for account in &mut snapshot.accounts {
-            account.facets.remove("vapor-native-login");
             self.claude_logins().present(account);
         }
         if let Some(idx) = crate::agy_login::native_index(&snapshot.accounts, self.host_id())
@@ -4535,6 +4538,13 @@ impl DaemonState {
                 }
             }
         }
+        crate::signins::present(
+            &*self.inner.runtime.local_logins.read().await,
+            &mut snapshot.accounts,
+            &revisions,
+            self.host_id(),
+            snapshot.generated_at_secs,
+        );
         let bindings = self.inner.runtime.trail_bindings.read().await;
         for account in &mut snapshot.accounts {
             account.facets.remove("vapor-trail-runway");
@@ -5190,7 +5200,7 @@ impl DaemonState {
             claude_bin,
             codex_bin,
             crate::probe::ProbeScope {
-                collect_identity: trail.is_some(),
+                collect_identity: true,
                 rotation,
             },
         );
@@ -5207,12 +5217,19 @@ impl DaemonState {
         let mut native_codex = Vec::new();
         let mut bindings = BTreeMap::new();
         let mut changed = BTreeSet::new();
+        let mut local_logins = BTreeMap::new();
         let mut needs_seat_comparison = false;
         if !updated.is_empty() {
             let stored_accounts = {
                 let mut ledger = self.inner.ledger.write().await;
                 let mut stored = Vec::with_capacity(updated.len());
-                for (account, identity, native) in updated {
+                for crate::probe::Observation {
+                    account,
+                    identity,
+                    native,
+                    login,
+                } in updated
+                {
                     let native_claude = native && account.provider == ProviderKind::Claude;
                     let native_agy = native && account.provider == ProviderKind::Antigravity;
                     let native = native && account.provider == ProviderKind::Codex;
@@ -5312,6 +5329,9 @@ impl DaemonState {
                         if native {
                             native_codex.push((row.id.clone(), version));
                         }
+                        if fresh && let Some(login) = login {
+                            local_logins.insert(row.id.clone(), (version, login));
+                        }
                         stored.push((row, identity, fresh, version));
                     }
                 }
@@ -5345,6 +5365,11 @@ impl DaemonState {
             }
         }
 
+        crate::signins::replace(
+            &mut *self.inner.runtime.local_logins.write().await,
+            local_logins,
+            rotation,
+        );
         if !needs_seat_comparison {
             let ledger = self.inner.ledger.read().await;
             needs_seat_comparison = ledger.accounts().any(|row| {
