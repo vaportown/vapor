@@ -6,10 +6,7 @@ use crate::mission_effects::{CommandWriter::Person, LaunchPolicy, MissionEffect}
 
 const HOST: &str = "fixture";
 fn store() -> VaporStore {
-    let db = VaporStore::open_in_memory(HOST).unwrap();
-    db.enable_mission_shadow(HOST).unwrap();
-    db.enable_mission_effects().unwrap();
-    db
+    crate::mission_effects::tests::actor_fixture(HOST)
 }
 fn create(db: &VaporStore, key: &str) -> MissionEffect {
     let start = serde_json::from_value(json!({"request_id":key,"kept":true,
