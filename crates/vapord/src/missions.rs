@@ -530,6 +530,9 @@ async fn context(
                 "this Mission pass already checkpointed",
             ));
         }
+        if vapor_os::process::is_alive(body.pid) == Some(false) {
+            return Err(conflict("The Mission wrapper process is missing.".into()));
+        }
         let cwd = admitted_directory(&run.admission.brief).map_err(conflict)?;
         let db = store(&state)?;
         let mut prompt = pass_prompt(&db, &run).map_err(conflict)?;
@@ -742,59 +745,70 @@ impl DaemonState {
             return self.launch_mission(db, r).await;
         }
         let home = self.effective_home_dir();
-        let host = &self.host_id().0;
-        if r.checkpoint.is_some() {
-            mission_receipts::mark_checkpoint(&home, &r.run.id).map_err(|e| e.to_string())?;
-        }
-        let finished = mission_receipts::finished(&home, &r.run.id);
-        // A lost Rex response, a replica's task state, and an idle prompt are insufficient
-        // to admit another pass. The local wrapper (or its exited Rex process) supplies evidence.
-        let observed_exit = if finished.is_none() && !r.estimated_settlement {
-            self.mission_process_exited(&r.run.id).await
-        } else {
-            false
-        };
-        if finished.is_none() && r.checkpoint.is_none() && !r.estimated_settlement {
-            // A Rex exit before /context carries no provider usage. Otherwise
-            // give startup two minutes from the durable dispatch claim, not the
-            // reservation time (which can precede account availability).
-            let db = db.clone();
-            let home = home.clone();
-            let host = host.clone();
-            let pass = r.run.clone();
-            let refunded = crate::blocking::run(move || {
-                if !observed_exit {
-                    if now.saturating_sub(pass.started_at_secs) < 120
-                        || mission_receipts::wrapper_claimed(&home, &pass.id)
-                            .map_err(|e| e.to_string())?
-                    {
-                        return Ok(false);
-                    }
-                    let claimed_at = db
-                        .get_task(&pass.id)?
-                        .map_or(pass.started_at_secs, |t| t.created_at_secs);
-                    if now.saturating_sub(claimed_at) < 120 {
-                        return Ok(false);
-                    }
+        if !r.estimated_settlement {
+            use mission_receipts::WrapperState;
+            let checkpointed = r.checkpoint.is_some();
+            let root = home.clone();
+            let id = r.run.id.clone();
+            let wrapper = crate::blocking::run(move || {
+                if checkpointed {
+                    mission_receipts::mark_checkpoint(&root, &id)?;
                 }
-                let fenced = mission_receipts::fence_unstarted_wrapper(&home, &pass.id)
-                    .map_err(|e| e.to_string())?;
-                if fenced {
-                    db.mission_refund_fenced_launch(&host, &pass, now)?;
-                }
-                Ok::<_, String>(fenced)
+                mission_receipts::reconcile_wrapper(&root, &id)
             })
             .await
-            .map_err(|e| e.to_string())??;
-            if refunded {
-                return Ok(());
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            match wrapper {
+                WrapperState::Finished => {}
+                WrapperState::InFlight => return Ok(()),
+                WrapperState::Unclaimed => {
+                    // A saved checkpoint rules out a refund. Without a wrapper
+                    // record, it cannot establish that the process exited.
+                    if !checkpointed {
+                        self.recover_unclaimed_launch(db, &r.run, now).await?;
+                    }
+                    return Ok(());
+                }
             }
-        }
-        if !r.estimated_settlement && finished.is_none() && !observed_exit {
-            return Ok(());
         }
         self.settle_mission(db, r, now, measured(&home, &r.run))
             .await
+    }
+
+    // spec[impl mission.supervision.unknown-no-restart]
+    async fn recover_unclaimed_launch(
+        &self,
+        db: &VaporStore,
+        pass: &MissionRun,
+        now: u64,
+    ) -> Result<(), String> {
+        let exited = self.mission_process_exited(&pass.id).await;
+        let home = self.effective_home_dir();
+        let db = db.clone();
+        let host = self.host_id().0.clone();
+        let pass = pass.clone();
+        crate::blocking::run(move || {
+            // Allow two minutes from dispatch, which can be later than reservation.
+            if !exited {
+                let claimed_at = db
+                    .get_task(&pass.id)?
+                    .map_or(pass.started_at_secs, |t| t.created_at_secs);
+                if now.saturating_sub(claimed_at.max(pass.started_at_secs)) < 120 {
+                    return Ok(());
+                }
+            }
+            // A wrapper can win /context during the Rex query. Only the winner
+            // of the durable fence may refund. A lost race leaves the pass open.
+            if mission_receipts::fence_unstarted_wrapper(&home, &pass.id)
+                .map_err(|e| e.to_string())?
+            {
+                db.mission_refund_fenced_launch(&host, &pass, now)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     async fn settle_mission(
@@ -987,6 +1001,7 @@ fn measured_receipt(bytes: &[u8]) -> Option<MeasuredFuel> {
 #[cfg(test)]
 mod tests {
     mod mailbox;
+    mod recovery;
     use super::*;
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
@@ -1398,6 +1413,13 @@ exit 1
         assert!(db.mission_run(&host, id).unwrap().unwrap().launch_claimed);
         let cap = mission_receipts::capability(temp.path(), id).unwrap();
         let path = format!("/v1/missions/runs/{id}/context");
+        // A stale PID must not consume the only claim or look like a lost pass.
+        let absent = json!({"capability":cap,"pid":i32::MAX});
+        assert_eq!(
+            post(app.clone(), &path, absent, Some("owner")).await.0,
+            StatusCode::CONFLICT
+        );
+        assert!(!mission_receipts::wrapper_claimed(temp.path(), id).unwrap());
         let selected = json!({"capability":cap,"pid":std::process::id()});
         assert_eq!(
             post(app.clone(), &path, selected.clone(), Some("owner"))

@@ -337,9 +337,9 @@
   },
   "mission.checkpoint": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "In the 0.7.48 recovery patch, state.rs still requires explicit opt-in. I compared the Mission manual and guide with checkpoint_reminder.rs, swap.rs and mission_receipts.rs. Expiry, a changed draft, revoked approval and a second claim all blocked input in the tests. A pending reminder keeps the composer. A claim shows delivery_unconfirmed until the wrapper records submitted. Recording a checkpoint is separate.",
-    "fingerprint": "3303732d2580ecb03e81370391fa9c992ef7a9bd5872de6f90442149a6ad94de"
+    "date": "2026-12-18",
+    "evidence": "Compared the guide and manual against the recovery changes on 948e0113 in state.rs, checkpoint_reminder.rs, swap.rs, and mission_receipts.rs. Reminders require explicit opt-in, Vapor Approve, automatic continuation, and a fresh idle prompt. Tests blocked an expired request, a draft change, revoked approval, a reused process ID, and a second claim. A pending reminder blocks a retry. History distinguishes a claimed delivery from a submitted one.",
+    "fingerprint": "20bccaaf862c7b703e2fd4e0716123587caeefd4afdeb903b8704debe7d77664"
   },
   "mission.commands": {
     "assessment": "supported",
@@ -374,14 +374,14 @@
   "mission.fuel": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Matched measured passes to their receipts. The zero-refill overrun had no due or affordable date. Granting the estimate minus the negative balance twice with one request ID admitted exactly one pass. The final balance equaled its reservation minus its actual cost. Checked delayed receipt convergence across reopen.",
-    "fingerprint": "e769f515674453e4673bbcb0481fac1794e7a87c5c8f9f1033e8a4d98d987c13"
+    "evidence": "Compared the examples against the Mission ledger and CLI on 948e0113 with the recovery changes. Spending 42 of 30 leaves a debt of 12. At 60 per day the next 30 takes 16 hours and 48 minutes. With zero refill both show and list reported waiting for fuel. Store tests cover grant retries, the savings cap, and late prices. The recovery test reserved 40 of 100, replayed the estimate once, and corrected the balance to 85 for a measured cost of 15.",
+    "fingerprint": "81c01cbc30b2687dc82dcc7802dbac31a88f65bffd387418e80c223531e237e6"
   },
   "mission.history": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "On 1600e733 with the pass reader change, the show command and JSON still use brief.wake and the latest pass for waiting, paused, and reserved Missions as verified at d453545. The CLI and panel share the same request, identity checks, and returned order. All five mission_panel tests and 14 Mission journey tests passed. The fixture verified a host-bound request with an encoded --after cursor, equal start times, all 32 passes and 128 routes, a retry on 503, and rejection of the wrong host, Mission, or cursor.",
-    "fingerprint": "fb3a7f1202a5f0c865f8d6714ac9f9f406b9285fe46831b876d380db977db2aa"
+    "date": "2026-12-18",
+    "evidence": "Compared mission.rs, work_list.rs, and the pass reader on 948e0113 with the archive change. In an isolated CLI replay, list and show agreed with JSON on a reserved, paused, waiting, and unfunded Mission. The brief and wake matched the selected host. The next page after the only pass was empty. The store orders same-second passes newest first. Terminal tests at 30 and 128 columns kept the selected Mission through release and moved only closed work into the archive.",
+    "fingerprint": "0703a179cc336aac590248d2debb09ba52d8f4980d46fc4f09a0a9b3117ba95e"
   },
   "mission.idle": {
     "assessment": "supported",
@@ -403,9 +403,9 @@
   },
   "mission.private": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Compared the guide, pass_prompt, the private wrapper claim, and approval routing in 50e28a1f. The mailbox, withdrawal, and expiry cases cover one eligible successor, a forgotten reply, an edited brief, and unrelated signals. The wrapper withholds the private goal and title and leaves approval with the person. The one-time permission command excludes Mission identities. The record and terminal tests on fc866206 covered redaction and rejection of a stale claim.",
-    "fingerprint": "d4e6151782e5203acb3d804f25a9bf8c9e639489a126c8f85ba7cd1bdf9bf96b"
+    "date": "2026-12-18",
+    "evidence": "Compared the guide with the mailbox and approval paths on 948e0113 plus the shared MissionWake predicate. In an isolated pass, ask --no-wait accepted text, rejected one choice, and returned the request from the host response. A manual wake failed while a reply was pending. After pause, restart, answer, and resume, one wrapper received the reply. Store and wrapper tests cover expiry, edits, withdrawal, redaction, owner approval, and clients without private delivery.",
+    "fingerprint": "1df4a1bad520516492c161a4c99a77b067cc6a856a1c3eec66f40b13489c6d1d"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -421,9 +421,9 @@
   },
   "mission.result": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Compared reconciliation against 2e44e386. An exit without a checkpoint still writes the host result and a manual wake. Both mock Rex recovery tests passed. A verified checkpoint retained its full result, even after a pause, end, withdrawal and replay. The store tests covered an owner edit during a pass and late fuel settlement.",
-    "fingerprint": "502425e49cfc4f74c27afa692a9200775abd83e3b85d510c86055c200bfdfde9"
+    "date": "2026-12-18",
+    "evidence": "Compared the pass reader and reconciliation paths on 948e0113 with the wrapper recovery change. A priced fixture that exited before its checkpoint kept the measured charge and the host exit message. The default wake was manual. An event set by an owner edit during the pass survived. After a checkpoint and a missing exit receipt, the host preserved the result and released one reservation. The tests cover a pause, an end, and replay.",
+    "fingerprint": "220c50095a2be90defb4b12521d26d321b4dafae191bc6c5328a2593db9aabea"
   },
   "mission.retry": {
     "assessment": "supported",

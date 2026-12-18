@@ -45,6 +45,42 @@ pub fn label(text: &str) -> String {
     crate::forum_panel::clean(text, false)
 }
 
+pub const ARCHIVE_TITLE: &str = "Archived Missions";
+
+/// Ending prevents another pass. Keep the Mission in view until the host
+/// releases its last reservation, then retain it as read-only history.
+pub fn archived(m: &Mission) -> bool {
+    m.status == vapor_proto::missions::MissionStatus::Ended && m.active_run_id.is_none()
+}
+
+/// Group one page for display. The host order supplies the next cursor.
+pub fn scheduled_in_display_order(missions: &[Mission]) -> impl Iterator<Item = &Mission> {
+    missions
+        .iter()
+        .filter(|m| !archived(m))
+        .chain(missions.iter().filter(|m| archived(m)))
+}
+
+/// The CLI expands the schedule when no pending work takes precedence.
+// spec[impl mission.reader.latest]
+pub fn scheduled_status(m: &Mission) -> Option<&'static str> {
+    use vapor_proto::missions::MissionStatus;
+    Some(match m.status {
+        MissionStatus::Ended if m.active_run_id.is_some() => "ended, pass open",
+        MissionStatus::Ended => "ended",
+        MissionStatus::Paused if m.active_run_id.is_some() => "paused, pass open",
+        MissionStatus::Paused => "paused",
+        MissionStatus::Active if m.active_run_id.is_some() => "pass reserved",
+        MissionStatus::Active
+            if m.pending_wake && m.balance_microfuel < m.brief.estimate_microfuel =>
+        {
+            "waiting for fuel"
+        }
+        MissionStatus::Active if m.pending_wake => "wake pending",
+        MissionStatus::Active => return None,
+    })
+}
+
 #[derive(Clone, Copy)]
 pub enum Row<'a> {
     Scheduled(&'a Mission),
@@ -84,6 +120,7 @@ impl<'a> Row<'a> {
     }
     pub fn kind(self) -> &'static str {
         match self {
+            Self::Scheduled(m) if archived(m) => "Archived Mission",
             Self::Scheduled(_) => "Mission",
             Self::Kept(..) => "Kept Mission",
         }
@@ -260,7 +297,7 @@ impl TuiState {
             .kept
             .iter()
             .flat_map(|p| p.missions.iter().map(|m| Row::Kept(&p.host_id, m)))
-            .chain(self.missions.iter().map(Row::Scheduled))
+            .chain(scheduled_in_display_order(&self.missions).map(Row::Scheduled))
             .filter(|r| r.matches_query(&self.sessions.query))
     }
 

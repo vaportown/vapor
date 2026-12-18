@@ -79,6 +79,7 @@ fn schedule(m: &Mission, now: u64) -> Vec<String> {
     };
     match &m.brief.wake {
         MissionWake::Manual => vec!["On request".into()],
+        wake if wake.is_mailbox() => vec!["By private reply".into()],
         MissionWake::Event { key } => vec![format!("Event {}", clean(key, false))],
         MissionWake::Question { question_id } => {
             vec![format!("Forum question {}", clean(question_id, false))]

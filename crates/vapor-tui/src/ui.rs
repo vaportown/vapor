@@ -29,7 +29,7 @@ pub(crate) const fn color(token: surface::Swatch) -> Color {
 }
 
 /// A displayed date must be exact. Timestamp clamps clocks outside its range.
-pub(crate) fn utc(seconds: u64) -> Option<String> {
+pub fn utc(seconds: u64) -> Option<String> {
     let stamp = vapor_events::Timestamp::from_secs(seconds);
     if stamp.millis() / 1_000 != seconds {
         return None;

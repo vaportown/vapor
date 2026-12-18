@@ -4,9 +4,7 @@
 //! A local, versioned request parked by its originating Mission pass.
 use super::*;
 
-// The slash is outside the grammar of every ordinary Mission event key,
-// including those persisted by hosts predating private mailbox waits.
-pub(super) const PREFIX: &str = "vapor.request.v1/";
+pub(super) const PREFIX: &str = MissionWake::MAILBOX_PREFIX;
 
 pub(super) fn parts(key: &str) -> Result<(&str, u64), String> {
     let bad = || "invalid Mission mailbox reference".to_owned();
@@ -69,10 +67,6 @@ pub(crate) fn keeps_notification(
            AND json_extract(m.data,'$.mission.status') IN ('active','paused')
            AND b.key=json_extract(m.data,'$.mission.brief.wake.key')",
         &[session.into(),notification.into(),version.into()])?.is_empty())
-}
-
-pub(super) fn is_wait(wake: &MissionWake) -> bool {
-    matches!(wake,MissionWake::Event{key} if key.starts_with(PREFIX))
 }
 
 pub(super) fn withdraw(db: &SqliteConn, ledger: &Ledger, now: u64) -> Result<(), String> {
@@ -170,7 +164,7 @@ pub(crate) fn proposal(row: &crate::notifications::NotificationRow) -> Option<Mi
 
 impl StoredMissionRun {
     pub fn waits_for_mailbox(&self) -> bool {
-        is_wait(&self.admission.brief.wake)
+        self.admission.brief.wake.is_mailbox()
     }
 }
 

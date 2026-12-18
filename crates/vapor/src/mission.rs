@@ -254,33 +254,47 @@ fn parse_brief(
 }
 
 fn summary(mission: &Mission) -> String {
-    let status = match mission.status {
-        MissionStatus::Paused => "paused".to_owned(),
-        MissionStatus::Ended => "ended".to_owned(),
-        _ if mission.active_run_id.is_some() => "pass reserved".into(),
-        _ if mission.pending_wake
-            && mission.balance_microfuel < mission.brief.estimate_microfuel =>
-        {
-            "waiting for fuel".into()
-        }
-        _ if mission.pending_wake => "wake pending".into(),
-        _ => match &mission.brief.wake {
+    use vapor_tui::app::work_list::{label, scheduled_status};
+    let status = match scheduled_status(mission) {
+        Some(status) => status.to_owned(),
+        None => match &mission.brief.wake {
             MissionWake::Manual => "waiting".into(),
-            MissionWake::Event { key } => format!("waiting for event {key}"),
+            wake if wake.is_mailbox() => "waiting for private reply".into(),
+            MissionWake::Event { key } => format!("waiting for event {}", label(key)),
             MissionWake::Question { question_id } => {
-                format!("linked to Forum question {question_id}")
+                format!("linked to Forum question {}", label(question_id))
             }
-            MissionWake::At { at_secs } => format!("scheduled for {at_secs}"),
-            MissionWake::Interval { next_at_secs, .. } => format!("scheduled for {next_at_secs}"),
+            MissionWake::At { at_secs }
+            | MissionWake::Interval {
+                next_at_secs: at_secs,
+                ..
+            } => vapor_tui::ui::utc(*at_secs).map_or_else(
+                || format!("scheduled for Unix time {at_secs}"),
+                |date| format!("scheduled for {date} UTC"),
+            ),
         },
     };
     format!(
         "{}  {}  {}  {} fuel",
         mission.id,
-        mission.brief.title,
+        label(&mission.brief.title),
         status,
         fuel(mission.balance_microfuel)
     )
+}
+
+fn list_summaries(missions: &[Mission]) -> impl Iterator<Item = String> {
+    use vapor_tui::app::work_list::{ARCHIVE_TITLE, archived, scheduled_in_display_order};
+    let mut in_archive = false;
+    scheduled_in_display_order(missions).map(move |mission| {
+        let row = summary(mission);
+        if !in_archive && archived(mission) {
+            in_archive = true;
+            format!("{ARCHIVE_TITLE}\n{row}")
+        } else {
+            row
+        }
+    })
 }
 
 pub fn is_run_id(id: &str) -> bool {
@@ -564,8 +578,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 result.host
             );
         } else {
-            for mission in &result.missions {
-                println!("{}", summary(mission));
+            for row in list_summaries(&result.missions) {
+                println!("{row}");
             }
             if let Some(next) = result.next_cursor {
                 println!("Continue with vapor mission list --after {}", next);
@@ -1015,6 +1029,44 @@ mod tests {
         for s in ["0", "-1", "NaN", "1e9", "0.0000001", "99999999999999999"] {
             assert!(amount(s).is_err());
         }
+    }
+
+    #[test]
+    fn mission_summary_distinguishes_an_open_pass_from_its_schedule() {
+        let mut m: Mission = serde_json::from_value(serde_json::json!({
+            "id":"guide","host":"studio","revision":7,"status":"active",
+            "brief":{"title":"Guide","instructions":"Review the guide","project":"sample",
+                "cwd":"/demo/sample","work_class":"routine","daily_microfuel":0,
+                "capacity_microfuel":100,"estimate_microfuel":40,
+                "wake":{"kind":"interval","every_secs":86400,"next_at_secs":86460}},
+            "balance_microfuel":60,"goals":[],"pending_wake":false
+        }))
+        .unwrap();
+        assert!(summary(&m).contains("1970-01-02 00:01:00 UTC"));
+        m.brief.wake = MissionWake::Event {
+            key: "vapor.request.v1/ntf_0123456789abcdef.123".into(),
+        };
+        assert!(summary(&m).contains("private reply") && !summary(&m).contains("ntf_"));
+        m.active_run_id = Some("pass".into());
+        for status in [MissionStatus::Paused, MissionStatus::Ended] {
+            m.status = status;
+            assert!(summary(&m).contains("pass open"));
+            assert!(!summary(&m).contains("waiting"));
+        }
+        m.active_run_id = None;
+        assert!(summary(&m).contains("ended") && !summary(&m).contains("pass open"));
+        let mut open = m.clone();
+        open.id = "working".into();
+        open.active_run_id = Some("pass".into());
+        let mut other = m.clone();
+        other.id = "older".into();
+        let page = [m, open, other];
+        let list = list_summaries(&page).collect::<Vec<_>>().join("\n");
+        let (pending, archive) = list.split_once("Archived Missions\n").unwrap();
+        assert!(pending.starts_with("working ") && pending.contains("pass open"));
+        assert!(archive.starts_with("guide ") && archive.contains("\nolder "));
+        assert_eq!(list.matches("Archived Missions").count(), 1);
+        assert_eq!(page[0].id, "guide");
     }
 
     #[test]
