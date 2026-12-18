@@ -68,7 +68,7 @@ impl RexPanel {
         let (mut tx, reply) = oneshot::channel();
         let client = client.clone();
         let request = target.clone();
-        handle.spawn(async move {
+        crate::client::spawn_session_task(handle, async move {
             tokio::select! {
                 biased;
                 _ = tx.closed() => {},
@@ -96,7 +96,7 @@ impl RexPanel {
             sent: prompt.clone(),
             reply,
         });
-        handle.spawn(async move {
+        crate::client::spawn_session_task(handle, async move {
             let req = DispatchRequest {
                 prompt,
                 project: None,
