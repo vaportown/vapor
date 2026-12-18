@@ -188,9 +188,11 @@ mod tests {
     }
 }
 
+// Six input bytes leave at most four bytes to scan after the CSI prefix.
+// Kani also checks that each loop finishes within the unwind bound.
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(5)]
 fn short_replies_cannot_hide_submit_or_cancel() {
     let input: [u8; 6] = kani::any();
     let len: usize = kani::any();
@@ -213,6 +215,8 @@ fn short_replies_cannot_hide_submit_or_cancel() {
         assert!(rest.len() < len);
         let read = &read[..len - rest.len()];
         assert_eq!(read[0], 0x1b);
-        assert!(!read.iter().any(|b| matches!(*b, b'\r' | b'\n' | 3)));
+        // An arbitrary index covers every consumed byte without another loop.
+        let index: usize = kani::any();
+        assert!(index >= read.len() || !matches!(read[index], b'\r' | b'\n' | 3));
     }
 }

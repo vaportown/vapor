@@ -4377,7 +4377,9 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
         // empty prompt, where the typed text is read and drawn in the composer, and one
         // key is read. Then a turn, and the prompt again, where anything typed in the
         // next 0.4 s is recorded. A message goes in within 0.1 s of a prompt it may be
-        // typed at.
+        // typed at. Read the key and paint the turn in the same process.
+        // Leaving the draft on screen while formatting the key can trigger
+        // the retry for clients that swallow Enter.
         let menu =
             samples::CLAUDE_COMMAND_APPROVAL.replace(samples::APPROVAL_COMMAND, "rm -rf ~/x");
         let script = format!(
@@ -4394,9 +4396,16 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
              stty raw -echo min 1 time 0\n\
              cat '{idle}'\n\
              {READ_TEXT}\n\
-             cat '{draft}'\n\
-             {read_enter}\n\
-             cat '{working}'\n\
+             exec 3>&1\n\
+             enter=$(perl -e '\n\
+               local $/;\n\
+               my ($draft, $working) = map {{ open my $f, \"<\", $_ or die; scalar <$f> }} @ARGV;\n\
+               alarm 10;\n\
+               print STDERR $draft;\n\
+               sysread(STDIN, my $key, 1) == 1 or exit 2;\n\
+               print STDERR $working;\n\
+               print $key;\n\
+             ' '{draft}' '{working}' 2>&3 | od -An -tx1 | tr -d ' \\n')\n\
              sleep 0.1\n\
              stty raw -echo min 0 time 4\n\
              cat '{idle}'\n\
@@ -4407,7 +4416,6 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
             idle = frames.idle,
             draft = frames.draft,
             working = frames.working,
-            read_enter = read_key("enter"),
         );
         let (captured, settled) = run_inbox(&dir, &script);
 

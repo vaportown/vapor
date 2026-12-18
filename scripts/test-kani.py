@@ -27,7 +27,7 @@ def sample(unreachable=False):
         elif name.startswith("terminal_replies::"):
             checks = [(name, "assertion failed: " + expr) for expr in (
                 "rest.len() < len", "read[0] == 0x1b",
-                r"!read.iter().any(|b| matches!(*b, b'\r' | b'\n' | 3))",
+                r"index >= read.len() || !matches!(read[index], b'\r' | b'\n' | 3)",
             )]
         else:
             checks = [("approval::contains_single_active_subcommand_bytes", "bounds")]
@@ -68,7 +68,8 @@ class ResultTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "UNSATISFIABLE"):
             check(good.replace(witness + "SATISFIED", witness + "UNSATISFIABLE"), 0)
         for text in (
-            "rest.len() < len", "read[0] == 0x1b", r"b'\r' | b'\n' | 3",
+            "rest.len() < len", "read[0] == 0x1b", "index >= read.len()", "read[index]",
+            r"b'\r' | b'\n' | 3",
             "complete six-byte terminal reply", "return after a reply",
             "line feed after a reply", "cancel after a reply",
             name + ".assertion.", name + ".cover.",

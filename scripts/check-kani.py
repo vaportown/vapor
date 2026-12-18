@@ -96,7 +96,7 @@ def check(report, status):
         elif name == REPLY_HARNESS:
             required = {(name, f"assertion failed: {expr}") for expr in (
                 "rest.len() < len", "read[0] == 0x1b",
-                r"!read.iter().any(|b| matches!(*b, b'\r' | b'\n' | 3))",
+                r"index >= read.len() || !matches!(read[index], b'\r' | b'\n' | 3)",
             )}
         elif not any(owner == "approval::contains_single_active_subcommand_bytes"
                      for owner, _ in assertions):
