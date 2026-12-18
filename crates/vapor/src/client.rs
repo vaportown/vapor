@@ -662,7 +662,7 @@ impl LocalPoolStore {
 }
 
 impl PoolTransport for LocalPoolStore {
-    fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+    fn acquire_lease(&self, mut req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
         let mut guard = self
             .state
             .lock()
@@ -670,6 +670,10 @@ impl PoolTransport for LocalPoolStore {
         let now = now_secs();
         let _ = guard.ledger.expire_stale(now);
         let policy = guard.policy.clone();
+        vapor_providers::antigravity::exclude_slot_aliases(&guard.ledger, &mut req, || {
+            std::env::var_os("HOME")
+                .and_then(|home| vapor_providers::host_identity::load_host_id(Path::new(&home)))
+        });
         Ok(guard.ledger.acquire(&req, now, &policy))
     }
 
@@ -4885,6 +4889,40 @@ exit 1
             !std::fs::read_to_string(path)
                 .unwrap()
                 .contains("old@example.test")
+        );
+    }
+
+    // spec[verify harness.slot.exclusive-switching]
+    #[test]
+    fn standalone_leases_cannot_reach_a_paused_login_through_an_old_name() {
+        let store = LocalPoolStore::in_memory();
+        let mut local = sample_account("antigravity:local");
+        local.provider = ProviderKind::Antigravity;
+        let mut active = local.clone();
+        active.id = AccountId("antigravity:work".into());
+        active.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"active"}),
+        );
+        store.upsert_account(local).unwrap();
+        store.upsert_account(active.clone()).unwrap();
+        let request = AcquireLeaseRequest {
+            session_id: SessionId("direct".into()),
+            host_id: HostId("local".into()),
+            provider: ProviderKind::Antigravity,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        store.hold_account(&active.id, "pause".into()).unwrap();
+        assert!(store.acquire_lease(request.clone()).unwrap().is_none());
+        store.upsert_account(active.clone()).unwrap();
+        assert_eq!(
+            store.acquire_lease(request).unwrap().unwrap().account_id,
+            active.id
         );
     }
 

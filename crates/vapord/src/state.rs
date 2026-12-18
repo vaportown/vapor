@@ -5994,7 +5994,7 @@ impl DaemonState {
 
     pub(crate) async fn acquire_from(
         &self,
-        req: AcquireLeaseRequest,
+        mut req: AcquireLeaseRequest,
         local: bool,
     ) -> io::Result<Option<Lease>> {
         if local
@@ -6059,6 +6059,9 @@ impl DaemonState {
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let lifted = ledger.expire_limits(now);
+            vapor_providers::antigravity::exclude_slot_aliases(&ledger, &mut req, || {
+                Some(self.host_id().clone())
+            });
             let acquired = ledger.acquire_with_governor(
                 &req,
                 now,
