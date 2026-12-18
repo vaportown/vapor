@@ -189,3 +189,159 @@ fn local_commands_stay_with_the_selected_working_turn() {
         "{resumed}"
     );
 }
+
+// spec[verify session.timeline.chapter-reader]
+#[test]
+fn a_short_expanded_chapter_keeps_both_directions_and_the_current_turn() {
+    use super::{
+        chapter_response, chapter_session, click_label, scrolling::screen, start_chapters,
+    };
+    use KeyCode::{Enter, Left, Right};
+    use serde_json::json;
+    for middle in [false, true] {
+        let (mut state, _) = chapter_session();
+        state.set_terminal_width(30);
+        let mut history = chapter_response();
+        if middle {
+            history["chapters"].as_array_mut().unwrap().push(json!({
+                "first_turn":5,"last_turn":5,"title":"Full width","summary":"Verified all three sizes."
+            }));
+            history["latest_turn"] = json!({"turn":5,"exchange_id":"e","summary":"Complete."});
+        }
+        let query = start_chapters(&mut state);
+        assert!(state.finish_chapters(&query, Some(history.clone())));
+        if middle {
+            state.handle_key(Left);
+        }
+        assert_eq!(state.handle_key(Enter), Some(TuiAction::ReadChapters));
+        let request = state.pending_chapters().unwrap().clone();
+        history["chapters"][1]["turns"] = json!([
+            {"turn":3,"exchange_id":"e_000000000000000000000003","summary":"Compared the tablets."},
+            {"turn":4,"exchange_id":"e_000000000000000000000004","summary":"The columns fit."}
+        ]);
+        if !middle {
+            history["latest_turn"] = serde_json::Value::Null;
+        }
+        assert!(state.finish_chapters(&request, Some(history)));
+        let name = if middle {
+            "chapter-middle-short.svg"
+        } else {
+            "chapter-latest-short.svg"
+        };
+        let before = support::sized_surface(30, 8, name, |f| ui::draw_frame(f, &state));
+        for text in ["Esc back", "x Original", "Tab turn", "Enter", "← earlier"] {
+            assert!(before.contains(text), "{text} missing in {before}");
+        }
+        assert_eq!(before.contains("→ newer"), middle, "{before}");
+        for (label, away, back) in [("← earlier", Left, Right), ("→ newer", Right, Left)] {
+            if away == Right && !middle {
+                continue;
+            }
+            let mut clicked = state.clone();
+            let mut pressed = state.clone();
+            click_label(&mut clicked, &before, label);
+            // A queued click on the old fold action cannot open the new chapter.
+            click_label(&mut clicked, &before, "Enter");
+            pressed.handle_key(away);
+            let after = screen(&clicked, 30, 8);
+            assert_ne!(after, before.trim_end_matches('\n'));
+            assert_eq!(after, screen(&pressed, 30, 8));
+            clicked.handle_key(back);
+            assert_eq!(screen(&clicked, 30, 8), before.trim_end_matches('\n'));
+        }
+        click_label(&mut state, &before, "Tab turn");
+        let selected = screen(&state, 30, 8);
+        let Some(TuiAction::ReadOriginal(turn)) =
+            super::activate_label(&mut state, &selected, "x Original")
+        else {
+            panic!("{selected}");
+        };
+        assert_eq!(turn.turn, 4);
+    }
+}
+
+// spec[verify session.timeline.live-history] spec[verify session.live.freshness]
+#[test]
+fn chapter_activity_updates_without_moving_the_reader_or_showing_private_messages() {
+    let (mut state, read, _) = super::earlier_chapter();
+    state.set_terminal_width(30);
+    let short = |state: &TuiState, name| {
+        support::sized_surface(30, 8, name, |frame| ui::draw_frame(frame, state))
+    };
+    let mut current = state.selected_task().unwrap().clone();
+    current.headline = "Reading files".into();
+    state.update_tasks(vec![current.clone()]);
+    let reading = short(&state, "chapter-live-reading.svg");
+    assert!(reading.starts_with("Reading files · Codex"), "{reading}");
+    assert!(reading.contains("→ newer"), "{reading}");
+    assert!(reading.contains("Kept the controls"), "{reading}");
+
+    current.state = vapor_proto::TaskState::Waiting;
+    current.headline = "Private command".into();
+    current.attention = Some(TaskAttention {
+        kind: AttentionKind::Permission,
+        message: "Private approval detail".into(),
+        since_secs: 19,
+    });
+    state.update_tasks(vec![current.clone()]);
+    let waiting = short(&state, "chapter-live-approval.svg");
+    assert!(waiting.starts_with("Approval · Codex"), "{waiting}");
+    assert!(!waiting.contains("Private"));
+    assert_eq!(
+        reading.split_once('\n').unwrap().1,
+        waiting.split_once('\n').unwrap().1
+    );
+
+    let Some(TuiAction::ReadOriginal(query)) = state.handle_key(KeyCode::Char('x')) else {
+        panic!("turn selection moved")
+    };
+    assert_eq!(query.turn, 2);
+    let report = serde_json::from_value(serde_json::json!({
+        "state":"ready","host_id":"desk","task_id":"a","session_id":"wrap",
+        "trail_session_id":"codex:22635b11502532f4bbc60355","turn":2,
+        "exchange_id":query.exchange_id, "source_revision":"b".repeat(64),
+        "response":"Verified the second layout.","attachments":[]
+    }))
+    .unwrap();
+    state.finish_original(&query, Some(report));
+    current.attention.as_mut().unwrap().kind = AttentionKind::Question;
+    state.update_tasks(vec![current.clone()]);
+    state.set_terminal_width(128);
+    let question = checkpoint(&state, 128, "chapter-live-question.svg");
+    assert!(
+        question.starts_with("Question · Codex") && !question.contains("Private"),
+        "{question}"
+    );
+    assert!(
+        question.contains("Turn 2 · Original") && question.contains("Verified the second layout."),
+        "{question}"
+    );
+
+    state.handle_key(KeyCode::Esc);
+    current.state = vapor_proto::TaskState::Working;
+    current.attention = None;
+    state.update_tasks(vec![current]);
+    let resumed = checkpoint(&state, 128, "chapter-live-resumed.svg");
+    assert!(
+        resumed.starts_with("Working · Codex") && !resumed.contains("Private"),
+        "{resumed}"
+    );
+    assert!(resumed.contains("Kept the controls") && resumed.contains("Chapter 1 of 2"));
+    assert!(
+        matches!(state.handle_key(KeyCode::Char('x')), Some(TuiAction::ReadOriginal(query)) if query.turn == 2)
+    );
+
+    state.clear_session_summaries();
+    assert!(!state.apply_session_summaries(&read, Some(super::chapter_batch())));
+    state.set_terminal_width(30);
+    let withdrawn = checkpoint(&state, 30, "chapter-live-withdrawn.svg");
+    for retired in [
+        "Working · Codex",
+        "Kept the controls",
+        "Chapter 1 of 2",
+        "Verified the second layout",
+        "Original",
+    ] {
+        assert!(!withdrawn.contains(retired), "{retired}: {withdrawn}");
+    }
+}

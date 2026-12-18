@@ -65,6 +65,47 @@ fn panel_with_review(mission: bool) -> (TuiState, Instant, Panel) {
     (state, now, panel)
 }
 
+#[test]
+fn a_short_panel_keeps_a_direct_return_and_its_guide() {
+    use super::scrolling::screen;
+    use KeyCode::{Char, Esc, F};
+    for (mission, label, image) in [
+        (false, "v Session", "keys-session-short.svg"),
+        (true, "v Mission", "keys-mission-short.svg"),
+    ] {
+        let (mut state, now, _) = panel_with_review(mission);
+        state.set_terminal_width(30);
+        let before = support::sized_surface(30, 8, image, |f| ui::draw_frame(f, &state));
+        assert!(
+            before.contains(label) && before.contains("? Keys"),
+            "{before}"
+        );
+        click_label(&mut state, &before, "? Keys");
+        assert!(screen(&state, 30, 8).contains("Esc back"));
+        state.handle_key(Esc);
+        assert_eq!(screen(&state, 30, 8), before.trim_end_matches('\n'));
+        let mut by_key = state.clone();
+        by_key.handle_key(Char('v'));
+        click_label(&mut by_key, &before, label);
+        let returned = screen(&by_key, 30, 8);
+        assert!(!returned.contains(label), "{returned}");
+        let mut by_click = state.clone();
+        click_label(&mut by_click, &before, label);
+        click_label(&mut by_click, &before, label);
+        assert_eq!(screen(&by_click, 30, 8), returned);
+        state.handle_key(F(2));
+        click_label(&mut state, &before, label);
+        state.handle_key(Char('v'));
+        state.handle_key(Char('?'));
+        state.set_terminal_width(128);
+        let typed = screen(&state, 128, 22);
+        assert!(typed.contains("v?") && !typed.contains(label), "{typed}");
+        state.handle_key(Esc);
+        assert!(screen(&state, 128, 22).contains(label));
+        assert!(state.panel_request(now, true).is_none());
+    }
+}
+
 // spec[verify ui.focus.navigation] spec[verify field.tab.several]
 #[test]
 fn panel_keys_return_to_the_same_tab_and_leave_the_title_to_the_editor() {

@@ -9,6 +9,7 @@ use std::io;
 
 pub const MAX_BYTES: u64 = 4 << 20;
 pub const BLOCK_BYTES: usize = 256 << 10;
+pub const DIRECTORY_FEATURE: &str = "files-directory-person-v1";
 
 #[derive(Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum PreviewKind {

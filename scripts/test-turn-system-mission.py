@@ -6,6 +6,52 @@ import hashlib
 import json
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+
+
+@contextmanager
+def verifying(home, eventually, pool, read, command="summary-verify"):
+    """Hold an in-flight read at the source check without changing its result."""
+    arm = home / ("block-" + command)
+    barrier = home / ("holding-" + command)
+    arm.touch()
+    try:
+        pending = pool.submit(read)
+        eventually(barrier.exists, "The host did not start source verification", 5)
+        yield pending
+    finally:
+        arm.unlink(missing_ok=True)
+        barrier.unlink(missing_ok=True)
+
+
+# spec[verify summary.chapter.latest]
+def cross_publication(home, eventually, issue, read):
+    pause = home / "observe-first-preview"
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        try:
+            pause.touch()
+            with (verifying(home, eventually, pool, read, "summary-input") as excerpt,
+                  verifying(home, eventually, pool, read) as starting):
+                effect = pool.submit(issue, "eligible-context")
+                calls = home / "digest-operating-calls"
+                eventually(lambda: calls.read_text().splitlines() == ["1", "2"], "No second preview", 5)
+                preview = read()
+                assert preview[0]["pending_turn"]["turn"] == 2
+            observed = starting.result(timeout=6)
+            delayed = excerpt.result(timeout=6)
+            with verifying(home, eventually, pool, read) as publishing:
+                pause.unlink()
+                receipt = effect.result(timeout=6)
+                finished = read()
+                assert finished[0]["latest_turn"]["turn"] == 2
+            published = publishing.result(timeout=6)
+            assert observed == preview, ("lost the chapter when the helper started", observed)
+            assert delayed == preview, ("lost the chapter while checking the excerpt", delayed)
+            assert published == finished, ("lost the chapter at publication", published)
+            return receipt
+        finally:
+            pause.unlink(missing_ok=True)
 
 
 def exchange(connection, socket, token, method, path, payload=None, expected_status=None):
@@ -265,7 +311,10 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
         if trail_bin.name!="vapor-trail-0.6.0":
             source.write_text(original)
             trail(["sync","--claude",source])
-            second_effect=issue("eligible-context")
+            if excerpts:
+                second_effect = cross_publication(home, eventually, issue, lambda: visible(local))
+            else:
+                second_effect = issue("eligible-context")
             assert second_effect["state"]=="ok" and second_effect["result"]["microfuel"]==450_000,second_effect
             assert (home/"digest-operating-calls").read_text().splitlines()==["1","2"]
             read=api("GET",route+"&expand=1")
@@ -289,7 +338,10 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             third=trail(["chapters","--from-session",sid])["latest_turn"]["exchange_id"]
             meta=trail(["summary-input"],{"session_id":sid,"exchange_id":third,"metadata_only":True})
             # The preceding call used 0.45 of this Mission's 1 Fuel allowance.
-            boundary=issue("new-objective",third,meta,500_000)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with verifying(home, eventually, pool, lambda: api("GET", route+"&expand=1")) as opening:
+                    boundary = issue("new-objective", third, meta, 500_000)
+                assert opening.result(timeout=6) == api("GET", route+"&expand=1")
             assert boundary["state"]=="ok" and boundary["result"]["observation"]["starts_chapter"],boundary
             assert (home/"digest-operating-calls").read_text().splitlines()==["1","2","3"]
             chapters=api("GET",route)["chapters"]
@@ -305,7 +357,10 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             changed={"action":"suppress","exchange_id":second}
             api("POST","/v1/history/apply",{"session_id":sid,"changes":[changed,changed]},expected_status=400)
             assert api("GET",active)["state"]=="awaiting_qualification"
-            api("POST","/v1/history/apply",{"session_id":sid,"changes":[changed]})
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with verifying(home, eventually, pool, visible) as withdrawing:
+                    api("POST","/v1/history/apply",{"session_id":sid,"changes":[changed]})
+                assert withdrawing.result(timeout=6) == []
             assert all(r["latest_turn"]["exchange_id"]==eid for r in visible())
             assert api("GET",active)["state"]=="revoked"
             policy["grant_id"]="after-withdrawal"

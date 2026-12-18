@@ -112,6 +112,62 @@ pub fn model_limit(account: &AccountRecord, family: Option<&str>, now_secs: u64)
     })
 }
 
+/// Whether this Claude harness's meters put its usage limit on some models alone: the
+/// fresh reading shows both the session and all-model weekly allowances open while at least
+/// one named model (`fable`, `opus`, or `sonnet`) has used up its weekly allowance and
+/// another remains available. Routing skips the exhausted models on this harness
+/// ([`model_limit`]).
+pub fn only_model_limit(account: &AccountRecord, now_secs: u64) -> bool {
+    if account.provider != ProviderKind::Claude || account_limit(account, now_secs) {
+        return false;
+    }
+    let Some(usage) = account.usage.as_ref() else {
+        return false;
+    };
+    // Require an observation within 15 minutes (matching ranking::window_limited's
+    // FRESH_SECS and five default 3-minute probe intervals) so stale meters cannot pass as
+    // current headroom.
+    const FRESH_SECS: u64 = 15 * 60;
+    if !now_secs
+        .checked_sub(usage.observed_at_secs)
+        .is_some_and(|age| age <= FRESH_SECS)
+    {
+        return false;
+    }
+    let window_open = |window: Option<&QuotaWindow>| {
+        window.is_some_and(|w| {
+            w.used < BasisPoints::FULL && w.resets_at_secs.is_none_or(|reset| reset > now_secs)
+        })
+    };
+    if !window_open(usage.five_hour.as_ref()) || !window_open(usage.weekly.as_ref()) {
+        return false;
+    }
+    const CLAUDE_MODEL_GROUPS: [&str; 3] = ["fable", "opus", "sonnet"];
+    let mut any_limited = false;
+    let mut limited_families = [false; 3];
+    for group in &usage.groups {
+        if !CLAUDE_MODEL_GROUPS.contains(&group.name.as_str()) {
+            continue;
+        }
+        if group
+            .weekly
+            .as_ref()
+            .is_some_and(|window| window_limited(window, usage.observed_at_secs, now_secs))
+        {
+            if group.models.is_empty() {
+                return false;
+            }
+            any_limited = true;
+            for (slot, fam) in limited_families.iter_mut().zip(CLAUDE_MODEL_GROUPS) {
+                if group.name == fam || group.models.iter().any(|m| m == fam) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    any_limited && !limited_families.into_iter().all(|full| full)
+}
+
 /// Parses Claude CLI's `--output-format json` payload from a zero-turn `/usage`
 /// invocation into a [`ClaudeUsageReport`].
 ///
@@ -1380,6 +1436,253 @@ mod tests {
         assert!(!window_limited(&window, observed, observed + 901));
         window.used = BasisPoints(9999);
         assert!(!window_limited(&window, observed, observed));
+    }
+
+    #[test]
+    fn only_model_limit_needs_room_in_the_all_model_windows_and_named_models() {
+        use vapor_proto::{AccountId, AccountReadiness, QuotaGroup};
+        let now = 1_000_000;
+        let window = |used| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(now + 86_400),
+            window_secs: 604_800,
+        };
+        let mut account = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("claude:a".into()),
+            label: "a".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: Some(UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(window(1_000)),
+                weekly: Some(window(5_400)),
+                groups: vec![QuotaGroup {
+                    name: "fable".into(),
+                    models: vec!["fable".into()],
+                    five_hour: None,
+                    weekly: Some(window(10_000)),
+                }],
+                earned_reset_available: false,
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        assert!(only_model_limit(&account, now));
+        let usage = account.usage.as_mut().unwrap();
+        // An older probe's group without model names may cover several models.
+        usage.groups[0].models.clear();
+        assert!(!only_model_limit(&account, now));
+        let usage = account.usage.as_mut().unwrap();
+        usage.groups[0].models = vec!["fable".into()];
+        // The all-model weekly allowance used up limits every model.
+        usage.weekly = Some(window(10_000));
+        assert!(!only_model_limit(&account, now));
+        let usage = account.usage.as_mut().unwrap();
+        // Without the all-model windows, nothing says the other models have room.
+        usage.weekly = None;
+        usage.five_hour = None;
+        assert!(!only_model_limit(&account, now));
+        let usage = account.usage.as_mut().unwrap();
+        // No model allowance used up: the limit is not a model's.
+        usage.weekly = Some(window(5_400));
+        usage.groups[0].weekly = Some(window(9_000));
+        assert!(!only_model_limit(&account, now));
+        account.provider = ProviderKind::Codex;
+        assert!(!only_model_limit(&account, now));
+    }
+
+    #[test]
+    fn only_model_limit_rejects_missing_five_hour_window() {
+        use vapor_proto::{AccountId, AccountReadiness, QuotaGroup};
+        let now = 1_000_000;
+        let window = |used| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(now + 86_400),
+            window_secs: 604_800,
+        };
+        let account = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("claude:a".into()),
+            label: "a".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: Some(UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: None,
+                weekly: Some(window(5_400)),
+                groups: vec![QuotaGroup {
+                    name: "fable".into(),
+                    models: vec!["fable".into()],
+                    five_hour: None,
+                    weekly: Some(window(10_000)),
+                }],
+                earned_reset_available: false,
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        assert!(!only_model_limit(&account, now));
+    }
+
+    #[test]
+    fn only_model_limit_rejects_missing_weekly_window() {
+        use vapor_proto::{AccountId, AccountReadiness, QuotaGroup};
+        let now = 1_000_000;
+        let window = |used| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(now + 86_400),
+            window_secs: 604_800,
+        };
+        let account = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("claude:a".into()),
+            label: "a".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: Some(UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(window(1_000)),
+                weekly: None,
+                groups: vec![QuotaGroup {
+                    name: "fable".into(),
+                    models: vec!["fable".into()],
+                    five_hour: None,
+                    weekly: Some(window(10_000)),
+                }],
+                earned_reset_available: false,
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        assert!(!only_model_limit(&account, now));
+    }
+
+    #[test]
+    fn only_model_limit_rejects_stale_meters_and_expired_windows() {
+        use vapor_proto::{AccountId, AccountReadiness, QuotaGroup};
+        let now = 1_000_000;
+        let fresh_window = |used, resets_at_secs| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs,
+            window_secs: 604_800,
+        };
+        let base_usage = UsageSnapshot {
+            observed_at_secs: now,
+            five_hour: Some(fresh_window(1_000, Some(now + 3_600))),
+            weekly: Some(fresh_window(5_400, Some(now + 86_400))),
+            groups: vec![QuotaGroup {
+                name: "fable".into(),
+                models: vec!["fable".into()],
+                five_hour: None,
+                weekly: Some(fresh_window(10_000, Some(now + 86_400))),
+            }],
+            earned_reset_available: false,
+        };
+        let mut account = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("claude:a".into()),
+            label: "a".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: Some(base_usage.clone()),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        assert!(only_model_limit(&account, now));
+
+        // Freshness boundary: 15 minutes (900s) is accepted; 901s or future-dated is stale.
+        account.usage.as_mut().unwrap().observed_at_secs = now - 900;
+        assert!(only_model_limit(&account, now));
+        account.usage.as_mut().unwrap().observed_at_secs = now - 901;
+        assert!(!only_model_limit(&account, now));
+        account.usage.as_mut().unwrap().observed_at_secs = now + 1;
+        assert!(!only_model_limit(&account, now));
+
+        // Expired five_hour or weekly reset timestamps reject the snapshot.
+        account.usage = Some(base_usage.clone());
+        account.usage.as_mut().unwrap().five_hour = Some(fresh_window(1_000, Some(now)));
+        assert!(!only_model_limit(&account, now));
+        account.usage.as_mut().unwrap().five_hour = Some(fresh_window(1_000, Some(now - 1)));
+        assert!(!only_model_limit(&account, now));
+
+        account.usage = Some(base_usage.clone());
+        account.usage.as_mut().unwrap().weekly = Some(fresh_window(5_400, Some(now)));
+        assert!(!only_model_limit(&account, now));
+        account.usage.as_mut().unwrap().weekly = Some(fresh_window(5_400, Some(now - 1)));
+        assert!(!only_model_limit(&account, now));
+
+        // Absent resets_at_secs follows window_limited: allowed while fresh, rejected when stale.
+        account.usage = Some(base_usage);
+        account.usage.as_mut().unwrap().five_hour = Some(fresh_window(0, None));
+        assert!(only_model_limit(&account, now));
+        account.usage.as_mut().unwrap().observed_at_secs = now - 901;
+        assert!(!only_model_limit(&account, now));
+    }
+
+    #[test]
+    fn only_model_limit_rejects_when_every_named_model_group_is_full() {
+        use vapor_proto::{AccountId, AccountReadiness, QuotaGroup};
+        let now = 1_000_000;
+        let window = |used, resets| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(resets),
+            window_secs: 604_800,
+        };
+        let group = |name: &str, used, resets| QuotaGroup {
+            name: name.into(),
+            models: vec![name.into()],
+            five_hour: None,
+            weekly: Some(window(used, resets)),
+        };
+        let mut account = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("claude:a".into()),
+            label: "a".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: Some(UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(window(1_000, now + 3_600)),
+                weekly: Some(window(5_400, now + 86_400)),
+                groups: vec![
+                    group("fable", 10_000, now + 86_400),
+                    group("opus", 10_000, now + 86_400),
+                    group("sonnet", 10_000, now + 86_400),
+                ],
+                earned_reset_available: false,
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        assert!(!only_model_limit(&account, now));
+
+        // If one named group still has room, or its full window already reset, routing continues.
+        account.usage.as_mut().unwrap().groups[2].weekly = Some(window(3_000, now + 86_400));
+        assert!(only_model_limit(&account, now));
+
+        account.usage.as_mut().unwrap().groups[2].weekly = Some(window(10_000, now));
+        assert!(only_model_limit(&account, now));
     }
 
     #[test]

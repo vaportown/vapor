@@ -10,6 +10,7 @@ use vapor_proto::{
     missions::local::{Keep, Prompt},
     session_approval::Subject,
 };
+use vapor_store::mission_effects::limits;
 
 pub(super) fn routes() -> Router<DaemonState> {
     Router::new()
@@ -19,6 +20,10 @@ pub(super) fn routes() -> Router<DaemonState> {
         )
         .route("/missions/kept", get(page))
         .route("/missions/{mission}/prompt", post(prompt))
+        .route(
+            "/missions/{mission}/limits",
+            post(limit).layer(DefaultBodyLimit::max(4096)),
+        )
 }
 
 #[derive(serde::Deserialize)]
@@ -62,6 +67,7 @@ enum Action {
     Keep(Keep),
     Page(Option<String>),
     Prompt(String, Prompt),
+    Limit(String, limits::Request),
 }
 
 impl Action {
@@ -106,6 +112,14 @@ impl Action {
                 Ok(page)
             }
             Self::Prompt(id, body) => db.prompt_kept_mission(&id, writer, &body, now),
+            Self::Limit(id, body) => db.mission_limit_request(
+                writer,
+                &id,
+                &body,
+                now,
+                vapor_core::settings::MAX_DEFINITION_BYTES,
+                crate::mission_shadow::preview_start_limit,
+            ),
         }
     }
 }
@@ -127,9 +141,10 @@ async fn local(
         }
         let host = &state.host_id().0;
         let addressed = match &action {
-            Action::Keep(body) => &body.subject.host_id,
+            Action::Keep(body) => body.subject.host_id.as_str(),
             Action::Prompt(_, body) => &body.host_id,
             Action::Page(_) => host,
+            Action::Limit(_, body) => body.host(),
         };
         if addressed != host || target.is_some_and(|id| id != *host) {
             return Ok(refused(StatusCode::NOT_FOUND, "host"));
@@ -163,6 +178,18 @@ async fn page(caller: Caller, Query(page): Query<Page>) -> Response {
     local(caller, page.host_id, Action::Page(page.after)).await
 }
 
+async fn limit(
+    caller: Caller,
+    Path(mission): Path<String>,
+    Query(target): Query<Selection>,
+    Json(raw): Json<Box<RawValue>>,
+) -> Response {
+    let Some(body) = object(&raw) else {
+        return refused(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+    };
+    local(caller, target.host_id, Action::Limit(mission, body)).await
+}
+
 async fn prompt(
     caller: Caller,
     Path(mission): Path<String>,
@@ -174,6 +201,9 @@ async fn prompt(
     };
     local(caller, target.host_id, Action::Prompt(mission, body)).await
 }
+
+#[cfg(test)]
+mod limit_tests;
 
 #[cfg(test)]
 mod tests {

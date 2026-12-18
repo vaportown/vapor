@@ -8,8 +8,14 @@
 mod lab;
 #[path = "common/pair.rs"]
 mod pair;
+#[path = "common/picture_link.rs"]
+mod picture_link;
+#[path = "common/pictures.rs"]
+mod pictures;
 #[path = "../../vapor-view/tests/sim/mod.rs"]
 mod sim;
+#[path = "common/watch.rs"]
+mod watch;
 
 use pair::{Pair, Topology};
 use rand::{Rng, SeedableRng};

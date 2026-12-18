@@ -47,7 +47,7 @@ pub(crate) enum WidgetId {
         usize,
     ),
     Page(String, String),
-    FocusSession,
+    FocusDetail,
     NewPrompt,
     Search,
     RexPane,
@@ -442,7 +442,7 @@ impl TuiState {
             return None;
         }
         // Check the panel's current focus before an outside click can release it.
-        if left && target == WidgetId::FocusSession {
+        if left && target == WidgetId::FocusDetail {
             if self.keyboard_owner() == KeyboardOwner::Panel {
                 self.panel_key(KeyCode::Char('v'));
             }

@@ -7,7 +7,7 @@ use super::{SessionSource, TuiAction, TuiState};
 use crate::{
     document::{Document, row_starts, source_text},
     pointer::WidgetId,
-    ui::{color, shortcut_rows_with_targets},
+    ui::{SEPARATOR, color, shortcut_rows_with_separator},
     wrapped::Wrapped,
 };
 use crossterm::event::KeyCode as Key;
@@ -15,6 +15,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
+    text::{Line, Span},
     widgets::Paragraph,
 };
 use serde::Deserialize;
@@ -670,6 +671,11 @@ impl Reader {
         if area.is_empty() {
             return;
         }
+        // A middle chapter needs six actions. At 30×8 the two compact
+        // rows fit exactly, keeping both arrows and four lines of text.
+        let rows = (area.height / 3).clamp(1, 3);
+        let middle = self.index > 0 && self.index + 1 < self.count();
+        let compact = rows < 3 && area.width < if middle { 36 } else { 32 };
         let mut actions = vec![("Esc back", Key::Esc)];
         if state.original.is_some() {
             actions.push(("x Collapse", Key::Char('x')));
@@ -686,6 +692,7 @@ impl Reader {
                 .and_then(|h| h.chapters.get(self.index));
             let enter = match current {
                 None => "Enter retry",
+                Some(c) if c.turns.is_some() && compact && middle => "Enter fold",
                 Some(c) if c.turns.is_some() => "Enter collapse",
                 Some(_) => "Enter turns",
             };
@@ -699,13 +706,14 @@ impl Reader {
         }
         let mut targets = Vec::new();
         let labels = actions.iter().map(|a| a.0).collect::<Vec<_>>();
-        let hints = shortcut_rows_with_targets(
+        let hints = shortcut_rows_with_separator(
             area.width,
-            (area.height / 3).clamp(1, 3),
+            rows,
             &labels,
+            if compact { "  " } else { SEPARATOR },
             |i, rect| targets.push((rect, actions[i].1)),
         );
-        let [body, border, footer] = Layout::vertical([
+        let [mut body, border, footer] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(1),
             Constraint::Length(hints.len() as u16),
@@ -718,6 +726,27 @@ impl Reader {
         frame.render_widget(Paragraph::new(hints), footer);
         if body.is_empty() {
             return;
+        }
+        // spec[impl session.timeline.live-history]
+        // Keep the selected session's public state outside the scrollable
+        // document. Activity can change without a new summary or original.
+        if body.height >= 3
+            && self.history.is_some()
+            && state.chapter_source() == Some(&self.selected)
+            && let Some(row) = state.selected_session_row()
+        {
+            let (status, ink) = crate::workspace::session_status(state, row);
+            let mut line = Line::styled(status, Style::new().fg(ink).add_modifier(Modifier::BOLD));
+            let provider = crate::ui::provider(row.task.provider).1;
+            if line.width() + provider.len() + 3 <= usize::from(body.width) {
+                line.push_span(Span::styled(
+                    format!(" · {provider}"),
+                    Style::new().fg(color(surface::MUTED)),
+                ));
+            }
+            frame.render_widget(line, Rect::new(body.x, body.y, body.width, 1));
+            body.y += 1;
+            body.height -= 1;
         }
         if state.original.is_some()
             && let Some(link) = self.links.get(self.cursor)
