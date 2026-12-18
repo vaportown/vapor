@@ -47,11 +47,21 @@ fn read(dir: &Path) -> io::Result<Marks> {
     Ok(marks)
 }
 
-fn locked(dir: &Path) -> io::Result<File> {
+struct TerminalLock(File);
+
+impl Drop for TerminalLock {
+    fn drop(&mut self) {
+        // On Unix, a child between fork and exec can keep our file
+        // description alive. End the lock when the write finishes.
+        let _ = self.0.unlock();
+    }
+}
+
+fn locked(dir: &Path) -> io::Result<TerminalLock> {
     let file = vapor_os::private_file::open_app_record(&dir.join("terminal.lock"), true)?
         .ok_or(io::ErrorKind::NotFound)?;
     file.try_lock()?;
-    Ok(file)
+    Ok(TerminalLock(file))
 }
 
 fn write(dir: &Path, request: &Request) -> io::Result<Marks> {

@@ -121,6 +121,22 @@ fn no_extra_or_ambiguous_data_can_confirm_a_close() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn an_inherited_descriptor_does_not_extend_a_terminal_write() {
+    let temp = fixture();
+    let dir = temp.path().join("grid");
+    let (_, pin) = select("task-alpha", Marks::default(), Change::Pin);
+    let guard = locked(&dir).unwrap();
+    // A child between fork and exec still refers to the open file.
+    let inherited = guard.0.try_clone().unwrap();
+    assert!(write(&dir, &pin).is_err());
+    drop(guard);
+    let pinned = write(&dir, &pin).unwrap();
+    assert_eq!(read(&dir).unwrap(), pinned);
+    drop(inherited);
+}
+
 // spec[verify session.grid.pin] spec[verify session.archive.reversible+2]
 #[test]
 fn private_marks_survive_restarts_and_do_not_overwrite_another_terminal() {
