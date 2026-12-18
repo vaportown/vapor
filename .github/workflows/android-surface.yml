@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - 'crates/vapor-app-core/**'
-      - 'crates/vapor-core/**'
+      - 'crates/vapor-library/**'
       - 'crates/vapor-proto/**'
       - 'crates/vapor-store/**'
       - 'crates/vapor-os/**'

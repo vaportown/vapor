@@ -17,6 +17,9 @@ private def trimStr (s : String) : String :=
 private def parseNat? (s : String) : Option Nat :=
   (trimStr s).toNat?
 
+private def parseSeconds? (s : String) : Option Nat :=
+  (parseNat? s).filter (· < 2 ^ 64)
+
 private def parseBool? (s : String) : Option Bool :=
   match trimStr s with
   | "0" | "false" => some false
@@ -80,19 +83,32 @@ private def parseWindow? (s : String) : Except String (Option QuotaWindow) := do
   match t.splitOn "," with
   | [usedStr, winStr, resetStr] =>
     let some usedNat := parseNat? usedStr | throw "BAD_WINDOW_USED"
-    let some winSecs := parseNat? winStr | throw "BAD_WINDOW_SECS"
+    let some winSecs := parseSeconds? winStr | throw "BAD_WINDOW_SECS"
     if h : usedNat ≤ bpFull then
       let resetOpt ←
         if trimStr resetStr == "-" then
           pure none
         else
-          match parseNat? resetStr with
+          match parseSeconds? resetStr with
           | some r => pure (some r)
           | none => throw "BAD_WINDOW_RESET"
       return some { used := ⟨usedNat, h⟩, resetsAtSecs := resetOpt, windowSecs := winSecs }
     else
       throw "BPS_OUT_OF_RANGE"
   | _ => throw "BAD_WINDOW_SPEC"
+
+private def parsePairs : List String → Except String (List QuotaGroup)
+  | [] => pure []
+  | five :: week :: rest => do
+    let pair := (← parseWindow? five, ← parseWindow? week)
+    return pair :: (← parsePairs rest)
+  | _ => throw "BAD_GROUP"
+
+private def parseGroups (fields : List String) : Except String (List QuotaGroup) := do
+  let count :: pairs := fields | return []
+  let some n := parseNat? count | throw "BAD_GROUP_COUNT"
+  if n * 2 != pairs.length then throw "BAD_GROUP_COUNT"
+  parsePairs pairs
 
 private def handleCommand (state : PoolState) (parts : List String) :
     Except String (PoolState × String) := do
@@ -108,13 +124,15 @@ private def handleCommand (state : PoolState) (parts : List String) :
     let out :=
       s!"OK\tRANK_KEY\t{formatBool rk.demoted}\t{formatBand rk.band}\t{rk.score}\t{rk.activeSessions}\t{rk.remainingBps}\t{rk.accountId}"
     return (state, out)
-  | ["UPSERT", id, provStr, readyStr, pinnedStr, imgStr, obsStr, fiveStr, weekStr] =>
+  | "UPSERT" :: id :: provStr :: readyStr :: pinnedStr :: imgStr :: obsStr ::
+      fiveStr :: weekStr :: fields =>
     let some provider := parseProvider? provStr | throw "BAD_PROVIDER"
     let some ready := parseBool? readyStr | throw "BAD_READY"
     let some supportsImages := parseBool? imgStr | throw "BAD_IMAGES"
-    let some observedAt := parseNat? obsStr | throw "BAD_OBSERVED"
+    let some observedAt := parseSeconds? obsStr | throw "BAD_OBSERVED"
     let five ← parseWindow? fiveStr
     let week ← parseWindow? weekStr
+    let groups ← parseGroups fields
     let entry : AccountEntry :=
       { id := id
         provider := provider
@@ -123,11 +141,15 @@ private def handleCommand (state : PoolState) (parts : List String) :
         supportsImages := supportsImages
         observedAtSecs := observedAt
         fiveHour := five
-        weekly := week }
+        weekly := week
+        groups := groups }
     let state' := upsertAccount state entry
     let act := activeSessions state' id
     let fr := activeFrontier state' id
     return (state', s!"OK\tUPSERT\t{act}\t{fr}")
+  | ["METER", id] =>
+    let some acc := state.accounts.find? (·.id == id) | throw "MISSING_ACCOUNT"
+    return (state, s!"OK\tMETER\t{acc.groups.length}\t{acc.observedAtSecs}\t{meterEnd acc}")
   | ["RANK_POOL", nowStr] =>
     let some nowSecs := parseNat? nowStr | throw "BAD_NOW"
     let ranked := rankAccounts state nowSecs

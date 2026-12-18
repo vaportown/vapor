@@ -85,33 +85,36 @@ pub fn generate_identity_icon_png(
         SESSION_FALLBACK_GLYPHS[usize::from(digest[5]) % SESSION_FALLBACK_GLYPHS.len()].to_owned();
     let [r, g, b, _] = parse_hex_rgba(&accent_hex);
     let dim = size_px.clamp(16, 512);
-    let mut pixmap = Pixmap::new(dim, dim).ok_or("invalid icon dimensions")?;
-    pixmap.fill(Color::from_rgba8(0x18, 0x20, 0x2b, 255));
-    let mut paint = Paint {
-        anti_alias: false,
-        ..Paint::default()
-    };
-    paint.set_color_rgba8(r, g, b, 255);
-    let edge = |cell: u32| ((cell * dim + 3) / 7) as f32;
+    // All cells are opaque and their edges fall on integer pixels.
+    let width = dim as usize;
+    let mut pixels = vec![[0x18, 0x20, 0x2b, 255]; width * width];
+    let paint = [r, g, b, 255];
+    let edge = |cell: usize| (cell * width + 3) / 7;
     for y in 0..5 {
         let bits = match y {
             0 => top,
-            _ => match digest[y as usize] & 7 {
+            _ => match digest[y] & 7 {
                 0 => 2,
                 row => row,
             },
         };
         for x in 0..5 {
             if bits & (1 << x.min(4 - x)) != 0 {
-                let rect =
-                    tiny_skia::Rect::from_ltrb(edge(x + 1), edge(y + 1), edge(x + 2), edge(y + 2))
-                        .ok_or("invalid avatar cell")?;
-                pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+                let columns = edge(x + 1)..edge(x + 2);
+                for line in edge(y + 1)..edge(y + 2) {
+                    let row = line * width;
+                    pixels[row + columns.start..row + columns.end].fill(paint);
+                }
             }
         }
     }
-    let png_bytes = pixmap
-        .encode_png()
+    let mut png_bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png_bytes, dim, dim);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(pixels.as_flattened()))
         .map_err(|e| format!("failed encoding procedural icon PNG: {e}"))?;
     let sha256 = hex_encode(&Sha256::digest(&png_bytes));
     Ok(ProceduralIcon {
@@ -280,6 +283,38 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path
 #[cfg(test)]
 mod avatar_tests {
     use super::*;
+
+    #[test]
+    fn opaque_cells_preserve_the_png_hash_used_by_session_art() {
+        // Captured with the rectangle renderer. A decoded pixel match alone
+        // would miss a change in the keys used to look up persisted images.
+        for (kind, size, expected) in [
+            (
+                AvatarKind::Session,
+                0,
+                "a885aa0cb81850401ecd296fa82cd61531e14fd89cec839dbf848e43cb1f98b4",
+            ),
+            (
+                AvatarKind::Mission,
+                17,
+                "f1c0edb0adec8e5232e69830ba316c8e04fac3c1f4832c3e0cc06526e32534d2",
+            ),
+            (
+                AvatarKind::Session,
+                128,
+                "5e6fe585dfdff76060133af02befc0a4d25887a9b75e61dfbab253e079e44819",
+            ),
+            (
+                AvatarKind::Mission,
+                u32::MAX,
+                "ea0c523c925b4d8e4e4586ed5cf47a264b879f02b6e5023a1e5a62f9abdb3f29",
+            ),
+        ] {
+            let icon = generate_identity_icon_png(kind, "example-42", None, size).unwrap();
+            assert_eq!(hex_encode(&Sha256::digest(&icon.png_bytes)), expected);
+            assert_eq!(icon.sha256, expected);
+        }
+    }
 
     #[test]
     fn session_and_mission_match_the_native_reference_tiles() {
