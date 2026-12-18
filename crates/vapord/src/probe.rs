@@ -36,6 +36,7 @@ use vapor_providers::claude_usage::{is_weekly_reset_candidate, probe_claude_usag
 use vapor_providers::codex_rpc::probe_codex_usage_sync;
 
 const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const RESET_JITTER_SECS: u64 = 60;
 const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const CLAUDE_BROWSER_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_RESET_CACHE_TTL_OFFER_SECS: u64 = 300;
@@ -423,6 +424,47 @@ pub(crate) fn claude_model_only_session_limit(
         && vapor_providers::claude_usage::only_model_limit(fresh, now_secs)
 }
 
+/// Antigravity does not identify the refused group in every session.
+/// A native reading must cover both families, and every open window must
+/// have started after the refusal. Room in the old windows is insufficient.
+// spec[impl session.rotation.at-limit]
+pub(crate) fn antigravity_windows_renewed(
+    current: &AccountRecord,
+    usage: &UsageSnapshot,
+    now_secs: u64,
+) -> bool {
+    let Some(Some(noted)) = vapor_core::lease::session_limit_noted_at(current, now_secs) else {
+        return false;
+    };
+    let Some(deadline) = vapor_core::ranking::lifts_at(&current.readiness) else {
+        return false;
+    };
+    if vapor_core::ranking::operator_hold(&current.readiness) {
+        return false;
+    }
+    let renewed = |window: &Option<QuotaWindow>, span: u64| {
+        window.as_ref().is_some_and(|w| {
+            w.used < BasisPoints::FULL
+                && w.window_secs == span
+                && w.resets_at_secs.is_some_and(|reset| {
+                    reset > now_secs
+                        && reset <= now_secs.saturating_add(span)
+                        && reset.abs_diff(deadline) > RESET_JITTER_SECS
+                        && reset.saturating_sub(span) > noted.saturating_add(RESET_JITTER_SECS)
+                })
+        })
+    };
+    usage.observed_at_secs == now_secs
+        && usage.groups.len() == 2
+        && ["gemini", "3p"].iter().all(|name| {
+            usage.groups.iter().any(|g| {
+                g.name == *name
+                    && renewed(&g.five_hour, FIVE_HOUR_WINDOW_SECS)
+                    && renewed(&g.weekly, WEEKLY_WINDOW_SECS)
+            })
+        })
+}
+
 /// A session can limit the entire account without identifying the meter.
 /// Release it early only after seeing the capped meter's replacement. A
 /// different meter can roll over while the original limit is in force.
@@ -432,7 +474,6 @@ fn stale_codex_session_limit(
     fresh_usage: &UsageSnapshot,
     now_secs: u64,
 ) -> bool {
-    const RESET_JITTER_SECS: u64 = 60;
     let vapor_proto::AccountReadiness::Limited {
         resets_at_secs: Some(limit_until),
         reason,
@@ -2152,6 +2193,84 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         // With the all-model weekly allowance used up, the whole harness waits.
         fresh.usage.as_mut().unwrap().weekly = Some(week(10_000));
         assert!(!claude_model_only_session_limit(&current, &fresh, now));
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_session_refusal_outlives_any_one_antigravity_meter() {
+        let now = 1_797_264_777;
+        let noted = now - 80_000;
+        let mut ledger = vapor_core::lease::PoolLedger::new();
+        let account = sample_account("antigravity:local", "local", ProviderKind::Antigravity);
+        let id = account.id.clone();
+        ledger.upsert_account(account);
+        let current = ledger
+            .note_account_limit(&id, now + 150_000, noted)
+            .unwrap();
+        let open = parse_agy_usage_json(
+            &serde_json::json!({
+                "buckets": [
+                    {"id":"3p-5h","remaining_fraction":0.1,"reset_time":now + 300},
+                    {"id":"3p-weekly","remaining_fraction":0.2,"reset_time":now + 580_000},
+                    {"id":"gemini-5h","remaining_fraction":0.8,"reset_time":now + 3_000},
+                    {"id":"gemini-weekly","remaining_fraction":0.4,"reset_time":now + 590_000},
+                ]
+            })
+            .to_string(),
+            now,
+        )
+        .unwrap();
+        let renewed = |usage: &UsageSnapshot| antigravity_windows_renewed(&current, usage, now);
+        assert!(renewed(&open));
+        for family in 0..2 {
+            let mut missing = open.clone();
+            missing.groups.remove(family);
+            assert!(!renewed(&missing));
+            for short in [true, false] {
+                let reject = |replacement| {
+                    let mut sample = open.clone();
+                    let g = &mut sample.groups[family];
+                    if short {
+                        g.five_hour = replacement;
+                    } else {
+                        g.weekly = replacement;
+                    }
+                    assert!(!renewed(&sample));
+                };
+                reject(None);
+                let secs = if short {
+                    FIVE_HOUR_WINDOW_SECS
+                } else {
+                    WEEKLY_WINDOW_SECS
+                };
+                let mut meter = QuotaWindow {
+                    used: BasisPoints::FULL,
+                    window_secs: secs,
+                    resets_at_secs: Some(now + 100),
+                };
+                reject(Some(meter.clone()));
+                meter.used = BasisPoints(100);
+                for reset in [None, Some(now), Some(now + secs + 1), Some(noted + secs)] {
+                    meter.resets_at_secs = reset;
+                    reject(Some(meter.clone()));
+                }
+            }
+        }
+        let mut stale = open.clone();
+        stale.observed_at_secs = noted;
+        assert!(!renewed(&stale));
+        let mut legacy = current.clone();
+        legacy.facets.clear();
+        assert!(!antigravity_windows_renewed(&legacy, &open, now));
+        let mut held = current.clone();
+        held.readiness = vapor_core::ranking::hold_readiness("manual".into(), Some(now + 600));
+        assert!(!antigravity_windows_renewed(&held, &open, now));
+        let mut unknown = open.clone();
+        unknown.groups[0].name = "unknown".into();
+        assert!(!renewed(&unknown));
+        let mut bad_span = open.clone();
+        bad_span.groups[1].weekly.as_mut().unwrap().window_secs = 0;
+        assert!(!renewed(&bad_span));
     }
 
     #[test]
