@@ -23,15 +23,21 @@ use std::{
 use vapor_core::mission_routing::MissionRoutingPreferences;
 use vapor_proto::{ProviderKind, surface};
 
+mod summaries;
+pub use summaries::SummarySetup;
+
 pub type Request = fn(Action) -> io::Result<JoinHandle<Step>>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
     Check,
     Install,
     Start,
     Retry,
     Import,
+    SummaryStatus,
+    Summarize(SummarySetup),
+    Originals(String),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -50,6 +56,9 @@ pub enum Step {
         unavailable: usize,
         preferences: Option<MissionRoutingPreferences>,
     },
+    Summaries(SummarySetup),
+    Review(SummarySetup),
+    Unconfirmed,
     Workspace,
     Quit,
 }
@@ -85,9 +94,15 @@ impl Panel {
     pub fn key(&mut self, key: KeyCode) -> Option<Action> {
         use KeyCode::*;
         // Separate keys keep a repeated installation command from consenting to import.
+        if let Step::Summaries(setup) = &mut self.step
+            && setup.change(key)
+        {
+            self.offset = 0;
+            return None;
+        }
         let action = match (&self.step, key) {
             (_, Char('q')) => return self.finish(Step::Quit),
-            (Step::Waiting(Action::Check | Action::Retry), Esc) => {
+            (Step::Waiting(Action::Check | Action::Retry | Action::SummaryStatus), Esc) => {
                 return self.finish(Step::Workspace);
             }
             (Step::Waiting(_), _) => return None,
@@ -96,7 +111,16 @@ impl Panel {
             (Step::Routing { .. } | Step::Unavailable, Esc) => {
                 return self.finish(Step::AddHarnesses);
             }
-            (_, Esc) | (Step::Routing { .. } | Step::Unavailable, Enter) => {
+            (Step::Routing { .. }, Enter) | (Step::Unconfirmed, Char('r')) => Action::SummaryStatus,
+            (Step::Summaries(setup), Char('s')) if setup.selected().is_some() => {
+                return self.finish(Step::Review(setup.clone()));
+            }
+            (Step::Summaries(setup), Char('o')) => Action::Originals(setup.host.clone()),
+            (Step::Review(setup), Esc) => return self.finish(Step::Summaries(setup.clone())),
+            (Step::Review(setup), Char('y')) if self.visible > 0 && self.offset >= self.last => {
+                Action::Summarize(setup.clone())
+            }
+            (_, Esc) | (Step::Unavailable | Step::Unconfirmed, Enter) => {
                 return self.finish(Step::Workspace);
             }
             (Step::Install, Char('i')) | (Step::ResumeInstall, Char('r')) => Action::Install,
@@ -121,7 +145,7 @@ impl Panel {
             }
             _ => return None,
         };
-        self.update(Step::Waiting(action));
+        self.update(Step::Waiting(action.clone()));
         Some(action)
     }
 
@@ -164,8 +188,14 @@ impl Panel {
                     Action::Install => "Installing the local service…",
                     Action::Start => "Starting the local service…",
                     Action::Import => "Finding and importing sign-ins…",
+                    Action::SummaryStatus => "Checking summary settings and models on this host…",
+                    Action::Summarize(_) | Action::Originals(_) => "Confirming your summary settings…",
                 };
-                (if *action == Action::Import { add } else { service }, vec![message.into()])
+                (match action {
+                    Action::Import => add,
+                    Action::SummaryStatus | Action::Summarize(_) | Action::Originals(_) => "Session summaries",
+                    _ => service,
+                }, vec![message.into()])
             }
             Step::Install => (service, vec![
                 "Vapor uses a local service to manage your sign-ins and sessions.".into(),
@@ -241,6 +271,12 @@ impl Panel {
                 lines.push("Vapor picks a subscription based on quota and active sessions.".into());
                 ("Set up routing", lines)
             }
+            Step::Summaries(setup) => ("Session summaries", setup.options()),
+            Step::Review(setup) => ("Review summaries", setup.disclosure()),
+            Step::Unconfirmed => ("Check summary settings",vec![
+                "Vapor couldn’t confirm your choice. Retry to read the host’s settings, or continue without changes.".into(),
+                "Use vapor history auto-summaries status to check this host.".into(),
+            ]),
             Step::Workspace | Step::Quit => ("", Vec::new()),
         }
     }
@@ -270,7 +306,23 @@ impl Panel {
                 ("Enter Open workspace", Enter),
             ],
             Step::AddHarnesses | Step::SignIn => vec![("f Find and import", Char('f'))],
-            Step::Routing { .. } => vec![("Enter Open workspace", Enter)],
+            Step::Routing { .. } => vec![("Enter Summaries", Enter)],
+            Step::Summaries(ref setup) => {
+                let mut options = vec![("o Original replies", Char('o'))];
+                if setup.selected().is_some() {
+                    options.insert(0, ("s Review summaries", Char('s')));
+                    options.push(("a Sources", Char('a')));
+                    if setup.has_models() {
+                        options.push(("m Model", Char('m')));
+                    }
+                    if setup.has_efforts() {
+                        options.push(("e Effort", Char('e')));
+                    }
+                }
+                options
+            }
+            Step::Review(_) => vec![("y Send to Claude Sonnet", Char('y'))],
+            Step::Unconfirmed => vec![("r Retry", Char('r')), ("Enter Continue", Enter)],
             _ => Vec::new(),
         };
         if matches!(self.step, Step::Routing { .. }) && !self.details {
@@ -278,10 +330,19 @@ impl Panel {
         }
         if !matches!(
             self.step,
-            Step::Waiting(Action::Install | Action::Start | Action::Import)
+            Step::Waiting(
+                Action::Install
+                    | Action::Start
+                    | Action::Import
+                    | Action::Summarize(_)
+                    | Action::Originals(_)
+            )
         ) {
             keys.push((
-                if matches!(self.step, Step::Routing { .. } | Step::Unavailable) {
+                if matches!(
+                    self.step,
+                    Step::Routing { .. } | Step::Unavailable | Step::Review(_)
+                ) {
                     "Esc Back"
                 } else {
                     "Esc Skip"
@@ -441,8 +502,53 @@ mod tests {
         );
         assert_eq!(panel.last, 0, "{compact}");
         assert!(!compact.contains("↓ Down"));
-        panel.key(KeyCode::Enter);
-        assert_eq!(panel.step, Step::Workspace);
+        assert_eq!(panel.key(KeyCode::Enter), Some(Action::SummaryStatus));
+        assert_eq!(panel.step, Step::Waiting(Action::SummaryStatus));
+    }
+
+    // spec[verify summary.turn.automatic] spec[verify helper.vendor-setting]
+    #[test]
+    fn setup_needs_a_separate_review_before_sending_and_can_choose_replies() {
+        let choice = SummarySetup::new(
+            "test".into(),
+            vec![
+                ("sonnet".into(), vec!["low".into(), "medium".into()]),
+                ("claude-sonnet-4-6".into(), vec!["low".into()]),
+            ],
+        );
+        let mut panel = Panel::new(Step::Summaries(choice.clone()));
+        let wide = screen(&mut panel, 82, 25);
+        assert!(wide.contains("Recommended") && wide.contains("Claude Sonnet"));
+        assert_eq!(panel.key(KeyCode::Enter), None);
+        assert_eq!(panel.key(KeyCode::Char('a')), None);
+        assert_eq!(panel.key(KeyCode::Char('e')), None);
+        assert_eq!(panel.key(KeyCode::Char('s')), None);
+        let narrow = screen(&mut panel, 30, 12);
+        assert!(narrow.contains("Review"));
+        assert_eq!(panel.key(KeyCode::Char('s')), None);
+        assert_eq!(
+            panel.key(KeyCode::Char('y')),
+            None,
+            "consent below the fold"
+        );
+        panel.key(KeyCode::End);
+        let Some(Action::Summarize(send)) = panel.key(KeyCode::Char('y')) else {
+            panic!("expected confirmed selection");
+        };
+        assert!(send.all);
+        assert_eq!(send.selected(), Some(("sonnet", "medium")));
+        assert_eq!(panel.key(KeyCode::Char('y')), None);
+        let mut cancel = Panel::new(Step::Summaries(choice.clone()));
+        cancel.key(KeyCode::Char('s'));
+        cancel.key(KeyCode::Esc);
+        assert_eq!(cancel.key(KeyCode::Char('y')), None);
+        assert_eq!(
+            cancel.key(KeyCode::Char('o')),
+            Some(Action::Originals("test".into()))
+        );
+        let mut unavailable = Panel::new(Step::Summaries(SummarySetup::new("test".into(), vec![])));
+        assert_eq!(unavailable.key(KeyCode::Char('s')), None);
+        assert_eq!(unavailable.key(KeyCode::Char('y')), None);
     }
 
     #[test]

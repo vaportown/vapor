@@ -1404,7 +1404,7 @@ USAGE:
   vapor links status|on|off [--json-stdin]           Manage saving from replies or your writing
   vapor panel read [--json-stdin] | set --json-stdin   Read or arrange conversation tabs
   vapor panel context                                  Read this session's panel, project and title
-  vapor history auto-summaries (status|off|on --source claude|all --daily-fuel N --turn-fuel N)
+  vapor history auto-summaries (status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL])
   vapor history chapters --query-stdin    Read chapters for a local session
   vapor history turn --query-stdin        Open a local reply and its attachment list
   vapor history attachment --query-stdin  Read one attachment from a verified turn
@@ -3071,11 +3071,9 @@ async fn run_provider(
         };
         // A message that arrives as the session ends has nobody to type it.
         let lost_tx = event_tx.clone();
-        let lost = move |id| {
-            let _ = lost_tx.send(ToDaemon::InboxSettled(
-                id,
-                crate::autopilot::INBOX_SESSION_ENDED,
-            ));
+        let lost = move |id: String| {
+            let outcome = crate::autopilot::untyped_on_exit(&id);
+            let _ = lost_tx.send(ToDaemon::InboxSettled(id, outcome));
         };
         let reset_watch = Arc::clone(&inbox_recipient);
         let poller = spawn_session_task(

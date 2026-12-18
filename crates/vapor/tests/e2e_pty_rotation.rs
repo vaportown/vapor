@@ -4664,6 +4664,45 @@ perl -e '
         );
     }
 
+    // spec[verify journal.unknown-no-repeat]
+    fn real_pty_mission_prompt_gets_one_enter_across_a_lost_redraw() {
+        let dir = unique_temp_dir("mission-redraw");
+        let frames = inbox_frames(&dir);
+        // The child consumes Enter but leaves the draft on the terminal past
+        // the retry interval. Record every subsequent byte at the reader.
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 1 time 0\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = '{INBOX_E2E_TYPED}' ] || exit 2\n\
+             cat '{draft}'\n\
+             {READ_ENTER}\n\
+             stty raw -echo min 0 time 15\n\
+             {extra}\n\
+             printf '\\033[2J\\033[HAFTER=[%s]\\r\\n' \"$extra\"\n",
+            idle = frames.idle,
+            draft = frames.draft,
+            extra = read_key("extra"),
+        );
+        let id = "mission/sample#fx=1:1.0";
+        let (captured, settled) = run_inbox_message(
+            &dir,
+            &script,
+            ProviderKind::Claude,
+            200,
+            Duration::from_millis(60),
+            InboxMessage::simple(id, "Check lint failed on abc1234.\n  Log: /tmp/lint.log"),
+            None,
+        );
+        assert!(captured.contains("AFTER=[]"), "captured:\n{captured}");
+        assert_eq!(
+            settled,
+            vec![(id.to_owned(), vapor::autopilot::INBOX_UNCONFIRMED); 2]
+        );
+    }
+
     /// A mock Claude Code that asks `frame`'s approval question, waits up to `tenths` of a
     /// second for one key, and reports the key it got. After a key it shows its prompt
     /// for a moment before it clears the screen to report, as a client that runs on
@@ -9061,6 +9100,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_skips_an_empty_editor_that_reports_a_turn_in_progress,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
+        real_pty_mission_prompt_gets_one_enter_across_a_lost_redraw,
         real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
         real_pty_rotation_resumes_the_fork_a_session_made,
         real_pty_rotation_records_a_placement_it_keeps,

@@ -184,15 +184,16 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
     }
 }
 
-fn argv(model: &str, reserved_microfuel: u64) -> Vec<String> {
+fn argv(model: &str, effort: &str, reserved_microfuel: u64) -> Vec<String> {
     helper_argv(
         model,
+        effort,
         reserved_microfuel,
         "Summarize the supplied conversation data. Output only the requested JSON object, without Markdown.",
     )
 }
 
-fn helper_argv(model: &str, reserved_microfuel: u64, system: &str) -> Vec<String> {
+fn helper_argv(model: &str, effort: &str, reserved_microfuel: u64, system: &str) -> Vec<String> {
     let usd = format!(
         "{}.{:08}",
         reserved_microfuel / 100_000_000,
@@ -206,7 +207,7 @@ fn helper_argv(model: &str, reserved_microfuel: u64, system: &str) -> Vec<String
             "--system-prompt",
             system,
             "--effort",
-            "low",
+            effort,
             "--no-session-persistence",
             "--output-format",
             "json",
@@ -237,6 +238,7 @@ pub fn run(
         .unwrap_or_default()
         .as_secs();
     if route.family != ModelFamily::Sonnet
+        || !route.summary_efforts().any(|e| e == route.effort)
         || !route.matches_account(account)
         || account.provider != ProviderKind::Claude
         || account.readiness != AccountReadiness::Ready
@@ -265,7 +267,7 @@ pub fn run(
         ProviderKind::Claude,
         account,
         Some(route),
-        &argv(model, reserved_microfuel),
+        &argv(model, &route.effort, reserved_microfuel),
         &prompt,
         Duration::from_secs(60),
     )
@@ -429,7 +431,10 @@ mod tests {
             let result = read(&envelope);
             assert!(result.digest.is_none() && result.usage.is_none());
         }
-        let args = argv(model, 2_500_000);
+        let args = argv(model, "low", 2_500_000);
+        let custom = argv(model, "medium", 2_500_000);
+        assert!(custom.windows(2).any(|a| a == ["--effort", "medium"]));
+        assert_eq!(custom.iter().filter(|s| *s == "--effort").count(), 1);
         for pair in [
             ["--max-budget-usd", "0.02500000"],
             ["--max-turns", "1"],

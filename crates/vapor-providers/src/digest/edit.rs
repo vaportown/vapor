@@ -148,7 +148,7 @@ pub fn run(
         ProviderKind::Claude,
         account,
         Some(route),
-        &helper_argv(model, MAX_MICROFUEL, SYSTEM),
+        &helper_argv(model, "low", MAX_MICROFUEL, SYSTEM),
         &prompt,
         remaining,
     )
@@ -187,7 +187,7 @@ mod tests {
     }
     #[test]
     fn budget_tools_and_input_surface_are_fixed() {
-        let args = helper_argv(MODEL, MAX_MICROFUEL, SYSTEM);
+        let args = helper_argv(MODEL, "low", MAX_MICROFUEL, SYSTEM);
         for pair in [
             ["--model", MODEL],
             ["--max-turns", "1"],

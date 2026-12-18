@@ -41,6 +41,8 @@ pub struct ModelRoute {
     pub family: ModelFamily,
     pub model: String,
     pub effort: String,
+    #[serde(skip)]
+    efforts: Vec<&'static str>,
     /// The executable selected by the host. Preferences cannot supply commands.
     pub program: PathBuf,
     #[serde(skip)]
@@ -57,6 +59,17 @@ fn binding_key(account: &AccountRecord) -> Option<String> {
 }
 
 impl ModelRoute {
+    // spec[impl helper.small-tier] spec[impl helper.no-step-up]
+    pub fn summary_efforts(&self) -> impl Iterator<Item = &'static str> + '_ {
+        vapor_proto::chapters::SUMMARY_EFFORTS
+            .into_iter()
+            .filter(|level| {
+                self.family == ModelFamily::Sonnet
+                    && self.provider == ProviderKind::Claude
+                    && self.efforts.contains(level)
+            })
+    }
+
     pub fn bind_spawn(&self, spec: &mut vapor_core::contracts::SpawnSpec) -> Result<(), String> {
         if self.discovered_program.as_ref() != Some(&catalog::Program::inspect(&self.program)?) {
             return Err(
@@ -114,6 +127,24 @@ pub fn load_preferences(home: &Path) -> Result<MissionRoutingPreferences, String
 }
 
 pub fn save_preferences(home: &Path, prefs: &MissionRoutingPreferences) -> Result<(), String> {
+    write_preferences(home, None, prefs).map(|_| ())
+}
+
+// spec[impl routing.config.conditional-write+2]
+pub fn save_reviewed_preferences(
+    home: &Path,
+    expected: &MissionRoutingPreferences,
+    prefs: &MissionRoutingPreferences,
+) -> Result<bool, String> {
+    expected.validate()?;
+    write_preferences(home, Some(expected), prefs)
+}
+
+fn write_preferences(
+    home: &Path,
+    expected: Option<&MissionRoutingPreferences>,
+    prefs: &MissionRoutingPreferences,
+) -> Result<bool, String> {
     prefs.validate()?;
     let path = preference_path(home);
     if path.is_symlink() {
@@ -121,6 +152,17 @@ pub fn save_preferences(home: &Path, prefs: &MissionRoutingPreferences) -> Resul
     }
     let dir = path.parent().expect("preferences directory");
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    // Take the same lock in both writers. The preference file itself is
+    // replaced by rename, so a lock on that inode would not protect a retry.
+    let lock = private_file::open(&dir.join(".mission-routing.lock"), Create::OpenOrCreate)
+        .map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|_| "Another client is saving routing settings".to_owned())?;
+    if let Some(expected) = expected
+        && load_preferences(home)? != *expected
+    {
+        return Ok(false);
+    }
     let tmp = dir.join(format!(".mission-routing-{:032x}", rand::random::<u128>()));
     let mut file = private_file::open(&tmp, Create::New).map_err(|e| e.to_string())?;
     let result = (|| {
@@ -133,7 +175,7 @@ pub fn save_preferences(home: &Path, prefs: &MissionRoutingPreferences) -> Resul
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    result.map_err(|e| e.to_string())
+    result.map(|_| true).map_err(|e| e.to_string())
 }
 
 fn executable(name: &str) -> Option<PathBuf> {
@@ -251,6 +293,7 @@ fn highest(levels: impl Iterator<Item = impl AsRef<str>>) -> Option<&'static str
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Offer {
     effort: &'static str,
+    efforts: Vec<&'static str>,
     model: String,
     family: ModelFamily,
     version: Vec<u32>,
@@ -262,6 +305,7 @@ fn offer(kind: ProviderKind, id: &str, effort: &'static str, offered_id: &str) -
         family,
         version,
         model: offered_id.to_owned(),
+        efforts: vec![effort],
         effort,
     })
 }
@@ -279,13 +323,13 @@ fn claude_offers(value: &Value) -> Vec<Offer> {
                 .as_str()?
                 .strip_suffix("[1m]")
                 .unwrap_or(m["resolvedModel"].as_str()?);
-            let effort = highest(
-                m["supportedEffortLevels"]
-                    .as_array()?
-                    .iter()
-                    .filter_map(Value::as_str),
-            )?;
-            let o = offer(ProviderKind::Claude, id, effort, id)?;
+            let levels = m["supportedEffortLevels"].as_array()?;
+            let efforts: Vec<_> = EFFORTS
+                .into_iter()
+                .filter(|e| levels.iter().any(|l| l.as_str() == Some(e)))
+                .collect();
+            let mut o = offer(ProviderKind::Claude, id, efforts.last().copied()?, id)?;
+            o.efforts = efforts;
             matches!(
                 (alias, o.family),
                 ("fable", ModelFamily::Fable)
@@ -586,7 +630,15 @@ pub fn resolve_ordered(
 enum Discovery {
     Preview,
     Admission,
+    SummaryPreview,
+    Summary,
     Launch,
+}
+
+impl Discovery {
+    fn is_summary(self) -> bool {
+        matches!(self, Self::SummaryPreview | Self::Summary)
+    }
 }
 
 /// A catalog entry that cannot be used to start a session.
@@ -661,6 +713,36 @@ pub fn resolve_for_admission(
         accounts,
         Discovery::Admission,
         Some(prefs),
+        executable,
+    )
+}
+
+/// Only a read-only picker can reuse the recent preview. A save and the
+/// actual call both recheck the active login and its current catalog.
+#[derive(Clone, Copy)]
+pub enum SummaryCheck {
+    Preview,
+    Confirm,
+}
+
+/// Return all advertised Sonnet releases. A Mission only needs the preferred
+/// release of each family.
+pub fn summary_routes(
+    home: &Path,
+    accounts: &[AccountRecord],
+    check: SummaryCheck,
+) -> Result<Vec<ModelRoute>, String> {
+    let prefs = MissionRoutingPreferences::fixed_order(vec![ModelFamily::Sonnet]);
+    resolve_using(
+        home,
+        home,
+        WorkClass::Routine,
+        accounts,
+        match check {
+            SummaryCheck::Preview => Discovery::SummaryPreview,
+            SummaryCheck::Confirm => Discovery::Summary,
+        },
+        Some(&prefs),
         executable,
     )
 }
@@ -827,13 +909,16 @@ fn routes_at(
         {
             continue;
         }
+        // spec[impl helper.no-tools+2] spec[impl harness.slot.exclusive-switching]
+        if (waiting.is_some() || discovery.is_summary())
+            && a.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET)
+            && vapor_proto::ExclusiveSlotMeta::from_record(a)
+                .is_none_or(|slot| slot.state != vapor_proto::ExclusiveSlotState::Active)
+        {
+            continue;
+        }
         if waiting.is_some() {
-            if !can_explain_limit(a, now)
-                || (jobs.len() >= catalog::MAX_JOBS && waiting_only(a))
-                || (a.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET)
-                    && vapor_proto::ExclusiveSlotMeta::from_record(a)
-                        .is_none_or(|slot| slot.state != vapor_proto::ExclusiveSlotState::Active))
-            {
+            if !can_explain_limit(a, now) || (jobs.len() >= catalog::MAX_JOBS && waiting_only(a)) {
                 continue;
             }
         } else if waiting_only(a) {
@@ -888,7 +973,7 @@ fn routes_at(
             a.readiness != AccountReadiness::Ready || vapor_core::ranking::account_limit(a, now);
         let mut seen = BTreeSet::new();
         for o in offers {
-            if !order.contains(&o.family) || !seen.insert(o.family) {
+            if !order.contains(&o.family) || (!discovery.is_summary() && !seen.insert(o.family)) {
                 continue;
             }
             let window = family_limit(a, o.family, now);
@@ -901,6 +986,7 @@ fn routes_at(
                         family: o.family,
                         model: o.model,
                         effort: o.effort.into(),
+                        efforts: o.efforts,
                         program: bin.clone(),
                         discovered_program: Some(program.clone()),
                         profile_key: profile_key.clone(),
@@ -998,6 +1084,7 @@ impl ModelRoute {
             family,
             model: model.into(),
             effort: "medium".into(),
+            efforts: vec!["low", "medium"],
             program,
             discovered_program: None,
             profile_key: binding_key(account).expect("test account profile_key"),

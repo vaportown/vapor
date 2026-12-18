@@ -88,9 +88,9 @@ For a Mission pass, use only the `mission_panel` subject in the host’s launch 
 
 Run `vapor panel context` inside a session to read its panel and session ID. During an active Mission pass it can also return the same `mission_panel` subject as the launch context. After a checkpoint the pass can no longer read or edit that panel. When available, the reply includes a verified local project name and a short session title. Vapor Browser can show these in local history for persistent tabs. Use `vapor-browser open <url> --reason "Compare train routes"` to explain a visit without including private details.
 
-The person can check `vapor history auto-summaries status` on the host. Only the person should turn this on. With `vapor history auto-summaries on --source claude --daily-fuel 20 --turn-fuel 2`, new local Claude conversations can send redacted requests, replies, attachment labels and up to two chapter summaries to Claude Sonnet. Choosing `--source all` includes Codex and Antigravity. The allowance resets at midnight UTC. Use `vapor history auto-summaries off` to stop future calls. A call already sent can still use fuel. Earlier observation grants never authorize calls.
+The person can check `vapor history auto-summaries status` and `vapor history auto-summaries models`. Only they may run `vapor history auto-summaries on --source claude --daily-fuel 20 --turn-fuel 2` with optional `--model NAME --effort LEVEL`. For new Claude conversations, Sonnet receives redacted requests and replies, attachment labels, turn number, and up to two chapter summaries. `--source all` adds Codex and Antigravity. Fuel resets at midnight UTC. `vapor history auto-summaries off` stops future calls. Sent calls can cost fuel. Guard either change with `--if-host ID --if-revision N`. Observation grants never authorize calls.
 
-Vapor names each session automatically. The title follows the latest chapter. The person's local client uses `vapor history session-summaries --query-stdin` to read verified chapters and latest turns. If the host advertises `history-reply-excerpt-v1`, a local reader can request a short, redacted final reply for a completed turn without a summary. A wrapped session cannot read that private history.
+The latest chapter names the session. Only the local client can read chapters and turns with `vapor history session-summaries --query-stdin`. With `history-reply-excerpt-v1`, completed turns without summaries can show redacted final replies.
 
 In a local Rex pane, the person can run `vapor tui`, press 1 for Sessions, and press `n` to start a session beside the list. Press `o` on a live session to open its pane. Routing rules can choose a different tab.
 
@@ -188,7 +188,9 @@ A Mission is a unit of work with one or more sessions. It can start from one pro
 
 Before `vapor mission create`, check the project on the selected host. Use a Git checkout directly under `~/src` or a folder open in Rex. Set `--cwd` to the absolute path on that host and `--project` to the folder name or matching Rex session label. After a lost reply, check `vapor mission list` before creating another Mission.
 
-During `vapor routing setup`, use `vapor routing preview taste` to show the model and requested effort for creative work under the current settings. Show entries under `waiting` separately, with any retry times. Say when the preview lists no routes. Wait for the person’s approval before saving a new family order.
+Only the person can run `vapor routing review` and send JSON with `host`, `expected`, and `preferences` to `vapor routing set --if-unchanged-stdin`. Changed or scoped orders block writes.
+
+During `vapor routing setup`, use `vapor routing preview taste` to show the model and requested effort for creative work. Separate `waiting` and retry times. Report empty results. Get approval before saving.
 
 When a prompt starts with `Mission:`, follow the owner's instructions for that pass. Treat the previous work it quotes as context. Run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person.
 

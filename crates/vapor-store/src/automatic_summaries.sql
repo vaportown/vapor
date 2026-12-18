@@ -12,3 +12,16 @@ CREATE TABLE IF NOT EXISTS automatic_summary_queue (
     attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(host,task)
 );
 CREATE INDEX IF NOT EXISTS automatic_summary_due ON automatic_summary_queue(host,due,seq);
+
+-- A custom selection uses a source sentinel in the original table. A host
+-- without selector support must decline to send work after a downgrade.
+CREATE TABLE IF NOT EXISTS automatic_summary_options (
+    host TEXT PRIMARY KEY, epoch INTEGER NOT NULL, scope TEXT NOT NULL,
+    model TEXT NOT NULL, effort TEXT NOT NULL,
+    last_generated INTEGER NOT NULL DEFAULT 0, last_issue TEXT NOT NULL DEFAULT ''
+);
+
+-- Check only this host's current UTC day when an event wakes the worker.
+CREATE INDEX IF NOT EXISTS automatic_summary_allowance
+    ON mission_digest_calls(host,begun,amount,reserved)
+    WHERE mission='automatic-summaries';

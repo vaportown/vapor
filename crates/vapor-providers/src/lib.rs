@@ -28,6 +28,7 @@ pub mod mission_routing;
 pub mod native_codex_display;
 mod native_output;
 pub mod onboarding;
+pub mod opencode;
 pub mod primer;
 mod questions;
 pub mod rex_recovery;
