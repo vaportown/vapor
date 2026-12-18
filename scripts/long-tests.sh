@@ -25,6 +25,7 @@ VAPORD_LONG_RUN=(
   auto_claim::tests::probe_claims_once_for_an_exhausted_native_account
   auto_claim::tests::probe_keeps_the_credit_when_a_condition_is_missing
   auto_claim::tests::probe_refreshes_the_native_login_display
+  auto_claim::tests::sessions_at_the_same_limit_share_only_the_outstanding_check
   auto_claim::tests::uncertain_or_unconfirmed_claims_are_not_retried_after_the_cooldown
   claude_login::tests::a_browser_error_never_reaches_the_response_or_the_record
   claude_login::tests::a_different_browser_login_aborts_without_a_click_and_opens_the_record

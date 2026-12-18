@@ -10,6 +10,7 @@ mod codex_reset_tests;
 mod health;
 mod lease_origins;
 pub(crate) use lease_origins::LocalLeases;
+mod reset_checks;
 mod rex_recovery;
 mod rotation_probe;
 
@@ -481,6 +482,7 @@ struct RuntimeNotes {
     mission_checkpoint_reminders: bool,
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
+    reset_checks: Arc<reset_checks::Checks>,
     event_log: crate::events_v2::EventLogNotes,
     triggers: crate::triggers_v2::TriggerNotes,
     tokens: crate::tokens::TokenNotes,
@@ -568,6 +570,7 @@ impl Default for RuntimeNotes {
             mission_checkpoint_reminders: std::env::var_os("VAPOR_MISSION_CHECKPOINT_REMINDERS")
                 .is_some_and(|value| value == "1"),
             auto_claims: Mutex::default(),
+            reset_checks: Arc::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
             triggers: crate::triggers_v2::TriggerNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
@@ -5535,6 +5538,32 @@ impl DaemonState {
     /// The native Codex claim, journaled beside the pool state. It starts no follow-up
     /// probe, so the probe pass can call it.
     pub(crate) async fn claim_codex_reset(
+        &self,
+        account: AccountRecord,
+        revision: u64,
+        codex_bin: &str,
+        requester: vapor_providers::codex_rpc::ClaimRequester,
+    ) -> io::Result<ClaimResetResponse> {
+        // spec[impl session.rotation.at-limit]
+        if requester == vapor_providers::codex_rpc::ClaimRequester::Unattended {
+            let state = self.clone();
+            let bin = codex_bin.to_owned();
+            return self
+                .inner
+                .runtime
+                .reset_checks
+                .join((account.id.clone(), revision), async move {
+                    state
+                        .run_codex_reset(account, revision, &bin, requester)
+                        .await
+                })
+                .await;
+        }
+        self.run_codex_reset(account, revision, codex_bin, requester)
+            .await
+    }
+
+    async fn run_codex_reset(
         &self,
         account: AccountRecord,
         revision: u64,
