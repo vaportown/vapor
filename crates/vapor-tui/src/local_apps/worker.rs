@@ -156,6 +156,7 @@ impl TuiState {
     /// gesture. The interactive event loop only calls the nonblocking poll.
     pub fn wait_for_apps(&mut self) {
         self.receive_apps(true);
+        self.collect_custom_app(true);
     }
 
     fn receive_apps(&mut self, wait: bool) {

@@ -18,7 +18,7 @@ mod tests;
 mod thread;
 mod title;
 use super::{SessionSource, TuiAction, TuiState};
-use crate::{forum_panel::clean, pointer::WidgetId, scroll, ui::color};
+use crate::{forum_panel::clean, local_apps::AppsPage, pointer::WidgetId, scroll, ui::color};
 use crossterm::event::KeyCode as Key;
 use ratatui::{
     Frame,
@@ -135,7 +135,8 @@ pub(crate) struct Shared {
     files: files::Files,
     reader: reader::Reader,
     music: music::Music,
-    custom: Option<Box<crate::local_apps::AppsPage>>,
+    custom: Option<Box<AppsPage>>,
+    custom_refresh: Option<Box<AppsPage>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -264,7 +265,7 @@ impl Shared {
         self.selected = index;
         self.error = None;
         self.forum = Forum::default();
-        self.custom = None;
+        self.clear_custom();
         self.files = files::Files::default();
         self.content_offset.set(0);
         self.music = music::Music::default();
@@ -318,6 +319,21 @@ impl Shared {
                 });
             self.request_file(req);
         }
+    }
+
+    fn clear_custom(&mut self) {
+        self.custom = None;
+        self.custom_refresh = None;
+    }
+
+    fn installed_target(&self) -> Option<&str> {
+        if self.collapsed || self.picker.is_some() || self.draft().is_some() {
+            return None;
+        }
+        self.active()
+            .filter(|tab| tab.app == App::Custom)?
+            .target
+            .as_deref()
     }
 
     fn receive(&mut self, panel: Panel, after_edit: bool, replying: bool) {
@@ -533,6 +549,19 @@ impl TuiState {
             && self.result_link_current()
     }
 
+    pub(crate) fn collect_custom_app(&mut self, wait: bool) {
+        // Give a fast lookup one frame to finish. A stalled worker must
+        // replace the previous records with the loading state as well.
+        if let Some(next) = self.panel.custom_refresh.take() {
+            self.panel.custom = Some(next);
+        }
+        if let Some(page) = self.panel.custom.as_mut()
+            && self.apps_worker.collect_page(page, wait)
+        {
+            self.frame.borrow_mut().clear();
+        }
+    }
+
     pub fn panel_request(&mut self, now: Instant, allowed: bool) -> Option<Arc<Request>> {
         self.recheck_result_link();
         let owner = allowed.then(|| self.panel_owner()).flatten();
@@ -546,24 +575,19 @@ impl TuiState {
                 ..Default::default()
             };
         }
-        if !panel.collapsed
-            && panel.picker.is_none()
+        let already_open = panel.custom.is_some();
+        if !already_open
             && let Some(dir) = &self.apps_directory
-            && panel.draft().is_none()
-            && let Some(tab) = panel.active().filter(|tab| tab.app == App::Custom)
-            && let Some(target) = &tab.target
+            && let Some(target) = panel.installed_target()
         {
-            if panel.custom.is_none() {
-                panel.custom = Some(Box::new(crate::local_apps::AppsPage::from_tab(
-                    dir.clone(),
-                    target.clone(),
-                    &mut self.apps_worker,
-                )));
-            }
-            if let Some(page) = panel.custom.as_mut() {
-                self.apps_worker.collect_page(page, false);
-            }
+            panel.custom = Some(Box::new(AppsPage::from_tab(
+                dir.clone(),
+                target.to_owned(),
+                &mut self.apps_worker,
+            )));
         }
+        self.collect_custom_app(false);
+        let panel = &mut self.panel;
         if panel.owner.is_none() || panel.pending.is_some() {
             return None;
         }
@@ -589,6 +613,20 @@ impl TuiState {
         } else {
             return None;
         };
+        // Another window may edit or remove a private installation without
+        // changing the shared panel revision. Recheck on the same read cadence.
+        if already_open
+            && matches!(request, Request::Read(_))
+            && panel.custom.as_ref().is_some_and(|p| !p.waiting())
+            && let Some(dir) = &self.apps_directory
+            && let Some(target) = panel.installed_target()
+        {
+            panel.custom_refresh = Some(Box::new(AppsPage::from_tab(
+                dir.clone(),
+                target.to_owned(),
+                &mut self.apps_worker,
+            )));
+        }
         let request = Arc::new(request);
         panel.pending = Some(Arc::clone(&request));
         Some(request)
@@ -721,7 +759,7 @@ impl TuiState {
                 panel.title = None;
                 panel.reader = reader::Reader::default();
                 panel.files = files::Files::default();
-                panel.custom = None;
+                panel.clear_custom();
                 panel.music = music::Music::default();
             }
         }
@@ -870,12 +908,14 @@ impl TuiState {
                 if panel.panel.is_none() {
                     panel.refresh = None;
                 } else {
+                    panel.clear_custom();
                     panel.picker = Some(picker::Picker::builtins(0));
                 }
             }
             Control::Toggle => {
                 panel.picker = None;
                 panel.collapsed = !panel.collapsed;
+                panel.clear_custom();
                 panel.focused = !panel.collapsed;
             }
             Control::Taller => panel.adjust(1),
@@ -1090,11 +1130,16 @@ impl TuiState {
                 if let Some(row) = panel.forum.rows.get(panel.forum.selected) {
                     panel.load_forum(Some(row.id.clone()));
                 } else if panel.active().is_some_and(|t| t.app == App::Custom)
-                    && self.apps_directory.is_some()
+                    && let Some(dir) = &self.apps_directory
                 {
                     panel.focused = false;
-                    if let Some(page) = panel.custom.take() {
-                        self.apps = Some(*page);
+                    // The displayed snapshot alone cannot reopen an installation.
+                    if let Some(target) = panel.installed_target() {
+                        self.apps = Some(AppsPage::from_tab(
+                            dir.clone(),
+                            target.to_owned(),
+                            &mut self.apps_worker,
+                        ));
                         self.frame.borrow_mut().clear();
                         return None;
                     }

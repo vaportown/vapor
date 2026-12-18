@@ -130,6 +130,7 @@ fn review_a_session_app_proposal_and_retry_a_lost_pin() {
         } else {
             assert_eq!(saved.as_ref(), Some(&local));
             expected.revision += 1;
+            panel = expected.clone();
             state.finish_panel(&request, Some(Answer::Panel(expected)));
         }
     }
@@ -140,6 +141,49 @@ fn review_a_session_app_proposal_and_retry_a_lost_pin() {
     assert!(
         result.contains("Reading") && result.contains("Add item"),
         "{result}"
+    );
+    // A second library window can remove an installation without changing
+    // the panel on the host. Reopen the tab before changing the library.
+    state.handle_key(Char('n'));
+    for key in "Night train".chars().map(Char).chain([Enter]) {
+        state.handle_key(key);
+    }
+    state.wait_for_apps();
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(Esc);
+    state.handle_key(Esc);
+    let reopened = state.panel_request(now, true).unwrap();
+    assert!(matches!(&*reopened, Request::Read(_)));
+    state.finish_panel(&reopened, Some(Answer::Panel(panel.clone())));
+    assert!(state.panel_request(now, true).is_none());
+    state.wait_for_apps();
+    let record = checkpoint(&state, 80, "proposal-record.svg");
+    assert!(
+        record.contains("Night train") && record.contains("Reading"),
+        "{record}"
+    );
+
+    let apps = list();
+    execute(
+        &dir,
+        AppsRequest {
+            revision: Some(apps.revision),
+            command: AppsCommand::DeleteApp {
+                app: apps.apps[0].id.clone(),
+            },
+        },
+    )
+    .unwrap();
+    let later = now + std::time::Duration::from_secs(6);
+    let refresh = state.panel_request(later, true).unwrap();
+    assert!(matches!(&*refresh, Request::Read(_)));
+    state.finish_panel(&refresh, Some(Answer::Panel(panel)));
+    assert!(state.panel_request(later, true).is_none());
+    state.wait_for_apps();
+    let removed = checkpoint(&state, 80, "proposal-removed.svg");
+    assert!(
+        removed.contains("App unavailable") && !removed.contains("Night train"),
+        "{removed}"
     );
     drop(state);
     folder.close().unwrap();

@@ -139,7 +139,9 @@
         {"action":"Press a to save and pin. Interrupt the shared edit.","expect":"The local copy exists and the panel offers to refresh.","image":"proposal-unconfirmed.svg"},
         {"action":"Press r to refresh the panel.","expect":"The original proposal is still there.","image":"proposal-reloaded.svg"},
         {"action":"Review and accept that same design again.","expect":"The existing installation is reused. Only the tab reference and its generic title change.","image":"proposal-retry.svg"},
-        {"action":"Open the saved tab.","expect":"Reading opens locally with no items.","image":"proposal-installed.svg"}
+        {"action":"Open the saved tab.","expect":"Reading opens locally with no items.","image":"proposal-installed.svg"},
+        {"action":"Save Night train and return from the library.","expect":"The pinned app shows the saved item in the session.","image":"proposal-record.svg"},
+        {"action":"Remove the app in another window and let the unchanged tab refresh.","expect":"The tab reports that the app is unavailable and the private title disappears.","image":"proposal-removed.svg"}
       ],
       "run":["cargo","test","--locked","-p","vapor-tui","--test","session_journey","review_a_session_app_proposal"],
       "sources":["crates/vapor-tui/tests/documents/app_proposal.rs","crates/vapor-tui/tests/documents/app-proposal.json","crates/vapor-tui/src/app/panel/proposal.rs","crates/vapor-store/src/local_apps/design.rs","crates/vapor-store/src/panel.rs","crates/vapor-proto/src/panel/design.rs"]

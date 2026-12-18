@@ -150,6 +150,88 @@ fn close_library(mut s: TuiState, dir: tempfile::TempDir) {
 
 // spec[verify app.panel.custom]
 #[test]
+fn an_open_tab_rechecks_the_installation_when_another_window_removes_it() {
+    let dir = tempfile::tempdir_in(vapor_os::private_file::app_test_parent().unwrap()).unwrap();
+    let (mut s, now) = session(App::Custom);
+    s.apps_directory = Some(dir.path().join("apps"));
+    let name = "Listening log".to_owned();
+    let create = AppsCommand::Create { name };
+    let id = library(&s, create.clone()).focus.unwrap();
+    library(
+        &s,
+        AppsCommand::SaveItem {
+            app: id.clone(),
+            id: None,
+            values: vapor_proto::local_apps::AppValues {
+                title: "Night train".into(),
+                ..Default::default()
+            },
+        },
+    );
+    let page = s.panel.panel.as_mut().unwrap();
+    page.tabs[0].target = Some(id.clone());
+    let same = page.clone();
+    assert!(s.panel_request(now, true).is_none());
+    s.wait_for_apps();
+    assert!(paint(&s, 10).contains("Night train"));
+    let mut before_refresh = s.clone();
+    let later = now + Duration::from_secs(6);
+    let mut picker = s.clone();
+    picker.handle_key(Key::Char('+'));
+    assert!(picker.choosing_app());
+    let mut reading = s.clone();
+    reading.handle_key(Key::Esc);
+    assert!(reading.panel_request(later, true).is_some());
+    assert!(reading.panel.custom_refresh.is_some());
+    reading.open_reading_chip(vapor_library::references::Target::Public(
+        "https://example.invalid/reading".into(),
+    ));
+    assert!(reading.temporary_reader());
+
+    library(&s, AppsCommand::DeleteApp { app: id.clone() });
+    let replacement = library(&s, create).focus.unwrap();
+    assert_ne!(id, replacement);
+
+    // Enter must not reuse the previous copy even before the next host read.
+    before_refresh.handle_key(Key::Enter);
+    before_refresh.wait_for_apps();
+    let opened = before_refresh.apps.as_ref().unwrap();
+    let lines = opened.tab_lines(10, &Cell::default(), true).join("\n");
+    assert!(
+        lines.contains("App unavailable") && !lines.contains("Night train"),
+        "{lines}"
+    );
+    drop(before_refresh);
+
+    // Neither returning from a citation nor closing the picker can repaint
+    // cached titles or collect the old window's pending library read.
+    reading.panel_control(Control::ReturnToTurn);
+    picker.handle_key(Key::Esc);
+    for mut returned in [reading, picker] {
+        assert!(returned.panel.custom.is_none() && returned.panel.custom_refresh.is_none());
+        assert!(!paint(&returned, 10).contains("Night train"));
+        returned.panel_request(later, true);
+        returned.wait_for_apps();
+        assert!(paint(&returned, 10).contains("App unavailable"));
+    }
+
+    let request = s.panel_request(later, true).unwrap();
+    assert!(matches!(&*request, Request::Read(_)));
+    s.finish_panel(&request, Some(Answer::Panel(same)));
+    assert!(s.panel_request(later, true).is_none());
+    s.wait_for_apps();
+    let rows = paint(&s, 10);
+    assert!(
+        rows.contains("App unavailable")
+            && !rows.contains("Night train")
+            && !rows.contains("Listening log"),
+        "{rows}"
+    );
+    close_library(s, dir);
+}
+
+// spec[verify app.panel.custom]
+#[test]
 fn an_expired_choice_never_selects_its_replacement_even_with_the_same_name() {
     let dir = tempfile::tempdir_in(vapor_os::private_file::app_test_parent().unwrap()).unwrap();
     let (mut s, now) = session(App::Browser);

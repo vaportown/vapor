@@ -482,8 +482,8 @@
   "panel.tabs": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The enrolled session and active Mission pass proposed an app on separate panels. After checkpoint, the host refused context, read, stale edit and the saved proposal. The guide examples have distinct IDs. A real terminal review left no copy on cancel, then saved one private copy and linked its exact ID. The wrapper could unpin but not substitute another installation. Store tests cover rollback and replay. A delayed reply cannot link a deleted or replaced copy.",
-    "fingerprint": "1951b52eb09a0aeb5f001ac71f7a9f3f624211beeef28a008dd1da4be3772e66"
+    "evidence": "The enrolled session and active Mission proposed apps on distinct panels. The guide uses separate tab IDs. The host refused installation substitution and post-checkpoint edits, reads and context. Store tests covered rollback and replay. Two private terminals confirmed cancel, one Listening Log installation, pinning an opaque ID, reopening two local records and clearing both views after removal. The 12-step journey covered lost acknowledgement. An unchanged panel, Enter, the picker and a saved citation rejected a deleted or same-named replacement.",
+    "fingerprint": "bb1d525056ca544c1747e2dc229d23e28feaf04717d8a35370c44b7456ff0efb"
   },
   "plugin.output": {
     "assessment": "supported",

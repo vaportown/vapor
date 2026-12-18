@@ -135,6 +135,6 @@ Run `just vlint-walks keep-terminal-mission` to review a live session with `F8 K
 
 The last command checks grid reflow, replies, attachments, shared tabs and Mission conversations. Use `just vlint-walks scroll-terminal` to replay wheel input, page keys, resizing and returning from a later Forum page. These journeys use synthetic data with the terminal renderer and run headlessly on a regular machine. Rebuild `session_journey` after editing `vlint.journeys.json` because the tests embed the map.
 
-Run `vlint walk review-session-app` to inspect a suggested private app at 30 and 80 columns. Check the complete field list, canceled review, and recovery when a saved copy loses its pin acknowledgement. Use `vlint walk propose-session-app` as described in the root instructions to verify the enrolled CLI.
+Run `vlint walk review-session-app` to inspect a suggested private app at 30 and 80 columns. Check the complete field list, canceled review, recovery when a saved copy loses its pin acknowledgement, and removal in a second window. Use `vlint walk propose-session-app` as described in the root instructions to verify the enrolled CLI.
 
 The first command includes `first-run` and `native-apps`. For `mission-lifecycle` and `trail-budget`, [build the CLI and daemon and stage Trail](../../AGENTS.md#terminal-session-replays-and-ui-token-generation) before running `vlint walk --all`.

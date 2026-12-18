@@ -43,6 +43,9 @@ impl TuiState {
             Target::Public(url) => Action::FindAddress(url),
         };
         let mut current = std::mem::take(&mut self.panel);
+        // Returning from a citation must use the current installation. Neither
+        // private titles nor an earlier worker reply travel with the saved tab.
+        current.clear_custom();
         // Ignore any routine refresh in flight and recheck the panel on return.
         let refresh = current.refresh;
         if current.pending.take().is_some() {
