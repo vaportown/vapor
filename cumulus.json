@@ -33,6 +33,7 @@
         {"path": "swift/VaporAgents/CodingContext.swift"},
         {"path": "swift/VaporAgents/LocalCodingWorkspace.swift"},
         {"path": "swift/VaporAgents/WorkspaceEdits.swift"},
+        {"path": "swift/VaporAgents/WorkspaceCreation.swift"},
         {"path": "swift/VaporAgents/WorkspaceFiles.swift"},
         {"path": "swift/AgentExample/AgentExample.swift"},
         {"path": "crates/vapor/src/command/agent.rs"},
@@ -41,7 +42,7 @@
       "targets": [
         {"path": "crates/vapor/src/guide.md", "quote": "Use VaporAgents in a Mac app", "context": "line"}
       ],
-      "review": "Run the Swift duration example and the use-agent-sdk replay. Verify no prompt crosses the socket on a protocol mismatch, a changed preview needs approval, each hosted turn stays with the chosen provider, and a local edit needs a reviewed file identity. Separate these scripted checks from tests with a signed app and installed weights."
+      "review": "Run the Swift duration example and the use-agent-sdk replay. Verify no prompt crosses the socket on a protocol mismatch, a changed preview needs approval, each hosted turn stays with the chosen provider, and a local edit needs a reviewed file identity. Check that a follow-up reads the latest bytes, a new file cannot replace an existing entry, and removing it requires separate confirmation. Separate these scripted checks from tests with a signed app and installed weights."
     },
     "rex.recovery": {
       "maxAgeDays": 120,

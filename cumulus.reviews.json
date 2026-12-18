@@ -2,8 +2,8 @@
   "agents.sdk": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "VaporAgents 0.7.72, protocol 1. An external Swift 6 app resolved the exact release tag, ran the clip fixture, and declined a hosted request. The signed CLI rejected all three wrapped routes before input. The use-agent-sdk replay compiled the four guide snippets and passed 34 tests with a disposable daemon and scripted clients. It checked changed consent, provider and protocol mismatches, per-turn review, cancellation, and slot release. The executable rehearsed setup and cancellation, rejected piped approval, declined a file proposal, and restored the original bytes after apply and undo. Workspace tests reject links and stale edits. These checks do not use live subscriptions or download a model.",
-    "fingerprint": "1044ac2fd5b035e047fba66bd790ba6338d669c176cc61266994d70f35945b5c"
+    "evidence": "Protocol 1, VaporAgents tree fd0155b9. The use-agent-sdk replay compiled the Swift guide and passed 50 tests with the signed 0.7.72 CLI and a disposable daemon. Scripted providers checked consent, cancellation, protocol and provider mismatches, and two-turn tool calls. Competing creations saved one file. A replaced parent received no file. An isolated in-process run with networking blocked used Gemma 4 E2B and VaporML from Mac 0.14.89. After Apply it returned 120. After Undo it read the restored source and returned 32 despite the earlier answer. A named creation needed separate approval for removal. No live subscriptions or signed app connection were used.",
+    "fingerprint": "8335c2cbb31bc0ea5a4e15880bd04ec29beb7fad563aaddb94a23b8dac45227c"
   },
   "apps.terminal": {
     "assessment": "supported",

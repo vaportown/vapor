@@ -120,12 +120,16 @@ struct WorkspaceFiles: Sendable {
         return fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 ? info : nil
     }
 
-    func withFile<T>(_ path: String, _ action: (Int32, String, Int32, stat) throws -> T) throws -> T {
+    func withParent<T>(_ path: String, _ action: (Int32, String) throws -> T) throws -> T {
         guard !path.hasPrefix("/"), path.utf8.count <= 1024 else { throw LocalCodingError.pathNotAllowed }
         var parts = path.components(separatedBy: "/")
         let name = parts.removeLast()
         guard Self.allowed(name, directory: false) else { throw LocalCodingError.pathNotAllowed }
-        return try withDirectory(parts.joined(separator: "/")) { parent in
+        return try withDirectory(parts.joined(separator: "/")) { try action($0, name) }
+    }
+
+    func withFile<T>(_ path: String, _ action: (Int32, String, Int32, stat) throws -> T) throws -> T {
+        try withParent(path) { parent, name in
             guard let expected = item(parent, name), acceptable(expected, directory: false)
             else { throw LocalCodingError.pathNotAllowed }
             let fd = openat(parent, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
@@ -222,9 +226,11 @@ struct WorkspaceFiles: Sendable {
 
     /// Use only the person's latest question for read-ahead. Files, dialogue
     /// history, and model output cannot redirect this selection.
+    /// Return nil when the question leaves file selection to the host.
+    /// A failed explicit lookup must never substitute a previously edited file.
     func context(
         for question: String, limit: Int, onActivity: @Sendable (String) -> Void
-    ) throws -> [Snapshot] {
+    ) throws -> [Snapshot]? {
         let words = question.split(whereSeparator: \.isWhitespace).map {
             var word = $0.trimmingCharacters(in: CharacterSet(charactersIn: "\u{60}'\"()[]{},:;!?<>"))
             if word.hasSuffix(".") { word.removeLast() }
@@ -239,8 +245,18 @@ struct WorkspaceFiles: Sendable {
             sources.append(file)
             onActivity("Read \(path) (\(file.data.count) bytes)")
         }
+        var namedFile = false
         for word in words {
-            guard Self.extensions.contains((word.lowercased() as NSString).pathExtension) else { continue }
+            let lower = word.lowercased() as NSString
+            guard Self.names.contains(lower.lastPathComponent) || Self.extensions.contains(lower.pathExtension) else {
+                // A decimal in a follow-up, such as “Is it 1.5 seconds?”,
+                // does not select another file.
+                if word.contains("/") || word.contains("\\") || (word.contains(".") && Double(word) == nil) {
+                    namedFile = true
+                }
+                continue
+            }
+            namedFile = true
             let name = word.hasPrefix("./") ? String(word.dropFirst(2)) : word
             if name.contains("/") {
                 try include(name)
@@ -251,7 +267,7 @@ struct WorkspaceFiles: Sendable {
         guard sources.isEmpty else { return sources }
         let kinds = ["function", "func", "class", "struct", "enum", "method", "symbol", "interface", "trait"]
         guard let index = words.indices.dropLast().first(where: { kinds.contains(words[$0].lowercased()) }) else {
-            return []
+            return namedFile ? [] : nil
         }
         let term = words[index + 1]
         guard (2...80).contains(term.utf8.count),

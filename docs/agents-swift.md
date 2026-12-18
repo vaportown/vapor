@@ -14,7 +14,7 @@ The app read the sample clip’s duration.
 The clip lasts 9 seconds.
 ```
 
-The [example](../swift/AgentExample/AgentExample.swift) uses a scripted model and a sample duration. You can try it without signing in, downloading a model, or opening a video. Run the commands in this guide from the checkout above. The expanded setup, tool, and file review examples use the library API released in [Vapor 0.7.72](https://github.com/vaportown/vapor/releases/tag/v0.7.72).
+The [example](../swift/AgentExample/AgentExample.swift) uses a scripted model and a sample duration. You can try it without signing in, downloading a model, or opening a video. Run the commands in this guide from the checkout above. [Vapor 0.7.72](https://github.com/vaportown/vapor/releases/tag/v0.7.72) includes the library for setup, tools, and file review. The follow-up after Undo and the new file example use newer APIs in this checkout.
 
 <!-- claim[agents.sdk] -->
 VaporAgents gives Swift apps one interface for on-device requests, Claude Code, Codex, and Antigravity. The app chooses a destination for each request. A missing model, failed sign-in, or usage limit ends the attempt. Hosted requests require approval for that provider and the normalized request, including any tool results.
@@ -56,6 +56,8 @@ send a prompt to a provider, or change a project without asking me.
 2. Add `.product(name: "VaporAgents", package: "vapor")` to the app target’s dependencies.
 3. Run `swift build` from the app repository. Check that `Package.resolved` pins `vapor` to [`6d6632e7a897be0adf90b5b1ad523861f3c84a71`](https://github.com/vaportown/vapor/commit/6d6632e7a897be0adf90b5b1ad523861f3c84a71).
 4. Test the signed app with its shipping entitlements. An app sandbox can restrict access to other apps’ sockets and executables.
+
+For questions after Apply or Undo and for new files, pin a reviewed revision that includes [`LocalCodingAction`](../swift/VaporAgents/LocalCoding.swift) and [`proposeNewFile`](../swift/VaporAgents/LocalCodingWorkspace.swift). Run `git rev-parse HEAD` in that Vapor checkout. In step 1, replace `exact: "0.7.72"` with `revision: "<full commit hash>"` using that result. In step 3, verify that `Package.resolved` records the same revision.
 
 ## Get ready before losing connectivity
 
@@ -147,9 +149,18 @@ Run `swift run agent-example review demo`. The example creates a temporary Swift
 + 2      return minutes * 60
 ```
 
-Run it again and type `apply`. The example checks the written bytes, calls `undo()`, checks the original bytes, and removes the sample folder. Run `swift run agent-example review local` to try the same edit with the installed model. Neither command opens your project or runs the generated code.
+Run it again and type `apply`. The example checks the written bytes, calls `undo()`, and checks the original bytes. Then it asks about the multiplier. You should see a second read of `Sources/Harbor.swift` and the answer `16`. The example removes the sample folder when it finishes.
+
+Run `swift run agent-example review local` to try the same edit and follow-up with the installed model. Neither command opens your project or runs the generated code.
 
 In your app, start with a folder the person selects and use `.readOnly` for questions. For changes, show the whole proposal and its validation notes. Approve each file separately. If the file changed during review, discard the stale proposal and ask for a new one. [See the workspace limits and recovery steps](agent-api.md#review-code-in-a-selected-folder).
+
+## Review a new file
+
+<!-- watch[agents.sdk] -->
+Run `swift run agent-example create demo`. The example chooses `Duration.swift` in a private folder. Read the complete proposed file. Press Return to decline, or type `create` to save. To undo the creation, check the path and type `remove`. The example removes the temporary folder when it exits.
+
+Use `swift run agent-example create local` to try the same request with the installed model. In your app, ask the person to choose the destination before generating text. [See the new file API](agent-api.md#propose-a-new-file) for validation, approval, and recovery.
 
 ## Test the failure paths
 

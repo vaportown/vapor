@@ -7,13 +7,15 @@
       "steps": [
         {"action":"Cancel setup, then type prepare in the simulation.","expect":"The model answers only after setup."},
         {"action":"Decline a code proposal, then run it again and type apply.","expect":"The preview shows the multiplier changing from 16 to 60. Undo restores the original bytes."},
+        {"action":"Check the answer after Undo.","expect":"The app rereads the restored file. The model reports 16. Declining the earlier proposal skipped this extra request."},
+        {"action":"Decline a new file. Run it again and type create, then remove.","expect":"The preview shows the whole file. Saving and removing it require separate approvals."},
         {"action":"Cancel a hosted question or send approval through a pipe.","expect":"The preview names the provider. No request leaves the example."},
         {"action":"Approve a question and its tool result.","expect":"The selected provider returns a duration."},
         {"action":"Change the question.","expect":"The earlier approval fails."},
         {"action":"Cancel a slow reply.","expect":"The host releases the slot."}
       ],
       "run":["python3","scripts/test-agent.py","--swift"],
-      "sources":["swift/AgentExample/AgentExample.swift","scripts/test-agent.py","swift/VaporAgentsTests/RemoteTests.swift","crates/vapor/src/command/agent.rs"]
+      "sources":["swift/AgentExample/AgentExample.swift","scripts/test-agent.py","swift/VaporAgents/LocalCodingWorkspace.swift","swift/VaporAgentsTests/WorkspaceTests.swift","swift/VaporAgentsTests/RemoteTests.swift","crates/vapor/src/command/agent.rs"]
     },
     "pin-browser-session": {
       "title": "Pin a new Browser tab after another edit to the session panel",
