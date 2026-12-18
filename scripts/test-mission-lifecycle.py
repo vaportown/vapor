@@ -217,6 +217,7 @@ elif "--max-budget-usd" in args:
         runpy.run_path((home/"edit-case").read_text())["harness"](args, home)
         sys.exit(0)
     assert args[args.index("--model")+1] == "claude-sonnet-4-6"
+    assert args[args.index("--effort")+1] == ("max" if (home/"summary-max").exists() else "low")
     assert "--no-session-persistence" in args and args[args.index("--max-turns")+1] == "1"
     material=json.loads(sys.stdin.read().splitlines()[-1])
     if material["turn"]==3:

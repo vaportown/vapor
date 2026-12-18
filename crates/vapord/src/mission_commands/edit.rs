@@ -89,7 +89,7 @@ async fn preview(
     let trail = crate::trail::executable()?;
     let session = SessionId(format!("edit-{}", r.request_id));
     let (route, account, lease, quote) =
-        qualified_helper(state, &db, session, false, ModelFamily::Opus, MAX_MICROFUEL)
+        qualified_helper(state, &db, session, None, ModelFamily::Opus, MAX_MICROFUEL)
             .await
             .ok()?;
     let model = route.model.clone();

@@ -141,8 +141,8 @@ The second column limits the runtime alone. The third limits the runtime plus th
 | --- | ---: | ---: |
 | Linux x86-64 (GNU) | 22.5 | 28.75 |
 | Linux x86-64 (musl) | 23.75 | 31 |
-| Linux ARM64 (musl) | 19 | 25.5 |
-| Apple silicon Mac | 17 | 22.5 |
+| Linux ARM64 (musl) | 19.25 | 25.5 |
+| Apple silicon Mac | 17.25 | 22.5 |
 
 <!-- claim[release.shares] -->
 [Linux CI](../scripts/check-budgets.sh) also builds the CLI and daemon separately to measure each one's share of the runtime. It subtracts half the bytes saved by linking them together from each standalone size, rounding each share up to a whole byte. The limit is 10 MiB for the CLI share and 12.75 MiB for the daemon share. See `vapor_bin_mb` and `vapord_bin_mb` in [the budgets](../budgets.json).
