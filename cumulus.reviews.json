@@ -356,14 +356,14 @@
   "mission.effort": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Ran the effort, setup interview, catalog, and routed PTY cases. Astra preferred persistent to max and ultra, then fell back to the highest available effort without persistent. The simulated Codex preview kept persistent on a waiting Astra row and the ready route. The setup prompt distinguishes no routes from waiting models. The PTY kept the class and passed the selected effort on a provider switch.",
-    "fingerprint": "d422c85c195112fe894a456cb68666c61449b86cfa38ff993eeb55aa81b4e05a"
+    "evidence": "Ran the effort, setup interview, catalog, and routed PTY cases. Astra preferred persistent to max and ultra, then fell back to the highest available effort without persistent. The simulated Codex preview kept persistent on a waiting Astra row and the ready route. The setup prompt distinguishes no routes from waiting models. The PTY kept the class and passed the selected effort on a provider switch. The shared catalog selection also kept the effort on a single Antigravity enrollment.",
+    "fingerprint": "e33a2850c2b8714de91dffa7c572f8003c2b5d27cdb802b117297fb5afc491bd"
   },
   "mission.families": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared all three family orders with vapor-core and tested numeric releases and family order in the native CLI fixtures. Reversing the final list broke both routing claims. Verified available and limited Astra, a Claude family with an unknown reset, different Gemini and third-party resets, a stale sign-in under a session limit, and a held Antigravity slot. A private daemon queried only the eligible and capped profiles. The sole ready route survived 256 waiting profiles.",
-    "fingerprint": "4c0dad1d1683cc1c8e653037aae9707fe4759cfdeaacaf3d76ba284636e8ad0f"
+    "evidence": "Compared all three family orders with vapor-core and tested numeric releases and family order in the native CLI fixtures. Reversing the final list broke both routing claims. Verified available and limited Astra, a Claude family with an unknown reset, different Gemini and third-party resets, a stale sign-in under a session limit, and a held Antigravity slot. A private daemon queried only the eligible and capped profiles. The sole ready route survived 256 waiting profiles. Compared preview and admission with a held active login beside an older name. Neither queried it until the hold cleared.",
+    "fingerprint": "059faf3225f79a22424a1fd04e640fc3528a4763bc5f1ca6ed208e999968a5de"
   },
   "mission.fuel": {
     "assessment": "supported",
@@ -446,8 +446,8 @@
   "mission.start": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Checked the setup interview, list command, and canonical project validation against 0.7.63. A disposable host refused an unknown folder before asking for models. Previewing from the matching project or supplying its absolute directory returned the same choices. The lifecycle test restarted a host with a reserved pass and no eligible harness, then launched the same pass once after recovery. Admission keeps the fresh catalog check and its update retry.",
-    "fingerprint": "b0f6eb6df3f12639187e1217e496fad2e4ac600e0e8f9c0333df7ffde6d4b2b8"
+    "evidence": "Checked the setup interview, list command, and canonical project validation against 0.7.63. A disposable host refused an unknown folder before asking for models. Previewing from the matching project or supplying its absolute directory returned the same choices. The lifecycle test restarted a host with a reserved pass and no eligible harness, then launched the same pass once after recovery. Admission keeps the fresh catalog check and its update retry. Retested admission with a held shared login, its alias, and a sole named profile. Replayed both the restart and retained reply paths.",
+    "fingerprint": "0e911ed3a4addfe8e609f046e2218567d5eec067a5a14066dd1e3f31f4db7b04"
   },
   "mission.table": {
     "assessment": "supported",

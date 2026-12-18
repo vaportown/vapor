@@ -390,20 +390,32 @@ impl DaemonState {
             .flatten()
     }
 
+    pub(crate) async fn catalog_accounts(&self) -> Vec<AccountRecord> {
+        // The public snapshot omits the sign-in state below a temporary limit.
+        vapor_providers::mission_routing::local_catalogs(
+            &self.accounts().await,
+            Some(self.host_id()),
+            &crate::state::local_hostname(),
+        )
+        .into_iter()
+        .cloned()
+        .collect()
+    }
+
+    pub(crate) async fn ready_catalog_accounts(&self) -> Vec<AccountRecord> {
+        let mut accounts = self.catalog_accounts().await;
+        let now = Self::now_secs();
+        accounts.retain(|a| crate::trail::local_ready(a, self.host_id(), now));
+        accounts
+    }
+
     /// Read both parts of the preview under the same version of the family orders.
     pub(crate) async fn model_preview(
         &self,
         cwd: PathBuf,
         class: WorkClass,
-        mut accounts: Vec<AccountRecord>,
     ) -> Result<RoutePreview, String> {
-        // spec[impl harness.slot.exclusive-switching]
-        // All Antigravity rows use one native login. Determine its owner
-        // before filtering holds, including a held owner with a legacy alias.
-        let owner = crate::probe::antigravity_meter_owner(accounts.iter()).cloned();
-        accounts.retain(|a| {
-            a.provider != vapor_proto::ProviderKind::Antigravity || Some(&a.id) == owner.as_ref()
-        });
+        let accounts = self.catalog_accounts().await;
         let scoped = self.scoped_snapshot().await;
         let orders = scoped.as_ref().map(|s| s.preferences.clone());
         #[cfg(test)]
@@ -583,8 +595,20 @@ fi
             supports_images: true,
             facets: BTreeMap::new(),
         };
+        let admit_neon = || {
+            crate::model_dispatch::admit(
+                &state,
+                root.clone(),
+                WorkClass::Taste,
+                vapor_proto::dispatch::ModelChoice::Neon,
+                None,
+                None,
+            )
+        };
+        state.ledger().write().await.upsert_account(account.clone());
+        assert!(admit_neon().await.is_ok());
         let preview = state
-            .model_preview(root.clone(), WorkClass::Taste, vec![account.clone()])
+            .model_preview(root.clone(), WorkClass::Taste)
             .await
             .unwrap();
         assert_eq!(preview.routes[0].model, "gemini-9-neon-high");
@@ -597,21 +621,29 @@ fi
         active.readiness = AccountReadiness::Held {
             reason: "manual".into(),
         };
+        state.ledger().write().await.upsert_account(active.clone());
         let preview = state
-            .model_preview(
-                root.clone(),
-                WorkClass::Taste,
-                vec![account.clone(), active],
-            )
+            .model_preview(root.clone(), WorkClass::Taste)
             .await
             .unwrap();
         assert!(preview.routes.is_empty() && preview.waiting.is_empty());
+        assert!(
+            admit_neon().await.is_err(),
+            "a legacy alias bypassed the held login"
+        );
+        assert!(state.ready_catalog_accounts().await.is_empty());
+        active.readiness = AccountReadiness::Ready;
+        state.ledger().write().await.upsert_account(active.clone());
+        let ready = state.ready_catalog_accounts().await;
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].id, active.id);
+        assert!(admit_neon().await.is_ok());
         std::fs::write(root.join("new"), "").unwrap();
         let (routes, _) = state
             .model_routes_under_pressure(
                 root,
                 WorkClass::Taste,
-                vec![account],
+                ready,
                 vapor_proto::FuelPressureBand::Abundant,
             )
             .await

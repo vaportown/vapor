@@ -10792,11 +10792,11 @@
       "expectBroken": []
     },
     "mission.local-ready": {
-      "path": "crates/vapord/src/missions.rs",
-      "before": "crate::trail::local_ready(a, host, now)",
+      "path": "crates/vapord/src/scoped_settings.rs",
+      "before": "crate::trail::local_ready(a, self.host_id(), now)",
       "after": "true",
-      "expect": ["mission.start"],
-      "expectBroken": []
+      "expect": ["mission.start", "mission.families"],
+      "expectBroken": ["mission.start"]
     },
     "mission.draft-flag": {
       "path": "crates/vapor/src/mission.rs",
@@ -13000,9 +13000,16 @@
       "expectBroken": []
     },
     "mission.preview-hidden-provider": {
-      "path": "crates/vapord/src/routing_preview.rs",
-      "before": ".accounts()",
-      "after": ".snapshot()",
+      "path": "crates/vapord/src/scoped_settings.rs",
+      "before": "&self.accounts().await,",
+      "after": "&self.snapshot().await.accounts,",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.preview-owner": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "let owner = antigravity::native_owner(local.iter().copied()).map(|row| &row.id);",
+      "after": "let owner = None;",
       "expect": ["mission.families"],
       "expectBroken": []
     },

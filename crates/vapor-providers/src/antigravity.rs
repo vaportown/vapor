@@ -24,6 +24,33 @@ use vapor_proto::{
     SessionId, UsageSnapshot,
 };
 
+/// The meter and the catalog refer to the same host-wide login. Pass all
+/// local enrollments, including holds, before checking readiness.
+// spec[impl harness.slot.exclusive-switching]
+pub fn native_owner<'a>(
+    local: impl Iterator<Item = &'a AccountRecord>,
+) -> Option<&'a AccountRecord> {
+    use vapor_proto::{EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState};
+    let mut legacy = None;
+    let mut count = 0;
+    let mut owner = None;
+    for row in local.filter(|a| a.provider == ProviderKind::Antigravity) {
+        count += 1;
+        // Import can add a legacy row alongside a named active slot.
+        // Only a missing facet is legacy. A malformed facet vetoes the reading.
+        if !row.facets.contains_key(EXCLUSIVE_SLOT_FACET) {
+            legacy = Some(row);
+            continue;
+        }
+        match ExclusiveSlotMeta::from_record(row)?.state {
+            ExclusiveSlotState::Parked => {}
+            ExclusiveSlotState::Active if owner.is_none() => owner = Some(row),
+            ExclusiveSlotState::Active | ExclusiveSlotState::Switching => return None,
+        }
+    }
+    owner.or(if count == 1 { legacy } else { None })
+}
+
 /// Maximum number of models returned by [`parse_agy_models`].
 pub const MAX_ANTIGRAVITY_MODELS: usize = 256;
 

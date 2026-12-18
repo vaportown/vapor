@@ -101,15 +101,8 @@ async fn preview(State(state): State<DaemonState>, Json(request): Json<Preview>)
         .await
         .map_err(|_| (StatusCode::BAD_REQUEST, "Select a project on this host"))?;
     let host = state.host_id();
-    // The public snapshot omits the sign-in state below a temporary limit.
-    let accounts: Vec<_> = state
-        .accounts()
-        .await
-        .into_iter()
-        .filter(|a| crate::trail::local_enrollment(a, host))
-        .collect();
     let preview = state
-        .model_preview(cwd, request.work_class, accounts)
+        .model_preview(cwd, request.work_class)
         .await
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Host unavailable"))?;
     if !preview.routes.is_empty() {

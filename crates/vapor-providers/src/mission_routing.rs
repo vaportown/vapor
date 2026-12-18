@@ -685,6 +685,23 @@ fn resolve_using(
     )
 }
 
+/// Choose the owner of a shared login before filtering by readiness. A held
+/// or switching slot must not reappear through a second name for that login.
+// spec[impl harness.slot.exclusive-switching]
+pub fn local_catalogs<'a>(
+    accounts: &'a [AccountRecord],
+    install: Option<&vapor_proto::HostId>,
+    hostname: &str,
+) -> Vec<&'a AccountRecord> {
+    let mut local: Vec<_> = accounts
+        .iter()
+        .filter(|a| crate::host_identity::local_enrollment(a, install, hostname))
+        .collect();
+    let owner = antigravity::native_owner(local.iter().copied()).map(|row| &row.id);
+    local.retain(|a| a.provider != ProviderKind::Antigravity || Some(&a.id) == owner);
+    local
+}
+
 /// An operator hold, a login check, or a stale refusal is not a quota window.
 fn can_explain_limit(account: &AccountRecord, now: u64) -> bool {
     use vapor_core::ranking::{LIMIT_SEEN, METER_LIMIT};

@@ -6627,17 +6627,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let install = vapor_providers::host_identity::load_host_id(&home);
         let hostname = vapor_providers::host_identity::local_hostname();
         let now = now_secs();
-        let eligible = accounts
-            .iter()
+        let eligible = mission_routing::local_catalogs(accounts, install.as_ref(), &hostname)
+            .into_iter()
             .filter(|a| {
-                vapor_providers::host_identity::local_enrollment(a, install.as_ref(), &hostname)
-                    && vapor_core::ranking::is_account_eligible(
-                        a,
-                        a.pinned_host.as_ref().unwrap_or(&req.host_id),
-                        &req.exclude_accounts,
-                        req.has_queued_images,
-                        now,
-                    )
+                vapor_core::ranking::is_account_eligible(
+                    a,
+                    a.pinned_host.as_ref().unwrap_or(&req.host_id),
+                    &req.exclude_accounts,
+                    req.has_queued_images,
+                    now,
+                )
             })
             .cloned()
             .collect::<Vec<_>>();
