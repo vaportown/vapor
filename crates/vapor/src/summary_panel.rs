@@ -37,7 +37,7 @@ impl ChapterRead {
     ) -> Self {
         let (mut tx, answer) = oneshot::channel();
         let query = request.clone();
-        handle.spawn(async move {
+        crate::client::spawn_session_task(handle, async move {
             let read = async {
                 let mut body = serde_json::to_value(&*query).ok()?;
                 if query.timeline.is_some() && query.expand.is_none() {
@@ -254,7 +254,7 @@ impl SummaryPanel {
             return;
         };
         let open = state.native_chapter_query();
-        handle.spawn(async move {
+        crate::client::spawn_session_task(handle, async move {
             let Ok(local) = VaporClient::new(DEFAULT_DAEMON_URL, None) else {
                 return;
             };

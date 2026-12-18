@@ -166,7 +166,7 @@ impl MissionPanel {
             let (sender, receiver) = channel();
             let query = request.clone();
             let client = client.clone();
-            let task = runtime.spawn(async move {
+            let task = crate::client::spawn_session_task(runtime, async move {
                 let after = query.after.as_deref();
                 let result = match client
                     .mission_pass_page(&query.host, &query.id, after)
@@ -226,7 +226,7 @@ impl MissionPanel {
         let client = client.clone();
         let mut host = std::env::var("VAPOR_HOST_ID").ok();
         self.pending = Some(rx);
-        runtime.spawn(async move {
+        crate::client::spawn_session_task(runtime, async move {
             let result = async {
                 let mut notice = None;
                 match action {

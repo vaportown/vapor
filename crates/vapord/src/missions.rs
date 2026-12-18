@@ -851,7 +851,7 @@ impl DaemonState {
 
     pub fn spawn_mission_supervisor(&self) -> tokio::task::JoinHandle<()> {
         let state = self.clone();
-        tokio::spawn(async move {
+        crate::spawn_background(async move {
             // Answers the log lacks are recorded before the first tick reads it.
             match state.reconcile_forum_wakes(DaemonState::now_secs().saturating_mul(1000)) {
                 Ok(0) => {}
