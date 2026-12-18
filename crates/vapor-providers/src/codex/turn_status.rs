@@ -809,10 +809,7 @@ pub fn turn_status(tail: &str) -> TurnStatus {
 fn user_message(row: &Value) -> Option<std::borrow::Cow<'_, str>> {
     let item = &row["payload"];
     if row["type"] == "event_msg" && item["type"] == "user_message" {
-        item["message"]
-            .as_str()
-            .map(str::trim)
-            .map(std::borrow::Cow::Borrowed)
+        super::event_request(item).map(std::borrow::Cow::Borrowed)
     } else {
         super::response_request(row).map(std::borrow::Cow::Owned)
     }
