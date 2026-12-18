@@ -614,6 +614,8 @@ jobs:
         run: python3 scripts/test-install.py scripts/install.sh target/debug/vapord
       - name: Build the app core with remote view transport
         run: cargo clippy -p vapor-app-core --features view -- -D warnings
+      - name: Exercise the private Apple view socket and its C interface
+        run: cargo test --locked -p vapor-os -p vapor-app-core --features vapor-app-core/view --lib watch
 
   view-macos:
     name: View transport budgets (macOS, system crypto)

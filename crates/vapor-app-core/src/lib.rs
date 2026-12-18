@@ -40,12 +40,15 @@ pub mod ts_runtime;
 #[cfg(feature = "plugins")]
 pub mod ts_strip;
 /// The remote view transport for the Mac and iPhone viewers. Off by default: the
-/// framework links it only when built with the `view` feature, and no FFI export
-/// uses it yet.
+/// framework links it only when built with the `view` feature.
 #[cfg(feature = "view")]
 pub use vapor_view as view;
 #[cfg(feature = "plugins")]
 pub mod wasm_compute;
+#[cfg(feature = "view")]
+mod watch;
+#[cfg(feature = "view")]
+mod watch_ffi;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

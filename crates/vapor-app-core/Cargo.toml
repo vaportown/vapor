@@ -18,7 +18,7 @@ plugins = ["surface", "dep:rquickjs", "dep:wasmi", "dep:oxc_allocator", "dep:oxc
     "dep:oxc_span", "dep:oxc_semantic", "dep:oxc_codegen", "dep:oxc_transformer"]
 # The remote view transport for viewers. Off by default and in every shipped build
 # until the viewer slices use it.
-view = ["dep:vapor-view"]
+view = ["dep:vapor-view", "vapor-os/vapor-view"]
 # No platform connector or release build opts into this capability.
 sealed-files = ["dep:vapor-files", "vapor-files/sealed-files", "dep:vapor-os", "dep:zeroize", "vapor-store/sealed-sync"]
 sealed-http = ["sealed-files", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
