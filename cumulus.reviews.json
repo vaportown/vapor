@@ -487,9 +487,9 @@
   },
   "pool.ranking": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Source at 9a593e89 with the complete plugin timeout declaration at state.rs line 109. The 2,000 ms edit still breaks this claim and the neighboring timeout does not. A disposable Rust fixture linked against vapor-core checked both input orders and strategies at 35%, 89%, 89.99%, and 90%, healthy and degraded choices, reset times, active sessions, missing readings, and all five README launch cases. The ledger rejected held, unknown, foreign, and capped suggestions. Traced the 1,000 ms shared wait through state.rs and plugins.rs.",
-    "fingerprint": "e9f07a2c558030a70addec34d2e42b7cbda7c3e79c4b32205c3b9aaa44a332fe"
+    "date": "2026-12-18",
+    "evidence": "Compared acquire_from and rotation_probe.rs with health.rs, ranking.rs, lease.rs, and slot_switch.rs at a80d6a4e. A disposable comparison in both orders chose the started Claude harness at 35% and 89%, the reserve at 90% and 91%, and the reserve throughout with spread. An absent reading remained eligible. Held and other-provider preferences could not override eligibility or provider order. The daemon selection hook, 340 core tests including load and expiry, and the local rotation fixture passed.",
+    "fingerprint": "86e13775c10f31319dac1c63a62c41f056cc17e6962a6406a3ff84a05fdc13b5"
   },
   "pro.monthly": {
     "assessment": "supported",

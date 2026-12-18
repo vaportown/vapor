@@ -10,8 +10,8 @@ fn probe_recovers_upgraded_codex_harness_with_external_peer_and_retries_stuck_re
     use vapor_core::contracts::RoutingPolicy;
     use vapor_core::lease::provider_readiness;
     use vapor_proto::{
-        AccountId, AccountReadiness, AccountRecord, BasisPoints, HostId, PoolSnapshot,
-        ProviderKind, QuotaWindow, UsageSnapshot,
+        AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, BasisPoints, HostId,
+        ModelTier, PoolSnapshot, ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
     };
     use vapord::state::DaemonState;
 
@@ -43,6 +43,7 @@ while IFS= read -r line; do
     *'"method":"account/read","params":{"refreshToken":false}}')
         out=$(cat "$CODEX_HOME/account.json" 2>/dev/null) || exit 1 ;;
     *'"method":"account/rateLimits/read"'*)
+        echo read >> "$CODEX_HOME/reads"
         if [ -f "$CODEX_HOME/claimed" ] && [ -f "$CODEX_HOME/limits-after.json" ]; then
             out=$(cat "$CODEX_HOME/limits-after.json")
         else
@@ -221,14 +222,61 @@ done
     ));
     seed.note_account_limit(&AccountId("codex:ext".into()), now + 420_000, now - 60)
         .unwrap();
-    fs::write(
-        &state_path,
-        serde_json::to_vec(&seed.snapshot(now)).unwrap(),
-    )
-    .unwrap();
+    let initial = serde_json::to_vec(&seed.snapshot(now)).unwrap();
+    fs::write(&state_path, &initial).unwrap();
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
+        // spec[verify session.rotation.at-limit]
+        // The wrapper still holds the original lease. Only Claude appears
+        // ready, but another Codex profile has already regained capacity.
+        let rotation_path = home.join(".config/vapor/rotation.json");
+        fs::write(&rotation_path, &initial).unwrap();
+        let rotating = DaemonState::load_for_host(
+            RoutingPolicy::default(),
+            Some(rotation_path),
+            None,
+            HostId("local".into()),
+        )
+        .unwrap()
+        .with_home_dir(home.clone());
+        let mut other = make_row("claude:other", &home, AccountReadiness::Ready, 0, now);
+        other.provider = ProviderKind::Claude;
+        other.config_dir = None;
+        other.usage = None;
+        rotating.ledger().write().await.upsert_account(other);
+        let mut request = AcquireLeaseRequest {
+            session_id: SessionId("rotating".into()),
+            host_id: HostId("local".into()),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: true,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 300,
+        };
+        let source = rotating
+            .acquire_lease(request.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.account_id.0, "codex:default");
+        assert!(!codex_5_2_dir.join("reads").exists());
+        rotating
+            .ledger()
+            .write()
+            .await
+            .note_account_limit(&source.account_id, now + 450_000, now)
+            .unwrap();
+        request.exclude_accounts.push(source.account_id);
+        let next = rotating.acquire_lease(request).await.unwrap().unwrap();
+        assert_eq!(next.account_id.0, "codex:codex-5-2");
+        assert!(codex_5_2_dir.join("reads").exists());
+        assert!(!codex_5_2_dir.join("claimed").exists());
+        assert_eq!(rotating.snapshot().await.leases.len(), 2);
+        rotating.ledger().read().await.verify_invariants().unwrap();
+
         let state = DaemonState::load_for_host(
             RoutingPolicy::default(),
             Some(state_path.clone()),

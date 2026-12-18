@@ -7200,6 +7200,13 @@
       "expect": ["pool.ranking", "routing.threshold"],
       "expectBroken": []
     },
+    "pool.rotation-probe": {
+      "path": "crates/vapord/src/state/rotation_probe.rs",
+      "before": "next.provider == req.provider",
+      "after": "next.provider != req.provider",
+      "expect": ["pool.ranking"],
+      "expectBroken": []
+    },
     "pool.strategy": {
       "path": "crates/vapor-core/src/health.rs",
       "before": "DrainStrategy::Spread => false",

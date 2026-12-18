@@ -2066,6 +2066,7 @@
         {"path": "crates/vapor-core/src/health.rs", "range": {"start": "pub struct HealthAwareRankKey {", "end": "keyed.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));"}},
         {"path": "crates/vapord/src/slot_switch.rs", "range": {"start": "pub(crate) fn drain_strategy_from_env() -> DrainStrategy {", "end": "drain_strategy_from_env()"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "pub async fn acquire_lease(&self, req: AcquireLeaseRequest) -> io::Result<Option<Lease>> {", "end": "horizon.pressure,"}},
+        {"path": "crates/vapord/src/state/rotation_probe.rs", "range": {"start": "impl DaemonState {", "end": "#[cfg(test)]"}},
         {"path": "crates/vapord/src/state.rs", "line": "const SELECT_ACCOUNT_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);"},
         {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "let effective_policy = RoutingPolicy {", "end": "let token = LeaseToken(self.next_token);"}},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());", "end": "let mut native_resume = false;"}},
