@@ -224,8 +224,8 @@
   "history.original": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Ran scripts/test-chapter-reader.py with the 0.7.69 candidate and attested Trail 0.6.13 under a disposable host. Checked the Claude long answer and image, the Codex text receipt following three media, and an Antigravity media-only reply with a hidden block. The old reader leaked the synthetic marker into the compact text. The new one showed the caption and returned each exact payload only on the separate bound read. Wrong subject, revision, source edits, withdrawal and session credentials failed closed. The session approval fixture passed.",
-    "fingerprint": "3e3b8757123d173985f21b1fb14091de69a78d23113c6668fdc3700cc2dea562"
+    "evidence": "The turn reader still redacts final text and labels, and returns references without file bytes. AttachmentQuery::accepts still checks all six turn identifiers, source revision and file ID. It shares the same sixteen kind and media type pairs with Save copy. The exact-source protocol test and 48 copy cases passed. The packaged chapter reader on signed 0.7.70 and Trail 0.6.13 verified a long reply and separate image, stale and missing sources, refusal of the wrapper credential and withdrawal. The daemon reader and that fixture are unchanged here.",
+    "fingerprint": "fe97f930372f39336ff04e904e9c9622c0ccf3759048dd27809e1f8a2b7ec4cd"
   },
   "history.timeline": {
     "assessment": "supported",
