@@ -419,20 +419,26 @@ pub(crate) fn antigravity_meter_owner<'a>(
     local: impl Iterator<Item = &'a AccountRecord>,
 ) -> Option<&'a vapor_proto::AccountId> {
     use vapor_proto::{EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState};
-    let mut rows = local.filter(|a| a.provider == ProviderKind::Antigravity);
-    let first = rows.next()?;
-    if first.id.0 == "antigravity:local" && !first.facets.contains_key(EXCLUSIVE_SLOT_FACET) {
-        return rows.next().is_none().then_some(&first.id);
-    }
+    let mut legacy = None;
+    let mut count = 0;
     let mut owner = None;
-    for row in std::iter::once(first).chain(rows) {
+    for row in local.filter(|a| a.provider == ProviderKind::Antigravity) {
+        count += 1;
+        // Import can add a legacy row alongside a named active slot.
+        // Only a missing facet is legacy. A malformed facet vetoes the reading.
+        if !row.facets.contains_key(EXCLUSIVE_SLOT_FACET) {
+            if row.id.0 == "antigravity:local" {
+                legacy = Some(&row.id);
+            }
+            continue;
+        }
         match ExclusiveSlotMeta::from_record(row)?.state {
             ExclusiveSlotState::Parked => {}
             ExclusiveSlotState::Active if owner.is_none() => owner = Some(&row.id),
             ExclusiveSlotState::Active | ExclusiveSlotState::Switching => return None,
         }
     }
-    owner
+    owner.or(if count == 1 { legacy } else { None })
 }
 
 /// Antigravity does not identify the refused group in every session.
@@ -1393,9 +1399,17 @@ mod tests {
             &["invalid"],
             &["active", "active"],
             &["active", "switching"],
+            &["invalid", "active"],
+            &["legacy", "parked"],
+            &["legacy", "active"],
+            &["active", "legacy"],
             &["parked", "active"],
         ] {
             for (row, state) in accounts.iter_mut().zip(states) {
+                if *state == "legacy" {
+                    row.facets.remove(vapor_proto::EXCLUSIVE_SLOT_FACET);
+                    continue;
+                }
                 row.facets.insert(
                     vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
                     serde_json::json!({"state": state}),
@@ -1410,9 +1424,18 @@ mod tests {
                 "missing",
             )
             .await;
-            if states == ["parked", "active"] {
+            let rows = &accounts[..states.len()];
+            assert_eq!(
+                antigravity_meter_owner(rows.iter()),
+                antigravity_meter_owner(rows.iter().rev())
+            );
+            if matches!(
+                states,
+                ["parked" | "legacy", "active"] | ["active", "legacy"]
+            ) {
                 assert_eq!(observed.len(), 1);
-                assert_eq!(observed[0].id, accounts[1].id);
+                let active = states.iter().position(|s| *s == "active").unwrap();
+                assert_eq!(observed[0].id, accounts[active].id);
             } else {
                 assert!(observed.is_empty(), "{states:?}");
             }
