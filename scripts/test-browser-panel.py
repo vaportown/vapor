@@ -16,7 +16,7 @@ HOST = runpy.run_path(str(ROOT / "test-session-approval.py"))
 RECEIPT = ROOT.parent / "crates/vapor-tui/tests/documents/browser-panel.json"
 
 CHILD = r"""
-import os, subprocess, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 home = Path.home()
 assert os.environ["VAPOR_DAEMON_URL"] == "unix://" + str(home / "host.sock")
@@ -27,6 +27,11 @@ while not (home / "subject").is_file():
     time.sleep(.05)
 os.environ["PATH"] = str(home / "bin") + os.pathsep + os.defpath
 with (home / "error").open("x") as errors:
+    context = json.loads(subprocess.check_output(
+        [home / "bin/vapor", "panel", "context"], timeout=6, stderr=errors))
+    assert context["session_id"] == os.environ["VAPOR_SESSION_ID"]
+    assert context["panel"]["id"] == (home / "subject").read_text()
+    assert context["panel"]["kind"] == "session" and "mission_panel" not in context
     result = subprocess.run([home / "pin"], timeout=51,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
 (home / "pending").write_text("ok" if result.returncode == 0 else "failed")

@@ -15,7 +15,8 @@ precondition(!subject.isEmpty && env["VAPOR_SESSION_ID"]?.isEmpty == false)
 let address = URL(string: "http://127.0.0.1:7846/rpc")!
 let endpoint = home.appendingPathComponent("bin/vapor")
 func request(_ argv: [String], _ data: Data?) throws -> Data {
-  guard argv == ["panel", "read"] || argv == ["panel", "set", "--json-stdin"] else {
+  let read = argv == ["panel", "read"] || argv == ["panel", "context"]
+  guard (read && data == nil) || (argv == ["panel", "set", "--json-stdin"] && data != nil) else {
     throw Problem.badShape
   }
   let cli = Process()
@@ -59,7 +60,7 @@ var edits = 0
 // Insert a Links tab after the client's first read. Only a fresh read and
 // retry can retain that edit and attach the correct Browser tab.
 let call: SessionPanel.Call = { args, body in
-  if args.first == "panel", args.last == "--json-stdin" {
+  if args == ["panel", "set", "--json-stdin"] {
     edits += 1
     if edits == 1 {
       var panel = try current()

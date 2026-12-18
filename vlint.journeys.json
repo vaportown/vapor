@@ -5,6 +5,7 @@
       "title": "Pin a new Browser tab after another edit to the session panel",
       "start": "An enrolled session in a disposable home uses the built Vapor Browser client. A synthetic browser_open reply names a tab.",
       "steps": [
+        {"action":"Read panel context in a regular enrolled session.","expect":"The session has its own panel and no Mission subject."},
         {"action":"Send a failed reply, a reply for a different request and a URL in place of a tab.","expect":"The Browser client declines all three."},
         {"action":"Open tab_17 while another edit adds Sources.","expect":"A fresh read recovers the conflict. Forum and Sources stay in order, with one focused Browser tab."},
         {"action":"Rename the Browser tab, unpin it and report the same page again. Try a different session.","expect":"The manual choice stands and no other session can edit this panel."}
@@ -199,9 +200,9 @@
       "title": "Start a Mission and return after a Forum answer",
       "start": "A private temporary daemon owns a synthetic project, fixture provider, and real fuel ledger.",
       "steps": [
-        {"action":"Give the project an ongoing brief and start a pass.","expect":"The host records one linked session and its reserved fuel."},
+        {"action":"Give the project an ongoing brief and start a pass.","expect":"The host reserves fuel. Panel context identifies the pass session and its separate Mission."},
         {"action":"Use the guide to publish a page and save a Link in that session. Pin both on the Mission after a stale edit.","expect":"The pass checks the exact Mission, recovers both tabs in order and leaves the session panel untouched."},
-        {"action":"Pause and checkpoint the pass. Try to reopen its Mission tabs.","expect":"The host denies the old pass access."},
+        {"action":"Pause and checkpoint the pass. Repeat the context request and try reading and editing its Mission tabs.","expect":"The host denies all three requests from the old pass."},
         {"action":"Answer the pass's Forum question, then resume when the host has fuel.","expect":"The next pass receives the answer and its own session identity."},
         {"action":"Read the first chapter while the helper starts and finishes the next summary.","expect":"The session shows the pending turn, then its published summary, without an empty response."},
         {"action":"Change the source of an earlier turn.","expect":"The session hides the chapter and the reply excerpt."}

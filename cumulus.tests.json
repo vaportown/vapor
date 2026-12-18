@@ -1783,6 +1783,12 @@
       "after": "&& task.session_id.is_some()",
       "expect": ["panel.tabs"]
     },
+    "panel.context-pass": {
+      "path": "crates/vapord/src/panel/context.rs",
+      "before": "run.run.mission_id != pass.id || run.waits_for_mailbox()",
+      "after": "run.run.mission_id != pass.id",
+      "expect": ["panel.tabs"]
+    },
     "panel.context-guide": {
       "kind": "document",
       "path": "crates/vapor/src/guide.md",

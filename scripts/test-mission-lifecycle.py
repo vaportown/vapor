@@ -101,14 +101,19 @@ def check_panel(run, prompt, after_checkpoint=False):
     assert mission == dict(host_id=(Path.home() / "panel-host").read_text(), kind="mission", id="sample")
     assert run == os.environ["VAPOR_SESSION_ID"] and run != mission["id"]
     if after_checkpoint:
+        cli("panel", "context", denied=b"HTTP 403")
         cli("panel", "read", body=mission, denied=b"HTTP 403")
+        cli("panel", "set", body=dict(mission, tabs=[], revision=0), denied=b"HTTP 403")
         (Path.home() / "panel-closed").touch()
         return
 
     session = cli("panel", "read")
     subject = {key: session[key] for key in ("host_id", "kind", "id")}
     assert subject == dict(host_id=mission["host_id"], kind="session", id=run)
-    draft = cli("panel", "read", body=mission)
+    browser = cli("panel", "context")
+    assert browser["panel"] == session and browser["session_id"] == run
+    assert browser["mission_panel"] == mission
+    draft = cli("panel", "read", body=browser["mission_panel"])
     assert draft == dict(mission, tabs=[], revision=0)
     cli("panel", "read", body=dict(mission, id=run), denied=b"HTTP 403")
     page = cli("forum", "post", body=dict(subject=subject, project="sample", request_id="c" * 32,
