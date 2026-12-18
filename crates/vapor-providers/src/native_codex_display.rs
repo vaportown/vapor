@@ -56,6 +56,7 @@ pub struct NativeCodexDisplay {
     stamp: ProfileStamp,
     label: String,
     subject: Option<String>,
+    compared: bool,
 }
 impl NativeCodexDisplay {
     pub(crate) fn capture(
@@ -63,6 +64,7 @@ impl NativeCodexDisplay {
         stamp: ProfileStamp,
         login: &crate::codex_rpc::OnboardingLogin,
         observed: u64,
+        compared: bool,
     ) -> Option<Self> {
         let email = vapor_proto::login_address(&login.email)?.to_owned();
         let profile = PathBuf::from(row.config_dir.as_deref()?);
@@ -78,11 +80,18 @@ impl NativeCodexDisplay {
             observed,
             label: row.label.clone(),
             subject: login.identity.clone(),
+            compared,
         })
     }
 
     pub fn id(&self) -> &AccountId {
         &self.id
+    }
+
+    /// A single profile needs a new comparison when a peer appears. A missing
+    /// identity after an attempted comparison should keep the usual cache lifetime.
+    pub fn comparison_attempted(&self) -> bool {
+        self.compared
     }
 
     /// False once the observation nears expiry or the sign-in file changes.
@@ -151,8 +160,10 @@ mod tests {
                 identity: None,
             },
             10,
+            false,
         )
         .unwrap();
+        assert!(!login.comparison_attempted());
         let mut displayed = row.clone();
         login.present(&mut displayed, 15);
         assert_eq!(displayed.label, "example@example.test (local)");

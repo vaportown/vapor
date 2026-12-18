@@ -5020,7 +5020,10 @@ impl DaemonState {
         let compare = profiles.len() > 1;
         {
             let mut cached = displays.write().await;
-            cached.retain(|d| profiles.iter().any(|row| d.fresh_for_probe(row, now)));
+            cached.retain(|d| {
+                (!compare || d.comparison_attempted())
+                    && profiles.iter().any(|row| d.fresh_for_probe(row, now))
+            });
             profiles.retain(|row| !cached.iter().any(|d| d.id() == &row.id));
         }
         if profiles.is_empty() {

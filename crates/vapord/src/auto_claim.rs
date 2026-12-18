@@ -137,6 +137,11 @@ while IFS= read -r line; do
             case "$value $*" in
                 store*cli_auth_credentials_store*) email=old ;;
                 workspace*) [ "$CODEX_HOME" = "$root/other" ] && workspace=other ;;
+                paths*)
+                    case "$CODEX_HOME" in
+                        *' ') email=space ;;
+                        *'\') email=backslash ;;
+                    esac ;;
             esac
             printf '{"id":%s,"result":{"account":{"type":"chatgpt","accountId":"seat","email":"%s@example.test","planType":"pro","workspaceName":"%s"}}}\n' "$id" "$email" "$workspace"
             continue
@@ -232,12 +237,49 @@ done
     // spec[verify harness.identity.not-fungible]
     #[tokio::test]
     #[ignore = "after the timed run: starts mock Codex profiles (scripts/long-tests.sh)"]
+    async fn login_display_keeps_distinct_unix_profile_names_separate() {
+        let fixture = Fixture::new();
+        fixture.set("display", "paths");
+        let state = fixture.state().await;
+        for (name, suffix) in [("space", " "), ("backslash", "\\")] {
+            let profile = fixture.home.join(format!(".codex{suffix}"));
+            fs::create_dir(&profile).unwrap();
+            fs::write(profile.join("auth.json"), "{}").unwrap();
+            let mut other = fixture.account();
+            other.config_dir = Some(profile.to_string_lossy().into_owned());
+            other.id = AccountId(format!("codex:{name}"));
+            state.upsert_account(other).await.unwrap();
+        }
+        fixture.probe(&state).await;
+        let rows = state.local_snapshot().await.accounts;
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let expected = match row.id.0.as_str() {
+                "codex:default" => "active@example.test",
+                "codex:space" => "space@example.test",
+                "codex:backslash" => "backslash@example.test",
+                _ => unreachable!(),
+            };
+            assert_eq!(row.login_email(), Some(expected), "{}", row.id.0);
+            assert_eq!(row.same_login_as().count(), 0, "{}", row.id.0);
+        }
+    }
+
+    // spec[verify harness.identity.not-fungible]
+    #[tokio::test]
+    #[ignore = "after the timed run: starts mock Codex profiles (scripts/long-tests.sh)"]
     async fn login_display_uses_the_effective_store_and_onboarding_comparison() {
         let mut cases = Vec::new();
-        for mode in ["normal", "missing", "notify", "workspace", "store"] {
+        for mode in ["normal", "missing", "notify", "workspace", "store", "warm"] {
             let fixture = Fixture::new();
             fixture.set("display", mode);
             let state = fixture.state().await;
+            if mode == "warm" {
+                fixture.probe(&state).await;
+                let row = state.local_snapshot().await.accounts.remove(0);
+                assert_eq!(row.login_email(), Some("active@example.test"));
+                assert_eq!(row.same_login_as().count(), 0);
+            }
             let profile = fixture.home.join("other");
             fs::create_dir_all(&profile).unwrap();
             fs::write(profile.join("auth.json"), "{}").unwrap();
@@ -262,7 +304,7 @@ done
             assert_eq!(email.as_deref(), Some("active@example.test"), "{cases:?}");
             assert_eq!(
                 *peers,
-                usize::from(matches!(*mode, "normal" | "store")),
+                usize::from(matches!(*mode, "normal" | "store" | "warm")),
                 "{cases:?}"
             );
         }
