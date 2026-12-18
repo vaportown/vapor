@@ -593,7 +593,12 @@ jobs:
       # Keep line-table backtraces while skipping per-binary dsymutil .dSYM packing.
       CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: unpacked
       CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: unpacked
+      # Build the heavy workspace crates without optimization for smoke tests only.
+      # Pass the same profile and features to the longer tests to reuse the binaries.
       MACOS_SMOKE_PACKAGES: >-
+        --config=profile.test.package.vapor-store.opt-level=0
+        --config=profile.test.package.vapor-tui.opt-level=0
+        --config=profile.test.package.vapor-app-core.opt-level=0
         -p vapor-os
         -p vapor-test-support
         -p vapor-telemetry
@@ -620,7 +625,15 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Pure zero-I/O crates without host calls and doc-tests run on Linux; exercise every
       # macOS-coupled crate, vapor-os consumer, binary, and integration suite with one feature graph.
-      - run: cargo test $MACOS_SMOKE_PACKAGES --lib --bins --tests
+      - name: Exercise the native macOS packages
+        run: |
+          started=$SECONDS
+          cargo test $MACOS_SMOKE_PACKAGES --lib --bins --tests
+          elapsed=$((SECONDS - started))
+          echo "macOS build and ordinary tests took $elapsed seconds."
+          if (( elapsed >= 15 * 60 * 85 / 100 )); then
+            echo "::warning::Build and tests used at least 85% of the 15-minute macOS smoke limit. Extended tests, installer and Clippy still need to run."
+          fi
       - name: Tests left out of the timed run (PTY, daemon API, daemon unit tests)
         env:
           VAPOR_LONG_TEST_PACKAGES: ${{ env.MACOS_SMOKE_PACKAGES }}
