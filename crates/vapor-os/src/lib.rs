@@ -56,6 +56,8 @@ pub mod browser_channel;
 #[cfg(feature = "local-reply")]
 pub mod codex;
 pub mod command_output;
+#[cfg(not(unix))]
+pub mod console;
 pub mod embedding_power;
 pub mod host;
 #[cfg(feature = "host-health")]

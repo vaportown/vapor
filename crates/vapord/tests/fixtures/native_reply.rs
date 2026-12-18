@@ -35,7 +35,47 @@ async fn trail(binary: &Path, args: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
+#[cfg(windows)]
+fn real_wal_reopens_while_a_profile_owns_the_database_name() {
+    use vapor_os::private_file::profile;
+    let home = tempfile::tempdir().unwrap();
+    let db = vapor_os::paths::default_vapor_db_path(home.path());
+    {
+        let _profile = profile::acquire(home.path(), None).unwrap();
+        let conn = vapor_store::sqlite_ffi::open_raw_for_tests(&db).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        conn.execute_batch("CREATE TABLE test(id INT); INSERT INTO test VALUES(7);")
+            .unwrap();
+        let other = vapor_store::sqlite_ffi::open_raw_for_tests(&db).unwrap();
+        assert_eq!(
+            other
+                .query_row("SELECT id FROM test", [], |r| r.get::<_, i32>(0))
+                .unwrap(),
+            7
+        );
+    }
+    let _profile = profile::acquire(home.path(), None).unwrap();
+    let conn = vapor_store::sqlite_ffi::open_raw_for_tests(&db).unwrap();
+    assert_eq!(
+        conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    assert_eq!(
+        conn.query_row("SELECT id FROM test", [], |r| r.get::<_, i32>(0))
+            .unwrap(),
+        7
+    );
+    println!("Reopened a Windows WAL database under the held private profile.");
+}
+
 pub(super) async fn prepare(binary: &Path) {
+    #[cfg(windows)]
+    real_wal_reopens_while_a_profile_owns_the_database_name();
     // This example links the production host router. It and the CLI must see
     // the exact same installed sibling. Never look for Trail on PATH.
     let reader = vapor_providers::trail::executable_path().unwrap();

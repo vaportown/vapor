@@ -4,6 +4,7 @@
 //! The compiled CLI and the production TCP router, using only a disposable home and task.
 
 mod mixed_reply;
+mod wrapped_reply;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,6 +17,9 @@ use vapord::state::DaemonState;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if wrapped_reply::provider().await {
+        return;
+    }
     let mut args = std::env::args_os().skip(1).peekable();
     let cli_path = args
         .next()
@@ -31,6 +35,14 @@ async fn main() {
     let helper =
         cli_path.with_file_name(format!("vapor-plugin-host{}", std::env::consts::EXE_SUFFIX));
     assert!(helper.is_file(), "the packaged network helper is required");
+    if args.next_if(|arg| arg == "--profile-wrapper").is_some() {
+        assert!(args.next().is_none());
+        exercise_terminal(&cli_path, "http://127.0.0.1:7845", Terminal::Wrapper);
+        println!(
+            "The packaged wrapper renewed a session link, rejected another session, and delivered Unicode and a key at 48 columns."
+        );
+        return;
+    }
     let native = args.next_if(|arg| arg == "--native-mixed").is_some();
     let mixed = native || args.next_if(|arg| arg == "--mixed-reply").is_some();
     if let Some(home) = args.next() {
@@ -199,7 +211,7 @@ async fn exercise(cli_path: &Path) {
         }
     }
     let binary = cli_path.to_path_buf();
-    tokio::task::spawn_blocking(move || exercise_terminal(&binary, &url, false))
+    tokio::task::spawn_blocking(move || exercise_terminal(&binary, &url, Terminal::Reader))
         .await
         .unwrap();
     stop.send(()).unwrap();
@@ -213,12 +225,19 @@ async fn exercise(cli_path: &Path) {
     );
 }
 
+#[derive(PartialEq)]
+enum Terminal {
+    Reader,
+    Mixed,
+    Wrapper,
+}
+
 // spec[ref ui.terminal.parity]
 // spec[verify platform.launch.mvp]
 // Native PTYs catch platform input and raw-mode failures that rendering
 // to an in-memory buffer cannot detect. The parent clears the environment
 // and points profile folders at a temporary directory.
-fn exercise_terminal(binary: &Path, url: &str, mixed: bool) {
+fn exercise_terminal(binary: &Path, url: &str, case: Terminal) {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
     use std::io::{Read, Write};
     use std::sync::mpsc;
@@ -232,7 +251,6 @@ fn exercise_terminal(binary: &Path, url: &str, mixed: bool) {
     };
     let pair = native_pty_system().openpty(wide).unwrap();
     let mut command = CommandBuilder::new(binary);
-    command.args(["tui", "--no-graphics"]);
     command.cwd(std::env::current_dir().unwrap());
     command.env_clear();
     for (key, value) in std::env::vars_os() {
@@ -240,8 +258,13 @@ fn exercise_terminal(binary: &Path, url: &str, mixed: bool) {
     }
     command.env("TERM", "xterm-256color");
     command.env("VAPOR_DAEMON_URL", url);
-    if !mixed {
-        command.env("VAPOR_AUTH_TOKEN", "fixture-reader-bearer");
+    if case == Terminal::Wrapper {
+        wrapped_reply::configure(&mut command, binary);
+    } else {
+        command.args(["tui", "--no-graphics"]);
+        if case == Terminal::Reader {
+            command.env("VAPOR_AUTH_TOKEN", "fixture-reader-bearer");
+        }
     }
     let mut input = pair.master.take_writer().unwrap();
     let mut output = pair.master.try_clone_reader().unwrap();
@@ -286,14 +309,35 @@ fn exercise_terminal(binary: &Path, url: &str, mixed: bool) {
             let consumed = recent.len().saturating_sub(512);
             recent.drain(..consumed);
         }
-        eprintln!(
-            "Last bytes from the isolated terminal: {:?}",
-            String::from_utf8_lossy(&recent)
-        );
+        if case != Terminal::Wrapper {
+            eprintln!(
+                "Last bytes from the isolated terminal: {:?}",
+                String::from_utf8_lossy(&recent)
+            );
+        }
         false
     };
     let result = (|| -> Result<(), &'static str> {
-        if mixed {
+        if case == Terminal::Wrapper {
+            if !wait_for(&mut input, wrapped_reply::REPLY) {
+                return Err("No Unicode reply from the enrolled session");
+            }
+            pair.master
+                .resize(PtySize { cols: 48, ..wide })
+                .map_err(|_| "resize wrapper")?;
+            if !wait_for(&mut input, wrapped_reply::NARROW) {
+                return Err("The resize did not reach the client");
+            }
+            // ConPTY must forward one unbuffered key without an Enter.
+            let key: &[u8] = if cfg!(windows) { b"k" } else { b"k\r" };
+            input
+                .write_all(key)
+                .and_then(|()| input.flush())
+                .map_err(|_| "send key")?;
+            if !wait_for(&mut input, wrapped_reply::TYPED) {
+                return Err("The key did not reach the client");
+            }
+        } else if case == Terminal::Mixed {
             mixed_reply::read(&*pair.master, &mut input, &receive, deadline)?;
             input.write_all(b"q").map_err(|_| "quit chapters")?;
         } else {
@@ -349,7 +393,7 @@ fn exercise_terminal(binary: &Path, url: &str, mixed: bool) {
     done.recv_timeout(Duration::from_secs(5))
         .expect("terminal output did not close");
     result.expect("terminal interaction failed");
-    if !mixed {
+    if case == Terminal::Reader {
         println!(
             "The packaged terminal opened a session reader, entered search at 48 columns, and quit."
         );

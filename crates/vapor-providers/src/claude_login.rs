@@ -324,6 +324,10 @@ pub struct CliLogin {
 impl CliLogin {
     /// Starts `<bin> auth login --claudeai --email <email>` for `profile`.
     pub fn start(bin: &str, profile: &Path, email: &str) -> Result<Self, String> {
+        // The browser helper below is a POSIX shell script. Refuse before creating
+        // a folder where no shell can run it.
+        let shell = vapor_os::process::posix_shell()
+            .map_err(|e| format!("Vapor could not start the sign-in: {e}"))?;
         let dir = std::env::temp_dir().join(format!(
             "vapor-claude-login-{}-{}-{:016x}",
             std::process::id(),
@@ -344,7 +348,7 @@ impl CliLogin {
             part = quoted(&login.dir.join("url.part")),
             url = quoted(&login.dir.join("url")),
         );
-        write_helper(&helper, &script)?;
+        write_helper(shell, &helper, &script)?;
         let mut command = Command::new(bin);
         command
             .args(["auth", "login", "--claudeai", "--email", email])
@@ -393,10 +397,10 @@ impl CliLogin {
 /// writing is ever held in this process. Another thread that forks while one is open
 /// would carry it into its child, and running the helper would then fail with "Text
 /// file busy" on Linux.
-fn write_helper(path: &Path, script: &str) -> Result<(), String> {
+fn write_helper(shell: &Path, path: &Path, script: &str) -> Result<(), String> {
     let failed =
         |e: &dyn std::fmt::Display| format!("Vapor could not write the sign-in helper: {e}");
-    let mut child = Command::new("/bin/sh")
+    let mut child = Command::new(shell)
         .args([
             "-c",
             "umask 077 && set -C && cat > \"$1\" && chmod 700 \"$1\"",

@@ -32,6 +32,7 @@
     ],
     "platform.launch.mvp": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "launch-terminal"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "renew-terminal-session"},
       {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}
     ],
     "ui.terminal.parity": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],

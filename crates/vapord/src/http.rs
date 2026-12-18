@@ -411,13 +411,20 @@ pub(crate) enum Peer {
     Unknown,
 }
 
-// Where the API listener is a plain TCP listener, it learns only the client's address.
+// Where the API listener is a plain TCP listener, the accepted stream gives both
+// addresses. A caller is then attributed to the process that owns the client end.
 impl
     axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
     for Peer
 {
-    fn connect_info(_: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
-        Self::Unknown
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        match stream.io().local_addr() {
+            Ok(server) => Self::Tcp {
+                server,
+                client: *stream.remote_addr(),
+            },
+            Err(_) => Self::Unknown,
+        }
     }
 }
 
