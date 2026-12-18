@@ -524,8 +524,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "I checked all four target rows and the 6.25 MiB Trail limit against budgets.json at 366fc78b. CI 50208455237 on 7b6f8656 measured 19,431,768 runtime bytes on ARM64 musl and 32,047,488 installed bytes on x86-64 musl. The x86-64 limit matches 0.7.62. Both release_limits tests passed. The two build modes use runtime-sizes.py. With two hard links, a separate plugin host, and a Trail file, each target accepted all three limits exactly and rejected a one-byte excess on each.",
-    "fingerprint": "7690e27cecf0be294afc05458741955313eac9e6873526807557cd260cf00df5"
+    "evidence": "CI 50214096495 on 44ccdaf1 measured 22,818,312 runtime and 29,488,944 installed bytes on GNU. A fixture with those sizes reproduced the 11,784-byte runtime excess and passed at the 22 MiB ceiling. ARM64 musl measured 19,431,768 runtime bytes. The x86-64 musl installation limit matches 0.7.62. Both release_limits tests passed. I checked all four guide rows and the 6.25 MiB Trail limit against budgets.json at 67e7f29b and traced both archive modes to runtime-sizes.py. With hard links and a distinct plugin host, each target accepted the exact limits and rejected each one-byte excess.",
+    "fingerprint": "a7f91afeb3387ee298406a57be36d2e2740cfa069d79920abe9be1ead4cb80f2"
   },
   "release.shares": {
     "assessment": "supported",

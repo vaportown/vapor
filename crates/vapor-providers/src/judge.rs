@@ -6021,12 +6021,13 @@ mod tests {
 
     #[test]
     fn closed_reviewer_input_cannot_produce_a_verdict() {
-        // The child never reads. The prompt exceeds the pipe capacity even
-        // if the writer starts before the child closes its end.
+        // Write the answer before closing stdin. A failed delivery can
+        // stop the process group immediately, before a later printf runs.
+        // The child never reads and the prompt exceeds the pipe capacity.
         let mut command = Command::new("sh");
         command.env_clear().args([
             "-c",
-            r#"exec 0<&-; printf '{"decision":"approve","rationale":"ready"}'"#,
+            r#"printf '{"decision":"approve","rationale":"ready"}'; exec 0<&-"#,
         ]);
         let result = run_process(
             command,

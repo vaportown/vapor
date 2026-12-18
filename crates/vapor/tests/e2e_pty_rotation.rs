@@ -6460,7 +6460,28 @@ printf x >> attempts"#,
                     )
                 }
                 CodexStartup::AfterPaste => {
-                    format!("{READ_HANDOFF}\n{welcome}\nsleep 0.10\n{echo}\n{READ_ENTER}")
+                    // Load both frames before admission. Starting a shell helper
+                    // between frames can outlast the shortened draw window.
+                    // Reject any key through the logo and the empty editor,
+                    // including the end of the 280 ms no-echo wait.
+                    format!(
+                        r#"perl -0777 -MIO::Select -e '
+                            $| = 1;
+                            my ($ready, $empty) = <>;
+                            my $keys = IO::Select->new(\*STDIN);
+                            print $ready;
+                            sysread(STDIN, my $line, 65536) or exit 3;
+                            exit 4 unless $line =~ /\AYou are continuing / && $line !~ /\r/;
+                            print "\033[2J\033[H>_ OpenAI Codex (v0.178.0)";
+                            exit 5 if $keys->can_read(0.20);
+                            print $empty;
+                            exit 6 if $keys->can_read(0.10);
+                            $line =~ s/(.{{68}})/$1\r\n  /g;
+                            print "\033[2J\033[H› $line\r\n\r\n  GPT-6.3-Astra persistent · ~/src/demo\r\n";
+                            sysread(STDIN, my $key, 65536) or exit 7;
+                            exit 8 unless $key eq "\r";
+                        ' '{idle}' '{painted}' || exit $?"#
+                    )
                 }
                 CodexStartup::GrowingEcho | CodexStartup::Reports => {
                     let wrapped =
@@ -6506,6 +6527,11 @@ printf x >> attempts"#,
         } else {
             format!("{READ_HANDOFF}\n{READ_ENTER}")
         };
+        let input = if startup == CodexStartup::AfterPaste {
+            input
+        } else {
+            format!("cat '{idle}'\n{input}")
+        };
         let argv = dir.join("codex-argv");
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
@@ -6514,7 +6540,7 @@ printf x >> attempts"#,
             &script_b,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nprintf '%s\\n' \"$@\" > '{argv}'\n\
-                 stty raw -echo min 0 time 20\ncat '{idle}'\n{input}\n\
+                 stty raw -echo min 0 time 20\n{input}\n\
                  printf '\\033[2J\\033[HCODEX_RECEIVED_HANDOFF\\r\\n\\033]7501;state=working:app=codex\\007'\nexit 0\n",
                 argv = argv.display(),
             ),
