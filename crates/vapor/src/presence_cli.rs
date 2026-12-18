@@ -22,7 +22,7 @@ and is readable only on its own host.
 `wait` returns when the state is one of --until (default: available), and exits 2
 with the state at that moment once --timeout passes (default: 600 seconds; 0 checks
 once). When the state stays unknown, because the host has no desktop session or
-no probe for this system, `wait` exits 3 at once: ask the person in the usual way.";
+no probe for this system, `wait` exits 3 within seconds: ask the person in the usual way.";
 
 /// The longest one request waits; the daemon refuses more.
 const REQUEST_WAIT_SECS: u64 = 60;
@@ -38,13 +38,17 @@ const UNKNOWN_SETTLED_MS: u64 = 5_000;
 /// The pause before asking again after an early answer.
 const RETRY: Duration = Duration::from_millis(500);
 
-fn unknown_settled(reading: &Reading) -> bool {
+/// Measured on this host's clock, which the daemon shares: a host with no probe
+/// publishes its unknown reading once and never samples again.
+fn unknown_settled(reading: &Reading, now_ms: u64) -> bool {
     reading.state == State::Unknown
-        && reading
-            .sampled_at
-            .millis()
-            .saturating_sub(reading.since.millis())
-            >= UNKNOWN_SETTLED_MS
+        && now_ms.saturating_sub(reading.since.millis()) >= UNKNOWN_SETTLED_MS
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,7 +210,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             print(&reading, json)?;
             return Ok(0);
         }
-        if unknown_settled(&reading) {
+        if unknown_settled(&reading, now_ms()) {
             print(&reading, json)?;
             if !json {
                 eprintln!(
@@ -252,9 +256,23 @@ mod tests {
             sampled_at: Timestamp::from_millis(sampled),
             unread: vec![Signal::Session],
         };
-        assert!(!unknown_settled(&reading(State::Unknown, 1_000, 2_000)));
-        assert!(unknown_settled(&reading(State::Unknown, 1_000, 6_000)));
-        assert!(!unknown_settled(&reading(State::Away, 1_000, 60_000)));
+        assert!(!unknown_settled(
+            &reading(State::Unknown, 1_000, 1_000),
+            2_000
+        ));
+        // A host with no probe samples once: its reading never moves on.
+        assert!(unknown_settled(
+            &reading(State::Unknown, 1_000, 1_000),
+            6_000
+        ));
+        assert!(unknown_settled(
+            &reading(State::Unknown, 1_000, 2_000),
+            60_000
+        ));
+        assert!(!unknown_settled(
+            &reading(State::Away, 1_000, 1_000),
+            60_000
+        ));
     }
 
     #[test]
