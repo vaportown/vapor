@@ -221,6 +221,10 @@ def run(directory, parent_namespace):
     person_cli = parent_namespace is not None
     if person_cli:
         check_namespace(parent_namespace)
+        # The edit replay owns this namespace's default loopback port until its host exits.
+        lifecycle = Path(__file__).with_name("test-mission-lifecycle.py")
+        subprocess.run([sys.executable, lifecycle, directory, "--case", "edit",
+                        "--edit-netns", str(parent_namespace)], timeout=170, check=True)
     vapor, daemon = [directory / name for name in ("vapor", "vapord")]
     with tempfile.TemporaryDirectory(prefix="vapor-selection-") as temporary:
         home = Path(temporary).resolve()

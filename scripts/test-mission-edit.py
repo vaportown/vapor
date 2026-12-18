@@ -43,15 +43,27 @@ def harness(args, home):
 
 
 # spec[verify mission.edit.chat]
-def replay(binaries, home, env, sock, host, profile, seed, connection, brief, command, view, history):
+def replay(binaries, home, env, sock, host, profile, seed, connection, brief, command, view, history, *, person_cli=False):
     exchange = runpy.run_path(str(Path(__file__).with_name("test-turn-system-mission.py")))["exchange"]
 
     def post(path, body=None, expected=None):
-        return exchange(connection, sock, (home / "local-token").read_text().strip(),
+        return exchange(connection, sock, (home / ".local/share/vapor/local-token").read_text().strip(),
                         "POST", path, body, expected)
 
     def edit(body, expected=None):
-        return post("/v2/missions/sample/edit", body, expected)
+        if not person_cli or expected is not None:
+            return post("/v2/missions/sample/edit", body, expected)
+        local = env.copy()
+        local["VAPOR_DAEMON_URL"] = "http://127.0.0.1:7845"
+        reply = subprocess.run(
+            [binaries / "vapor", "mission", "edit", "--json-stdin"],
+            env=local, cwd=home, input=json.dumps(body).encode(), capture_output=True, timeout=70, check=True,
+        )
+        assert reply.stdout.endswith(b"\n") and len(reply.stdout) <= 64 * 1024 + 1
+        assert b"\n" not in reply.stdout[:-1]
+        value = json.loads(reply.stdout)
+        assert all(value[key] == body[key] for key in ("host", "id", "request_id", "revision"))
+        return value
 
     trail_bin, = binaries.glob("vapor-trail-*")
 
@@ -106,6 +118,7 @@ def replay(binaries, home, env, sock, host, profile, seed, connection, brief, co
         assert view() == expected, (view(), expected)
         assert history() == [] and not (home / "wrappers").exists()
         assert (home / "edit-calls").read_text().splitlines() == ["proposal"]
-        print("Verified a metered preview, restart, confirmed revision and no pass on a paused Mission.")
+        interface = "packaged CLI" if person_cli else "local API"
+        print(f"Verified a metered {interface} preview, restart, confirmed revision and no pass on a paused Mission.")
 
     return recover
