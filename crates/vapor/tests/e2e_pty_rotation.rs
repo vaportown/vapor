@@ -1032,6 +1032,33 @@ exit 8
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_antigravity_pro_quota_continues_once_on_codex() {
+        agy_notice_to_codex(
+            AgyTurn::Interrupted,
+            b"go\r",
+            samples::ANTIGRAVITY_PRO_LIMIT,
+        );
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_antigravity_rotates_without_answering_the_pro_quota_picker() {
+        agy_notice_to_codex(
+            AgyTurn::Interrupted,
+            b"go\r",
+            &samples::antigravity_pro_picker(),
+        );
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_antigravity_pro_quota_keeps_a_command_sent_during_the_notice() {
+        agy_notice_to_codex(
+            AgyTurn::InputAtNotice,
+            b"/new\r",
+            samples::ANTIGRAVITY_PRO_LIMIT,
+        );
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_antigravity_mission_exits_after_codex_confirms_and_clears_its_draft() {
         use vapor_providers::mission_receipts;
 
@@ -1282,6 +1309,10 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
     }
 
     fn antigravity_quota_to_codex(turn: AgyTurn, keys: &'static [u8]) {
+        agy_notice_to_codex(turn, keys, samples::ANTIGRAVITY_USAGE_LIMIT);
+    }
+
+    fn agy_notice_to_codex(turn: AgyTurn, keys: &'static [u8], frame: &str) {
         let dir = unique_temp_dir("agy-quota");
         let store = LocalPoolStore::in_memory();
         for (provider, name) in [
@@ -1300,12 +1331,13 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         }
 
         // The native transcript can end at the last edit, without an error record.
-        let refusal =
-            samples::ANTIGRAVITY_USAGE_LIMIT.replace("\x1b[H", "\x1b[H  Edited parser.rs\r\n\r\n");
+        let refusal = frame.replace("\x1b[H", "\x1b[H  Edited parser.rs\r\n\r\n");
         let first = dir.join("first.sh");
         let second = dir.join("second.sh");
         let (split, cue) = if matches!(turn, AgyTurn::Interrupted) {
             ("⚠", "Edited parser.rs")
+        } else if frame.contains("Google AI Pro quota limit") {
+            ("\r\n>", "Google AI Pro quota limit")
         } else {
             ("\r\n>", "Individual quota reached")
         };
@@ -1399,6 +1431,7 @@ printf x >> attempts"#,
         let mut config =
             RunnerConfig::new(ProviderKind::Antigravity, dir.to_string_lossy().as_ref());
         config.cols = 54;
+        config.rows = 32;
         config.auto_continue = !matches!(turn, AgyTurn::RecapOnly);
         config.pace = fast_pace();
         config.pin_initial_provider = true;
@@ -8147,6 +8180,9 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_follows_up_after_completed_turn_and_only_once,
         real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
         real_pty_antigravity_quota_hands_the_visible_work_to_codex,
+        real_pty_antigravity_pro_quota_continues_once_on_codex,
+        real_pty_antigravity_rotates_without_answering_the_pro_quota_picker,
+        real_pty_antigravity_pro_quota_keeps_a_command_sent_during_the_notice,
         real_pty_antigravity_mission_exits_after_codex_confirms_and_clears_its_draft,
         real_pty_antigravity_quota_only_requests_a_recap_with_auto_continue_off,
         real_pty_antigravity_quota_recaps_a_completed_turn_without_copying_the_log,

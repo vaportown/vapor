@@ -5200,8 +5200,27 @@
     },
     "rotation.agy-id": {
       "path": "crates/vapor-vt/src/antigravity_screen.rs",
-      "before": "time.is_empty() && error_id(&block[id..])",
-      "after": "time.is_empty()",
+      "before": "error_id(&block[id..])",
+      "after": "true",
+      "expect": ["rotation.signals"]
+    },
+    "rotation.agy-picker-editor": {
+      "path": "crates/vapor-vt/src/antigravity_screen.rs",
+      "before": "&& input.trim() == \">\"",
+      "after": "&& true",
+      "expect": ["rotation.signals"]
+    },
+    "rotation.agy-pro-time": {
+      "path": "crates/vapor-vt/src/antigravity_screen.rs",
+      "before": "matches!(hours.parse::<u8>(), Ok(1..=12))",
+      "after": "matches!(hours.parse::<u8>(), Ok(0..=24))",
+      "expect": ["rotation.signals"]
+    },
+    "rotation.agy-pro-description": {
+      "kind": "document",
+      "path": "README.md",
+      "before": " or the Google AI Pro quota limit notice",
+      "after": "",
       "expect": ["rotation.signals"]
     },
     "control.agy-rule": {

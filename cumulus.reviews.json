@@ -589,9 +589,9 @@
   },
   "rotation.signals": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Traced the refusal and warning state through redraws, user input, resumed work, and a move from the advisory to a hard limit. Screen and log replays covered a fresh native failure after a delayed user message and a cancellation behind a large tool result. Replacing a cached file with the same length and mtime exposed the new error. The verified path, inode, change time and modification time now fence the cache.",
-    "fingerprint": "8f35e943295e942e50e41732b56cd0802386f5a615fcffb55b16312f12ab2b14"
+    "date": "2026-12-18",
+    "evidence": "Reviewed antigravity_screen.rs, classify.rs, and the swap limit path against 062cdd4d plus the Google AI Pro reader. All 262 vapor-vt tests, 32 Antigravity provider tests, and 15 Antigravity PTY cases passed. An isolated CLI replay at 62 and 147 columns switched once for the complete notice and matching quota menu, sent no menu input, and withheld the switch for a draft, moved selection, or active agent. A log entry alone cannot start a switch.",
+    "fingerprint": "8ba5d0bff333239b1215a632c1992a41a57a8bc3af7bb7869cb16a5ca0590ebd"
   },
   "routing.threshold": {
     "assessment": "supported",

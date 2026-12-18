@@ -64,6 +64,33 @@ pub const ANTIGRAVITY_USAGE_LIMIT: &str = concat!(
     "? for shortcuts           auto · Gemini 4 Neon · xhigh"
 );
 
+/// Antigravity's Google AI Pro refusal in a 54-column pane.
+pub const ANTIGRAVITY_PRO_LIMIT: &str = concat!(
+    "\x1b[2J\x1b[H⚠ You've reached your Google AI Pro quota limit.\r\n",
+    "Resets 9:05 PM.\r\nUpgrade to AI Ultra:\r\n",
+    "https://antigravity.google/g1-upgrade?utm_campaign=\r\n",
+    "argon_cli_limit\r\nError ID: 11111111-2222-4333-8444-555555555555-1234\r\n\r\n",
+    "──────────────────────────────────────────────────────\r\n>\r\n",
+    "──────────────────────────────────────────────────────\r\n",
+    "? for shortcuts             Claude Opus 5.5 · medium"
+);
+
+/// The Pro notice with its quota choices open. Needs 26 rows.
+pub fn antigravity_pro_picker() -> String {
+    ANTIGRAVITY_PRO_LIMIT.replace(
+        "? for shortcuts             Claude Opus 5.5 · medium",
+        concat!(
+            "Antigravity CLI  quota limit reached\r\nQuota limit reached  (Google AI Pro)\r\n\r\n",
+            "> Upgrade to AI Ultra\r\n  Higher rate limits and faster quota refreshes\r\n",
+            "  Add AI credits\r\n  Purchase top-up credits in your browser\r\n",
+            "  Switch model\r\n  Continue with another available model (/model)\r\n",
+            "  Not now\r\n  Wait until quota resets 9:05 PM\r\n\r\n",
+            "Keyboard: ↑/↓ Navigate  enter Select  esc Close\r\n\r\n",
+            "                    Claude Opus 5.5 · medium"
+        ),
+    )
+}
+
 /// Antigravity with a turn in progress: `AntigravityState::Working`.
 pub const ANTIGRAVITY_WORKING: &str = "\x1b[2J\x1b[H⣷  Generating...\r\n────────────────────────────────────────\r\n>\r\n────────────────────────────────────────\r\nesc to cancel         auto · Gemini 4 Carbon · medium";
 
