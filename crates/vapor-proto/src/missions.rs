@@ -5,6 +5,7 @@
 //! Fuel amounts use integer microfuel. Time fields use Unix seconds.
 use serde::{Deserialize, Serialize};
 
+pub mod edit;
 pub mod local;
 
 /// The original tuple is the unmarked response for ordinary passes, including

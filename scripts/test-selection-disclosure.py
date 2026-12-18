@@ -134,6 +134,18 @@ def check_person_mailbox(vapor, project, environment, host_id):
             capture_output=True, text=True, timeout=8,
         )
 
+    edit = ["mission", "edit"]
+    caps = cli([*edit, "--capabilities"])
+    caps.check_returncode()
+    assert json.loads(caps.stdout)["feature"] == "mission-edit-v1"
+    preview = {"id": "missing", "host": host_id, "revision": 1, "request_id": "1" * 32,
+               "action": "preview", "prompt": "Inspect the missing Mission."}
+    refused = cli([*edit, "--json-stdin"], preview, {"VAPOR_SESSION_ID": "wrapped-fixture"})
+    assert refused.returncode != 0 and not refused.stdout
+    stale = cli([*edit, "--json-stdin"], preview)
+    stale.check_returncode()
+    assert json.loads(stale.stdout)["kind"] == "stale"
+
     opened = cli(["ask", "Which sample?", "--choice", "First", "--choice", "Second", "--no-wait"])
     opened.check_returncode()
     record = json.loads(opened.stdout)
@@ -209,6 +221,10 @@ def run(directory, parent_namespace):
     person_cli = parent_namespace is not None
     if person_cli:
         check_namespace(parent_namespace)
+        # The edit replay owns this namespace's default loopback port until its host exits.
+        lifecycle = Path(__file__).with_name("test-mission-lifecycle.py")
+        subprocess.run([sys.executable, lifecycle, directory, "--case", "edit",
+                        "--edit-netns", str(parent_namespace)], timeout=170, check=True)
     vapor, daemon = [directory / name for name in ("vapor", "vapord")]
     with tempfile.TemporaryDirectory(prefix="vapor-selection-") as temporary:
         home = Path(temporary).resolve()

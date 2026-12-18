@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Mission controls for people and scripts. The selected host owns each write.
+pub(crate) mod edit;
 use crate::VaporClient;
 use serde::de::DeserializeOwned;
 use std::io::{self, Read};
@@ -24,6 +25,7 @@ const HELP: &str = "Give a project continuing attention.
   vapor mission passes <id> [--after RUN_ID]
   vapor mission ask-question --text QUESTION
   vapor mission edit <id> --brief-stdin
+  vapor mission edit --json-stdin | --capabilities
   vapor mission migrate --plan --implicit
   vapor mission wake|pause|resume|end <id>
   vapor mission signal <id> <event-key> <event-id>
@@ -61,6 +63,12 @@ On a host offering local-mission-limit-preview-v1, use limits with action
 preview, host_id, expected_revision and a lower starts_per_hour. Check the
 limit and project. Use accept, discard or status with the same host_id
 and proposal_id. A confirmed lower ceiling cannot be raised here.
+
+To review an edit on your own host, use edit --json-stdin with host, id,
+revision, a random 32-character lowercase hex request_id, action preview,
+and prompt. Opus can use up to 3 fuel. Read all proposed changes and the
+next run first. Only after confirmation, send action apply with the same
+identifiers and proposal_id. The preview expires in ten minutes.
 
 Set VAPOR_HOST_ID when selecting a paired host. The command form accepts a
 MissionCommand with a request ID and expected revision for repeatable writes.";
@@ -288,6 +296,12 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     if matches!(cmd, "--help" | "-h" | "help") {
         println!("{HELP}");
         return Ok(0);
+    }
+    if cmd == "edit"
+        && args.len() == 2
+        && matches!(args[1].as_str(), "--json-stdin" | "--capabilities")
+    {
+        return edit::cli(&args[1]).await;
     }
     if cmd == "chat" {
         return chat_cli(&args[1..]).await;
