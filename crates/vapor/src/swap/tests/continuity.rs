@@ -362,6 +362,37 @@ fn a_refusal_can_replace_work_before_the_approval_reread() {
     assert!(check(&picker, CODEX_USAGE_LIMIT, b""));
     assert!(!replay(work, CODEX_USAGE_LIMIT, b"", true));
     assert!(!replay(menu, CODEX_USAGE_LIMIT, b"", true));
+    // A menu can be repainted one row at a time. The first choice
+    // looks like a dialog before enough has arrived to read the request.
+    for split in [
+        "1. Yes",
+        "Yes, proceed",
+        "  2. No,",
+        " (esc)",
+        "Press enter",
+    ] {
+        let (first, rest) = menu.split_at(menu.find(split).unwrap());
+        let completed = format!("{rest}{CODEX_USAGE_LIMIT}");
+        for queued in [true, false] {
+            assert!(!replay(first, &completed, b"", queued), "{split} {queued}");
+        }
+    }
+    let (first, rest) = menu.split_at(menu.find("  2. No,").unwrap());
+    let repaint = format!("{first}\x1b[2K{rest}");
+    assert!(!replay(&repaint, CODEX_USAGE_LIMIT, b"", true));
+    assert!(replay(first, CODEX_USAGE_LIMIT, b"", true));
+    for prior in [
+        first.replace("cargo test", "cargo clean"),
+        picker.clone(),
+        draft.clone(),
+    ] {
+        assert!(replay(
+            &prior,
+            &format!("{menu}{CODEX_USAGE_LIMIT}"),
+            b"",
+            true
+        ));
+    }
     let changed_menu = menu.replace("cargo test", "cargo check");
     let clipped = draft.split_once("  GPT").unwrap().0;
     for conflict in [&picker, &draft, &busy, &changed_menu, clipped] {

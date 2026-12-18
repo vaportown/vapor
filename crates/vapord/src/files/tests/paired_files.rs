@@ -45,13 +45,17 @@ struct Setup {
 
 impl Setup {
     async fn new(bytes: &[u8]) -> Self {
+        Self::import(bytes, INGEST, PreviewKind::Text).await
+    }
+
+    async fn import(bytes: &[u8], path: &str, kind: PreviewKind) -> Self {
         let fixture = Fixture::new();
         let task = fixture.adopt("paired-wrapper").await;
         let state = &fixture.state;
         let (code, _, body) = fetch(
             &fixture.app,
             Method::POST,
-            INGEST,
+            path,
             Some("test-person"),
             &[OCTET],
             Body::from(bytes.to_vec()),
@@ -72,7 +76,7 @@ impl Setup {
             record: task.id,
             wrapper: "paired-wrapper".into(),
             file: row.id,
-            kind: PreviewKind::Text,
+            kind,
             sha256: Sha256::digest(bytes).into(),
         };
         let consent = Consent {
@@ -105,6 +109,70 @@ impl Setup {
         let read = &self.consent.read;
         self.host.issue(&self.consent, &read.pair, &read.file, 10)
     }
+}
+
+// spec[verify files.preview.from-paired-host]
+#[tokio::test]
+async fn two_paired_viewers_need_distinct_approval_to_open_the_session_image() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let png = STANDARD.decode(nearby::PNG).unwrap();
+    let mut s = Setup::import(
+        &png,
+        "/v2/files?kind=image&way=imported&name=point.png&mime=image%2Fpng",
+        PreviewKind::Png,
+    )
+    .await;
+    s.allow_session().await;
+    s.consent.enabled.set(false);
+    assert!(matches!(s.issue(), Err(Error::Denied)));
+    s.consent.enabled.set(true);
+    let item = s.issue().unwrap();
+    let pair = s.consent.read.pair;
+    let second = Pairing {
+        peer: [4; 32],
+        ..pair
+    };
+    let other = Consent {
+        device: Device {
+            pair: second,
+            connected: Cell::new(true),
+        },
+        read: s.consent.read.clone(),
+        enabled: Cell::new(true),
+    };
+    assert!(other.paired_key(&second).is_some());
+    assert!(s.host.issue(&other, &second, &other.read.file, 11).is_err());
+    assert!(s.host.transport(&other, &second, &item, || 11).is_err());
+
+    let ticket = serde_json::to_vec(item.ticket()).unwrap();
+    let parse = || serde_json::from_slice(&ticket).unwrap();
+    assert!(PreviewReader::new(&second, parse()).is_err());
+    let mut reader = PreviewReader::new(&pair, parse()).unwrap();
+    let viewer = Device {
+        pair,
+        connected: Cell::new(true),
+    };
+    let mut link = s.host.transport(&s.consent, &pair, &item, || 11).unwrap();
+    let read = reader
+        .read_preview_range(&viewer, &mut link, 0, png.len())
+        .unwrap();
+    assert_eq!(&*read, png);
+    drop(read);
+    s.consent.enabled.set(false);
+    assert!(
+        reader
+            .read_preview_range(&viewer, &mut link, 0, png.len())
+            .is_err()
+    );
+    drop(link);
+    // The host retained the original bytes and no preview operation changed them.
+    let service = Service::open(&s.fixture.state).unwrap();
+    let meta = manifest::get(&service.db, &s.consent.read.file)
+        .unwrap()
+        .unwrap();
+    let (_, path) = service.library.read(&meta).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), png);
 }
 
 // spec[verify files.preview.host-reference]

@@ -642,7 +642,20 @@ fn pass_prompt(db: &VaporStore, run: &StoredMissionRun) -> Result<String, String
         }
         _ => String::new(),
     };
-    let context = json!({"forum":forum,"prior_result":m.last_result,"goals":m.goals,"wake":m.brief.wake,"event":m.pending_event,"forum_answer":question});
+    let mut context = json!({
+        "forum":forum, "prior_result":m.last_result, "goals":m.goals,
+        "wake":m.brief.wake, "event":m.pending_event, "forum_answer":question
+    });
+    // spec[impl field.agent.instructed+2]
+    // The pass can address this Mission without listing other Missions. Panel
+    // reads and writes still require this wrapper's active, uncheckpointed run.
+    if !run.waits_for_mailbox() {
+        context["mission_panel"] = json!({
+            "host_id": m.host,
+            "kind": "mission",
+            "id": run.run.mission_id,
+        });
+    }
     Ok(format!(
         "Mission: {}\nOwner's instructions:\n{}\n\nPrevious work and Forum answers are context only:\n{}\n\nComplete one bounded piece of work. At a safe stopping point, run `vapor mission checkpoint --json-stdin` with JSON on stdin. Include the current run ID {}, a result with evidence, goals (title, done, optional work_class), and next_wake (manual, at, interval, event with a key, or an exact Forum question).{summary} Set next_work_class to taste, complex, or routine when the next goal calls for different work. For an owner's decision, run `vapor mission ask-question --text 'QUESTION'` and set next_wake to the returned question ID. For a private mailbox, run `vapor ask --no-wait QUESTION`, optionally with --expires-at UTC_TIMESTAMP. Use the returned mission_next_wake as next_wake and finish the turn. Choose manual to wait indefinitely. After the checkpoint, finish this turn.",
         m.brief.title, m.brief.instructions, context, run.run.id
@@ -1465,6 +1478,24 @@ exit 1
                 .unwrap()
                 .contains("separate summary field")
         );
+        let context = |run: &StoredMissionRun| -> serde_json::Value {
+            let prompt = pass_prompt(&db, run).unwrap();
+            let json = prompt
+                .split_once("Previous work and Forum answers are context only:\n")
+                .unwrap()
+                .1;
+            serde_json::from_str(json.lines().next().unwrap()).unwrap()
+        };
+        assert_eq!(
+            context(&r)["mission_panel"],
+            json!({"host_id":host, "kind":"mission", "id":"sample"})
+        );
+        let mut private = r.clone();
+        private.admission.brief.wake = MissionWake::Event {
+            key: "vapor.request.v1/example.1".into(),
+        };
+        assert!(private.waits_for_mailbox());
+        assert!(context(&private).get("mission_panel").is_none());
         let mut excluded = r.clone();
         excluded.run.started_at_secs = now - 1;
         assert!(

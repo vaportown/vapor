@@ -14,12 +14,14 @@ pub(super) struct LimitTurns {
     submitted: u64,
     /// A shortcut delivered to the visible Codex menu. Retire its draft
     /// only when the client has confirmed an empty editor on a reread.
-    shortcut: Option<ApprovalShortcut>,
+    shortcut: Option<Box<ApprovalShortcut>>,
 }
 
 struct ApprovalShortcut {
     generation: u64,
-    menu: Box<ApprovalRequest>,
+    menu: ApprovalRequest,
+    rows: Vec<String>,
+    repainting: bool,
     /// Screen epoch and first sight of the empty editor under a refusal.
     refusal: Option<(u64, Instant)>,
 }
@@ -52,13 +54,17 @@ impl LimitTurns {
                     .ok()
                     .and_then(|keys| keys.lone_letter)
                 && before.current()
-                && codex_choice_key(&active.screen, menu, key)
             {
-                self.shortcut = Some(ApprovalShortcut {
-                    generation: before.generation,
-                    menu: Box::new(menu.clone()),
-                    refusal: None,
-                });
+                let rows = active.screen.visible_lines();
+                if codex_choice_key(&rows, menu, key) {
+                    self.shortcut = Some(Box::new(ApprovalShortcut {
+                        generation: before.generation,
+                        menu: menu.clone(),
+                        rows,
+                        repainting: false,
+                        refusal: None,
+                    }));
+                }
             }
         }
         self.observe(before, || view.accepts_request(active))
@@ -80,7 +86,7 @@ impl LimitTurns {
         let mut frames = 128;
         let mut last = None;
         let mut observe = |pty: &LivePty| {
-            let Some(shortcut) = &self.shortcut else {
+            let Some(shortcut) = &mut self.shortcut else {
                 return;
             };
             let screen = &pty.screen;
@@ -117,7 +123,7 @@ impl LimitTurns {
         let Some(shortcut) = &mut self.shortcut else {
             return;
         };
-        if matches!(frame, ApprovalFrame::Incomplete) {
+        if shortcut.repainting || matches!(frame, ApprovalFrame::Incomplete) {
             return;
         }
         let refusal = view.dialog.is_none()
@@ -178,29 +184,55 @@ impl LimitTurns {
 }
 
 impl ApprovalShortcut {
-    fn displaced(&self, screen: &VtScreen) -> bool {
+    fn displaced(&mut self, screen: &VtScreen) -> bool {
         use vapor_vt::{CodexEditor, ProviderKind::Codex};
         let lines = screen.visible_lines();
+        if lines == self.rows {
+            self.repainting = false;
+            return false;
+        }
         match vapor_vt::codex_editor(&lines) {
-            Some(CodexEditor::Draft) => true,
-            Some(_) => false,
+            Some(CodexEditor::Draft) => {}
+            Some(_) => return false,
             None => {
-                matches!(
+                if matches!(
                     vapor_vt::classify_codex_lines(&lines),
                     CodexState::UsageLimitRefusal | CodexState::RateLimitWarning
                 ) || vapor_vt::shows_draft_lines(Codex, &lines)
-                    || (vapor_vt::client_dialog_lines(Codex, &lines).is_some()
-                        && read_approval_request_lines(Codex, &lines, screen.cols()).as_ref()
-                            != Some(self.menu.as_ref()))
+                {
+                    return true;
+                }
+                if vapor_vt::client_dialog_lines(Codex, &lines).is_none() {
+                    return false;
+                }
+                if read_approval_request_lines(Codex, &lines, screen.cols()).as_ref()
+                    == Some(&self.menu)
+                {
+                    self.repainting = false;
+                    return false;
+                }
             }
         }
+        // A numbered choice can look like an editor or a different
+        // dialog halfway through a row. Hold the key until the same
+        // request returns. Any different draft or choice vetoes it.
+        if let Some(last) = lines.iter().rposition(|row| !row.is_empty())
+            && self
+                .rows
+                .get(last)
+                .is_some_and(|row| row.starts_with(&lines[last]))
+            && self.rows[..last] == lines[..last]
+        {
+            self.repainting = true;
+            return false;
+        }
+        true
     }
 }
 
 /// A letter in the command, reason or scrollback cannot be a shortcut.
 /// Inspect only the numbered choices of a recognized Codex request.
-fn codex_choice_key(screen: &VtScreen, menu: &ApprovalRequest, key: u8) -> bool {
-    let lines = screen.visible_lines();
+fn codex_choice_key(lines: &[String], menu: &ApprovalRequest, key: u8) -> bool {
     let mut rows = lines
         .iter()
         .rev()
