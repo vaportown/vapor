@@ -23,6 +23,41 @@ def run_block(marker):
     return textwrap.dedent("\n".join(lines[:end]))
 
 
+class MacSmokeProfile(unittest.TestCase):
+    def test_same_test_profile_for_all_native_passes(self):
+        workflow = WORKFLOW.read_text()
+        job = workflow.split("\n  macos-smoke:\n", 1)[1].split("\n  view-macos:\n", 1)[0]
+        args = job.split("MACOS_SMOKE_PACKAGES: >-\n", 1)[1].split("    steps:", 1)[0].split()
+        flags = [f"--config=profile.test.package.{name}.opt-level=0"
+                 for name in ("vapor-store", "vapor-tui", "vapor-app-core")]
+        self.assertEqual([arg for arg in args if arg.startswith("--")], flags)
+        self.assertIn("VAPOR_LONG_TEST_PACKAGES: ${{ env.MACOS_SMOKE_PACKAGES }}", job)
+        self.assertIn("timeout-minutes: 15\n", job)
+        ordinary = run_block("      - name: Exercise the native macOS packages")
+        stub = 'cargo() { echo "cargo $*"; SECONDS=$duration; return "$result"; }\n'
+        stub += "export -f cargo\n"
+
+        def exercise(script, duration=0, result=0):
+            env = dict(os.environ, duration=str(duration), result=str(result),
+                       MACOS_SMOKE_PACKAGES=" ".join(args), VAPOR_LONG_TEST_PACKAGES=" ".join(args))
+            return subprocess.run(["bash", "-eu", "-c", stub + script], env=env, timeout=10,
+                                  cwd=WORKFLOW.parents[2], capture_output=True, text=True)
+
+        fast = exercise(ordinary)
+        self.assertEqual(fast.returncode, 0, fast.stderr)
+        self.assertIn("cargo test " + " ".join(args) + " --lib --bins --tests", fast.stdout)
+        self.assertNotIn("::warning", fast.stdout)
+        slow = exercise(ordinary, duration=840)
+        self.assertEqual(slow.returncode, 0, slow.stderr)
+        self.assertIn("::warning", slow.stdout)
+        self.assertEqual(exercise(ordinary, result=71).returncode, 71)
+        command = job.split("VAPOR_LONG_TEST_PACKAGES:", 1)[1].split("run: ", 1)[1].splitlines()[0]
+        self.assertEqual(command, "bash scripts/long-tests.sh pty daemon_api vapord_lib")
+        extended = exercise(command)
+        self.assertEqual(extended.returncode, 0, extended.stderr)
+        self.assertEqual(extended.stdout.count(" ".join(args)), 3)
+
+
 class IntegrationScopes(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
