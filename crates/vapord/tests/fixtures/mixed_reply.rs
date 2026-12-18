@@ -193,9 +193,12 @@ pub(super) async fn exercise(binary: &Path, native: bool) {
     // History must resolve the persisted wrapper on both the initial read
     // and withdrawal. The parent process installed a fresh private home.
     let state_path = native.then(|| {
-        std::env::current_dir()
-            .unwrap()
-            .join(".config/vapor/state.json")
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        // Examples link the test-template feature. Reserve a new, empty file
+        // so adoption exercises the daemon's normal durable migrations instead
+        // of installing a prebuilt database with a Unix-only private hard link.
+        fs::File::create_new(vapor_store::default_vapor_db_path(&home)).unwrap();
+        home.join(".config/vapor/state.json")
     });
     let state = DaemonState::new(RoutingPolicy::default(), state_path, None)
         .with_host_id(HostId(HOST.into()));
@@ -220,6 +223,9 @@ pub(super) async fn exercise(binary: &Path, native: bool) {
         })
         .await
         .unwrap();
+    if native {
+        assert!(fs::metadata(".local/share/vapor/vapor.db").unwrap().len() > 0);
+    }
     let reply: Value = serde_json::from_str(include_str!("mixed-reply.json")).unwrap();
     assert_eq!(row.id, reply["turn"]["task_id"]);
     let reply = Arc::new(reply);

@@ -536,8 +536,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "CI run 50275993725 measured a 19,693,912-byte ARM Linux runtime. The sync script raised its limit to 19 MiB. I checked the four table rows and separate 6.25 MiB Trail limit against budgets.json, then ran both release_limits tests and all 12 sync cases. With hard-linked command names and a separate plugin host, the archive check passed each exact limit and caught one extra byte for the runtime, combined size or Trail on each target in standard and official modes. Workspace checks matched four link savings, including odd counts. Both the producing workflow and extracted package check call runtime-sizes.py. Earlier release measurements are unchanged.",
-    "fingerprint": "d5c141c68021d1b9b83031ac69d4e132ec619bf10447f19ddd287d320eb00b36"
+    "evidence": "In CI run 50323360083 the GNU x86-64 runtime and plugin host totaled 29,887,528 bytes in standard mode and 29,887,656 in official mode. The budget sync raised only their combined ceiling to 28.75 MiB. I checked all four release rows and the separate 6.25 MiB Trail limit against the guide and traced both archive calls through runtime-sizes.py. In both modes on every target the check accepted hard-linked command names at the exact caps and rejected one extra byte separately for the runtime, combined size and Trail. Four workspace comparisons matched odd and even link savings. All 12 sync tests passed.",
+    "fingerprint": "c255dcc897303615a5c09a11d6253f1a7b76a5034417fea644e3bbcf1e2371f1"
   },
   "release.shares": {
     "assessment": "supported",
