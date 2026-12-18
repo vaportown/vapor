@@ -3847,6 +3847,9 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
         let cwd = dir.to_string_lossy().into_owned();
 
         // As Claude Code does: its own name first, then the topic behind a spinning glyph.
+        // The wrapper coalesces rapid title changes. Wait for the first
+        // report so a busy host cannot collapse the two distinct names.
+        let reported = dir.join("first-title");
         let script = dir.join("mock_claude.sh");
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
         write_executable_script(
@@ -3855,14 +3858,15 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
                 "#!/bin/sh\n\
                  printf '\\033]0;\\342\\234\\263 Claude Code\\007'\n\
                  cat '{idle}'\n\
-                 sleep 0.1\n\
+                 n=0; while [ ! -f '{}' ]; do n=$((n+1)); [ $n -lt 500 ] || exit 9; sleep 0.01; done\n\
                  for glyph in '\\342\\227\\220' '\\342\\227\\221' '\\342\\227\\220' '\\342\\234\\263'; do\n\
                    printf \"\\033]0;$glyph Router lint cleanup\\007\"\n\
                    sleep 0.02\n\
                  done\n\
                  printf '\\033]0;\\007'\n\
                  sleep 0.03\n\
-                 exit 0\n"
+                 exit 0\n",
+                reported.display()
             ),
         );
 
@@ -3883,7 +3887,13 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
                 spec.program = script_str.clone();
                 spec
             })
-            .with_event_callback(sink)
+            .with_event_callback(move |event| {
+                if matches!(&event, PoolEvent::SessionTitle { title, .. } if title == "Claude Code")
+                {
+                    fs::write(&reported, "").unwrap();
+                }
+                sink(event);
+            })
             .run_with_writer(SharedBuf::default(), None)
             .expect("session should run");
         assert_eq!(outcome.exit_code, 0);

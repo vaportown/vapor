@@ -612,10 +612,14 @@ def replay_spare(directory, home, env, sock, host, brief, profile):
           "insufficient reserve, and an unpriced model all deferred the pass.")
 
 
+# The archive and release-budget jobs run this same list in isolated processes.
+DEFAULT_CASES = ("lifecycle", "digest", "automatic", "spare", "keep", "edit")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path, nargs="?", default=Path("target/debug"))
-    parser.add_argument("--case", choices=("lifecycle", "spare", "digest", "automatic", "keep", "limits", "edit", "all"), default="all")
+    parser.add_argument("--case", choices=(*DEFAULT_CASES, "limits", "all"), default="all")
     parser.add_argument("--grouped-prompts", type=int, choices=(33, 2048),
                         help="Exercise many prompts in one Codex turn with --case automatic. Requires Trail with grouped status support.")
     parser.add_argument("--edit-netns", type=int, metavar="PARENT_NETNS_INODE",
@@ -625,17 +629,14 @@ if __name__ == "__main__":
         parser.error("--edit-netns requires --case edit")
     if options.grouped_prompts and options.case != "automatic":
         parser.error("--grouped-prompts requires --case automatic")
-    if options.case in ("lifecycle", "all"):
-        replay(options.directory)
-    if options.case in ("spare", "all"):
-        replay(options.directory, spare=True)
-    if options.case in ("digest", "all"):
-        replay(options.directory, digest=True)
-    if options.case in ("automatic", "all"):
-        replay(options.directory, automatic=True, grouped_prompts=options.grouped_prompts)
-    if options.case in ("keep", "all"):
-        replay(options.directory, keep=True)
-    if options.case in ("edit", "all"):
-        replay(options.directory, edit=True, edit_namespace=options.edit_netns)
-    if options.case == "limits":
-        replay(options.directory, keep=True, limits=True)
+    for case in DEFAULT_CASES if options.case == "all" else (options.case,):
+        if case == "lifecycle":
+            replay(options.directory)
+        elif case == "limits":
+            replay(options.directory, keep=True, limits=True)
+        elif case == "edit":
+            replay(options.directory, edit=True, edit_namespace=options.edit_netns)
+        elif case == "automatic":
+            replay(options.directory, automatic=True, grouped_prompts=options.grouped_prompts)
+        else:
+            replay(options.directory, **{case: True})

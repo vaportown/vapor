@@ -3,11 +3,11 @@
 
 """Exercise the exact distribution archive from this checkout."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import queue
+import runpy
 import socket
 import subprocess
 import sys
@@ -31,15 +31,6 @@ archive = Path("dist") / f"vapor-{tag}-{target}.tar.gz"
 source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=10).strip()
 
 
-def run_isolated(entry):
-    cmd, limit = entry
-    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-    try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=limit, env=env)
-        return cmd, proc.returncode, proc.stdout, False
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        return cmd, 124, out, True
 with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     root = Path(temporary)
     extracted = root / f"vapor-{tag}-{target}"
@@ -111,40 +102,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     if not args.package_only:
         # Measure process footprint before starting concurrent daemon fixtures.
         subprocess.run(["python3", "scripts/test-runtime-footprint.py", str(extracted)], check=True, timeout=90)
-        # Each CLI call has its own 12-second deadline. Each suite uses an isolated
-        # TemporaryDirectory and private socket or ephemeral loopback port.
-        suites = []
-        if target == "x86_64-unknown-linux-gnu":
-            suites.append(([sys.executable, "scripts/test-host-health-record.py", str(extracted / "vapor")], 60))
-        suites.extend([
-            (["python3", "scripts/test-daemon-restart-guard.py", str(extracted / "vapor")], 120),
-            (["python3", "scripts/test-install.py", "scripts/install.sh", str(extracted / "vapord"), str(extracted / "vapor")], 120),
-            (["python3", "scripts/test-prompt-history-package.py", str(extracted)], 50),
-            (["python3", "scripts/test-session-approval.py", str(extracted), "--paired-input-only"], 35),
-            (["python3", "scripts/test-chapter-reader.py", str(extracted)], 90),
-            (["python3", "scripts/test-trail.py", str(extracted)], 50),
-            (["python3", "scripts/test-mission-lifecycle.py", str(extracted)], 180),
-        ])
-        workers = min(4, len(suites), os.cpu_count() or 2)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(run_isolated, suites))
-        failed = []
-        for cmd, code, out, timed_out in results:
-            if out:
-                sys.stdout.write(out)
-                if not out.endswith("\n"):
-                    sys.stdout.write("\n")
-            if timed_out:
-                sys.stderr.write(f"TIMED OUT: {' '.join(cmd)}\n")
-                failed.append((cmd, code))
-            elif code != 0:
-                sys.stderr.write(f"FAILED (exit {code}): {' '.join(cmd)}\n")
-                failed.append((cmd, code))
-        sys.stdout.flush()
-        sys.stderr.flush()
-        if failed:
-            cmd, code = failed[0]
-            raise subprocess.CalledProcessError(code, cmd)
+        runpy.run_path("scripts/runtime-suites.py")["run_suites"](extracted, target)
     plugins = root / "plugins"
     plugins.mkdir()
     sock = root / "smoke.sock"

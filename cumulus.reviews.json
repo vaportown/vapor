@@ -584,8 +584,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On 3866611b with the handoff changes, traced admission and the last original progress check in swap.rs and interrupted.rs. The original progress PTY cancelled the replacement, and the arbitrary rotation sequence and stale stop tests preserved queued prompts. Late command exits skip only the matching failed turn.",
-    "fingerprint": "4780891af8161ca0d6878347fac0476cf6a7065f5740290e1b9054e77f8611ec"
+    "evidence": "Traced replacement admission and the final check in swap.rs blob dd6e99a002ea and rotation.rs. The progress test caught an exit before reader EOF. With the child status rechecked before retargeting, 36 runs each of the clean exit and both confirmed error PTY cases kept the original on a clean exit and transferred only the refused request.",
+    "fingerprint": "f1f1af8d3076ee58f0e627de7107a76911e5ac8340e49d68dfac8b913a09c175"
   },
   "rotation.pane": {
     "assessment": "supported",
