@@ -25,6 +25,29 @@ FINISHED = {"reason": "build-finished", "success": True}
 
 
 class WorkspaceTiming(unittest.TestCase):
+    def test_timeline_keeps_one_row_per_child_even_if_a_suite_fails(self):
+        rows = []
+        # Exercise the same pipe and wait paths as the timed run. Command
+        # arguments (including inline Cargo settings) must stay out of rows.
+        def job(label, code):
+            return ([sys.executable, "-c", f"raise SystemExit({code})", "private-argument"],
+                    self.root, label)
+
+        started = timer.time.monotonic()
+        results = timer.run_suites([job("sample", 3), job(None, 0)], job("pty", 0), timeline=rows)
+        self.assertEqual([code for code, _ in results], [3, 0, 0])
+        self.assertCountEqual([row["suite"] for row in rows], ["sample", "Cargo tests", "pty"])
+        self.assertNotIn("private-argument", json.dumps(rows))
+        self.assertEqual(next(row for row in rows if row["suite"] == "sample")["exit"], 3)
+        for row in rows:
+            self.assertGreaterEqual(row["started"], started)
+            self.assertGreaterEqual(row["elapsed_ms"], 0)
+            if hasattr(os, "wait4"):
+                self.assertGreaterEqual(row["cpu_ms"], 0)
+            else:
+                self.assertIsNone(row["cpu_ms"])
+        self.assertEqual(rows[-1]["suite"], "pty")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -358,7 +381,7 @@ class WorkspaceTiming(unittest.TestCase):
         argv = [str(SCRIPT), str(result), str(report), *CARGO[:-1]]
         seen_tmp = []
 
-        def leak_in_temp(_groups, _pty, *, env=None):
+        def leak_in_temp(_groups, _pty, *, env=None, timeline=None):
             tmp = Path(env["TMPDIR"])
             seen_tmp.append(tmp)
             (tmp / "leaked-dir").mkdir()
@@ -391,7 +414,7 @@ class WorkspaceTiming(unittest.TestCase):
             def cleanup(self):
                 raise OSError("directory not empty")
 
-        def leak_in_temp(_groups, _pty, *, env=None):
+        def leak_in_temp(_groups, _pty, *, env=None, timeline=None):
             (Path(env["TMPDIR"]) / "stuck-dir").mkdir()
             return [(0, [])]
 

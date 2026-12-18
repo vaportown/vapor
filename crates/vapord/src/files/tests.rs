@@ -10,6 +10,57 @@ mod nearby;
 mod paired_files;
 mod visit;
 
+// Each file fixture holds its own database, directory handles, and
+// sockets. Leave space for the other tests in a 256-descriptor process.
+// A case with two daemons must be able to acquire both without waiting
+// for itself. Each Tokio test runs on its own libtest thread.
+use std::sync::{Condvar, Mutex};
+use std::thread::ThreadId;
+
+static ACTIVE: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
+static AVAILABLE: Condvar = Condvar::new();
+
+struct FileCase(ThreadId);
+
+impl FileCase {
+    fn full(ids: &[ThreadId], id: ThreadId) -> bool {
+        ids.len() >= 6 && !ids.contains(&id)
+    }
+
+    fn enter() -> Self {
+        let id = std::thread::current().id();
+        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut active, wait) = AVAILABLE
+            .wait_timeout_while(active, std::time::Duration::from_secs(30), |ids| {
+                Self::full(ids, id)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(!wait.timed_out(), "waiting for a file fixture");
+        active.push(id);
+        Self(id)
+    }
+}
+
+impl Drop for FileCase {
+    fn drop(&mut self) {
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let index = active.iter().position(|id| *id == self.0).unwrap();
+        active.swap_remove(index);
+        AVAILABLE.notify_one();
+    }
+}
+
+#[test]
+fn a_full_set_of_file_fixtures_allows_a_second_daemon_in_the_same_case() {
+    let owner = std::thread::current().id();
+    let other = std::thread::spawn(|| std::thread::current().id())
+        .join()
+        .unwrap();
+    assert!(!FileCase::full(&[owner; 5], other));
+    assert!(FileCase::full(&[owner; 6], other));
+    assert!(!FileCase::full(&[owner; 6], owner));
+}
+
 static SEEDED_BINDING: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
 
 fn seeded_binding() -> &'static (Vec<u8>, Vec<u8>) {
@@ -39,9 +90,11 @@ struct Fixture {
     _dir: tempfile::TempDir,
     app: Router,
     state: DaemonState,
+    _case: FileCase,
 }
 impl Fixture {
     fn unopened() -> Self {
+        let case = FileCase::enter();
         // File previews refuse symlinked ancestors. macOS may spell the
         // temporary root through /var, a symlink to /private/var.
         let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
@@ -56,6 +109,7 @@ impl Fixture {
             _dir: dir,
             app,
             state,
+            _case: case,
         }
     }
 

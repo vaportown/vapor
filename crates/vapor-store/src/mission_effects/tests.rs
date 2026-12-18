@@ -5,6 +5,69 @@ use super::*;
 
 mod recovery;
 
+// Perform the destructive inbox migration and column additions once. As with
+// the default in-memory template, each caller owns its database and witness.
+// Keep the upgrade, persistence and recovery cases on the ordinary open path.
+pub(super) fn actor_fixture(host: &str) -> VaporStore {
+    static EMPTY: std::sync::OnceLock<VaporStore> = std::sync::OnceLock::new();
+    let empty = EMPTY.get_or_init(|| {
+        let db = VaporStore::open_in_memory("template").unwrap();
+        db.enable_mission_shadow("template").unwrap();
+        db.enable_mission_effects().unwrap();
+        db
+    });
+    let conn = SqliteConn::open_in_memory().unwrap();
+    let (conn, fts) = {
+        let source = empty.inner.lock().unwrap();
+        (conn.copy_from(&source.conn).unwrap(), source.fts5_enabled)
+    };
+    let db = crate::template::finish_memory(conn, host, fts, false).unwrap();
+    db.enable_mission_shadow(host).unwrap();
+    db.enable_mission_effects().unwrap();
+    db
+}
+
+#[test]
+fn copied_actor_stores_have_the_upgraded_schema_and_independent_authority() {
+    let first = actor_fixture("alpha");
+    let upgraded = VaporStore::open_in_memory("alpha").unwrap();
+    upgraded.enable_mission_shadow("alpha").unwrap();
+    upgraded.enable_mission_effects().unwrap();
+    let read = |store: &VaporStore, sql: &str| {
+        let inner = store.inner.lock().unwrap();
+        inner
+            .conn
+            .query(sql, &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get_string(0))
+            .collect::<Vec<_>>()
+    };
+    let schema = "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name";
+    assert_eq!(read(&first, schema), read(&upgraded, schema));
+    first
+        .inner
+        .lock()
+        .unwrap()
+        .conn
+        .exec_batch("DROP TABLE session_inbox")
+        .unwrap();
+    let second = actor_fixture("beta");
+    assert_eq!(read(&second, schema), read(&upgraded, schema));
+    for sql in [
+        "SELECT value FROM _vapor_meta WHERE key='events_log_id'",
+        "SELECT stamp FROM view_witness.session_view_witness_v1",
+    ] {
+        let a = read(&first, sql);
+        let b = read(&second, sql);
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert_ne!(a, b);
+    }
+    for (db, owner) in [(&first, "alpha"), (&second, "beta")] {
+        assert_eq!(db.inner.lock().unwrap().effects_host(), Some(owner));
+    }
+}
+
 #[test]
 fn upgrading_an_inbox_preserves_ordinary_claims_and_prevents_repeat_of_effect_prompts() {
     let store = VaporStore::open_in_memory("fixture").unwrap();
@@ -54,9 +117,7 @@ fn upgrading_an_inbox_preserves_ordinary_claims_and_prevents_repeat_of_effect_pr
 
 #[test]
 fn replay_checks_issuer_and_digest_before_the_missions_current_status() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     store
         .upsert_task(&crate::tests::sample_task("child", "synthetic", 1))
         .unwrap();
@@ -132,9 +193,7 @@ fn replay_checks_issuer_and_digest_before_the_missions_current_status() {
 
 #[test]
 fn creation_and_its_first_start_roll_back_and_replay_together() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let request: vapor_kernel::shapes::MissionStartRequest =
         serde_json::from_value(serde_json::json!({
             "request_id":"new-run","start":{"prompt":{"text":"synthetic"}}
@@ -216,9 +275,7 @@ fn creation_and_its_first_start_roll_back_and_replay_together() {
 
 #[test]
 fn a_prompt_is_started_with_its_inbox_row_and_recovery_fences_only_untaken_requests() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let mut task = crate::tests::sample_task("child", "synthetic", 1);
     task.session_id = Some(vapor_proto::SessionId("wrapper".into()));
     store.upsert_task(&task).unwrap();
@@ -393,9 +450,7 @@ fn a_session_start_leaves_the_summary_allowance_to_the_summary() {
     // A grant can be fully reserved for a pending call, or large enough to
     // fund the whole session. Neither affects the session's own allowance.
     for (grant, pending) in [(500_000_i64, 500_000_i64), (10_000_000, 0)] {
-        let store = VaporStore::open_in_memory("fixture").unwrap();
-        store.enable_mission_shadow("fixture").unwrap();
-        store.enable_mission_effects().unwrap();
+        let store = actor_fixture("fixture");
         let effect = keyed_fixture(&store, "session");
         let task = crate::tests::sample_task(effect.target.as_deref().unwrap(), "synthetic", 2);
         store.inner.lock().unwrap().conn.execute(
@@ -433,9 +488,7 @@ fn a_session_start_leaves_the_summary_allowance_to_the_summary() {
 
 #[test]
 fn a_zero_start_floor_does_not_make_spent_fuel_available() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let effect = keyed_fixture(&store, "empty");
     let task = crate::tests::sample_task(effect.target.as_deref().unwrap(), "synthetic", 2);
     store.inner.lock().unwrap().conn.execute(
@@ -460,9 +513,7 @@ fn a_zero_start_floor_does_not_make_spent_fuel_available() {
 
 #[test]
 fn a_keyed_launch_commits_its_reservation_stay_and_record_exactly_once() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let effect = keyed_fixture(&store, "launch");
     let revision = || {
         store
@@ -608,9 +659,7 @@ fn a_keyed_launch_commits_its_reservation_stay_and_record_exactly_once() {
 
 #[test]
 fn a_denied_or_moved_launch_creates_no_reservation_and_stops_recheck_membership() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let effect = keyed_fixture(&store, "budget");
     let task = crate::tests::sample_task(effect.target.as_deref().unwrap(), "synthetic", 2);
     {
@@ -687,9 +736,7 @@ fn a_denied_or_moved_launch_creates_no_reservation_and_stops_recheck_membership(
 
 #[test]
 fn journal_pruning_keeps_an_uncertain_action_its_step_and_its_session_history() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let action = keyed_fixture(&store, "uncertain");
     let known = keyed_fixture(&store, "known");
     let task = crate::tests::sample_task(action.target.as_deref().unwrap(), "synthetic", 2);
@@ -1006,9 +1053,7 @@ fn a_move_transfers_pending_entries_at_one_log_boundary_and_cancels_old_plans() 
 
 #[test]
 fn a_full_slot_waits_before_any_effect_and_uses_the_new_policy_on_retry() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let effect = keyed_fixture(&store, "slot");
     let task = crate::tests::sample_task(effect.target.as_deref().unwrap(), "synthetic", 1);
     let refused = LaunchPolicy {
@@ -1117,9 +1162,7 @@ fn unknown_starts_block_renamed_starts_and_prompts_with_the_same_text() {
 #[test]
 fn misshapen_or_unimplemented_launch_options_do_not_create_a_mission_or_run() {
     use serde_json::json;
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     for override_ in [
         json!({"child":{"template":"other"}}),
         json!({"child":{"name":"valid","deadline_secs":10}}),
@@ -1263,9 +1306,7 @@ fn a_restored_foreign_actor_cannot_queue_or_signal_local_wrappers() {
 
 #[test]
 fn size_pressure_removes_ended_history_before_live_or_uncertain_receipts() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let old = keyed_fixture(&store, "old");
     let live = keyed_fixture(&store, "live");
     assert!(
@@ -1297,9 +1338,7 @@ fn size_pressure_removes_ended_history_before_live_or_uncertain_receipts() {
 
 #[test]
 fn due_deferrals_are_retired_by_a_later_preflight_failure() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let effect = keyed_fixture(&store, "waiting");
     let task = crate::tests::sample_task(effect.target.as_deref().unwrap(), "synthetic", 2);
     assert!(
@@ -1334,9 +1373,7 @@ fn due_deferrals_are_retired_by_a_later_preflight_failure() {
 
 #[test]
 fn busy_turn_end_stops_leave_room_for_later_ready_work_and_one_observed_close() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let first = keyed_fixture(&store, "live");
     let mut task = crate::tests::sample_task(first.target.as_deref().unwrap(), "synthetic", 2);
     assert!(
@@ -1386,9 +1423,7 @@ fn busy_turn_end_stops_leave_room_for_later_ready_work_and_one_observed_close() 
 #[test]
 fn tampering_with_a_version_owner_or_bytes_cannot_pass_launch_integrity() {
     use crate::definitions::{GLOBAL_OWNER, NewDefinitionVersion};
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let body = b"{\"synthetic\":1}";
     let owned = store
         .definition_append(&NewDefinitionVersion {
@@ -1466,9 +1501,7 @@ fn tampering_with_a_version_owner_or_bytes_cannot_pass_launch_integrity() {
 
 #[test]
 fn a_full_normal_lane_refuses_another_command_without_folding_or_recording_it() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let action = keyed_fixture(&store, "first");
     let req = |key: &str| vapor_kernel::shapes::CommandRequest {
         command: "state.set".into(),
@@ -1527,9 +1560,7 @@ fn a_full_normal_lane_refuses_another_command_without_folding_or_recording_it() 
 
 #[test]
 fn a_zero_generation_stop_without_a_membership_never_authorizes_a_signal() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let start = keyed_fixture(&store, "launch");
     let task = crate::tests::sample_task(start.target.as_deref().unwrap(), "synthetic", 2);
     assert!(
@@ -1572,9 +1603,7 @@ fn a_zero_generation_stop_without_a_membership_never_authorizes_a_signal() {
 
 #[test]
 fn deleting_a_keyed_session_never_discards_its_uncertain_receipt_or_live_owner() {
-    let store = VaporStore::open_in_memory("fixture").unwrap();
-    store.enable_mission_shadow("fixture").unwrap();
-    store.enable_mission_effects().unwrap();
+    let store = actor_fixture("fixture");
     let effect = keyed_fixture(&store, "history");
     let task = crate::tests::sample_task(effect.target.as_deref().unwrap(), "synthetic", 2);
     assert!(
