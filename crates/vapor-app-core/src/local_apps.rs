@@ -68,6 +68,74 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[test]
+    fn a_reviewed_session_tab_creates_one_private_app_per_library() {
+        let temp =
+            tempfile::tempdir_in(vapor_store::local_apps::app_test_parent().unwrap()).unwrap();
+        let a = temp.path().join("desktop");
+        let b = temp.path().join("phone");
+        let list = json!({"action":"list"});
+        let create = json!({
+            "action":"create_from_tab",
+            "subject":{"host_id":"host_a","kind":"session","id":"task_a"},
+            "tab_id":"reading", "title":"Reading",
+            "target":"draft-v1.0123456789abcdef0123456789abcdef.cards.note-url-tag"
+        });
+        let first = send(&a, None, list.clone()).unwrap();
+        for (key, value) in [("source", json!("file")), ("app", json!("imported"))] {
+            let mut forged = create.clone();
+            forged[key] = value;
+            assert!(send(&a, Some(first.revision), forged).is_err());
+        }
+        let made = send(&a, Some(first.revision), create.clone()).unwrap();
+        assert_eq!(made.revision, first.revision + 1);
+        let app = &made.apps[0];
+        assert_eq!(made.focus.as_ref(), Some(&app.id));
+        assert!(app.mine && app.base.is_none() && app.items.is_empty() && app.history.is_empty());
+        assert_eq!(app.view.name, "Reading");
+        assert_eq!(app.view.item_label, "Item");
+        assert_eq!(app.view.query, "items.list");
+        assert_eq!(serde_json::to_value(app.view.layout).unwrap(), "cards");
+        assert_eq!(
+            serde_json::to_value(&app.view.fields).unwrap(),
+            json!(["note", "url", "tag"])
+        );
+        assert!(send(&a, Some(first.revision), create.clone()).is_err());
+        let fresh = send(&a, None, list.clone()).unwrap();
+        assert_eq!(
+            send(&a, Some(fresh.revision), create.clone()).unwrap(),
+            made
+        );
+        let second = send(&b, None, list).unwrap();
+        let other = send(&b, Some(second.revision), create).unwrap();
+        assert_ne!(other.focus, made.focus);
+        assert_ne!(other.apps[0].view.id, app.view.id);
+    }
+
+    #[test]
+    fn mission_and_session_receipts_cannot_alias() {
+        let temp =
+            tempfile::tempdir_in(vapor_store::local_apps::app_test_parent().unwrap()).unwrap();
+        let dir = temp.path().join("device");
+        let first = send(&dir, None, json!({"action":"list"})).unwrap();
+        let mut proposal = json!({
+            "action":"create_from_tab",
+            "subject":{"host_id":"host_a","kind":"mission","id":"review"},
+            "tab_id":"library", "title":"Review reports",
+            "target":"draft-v1.0123456789abcdef0123456789abcdef.author.note-author"
+        });
+        let created = send(&dir, Some(first.revision), proposal.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(created.apps[0].view.layout).unwrap(),
+            "author"
+        );
+        proposal["subject"]["kind"] = json!("session");
+        assert!(send(&dir, Some(created.revision), proposal).is_err());
+        let current = send(&dir, None, json!({"action":"list"})).unwrap();
+        assert_eq!(created.apps, current.apps);
+        assert_eq!(created.revision, current.revision);
+    }
+
     // spec[verify app.native.local+3]
     #[test]
     fn a_signed_file_takes_only_the_design_to_a_second_client() {

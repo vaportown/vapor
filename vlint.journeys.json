@@ -115,6 +115,37 @@
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
       "sources":["crates/vapor-tui/src/onboarding.rs","crates/vapor-tui/src/lib.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/onboarding.rs","crates/vapor/src/command.rs","crates/vapor/src/daemon.rs","crates/vapor/src/systemd.rs","crates/vapor/src/client.rs"]
     },
+    "propose-session-app": {
+      "title":"Offer an app from the enrolled session",
+      "start":"A synthetic wrapper runs the CLI against a private Unix host.",
+      "steps":[
+        {"action":"Offer Reading and retry the same panel edit.","expect":"The ordered session panel has one proposal. Invalid targets, arbitrary installation IDs, and another session are refused."},
+        {"action":"Submit a stale edit and a change to another tab before replacing the proposal.","expect":"Only the local person can replace the exact proposal at the current revision. Repeating the edit returns that same panel."},
+        {"action":"Try to substitute a different installation, then rename and unpin the accepted tab.","expect":"The wrapper can change the title and pin state while the installed reference stays unchanged."}
+      ],
+      "run":["python3","scripts/test-app-proposal.py"],
+      "sources":["scripts/test-app-proposal.py","scripts/test-session-approval.py","crates/vapor/src/guide.md","crates/vapor-store/src/panel.rs","crates/vapor-tui/tests/documents/app-proposal.json"]
+    },
+    "review-session-app": {
+      "title": "Review an app proposed by a session and recover after a lost pin",
+      "start": "An enrolled session proposes a reading list. This private device has an empty library.",
+      "steps": [
+        {"action":"Open a session with a suggested app in a 30-column terminal.","expect":"While the session has focus, the panel offers v to focus its tabs.","image":"proposal-background.svg"},
+        {"action":"Press v to focus the suggested tab.","expect":"The name and Enter Review app appear before the library opens.","image":"proposal-offered.svg"},
+        {"action":"Press Enter and try to save before reading to the end.","expect":"The review shows the design. Nothing is added.","image":"proposal-start.svg"},
+        {"action":"Press End.","expect":"The last lines describe the private copy and the shared pin. Save and pin becomes available.","image":"proposal-end.svg"},
+        {"action":"Cancel with Esc and widen the window.","expect":"The proposal remains and the library is empty.","image":"proposal-canceled.svg"},
+        {"action":"Review the proposal again.","expect":"The layout, fields, and item label match the suggested design.","image":"proposal-review.svg"},
+        {"action":"Press a to save and pin. Interrupt the shared edit.","expect":"The local copy exists and the panel offers to refresh.","image":"proposal-unconfirmed.svg"},
+        {"action":"Press r to refresh the panel.","expect":"The original proposal is still there.","image":"proposal-reloaded.svg"},
+        {"action":"Review and accept that same design again.","expect":"The existing installation is reused. Only the tab reference and its generic title change.","image":"proposal-retry.svg"},
+        {"action":"Open the saved tab.","expect":"Reading opens locally with no items.","image":"proposal-installed.svg"},
+        {"action":"Save Night train and return from the library.","expect":"The pinned app shows the saved item in the session.","image":"proposal-record.svg"},
+        {"action":"Remove the app in another window and let the unchanged tab refresh.","expect":"The tab reports that the app is unavailable and the private title disappears.","image":"proposal-removed.svg"}
+      ],
+      "run":["cargo","test","--locked","-p","vapor-tui","--test","session_journey","review_a_session_app_proposal"],
+      "sources":["crates/vapor-tui/tests/documents/app_proposal.rs","crates/vapor-tui/tests/documents/app-proposal.json","crates/vapor-tui/src/app/panel/proposal.rs","crates/vapor-store/src/local_apps/design.rs","crates/vapor-store/src/panel.rs","crates/vapor-proto/src/panel/design.rs"]
+    },
     "native-apps": {
       "title": "Share an app design with a friend",
       "start": "Two local terminals use separate temporary app libraries.",
@@ -202,7 +233,8 @@
       "steps": [
         {"action":"Give the project an ongoing brief and start a pass.","expect":"The host reserves fuel. Panel context identifies the pass session and its separate Mission."},
         {"action":"Use the guide to publish a page and save a Link in that session. Pin both on the Mission after a stale edit.","expect":"The pass checks the exact Mission, recovers both tabs in order and leaves the session panel untouched."},
-        {"action":"Pause and checkpoint the pass. Repeat the context request and try reading and editing its Mission tabs.","expect":"The host denies all three requests from the old pass."},
+        {"action":"Propose an app on the active Mission. Try a different Mission and an arbitrary installation ID.","expect":"Only the current Mission accepts the proposal. An identical retry keeps a single copy."},
+        {"action":"Pause and checkpoint the pass. Repeat the context request and try reading and editing its Mission tabs.","expect":"The host denies every request from the old pass."},
         {"action":"Answer the pass's Forum question, then resume when the host has fuel.","expect":"The next pass receives the answer and its own session identity."},
         {"action":"Read the first chapter while the helper starts and finishes the next summary.","expect":"The session shows the pending turn, then its published summary, without an empty response."},
         {"action":"Change the source of an earlier turn.","expect":"The session hides the chapter and the reply excerpt."}

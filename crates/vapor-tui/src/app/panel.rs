@@ -11,13 +11,14 @@ pub mod find;
 pub mod illustration;
 pub mod music;
 mod picker;
+mod proposal;
 pub mod reader;
 #[cfg(test)]
 mod tests;
 mod thread;
 mod title;
 use super::{SessionSource, TuiAction, TuiState};
-use crate::{forum_panel::clean, pointer::WidgetId, scroll, ui::color};
+use crate::{forum_panel::clean, local_apps::AppsPage, pointer::WidgetId, scroll, ui::color};
 use crossterm::event::KeyCode as Key;
 use ratatui::{
     Frame,
@@ -91,6 +92,7 @@ pub(crate) enum Control {
     FindKey(Key),
     Docs,
     Custom,
+    Proposal(Box<(Subject, u64, Tab)>, bool),
     ReadKey(Key),
     NoteDetails,
     ReadRow(usize),
@@ -121,6 +123,7 @@ pub(crate) struct Shared {
     selected: usize,
     title: Option<Box<title::Title>>,
     picker: Option<picker::Picker>,
+    proposal: Option<Box<proposal::Proposal>>,
     picker_list: PanelList,
     focused: bool,
     collapsed: bool,
@@ -132,7 +135,8 @@ pub(crate) struct Shared {
     files: files::Files,
     reader: reader::Reader,
     music: music::Music,
-    custom: Option<Box<crate::local_apps::AppsPage>>,
+    custom: Option<Box<AppsPage>>,
+    custom_refresh: Option<Box<AppsPage>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -255,12 +259,13 @@ impl Shared {
     }
 
     fn show(&mut self, index: usize) {
+        self.proposal = None;
         self.picker = None;
         self.title = None;
         self.selected = index;
         self.error = None;
         self.forum = Forum::default();
-        self.custom = None;
+        self.clear_custom();
         self.files = files::Files::default();
         self.content_offset.set(0);
         self.music = music::Music::default();
@@ -314,6 +319,21 @@ impl Shared {
                 });
             self.request_file(req);
         }
+    }
+
+    fn clear_custom(&mut self) {
+        self.custom = None;
+        self.custom_refresh = None;
+    }
+
+    fn installed_target(&self) -> Option<&str> {
+        if self.collapsed || self.picker.is_some() || self.draft().is_some() {
+            return None;
+        }
+        self.active()
+            .filter(|tab| tab.app == App::Custom)?
+            .target
+            .as_deref()
     }
 
     fn receive(&mut self, panel: Panel, after_edit: bool, replying: bool) {
@@ -472,6 +492,7 @@ impl TuiState {
 
     fn can_suspend_panel(&self) -> bool {
         self.panel_ready_for_reference()
+            && self.panel.proposal.is_none()
             && self.panel.picker.is_none()
             && matches!(self.panel.pending.as_deref(), None | Some(Request::Read(_)))
             && self.panel.next.is_none()
@@ -528,6 +549,19 @@ impl TuiState {
             && self.result_link_current()
     }
 
+    pub(crate) fn collect_custom_app(&mut self, wait: bool) {
+        // Give a fast lookup one frame to finish. A stalled worker must
+        // replace the previous records with the loading state as well.
+        if let Some(next) = self.panel.custom_refresh.take() {
+            self.panel.custom = Some(next);
+        }
+        if let Some(page) = self.panel.custom.as_mut()
+            && self.apps_worker.collect_page(page, wait)
+        {
+            self.frame.borrow_mut().clear();
+        }
+    }
+
     pub fn panel_request(&mut self, now: Instant, allowed: bool) -> Option<Arc<Request>> {
         self.recheck_result_link();
         let owner = allowed.then(|| self.panel_owner()).flatten();
@@ -541,23 +575,19 @@ impl TuiState {
                 ..Default::default()
             };
         }
-        if !panel.collapsed
-            && panel.picker.is_none()
+        let already_open = panel.custom.is_some();
+        if !already_open
             && let Some(dir) = &self.apps_directory
-            && let Some(tab) = panel.active().filter(|tab| tab.app == App::Custom)
-            && let Some(target) = &tab.target
+            && let Some(target) = panel.installed_target()
         {
-            if panel.custom.is_none() {
-                panel.custom = Some(Box::new(crate::local_apps::AppsPage::from_tab(
-                    dir.clone(),
-                    target.clone(),
-                    &mut self.apps_worker,
-                )));
-            }
-            if let Some(page) = panel.custom.as_mut() {
-                self.apps_worker.collect_page(page, false);
-            }
+            panel.custom = Some(Box::new(AppsPage::from_tab(
+                dir.clone(),
+                target.to_owned(),
+                &mut self.apps_worker,
+            )));
         }
+        self.collect_custom_app(false);
+        let panel = &mut self.panel;
         if panel.owner.is_none() || panel.pending.is_some() {
             return None;
         }
@@ -583,6 +613,20 @@ impl TuiState {
         } else {
             return None;
         };
+        // Another window may edit or remove a private installation without
+        // changing the shared panel revision. Recheck on the same read cadence.
+        if already_open
+            && matches!(request, Request::Read(_))
+            && panel.custom.as_ref().is_some_and(|p| !p.waiting())
+            && let Some(dir) = &self.apps_directory
+            && let Some(target) = panel.installed_target()
+        {
+            panel.custom_refresh = Some(Box::new(AppsPage::from_tab(
+                dir.clone(),
+                target.to_owned(),
+                &mut self.apps_worker,
+            )));
+        }
         let request = Arc::new(request);
         panel.pending = Some(Arc::clone(&request));
         Some(request)
@@ -598,6 +642,9 @@ impl TuiState {
                 .is_some_and(|q| Arc::ptr_eq(q, request))
         {
             return;
+        }
+        if let (Request::Read(_), Some(Answer::Panel(page))) = (&**request, &response) {
+            self.check_proposal(page);
         }
         let panel = &mut self.panel;
         panel.pending = None;
@@ -685,21 +732,34 @@ impl TuiState {
                 }
             }
             (_, _) => {
-                panel.error = Some(if matches!(&**request, Request::Set(_)) {
-                    "Edit unconfirmed · r refresh"
-                } else {
-                    "Tabs unavailable · r refresh"
+                panel.error = Some(match &**request {
+                    Request::Set(next)
+                        if panel.draft().is_some_and(|tab| {
+                            next.tabs.iter().any(|t| {
+                                t.id == tab.id
+                                    && t.app == App::Custom
+                                    && t.target
+                                        .as_deref()
+                                        .is_some_and(vapor_proto::panel::design::installation_id)
+                            })
+                        }) =>
+                    {
+                        "Saved here · r refresh"
+                    }
+                    Request::Set(_) => "Edit unconfirmed · r refresh",
+                    _ => "Tabs unavailable · r refresh",
                 });
                 // A queued continuation has no current tab after a failed
                 // refresh. Drop it together with the previously displayed page.
                 panel.next = None;
                 panel.forum = Forum::default();
                 panel.picker = None;
+                panel.proposal = None;
                 panel.panel = None;
                 panel.title = None;
                 panel.reader = reader::Reader::default();
                 panel.files = files::Files::default();
-                panel.custom = None;
+                panel.clear_custom();
                 panel.music = music::Music::default();
             }
         }
@@ -734,6 +794,17 @@ impl TuiState {
     pub(crate) fn panel_control(&mut self, control: Control) -> Option<TuiAction> {
         if !self.owns_panel() {
             return None;
+        }
+        if let Control::Proposal(_, save) = &control {
+            if !self.panel.collapsed && Some(&control) == self.frame.borrow().app_choice.as_ref() {
+                self.panel.focused = true;
+                self.proposal_input(if *save { Key::Char('a') } else { Key::Enter });
+            }
+            return None;
+        }
+        if self.panel.proposal.is_some() && !matches!(control, Control::Taller | Control::Shorter) {
+            self.panel.proposal = None;
+            self.frame.borrow_mut().clear();
         }
         if let Control::TitleKey(key) = control {
             self.title_key(key, crossterm::event::KeyModifiers::empty());
@@ -837,12 +908,14 @@ impl TuiState {
                 if panel.panel.is_none() {
                     panel.refresh = None;
                 } else {
+                    panel.clear_custom();
                     panel.picker = Some(picker::Picker::builtins(0));
                 }
             }
             Control::Toggle => {
                 panel.picker = None;
                 panel.collapsed = !panel.collapsed;
+                panel.clear_custom();
                 panel.focused = !panel.collapsed;
             }
             Control::Taller => panel.adjust(1),
@@ -913,6 +986,9 @@ impl TuiState {
 
     fn panel_input(&mut self, key: Key, wheel: bool) -> Option<TuiAction> {
         if !self.owns_panel() {
+            return None;
+        }
+        if self.proposal_input(key) {
             return None;
         }
         if key == Key::Char('f') && self.panel.active().is_some_and(|tab| tab.app == App::Forum) {
@@ -1054,11 +1130,16 @@ impl TuiState {
                 if let Some(row) = panel.forum.rows.get(panel.forum.selected) {
                     panel.load_forum(Some(row.id.clone()));
                 } else if panel.active().is_some_and(|t| t.app == App::Custom)
-                    && self.apps_directory.is_some()
+                    && let Some(dir) = &self.apps_directory
                 {
                     panel.focused = false;
-                    if let Some(page) = panel.custom.take() {
-                        self.apps = Some(*page);
+                    // The displayed snapshot alone cannot reopen an installation.
+                    if let Some(target) = panel.installed_target() {
+                        self.apps = Some(AppsPage::from_tab(
+                            dir.clone(),
+                            target.to_owned(),
+                            &mut self.apps_worker,
+                        ));
                         self.frame.borrow_mut().clear();
                         return None;
                     }
@@ -1357,6 +1438,8 @@ impl TuiState {
                     panel.draw_music(self, frame, body);
                 } else if tab.app == App::Files {
                     panel.files.draw(self, frame, body);
+                } else if panel.draft().is_some() {
+                    self.draw_proposal(frame, body);
                 } else if tab.app == App::Custom && self.apps_directory.is_some() {
                     let lines = panel.custom.as_ref().map_or_else(
                         || {

@@ -77,6 +77,9 @@ impl VaporStore {
                 if next.revision != panel.revision {
                     return Ok(ResultPanel::Conflict);
                 }
+                if !allows_app_edits(&panel, &next, session.is_some()) {
+                    return Ok(ResultPanel::Denied);
+                }
                 next.revision += 1;
                 let data = serde_json::to_string(&next).map_err(|_| "Could not save tabs")?;
                 db.execute_cached("INSERT INTO conversation_panels(host,kind,id,data) VALUES(?1,?2,?3,?4)
@@ -86,6 +89,106 @@ impl VaporStore {
             Ok(ResultPanel::Ready(panel))
         })
     }
+}
+
+/// A wrapper may suggest a design in its own session or active Mission. IDs
+/// originate in a person's library. Existing references can move or change
+/// title without exposing the library to the wrapper.
+fn allows_app_edits(old: &Panel, next: &Panel, enrolled: bool) -> bool {
+    use vapor_proto::panel::{
+        App,
+        design::{Design, PREFIX, installation_id},
+    };
+    for tab in &next.tabs {
+        if tab.app != App::Custom {
+            continue;
+        }
+        let prior = old
+            .tabs
+            .iter()
+            .find(|t| t.id == tab.id && t.app == App::Custom);
+        let same = prior.is_some_and(|t| t.target == tab.target);
+        let target = tab.target.as_deref().unwrap_or_default();
+        if target.starts_with(PREFIX) {
+            if (!same && !enrolled) || Design::parse(&tab.title, target).is_none() {
+                return false;
+            }
+        } else if !same {
+            if enrolled {
+                return false;
+            }
+            if let Some(draft) = prior.and_then(|t| t.target.as_deref())
+                && draft.starts_with(PREFIX)
+            {
+                if !installation_id(target) || tab.title != "Custom app" {
+                    return false;
+                }
+                // A confirmed installation can replace only this proposal.
+                let mut expected = old.clone();
+                let Some(original) = expected.tabs.iter_mut().find(|t| t.id == tab.id) else {
+                    return false;
+                };
+                if Design::parse(&original.title, draft).is_none() {
+                    return false;
+                }
+                original.target.clone_from(&tab.target);
+                original.title.clone_from(&tab.title);
+                return expected == *next;
+            }
+        }
+    }
+    true
+}
+
+#[test]
+fn only_a_reviewed_person_edit_can_replace_a_session_proposal() {
+    use vapor_proto::panel::{App, Tab};
+    let initial = Panel::initial(Subject {
+        host_id: "host_a".into(),
+        kind: Kind::Session,
+        id: "task_a".into(),
+    });
+    let mut offered = initial.clone();
+    let draft = "draft-v1.0123456789abcdef0123456789abcdef.cards.note-url";
+    let installation = "f001456789abcdef0123456789abcdef";
+    offered.tabs.push(Tab {
+        id: "reading".into(),
+        app: App::Custom,
+        pinned: true,
+        title: "Reading".into(),
+        target: Some(draft.into()),
+    });
+    assert!(allows_app_edits(&initial, &offered, true));
+    assert!(!allows_app_edits(&initial, &offered, false));
+    let mut mission = offered.clone();
+    mission.subject.kind = Kind::Mission;
+    let empty = Panel::initial(mission.subject.clone());
+    assert!(allows_app_edits(&empty, &mission, true));
+    assert!(!allows_app_edits(&empty, &mission, false));
+    for invalid in ["draft-v1.bad", "legacy-app", installation] {
+        let mut forged = offered.clone();
+        forged.tabs[1].target = Some(invalid.into());
+        assert!(!allows_app_edits(&initial, &forged, true));
+        assert!(!allows_app_edits(&offered, &forged, true));
+    }
+    let mut accepted = offered.clone();
+    accepted.tabs[1].target = Some(installation.into());
+    assert!(!allows_app_edits(&offered, &accepted, false));
+    accepted.tabs[1].title = "Custom app".into();
+    assert!(!allows_app_edits(&offered, &accepted, true));
+    assert!(allows_app_edits(&offered, &accepted, false));
+    let mut changed = accepted.clone();
+    changed.focus = Some("reading".into());
+    assert!(!allows_app_edits(&offered, &changed, false));
+    changed.tabs[1].title = "Read later".into();
+    changed.tabs[1].pinned = false;
+    changed.tabs.reverse();
+    assert!(allows_app_edits(&accepted, &changed, true));
+    changed.tabs[0].id = "another".into();
+    assert!(!allows_app_edits(&accepted, &changed, true));
+    changed.tabs[0].id = "reading".into();
+    changed.tabs[0].target = Some("0123456789abcdef0123456789abcdef".into());
+    assert!(!allows_app_edits(&accepted, &changed, true));
 }
 
 #[test]

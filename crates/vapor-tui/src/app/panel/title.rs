@@ -93,7 +93,11 @@ impl TuiState {
                 &["←→ move", "Ctrl+Z undo", "Ctrl+Y redo"]
             });
         }
-        self.panel.empty().then_some(&["+ Apps", "Esc back"])
+        if self.panel.panel.is_none() && self.panel.error.is_some() {
+            return Some(&["r refresh", "Esc back"]);
+        }
+        self.proposal_shortcuts()
+            .or_else(|| self.panel.empty().then_some(&["+ Apps", "Esc back"]))
     }
 
     pub(super) fn rename_control(&self) -> Option<Control> {

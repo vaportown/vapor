@@ -332,8 +332,8 @@
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Traced the Forum cursor and both answer paths through the current Mission supervisor. The private lifecycle kept another project from the answer. Context, read and edit all stopped after checkpoint. The paused Mission waited for resume, then delivered the exact answer to one new pass. Competing answers, restart and replayed cursors produced no duplicate wake in the store checks.",
-    "fingerprint": "8fa56248665917d6c1aa901e209b3e7b3dbb5cdbb2b1505b5dd5529e5d1201ec"
+    "evidence": "The private Mission used the three distinct documented tab IDs. Only the active pass could edit its panel. An unrelated project could not answer. The paused Mission stayed idle until resume, then delivered the answer to one new pass. Store tests kept competing answers, restart and replayed cursor events from launching duplicate passes.",
+    "fingerprint": "391f76c097eb37bd6292250c162ddab2db8eb61be5f3f46d8229778e60e435b9"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -482,8 +482,8 @@
   "panel.tabs": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The active wrapper received its session panel and a distinct Mission subject through panel context. It recovered both ordered pins after a stale revision. Checkpointing closed context, read and set. A separately enrolled session could not read or edit that live Mission even after adopting the pass ID. A regular Browser session had no Mission subject, kept Forum and Sources during a concurrent edit and respected a manual unpin.",
-    "fingerprint": "c11ff2a8ca2ef671834a96eba1000198f68fa896fa267522c920c83312a9036a"
+    "evidence": "The enrolled session and active Mission proposed apps on distinct panels. The guide uses separate tab IDs. The host refused installation substitution and post-checkpoint edits, reads and context. Store tests covered rollback and replay. Two private terminals confirmed cancel, one Listening Log installation, pinning an opaque ID, reopening two local records and clearing both views after removal. The 12-step journey covered lost acknowledgement. An unchanged panel, Enter, the picker and a saved citation rejected a deleted or same-named replacement.",
+    "fingerprint": "bb1d525056ca544c1747e2dc229d23e28feaf04717d8a35370c44b7456ff0efb"
   },
   "plugin.output": {
     "assessment": "supported",

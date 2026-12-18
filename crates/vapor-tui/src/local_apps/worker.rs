@@ -156,10 +156,12 @@ impl TuiState {
     /// gesture. The interactive event loop only calls the nonblocking poll.
     pub fn wait_for_apps(&mut self) {
         self.receive_apps(true);
+        self.collect_custom_app(true);
     }
 
     fn receive_apps(&mut self, wait: bool) {
         self.poll_installations(wait);
+        self.poll_proposal(wait);
         let Some(page) = &mut self.apps else { return };
         if self.apps_worker.collect_page(page, wait) {
             self.frame.borrow_mut().clear();
@@ -195,7 +197,12 @@ impl Worker {
                 return false;
             };
             if wait {
-                receiver.recv().map_err(|_| TryRecvError::Disconnected)
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .map_err(|error| match error {
+                        mpsc::RecvTimeoutError::Timeout => TryRecvError::Empty,
+                        mpsc::RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
+                    })
             } else {
                 receiver.try_recv()
             }

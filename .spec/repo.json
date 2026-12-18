@@ -48,7 +48,11 @@
       {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"},
       {"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"}
     ],
-    "app.panel.custom": [{"kind": "journey", "file": "vlint.journeys.json", "key": "native-apps"}],
+    "app.panel.custom": [
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "native-apps"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "review-session-app"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "propose-session-app"}
+    ],
     "ui.stats.compact": [{"kind": "journey", "file": "vlint.journeys.json", "key": "inspect-pool"}],
     "app.panel.discovery": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "native-apps"},

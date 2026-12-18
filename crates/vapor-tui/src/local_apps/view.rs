@@ -26,7 +26,7 @@ use unicode_width::UnicodeWidthStr;
 use vapor_app_core::local_apps::AppItem;
 use vapor_proto::{portable_app::AppField, surface};
 
-fn layout_name(layout: AppLayout) -> &'static str {
+pub(super) fn layout_name(layout: AppLayout) -> &'static str {
     match layout {
         AppLayout::List => "List",
         AppLayout::Cards => "Cards",
