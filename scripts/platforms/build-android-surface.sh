@@ -6,14 +6,23 @@
 set -euo pipefail
 : "${RUNNER_TEMP:?}" "${ANDROID_HOME:?}"
 target=${1:-aarch64-linux-android}
-ndk=27.2.12479018
-"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk"
-bin="$ANDROID_HOME/ndk/$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 case "$target" in
   aarch64-linux-android) machine=AArch64 ;;
   x86_64-linux-android) machine=X86-64 ;;
   *) echo "Unsupported Android target: $target" >&2; exit 2 ;;
 esac
+# A partial NDK download can fail during extraction. Retry only the installer.
+ndk=27.2.12479018
+for attempt in 1 2 3; do
+  if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk"; then
+    break
+  else
+    status=$?
+    if (( attempt == 3 )); then exit "$status"; fi
+    sleep "$((attempt * 5))"
+  fi
+done
+bin="$ANDROID_HOME/ndk/$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 env_target=${target//-/_}
 export "CC_$env_target=$bin/${target}28-clang"
 export "AR_$env_target=$bin/llvm-ar"
