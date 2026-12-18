@@ -3240,7 +3240,7 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
             &dir,
             "idle",
             &format!(
-                "{}{}{}",
+                "\x1b[?2004h{}{}{}",
                 vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, ""),
                 samples::CLAUDE_IDLE,
                 vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Idle, "")
@@ -3275,8 +3275,13 @@ stty raw -echo
 perl -e '
   {REPLACEMENT_FRAMES}
   sub key {{ sysread(STDIN, my $key, 1) == 1 or exit 2; return $key }}
-  sysread(STDIN, my $text, 65536) or exit 3;
-  exit 3 unless $text =~ /\AYou are continuing / && $text !~ /\r/;
+  my $text = "";
+  until ($text =~ /\e\[201~\z/) {{
+    sysread(STDIN, my $chunk, 64) or exit 3;
+    $text .= $chunk;
+    exit 3 if $text =~ /\r/ || length($text) > 65536;
+  }}
+  exit 3 unless $text =~ /\A\e\[200~You are continuing /;
   print $draft;
   exit 4 unless key() eq "\r";
   print $draft;
