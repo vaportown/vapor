@@ -1854,7 +1854,7 @@
     },
     "history.reader-version": {
       "path": "scripts/backfill-prompt-history.py",
-      "before": "!= b\"vapor-trail 0.6.12\"",
+      "before": "!= b\"vapor-trail 0.6.13\"",
       "after": "!= b\"vapor-trail 0.6.5\"",
       "expect": ["history.import"],
       "expectBroken": []
@@ -1862,7 +1862,7 @@
     "trail.package-guide": {
       "kind": "document",
       "path": "docs/prompt-history.md",
-      "before": "Vapor ships with Trail 0.6.12",
+      "before": "Vapor ships with Trail 0.6.13",
       "after": "Vapor ships with Trail 0.6.5",
       "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"]
     },
@@ -5991,21 +5991,21 @@
     },
     "trail.stage": {
       "path": "scripts/stage-trail.sh",
-      "before": "version=0.6.12",
+      "before": "version=0.6.13",
       "after": "version=0.6.6",
       "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": ["trail.bundle"]
     },
     "trail.digest": {
       "path": "scripts/trail-release.sha256",
-      "before": "498a0b77e843b7f2",
-      "after": "098a0b77e843b7f2",
+      "before": "8c8634d1c66d8e9e",
+      "after": "0c8634d1c66d8e9e",
       "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "trail.path": {
       "path": "crates/vapor-providers/src/trail.rs",
-      "before": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.12\";",
+      "before": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.13\";",
       "after": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.6\";",
       "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []

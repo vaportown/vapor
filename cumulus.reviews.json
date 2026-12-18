@@ -212,26 +212,26 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On tree e3e20680, ran test-mission-lifecycle.py for digest and automatic against an isolated 0.7.64 build and Trail 0.6.12. The synthetic Sonnet fixture excluded pre-consent turns, kept observation separate, deduplicated events and settings, recovered interrupted and oversized turns, and settled usage after withdrawal. Both binding checks omitted timeline fields.",
-    "fingerprint": "73d513a3222bdd49baf48993ce99ce9875584c12298ce5a3aeab6528ba3533e4"
+    "evidence": "With the staged 0.7.69 host and verified Trail 0.6.13, test-mission-lifecycle passed digest, automatic and 33 grouped prompts. The synthetic fixture excluded pre-consent work, resumed two waiting sessions after sign-in, expanded two turns and opened the next chapter. It verified duplicate delivery, one helper call after interruption or an oversized turn, no publication after withdrawal and settlement of in-flight usage.",
+    "fingerprint": "a6252fdfd8b1bcea56d2be1e3f60b72caad9a436359871941310d080dd7c7359"
   },
   "history.import": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "With Trail 0.6.12, the test package selected the human prompt only and refused a session caller. The importer rejected a mismatched binary, digest and caller in an isolated home. Request tests covered planning, applying, interruption, retry, duplicate IDs, 65 prompts and JSON escaping over 5 MiB.",
-    "fingerprint": "bcba570b797dfdf0d902d21599157fa522dd695d36d084ad59916f2e9a862551"
+    "date": "2026-12-18",
+    "evidence": "The 0.6.13 importer rejected 0.6.12, a bad digest and a session caller. The candidate package returned the human prompt only. With a temporary ledger I observed exactly two indexed IDs become unavailable after a rewrite. Refresh retried both, restored both and left the original ledger hash unchanged. A separate source read 65 prompts in two batches. test-prompt-history-limits verified plan, apply, interruption, retry, duplicate IDs and escaped JSON over 5 MiB.",
+    "fingerprint": "8dd1f6cee4ed8d39913812e9b1790d70d62f3650eedcf40c6adb6b2f07c977af"
   },
   "history.original": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Tree e3e20680 passed test-chapter-reader.py with Trail 0.6.12 and two synthetic providers. The wrapper received a refusal. The local reader matched the original, scrubbed reply and three attachment types, rejected changed revisions, and rejected an earlier conversation's original after a switch. Forgetting the active source withdrew the reply and attachments.",
-    "fingerprint": "eb1933f7ef37babb216415ba8d9fdd7bf89e3a3b162602e132690dfd2c3d9490"
+    "evidence": "Ran scripts/test-chapter-reader.py with the 0.7.69 candidate and attested Trail 0.6.13 under a disposable host. Checked the Claude long answer and image, the Codex text receipt following three media, and an Antigravity media-only reply with a hidden block. The old reader leaked the synthetic marker into the compact text. The new one showed the caption and returned each exact payload only on the separate bound read. Wrong subject, revision, source edits, withdrawal and session credentials failed closed. The session approval fixture passed.",
+    "fingerprint": "3e3b8757123d173985f21b1fb14091de69a78d23113c6668fdc3700cc2dea562"
   },
   "history.timeline": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On tree e3e20680, the packaged chapter replay switched Claude to Codex and back, rejected another wrapper and stale Trail IDs, and removed a forgotten conversation. A separate PTY reached a simulated Claude limit and switched harnesses under the same wrapper. The earlier expansion returned turn one from the first native ID. The headless find-session replay showed the earlier provider at 32 columns and closed on withdrawal. A retry test delayed the first earlier read, verified the same source and chapter on retry and rejected the late reply.",
-    "fingerprint": "6710f730fbbede6b4fb027621ef0291e2d86689d1790c3428df6a245f0c0de34"
+    "evidence": "The 0.7.69 candidate and Trail 0.6.13 passed test-chapter-reader.py with distinct wrapper and person processes. The switch to Codex kept the two earlier Claude turns, changed bindings were denied and switching back did not duplicate the active conversation. Withdrawal stopped original reads. The find-session terminal journey also covered the 100-column current result, 32-column earlier turns, blocked cross-conversation original and revocation. The signed 0.7.65 PTY fixture previously exercised a real rotation.",
+    "fingerprint": "23943d240cac2c8aea2dfbcef8cbeff1649c845b993034b27e56fbad0e5498bd"
   },
   "install.directory": {
     "assessment": "supported",
@@ -673,21 +673,21 @@
   },
   "trail.approvals": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Verified the daemon probes for record-approvals, writes with --include-text and reports failed writes. Synthetic Trail 0.6.12 rows with distinct IDs retained summary, reason, cwd and rationale only with opt-in. One immediate answer contributed zero wait. An open request and an answer without escalation left two unknown waits.",
-    "fingerprint": "ba153f3dbce6b559cec990dadbb0e7e4c0d8aad4198c75c7ad4a65264942a9e5"
+    "date": "2026-12-18",
+    "evidence": "Reviewed vapord approvals.rs capability probe, unavailable and failed writes, and bounded record-approvals --include-text. Separate IDs in the verified Trail 0.6.13 binary retained summary, client_reason, cwd and rationale only on opt-in. The session-waits report distinguished no recorded escalation, two unknown waits, a same-second answer and an observed seven seconds. The 0.7.69 approval replay checked the private host restart and final wrapper acknowledgement.",
+    "fingerprint": "f4dae538628b28e0d7e11c663609c56ae0bae8ae2b9cf3a9f616f92ce6b1ba1c"
   },
   "trail.bundle": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Trail v0.6.12. Matched all four downloaded executables against SHA256SUMS and GitHub release digests. Rechecked the archive test, installer and provider version. The staged Mac reader reported 0.6.12. A 0.6.11 sibling and mismatched checksum were rejected in an isolated home.",
-    "fingerprint": "6144b9c1a5d3bf9d785dba7b1e676047fb310272b255893dfe52f796fa27cf75"
+    "date": "2026-12-18",
+    "evidence": "Verified GitHub’s release attestation at 28c09eed for v0.6.13, the signed release subjects, all four native digests and the matching binaries in the four wheels. Compared each pin and the staged arm64 Mac download. A deliberately mismatched checksum failed without installing anything. The installer, provider, embedded History helper and archive checks agree. The staged 0.7.69 CLI returned vapor-trail 0.6.13.",
+    "fingerprint": "ec4c7072b51d246648e6db56f12bd852845f0e5915261321e0ee05e1e6f3de3a"
   },
   "trail.record": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Synthetic Trail 0.6.12 default sync and on-demand display kept text out of the database. Opted-in text survived a default rebuild. Two 200-output calls totaled 0.4 fuel, a missing rate remained unpriced and the following UTC day counted zero calls. A sparse weekly meter had no fitted spans. The Mission guide equates a fuel to one cent at reference rates.",
-    "fingerprint": "c2013942e1461e9e3686fbe8b46bb3c3e1fb364949baffa785c12b299907796c"
+    "date": "2026-12-18",
+    "evidence": "The verified Mac binary from v0.6.13 left prompt and answer absent on default sync and an on-demand read. Explicit text retention survived a default rebuild. Two known calls of 200 output tokens each priced at 0.4 Fuel together, matching the exchange. A third call stayed unpriced. UTC status counted three on the fixture date and zero the day after. The agent guide equates one Fuel with $0.01 at standard API rates. Test-trail verified a sparse quota observation cannot predict the requested budget.",
+    "fingerprint": "eb2de40ac8fa259f2878713ddacf1e0986a5897e711200d10761e20df6ec21bd"
   },
   "trigger.output": {
     "assessment": "supported",
