@@ -7,6 +7,27 @@
 use std::io;
 use std::path::Path;
 
+#[cfg(windows)]
+mod windows;
+
+/// Windows names a local pipe directly. Unix places a socket under the
+/// private runtime directory, preserving existing session link addresses.
+pub fn endpoint(address: &str) -> Option<std::path::PathBuf> {
+    owner_pid(address)?;
+    #[cfg(windows)]
+    {
+        Some(address.into())
+    }
+    #[cfg(not(windows))]
+    {
+        Some(
+            crate::paths::runtime_dir()?
+                .join("session-links")
+                .join(address),
+        )
+    }
+}
+
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
@@ -78,8 +99,10 @@ fn remove_abandoned(parent: &Path, uid: u32) {
     }
 }
 
-/// One Unix socket. A dropped listener never removes a replacement at its path.
+/// One local endpoint. A dropped listener never removes a replacement.
 pub struct Listener {
+    #[cfg(windows)]
+    pipe: windows::Pipe,
     #[cfg(unix)]
     socket: tokio::net::UnixListener,
     #[cfg(unix)]
@@ -115,7 +138,13 @@ impl Listener {
                 file: (path.to_owned(), meta.dev(), meta.ino()),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                pipe: windows::Pipe::bind(path)?,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             Err(crate::unsupported("local process replies"))
@@ -162,7 +191,11 @@ impl Listener {
             }
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.pipe.reply(child, birth, make).await
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (child, birth, make);
             Err(crate::unsupported("local process replies"))
@@ -178,7 +211,7 @@ impl Drop for Listener {
     }
 }
 
-/// Connect without sending anything. Refuse trailing bytes.
+/// Receive one frame without sending any credentials. Refuse trailing bytes.
 pub async fn receive(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     #[cfg(unix)]
     {
@@ -194,7 +227,11 @@ pub async fn receive(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
         }
         Ok(packet)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::receive(path, limit).await
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, limit);
         Err(crate::unsupported("local process replies"))

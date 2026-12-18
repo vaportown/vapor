@@ -8,8 +8,14 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
+#[cfg(unix)]
 pub struct ObjectDir(File);
 
+// The unsupported implementation cannot return a directory handle.
+#[cfg(not(unix))]
+pub enum ObjectDir {}
+
+#[cfg(unix)]
 fn one(name: &OsStr) -> io::Result<&OsStr> {
     if Path::new(name).file_name() != Some(name) {
         return Err(io::Error::new(

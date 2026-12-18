@@ -2797,8 +2797,7 @@ async fn run_provider(
             resume.id
         ));
     }
-    let host_id = env::var_os("HOME")
-        .map(PathBuf::from)
+    let host_id = vapor_os::paths::local_client_home()
         .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
     // Older hosts used the ordinary wrapper for session-ID resumes. Claim
     // every validated resume with its original account and conversation.

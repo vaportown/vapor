@@ -35,7 +35,10 @@ use vapord::state::DaemonState;
 
 const HOST: &str = "fixture-host";
 const LISTEN: &str = "127.0.0.1:7845";
-const TOKEN: &str = "fixture-mixed-reply-reader";
+const TOKEN: &str = concat!(
+    "0102030405060708090a0b0c0d0e0f10",
+    "1112131415161718191a1b1c1d1e1f20"
+);
 
 #[derive(Clone)]
 struct Fixture {
@@ -184,8 +187,8 @@ pub(super) async fn exercise(binary: &Path, native: bool) {
         (".local/share/vapor/local-token", TOKEN),
     ] {
         let path = Path::new(file);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::File::create_new(path)
+        vapor_os::private_file::create_dir(path.parent().unwrap(), true).unwrap();
+        vapor_os::private_file::open(path, vapor_os::private_file::Create::New)
             .unwrap()
             .write_all(text.as_bytes())
             .unwrap();
@@ -288,7 +291,7 @@ pub(super) async fn exercise(binary: &Path, native: bool) {
     let trial = tokio::time::timeout(
         Duration::from_secs(35),
         tokio::task::spawn_blocking(move || {
-            super::exercise_terminal(&cli, "http://127.0.0.1:7845", true)
+            super::exercise_terminal(&cli, "http://127.0.0.1:7845", super::Terminal::Mixed)
         }),
     )
     .await;
