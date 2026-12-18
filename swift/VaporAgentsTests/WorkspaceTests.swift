@@ -6,11 +6,15 @@ import Foundation
 import Testing
 @testable import VaporAgents
 
-private actor Coder: LocalAgentBackend {
+actor Coder: LocalAgentBackend {
     var responses: [String]
     var requests: [LocalAgentPrompt] = []
+    private let beforeReply: @Sendable () throws -> Void
 
-    init(_ responses: [String]) { self.responses = responses }
+    init(_ responses: [String], beforeReply: @escaping @Sendable () throws -> Void = {}) {
+        self.responses = responses
+        self.beforeReply = beforeReply
+    }
 
     func status() -> LocalAgentStatus {
         LocalAgentStatus(modelID: "fixture", displayName: "Fixture", bytes: 0, state: .ready)
@@ -25,6 +29,7 @@ private actor Coder: LocalAgentBackend {
         guard !responses.isEmpty else { throw AgentError.invalidResponse }
         requests.append(prompt)
         let response = responses.removeFirst()
+        try beforeReply()
         onText(response)
         return response
     }
@@ -38,7 +43,7 @@ private let answer = #"{"text":"Three seconds.","tool_calls":[]}"#
 private let initial = "// Delay\nlet seconds = 3\nprint(seconds)\n"
 private let edited = "// Delay\nlet seconds = 1\nprint(seconds)\n"
 
-private struct Project {
+struct Project {
     let directory: URL
     let root: URL
     let source: URL
@@ -395,4 +400,191 @@ private struct Project {
     }
     #expect(await stale.requests.count == 1)
     #expect(try project.text() == initial)
+}
+
+@Test func aQuestionInEditModeCanStayAQuestionOnBothAttempts() async throws {
+    let project = try Project()
+    defer { project.cleanup() }
+    let response = #"{"answer":"The delay is three seconds."}"#
+    for replies in [[response], ["invalid", response]] {
+        let coder = Coder(replies)
+        let reply = try await project.workspace.run(
+            "What does src/Clock.swift do?", client: AgentClient(local: coder), mode: .propose
+        )
+        #expect(reply.answer == "The delay is three seconds.")
+        #expect(reply.proposals.isEmpty)
+        let prompts = await coder.requests
+        #expect(prompts.count == replies.count)
+        for prompt in prompts {
+            #expect(prompt.system.contains(#"{"answer":"#))
+            #expect(prompt.system.contains("tests"))
+        }
+    }
+    #expect(try project.text() == initial)
+    #expect(await !project.workspace.canUndo)
+}
+
+@Test func aVisibleActionGroundsOneFollowUpInTheSavedOrRestoredFile() async throws {
+    let project = try Project()
+    defer { project.cleanup() }
+    let workspace = project.workspace
+    let proposal = try await project.propose()
+    #expect(await workspace.lastAction == nil)
+    try await workspace.apply(proposal.id)
+    let saved = try #require(await workspace.lastAction)
+    #expect(!saved.isUndo)
+    #expect(saved.path == proposal.path)
+    #expect(await workspace.undoEntries == [saved])
+    let model = Coder([#"{"answer":"One second."}"#, "Three seconds."])
+    let history = [LocalCodingExchange(question: "Look at src/Missing.swift", answer: "The delay was 9.")]
+    let client = AgentClient(local: model)
+    let check = try await workspace.run(
+        "Is the delay 1.5 seconds now?", client: client, history: history, following: saved, mode: .propose
+    )
+    #expect(check.proposals.isEmpty)
+    #expect(check.answer == "One second.")
+    #expect(await workspace.lastAction == nil)
+    let request = try #require(await model.requests.last)
+    #expect(request.user.contains(edited))
+    #expect(!request.user.contains(initial))
+    let oldAnswer = try #require(request.user.range(of: "The delay was 9."))
+    let currentSource = try #require(request.user.range(of: edited))
+    #expect(oldAnswer.upperBound < currentSource.lowerBound)
+    #expect(request.user.hasSuffix("Question\nIs the delay 1.5 seconds now?"))
+    #expect(request.system.contains("applied"))
+    #expect(!request.user.contains(saved.id))
+    #expect(!request.user.contains(project.root.path))
+    #expect(request.nativeSystem == nil)
+    await #expect(throws: LocalCodingError.staleFile) {
+        try await workspace.run("Try again", client: client, following: saved)
+    }
+    try await workspace.undo()
+    let restored = try #require(await workspace.lastAction)
+    #expect(restored.isUndo)
+    #expect(restored.path == saved.path)
+    #expect(restored.id != saved.id)
+    #expect(await workspace.undoEntries.isEmpty)
+    let afterUndo = try await workspace.run(
+        "Was it undone?", client: client, history: history, following: restored, mode: .readOnly
+    )
+    #expect(afterUndo.answer == "Three seconds.")
+    let prompts = await model.requests
+    #expect(prompts.count == 2)
+    #expect(prompts.last?.system.contains("Undo") == true)
+    #expect(prompts.last?.user.contains(initial) == true)
+    #expect(prompts.last?.user.contains(edited) == false)
+    #expect(prompts.last?.user.hasSuffix("Question\nWas it undone?") == true)
+    #expect(try project.text() == initial)
+}
+
+@Test func followUpNeverImportsAnotherWorkspaceOrTrustsASwappedFile() async throws {
+    let project = try Project()
+    defer { project.cleanup() }
+    let workspace = project.workspace
+    let other = try LocalCodingWorkspace(root: project.root)
+    let proposal = try await project.propose()
+    try await workspace.apply(proposal.id)
+    let saved = try #require(await workspace.lastAction)
+    let model = Coder(["Should not run"])
+    let client = AgentClient(local: model)
+    await #expect(throws: LocalCodingError.staleFile) {
+        try await other.run("Did that work?", client: client, following: saved)
+    }
+    // A new inode with identical bytes still belongs to another writer.
+    try Data(edited.utf8).write(to: project.source, options: .atomic)
+    await #expect(throws: LocalCodingError.staleFile) {
+        try await workspace.run("Did that work?", client: client, following: saved)
+    }
+    #expect(await model.requests.isEmpty)
+    #expect(await workspace.lastAction == nil)
+    #expect(try project.text() == edited)
+}
+
+@Test func aFollowUpRejectsAnOutsideEditDuringGeneration() async throws {
+    let project = try Project()
+    defer { project.cleanup() }
+    let workspace = project.workspace
+    let proposal = try await project.propose()
+    try await workspace.apply(proposal.id)
+    let saved = try #require(await workspace.lastAction)
+    let model = Coder(["One second."]) {
+        try Data("Another writer".utf8).write(to: project.source, options: .atomic)
+    }
+    await #expect(throws: LocalCodingError.staleFile) {
+        try await workspace.run(
+            "Did that work?", client: AgentClient(local: model), following: saved, mode: .readOnly,
+            onText: { _ in Issue.record("An answer based on outdated content reached the host") }
+        )
+    }
+    #expect(try project.text() == "Another writer")
+    #expect(await model.requests.count == 1)
+}
+
+@Test func aFollowUpChecksAgainAfterAnnouncingTheRead() async throws {
+    let project = try Project()
+    defer { project.cleanup() }
+    let proposal = try await project.propose()
+    try await project.workspace.apply(proposal.id)
+    let saved = try #require(await project.workspace.lastAction)
+    let model = Coder(["Should not run"])
+    await #expect(throws: LocalCodingError.staleFile) {
+        try await project.workspace.run(
+            "Did that work?", client: AgentClient(local: model), following: saved, mode: .readOnly,
+            onActivity: { _ in
+                do { try Data("A newer edit".utf8).write(to: project.source) }
+                catch { Issue.record(error) }
+            }
+        )
+    }
+    #expect(await model.requests.isEmpty)
+    #expect(try project.text() == "A newer edit")
+}
+
+@Test func aFollowUpDoesNotExpandAnExplicitSelectionOrAChatOnlyTurn() async throws {
+    for question in ["Read Other.swift", "Find the symbol missing", "Check Absent.swift", "Just chat", "No action"] {
+        let project = try Project()
+        defer { project.cleanup() }
+        let workspace = project.workspace
+        let proposal = try await project.propose()
+        try await workspace.apply(proposal.id)
+        try Data("let other = 8".utf8).write(to: project.root.appendingPathComponent("Other.swift"))
+        let action = try #require(await workspace.lastAction)
+        let model = Coder([question == "Read Other.swift" || question == "Just chat" ? "Eight" : answer])
+        _ = try await workspace.run(
+            question, client: AgentClient(local: model), following: question == "No action" ? nil : action,
+            mode: question == "Just chat" ? .chatOnly : .readOnly
+        )
+        let prompt = try #require(await model.requests.last)
+        #expect(!prompt.user.contains(edited))
+        #expect(!prompt.user.contains("Clock.swift"))
+        #expect(!prompt.system.contains("applied"))
+        #expect(await workspace.lastAction == nil)
+        if question == "Read Other.swift" { #expect(prompt.user.contains("let other = 8")) }
+    }
+}
+
+@Test func namedBuildFilesAndUnsupportedSuffixesNeverSubstituteThePriorFile() async throws {
+    for (name, present) in [
+        ("Dockerfile", true), ("README", true), ("README", false), ("LICENSE", false),
+        ("Makefile", true), ("secrets.env", false), ("settings.unknown", false),
+    ] {
+        let project = try Project()
+        defer { project.cleanup() }
+        let workspace = project.workspace
+        let proposal = try await project.propose()
+        try await workspace.apply(proposal.id)
+        let saved = try #require(await workspace.lastAction)
+        if present {
+            try Data("The requested file".utf8).write(to: project.root.appendingPathComponent(name))
+        }
+        let model = Coder([present ? "Source read." : answer])
+        _ = try await workspace.run(
+            "Explain \(name).", client: AgentClient(local: model), following: saved, mode: .readOnly
+        )
+        let request = try #require(await model.requests.last)
+        #expect(!request.user.contains("Clock.swift"))
+        #expect(!request.user.contains(edited))
+        #expect(request.user.contains("The requested file") == present)
+        #expect((request.nativeSystem == nil) == present)
+    }
 }

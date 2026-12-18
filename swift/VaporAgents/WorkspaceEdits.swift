@@ -16,22 +16,30 @@ extension WorkspaceFiles {
         }
         var edited = file.data
         edited.replaceSubrange(found, with: replacement)
+        let review = try Self.review(path: file.path, before: file.text, edited: edited, kind: .edited)
+        guard try read(file.path) == file else { throw LocalCodingError.staleFile }
+        return review
+    }
+
+    static func review(
+        path: String, before: String, edited: Data, kind: LocalCodingAction.Kind
+    ) throws -> LocalCodingProposal {
         try Self.validate(edited)
         let text = String(decoding: edited, as: UTF8.self)
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !text.split(whereSeparator: \.isNewline).contains(where: {
                   $0.hasPrefix("<<<<<<< ") || $0.hasPrefix(">>>>>>> ")
               }) else { throw LocalCodingError.invalidEdit }
-        var checks = ["One exact match", "Nonempty UTF-8", "No conflict markers"]
-        if file.path.lowercased().hasSuffix(".json") {
+        let target = kind == .created ? "New file in an existing folder" : "One exact match"
+        var checks = [target, "Nonempty UTF-8", "No conflict markers"]
+        if path.lowercased().hasSuffix(".json") {
             let wrapper = Data(#"{"candidate":"#.utf8) + edited + Data("}".utf8)
             guard let object = try? AgentJSON.object(wrapper), object.count == 1 else {
                 throw LocalCodingError.invalidEdit
             }
             checks.append("Parsed JSON")
         }
-        guard try read(file.path) == file else { throw LocalCodingError.staleFile }
-        return LocalCodingProposal(path: file.path, before: file.text, after: text, validation: checks)
+        return LocalCodingProposal(path: path, before: before, after: text, validation: checks, kind: kind)
     }
 
     /// Both apply and undo compare the reviewed snapshot, stage in the same

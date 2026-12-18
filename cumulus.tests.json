@@ -14,6 +14,12 @@
       "after": "Update interface controls on the main actor.",
       "expect": []
     },
+    "agents.creation": {
+      "path": "swift/VaporAgents/WorkspaceCreation.swift",
+      "before": "guard renameatx_np(parent, temporary, parent, name, flags) == 0 else {",
+      "after": "guard renameatx_np(parent, temporary, parent, name, 0) == 0 else {",
+      "expect": ["agents.sdk"]
+    },
     "messaging.ready-again": {
       "path": "crates/vapor/src/swap/inbox_recipient.rs",
       "before": "pub(crate) fn host_hint(&self) {",
