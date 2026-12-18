@@ -4,7 +4,7 @@
 //! Terminal replies use exactly the person-only sessions input protocol.
 //! A disconnected request is never replayed by this adapter.
 
-mod kept;
+pub(super) mod kept;
 
 use std::{sync::Arc, time::Duration};
 use tokio::{

@@ -13,7 +13,7 @@ use vapor_tui::{
     app::passes::{Failure, Page, Request},
 };
 
-const ROWS: usize = 24;
+pub(crate) const ROWS: usize = 24;
 
 pub(crate) fn can_create(client: &VaporClient, personal: bool) -> bool {
     personal && client.endpoint().is_some_and(|ep| ep.is_local())

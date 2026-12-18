@@ -6505,8 +6505,14 @@
     },
     "apps.terminal-private": {
       "path": "crates/vapor/src/command.rs",
-      "before": "let personal = crate::client::require_person_context(\"Apps\").is_ok()",
-      "after": "let personal = true",
+      "before": "crate::client::require_person_context(\"Workspace\").is_ok()",
+      "after": "true",
+      "expect": ["apps.terminal"]
+    },
+    "apps.terminal-person-check": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "let personal = personal_workspace();",
+      "after": "let personal = true;",
       "expect": ["apps.terminal"]
     },
     "apps.terminal-key": {
@@ -8986,7 +8992,7 @@
     },
     "release.musl-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 23.0",
+      "before": "\"imageMiB\": 23.25",
       "after": "\"imageMiB\": 19.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]

@@ -292,7 +292,7 @@ fn pool_gauge(state: &TuiState, area: Rect, out: &mut Overlay) {
 // spec[impl ui.action.gesture]
 fn session_shortcuts(frame: &mut Frame, area: Rect, state: &TuiState, keyboard: KeyboardOwner) {
     use crate::pointer::WidgetId;
-    if state.editor != InputMode::Normal || state.sessions.total_matching == 0 || area.height < 3 {
+    if state.editor != InputMode::Normal || state.work_count() == 0 || area.height < 3 {
         return;
     }
     let row = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), 1);
@@ -334,7 +334,15 @@ fn draw_header(
     no_footer: bool,
 ) {
     if state.workspace != WorkspaceTab::Pool {
-        let mut text = format!(" VAPOR   {}", state.workspace.label());
+        let combined = state.workspace == WorkspaceTab::Sessions && state.has_work_missions();
+        let mut text = format!(
+            " VAPOR   {}",
+            if combined && area.width >= 44 {
+                "Sessions and Missions"
+            } else {
+                state.workspace.label()
+            }
+        );
         // A short screen can lose both the second header row and the footer.
         let back = match (keyboard, state.workspace) {
             (KeyboardOwner::Panel, WorkspaceTab::Sessions) => Some("v Session"),
@@ -355,12 +363,14 @@ fn draw_header(
                 text.push_str(&crate::forum_panel::clean(state.forum_project(), false));
             }
         }
-        if state.workspace == WorkspaceTab::Sessions && !state.tasks.is_empty() {
-            let total = state.tasks.len();
+        if state.workspace == WorkspaceTab::Sessions && (!state.tasks.is_empty() || combined) {
+            let total = state.tasks.len()
+                + state.missions.len()
+                + state.work.kept.as_ref().map_or(0, |p| p.missions.len());
             let count = if state.sessions.query.is_empty() {
                 format!(" ({total})")
             } else {
-                format!(" ({} of {total})", state.sessions.total_matching)
+                format!(" ({} of {total})", state.work_count())
             };
             if text.len() + count.len() + reserve <= usize::from(area.width) {
                 text.push_str(&count);
@@ -1062,9 +1072,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
 
     if state.editor != InputMode::Normal {
         let controls: &[&str] = match state.editor {
-            InputMode::Search if state.sessions.total_matching == 0 => {
-                &["Esc clear", "Enter apply"]
-            }
+            InputMode::Search if state.work_count() == 0 => &["Esc clear", "Enter apply"],
             InputMode::Search => &["Esc clear", "Enter apply", "↑↓ select"],
             InputMode::ContextMenu => &["Enter choose", "Esc close", "↑↓ select"],
             InputMode::Composer if tab_height == 1 && wrap_composer_controls(state, area.width) => {
@@ -1240,11 +1248,12 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
         WorkspaceTab::Sessions => {
             let compact = vapor_proto::ViewportClass::from_terminal_cols(width)
                 == vapor_proto::ViewportClass::Compact;
+            let mission = state.work_selection();
             if state.detail_reader.scrolled() {
                 keys.push("Esc top");
             } else if compact && state.detail_open {
                 keys.push("Esc back");
-            } else if state.sessions.selected_task_id.is_some() {
+            } else if mission.is_some() || state.selected_task().is_some() {
                 if !state.sessions.query.is_empty() {
                     keys.push("Esc clear");
                 }
@@ -1252,7 +1261,29 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
                     keys.push("Enter detail");
                 }
             }
-            if state.sessions.selected_task_id.is_some() {
+            if state.mission_focused() {
+                if mission.is_none() {
+                    keys.push("Select a row");
+                } else if !compact
+                    && matches!(mission, Some(crate::app::work_list::Row::Scheduled(_)))
+                {
+                    keys.push("Enter detail");
+                }
+                if (!compact || state.detail_open) && state.can_jump_to_kept() {
+                    keys.push("s session");
+                }
+                if !compact || !state.detail_open {
+                    if mission.is_some_and(|row| row.has_previous(state)) {
+                        keys.push("[ previous");
+                    }
+                    if mission.and_then(|row| row.next_id(state)).is_some() {
+                        keys.push("] next");
+                    }
+                    if state.work_count() > 1 {
+                        keys.push("j/k select");
+                    }
+                }
+            } else if state.selected_task().is_some() {
                 if state.show_kept_key() {
                     keys.push(KEEP_SESSION);
                 }
@@ -1260,7 +1291,7 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
                 if state.rex_target().is_some() && width < 41 {
                     keys.push(if width < 35 { "/" } else { "/ search" });
                 }
-                if state.sessions.total_matching > 1 {
+                if state.work_count() > 1 {
                     if state.frame.borrow().grid_columns > 1 {
                         keys.push("←↑↓→ move");
                     }

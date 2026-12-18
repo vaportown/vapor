@@ -63,7 +63,7 @@ fn parent(task: &TaskRecord) -> Option<&str> {
 }
 
 impl TuiState {
-    fn unique_mission(&self, host: &str, id: &str) -> Option<(usize, &Mission)> {
+    pub(super) fn unique_mission(&self, host: &str, id: &str) -> Option<(usize, &Mission)> {
         let mut matches = self
             .missions
             .iter()
@@ -177,12 +177,15 @@ impl TuiState {
         let previous = self.browser.clone();
         self.browser.set_query("");
         self.browser.select_record(task);
+        let previous_work = self.work.clone();
+        self.focus_session();
         self.present();
         if !self
             .selected_task()
             .is_some_and(|task| source.matches(task))
         {
             self.browser = previous;
+            self.work = previous_work;
             self.present();
             return false;
         }

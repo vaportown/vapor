@@ -20,6 +20,11 @@ pub(crate) enum WidgetId {
     PoolRow(crate::ActivePane, usize),
     Pool(crate::ActivePane),
     Mission(String, String, u64),
+    WorkMission(crate::app::work_list::Target),
+    WorkSession(
+        crate::app::work_list::Target,
+        Box<crate::app::SessionSource>,
+    ),
     Thread(String),
     FocusThread,
     Lifecycle,
@@ -280,7 +285,10 @@ impl TuiState {
         match self.workspace {
             Tab::Sessions => {
                 if !self.replying()
-                    && matches!(target, Some(WidgetId::Session(..) | WidgetId::Sessions))
+                    && matches!(
+                        target,
+                        Some(WidgetId::Session(..) | WidgetId::Sessions | WidgetId::WorkMission(_))
+                    )
                 {
                     self.session_page(key);
                 } else if self.viewport(Pane::Original).is_some() {
@@ -520,6 +528,24 @@ impl TuiState {
             (WidgetId::Chat, _) if left => {
                 self.begin_chat();
                 None
+            }
+            (WidgetId::WorkSession(target, source), _)
+                if left && self.workspace == Tab::Sessions =>
+            {
+                if self
+                    .kept_session()
+                    .is_some_and(|(row, task)| row == *target && task == **source)
+                {
+                    self.jump_from_kept();
+                }
+                None
+            }
+            (WidgetId::WorkMission(target), _) if left && self.workspace == Tab::Sessions => {
+                if self.select_work_mission(target) {
+                    self.open_work_mission()
+                } else {
+                    None
+                }
             }
             (WidgetId::Reply, _) if left => self.begin_reply(),
             (WidgetId::Chapter, _) if left => self.open_chapters(),
