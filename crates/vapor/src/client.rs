@@ -117,6 +117,10 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
         // Resolve the selected turn, capture one attachment, and check the revision again.
         ("GET", "/v1/history/attachment") => Duration::from_secs(55),
         ("POST", "/v1/history/session-summaries") => Duration::from_secs(10),
+        // The catalog's four workers share one 20-second discovery deadline.
+        ("GET", "/v1/history/auto-summaries/models") | ("POST", "/v1/history/auto-summaries") => {
+            Duration::from_secs(25)
+        }
         // A cold local model can use the host's whole 60-second inference budget.
         ("POST", "/v1/history/embed") => Duration::from_secs(70),
         ("GET", "/v1/history/prompts") if query.split('&').any(|param| param == "hybrid=true") => {
@@ -126,6 +130,30 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
         ("POST", "/v1/prs/sweep") => Duration::from_secs(90),
         _ => IO_TIMEOUT,
     }
+}
+
+// Keep local settings failures actionable without printing arbitrary error bodies.
+fn settings_error(path: &str, status: u16, version: Option<&str>) -> Option<String> {
+    let feature = match path {
+        "/v1/history/auto-summaries" => "automatic summaries",
+        "/v1/history/auto-summaries/models" => "summary model selection",
+        "/v1/routing/review" => "routing review",
+        _ => return None,
+    };
+    let message = match status {
+        401 | 403 => "Open a personal terminal on this host to review these settings.".to_owned(),
+        404 => {
+            let running = version.filter(|v| {
+                v.len() <= 40 && v.split('.').count() == 3
+                    && v.split('.').all(|n| !n.is_empty() && n.bytes().all(|b|b.is_ascii_digit()))
+            }).unwrap_or("unknown version");
+            format!("The running host ({running}) doesn’t offer {feature}. This CLI is {}. Check `vapor daemon status`. If an update is pending, run `vapor daemon restart` when sessions and jobs are idle.", env!("CARGO_PKG_VERSION"))
+        }
+        409 if path == "/v1/routing/review" => "Routing changed or is managed on this host. Run `vapor routing review` before editing.".to_owned(),
+        409 => "The summary settings changed or the selected model or effort is unavailable. Check `vapor history auto-summaries status` and `vapor history auto-summaries models`.".to_owned(),
+        _ => format!("The host couldn’t confirm {feature}. Check the host and review the settings before trying again."),
+    };
+    Some(format!("{message} (HTTP {status})"))
 }
 
 /// Parsed daemon transport endpoint.
@@ -2192,6 +2220,15 @@ impl VaporClient {
             send(&local_token()?).await?
         };
         if !(200..300).contains(&response.status) {
+            if let Some(message) = settings_error(path, response.status, None) {
+                if response.status == 404
+                    && let Ok(Some(health)) = self.health_info().await
+                {
+                    return Err(settings_error(path, response.status, Some(&health.version))
+                        .unwrap_or(message));
+                }
+                return Err(message);
+            }
             let message = match response.status {
                 401 => "Your session credential has expired. Resume the session to refresh it.",
                 403 => "The mission did not grant this action to the caller.",
@@ -4415,6 +4452,31 @@ exit 1
                 "{target}"
             );
         }
+    }
+
+    #[test]
+    fn summary_picker_and_save_allow_discovery_and_old_hosts_show_recovery() {
+        let status = "/v1/history/auto-summaries";
+        let models = "/v1/history/auto-summaries/models";
+        assert!(actor_io_timeout("GET", models) > Duration::from_secs(20));
+        assert!(actor_io_timeout("POST", status) > Duration::from_secs(20));
+        assert_eq!(actor_io_timeout("GET", status), IO_TIMEOUT);
+        let missing = settings_error(status, 404, Some("0.7.35")).unwrap();
+        assert!(missing.contains("0.7.35") && missing.contains(env!("CARGO_PKG_VERSION")));
+        assert!(missing.contains("vapor daemon restart") && !missing.contains("--force"));
+        let malformed = settings_error(models, 404, Some("unknown\nPrivate")).unwrap();
+        assert!(!malformed.contains("Private"));
+        assert!(
+            settings_error(status, 409, None)
+                .unwrap()
+                .contains("status")
+        );
+        assert!(
+            settings_error("/v1/routing/review", 409, None)
+                .unwrap()
+                .contains("routing review")
+        );
+        assert!(settings_error("/v2/missions", 404, None).is_none());
     }
 
     #[test]

@@ -251,6 +251,7 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             assert newer==[earlier[0]|{"reply_excerpt":{"turn":2,"exchange_id":second,
                 "summary":"Reviewed the second sample."}}]
             assert "Review the sample." not in json.dumps(newer)
+            verify_reply(api, host, local, newer[0]["reply_excerpt"], "Reviewed the second sample.")
         def report(identifier):
             event={"id":identifier,"type":"session.activity.changed","event":{"type":"session_status",
                 "session_id":"digest-pane","activity":"idle","attention":None,"detail":None}}
@@ -376,6 +377,20 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
     print("Verified idempotent Mission execution, a 0.45 Fuel measured receipt and locally retained source-bound summaries.")
 
 
+# spec[verify summary.final.fallback] spec[verify summary.reader.disclosure]
+def verify_reply(api, host, selection, excerpt, expected):
+    """Open the card's exchange, including when a chapter covers an older answer."""
+    from urllib.parse import urlencode
+    query = {key: selection[key] for key in ("task_id", "session_id", "trail_session_id")}
+    query.update(host_id=host, turn=excerpt["turn"], exchange_id=excerpt["exchange_id"])
+    original = api("GET", "/v1/history/turn?" + urlencode(query))
+    assert original["state"] == "ready" and original["response"] == expected, original
+    assert original["turn"] == query["turn"] and original["exchange_id"] == query["exchange_id"]
+    for wrong in [{"turn":query["turn"]+1}, {"session_id":"changed-wrapper"}]:
+        stale = api("GET", "/v1/history/turn?" + urlencode(query | wrong))
+        assert stale["state"] == "unavailable" and "response" not in stale, stale
+
+
 def verify_terminal_summary(api, ready, expanded):
     """The terminal journey consumes these exact generated replies, including all media labels."""
     from pathlib import Path
@@ -412,10 +427,32 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     import sqlite3
     from urllib.parse import parse_qs, urlencode, urlsplit
     path = "/v1/history/auto-summaries"
-    assert not api("GET", path)["enabled"]
+    # spec[verify routing.config.visible] spec[verify routing.config.conditional-write+2]
+    # Review has no prompt, requires no available login, and grants no summary access.
+    routing = "/v1/routing/review"
+    before = api("GET", routing)
+    assert before["host"] == host and not before["managed"]
+    assert before["ready"] == [] and before["example"] is None
+    prefs = before["preferences"]
+    changed = prefs | {"routine": list(reversed(prefs["routine"]))}
+    assert prefs != changed
+    edit = {"host":host, "expected":prefs, "preferences":changed}
+    api("POST", routing, edit | {"host":"elsewhere"}, expected_status=409)
+    api("POST", routing, edit | {"preferences":prefs | {"complex":[]}}, expected_status=400)
+    assert api("POST", routing, edit) == {"saved":True}
+    api("POST", routing, edit, expected_status=409)
+    assert api("GET", routing)["preferences"] == changed
+    assert api("POST", routing, edit | {"expected":changed,"preferences":prefs}) == {"saved":True}
+    initial = api("GET", path)
+    assert not initial["enabled"] and initial["host_id"] == host and initial["revision"] == 0
+    assert not api("GET", path + "/models")["models"]
     settings = {"action":"on", "source":"claude", "daily_fuel":5, "turn_fuel":1}
     api("POST", path, settings | {"source":"unspecified"}, expected_status=400)
+    api("POST", path, settings | {"host_id":"another", "revision":0}, expected_status=409)
+    api("POST", path, settings | {"model":"sonnet","effort":"low"}, expected_status=409)
     policy = api("POST", path, settings)
+    assert policy["revision"] == 1 and policy["model"] == "sonnet" and policy["effort"] == "low"
+    api("POST", path, {"action":"off","host_id":host,"revision":0}, expected_status=409)
     assert policy["enabled"] and policy["used_microfuel"] == 0
     assert policy["daily_microfuel"] == 5_000_000 and policy["per_turn_microfuel"] == 1_000_000
 
@@ -492,6 +529,17 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
                 (host, task, int(time.time()) + 2, host, "session/" + task)).fetchone()
         return eventually(deferred, "The signed-out host dropped an eligible summary", 15)
 
+    def read_without_model(route, expected):
+        chapter = api("GET", route)
+        selection = {key: chapter[key] for key in ("task_id", "session_id", "trail_session_id")}
+        compact = api("POST", "/v1/history/session-summaries",
+                      {"host_id":host, "tasks":[selection | {"reply_excerpt":True}]})
+        row, = compact["sessions"]
+        assert row["source"] == "indexed_activity" and "pending_turn" not in row, row
+        assert row["reply_excerpt"]["summary"] == expected
+        verify_reply(api, host, selection, row["reply_excerpt"], expected)
+        assert not calls.exists() and not api("GET", path)["used_microfuel"]
+
     with closing(sqlite3.connect(home / "vapor.db", timeout=5)) as db:
         retired = bind("cancelled", fixture("66", 1))
         report("cancelled", "cancelled")
@@ -507,13 +555,14 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         api("POST", path, {"action":"off"})
         assert not db.execute("SELECT 1 FROM automatic_summary_queue WHERE host=? AND task IN (?,?)",
                               (host, old, second)).fetchone()
+        read_without_model(retired, "Checked the sample.")
         later = api("POST", path, settings)["since"] + 1
         time.sleep(max(0, later - time.time() + 0.05))
 
         route = bind("automatic", fixture("22", 3))
         report("automatic", "ready")
         task, seq = waiting(db, route)
-        assert not calls.exists() and not api("GET", path)["used_microfuel"]
+        read_without_model(route, "Drafted the news.")
         sign_in()
         # Advance only this retry in the disposable host, without a new session event.
         with db:
@@ -526,6 +575,7 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         return ready if (ready.get("latest_turn") or {}).get("summary") == "Drafted the news." else None
 
     ready = eventually(generated, "No automatic chapter boundary", 60)
+    assert eventually(lambda: api("GET", path)["last_generated_at_secs"], "Missing generation time", 10) >= later
     # spec[verify summary.chapter.same-call] spec[verify summary.final.harness-model]
     # Read the compact and expanded views before counting calls. Crossing a
     # boundary must publish both chapter edits with the same third reply.
@@ -576,6 +626,7 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     report("withdrawn", "pending")
     eventually(lambda: len(calls.read_text().splitlines()) == 6, "No automatic dispatch", 30)
     assert api("GET", path)["used_microfuel"] == 3_250_000
+    assert api("GET", path)["reserved_microfuel"] == 1_000_000
     # The first helper is waiting on the barrier. A repeated event and a
     # second paid turn must leave a different session's local status reachable.
     report("withdrawn", "while-running")
@@ -607,7 +658,23 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     api("POST", path, {"action":"off"})
     # An interrupted native turn occupies a real position. Only the following
     # completed turn reaches the synthetic helper and consumes its allowance.
-    policy = api("POST", path, settings | {"source":"all","daily_fuel":6})
+    catalog = api("GET", path + "/models")
+    model = "claude-sonnet-4-6"
+    assert catalog == {"host_id":host, "availability":"ready", "models":[{"model":model,"efforts":["low","max"]}]}, catalog
+    preview = api("GET", routing)
+    assert preview["ready"] == ["claude"] and preview["example"] == {"from":"claude", "to":None}
+    assert preview["preferences"] == prefs
+    saved = api("GET", path)
+    chosen = settings | {"source":"all","daily_fuel":6,"model":model,"effort":"max",
+                         "host_id":host,"revision":saved["revision"]}
+    for unavailable in [{"model":"claude-opus-4-6"}, {"model":"claude-sonnet-4-5"}, {"effort":"medium"}]:
+        api("POST", path, chosen | unavailable, expected_status=409)
+    assert api("GET",path) == saved
+    (home/"summary-max").touch()
+    policy = api("POST", path, chosen)
+    assert policy["model"] == model and policy["effort"] == "max"
+    assert policy["revision"] == saved["revision"] + 1
+    assert api("GET", path) == policy
     start = policy["since"] + 1
     time.sleep(max(0, start - time.time() + 0.05))
     conversation = native[:-2] + "55"

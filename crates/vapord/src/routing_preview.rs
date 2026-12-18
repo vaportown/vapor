@@ -2,22 +2,30 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Read the host's routing policy and preview eligible models without acquiring a lease.
-use crate::DaemonState;
+use crate::{DaemonState, events_v2::Guard, http::PrivateJson, prompt_history::Origin};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
+use vapor_core::mission_routing::MissionRoutingPreferences;
 use vapor_proto::missions::WorkClass;
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/v1/routing/preferences", get(preferences))
         .route("/v1/routing/preview", post(preview))
+}
+
+/// The local router supplies the person and origin checks for both methods.
+pub(crate) fn review_routes() -> Router<DaemonState> {
+    Router::new().route("/v1/routing/review", get(review).post(save))
 }
 
 type Reply = Result<Json<Value>, (StatusCode, &'static str)>;
@@ -35,6 +43,122 @@ async fn preferences(State(state): State<DaemonState>) -> Reply {
                 )
             })?;
     Ok(Json(json!({"host": state.host_id(), "preferences": prefs})))
+}
+
+// spec[impl routing.config.visible] spec[impl routing.decision.no-prompt-text]
+// Example for a standard text turn after any earned reset. Do not reserve
+// a login or send a prompt. Only the person sees the eligible login count.
+async fn review(
+    State(state): State<DaemonState>,
+    Extension(g): Extension<Arc<Guard>>,
+    peer: Origin,
+    h: HeaderMap,
+) -> Response {
+    use vapor_core::{
+        contracts::LimitDecision,
+        ranking::{LimitContext, decide_on_limit, is_account_eligible, rank_accounts},
+    };
+    if let Some(r) = crate::http::local_person_refusal(&state, &g, &h, peer.map(|p| p.0.0)) {
+        return r;
+    }
+    let scoped = state.routing_scoped();
+    let preferences = if let Some(snapshot) = state.scoped_snapshot().await {
+        snapshot.preferences.clone()
+    } else {
+        let home = state.effective_home_dir();
+        let Ok(Ok(value)) =
+            crate::blocking::run(move || vapor_providers::mission_routing::load_preferences(&home))
+                .await
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        value
+    };
+    let host = state.host_id();
+    let accounts: Vec<_> = state
+        .accounts()
+        .await
+        .into_iter()
+        .filter(|a| crate::trail::local_enrollment(a, host))
+        .collect();
+    let now = DaemonState::now_secs();
+    let ready: Vec<_> = rank_accounts(&accounts, now)
+        .into_iter()
+        .filter(|a| is_account_eligible(a, host, &[], false, now))
+        .collect();
+    let example = ready.first().map(|a| {
+        let decision = decide_on_limit(
+            &accounts,
+            &LimitContext {
+                current_provider: a.provider,
+                has_queued_images: false,
+                current_tier: vapor_proto::ModelTier::Standard,
+                earned_reset_tried: true,
+                host_id: host.clone(),
+                now_secs: now,
+                current_account: a.id.clone(),
+                exclude_accounts: vec![],
+            },
+            state.policy(),
+        );
+        let destination = match decision {
+            LimitDecision::SwitchAccount { provider, .. } => Some(provider),
+            _ => None,
+        };
+        json!({"from":a.provider,"to":destination})
+    });
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "host":host,"preferences":preferences,"managed":scoped,
+            "ready":ready.iter().map(|a|a.provider).collect::<Vec<_>>(),
+            "allow_cross_provider":state.policy().allow_cross_provider,
+            "allow_model_fallback":state.policy().allow_model_fallback,
+            "example":example
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    host: String,
+    expected: MissionRoutingPreferences,
+    preferences: MissionRoutingPreferences,
+}
+
+// spec[impl routing.config.conditional-write+2]
+async fn save(
+    State(state): State<DaemonState>,
+    Extension(g): Extension<Arc<Guard>>,
+    peer: Origin,
+    h: HeaderMap,
+    PrivateJson(edit): PrivateJson<Edit>,
+) -> Response {
+    if let Some(r) = crate::http::local_person_refusal(&state, &g, &h, peer.map(|p| p.0.0)) {
+        return r;
+    }
+    if edit.host != state.host_id().0 || state.routing_scoped() {
+        return StatusCode::CONFLICT.into_response();
+    }
+    if edit.expected.validate().is_err() || edit.preferences.validate().is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let home = state.effective_home_dir();
+    match crate::blocking::run(move || {
+        vapor_providers::mission_routing::save_reviewed_preferences(
+            &home,
+            &edit.expected,
+            &edit.preferences,
+        )
+    })
+    .await
+    {
+        Ok(Ok(true)) => Json(json!({"saved":true})).into_response(),
+        Ok(Ok(false)) => StatusCode::CONFLICT.into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 /// The version already recorded at dispatch chooses the model even if a newer version

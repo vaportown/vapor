@@ -9,15 +9,61 @@ use super::{
 };
 use crate::history::{ChapterBinding, chapter_binding_from};
 
+/// The family alias follows an available release. An exact choice never falls
+/// through to another release or to the Mission router's maximum effort.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Choice {
+    pub model: String,
+    pub effort: String,
+}
+impl Default for Choice {
+    fn default() -> Self {
+        Self {
+            model: "sonnet".into(),
+            effort: "low".into(),
+        }
+    }
+}
+impl Choice {
+    pub fn accepts(&self, model: &str) -> bool {
+        (self.model == "sonnet" || self.model == model)
+            && model.len() <= 100
+            && model.strip_prefix("claude-sonnet-").is_some_and(|v| {
+                v.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && v.bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+            })
+    }
+
+    fn valid(&self) -> bool {
+        (self.model == "sonnet" || self.accepts(&self.model))
+            && vapor_proto::chapters::SUMMARY_EFFORTS.contains(&self.effort.as_str())
+    }
+}
+
+pub struct Settings<'a> {
+    pub source: &'a str,
+    pub daily: u64,
+    pub turn: u64,
+    pub choice: Choice,
+    pub expected_revision: Option<u64>,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Policy {
+    pub host_id: String,
+    #[serde(flatten)]
+    pub choice: Choice,
+    pub reserved_microfuel: u64,
+    pub last_generated_at_secs: u64,
+    pub last_issue: String,
     pub enabled: bool,
     pub source: String,
     pub daily_microfuel: u64,
     pub per_turn_microfuel: u64,
     pub used_microfuel: u64,
     pub since: u64,
-    #[serde(skip)]
+    #[serde(rename = "revision")]
     epoch: u64,
 }
 #[derive(Clone, Debug)]
@@ -38,6 +84,13 @@ pub enum Progress {
     Deferred,
     Done,
 }
+pub enum SummaryResult {
+    Published,
+    Model,
+    Capacity,
+    Unavailable,
+}
+
 #[derive(Clone)]
 pub struct Approval {
     pub job: Work,
@@ -53,35 +106,34 @@ fn installed(db: &SqliteConn) -> Result<bool, String> {
         )?
         .is_empty())
 }
-fn used(db: &SqliteConn, host: &str, now: u64) -> Result<u64, String> {
+fn has_options(db: &SqliteConn) -> Result<bool, String> {
+    Ok(!db
+        .query_cached(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='automatic_summary_options'",
+            &[],
+        )?
+        .is_empty())
+}
+
+fn used(db: &SqliteConn, host: &str, now: u64) -> Result<(u64, u64), String> {
     let day = now - now % 86400;
-    Ok(db.query_cached(
-        "SELECT COALESCE(SUM(COALESCE(amount,reserved)),0) FROM mission_digest_calls
+    let totals = db.query_cached(
+        "SELECT COALESCE(SUM(COALESCE(amount,reserved)),0),
+                COALESCE(SUM(CASE WHEN amount IS NULL THEN reserved END),0)
+        FROM mission_digest_calls
         WHERE host=?1 AND mission='automatic-summaries' AND begun>=?2",
         &[host.into(), day.into()],
-    )?[0]
-        .get_u64(0))
+    )?;
+    Ok((totals[0].get_u64(0), totals[0].get_u64(1)))
 }
+
 fn policy(db: &SqliteConn, host: &str, now: u64) -> Result<Policy, String> {
-    if installed(db)?
-        && let Some(r) = db
-            .query_cached(
-                "SELECT epoch,since,source,daily,per_turn FROM automatic_summaries WHERE host=?1",
-                &[host.into()],
-            )?
-            .first()
-    {
-        return Ok(Policy {
-            enabled: r.get_string(2) != "off",
-            source: r.get_string(2),
-            daily_microfuel: r.get_u64(3),
-            per_turn_microfuel: r.get_u64(4),
-            used_microfuel: used(db, host, now)?,
-            since: r.get_u64(1),
-            epoch: r.get_u64(0),
-        });
-    }
-    Ok(Policy {
+    let mut p = Policy {
+        host_id: host.into(),
+        choice: Choice::default(),
+        reserved_microfuel: 0,
+        last_generated_at_secs: 0,
+        last_issue: String::new(),
         enabled: false,
         source: "off".into(),
         daily_microfuel: 0,
@@ -89,7 +141,41 @@ fn policy(db: &SqliteConn, host: &str, now: u64) -> Result<Policy, String> {
         used_microfuel: 0,
         since: 0,
         epoch: 0,
-    })
+    };
+    if !installed(db)? {
+        return Ok(p);
+    }
+    let rows = db.query_cached(
+        "SELECT epoch,since,source,daily,per_turn FROM automatic_summaries WHERE host=?1",
+        &[host.into()],
+    )?;
+    let Some(r) = rows.first() else { return Ok(p) };
+    p.epoch = r.get_u64(0);
+    p.since = r.get_u64(1);
+    p.source = r.get_string(2);
+    p.daily_microfuel = r.get_u64(3);
+    p.per_turn_microfuel = r.get_u64(4);
+    (p.used_microfuel, p.reserved_microfuel) = used(db, host, now)?;
+    // Read legacy rows without changing their eligibility date or writing
+    // during status and permission checks.
+    if has_options(db)?
+        && let Some(o) = db.query_cached(
+            "SELECT scope,model,effort,last_generated,last_issue FROM automatic_summary_options WHERE host=?1 AND epoch=?2",
+            &[host.into(), p.epoch.into()],
+        )?.first()
+    {
+        if p.source == "selected" {
+            p.source = o.get_string(0);
+            p.choice = Choice { model:o.get_string(1), effort:o.get_string(2) };
+        }
+        p.last_generated_at_secs = o.get_u64(3);
+        p.last_issue = o.get_string(4);
+    }
+    if !matches!(p.source.as_str(), "off" | "all" | "claude") || !p.choice.valid() {
+        return Err("Unreadable automatic summary settings".into());
+    }
+    p.enabled = p.source != "off";
+    Ok(p)
 }
 impl Policy {
     pub fn allows_mission_summary(&self, started: u64, claude_only: bool) -> bool {
@@ -115,6 +201,7 @@ impl Approval {
         let p = policy(db, &job.host, now)?;
         Ok(p.enabled
             && p.epoch == job.policy.epoch
+            && p.choice == job.policy.choice
             && p.since < now
             && (p.source == "all" || p.source == self.binding.provider)
             && self.binding.wrapper.is_some()
@@ -137,7 +224,36 @@ impl VaporStore {
         turn: u64,
         now: u64,
     ) -> Result<Policy, String> {
+        self.configure_auto_summary(
+            host,
+            Settings {
+                source,
+                daily,
+                turn,
+                choice: Choice::default(),
+                expected_revision: None,
+            },
+            now,
+        )
+    }
+
+    // spec[impl summary.turn.automatic] spec[impl helper.vendor-setting]
+    pub fn configure_auto_summary(
+        &self,
+        host: &str,
+        settings: Settings<'_>,
+        now: u64,
+    ) -> Result<Policy, String> {
+        let Settings {
+            source,
+            daily,
+            turn,
+            choice,
+            expected_revision,
+        } = settings;
         if host.is_empty()
+            || !choice.valid()
+            || (source == "off" && choice != Choice::default())
             || !matches!(
                 (source, daily, turn),
                 ("off", 0, 0) | ("claude" | "all", 1..=10000, 1..=100)
@@ -153,7 +269,11 @@ impl VaporStore {
             // Retrying a save after a lost response must preserve the original
             // opt-in time, pending sessions and any matching in-flight work.
             let existing = policy(db, host, now)?;
-            if existing.enabled
+            if expected_revision.is_some_and(|epoch| epoch != existing.epoch) {
+                return Err("Automatic summary settings changed".into());
+            }
+            if existing.epoch > 0
+                && existing.choice == choice
                 && existing.source == source
                 && existing.daily_microfuel == daily * 1_000_000
                 && existing.per_turn_microfuel == turn * 1_000_000
@@ -170,14 +290,55 @@ impl VaporStore {
                 &[
                     host.into(),
                     now.into(),
-                    source.into(),
+                    if choice == Choice::default() { source } else { "selected" }.into(),
                     (daily * 1_000_000).into(),
                     (turn * 1_000_000).into(),
                 ],
             )?;
+            db.execute_cached(
+                "INSERT OR REPLACE INTO automatic_summary_options(host,epoch,scope,model,effort)
+                 SELECT host,epoch,?2,?3,?4 FROM automatic_summaries WHERE host=?1",
+                &[host.into(), source.into(), choice.model.into(), choice.effort.into()],
+            )?;
             policy(db, host, now)
         })
     }
+
+    /// One diagnostic for the current policy. Store no conversation identifiers
+    /// or content. A completion after withdrawal cannot describe the new policy.
+    pub fn note_summary(&self, w: &Work, result: SummaryResult, now: u64) -> Result<(), String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let issue = match result {
+            SummaryResult::Published => "",
+            SummaryResult::Model => "model",
+            SummaryResult::Capacity => "capacity",
+            SummaryResult::Unavailable => "unavailable",
+        };
+        inner.conn.with_tx(|db| {
+            if !has_options(db)? {
+                db.exec_batch(include_str!("../automatic_summaries.sql"))?;
+            }
+            // A legacy grant can finish its first call after an upgrade.
+            // Derive its defaults from the database. A worker may only change
+            // diagnostics, never the saved model or source scope.
+            db.execute_cached(
+                "INSERT OR REPLACE INTO automatic_summary_options(host,epoch,scope,model,effort)
+                 SELECT host,epoch,source,'sonnet','low' FROM automatic_summaries
+                 WHERE host=?1 AND epoch=?2 AND source IN ('all','claude')
+                 AND NOT EXISTS (SELECT 1 FROM automatic_summary_options WHERE host=?1 AND epoch=?2)",
+                &[w.host.as_str().into(),w.policy.epoch.into()],
+            )?;
+            db.execute_cached(
+                "UPDATE automatic_summary_options SET last_issue=?3,
+                 last_generated=CASE WHEN ?3='' THEN ?4 ELSE last_generated END
+                 WHERE host=?1 AND epoch=?2 AND (last_issue<>?3 OR ?3='') AND EXISTS
+                 (SELECT 1 FROM automatic_summaries WHERE host=?1 AND epoch=?2)",
+                &[w.host.as_str().into(), w.policy.epoch.into(),issue.into(),now.into()],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn next_summary(&self, host: &str, now: u64) -> Result<Option<Work>, String> {
         self.next_summary_except(host, now, "")
     }
@@ -326,7 +487,7 @@ impl VaporStore {
         approval: &Approval,
         grant: &Request,
         lineage: (u64, u64),
-        model: &str,
+        (model, effort): (&str, &str),
         quote: CapacityQuote,
         at: u64,
     ) -> Result<Reserved, String> {
@@ -335,6 +496,8 @@ impl VaporStore {
         let key = digest::identity(host, grant, lineage.0, lineage.1)?;
         inner.conn.with_tx(|db| {
             if !approval.current(db, inner.clock.device_hex16(), at)?
+                || !approval.job.policy.choice.accepts(model)
+                || approval.job.policy.choice.effort != effort
                 || grant.session_id != approval.session
                 || grant.max_microfuel != approval.job.policy.per_turn_microfuel
                 || grant.vendors != [vapor_proto::ProviderKind::Claude]
@@ -354,7 +517,7 @@ impl VaporStore {
             {
                 return Ok(Reserved::Refused("capacity"));
             }
-            if used(db, host, at)?.saturating_add(grant.max_microfuel)
+            if used(db, host, at)?.0.saturating_add(grant.max_microfuel)
                 > approval.job.policy.daily_microfuel
             {
                 return Ok(Reserved::Refused("budget"));
@@ -446,6 +609,49 @@ fn late_turn_keeps_the_entire_retry_window_after_catchup_and_capacity_waits() {
     assert_eq!(db.auto_summary_status(host, now).unwrap().used_microfuel, 0);
 }
 
+// spec[verify helper.call-cap]
+#[test]
+fn daily_allowance_seeks_to_midnight_and_counts_pending_calls_once() {
+    let fixture = crate::mission_shadow::tests::Fixture::new();
+    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    db.set_auto_summary("fixture", "all", 5, 1, 1).unwrap();
+    {
+        let guard = db.inner.lock().unwrap();
+        let conn = &guard.conn;
+        conn.exec_batch(
+            "INSERT INTO mission_digest_calls(identity,host,mission,effect,model,begun,reserved,amount)
+             VALUES('older','fixture','automatic-summaries','a','model',86399,1000000,NULL),
+                   ('pending','fixture','automatic-summaries','b','model',86400,1000000,NULL),
+                   ('finished','fixture','automatic-summaries','c','model',86401,1000000,42000),
+                   ('remote','other','automatic-summaries','d','model',86401,1000000,60000),
+                   ('manual','fixture','other','e','model',86401,1000000,NULL);"
+        ).unwrap();
+        // The queue wakes on every event. Its day range needs an index whose
+        // leading fields are the host and call time, even with no prior calls.
+        let fields = conn
+            .query_cached("PRAGMA index_info(automatic_summary_allowance)", &[])
+            .unwrap();
+        assert_eq!(
+            fields
+                .iter()
+                .take(2)
+                .map(|row| row.get_string(2))
+                .collect::<Vec<_>>(),
+            ["host", "begun"]
+        );
+    }
+    let today = db.auto_summary_status("fixture", 86402).unwrap();
+    assert_eq!(
+        (today.used_microfuel, today.reserved_microfuel),
+        (1042000, 1000000)
+    );
+    let tomorrow = db.auto_summary_status("fixture", 172800).unwrap();
+    assert_eq!(
+        (tomorrow.used_microfuel, tomorrow.reserved_microfuel),
+        (0, 0)
+    );
+}
+
 // spec[verify summary.turn.automatic]
 #[test]
 fn a_busy_session_keeps_new_events_and_deferred_work_rechecks_the_shared_allowance() {
@@ -501,6 +707,9 @@ fn a_busy_session_keeps_new_events_and_deferred_work_rechecks_the_shared_allowan
                ('b','fixture','automatic-summaries','b','model',13,1000000,NULL);",
     ).unwrap();
     assert!(db.next_summary(host, 14).unwrap().is_none());
+    let status = serde_json::to_value(db.auto_summary_status(host, 14).unwrap()).unwrap();
+    assert_eq!(status["used_microfuel"], 1_450_000);
+    assert_eq!(status["reserved_microfuel"], 1_000_000);
     db.inner
         .lock()
         .unwrap()
@@ -557,4 +766,125 @@ fn replaying_enabled_settings_preserves_consent_and_pending_work_until_a_real_ch
         assert!(db.next_summary(host, now).unwrap().is_none());
         previous = next;
     }
+}
+
+// spec[verify summary.turn.automatic]
+#[test]
+fn a_decline_survives_a_lost_response_and_is_distinct_from_not_asked() {
+    let fixture = crate::mission_shadow::tests::Fixture::new();
+    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    assert_eq!(db.auto_summary_status("fixture", 9).unwrap().epoch, 0);
+    let decline = db.set_auto_summary("fixture", "off", 0, 0, 10).unwrap();
+    let retry = db.set_auto_summary("fixture", "off", 0, 0, 11).unwrap();
+    assert_eq!((decline.epoch, decline.since), (1, 10));
+    assert_eq!((retry.epoch, retry.since), (1, 10));
+}
+
+// spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
+#[test]
+fn model_selection_is_fenced_across_restarts_and_a_change_in_the_same_second() {
+    let fixture = crate::mission_shadow::tests::Fixture::new();
+    let host = "fixture";
+    let db = VaporStore::open(&fixture.path(), host).unwrap();
+    let selected = |epoch, model: &str, effort: &str| Settings {
+        source: "all",
+        daily: 20,
+        turn: 2,
+        expected_revision: Some(epoch),
+        choice: Choice {
+            model: model.into(),
+            effort: effort.into(),
+        },
+    };
+    let model = "claude-sonnet-4-6";
+    assert!(
+        db.configure_auto_summary(host, selected(0, "claude-opus-4-6", "low"), 9)
+            .is_err()
+    );
+    assert!(
+        db.configure_auto_summary(host, selected(0, model, "auto"), 9)
+            .is_err()
+    );
+    let grant = db
+        .configure_auto_summary(host, selected(0, model, "medium"), 10)
+        .unwrap();
+    assert!(grant.choice.accepts(model));
+    assert!(!grant.choice.accepts("claude-sonnet-4-7"));
+    assert_eq!(grant.epoch, 1);
+    let stored = db
+        .inner
+        .lock()
+        .unwrap()
+        .conn
+        .query_cached(
+            "SELECT source FROM automatic_summaries WHERE host='fixture'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        stored[0].get_string(0),
+        "selected",
+        "older clients must fail closed"
+    );
+    drop(db);
+    let db = VaporStore::open(&fixture.path(), host).unwrap();
+    let after = db
+        .configure_auto_summary(host, selected(1, model, "medium"), 11)
+        .unwrap();
+    assert_eq!(after.since, 10);
+    assert_eq!(after.epoch, grant.epoch);
+    assert_eq!(after.choice, grant.choice);
+    let job = Work {
+        host: host.into(),
+        record: "example".into(),
+        policy: after,
+        attempts: 0,
+        seq: 1,
+    };
+    db.note_summary(&job, SummaryResult::Published, 12).unwrap();
+    db.note_summary(&job, SummaryResult::Model, 13).unwrap();
+    let latest = db.auto_summary_status(host, 14).unwrap();
+    assert_eq!(latest.last_generated_at_secs, 12);
+    assert_eq!(latest.last_issue, "model");
+    db.set_auto_summary(host, "off", 0, 0, 15).unwrap();
+    db.configure_auto_summary(host, selected(2, model, "low"), 15)
+        .unwrap();
+    assert!(
+        db.configure_auto_summary(host, selected(1, model, "medium"), 15)
+            .is_err()
+    );
+    db.note_summary(&job, SummaryResult::Published, 16).unwrap();
+    let latest = db.auto_summary_status(host, 16).unwrap();
+    assert_eq!(latest.choice.effort, "low");
+    assert_eq!(latest.last_generated_at_secs, 0);
+    assert_eq!(latest.epoch, 3);
+    assert_eq!(latest.since, 15);
+}
+
+#[test]
+fn upgrading_a_legacy_grant_does_not_reset_its_eligibility() {
+    let fixture = crate::mission_shadow::tests::Fixture::new();
+    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    db.set_auto_summary("fixture", "claude", 20, 2, 5).unwrap();
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .exec_batch("DROP TABLE automatic_summary_options;")
+        .unwrap();
+    let old = db.auto_summary_status("fixture", 8).unwrap();
+    assert_eq!(old.choice, Choice::default());
+    assert_eq!(old.since, 5);
+    let job = Work {
+        host: "fixture".into(),
+        record: "old".into(),
+        policy: old,
+        attempts: 0,
+        seq: 1,
+    };
+    db.note_summary(&job, SummaryResult::Published, 10).unwrap();
+    let updated = db.auto_summary_status("fixture", 11).unwrap();
+    assert_eq!(updated.last_generated_at_secs, 10);
+    assert_eq!(updated.since, 5);
+    assert_eq!(updated.source, "claude");
 }

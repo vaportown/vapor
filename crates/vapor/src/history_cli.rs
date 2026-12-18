@@ -163,8 +163,94 @@ pub(crate) async fn read(
         .ok_or_else(|| "The reply does not match this turn.".into())
 }
 
+// spec[impl helper.vendor-setting] spec[impl summary.turn.automatic]
+fn summary_change(args: &[&str]) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let (action, flags) = args.split_first()?;
+    let mut fields = json!({"action":action});
+    let mut options = flags.chunks_exact(2);
+    for pair in options.by_ref() {
+        let [key, value] = pair else { return None };
+        let (field, parsed) = match (*action, *key) {
+            ("on" | "off", "--if-host") if !value.is_empty() && value.len() <= 256 => {
+                ("host_id", json!(value))
+            }
+            ("on" | "off", "--if-revision") => ("revision", json!(value.parse::<u64>().ok()?)),
+            ("on", "--source") if matches!(*value, "claude" | "all") => ("source", json!(value)),
+            ("on", "--daily-fuel") => ("daily_fuel", json!(value.parse::<u64>().ok()?)),
+            ("on", "--turn-fuel") => ("turn_fuel", json!(value.parse::<u64>().ok()?)),
+            ("on", "--model")
+                if *value == "sonnet"
+                    || matches!(
+                        vapor_core::mission_routing::ModelFamily::release(value),
+                        Some((vapor_core::mission_routing::ModelFamily::Sonnet, _))
+                    ) =>
+            {
+                ("model", json!(value))
+            }
+            ("on", "--effort") if vapor_proto::chapters::SUMMARY_EFFORTS.contains(value) => {
+                ("effort", json!(value))
+            }
+            _ => return None,
+        };
+        if fields.get(field).is_some() {
+            return None;
+        }
+        fields[field] = parsed;
+    }
+    if !options.remainder().is_empty()
+        || fields["host_id"].is_null() != fields["revision"].is_null()
+    {
+        return None;
+    }
+    if *action == "on" {
+        let daily = fields["daily_fuel"].as_u64()?;
+        let turn = fields["turn_fuel"].as_u64()?;
+        if fields["source"].is_null()
+            || !(1..=10000).contains(&daily)
+            || !(1..=100.min(daily)).contains(&turn)
+        {
+            return None;
+        }
+    } else if *action != "off" {
+        return None;
+    }
+    Some(fields)
+}
+
+pub(crate) async fn automatic(
+    client: &VaporClient,
+    home: &std::path::Path,
+    options: &[&str],
+) -> Result<serde_json::Value, String> {
+    const PATH: &str = "/v1/history/auto-summaries";
+    let person = || crate::trigger_cli::write_token(true, None, None, Some(home));
+    let (path, body) = match options {
+        ["status"] => (PATH, None),
+        ["models"] => ("/v1/history/auto-summaries/models", None),
+        _ => {
+            let settings = summary_change(options)
+                .ok_or("Check the summary model, sources, and fuel limits.")?;
+            (
+                PATH,
+                Some(serde_json::to_vec(&settings).map_err(|e| e.to_string())?),
+            )
+        }
+    };
+    client
+        .actor_request(
+            if body.is_some() { "POST" } else { "GET" },
+            path,
+            body.as_deref(),
+            None,
+            None,
+            person,
+        )
+        .await
+}
+
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor history auto-summaries (status|off|on --source claude|all --daily-fuel N --turn-fuel N) | (prompts|chapters|session-summaries|turn|attachment) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
+    let usage = "usage: vapor history auto-summaries (status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL]) | (prompts|chapters|session-summaries|turn|attachment) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     if args.as_slice() == ["chapters", "--help"] {
         println!(
@@ -183,51 +269,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
     let person = || crate::trigger_cli::write_token(true, None, None, Some(&home));
     let answer = match args.as_slice() {
-        ["auto-summaries", "status"] => {
-            client
-                .actor_request(
-                    "GET",
-                    "/v1/history/auto-summaries",
-                    None,
-                    None,
-                    None,
-                    person,
-                )
-                .await?
-        }
-        ["auto-summaries", options @ ..] => {
-            let settings = match options {
-                ["off"] => serde_json::json!({"action":"off"}),
-                [
-                    "on",
-                    "--source",
-                    source @ ("claude" | "all"),
-                    "--daily-fuel",
-                    daily,
-                    "--turn-fuel",
-                    turn,
-                ] => {
-                    let daily = daily.parse::<u64>().map_err(|_| usage)?;
-                    let turn = turn.parse::<u64>().map_err(|_| usage)?;
-                    if !(1..=10000).contains(&daily) || !(1..=100.min(daily)).contains(&turn) {
-                        return Err(usage.into());
-                    }
-                    serde_json::json!({"action":"on","source":source,"daily_fuel":daily,"turn_fuel":turn})
-                }
-                _ => return Err(usage.into()),
-            };
-            let body = serde_json::to_vec(&settings).map_err(|_| usage)?;
-            client
-                .actor_request(
-                    "POST",
-                    "/v1/history/auto-summaries",
-                    Some(&body),
-                    None,
-                    None,
-                    person,
-                )
-                .await?
-        }
+        ["auto-summaries", options @ ..] => automatic(&client, &home, options).await?,
         ["session-summaries", "--query-stdin"] => {
             let query: vapor_proto::chapters::SessionSummaryQuery =
                 serde_json::from_slice(&input(32768)?)
@@ -290,6 +332,66 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // spec[verify summary.turn.automatic]
+    #[test]
+    fn summary_choices_preserve_limits_and_the_host_revision_pair() {
+        let on = [
+            "on",
+            "--source",
+            "all",
+            "--daily-fuel",
+            "20",
+            "--turn-fuel",
+            "2",
+        ];
+        assert_eq!(
+            summary_change(&on).unwrap(),
+            serde_json::json!({
+                "action":"on","source":"all","daily_fuel":20,"turn_fuel":2
+            })
+        );
+        let add = |args: &[&str]| summary_change(&[on.as_slice(), args].concat());
+        let chosen = add(&[
+            "--effort",
+            "medium",
+            "--model",
+            "claude-sonnet-4-6",
+            "--if-host",
+            "test",
+            "--if-revision",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(chosen["model"], "claude-sonnet-4-6");
+        assert_eq!(chosen["effort"], "medium");
+        assert_eq!(chosen["revision"], 0);
+        for invalid in [
+            ["--if-host", "test"],
+            ["--if-revision", "2"],
+            ["--effort", "auto"],
+            ["--source", "claude"],
+            ["--model", "claude-opus-4-6"],
+            ["--model", "sonnet-beta"],
+        ] {
+            assert!(add(&invalid).is_none());
+        }
+        assert!(add(&["--model"]).is_none());
+        assert!(summary_change(&["off", "--source", "all"]).is_none());
+        assert!(summary_change(&["off", "--if-host", "test", "--if-revision", "2"]).is_some());
+        assert!(
+            summary_change(&[
+                "on",
+                "--source",
+                "claude",
+                "--daily-fuel",
+                "2",
+                "--turn-fuel",
+                "3"
+            ])
+            .is_none()
+        );
+    }
+
     #[test]
     fn packaged_import_only_accepts_its_documented_bounded_source_options() {
         assert!(

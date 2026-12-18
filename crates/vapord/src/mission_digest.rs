@@ -28,7 +28,7 @@ use vapor_store::{
     VaporStore,
     mission_effects::{
         MissionEffect,
-        automatic::Approval,
+        automatic::{Approval, Choice, SummaryResult},
         digest::{self, CapacityQuote, Measured, Published, Request, Reserved},
     },
 };
@@ -307,7 +307,7 @@ async fn qualified(
     db: &VaporStore,
     grant: &Request,
     session_id: SessionId,
-    automatic: bool,
+    automatic: Option<&Choice>,
 ) -> Result<(ModelRoute, AccountRecord, Lease, CapacityQuote), &'static str> {
     if !grant.vendors.contains(&ProviderKind::Claude) {
         return Err("unqualified");
@@ -327,14 +327,16 @@ pub(crate) async fn qualified_helper(
     state: &DaemonState,
     db: &VaporStore,
     session_id: SessionId,
-    automatic: bool,
+    automatic: Option<&Choice>,
     family: ModelFamily,
     max_microfuel: u64,
 ) -> Result<(ModelRoute, AccountRecord, Lease, CapacityQuote), &'static str> {
     let accounts = state.accounts().await;
     // The last usable login can disappear while Trail is reading the turn.
     // Classify the same pool snapshot that supplies the route candidates.
-    if automatic && waiting_for_claude(&accounts, state.host_id(), DaemonState::now_secs()) {
+    if automatic.is_some()
+        && waiting_for_claude(&accounts, state.host_id(), DaemonState::now_secs())
+    {
         return Err("capacity");
     }
     let candidates: Vec<_> = accounts
@@ -342,8 +344,24 @@ pub(crate) async fn qualified_helper(
         .filter(|a| a.provider == ProviderKind::Claude)
         .cloned()
         .collect();
+    let waiting = if automatic.is_some()
+        && candidates.iter().any(|a| {
+            a.readiness == AccountReadiness::Ready
+                && crate::trail::local_enrollment(a, state.host_id())
+        }) {
+        "model"
+    } else {
+        "unqualified"
+    };
     let home = state.effective_home_dir();
     let routes = crate::blocking::run(move || {
+        if family == ModelFamily::Sonnet {
+            return mission_routing::summary_routes(
+                &home,
+                &candidates,
+                mission_routing::SummaryCheck::Confirm,
+            );
+        }
         let prefs = MissionRoutingPreferences::fixed_order(vec![family]);
         mission_routing::resolve_for_admission(
             &home,
@@ -356,11 +374,20 @@ pub(crate) async fn qualified_helper(
     .await
     .ok()
     .and_then(Result::ok)
-    .ok_or("unqualified")?;
-    if routes.is_empty() {
-        return Err("unqualified");
-    }
-    for route in routes {
+    .ok_or(waiting)?;
+    let default = Choice::default();
+    let choice = automatic.unwrap_or(&default);
+    let mut eligible = false;
+    for mut route in routes {
+        // spec[impl helper.no-step-up]
+        if family == ModelFamily::Sonnet {
+            if !choice.accepts(&route.model) || !route.summary_efforts().any(|e| e == choice.effort)
+            {
+                continue;
+            }
+            route.effort.clone_from(&choice.effort);
+        }
+        eligible = true;
         let Some(account) = accounts
             .iter()
             .find(|a| a.id == route.account_id && route.matches_account(a))
@@ -406,7 +433,7 @@ pub(crate) async fn qualified_helper(
         }
         let _ = state.release_lease(lease.token).await;
     }
-    Err("capacity")
+    Err(if eligible { "capacity" } else { waiting })
 }
 
 // spec[impl helper.headroom]
@@ -630,7 +657,10 @@ impl Job<'_> {
             self.db,
             &self.grant,
             SessionId(session_id),
-            automatic,
+            match &self.authority {
+                Authority::Automatic(a) => Some(&a.job.policy.choice),
+                Authority::Manual(_) => None,
+            },
         )
         .await?;
         let input = Input {
@@ -952,6 +982,7 @@ impl Job<'_> {
         let authority = self.authority.clone();
         let grant = self.grant.clone();
         let m = route.model.clone();
+        let effort = route.effort.clone();
         if let Authority::Automatic(a) = &authority
             && !automatic::current(self.state, a).await
         {
@@ -964,7 +995,7 @@ impl Job<'_> {
                     db.reserve_digest(&effect, generation, previous, &m, quote, at)
                 }
                 Authority::Automatic(a) => {
-                    db.reserve_summary(&a, &grant, (generation, previous), &m, quote, at)
+                    db.reserve_summary(&a, &grant, (generation, previous), (&m, &effort), quote, at)
                 }
             }
         })
@@ -1062,7 +1093,26 @@ pub(crate) async fn generate(
         automatic::Outcome::Local(label) => return job.terminal(metadata, label).await,
         automatic::Outcome::Completed => (),
     }
-    match job.produce(&mut None).await {
+    let mut receipt = None;
+    let result = job.produce(&mut receipt).await;
+    let observation = match result {
+        Ok(()) if receipt.is_some() => Some(SummaryResult::Published),
+        Err("model") => Some(SummaryResult::Model),
+        Err("capacity") => Some(SummaryResult::Capacity),
+        Err("usage" | "unqualified") => Some(SummaryResult::Unavailable),
+        _ => None,
+    };
+    if let Some(report) = observation
+        && let Authority::Automatic(current) = &job.authority
+    {
+        let work = current.job.clone();
+        let store = db.clone();
+        let _ = crate::blocking::run(move || {
+            store.note_summary(&work, report, DaemonState::now_secs())
+        })
+        .await;
+    }
+    match result {
         Err(reason @ ("unqualified" | "usage" | "duplicate" | "budget")) => {
             job.recover().await.map_err(|_| reason)
         }
@@ -1220,7 +1270,16 @@ async fn admission_rechecks_login_after_reading_the_turn() {
         "max_microfuel": 1_000_000,
     }))
     .unwrap();
-    let admit = |automatic| qualified(&state, &db, &grant, SessionId("fixture".into()), automatic);
+    let choice = Choice::default();
+    let admit = |automatic: bool| {
+        qualified(
+            &state,
+            &db,
+            &grant,
+            SessionId("fixture".into()),
+            automatic.then_some(&choice),
+        )
+    };
     let until = Some(DaemonState::now_secs() + 3600);
     for (after_read, expected) in [
         (AccountReadiness::SignedOut, "capacity"),

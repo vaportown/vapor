@@ -40,6 +40,37 @@ def installed_import(extracted, root, env, parent_namespace, prompt):
         assert imported("--apply")["changed"] == 0
         saved = json.loads(current().stdout)["items"]
         assert len(saved) == 1 and prompt in saved[0]["excerpt"] and "Synthetic reply" not in json.dumps(saved)
+
+        # spec[verify summary.turn.automatic] spec[verify routing.config.conditional-write+2]
+        # These commands only use the default endpoint inside this private network.
+        def settings(*args, body=None, reject=False):
+            result = subprocess.run([extracted / "vapor", *args], cwd=root, env=env, capture_output=True,
+                                    input=json.dumps(body) if body else "", text=True, timeout=12)
+            if reject:
+                assert result.returncode and not result.stdout
+                return
+            result.check_returncode()
+            return json.loads(result.stdout)
+        summaries = ("history", "auto-summaries")
+        status = settings(*summaries, "status")
+        assert not status["enabled"] and status["revision"] == 0
+        host = status["host_id"]
+        assert settings(*summaries, "models") == {"host_id":host, "availability":"sign_in", "models":[]}
+        review = settings("routing", "review")
+        assert review["host"] == host and not review["managed"] and prompt not in json.dumps(review)
+        prefs = review["preferences"]
+        updated = prefs | {"routine":list(reversed(prefs["routine"]))}
+        edit = {"host":host, "expected":prefs, "preferences":updated}
+        assert settings("routing", "set", "--if-unchanged-stdin", body=edit) == {"saved":True}
+        settings("routing", "set", "--if-unchanged-stdin", body=edit, reject=True)
+        assert settings("routing", "review")["preferences"] == updated
+        assert settings(*summaries, "status") == status
+        guard = ("--if-host", host, "--if-revision", "0")
+        settings(*summaries, "on", *guard, "--source", "all", "--daily-fuel", "2", "--turn-fuel", "1",
+                 "--model", "sonnet", "--effort", "low", reject=True)
+        declined = settings(*summaries, "off", *guard)
+        assert not declined["enabled"] and declined["revision"] == 1
+        assert settings(*summaries, "status") == declined
     finally:
         proc.terminate()
         try:

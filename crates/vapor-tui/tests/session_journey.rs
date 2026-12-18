@@ -57,7 +57,7 @@ use vapor_tui::{GraphicsMode, TuiAction, TuiState, ui};
 fn first_run_needs_consent_for_service_and_import_and_can_recover() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use vapor_proto::ProviderKind;
-    use vapor_tui::onboarding::{Action, Panel, Step};
+    use vapor_tui::onboarding::{Action, Panel, Step, SummarySetup};
 
     let mut panel = Panel::new(Step::Install);
     let first = support::surface(100, "first-run-service.svg", |f| panel.draw(f));
@@ -123,7 +123,7 @@ fn first_run_needs_consent_for_service_and_import_and_can_recover() {
         "Codex",
         "2 harnesses",
         "vapor codex",
-        "Enter Open",
+        "Enter Summaries",
         "d Details",
     ] {
         assert!(routing.contains(phrase), "{routing}");
@@ -145,6 +145,58 @@ fn first_run_needs_consent_for_service_and_import_and_can_recover() {
     );
     assert_eq!(panel.key(KeyCode::Char('f')), None);
     assert_eq!(panel.key(KeyCode::Char('r')), Some(Action::Retry));
+
+    // spec[verify summary.turn.automatic] spec[verify helper.vendor-setting]
+    panel.update(Step::Routing {
+        ready: vec![ProviderKind::Claude, ProviderKind::Codex],
+        unavailable: 0,
+        preferences: Some(Default::default()),
+    });
+    assert_eq!(panel.key(KeyCode::Enter), Some(Action::SummaryStatus));
+    panel.update(Step::Summaries(SummarySetup::new(
+        "studio".into(),
+        vec![
+            ("sonnet".into(), vec!["low".into(), "medium".into()]),
+            (
+                "claude-sonnet-4-6".into(),
+                vec!["low".into(), "high".into()],
+            ),
+        ],
+    )));
+    let options = support::surface(100, "first-run-summaries.svg", |f| panel.draw(f));
+    for hint in [
+        "Recommended",
+        "Claude Code only",
+        "s Review summaries",
+        "o Original replies",
+        "m Model",
+        "e Effort",
+    ] {
+        assert!(options.contains(hint), "{options}");
+    }
+    for key in ['a', 'm', 'e', 's'] {
+        assert_eq!(panel.key(KeyCode::Char(key)), None);
+    }
+    let review = support::surface(80, "first-run-consent.svg", |f| panel.draw(f));
+    for phrase in [
+        "Codex",
+        "Antigravity",
+        "claude-sonnet-4-6",
+        "high reasoning effort",
+        "2 fuel per turn",
+        "y Send to Claude Sonnet",
+    ] {
+        assert!(review.contains(phrase), "{review}");
+    }
+    assert_eq!(panel.key(KeyCode::Esc), None);
+    let originals = support::surface(30, "first-run-originals.svg", |f| panel.draw(f));
+    assert!(originals.contains("o Original replies"), "{originals}");
+    assert_eq!(panel.key(KeyCode::Char('y')), None);
+    assert_eq!(
+        panel.key(KeyCode::Char('o')),
+        Some(Action::Originals("studio".into()))
+    );
+    assert_eq!(panel.key(KeyCode::Char('o')), None);
 }
 
 fn task(id: &str, title: &str, state: &str) -> TaskRecord {

@@ -474,7 +474,8 @@ mod tests {
             RoutingPolicy::default(),
             Some(dir.path().join("pool.json")),
             None,
-        );
+        )
+        .with_home_dir(dir.path().to_owned());
         state.set_local_token("owner-fixture".into());
         let session = "claude:000000000000000000000001";
         let body = json!({"session_id":session,"project":"fixture","changes":[
@@ -497,6 +498,50 @@ mod tests {
             app.clone().oneshot(req)
         };
         let target = history::path(&state.database_path().unwrap());
+        // spec[verify helper.vendor-setting]
+        for (caller, expected) in [
+            (&*token, StatusCode::FORBIDDEN),
+            ("owner-fixture", StatusCode::OK),
+        ] {
+            for path in ["/v1/history/auto-summaries/models", "/v1/routing/review"] {
+                let req = Request::builder()
+                    .uri(path)
+                    .header("authorization", format!("Bearer {caller}"))
+                    .body(Body::empty())
+                    .unwrap();
+                assert_eq!(
+                    app.clone().oneshot(req).await.unwrap().status(),
+                    expected,
+                    "{path}"
+                );
+            }
+        }
+        // spec[verify routing.config.conditional-write+2]
+        let defaults = vapor_core::mission_routing::MissionRoutingPreferences::default();
+        let mut chosen = defaults.clone();
+        chosen.routine.reverse();
+        let change = json!({"host":state.host_id(),"expected":defaults,"preferences":chosen});
+        let route = "/v1/routing/review";
+        assert_eq!(
+            send(route, &token, change.clone()).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(route, "owner-fixture", change.clone())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(route, "owner-fixture", change).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            vapor_providers::mission_routing::load_preferences(&state.effective_home_dir())
+                .unwrap(),
+            chosen
+        );
         let change = json!({"action":"on","source":"claude","daily_fuel":20,"turn_fuel":2});
         assert_eq!(
             send("/v1/history/auto-summaries", &token, change.clone())
@@ -643,6 +688,8 @@ mod tests {
             assert_eq!(meta.has_feature("history-reply-excerpt-v1"), expected);
             assert_eq!(meta.has_feature("history-turn-original-v1"), expected);
             assert_eq!(meta.has_feature("history-auto-summaries-v1"), expected);
+            assert_eq!(meta.has_feature("history-auto-summaries-v2"), expected);
+            assert_eq!(meta.has_feature("routing-review-v1"), expected);
             assert_eq!(meta.has_feature(vapor_proto::rex_grid::FEATURE), expected);
             assert_eq!(meta.has_feature("notes-v1"), expected);
             assert_eq!(meta.has_feature("notes-library-v1"), expected);
