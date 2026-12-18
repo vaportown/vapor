@@ -212,8 +212,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "On tree d645db13244c, test-mission-lifecycle.py ran digest and automatic against a staged host with Trail 0.6.12. The Sonnet fixture produced two chapters. Pre-consent turns stayed out. Repeated settings, delayed sign-in, duplicate delivery, interruption and oversized input recovered without a second call. Withdrawal suppressed publication and settled the outstanding usage.",
-    "fingerprint": "68385cab16bca624551505c79bfb001a6cf3b9860dc52a498bc5ec23c9eaa74f"
+    "evidence": "On tree e3e20680, ran test-mission-lifecycle.py for digest and automatic against an isolated 0.7.64 build and Trail 0.6.12. The synthetic Sonnet fixture excluded pre-consent turns, kept observation separate, deduplicated events and settings, recovered interrupted and oversized turns, and settled usage after withdrawal. Both binding checks omitted timeline fields.",
+    "fingerprint": "73d513a3222bdd49baf48993ce99ce9875584c12298ce5a3aeab6528ba3533e4"
   },
   "history.import": {
     "assessment": "supported",
@@ -223,9 +223,15 @@
   },
   "history.original": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "With Trail 0.6.12, the chapter reader replay checked the six selection fields, person-only access, ordered turns, media and revision checks, scope changes, withdrawal and stale completions. No real session content was used.",
-    "fingerprint": "ca17bdfdba8987fb08fc4d9ee9beb58eb9e560f343cc1b0cb3ed74f926392ced"
+    "date": "2026-12-18",
+    "evidence": "Tree e3e20680 passed test-chapter-reader.py with Trail 0.6.12 and two synthetic providers. The wrapper received a refusal. The local reader matched the original, scrubbed reply and three attachment types, rejected changed revisions, and rejected an earlier conversation's original after a switch. Forgetting the active source withdrew the reply and attachments.",
+    "fingerprint": "eb1933f7ef37babb216415ba8d9fdd7bf89e3a3b162602e132690dfd2c3d9490"
+  },
+  "history.timeline": {
+    "assessment": "supported",
+    "date": "2026-12-18",
+    "evidence": "On tree e3e20680, the packaged chapter replay switched Claude to Codex and back, rejected another wrapper and stale Trail IDs, and removed a forgotten conversation. A separate PTY reached a simulated Claude limit and switched harnesses under the same wrapper. The earlier expansion returned turn one from the first native ID. The headless find-session replay showed the earlier provider at 32 columns and closed on withdrawal. A retry test delayed the first earlier read, verified the same source and chapter on retry and rejected the late reply.",
+    "fingerprint": "6710f730fbbede6b4fb027621ef0291e2d86689d1790c3428df6a245f0c0de34"
   },
   "install.directory": {
     "assessment": "supported",

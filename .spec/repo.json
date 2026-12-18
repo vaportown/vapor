@@ -57,6 +57,7 @@
       {"kind": "journey", "file": "vlint.journeys.json", "key": "keep-terminal-mission"}
     ],
     "session.timeline.composer": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
+    "session.timeline.one-across-harnesses": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "session.timeline.live-history": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "ui.focus.prompt": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"},

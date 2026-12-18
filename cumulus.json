@@ -504,6 +504,31 @@
       ],
       "review": "Check panel tests for restart, stale revision, session isolation and duplicate delivery. Verify the local client sends its session identity and changes cannot supply URLs as content targets."
     },
+    "history.timeline": {
+      "dependsOn": ["trail.bundle"],
+      "maxAgeDays": 120,
+      "statement": "A local reader can request verified prior chapters for a switched wrapper. Each conversation keeps its own turn numbers. Original replies remain bound to the active source.",
+      "sources": [
+        {"path": "crates/vapor-proto/src/chapters.rs", "range": {"start": "pub fn visit_scope(task: &crate::TaskRecord) -> impl Serialize + '_ {", "end": "pub const MAX_EARLIER_BYTES: usize = 256 * 1024;"}},
+        {"path": "crates/vapor-proto/src/chapters.rs", "range": {"start": "pub struct ChapterQuery {", "end": "mod compact_tests {"}},
+        {"path": "crates/vapor-proto/fixtures/session-timeline-v1.json"},
+        {"path": "crates/vapor-store/src/chapter_segments.rs"},
+        {"path": "crates/vapord/src/chapter_timeline.rs"},
+        {"path": "crates/vapord/src/chapter_history.rs", "contains": "timeline::read(&state, &query, &selected, dir).await"},
+        {"path": "crates/vapord/src/prompt_history.rs", "range": {"start": "pub(crate) async fn registration(", "end": "fn refusal("}},
+        {"path": "crates/vapord/src/http.rs", "line": "crate::prompt_history::registration(&state, &task, peer).await;"},
+        {"path": "crates/vapord/src/http.rs", "line": "crate::prompt_history::registration(&state, task, peer).await;"},
+        {"path": "crates/vapord/src/events_v2.rs", "line": "vapor_proto::chapters::TIMELINE_FEATURE,"},
+        {"path": "crates/vapor/src/summary_panel.rs", "contains": "if !meta.has_feature(chapters::TIMELINE_FEATURE)"},
+        {"path": "crates/vapor-tui/src/app/chapters/timeline.rs"},
+        {"path": "crates/vapor-tui/src/app/chapters.rs", "contains": "if prior.is_none()"},
+        {"path": "crates/vapor-tui/src/app/chapters.rs", "contains": "Key::Left if open.index > 0 => open.index -= 1,"}
+      ],
+      "targets": [
+        {"path": "docs/prompt-history.md", "quote": "| `history-session-timeline-v1`", "context": "line"}
+      ],
+      "review": "Use two synthetic providers and separate wrapper and reader processes. Switch twice, reject a changed binding, remove the earlier source and replay the narrow and wide terminal reader."
+    },
     "history.original": {
       "dependsOn": ["trail.bundle"],
       "maxAgeDays": 120,
