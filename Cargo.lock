@@ -4883,6 +4883,7 @@ dependencies = [
  "vapor-tls",
  "vapor-triggers",
  "vapor-update",
+ "vapor-vt",
  "webpki-roots 0.26.11",
 ]
 

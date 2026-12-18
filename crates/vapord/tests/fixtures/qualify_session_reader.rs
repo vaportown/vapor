@@ -3,6 +3,8 @@
 
 //! The compiled CLI and the production TCP router, using only a disposable home and task.
 
+mod mixed_reply;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -14,7 +16,7 @@ use vapord::state::DaemonState;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     let cli_path = args
         .next()
         .map(PathBuf::from)
@@ -29,6 +31,7 @@ async fn main() {
     let helper =
         cli_path.with_file_name(format!("vapor-plugin-host{}", std::env::consts::EXE_SUFFIX));
     assert!(helper.is_file(), "the packaged network helper is required");
+    let mixed = args.next_if(|arg| arg == "--mixed-reply").is_some();
     if let Some(home) = args.next() {
         assert!(args.next().is_none());
         assert_eq!(Some(home.clone()), std::env::var_os("HOME"));
@@ -36,7 +39,16 @@ async fn main() {
             Path::new(&home).canonicalize().unwrap(),
             std::env::current_dir().unwrap().canonicalize().unwrap()
         );
+        if mixed {
+            assert_eq!(
+                std::fs::read_to_string(".isolated-terminal-test").unwrap(),
+                "mixed"
+            );
+        }
         exercise(&cli_path).await;
+        if mixed {
+            mixed_reply::exercise(&cli_path).await;
+        }
     } else {
         // Isolate daemon discovery as well as the CLI's local fallback and telemetry.
         let home = tempfile::tempdir().unwrap();
@@ -62,8 +74,12 @@ async fn main() {
             .kill_on_drop(true)
             .current_dir(home.path())
             .env("VAPOR_TELEMETRY_DISABLED", "1")
-            .arg(cli_path)
-            .arg(home.path());
+            .arg(cli_path);
+        if mixed {
+            std::fs::write(home.path().join(".isolated-terminal-test"), "mixed").unwrap();
+            child.arg("--mixed-reply");
+        }
+        child.arg(home.path());
         let status = tokio::time::timeout(Duration::from_secs(120), child.status())
             .await
             .expect("terminal qualification timed out")
@@ -178,7 +194,7 @@ async fn exercise(cli_path: &Path) {
         }
     }
     let binary = cli_path.to_path_buf();
-    tokio::task::spawn_blocking(move || exercise_terminal(&binary, &url))
+    tokio::task::spawn_blocking(move || exercise_terminal(&binary, &url, false))
         .await
         .unwrap();
     stop.send(()).unwrap();
@@ -197,7 +213,7 @@ async fn exercise(cli_path: &Path) {
 // Native PTYs catch platform input and raw-mode failures that rendering
 // to an in-memory buffer cannot detect. The parent clears the environment
 // and points profile folders at a temporary directory.
-fn exercise_terminal(binary: &Path, url: &str) {
+fn exercise_terminal(binary: &Path, url: &str, mixed: bool) {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
     use std::io::{Read, Write};
     use std::sync::mpsc;
@@ -219,7 +235,9 @@ fn exercise_terminal(binary: &Path, url: &str) {
     }
     command.env("TERM", "xterm-256color");
     command.env("VAPOR_DAEMON_URL", url);
-    command.env("VAPOR_AUTH_TOKEN", "fixture-reader-bearer");
+    if !mixed {
+        command.env("VAPOR_AUTH_TOKEN", "fixture-reader-bearer");
+    }
     let mut input = pair.master.take_writer().unwrap();
     let mut output = pair.master.try_clone_reader().unwrap();
     let (send, receive) = mpsc::sync_channel(16);
@@ -270,36 +288,41 @@ fn exercise_terminal(binary: &Path, url: &str) {
         false
     };
     let result = (|| -> Result<(), &'static str> {
-        // The terminal opens on Sessions. ConPTY can deliver the entire
-        // first frame, including the header and reader, in one read.
-        if !wait_for(&mut input, "Session detail") {
-            return Err("The session reader did not appear in a wide terminal");
+        if mixed {
+            mixed_reply::read(&*pair.master, &mut input, &receive, deadline)?;
+            input.write_all(b"q").map_err(|_| "quit chapters")?;
+        } else {
+            // The terminal opens on Sessions. ConPTY can deliver the entire
+            // first frame, including the header and reader, in one read.
+            if !wait_for(&mut input, "Session detail") {
+                return Err("The session reader did not appear in a wide terminal");
+            }
+            pair.master
+                .resize(PtySize { cols: 48, ..wide })
+                .map_err(|_| "resize terminal")?;
+            if pair
+                .master
+                .get_size()
+                .map_err(|_| "read terminal size")?
+                .cols
+                != 48
+            {
+                return Err("The terminal did not shrink to 48 columns");
+            }
+            // A resize acknowledgement only reports the PTY dimensions. Wait
+            // for the compact-only Enter shortcut before sending the next key.
+            // The key and its "detail" label have different terminal styles.
+            if !wait_for(&mut input, "Enter") {
+                return Err("The compact session shortcuts did not appear");
+            }
+            input.write_all(b"/").map_err(|_| "start search")?;
+            if !wait_for(&mut input, "Search sessions") {
+                return Err("The compact terminal did not enter search");
+            }
+            input
+                .write_all(b"\rq")
+                .map_err(|_| "finish search and quit")?;
         }
-        pair.master
-            .resize(PtySize { cols: 48, ..wide })
-            .map_err(|_| "resize terminal")?;
-        if pair
-            .master
-            .get_size()
-            .map_err(|_| "read terminal size")?
-            .cols
-            != 48
-        {
-            return Err("The terminal did not shrink to 48 columns");
-        }
-        // A resize acknowledgement only reports the PTY dimensions. Wait
-        // for the compact-only Enter shortcut before sending the next key.
-        // The key and its "detail" label have different terminal styles.
-        if !wait_for(&mut input, "Enter") {
-            return Err("The compact session shortcuts did not appear");
-        }
-        input.write_all(b"/").map_err(|_| "start search")?;
-        if !wait_for(&mut input, "Search sessions") {
-            return Err("The compact terminal did not enter search");
-        }
-        input
-            .write_all(b"\rq")
-            .map_err(|_| "finish search and quit")?;
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait().map_err(|_| "read terminal exit status")? {
                 return if status.success() {
@@ -321,9 +344,11 @@ fn exercise_terminal(binary: &Path, url: &str) {
     done.recv_timeout(Duration::from_secs(5))
         .expect("terminal output did not close");
     result.expect("terminal interaction failed");
-    println!(
-        "The packaged terminal opened a session reader, entered search at 48 columns, and quit."
-    );
+    if !mixed {
+        println!(
+            "The packaged terminal opened a session reader, entered search at 48 columns, and quit."
+        );
+    }
 }
 
 fn answer_cursor(recent: &mut [u8], input: &mut dyn std::io::Write) -> bool {

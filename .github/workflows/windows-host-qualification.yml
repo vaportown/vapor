@@ -124,7 +124,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test-host-health-record.py "$env:PREVIEW_CLI"
       - name: Read an authenticated session and drive the extracted terminal in ConPTY
-        run: cargo run --locked -p vapord --example qualify_session_reader -- "$env:PREVIEW_CLI"
+        run: cargo run --locked -p vapord --example qualify_session_reader -- "$env:PREVIEW_CLI" --mixed-reply
       # A short-lived debug build for terminal testing. Only a trusted main
       # build can upload it. Signed releases also require a pinned Trail binary.
       - name: Keep the tested Windows terminal preview
