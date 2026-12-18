@@ -4,6 +4,7 @@
 """Kani result checks must fail even when an incomplete process exits zero."""
 
 from pathlib import Path
+import re
 import runpy
 import unittest
 
@@ -23,6 +24,11 @@ def sample(unreachable=False):
             checks = [("screen::kani_proofs::assert_invariants", f"assertion failed: {expr}")
                       for expr in sorted(runner["SCREEN_ASSERTIONS"])]
             checks.append((name, "assertion failed: screen.screen_epoch >= prev_epoch"))
+        elif name.startswith("terminal_replies::"):
+            checks = [(name, "assertion failed: " + expr) for expr in (
+                "rest.len() < len", "read[0] == 0x1b",
+                r"!read.iter().any(|b| matches!(*b, b'\r' | b'\n' | 3))",
+            )]
         else:
             checks = [("approval::contains_single_active_subcommand_bytes", "bounds")]
         # Kani reports library checks alongside the protected assertions.
@@ -37,11 +43,41 @@ def sample(unreachable=False):
         lines += ["SUMMARY:", f" ** 0 of {len(checks) + 1} failed{suffix}",
                   f" ** {i} of {i} cover properties satisfied",
                   "VERIFICATION:- SUCCESSFUL"]
-    lines.append("Complete - 4 successfully verified harnesses, 0 failures, 4 total.")
+    lines.append(f"Complete - {len(names)} successfully verified harnesses, 0 failures, {len(names)} total.")
     return "\n".join(lines) + "\n"
 
 
 class ResultTests(unittest.TestCase):
+    def test_declared_proofs_match_the_reviewed_list(self):
+        # Catch a new proof at preflight. The verifier must still report each
+        # fully qualified name, its successful checks and its witnesses.
+        src = Path(__file__).resolve().parents[1] / "crates/vapor-vt/src"
+        declared = []
+        for path in src.rglob("*.rs"):
+            text = path.read_text()
+            proofs = re.findall(r"#\[kani::proof\]\s*(?:#\[.*\]\s*)*fn (\w+)\(", text)
+            self.assertEqual(len(proofs), text.count("#[kani::proof]"), path)
+            declared.extend(proofs)
+        self.assertCountEqual(declared, [name.split("::")[-1] for name in names])
+
+    def test_terminal_reply_assertions_and_witnesses(self):
+        good = sample()
+        name = "terminal_replies::short_replies_cannot_hide_submit_or_cancel"
+        self.assertIn(name, names)
+        witness = f"{name}.cover.2\n\t - Status: "
+        with self.assertRaisesRegex(ValueError, "UNSATISFIABLE"):
+            check(good.replace(witness + "SATISFIED", witness + "UNSATISFIABLE"), 0)
+        for text in (
+            "rest.len() < len", "read[0] == 0x1b", r"b'\r' | b'\n' | 3",
+            "complete six-byte terminal reply", "return after a reply",
+            "line feed after a reply", "cancel after a reply",
+            name + ".assertion.", name + ".cover.",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, good)
+                with self.assertRaises(ValueError):
+                    check(good.replace(text, "unrelated", 1), 0)
+
     def test_complete(self):
         check(sample(), 0)
         check(sample(unreachable=True), 0)

@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared swap/prompt.rs, swap/health.rs, limit_input.rs, terminal_replies.rs, and the Codex screen on 3866611b with the changes. The 196 PTY cases included a cleared editor without work and handoff redraws. Health, review, and recovery tests covered unanswered panels, retried decisions, and delayed receipts, kept unconfirmed work out of the rate, and required both clocks for the comparison.",
-    "fingerprint": "810e0451a9457581f958656acae57144535fa9698c34f2823a00a456dca6c743"
+    "evidence": "Compared swap/prompt.rs, swap/health.rs, limit_input.rs, terminal_replies.rs, and the Codex screen on 3866611b with the changes. The 196 PTY cases included a cleared editor without work and handoff redraws. Health, review, and recovery tests covered unanswered panels, retried decisions, and delayed receipts, kept unconfirmed work out of the rate, and required both clocks for the comparison. At 790ac6d2 all 197 terminal cases passed, including editor clearing and redraws. Rechecked the review retry, matching late receipt, and recovery rate tests. The new Kani witnesses only exercise the parser with a complete reply and with Return, line feed or cancel after it. The parser and Health accounting are unchanged.",
+    "fingerprint": "0c07086f31a804ab42f4bf47a7579cdf3a90cb58e624d890349d7ff63ffb4d4e"
   },
   "health.screen-labels": {
     "assessment": "supported",

@@ -197,6 +197,19 @@ fn short_replies_cannot_hide_submit_or_cancel() {
     kani::assume(len <= input.len());
     let read = &input[..len];
     if let Some(rest) = after_reply(read) {
+        kani::cover!(
+            len == input.len() && rest.is_empty(),
+            "complete six-byte terminal reply"
+        );
+        // Match once. Separate slice patterns inside cover! produced
+        // duplicate, unreachable goals for Return and line feed.
+        let trailing = match rest {
+            [key] => *key,
+            _ => 0,
+        };
+        kani::cover!(trailing == b'\r', "return after a reply");
+        kani::cover!(trailing == b'\n', "line feed after a reply");
+        kani::cover!(trailing == 3, "cancel after a reply");
         assert!(rest.len() < len);
         let read = &read[..len - rest.len()];
         assert_eq!(read[0], 0x1b);

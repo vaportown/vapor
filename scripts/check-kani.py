@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 VERSION = "0.68.0"
+REPLY_HARNESS = "terminal_replies::short_replies_cannot_hide_submit_or_cancel"
 # Keep these expectations independent of source discovery. Moving a harness to
 # another file cannot turn off verification. Renaming one requires review.
 EXPECTED = {
@@ -24,6 +25,10 @@ EXPECTED = {
     ),
     "screen::kani_proofs::proof_scrollback_cap_under_repeated_line_feeds": (
         "scrollback cap reached",
+    ),
+    REPLY_HARNESS: (
+        "complete six-byte terminal reply", "return after a reply",
+        "line feed after a reply", "cancel after a reply",
     ),
 }
 
@@ -48,8 +53,10 @@ def check_totals(name, body):
     counts = Counter()
     for index, (number, prop, status) in enumerate(rows, 1):
         allowed = ("SATISFIED",) if ".cover." in prop else ("SUCCESS", "UNREACHABLE")
-        if number != str(index) or status not in allowed:
+        if number != str(index):
             raise ValueError(f"{name} expected check {index}, got {number}: {prop} {status}")
+        if status not in allowed:
+            raise ValueError(f"{name} check {index} ({prop}) reported {status}, expected {' or '.join(allowed)}")
         counts[status] += 1
     unreachable = counts["UNREACHABLE"]
     total = counts["SUCCESS"] + unreachable
@@ -81,15 +88,21 @@ def check(report, status):
             r'^Check \d+: (\S+)\.assertion\.\d+\n\s*- Status: SUCCESS\n'
             r'\s*- Description: "(.*)"$', body, re.M,
         )
+        required = set()
         if name.startswith("screen::"):
             required = {("screen::kani_proofs::assert_invariants", f"assertion failed: {expr}")
                         for expr in SCREEN_ASSERTIONS}
             required.add((name, "assertion failed: screen.screen_epoch >= prev_epoch"))
-            if not required.issubset(assertions):
-                raise ValueError(f"{name} missing successful checks: {required.difference(assertions)}")
+        elif name == REPLY_HARNESS:
+            required = {(name, f"assertion failed: {expr}") for expr in (
+                "rest.len() < len", "read[0] == 0x1b",
+                r"!read.iter().any(|b| matches!(*b, b'\r' | b'\n' | 3))",
+            )}
         elif not any(owner == "approval::contains_single_active_subcommand_bytes"
                      for owner, _ in assertions):
             raise ValueError(f"{name} has no successful subcommand checks")
+        if not required.issubset(assertions):
+            raise ValueError(f"{name} missing successful checks: {required.difference(assertions)}")
         # A successful proof alone allows unreachable cover properties.
         covers = re.findall(
             r"^Check \d+: (\S+)\.cover\.\d+\n\s*- Status: (\w+)\n\s*- Description: \"(.*)\"$",
