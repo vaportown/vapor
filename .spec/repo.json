@@ -14,6 +14,14 @@
     ],
     "journal.unknown-no-repeat": [
       {"kind": "model", "file": "specs/MissionActorEffects.tla"},
+      {"kind": "test", "file": "crates/vapor/tests/e2e_pty_rotation.rs"},
+      {"kind": "test", "file": "crates/vapor-store/src/mission_effects/tests/recovery.rs"}
+    ],
+    "journal.unknown-pending": [
+      {"kind": "model", "file": "specs/MissionActorEffects.tla"},
+      {"kind": "test", "file": "crates/vapor-store/src/mission_effects/tests/recovery.rs"}
+    ],
+    "journal.failed-fenced": [
       {"kind": "test", "file": "crates/vapor-store/src/mission_effects/tests/recovery.rs"}
     ],
     "view.browser.embedded": [{"kind": "journey", "file": "vlint.journeys.json", "key": "verify-embedded-browser"}],

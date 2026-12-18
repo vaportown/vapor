@@ -204,6 +204,43 @@ fn lost_ack_never_repeats_and_a_late_receipt_reconciles_the_same_effect() {
     }
 }
 
+// spec[verify journal.failed-fenced]
+// spec[verify journal.unknown-pending]
+#[test]
+fn an_ambiguous_wrapper_report_cannot_authorize_a_second_delivery() {
+    for (outcome, late) in [("left_in_editor", true), ("session_ended", false)] {
+        let file = Fixture::new();
+        let mut receiver = Receiver::default();
+        let (action, _, address) = interrupted(&file, &mut receiver, true);
+        let (store, worker) = open(&file);
+        let mission = &action.mission;
+        if late {
+            assert_eq!(store.observe_mission_prompts(true, CLAIM + 1).unwrap(), 1);
+        }
+        // An older wrapper could report either outcome after sending Enter.
+        assert!(
+            store
+                .inbox_settle("wrapper", &address, outcome, CLAIM + 2)
+                .unwrap()
+        );
+        store.observe_mission_prompts(!late, CLAIM + 3).unwrap();
+        assert_eq!(store.observe_mission_prompts(false, CLAIM + 4).unwrap(), 0);
+
+        admit(&store, mission, "renamed", CLAIM + 5);
+        drain(&worker);
+        for next in store.planned_mission_effects_at(2, EXPIRY).unwrap() {
+            store.start_mission_prompt(&next, EXPIRY).unwrap();
+        }
+        let _ = receiver.take(&store, EXPIRY, true);
+        assert_eq!(receiver.applied, [address], "{outcome}");
+        assert_eq!(receipt(&store, mission, FIRST)["state"], "unknown");
+        assert_eq!(
+            receipt(&store, mission, "renamed")["reason"],
+            "unknown_pending"
+        );
+    }
+}
+
 #[test]
 fn a_confirmed_refusal_allows_a_fresh_request_without_replaying_the_failed_one() {
     let file = Fixture::new();
