@@ -3,6 +3,7 @@
 
 //! Generated native bindings share the same store and wire models as the Rust TUI.
 use crate::AppCoreStore;
+use crate::session_projection::{SurfaceSessionInput, SurfaceSessionList};
 use std::sync::Arc;
 use vapor_proto::ViewportClass;
 
@@ -64,6 +65,34 @@ impl SurfaceCore {
         .map_err(|e| SurfaceError::Invalid {
             message: e.to_string(),
         })
+    }
+
+    /// Project one complete, ordered list of identities after the client has
+    /// reduced its events. Omit unchanged records only at the returned revision.
+    /// Send all records with no base after a gap or a connection change.
+    pub fn project_sessions(
+        &self,
+        base_revision: Option<u64>,
+        rows: Vec<SurfaceSessionInput>,
+        query: String,
+        width: f32,
+    ) -> Result<SurfaceSessionList, SurfaceError> {
+        self.store
+            .project_sessions(base_revision, Some(rows), query, width)
+            .map_err(invalid)
+    }
+
+    /// Change the search or width without resending any identities. Use the
+    /// returned revision as the base for the next change.
+    pub fn filter_sessions(
+        &self,
+        base_revision: u64,
+        query: String,
+        width: f32,
+    ) -> Result<SurfaceSessionList, SurfaceError> {
+        self.store
+            .project_sessions(Some(base_revision), None, query, width)
+            .map_err(invalid)
     }
 }
 

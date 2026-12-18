@@ -35,6 +35,8 @@ pub mod presenter;
 pub mod project_labels;
 #[cfg(feature = "sealed-files")]
 pub mod sealed_files;
+#[cfg(feature = "surface")]
+pub mod session_projection;
 #[cfg(feature = "plugins")]
 pub mod ts_runtime;
 #[cfg(feature = "plugins")]
@@ -83,6 +85,8 @@ pub use wasm_compute::WasmComputeInstance;
 
 struct CoreInner {
     live_tasks: Option<Vec<TaskRecord>>,
+    #[cfg(feature = "surface")]
+    projection: session_projection::Projection,
     snapshot: PoolSnapshot,
     projects: Vec<ProjectInfo>,
     browser: SessionBrowser,
@@ -135,6 +139,8 @@ impl AppCoreStore {
                 snapshot: PoolSnapshot::default(),
                 projects: Vec::new(),
                 live_tasks: None,
+                #[cfg(feature = "surface")]
+                projection: session_projection::Projection::default(),
                 browser: SessionBrowser::new(),
                 #[cfg(feature = "plugins")]
                 ts_engine,
@@ -196,6 +202,8 @@ impl AppCoreStore {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if pool_projection::is_task_event(&event) {
             pool_projection::apply_tasks(self.live_tasks(&mut guard)?, event, host)?;
+            #[cfg(feature = "surface")]
+            guard.projection.invalidate();
         } else {
             pool_projection::apply(&mut guard.snapshot, event, host)?;
         }
@@ -211,10 +219,10 @@ impl AppCoreStore {
 
     /// Replaces the client projection without publishing a remote snapshot as local edits.
     pub fn replace_tasks(&self, tasks: Vec<TaskRecord>) -> Result<(), String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .live_tasks = Some(tasks);
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.live_tasks = Some(tasks);
+        #[cfg(feature = "surface")]
+        state.projection.invalidate();
         Ok(())
     }
 
@@ -404,7 +412,7 @@ mod tests {
     #[cfg(feature = "plugins")]
     use vapor_proto::{ForumDecisionStatus, ForumQuestionAudience, UiSlotId};
 
-    fn mk_task(id: &str, title: &str, state: TaskState, updated: u64) -> TaskRecord {
+    pub(super) fn mk_task(id: &str, title: &str, state: TaskState, updated: u64) -> TaskRecord {
         TaskRecord {
             id: id.to_string(),
             prompt: format!("@vapor {title}"),

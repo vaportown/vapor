@@ -2420,13 +2420,8 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// spec[verify session.switch.same-session]
-#[tokio::test]
-async fn the_session_follows_the_committed_client_during_overlapping_leases() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None)
-        .with_plugins(PluginRegistry::from_manifests(Vec::new()))
-        .with_rex_client(Arc::new(MockRexClient::new()));
-    let mut request = AcquireLeaseRequest {
+fn switch_request(state: &DaemonState) -> AcquireLeaseRequest {
+    AcquireLeaseRequest {
         session_id: SessionId("switch".into()),
         host_id: state.host_id().clone(),
         provider: ProviderKind::Codex,
@@ -2436,7 +2431,70 @@ async fn the_session_follows_the_committed_client_during_overlapping_leases() {
         allow_cross_provider: false,
         has_queued_images: false,
         ttl_secs: 300,
+    }
+}
+
+// spec[verify session.switch.same-session]
+#[tokio::test]
+async fn a_dispatched_session_can_register_the_replacement_without_a_receipt() {
+    let (_dir, state) = state_with_project("register-switch", &Arc::new(MockRexClient::new()));
+    let state = state.with_plugins(PluginRegistry::from_manifests(Vec::new()));
+    let mut request = switch_request(&state);
+    let mut dispatch = dispatch_req("switch");
+    dispatch.provider = Some(request.provider);
+    let task = state.dispatch_task(dispatch).await.unwrap().task;
+    let register = |lease: &Lease, id: &str| AttachTaskRequest {
+        session_id: lease.session_id.clone(),
+        account_id: lease.account_id.clone(),
+        host_id: Some(lease.host_id.clone()),
+        pid: std::process::id(),
+        rex_block: task.rex_block.clone(),
+        native_session_id: Some(id.into()),
     };
+    state
+        .ledger()
+        .write()
+        .await
+        .upsert_account(make_account("codex:a", request.provider));
+    let first = state.acquire_lease(request.clone()).await.unwrap().unwrap();
+    let original = state
+        .attach_task(&task.id, register(&first, "original"))
+        .await
+        .unwrap()
+        .unwrap();
+    request.exclude_accounts.push(first.account_id.clone());
+    request.tier = ModelTier::Standard;
+    request.provider = ProviderKind::Claude;
+    state
+        .ledger()
+        .write()
+        .await
+        .upsert_account(make_account("claude:b", request.provider));
+    let next = state.acquire_lease(request).await.unwrap().unwrap();
+    assert_eq!(state.get_task(&task.id).unwrap(), original);
+    let native = "7c757bc6-7f01-4deb-90ee-80a972cbc26b";
+    let live = state
+        .attach_task(&task.id, register(&next, native))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.provider, next.provider);
+    assert_eq!(live.account_id.as_ref(), Some(&next.account_id));
+    assert_eq!(live.tier, Some(next.tier));
+    assert_eq!(
+        live.facets[vapor_proto::NATIVE_SESSION_FACET],
+        serde_json::json!({"id":native,"provider":"claude","account_id":next.account_id})
+    );
+    assert_eq!(state.get_task(&task.id).unwrap(), live);
+}
+
+// spec[verify session.switch.same-session]
+#[tokio::test]
+async fn the_session_follows_the_committed_client_during_overlapping_leases() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_plugins(PluginRegistry::from_manifests(Vec::new()))
+        .with_rex_client(Arc::new(MockRexClient::new()));
+    let mut request = switch_request(&state);
     let register = |lease: &Lease| AdoptSessionRequest {
         session_id: lease.session_id.clone(),
         account_id: lease.account_id.clone(),

@@ -3405,12 +3405,12 @@ impl DaemonState {
     // spec[impl session.switch.same-session]
     // A switch can leave two live leases for one session during registration.
     // Use the one for the client the wrapper actually registered.
-    async fn registration_tier(
+    async fn registration_route(
         &self,
         session: &vapor_proto::SessionId,
         account: &AccountId,
         now: u64,
-    ) -> Option<vapor_proto::ModelTier> {
+    ) -> Option<(ProviderKind, vapor_proto::ModelTier)> {
         self.inner
             .ledger
             .read()
@@ -3422,7 +3422,7 @@ impl DaemonState {
                     && lease.expires_at_secs > now
             })
             .max_by_key(|lease| lease.token.0)
-            .map(|lease| lease.tier)
+            .map(|lease| (lease.provider, lease.tier))
     }
 
     /// Attaches a live `vapor` PTY process and session to a dispatched task.
@@ -3432,8 +3432,8 @@ impl DaemonState {
         req: AttachTaskRequest,
     ) -> io::Result<Option<TaskRecord>> {
         let now = Self::now_secs();
-        let active_tier = self
-            .registration_tier(&req.session_id, &req.account_id, now)
+        let route = self
+            .registration_route(&req.session_id, &req.account_id, now)
             .await;
         let state = self.clone();
         let id = id.to_owned();
@@ -3457,7 +3457,7 @@ impl DaemonState {
             if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
             }
-            let attached = store.attach(&id, &req, Some(state.host_id()), active_tier, now);
+            let attached = store.attach_registered(&id, &req, Some(state.host_id()), route, now);
             let invalidated = attached.as_ref().is_some_and(|task| {
                 state
                     .inner
@@ -3491,8 +3491,10 @@ impl DaemonState {
     pub async fn adopt_session(&self, req: AdoptSessionRequest) -> io::Result<TaskRecord> {
         let now = Self::now_secs();
         let active_tier = self
-            .registration_tier(&req.session_id, &req.account_id, now)
-            .await;
+            .registration_route(&req.session_id, &req.account_id, now)
+            .await
+            .filter(|(provider, _)| *provider == req.provider)
+            .map(|(_, tier)| tier);
         let (task, invalidated) = loop {
             let title = self
                 .inner
