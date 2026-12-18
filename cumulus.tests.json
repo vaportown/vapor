@@ -2506,8 +2506,8 @@
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.75",
-      "after": "\"imageMiB\": 15.5",
+      "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB",
+      "value": 15.5,
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
@@ -3891,8 +3891,8 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 25.5",
-      "after": "\"executablesMiB\": 21.0",
+      "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB",
+      "value": 21.0,
       "expect": [
         "release.archive"
       ],
@@ -5627,8 +5627,8 @@
     },
     "release.daemon-share": {
       "path": "budgets.json",
-      "before": "\"vapord_bin_mb\": {\n      \"max\": 12.5",
-      "after": "\"vapord_bin_mb\": {\n      \"max\": 10.25",
+      "pointer": "/budgets/vapord_bin_mb/max",
+      "value": 10.25,
       "expect": [
         "release.shares"
       ],
@@ -9058,36 +9058,36 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 22.25",
-      "after": "\"imageMiB\": 17.25",
+      "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB",
+      "value": 17.25,
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 28.5",
-      "after": "\"executablesMiB\": 25.0",
+      "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB",
+      "value": 25.0,
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 23.5",
-      "after": "\"imageMiB\": 19.5",
+      "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB",
+      "value": 19.5,
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 31.0",
-      "after": "\"executablesMiB\": 26.0",
+      "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB",
+      "value": 26.0,
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.trail-limit": {
       "path": "budgets.json",
-      "before": "\"trailExecutableMiB\": 6.25",
-      "after": "\"trailExecutableMiB\": 7.0",
+      "pointer": "/trailExecutableMiB",
+      "value": 7.0,
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
@@ -9114,8 +9114,8 @@
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.75",
-      "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
+      "pointer": "/budgets/vapor_bin_mb/max",
+      "value": 7.0,
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]
     },
@@ -9128,8 +9128,8 @@
     },
     "release.share-goal": {
       "path": "budgets.json",
-      "before": "\"goal\": 2.5,\n      \"note\": \"Installed CLI share",
-      "after": "\"goal\": 3.0,\n      \"note\": \"Installed CLI share",
+      "pointer": "/budgets/vapor_bin_mb/goal",
+      "value": 3.0,
       "expect": [],
       "expectBroken": []
     },
