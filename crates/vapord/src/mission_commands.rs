@@ -19,6 +19,7 @@ use vapor_store::{
     mission_effects::{AdmissionAnswer, CommandWriter},
 };
 
+mod edit;
 mod kept;
 
 type Response = (StatusCode, Json<Value>);
@@ -43,6 +44,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/missions", post(create))
         .merge(kept::routes())
+        .route("/missions/{mission}/edit", post(edit::edit))
         .route("/missions/{mission}/commands", post(command))
         .route("/missions/{mission}/requests/{request}", get(receipt))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -269,6 +271,10 @@ mod tests {
                 ),
             ),
             ("/v2/missions/root/requests/start", None),
+            (
+                "/v2/missions/root/edit",
+                Some(json!({"id":"root","action":"preview"})),
+            ),
             ("/v2/missions/kept", None),
             (
                 "/v2/missions/keep",

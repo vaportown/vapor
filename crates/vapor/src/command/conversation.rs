@@ -54,6 +54,7 @@ pub(super) struct Requests {
     media: Pending<AttachmentQuery, Preview>,
     tabs: Pending<Request, Answer>,
     chat: Pending<Question, Delivery>,
+    edit: Pending<edit::Request, edit::Reply>,
 }
 
 impl Requests {
@@ -104,6 +105,9 @@ impl Requests {
 
     pub(super) fn collect(&mut self, state: &mut TuiState) {
         self.collect_kept(state);
+        if let Some((request, result)) = poll(&mut self.edit) {
+            state.finish_mission_edit(&request, result);
+        }
         if let Some((request, result)) = poll(&mut self.chat) {
             state.finish_mission_chat(&request, result.unwrap_or(Delivery::Unknown));
         }
@@ -322,9 +326,31 @@ impl Requests {
         }
     }
 }
+use vapor_proto::missions::edit;
 use vapor_tui::app::mission_chat::{Delivery, Question};
 
 impl Requests {
+    pub(super) fn edit(
+        &mut self,
+        request: Arc<edit::Request>,
+        client: &VaporClient,
+        handle: &Handle,
+    ) {
+        let client = client.clone();
+        let (tx, rx) = oneshot::channel();
+        self.edit = Some((Arc::clone(&request), rx));
+        handle.spawn(async move {
+            let answer = tokio::time::timeout(
+                Duration::from_secs(edit::TIMEOUT_SECS + 6),
+                crate::mission::edit::send(&client, &request),
+            )
+            .await
+            .ok()
+            .flatten();
+            let _ = tx.send(answer);
+        });
+    }
+
     pub(super) fn chat(&mut self, question: Arc<Question>, client: &VaporClient, handle: &Handle) {
         let client = client.clone();
         let (tx, rx) = oneshot::channel();

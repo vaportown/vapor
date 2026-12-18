@@ -2230,7 +2230,7 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 18.5 | 25 |",
+      "before": "| Linux ARM64 (musl) | 18.5 | 25.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
@@ -3621,7 +3621,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 25.0",
+      "before": "\"executablesMiB\": 25.25",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -8743,7 +8743,7 @@
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 28.0",
+      "before": "\"executablesMiB\": 28.25",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8785,7 +8785,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 18.5 | 25 |",
+      "before": "| Linux ARM64 (musl) | 18.5 | 25.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
