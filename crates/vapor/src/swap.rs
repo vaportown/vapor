@@ -4852,7 +4852,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if self.approval_control.current() == policy {
                 let stamp = now_secs();
                 let frame = active.approval_frame(&view, now);
-                limit_turns.finish_approval(frame, &view, &router);
+                limit_turns.finish_approval(frame, &view, &router, &active, now);
                 // Input before this frame belongs to the request being replaced.
                 // During an unfinished redraw input immediately stops the review.
                 let before = if matches!(

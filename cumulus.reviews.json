@@ -602,8 +602,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Ran the Antigravity failure parser, terminal readers, byte chunk tests, and quota PTY cases. The signed 0.7.67 wrapper accepted the clock but missed a dated Google AI Pro refusal in private 62- and 147-column terminals. The revision accepted both only with a reset and error ID above an empty editor. Quoted text, a log alone, an edited prompt, attached media, and an inconsistent picker date did not trigger a transfer. Both provider orders kept one session ID and sent one continuation per switch.",
-    "fingerprint": "1a7067d5feceda144d0d0b880d6cd22c2cf734c111f372f660ec9e6d5680da4e"
+    "evidence": "At ba1ce493 with the shortcut fix, tested the Antigravity failure parser, terminal readers, chunked quota properties, and 26 Antigravity PTY cases. Clock and date notices switched. A quote, log alone, open paste, and draft did not. In 62 and 147 columns, signed 0.7.67 missed a Codex refusal in the same read as work after a menu choice. Two reads of an unchanged refusal above one empty editor with a model footer allowed one continuation to Claude. Later typing, visible drafts, and pickers kept control.",
+    "fingerprint": "3bcca5abb3a144630f772e64a6c4ddee589ff0bb6faacfc0890e599792a58758"
   },
   "routing.threshold": {
     "assessment": "supported",

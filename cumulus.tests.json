@@ -4550,10 +4550,23 @@
     },
     "rotation.signals-approval-shortcut": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "limit_turns.finish_approval(frame, &view, &router);",
+      "before": "limit_turns.finish_approval(frame, &view, &router, &active, now);",
       "after": "let _ = frame;",
       "expect": ["rotation.signals"],
       "expectBroken": ["rotation.signals"]
+    },
+    "rotation.signals-refusal-editor": {
+      "path": "crates/vapor-vt/src/codex_screen.rs",
+      "before": "} else if !input.empty {",
+      "after": "} else if input.empty {",
+      "expect": ["rotation.signals"],
+      "expectBroken": []
+    },
+    "rotation.signals-refusal-editor-control": {
+      "path": "crates/vapor-vt/src/codex_screen.rs",
+      "before": "Read the editor independently of the turn status.",
+      "after": "Read the editor separately from the turn status.",
+      "expect": []
     },
     "rotation.signals-approval-control": {
       "path": "crates/vapor/src/swap.rs",

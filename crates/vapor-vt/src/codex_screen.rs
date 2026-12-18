@@ -574,6 +574,36 @@ fn draft_for_enter_inner(
     Some((body, width))
 }
 
+/// What a single Codex editor shows after a menu choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexEditor {
+    /// Even part of a placeholder looks like a draft before the model footer arrives.
+    Drawing,
+    Draft,
+    Empty,
+    EmptyAtLimit,
+}
+
+// spec[impl session.rotation.at-limit]
+/// Read the editor independently of the turn status. A picker or a split
+/// screen cannot confirm that a shortcut left a single empty editor.
+#[must_use]
+pub fn codex_editor(lines: &[String]) -> Option<CodexEditor> {
+    let input = editor(lines)?;
+    if split_side_panes(lines).is_some() || pane_has_dialog(lines) {
+        return None;
+    }
+    Some(if !input.model_footer {
+        CodexEditor::Drawing
+    } else if !input.empty {
+        CodexEditor::Draft
+    } else if limit_notice_above(lines, input.row) {
+        CodexEditor::EmptyAtLimit
+    } else {
+        CodexEditor::Empty
+    })
+}
+
 /// Whether Main's focused editor is empty while a turn is in progress and no dialog is open.
 pub(crate) fn has_empty_working_composer(lines: &[String]) -> bool {
     if let Some((left, right, _)) = split_side_panes(lines) {
@@ -1702,6 +1732,27 @@ mod tests {
         );
     }
 
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_refusal_confirms_an_empty_editor_only_after_the_footer_arrives() {
+        for editor in [RULED, PLAIN] {
+            let screen = format!("{NOTICE}\n{editor}");
+            assert_eq!(
+                codex_editor(&lines(&screen)),
+                Some(CodexEditor::EmptyAtLimit)
+            );
+            assert_eq!(
+                codex_editor(&lines(&screen.replace("Ask Codex to do anything", "y"))),
+                Some(CodexEditor::Draft)
+            );
+            assert_eq!(codex_editor(&lines(editor)), Some(CodexEditor::Empty));
+        }
+        assert_eq!(
+            codex_editor(&lines(&format!("{NOTICE}\n› Ask Codex to do anything"))),
+            Some(CodexEditor::Drawing)
+        );
+    }
+
     #[test]
     fn the_usage_limit_notice_counts_only_directly_above_an_empty_editor() {
         for editor in [RULED, PLAIN] {
@@ -1987,6 +2038,7 @@ mod tests {
     fn the_workspace_picker_and_the_model_suggestion_are_limit_screens() {
         const CREDITS: &str = "  You've reached your workspace credit limit\n  Your workspace is out of credits. Ask your workspace owner to add more. Notify owner?\n\n\n  1. Yes (y)\n› 2. No (default) (n)\n\n  enter select · esc back";
         assert_eq!(read(&lines(CREDITS)), Reading::UsageLimit);
+        assert_eq!(codex_editor(&lines(CREDITS)), None);
         let usage = "  Usage limit reached\n  Request a limit increase from your owner to continue\n  using codex. Request increase?\n\n› 1. Yes (y)\n  2. No (default) (n)\n\n  enter select · esc back";
         assert_eq!(read(&lines(usage)), Reading::UsageLimit);
         for changed in [
@@ -2001,6 +2053,7 @@ mod tests {
 
         const ADVICE: &str = "■ You’ve hit your usage limit. Try again at 3:13 PM.\n\n  Approaching rate limits\n  Switch to gpt-6.2-mini for lower credit usage?\n\n› 1. Switch to gpt-6.2-mini\n  2. Keep current model\n  3. Keep current model (never show again)\n\n  enter select · esc back";
         assert_eq!(read(&lines(ADVICE)), Reading::UsageLimit);
+        assert_eq!(codex_editor(&lines(ADVICE)), None);
         for changed in [
             ADVICE.replace(
                 "■ You’ve hit your usage limit.",
@@ -2405,6 +2458,7 @@ mod tests {
         ];
         let split_main_focused = join_side_by_side(&left_limited, &right_idle, 96);
         assert_eq!(read(&split_main_focused), Reading::UsageLimit);
+        assert_eq!(codex_editor(&split_main_focused), None);
         assert!(!shows_draft(&split_main_focused));
 
         // Focus switched to the side pane (`⌃/`): left has `›`, right has `» Ask a follow-up question`.

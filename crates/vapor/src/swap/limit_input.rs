@@ -14,7 +14,13 @@ pub(super) struct LimitTurns {
     submitted: u64,
     /// A shortcut delivered to the visible Codex menu. Retire its draft
     /// only when the client has confirmed an empty editor on a reread.
-    shortcut: Option<u64>,
+    shortcut: Option<ApprovalShortcut>,
+}
+
+struct ApprovalShortcut {
+    generation: u64,
+    /// Screen epoch and first sight of the empty editor under a refusal.
+    refusal: Option<(u64, Instant)>,
 }
 
 impl LimitTurns {
@@ -47,31 +53,60 @@ impl LimitTurns {
                 && before.current()
                 && codex_choice_key(&active.screen, menu, key)
             {
-                self.shortcut = Some(before.generation);
+                self.shortcut = Some(ApprovalShortcut {
+                    generation: before.generation,
+                    refusal: None,
+                });
             }
         }
         self.observe(before, || view.accepts_request(active))
     }
 
+    // spec[impl approval-request.reread] spec[impl session.rotation.at-limit]
     pub(super) fn finish_approval(
         &mut self,
         frame: ApprovalFrame<'_>,
         view: &ScreenView,
         router: &InputRouter,
+        active: &LivePty,
+        now: Instant,
     ) {
-        match frame {
-            ApprovalFrame::OtherDialog => self.shortcut = None,
-            ApprovalFrame::Progress => {
-                if let Some(pressed) = self.shortcut.take()
-                    && (view.at_empty_working_composer || view.at_empty_prompt)
-                {
-                    let flushed = router.input_generation();
-                    if router.selection().generation == pressed {
-                        router.forget_draft_at(flushed);
-                    }
+        use vapor_vt::CodexEditor;
+        let Some(shortcut) = &mut self.shortcut else {
+            return;
+        };
+        // The client can draw a draft and erase it inside one synchronized
+        // update. Read only the grid the terminal can show.
+        if !active.screen.frame_complete() || !active.screen.drawn_since_resize() {
+            return;
+        }
+        let refusal = view.dialog.is_none()
+            && view.classification == ScreenClassification::Codex(CodexState::UsageLimitRefusal);
+        let editor = vapor_vt::codex_editor(&active.screen.visible_lines());
+        let empty = match (frame, editor) {
+            // A refusal can replace work within the same PTY read. It
+            // displaces the review even when it confirms the person's key.
+            (ApprovalFrame::OtherDialog, Some(CodexEditor::Drawing)) if refusal => return,
+            (ApprovalFrame::OtherDialog, Some(CodexEditor::EmptyAtLimit)) if refusal => {
+                let epoch = active.screen.screen_epoch();
+                let Some((_, since)) = shortcut.refusal.filter(|(first, _)| *first == epoch) else {
+                    shortcut.refusal = Some((epoch, now));
+                    return;
+                };
+                if now.saturating_duration_since(since) < APPROVAL_REDRAW_SETTLE {
+                    return;
                 }
+                true
             }
-            _ => {}
+            (ApprovalFrame::OtherDialog, _) | (_, Some(CodexEditor::Draft)) => false,
+            (ApprovalFrame::Progress, _) => view.at_empty_working_composer || view.at_empty_prompt,
+            _ => return,
+        };
+        let pressed = shortcut.generation;
+        self.shortcut = None;
+        let flushed = router.input_generation();
+        if empty && router.selection().generation == pressed {
+            router.forget_draft_at(flushed);
         }
     }
 

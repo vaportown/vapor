@@ -6256,7 +6256,7 @@ printf '\033[2J\033[HRECEIVED_HANDOFF: %s\r\n' "$handoff"
             format!(
                 "stty raw -echo min 0 time 40\ncat '{menu}'\n\
                  [ \"$(dd bs=1 count=1 2>/dev/null)\" = y ] || exit 10\n\
-                 cat '{working}'\nsleep 0.1\n"
+                 cat '{working}'\n"
             )
         } else {
             String::new()
