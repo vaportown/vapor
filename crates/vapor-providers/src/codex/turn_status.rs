@@ -120,6 +120,9 @@ pub(super) struct Forms {
     unknown: bool,
     ambiguous: bool,
     request: Option<String>,
+    // Count the original records, including both representations of an
+    // input, without retaining the text of a whole streaming conversation.
+    request_records: usize,
     pub(super) resumed_request: Option<String>,
     completed: bool,
     carry: bool,
@@ -293,6 +296,7 @@ impl Forms {
                 } else {
                     Vec::new()
                 };
+                self.request_records += 1;
                 self.request = Some(text.into_owned());
                 return previous;
             }
@@ -826,7 +830,9 @@ pub(super) fn new_request(row: &Value) -> bool {
     request_text(row).is_some()
 }
 
-pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<String>, bool) {
+/// The third result counts ordinary input records belonging to a resumed
+/// form exchange. A fresh request or an unrelated turn clears the count.
+pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, usize, bool) {
     if !tail.contains("\"turn_id\"")
         && !tail.contains("turn_aborted")
         && !tail.contains("task_aborted")
@@ -838,7 +844,7 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
         && !tail.contains("SubAgentActivity")
         && !tail.contains("CollabAgentToolCall")
     {
-        return (TurnStatus::default(), Vec::new(), None, false);
+        return (TurnStatus::default(), Vec::new(), 0, false);
     }
     let mut calls = HashSet::new();
     let mut running = HashSet::new();
@@ -943,7 +949,11 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
             aborted: completions.aborted,
         },
         forms.take_replies(),
-        forms.resumed_request,
+        if forms.resumed_request.is_some() {
+            forms.request_records
+        } else {
+            0
+        },
         replayed,
     )
 }

@@ -48,8 +48,8 @@ use vapor_proto::{
 };
 use vapor_store::VaporStore;
 use vapor_store::landings::{
-    INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingRow,
-    LandingSave, NewLanding,
+    INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingNotice,
+    LandingReaders, LandingRecipient, LandingRow, LandingSave, NewLanding,
 };
 
 use crate::DaemonState;
@@ -866,7 +866,7 @@ const WAIT_POLL_MAX_MS: u64 = 15_000;
 #[derive(Clone)]
 struct WaiterLease {
     owner: crate::tokens::Writer,
-    bound_record: Option<String>,
+    recipient: Option<Arc<LandingRecipient>>,
     want_merge: bool,
     expires_at: u64,
     stale_sha: Option<String>,
@@ -875,10 +875,25 @@ struct WaiterLease {
 #[derive(Clone)]
 struct HeldNotification {
     seq: u64,
-    bound_record: String,
+    recipient: Arc<LandingRecipient>,
+    readers: LandingReaders,
     kind: NotifyKind,
     key: String,
     text: String,
+}
+
+impl HeldNotification {
+    fn has_reader(&self) -> bool {
+        self.readers.iter().any(|r| r.current_record().is_some())
+    }
+}
+
+impl WaiterLease {
+    fn holds(&self, notice: &HeldNotification) -> bool {
+        self.recipient
+            .as_ref()
+            .is_some_and(|reader| Arc::ptr_eq(reader, &notice.recipient))
+    }
 }
 
 struct PendingNotify {
@@ -1055,12 +1070,25 @@ impl LandingNotes {
             .is_some_and(|entry| entry.leases.values().any(|lease| lease.expires_at > now))
     }
 
-    fn has_active_bound_waiter(&self, id: &str, record_id: &str, now: u64) -> bool {
-        self.waiters().get(id).is_some_and(|entry| {
-            entry.leases.values().any(|lease| {
-                lease.expires_at > now && lease.bound_record.as_deref() == Some(record_id)
-            })
-        })
+    fn active_recipient(
+        &self,
+        id: &str,
+        record_id: &str,
+        readers: &[Arc<LandingRecipient>],
+        now: u64,
+    ) -> Option<Arc<LandingRecipient>> {
+        let recipient = readers
+            .iter()
+            .find(|reader| reader.current_record() == Some(record_id))
+            .cloned()?;
+        self.waiters()
+            .get(id)?
+            .leases
+            .values()
+            .filter(|lease| lease.expires_at > now)
+            .filter_map(|lease| lease.recipient.as_ref())
+            .any(|reader| Arc::ptr_eq(reader, &recipient))
+            .then_some(recipient)
     }
 
     fn issue_waiter(&self, landing_id: &str, waiter_id: &str, lease: WaiterLease) {
@@ -1119,11 +1147,9 @@ impl LandingNotes {
                 "this waiter belongs to another session or token".into(),
             ));
         }
-        if let Some(lease) = entry.leases.remove(waiter_id)
-            && let Some(rec) = lease.bound_record
-        {
+        if let Some(lease) = entry.leases.remove(waiter_id) {
             entry.held_notifications.retain(|n| {
-                !(n.bound_record == rec
+                !(lease.holds(n)
                     && n.seq <= ack_seq
                     && (lease.want_merge || n.kind != NotifyKind::MergeFailed))
             });
@@ -1165,16 +1191,26 @@ impl LandingNotes {
         }
     }
 
-    fn finish_commit(&self, landing_id: &str, next_seq: u64, staged: Vec<(String, PendingNotify)>) {
+    fn finish_commit(
+        &self,
+        landing_id: &str,
+        next_seq: u64,
+        staged: Vec<(Arc<LandingRecipient>, PendingNotify)>,
+        readers: &[Arc<LandingRecipient>],
+    ) {
         let mut map = self.waiters();
         let entry = map.entry(landing_id.to_owned()).or_default();
         entry.committed_seq = next_seq;
         entry.committing = false;
-        for (bound_record, item) in staged {
+        entry
+            .held_notifications
+            .retain(HeldNotification::has_reader);
+        for (recipient, item) in staged {
             if !entry.held_notifications.iter().any(|h| h.key == item.key) {
                 entry.held_notifications.push(HeldNotification {
                     seq: next_seq,
-                    bound_record,
+                    recipient,
+                    readers: readers.to_vec(),
                     kind: item.kind,
                     key: item.key,
                     text: item.text,
@@ -1214,23 +1250,21 @@ impl LandingNotes {
             .map(|(_, reason)| reason.clone())
     }
 
-    fn take_expired_waiter_notifications(&self, now: u64) -> Vec<(String, Vec<(String, String)>)> {
+    fn take_expired_waiter_notifications(&self, now: u64) -> Vec<(String, Vec<HeldNotification>)> {
         let mut map = self.waiters();
         let mut expired = Vec::new();
         map.retain(|landing_id, entry| {
             entry.leases.retain(|_, lease| lease.expires_at > now);
             let mut ready = Vec::new();
             entry.held_notifications.retain(|n| {
-                let still_held = entry
-                    .leases
-                    .values()
-                    .any(|lease| lease.bound_record.as_deref() == Some(n.bound_record.as_str()));
-                if still_held {
-                    true
-                } else {
-                    ready.push((n.key.clone(), n.text.clone()));
-                    false
+                if !n.has_reader() {
+                    return false;
                 }
+                if entry.leases.values().any(|lease| lease.holds(n)) {
+                    return true;
+                }
+                ready.push(n.clone());
+                false
             });
             if !ready.is_empty() {
                 expired.push((landing_id.clone(), ready));
@@ -1251,9 +1285,7 @@ impl LandingNotes {
                     entry
                         .leases
                         .values()
-                        .filter(|lease| {
-                            lease.bound_record.as_deref() == Some(n.bound_record.as_str())
-                        })
+                        .filter(|lease| lease.holds(n))
                         .map(|lease| lease.expires_at)
                         .max()
                         .unwrap_or(0)
@@ -1778,8 +1810,25 @@ pub(crate) fn plan_inbox(
     let mut texts: HashMap<usize, String> = HashMap::new();
     let mut merges: HashMap<usize, (String, u64)> = HashMap::new();
     let mut pairs: HashMap<usize, usize> = HashMap::new();
-    for (id, rows) in &lines {
+    for (id, rows) in &mut lines {
         let row = landing(id)?;
+        // A previous host may have queued a line after a reset. Exclude
+        // muted recipients before judging, pairing or batching its lines.
+        if let Some(landing) = &row {
+            rows.retain(|&at| {
+                let muted = landing
+                    .sessions
+                    .iter()
+                    .any(|s| s.muted && s.session == waiting[at].session);
+                if muted {
+                    fates[at] = Some(LineFate::Stale);
+                }
+                !muted
+            });
+        }
+        if rows.is_empty() {
+            continue;
+        }
         let state = row
             .as_ref()
             .map(|row| serde_json::from_str::<LandingState>(&row.state_json));
@@ -2152,6 +2201,8 @@ impl DaemonState {
         let (session, wrapper) = self
             .landing_session(&req)
             .ok_or(LandError::UnknownSession)?;
+        let db = self.landing_store()?;
+        let recipient = db.landing_recipient(&session, wrapper.as_deref());
         // A wrapper that says it types its lines is believed before it first asks
         // for one: it asks only while its session is idle, and this one is not.
         if let Some(wrapper) = wrapper.as_deref().filter(|_| req.types_lines) {
@@ -2189,11 +2240,12 @@ impl DaemonState {
         };
         // A cancel that waits to be carried out wins: nothing joins that landing,
         // and the pull request is landed again once it ended.
-        let db = self.landing_store()?;
-        let (row, created) = db
-            .landing_join(&new, now)
+        let LandingJoin::Joined(row, created) = db
+            .landing_join_after_lookup(&new, false, now, Some(recipient))
             .map_err(store_error)?
-            .ok_or(LandError::Cancelling)?;
+        else {
+            return Err(LandError::Cancelling);
+        };
         if let Ok(mut current) = serde_json::from_str::<LandingState>(&row.state_json) {
             // The store decides the merge setting and strategy: a session that joined
             // to watch only or explicitly upgraded with `--merge` changed them, and the
@@ -2206,7 +2258,11 @@ impl DaemonState {
         // The answer is about the session that asked: it gets no line when its
         // own wrapper types none, although another session on the landing may.
         let mut landing = self.landing_record(&db, &row)?;
-        landing.cannot_message = !wrapper.as_deref().is_some_and(|w| self.reads_inbox(w));
+        landing.cannot_message = !wrapper.as_deref().is_some_and(|w| self.reads_inbox(w))
+            || !row
+                .sessions
+                .iter()
+                .any(|reader| reader.session == session && !reader.muted);
         Ok(LandResponse { landing, created })
     }
 
@@ -2362,6 +2418,9 @@ impl DaemonState {
         };
         let db = self.landing_store()?;
         let host = self.host_id().0.clone();
+        let recipient = bound
+            .as_ref()
+            .map(|(record, wrapper)| db.landing_recipient(record, wrapper.as_deref()));
         let pre_row = db
             .landing_for_pr(&host, &repo, req.pr)
             .map_err(store_error)?
@@ -2420,7 +2479,7 @@ impl DaemonState {
             session: session_pair,
         };
         let (mut row, created) = match db
-            .landing_join_checked(&new, forbid_foreign_session, now)
+            .landing_join_after_lookup(&new, forbid_foreign_session, now, recipient.clone())
             .map_err(store_error)?
         {
             LandingJoin::Joined(joined, created) => (*joined, created),
@@ -2525,13 +2584,12 @@ impl DaemonState {
             &crate::local_auth::generate().map_err(store_error)?[..16]
         );
         let expires_at = notes.now_secs().saturating_add(WAITER_LEASE_SECS);
-        let bound_record = bound.map(|(record_id, _)| record_id);
         notes.issue_waiter(
             &row.id,
             &waiter_id,
             WaiterLease {
                 owner: writer.clone(),
-                bound_record,
+                recipient,
                 want_merge: req.merge,
                 expires_at,
                 stale_sha: stale_sha.clone(),
@@ -2932,8 +2990,8 @@ impl DaemonState {
                 continue;
             };
             let mut undelivered = false;
-            for (key, text) in notifications {
-                match self.message_landing(&row, &key, &text) {
+            for notice in notifications {
+                match self.message_landing(&row, &notice.key, &notice.text, &notice.readers) {
                     Ok(sent) => undelivered |= !sent,
                     Err(err) => {
                         eprintln!(
@@ -3020,7 +3078,13 @@ impl DaemonState {
     /// to type its lines, or else for the newest that runs: a line for a session
     /// that reads none would wait unread while another could take it. Returns
     /// whether a session took it, now or under the same key before.
-    fn message_landing(&self, row: &LandingRow, key: &str, text: &str) -> Result<bool, String> {
+    fn message_landing(
+        &self,
+        row: &LandingRow,
+        key: &str,
+        text: &str,
+        eligible: &[Arc<LandingRecipient>],
+    ) -> Result<bool, String> {
         let (readers, others): (Vec<_>, Vec<_>) = row
             .sessions
             .iter()
@@ -3028,7 +3092,11 @@ impl DaemonState {
             .filter(|session| !session.muted)
             .partition(|session| self.session_reads(&session.session) == Some(true));
         for session in readers.into_iter().chain(others) {
-            match self.queue_session_message(&session.session, key, text) {
+            let notice = LandingNotice {
+                id: &row.id,
+                readers: eligible,
+            };
+            match self.queue_notice(&session.session, key, text, Some(notice)) {
                 Ok(Queued::Queued | Queued::AlreadyQueued) => return Ok(true),
                 Ok(Queued::NoSession) => {}
                 Err(err) => return Err(err.to_string()),
@@ -3239,9 +3307,16 @@ impl DaemonState {
         let effects = step(&mut state, seen, at);
         let (queued, pending_notifies) =
             self.carry_out(forge, &row, &mut state, effects, at).await?;
-        // Re-read the landing after forge I/O so any conversation reset that muted
-        // this session during `carry_out` is honored before publishing or messaging.
-        let row = db.landing(id)?.unwrap_or(row);
+        // A reset can race publication and a disconnected waiter can outlive
+        // its conversation. Keep each reader's identity until the inbox insert.
+        let (row, readers) = if pending_notifies.is_empty() {
+            (db.landing(id)?.unwrap_or(row), Vec::new())
+        } else {
+            let Some(snapshot) = self.landing_with_readers(db, id)? else {
+                return Ok(());
+            };
+            snapshot
+        };
         let same_failure = missed_failure
             && state.phase == LandingPhase::Failed
             && row.head_sha.as_deref() == Some(&state.head_sha);
@@ -3257,20 +3332,18 @@ impl DaemonState {
         self.publish_landing(&row, &state).await;
         let merge_sha = queued.as_deref().or(row.merge_sha.as_deref());
         let at = now.saturating_add(started.elapsed().as_secs());
-        let target = self.landing_message_target(&row).map(str::to_owned);
-        let hold_for = target
-            .as_deref()
-            .filter(|rec| notes.has_active_bound_waiter(id, rec, at));
+        let hold_for = self
+            .landing_message_target(&row)
+            .and_then(|rec| notes.active_recipient(id, rec, &readers, at));
         let mut to_stage = Vec::new();
         let mut undelivered = false;
         if let Some(rec) = hold_for {
-            let rec = rec.to_owned();
             for item in pending_notifies {
                 to_stage.push((rec.clone(), item));
             }
         } else {
             for item in pending_notifies {
-                let sent = self.message_landing(&row, &item.key, &item.text)?;
+                let sent = self.message_landing(&row, &item.key, &item.text, &readers)?;
                 if !sent && !notes.has_active_waiter(id, at) {
                     undelivered = true;
                 }
@@ -3290,7 +3363,7 @@ impl DaemonState {
                 return Err(err);
             }
         };
-        notes.finish_commit(id, next_seq, to_stage);
+        notes.finish_commit(id, next_seq, to_stage, &readers);
         if ended {
             notes.forget(id);
         } else if db
@@ -4092,6 +4165,34 @@ mod tests {
         );
     }
 
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn an_older_hosts_queued_merge_for_a_muted_reader_cannot_join_a_fresh_batch() {
+        let db = two_merges();
+        let mut old = db.landing("l-a").unwrap().unwrap();
+        old.sessions.push(vapor_store::landings::LandingSession {
+            session: "r".to_owned(),
+            wrapper_session: Some("w".to_owned()),
+            registered: 90,
+            muted: true,
+        });
+        let plan = plan_inbox(&db.inbox("r").unwrap(), &mut |id| {
+            if id == "l-a" {
+                Ok(Some(old.clone()))
+            } else {
+                db.landing(id)
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            plan.drop,
+            [("landing/l-a/merged".into(), INBOX_STALE.into())]
+        );
+        let claim = plan.claim.unwrap();
+        assert_eq!(claim.text, "Pull request o/b#2 merged.");
+        assert!(claim.carries.is_empty());
+    }
+
     #[test]
     fn a_failure_line_is_written_again_for_a_merge_or_a_timeout() {
         let fits = |line: &str| "Vapor: ".len() + line.chars().count() <= 500;
@@ -4304,6 +4405,7 @@ mod tests {
     const JOB_URL: &str = "https://github.com/vaportown/vapor/actions/runs/7001/job/9001";
 
     struct WaitForgeState {
+        reset_during_read: Option<(VaporStore, String)>,
         pr: PrView,
         checks: Vec<Check>,
         required: Vec<String>,
@@ -4318,6 +4420,7 @@ mod tests {
     impl WaitFakeForge {
         fn new() -> Arc<Self> {
             Arc::new(Self(StdMutex::new(WaitForgeState {
+                reset_during_read: None,
                 pr: PrView {
                     state: PrState::Open,
                     draft: false,
@@ -4347,8 +4450,16 @@ mod tests {
 
     impl Forge for WaitFakeForge {
         fn pr<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, PrView> {
-            let view = self.0.lock().unwrap().pr.clone();
-            Box::pin(async move { Ok(view) })
+            let mut f = self.0.lock().unwrap();
+            let view = f.pr.clone();
+            let reset = f.reset_during_read.take();
+            Box::pin(async move {
+                if let Some((db, record)) = reset {
+                    db.inbox_reset("original", Some(&record), DaemonState::now_secs())
+                        .unwrap();
+                }
+                Ok(view)
+            })
         }
         fn checks<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, Vec<Check>> {
             let checks = self.0.lock().unwrap().checks.clone();
@@ -4485,6 +4596,325 @@ mod tests {
             let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             (status, parsed)
         }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
+    async fn a_reset_during_registration_keeps_the_watch_without_reviving_its_recipient() {
+        let h = WaitHarness::new().await;
+        let db = h.state.landing_store().unwrap();
+        let (record, _) = h.adopt_session("original").await;
+        let writer = crate::tokens::Writer::Session {
+            session: "original".into(),
+        };
+        let request = |pr| {
+            serde_json::from_value::<LandRequest>(serde_json::json!({
+                "repo": "vaportown/vapor", "pr": pr, "url": "", "session_id": "original",
+                "merge": false, "types_lines": true,
+            }))
+            .unwrap()
+        };
+        // A delayed lookup can create the first subscription or join a prior one.
+        for (pr, wait, joined) in [(84, false, false), (85, true, true)] {
+            if joined {
+                h.state.register_landing(request(pr)).await.unwrap();
+            }
+            h.forge
+                .update(|f| f.reset_during_read = Some((db.clone(), record.clone())));
+            let registered = if wait {
+                h.state
+                    .register_waiting_landing(&writer, request(pr))
+                    .await
+                    .unwrap()
+                    .landing
+            } else {
+                h.state.register_landing(request(pr)).await.unwrap().landing
+            };
+            let row = db.landing(&registered.id).unwrap().unwrap();
+            assert!(row.next_poll.is_some());
+            assert_eq!(row.sessions.len(), 1);
+            assert!(
+                row.sessions[0].muted,
+                "prior conversation was reattached to #{pr}"
+            );
+            assert_eq!(h.state.landing_message_target(&row), None);
+            if !wait {
+                assert!(registered.cannot_message);
+            }
+            let fresh = h.state.register_landing(request(pr)).await.unwrap().landing;
+            assert_eq!(fresh.id, registered.id);
+            let row = db.landing(&fresh.id).unwrap().unwrap();
+            assert_eq!(h.state.landing_message_target(&row), Some(record.as_str()));
+        }
+    }
+
+    fn wait_for_original() -> LandRequest {
+        serde_json::from_value(serde_json::json!({
+            "repo": "vaportown/vapor", "pr": 85, "url": "", "session_id": "original",
+            "merge": false, "types_lines": true,
+        }))
+        .unwrap()
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
+    async fn a_retired_waiter_cannot_suppress_or_acknowledge_a_fresh_notice() {
+        for fresh_waiter in [false, true] {
+            let h = WaitHarness::new().await;
+            let db = h.state.landing_store().unwrap();
+            let (record, _) = h.adopt_session("original").await;
+            let writer = crate::tokens::Writer::Session {
+                session: "original".into(),
+            };
+            h.state.register_landing(wait_for_original()).await.unwrap();
+            h.forge
+                .update(|f| f.reset_during_read = Some((db.clone(), record.clone())));
+            let old = h
+                .state
+                .register_waiting_landing(&writer, wait_for_original())
+                .await
+                .unwrap();
+            if fresh_waiter {
+                h.state
+                    .register_waiting_landing(&writer, wait_for_original())
+                    .await
+                    .unwrap();
+            } else {
+                h.state.register_landing(wait_for_original()).await.unwrap();
+            }
+            let now = DaemonState::now_secs();
+            h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+            h.state.landing_tick(now + 5).await.unwrap();
+            let mut poll = LandingWaitPollRequest {
+                waiter_id: old.waiter_id,
+                timeout_ms: Some(0),
+                ..Default::default()
+            };
+            let result = h
+                .state
+                .wait_landing(&writer, &old.landing.id, poll.clone())
+                .await
+                .unwrap();
+            assert!(result.done && result.exit_code == 1);
+            poll.ack_seq = Some(result.ack_seq);
+            h.state
+                .wait_landing(&writer, &old.landing.id, poll)
+                .await
+                .unwrap();
+            // Only a waiter from the new conversation can hold this failure.
+            assert_eq!(db.inbox(&record).unwrap().is_empty(), fresh_waiter);
+            h.state
+                .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 10);
+            let inbox = db.inbox(&record).unwrap();
+            assert_eq!(inbox.len(), 1);
+            assert!(inbox[0].text.contains("Required"));
+        }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
+    async fn a_recovered_wrapper_receives_only_notices_published_after_recovery() {
+        use vapor_proto::{AccountId, AttachTaskRequest, SessionId};
+        let h = WaitHarness::new().await;
+        let db = h.state.landing_store().unwrap();
+        let (record, _) = h.adopt_session("original").await;
+        let watch = h.state.register_landing(wait_for_original()).await.unwrap();
+        let writer = crate::tokens::Writer::Session {
+            session: "original".into(),
+        };
+        h.state
+            .register_waiting_landing(&writer, wait_for_original())
+            .await
+            .unwrap();
+        let (published, readers) = h
+            .state
+            .landing_with_readers(&db, &watch.landing.id)
+            .unwrap()
+            .unwrap();
+        h.state
+            .attach_task(
+                &record,
+                AttachTaskRequest {
+                    pid: std::process::id(),
+                    host_id: Some(h.state.host_id().clone()),
+                    session_id: SessionId("recovered".into()),
+                    account_id: AccountId("codex:work".into()),
+                    rex_block: None,
+                    native_session_id: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            h.state.landing_message_target(&published),
+            Some(record.as_str())
+        );
+        assert!(
+            !h.state
+                .message_landing(
+                    &published,
+                    "landing/prior/failed/one",
+                    "An older failure.",
+                    &readers
+                )
+                .unwrap()
+        );
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+        h.state
+            .landing_tick(DaemonState::now_secs() + 5)
+            .await
+            .unwrap();
+        let inbox = db.inbox(&record).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].wrapper_session, "recovered");
+        assert!(inbox[0].text.contains("Required"));
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
+    async fn a_reset_waiter_leaves_the_held_notice_for_another_reader() {
+        for (rejoin, reset_first) in [(false, false), (true, false), (true, true)] {
+            let h = WaitHarness::new().await;
+            let db = h.state.landing_store().unwrap();
+            let (first, _) = h.adopt_session("first").await;
+            let (record, _) = h.adopt_session("original").await;
+            let first_request = || LandRequest {
+                session_id: Some(vapor_proto::SessionId("first".into())),
+                types_lines: false,
+                ..wait_for_original()
+            };
+            h.state.register_landing(first_request()).await.unwrap();
+            h.state.register_landing(wait_for_original()).await.unwrap();
+            let writer = crate::tokens::Writer::Session {
+                session: "original".into(),
+            };
+            let old = h
+                .state
+                .register_waiting_landing(&writer, wait_for_original())
+                .await
+                .unwrap();
+            let row = db.landing(&old.landing.id).unwrap().unwrap();
+            assert_eq!(row.sessions.len(), 2);
+            assert_eq!(h.state.landing_message_target(&row), Some(record.as_str()));
+            let now = DaemonState::now_secs();
+            h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+            h.state.landing_tick(now + 5).await.unwrap();
+            assert!(db.inbox(&first).unwrap().is_empty());
+            assert!(db.inbox(&record).unwrap().is_empty());
+
+            db.inbox_reset("original", Some(&record), now + 6).unwrap();
+            if rejoin {
+                h.state.register_landing(wait_for_original()).await.unwrap();
+            }
+            if reset_first {
+                db.inbox_reset("first", Some(&first), now + 7).unwrap();
+                h.state.register_landing(first_request()).await.unwrap();
+            }
+            h.state.flush_expired_waiters(&db, now + 8);
+            assert!(db.inbox(&first).unwrap().is_empty());
+            for offset in [10, 11] {
+                h.state
+                    .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + offset);
+            }
+            assert!(db.inbox(&record).unwrap().is_empty());
+            let inbox = db.inbox(&first).unwrap();
+            assert_eq!(
+                inbox.len(),
+                usize::from(!reset_first),
+                "rejoin={rejoin}, reset_first={reset_first}"
+            );
+            if !reset_first {
+                assert!(inbox[0].text.contains("Required"));
+            }
+        }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
+    async fn a_retired_waiter_cannot_flush_a_held_notice_after_reregistration() {
+        let h = WaitHarness::new().await;
+        let db = h.state.landing_store().unwrap();
+        let (record, _) = h.adopt_session("original").await;
+        let writer = crate::tokens::Writer::Session {
+            session: "original".into(),
+        };
+        h.state
+            .register_waiting_landing(&writer, wait_for_original())
+            .await
+            .unwrap();
+        let now = DaemonState::now_secs();
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+        h.state.landing_tick(now + 5).await.unwrap();
+        assert!(db.inbox(&record).unwrap().is_empty());
+        db.inbox_reset("original", Some(&record), now + 6).unwrap();
+        h.state.register_landing(wait_for_original()).await.unwrap();
+        h.state
+            .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 10);
+        assert!(db.inbox(&record).unwrap().is_empty());
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
+    async fn a_reset_between_publication_and_enqueue_skips_the_old_recipient() {
+        let h = WaitHarness::new().await;
+        let db = h.state.landing_store().unwrap();
+        let (first, _) = h.adopt_session("first").await;
+        let (last, _) = h.adopt_session("last").await;
+        let register = |record: &str, wrapper: &str, at| {
+            db.landing_register(
+                &NewLanding {
+                    id: "l-reset",
+                    host: &h.state.host_id().0,
+                    repo: "vaportown/vapor",
+                    pr: 84,
+                    url: "https://github.com/vaportown/vapor/pull/84",
+                    merge: false,
+                    merge_method: "squash",
+                    upgrade_merge: false,
+                    preserve_merge: false,
+                    phase: "watching",
+                    state_json: "{}",
+                    session: Some((record, Some(wrapper))),
+                },
+                at,
+            )
+            .unwrap()
+            .0
+        };
+        register(&first, "first", 10);
+        register(&last, "last", 20);
+        let (published, readers) = h
+            .state
+            .landing_with_readers(&db, "l-reset")
+            .unwrap()
+            .unwrap();
+        let notify = |row: &LandingRow, key, eligible: &[Arc<LandingRecipient>]| {
+            h.state
+                .message_landing(row, key, "A check failed.", eligible)
+                .unwrap()
+        };
+        assert_eq!(
+            h.state.landing_message_target(&published),
+            Some(last.as_str())
+        );
+        db.inbox_reset("last", Some(&last), 30).unwrap();
+        assert!(notify(&published, "landing/l-reset/failed/one", &readers));
+        assert!(db.inbox(&last).unwrap().is_empty());
+        assert_eq!(db.inbox(&first).unwrap().len(), 1);
+        db.inbox_reset("first", Some(&first), 40).unwrap();
+        let key = "landing/l-reset/failed/two";
+        assert!(!notify(&published, key, &readers));
+        register(&last, "last", 50);
+        let (fresh, newer) = h
+            .state
+            .landing_with_readers(&db, "l-reset")
+            .unwrap()
+            .unwrap();
+        assert!(!notify(&published, key, &readers));
+        assert!(notify(&fresh, key, &newer));
+        assert!(notify(&fresh, key, &newer));
+        assert_eq!(db.inbox(&last).unwrap().len(), 1);
     }
 
     #[tokio::test]

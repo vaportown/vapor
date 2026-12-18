@@ -51,6 +51,11 @@ impl TitleWatch {
         }
     }
 
+    /// Drop both queued and partially read titles at a conversation boundary.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new(self.pause);
+    }
+
     /// Takes in a chunk of the client's output. Sequences may span chunks.
     pub fn feed(&mut self, chunk: &[u8]) {
         let mut rest = chunk;
