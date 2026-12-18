@@ -39,7 +39,25 @@ impl ChapterRead {
         let query = request.clone();
         handle.spawn(async move {
             let read = async {
-                let body = serde_json::to_value(&*query).ok()?;
+                let mut body = serde_json::to_value(&*query).ok()?;
+                if query.timeline.is_some() && query.expand.is_none() {
+                    let (200, bytes) = client
+                        .v2_get("/v2/meta", Duration::from_secs(3))
+                        .await
+                        .ok()?
+                    else {
+                        return None;
+                    };
+                    let meta: vapor_events::Meta = serde_json::from_slice(&bytes).ok()?;
+                    if meta.host != query.host_id || !meta.has_feature(chapters::FEATURE) {
+                        return None;
+                    }
+                    // Discover only on an initial open. Never retry a refused
+                    // expansion against a different source or an older host.
+                    if !meta.has_feature(chapters::TIMELINE_FEATURE) {
+                        body.as_object_mut()?.remove("timeline");
+                    }
+                }
                 crate::history_cli::read(&client, &home, "chapters", body)
                     .await
                     .ok()
@@ -58,6 +76,7 @@ impl ChapterRead {
 #[cfg_attr(test, derive(Debug))]
 enum Projection {
     All(SessionSummaries),
+    Timeline(SessionSummaries, Arc<ChapterQuery>, serde_json::Value),
     Receipts(
         SessionSummaries,
         Option<(Arc<ChapterQuery>, serde_json::Value)>,
@@ -71,6 +90,15 @@ async fn read_projection(
     open: Option<Arc<ChapterQuery>>,
 ) -> Option<Projection> {
     if let Ok(rows) = client.session_summaries(&query, home).await {
+        if let Some(request) = open.as_ref().filter(|q| q.timeline.is_some()) {
+            // The compact row attests only to the active source. Recheck
+            // older chapters while (and only while) they are open.
+            let body = serde_json::to_value(&**request).ok()?;
+            let reply = crate::history_cli::read(client, home, "chapters", body)
+                .await
+                .unwrap_or(serde_json::Value::Null);
+            return Some(Projection::Timeline(rows, request.clone(), reply));
+        }
         return Some(Projection::All(rows));
     }
     // Learn which optional fields this host accepts only after the first read
@@ -86,7 +114,8 @@ async fn read_projection(
         return None;
     };
     let meta: vapor_events::Meta = serde_json::from_slice(&body).ok()?;
-    if meta.host != query.host_id
+    if open.as_ref().is_some_and(|q| q.timeline.is_some())
+        || meta.host != query.host_id
         || !meta.has_feature(chapters::FEATURE)
         || !meta.has_feature(chapters::SUMMARIES_FEATURE)
         || meta.has_feature(chapters::REPLY_EXCERPT_FEATURE)
@@ -305,25 +334,28 @@ impl SummaryPanel {
             self.denied.push((read.query.clone(), now + REFRESH));
         }
         let mut due = issued + REFRESH;
+        if let Some(Projection::All(rows) | Projection::Timeline(rows, _, _)) = &next {
+            if let Some((previous, _)) = &self.last
+                && read.needs_completion_recheck(previous, state, rows)
+            {
+                self.awaiting_index = Some((previous.clone(), issued + INDEX_WINDOW));
+            }
+            if self.awaiting_index.as_ref().is_some_and(|(working, end)| {
+                issued < *end && read.needs_completion_recheck(working, state, rows)
+            }) {
+                due = issued + COMPLETION_RECHECK;
+            } else {
+                self.awaiting_index = None;
+            }
+        }
         let applied = match next {
             Some(Projection::Receipts(rows, check)) => {
                 state.apply_receipt_summaries(&read, rows, check)
             }
-            Some(Projection::All(rows)) => {
-                if let Some((previous, _)) = &self.last
-                    && read.needs_completion_recheck(previous, state, &rows)
-                {
-                    self.awaiting_index = Some((previous.clone(), issued + INDEX_WINDOW));
-                }
-                if self.awaiting_index.as_ref().is_some_and(|(working, end)| {
-                    issued < *end && read.needs_completion_recheck(working, state, &rows)
-                }) {
-                    due = issued + COMPLETION_RECHECK;
-                } else {
-                    self.awaiting_index = None;
-                }
-                state.apply_session_summaries(&read, Some(rows))
+            Some(Projection::Timeline(rows, query, value)) => {
+                state.apply_timeline_summaries(&read, rows, query, value)
             }
+            Some(Projection::All(rows)) => state.apply_session_summaries(&read, Some(rows)),
             None => state.apply_session_summaries(&read, None),
         };
         if !applied {
@@ -375,6 +407,8 @@ mod tests {
                 session_id: Some("wrap".into()),
                 expand: Some(3),
                 completion_only: false,
+                timeline: None,
+                earlier: None,
             });
             let call = ChapterRead::start(
                 request,
@@ -675,6 +709,18 @@ mod tests {
         );
     }
 
+    // spec[verify session.timeline.one-across-harnesses]
+    #[tokio::test]
+    async fn a_successful_compact_refresh_cannot_retain_a_withdrawn_earlier_chapter() {
+        let result = retry_projection("station", &[chapters::TIMELINE_FEATURE], None).await;
+        let Some(Projection::Timeline(rows, query, reply)) = result else {
+            panic!("the chapter must be rechecked")
+        };
+        assert_eq!(rows.host_id, "station");
+        assert_eq!(query.expand, Some(1));
+        assert!(reply.is_null());
+    }
+
     async fn retry_projection(
         host: &str,
         features: &[&str],
@@ -695,12 +741,15 @@ mod tests {
         query
             .tasks
             .push(serde_json::from_value(pass.clone()).unwrap());
+        let timeline = features.contains(&chapters::TIMELINE_FEATURE);
         let detail = ChapterQuery {
             host_id: "station".into(),
             task_id: "task".into(),
             session_id: Some("wrapper".into()),
-            expand: None,
+            expand: timeline.then_some(1),
             completion_only: false,
+            timeline: timeline.then(|| "codex:be091036101ef54cb90cfb22".into()),
+            earlier: timeline.then(|| "claude:82ad9c90e8efc1122ff0194a".into()),
         };
         let mut meta = json!({"host":host,"features":[
             {"name":chapters::FEATURE},{"name":chapters::SUMMARIES_FEATURE}
@@ -724,6 +773,12 @@ mod tests {
                 steps.push((batches, 200, empty, Some(json!(next))));
             }
             Some(false) => {}
+            None if timeline => {
+                steps = vec![
+                    (batches, 200, empty, Some(json!(query))),
+                    ("GET /v1/history/chapters?", 403, json!({}), None),
+                ];
+            }
             None => steps.extend([
                 (
                     batches,
@@ -744,6 +799,17 @@ mod tests {
                 let mut line = String::new();
                 stream.read_line(&mut line).await.unwrap();
                 assert!(line.starts_with(prefix));
+                if timeline && prefix.starts_with("GET") {
+                    assert!(
+                        line.contains("timeline=codex:be091036101ef54cb90cfb22"),
+                        "{line}"
+                    );
+                    assert!(
+                        line.contains("earlier=claude:82ad9c90e8efc1122ff0194a"),
+                        "{line}"
+                    );
+                    assert!(line.contains("expand=1"));
+                }
                 let mut len = 0usize;
                 loop {
                     line.clear();

@@ -40,7 +40,59 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
 }
 
-type Origin = Option<Extension<ConnectInfo<Peer>>>;
+pub(crate) type Origin = Option<Extension<ConnectInfo<Peer>>>;
+
+/// Do not trust a caller-supplied PID, including when a remote registration
+/// is permitted. Only the wrapper that owns this local socket can contribute.
+pub(crate) async fn registration(
+    state: &DaemonState,
+    task: &vapor_proto::TaskRecord,
+    peer: Origin,
+) {
+    let Some(pid) = task.pid.filter(|pid| *pid > 0) else {
+        return;
+    };
+    let Some(Extension(ConnectInfo(peer))) = peer else {
+        return;
+    };
+    if task.host_id.as_ref() != Some(state.host_id())
+        || task
+            .session_id
+            .as_ref()
+            .is_none_or(|w| w.0.starts_with("mission-"))
+    {
+        return;
+    }
+    let Some(native) = task
+        .facets
+        .get(vapor_proto::NATIVE_SESSION_FACET)
+        .and_then(|v| v["id"].as_str())
+    else {
+        return;
+    };
+    let Some(sid) = vapor_app_core::presenter::trail_session_id(task.provider.as_str(), native)
+    else {
+        return;
+    };
+    let state = state.clone();
+    let task = task.clone();
+    let _ = crate::blocking::run(move || {
+        let owner = match peer {
+            Peer::Process(a) => a == pid,
+            Peer::Tcp { server, client } => {
+                vapor_os::peer::owns_loopback_connection(pid, client, server)
+            }
+            Peer::Unknown => false,
+        };
+        if owner
+            && let Some(birth) = vapor_os::peer::process_birth(pid)
+            && let Ok(db) = state.vapor_store()
+        {
+            let _ = db.remember_chapter_source(&state.host_id().0, &task, &birth, &sid);
+        }
+    })
+    .await;
+}
 
 fn refusal(
     state: &DaemonState,
@@ -572,6 +624,10 @@ mod tests {
                 expected
             );
             assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
+            assert_eq!(
+                meta.has_feature(vapor_proto::chapters::TIMELINE_FEATURE),
+                expected
+            );
             assert_eq!(meta.has_feature("history-session-summaries-v1"), expected);
             assert_eq!(meta.has_feature("history-session-summaries-v2"), expected);
             assert_eq!(meta.has_feature("history-reply-excerpt-v1"), expected);

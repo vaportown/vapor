@@ -1757,6 +1757,34 @@
       "after": "For a collapsed chapter, each reply also includes",
       "expect": []
     },
+    "history.timeline-source": {
+      "path": "crates/vapor-proto/src/chapters.rs",
+      "before": "pub const MAX_EARLIER_SOURCES: usize = 4;",
+      "after": "pub const MAX_EARLIER_SOURCES: usize = 8;",
+      "expect": ["history.timeline"],
+      "expectBroken": []
+    },
+    "history.timeline-identity": {
+      "path": "crates/vapord/src/http.rs",
+      "before": "crate::prompt_history::registration(&state, &task, peer).await;",
+      "after": "crate::prompt_history::registration(&state, &task, None).await;",
+      "expect": ["history.timeline"],
+      "expectBroken": ["history.timeline"]
+    },
+    "history.timeline-doc": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "up to four verified local conversations",
+      "after": "up to eight verified local conversations",
+      "expect": ["history.timeline"]
+    },
+    "history.timeline-control": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "For a collapsed chapter, the reply also includes",
+      "after": "For a collapsed chapter, a reply also includes",
+      "expect": []
+    },
     "history.original-source": {
       "path": "crates/vapord/src/chapter_media.rs",
       "before": "if before.exclusions {",
@@ -1790,7 +1818,7 @@
       "path": "docs/prompt-history.md",
       "before": "Vapor ships with Trail 0.6.12",
       "after": "Vapor ships with Trail 0.6.5",
-      "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"]
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"]
     },
     "history.import-encoded-field": {
       "path": "crates/vapord/src/connections.rs",
@@ -1924,14 +1952,14 @@
       "path": "scripts/stage-trail.sh",
       "before": "name=vapor-trail-$version",
       "after": "name=trail",
-      "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": ["trail.bundle"]
     },
     "trail.stage-guard": {
       "path": "scripts/stage-trail.sh",
       "before": "[ \"$actual\" = \"$expected\" ]",
       "after": "[ \"$actual\" != \"$expected\" ]",
-      "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "telemetry.rotate-id": {
@@ -5906,21 +5934,21 @@
       "path": "scripts/stage-trail.sh",
       "before": "version=0.6.12",
       "after": "version=0.6.6",
-      "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": ["trail.bundle"]
     },
     "trail.digest": {
       "path": "scripts/trail-release.sha256",
       "before": "498a0b77e843b7f2",
       "after": "098a0b77e843b7f2",
-      "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "trail.path": {
       "path": "crates/vapor-providers/src/trail.rs",
       "before": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.12\";",
       "after": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.6\";",
-      "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "trail.control": {

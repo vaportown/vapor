@@ -10,8 +10,38 @@ pub use media::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Local input to a scope digest. A rename or progress update may change the
+/// displayed text while the person is reading. A different instruction, workflow,
+/// wrapper or project must end that read. Never publish these inputs in a reply.
+pub fn visit_scope(task: &crate::TaskRecord) -> impl Serialize + '_ {
+    // note_conversation replaces the resume target on a verified copy.
+    // Its native ID and account are independently checked on both sides.
+    let mut resume = task.facets.get(crate::RESUME_FACET).cloned();
+    if let Some(fields) = resume.as_mut().and_then(serde_json::Value::as_object_mut) {
+        fields.remove("id");
+        fields.remove("account_id");
+    }
+    (
+        &task.host_id,
+        &task.id,
+        &task.session_id,
+        task.created_at_secs,
+        task.origin,
+        &task.cwd,
+        &task.project,
+        &task.prompt,
+        task.facets.get("vapor.mission"),
+        task.facets.get("vapor.workflow"),
+        resume,
+    )
+}
+
 /// This local daemon serves verified session chapters through its person transport.
 pub const FEATURE: &str = "history-chapters-v1";
+pub const TIMELINE_FEATURE: &str = "history-session-timeline-v1";
+pub const MAX_EARLIER_SOURCES: usize = 4;
+pub const MAX_EARLIER_CHAPTERS: usize = 128;
+pub const MAX_EARLIER_BYTES: usize = 256 * 1024;
 pub const COMPLETION_FEATURE: &str = "history-turn-completion-v1";
 pub const SUMMARIES_FEATURE: &str = "history-session-summaries-v1";
 /// Optional Trail identity on each requested row. Legacy replies keep their original shape.
@@ -220,6 +250,12 @@ pub struct ChapterQuery {
     pub expand: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub completion_only: bool,
+    /// Opt in with the exact current native Trail key. Legacy readers omit both fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<String>,
+    /// Select a chapter within a previously verified earlier source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<String>,
 }
 
 impl ChapterQuery {
@@ -229,12 +265,74 @@ impl ChapterQuery {
             && self.session_id.as_deref().is_none_or(id)
             && (!self.completion_only || (self.session_id.is_some() && self.expand.is_none()))
             && self.expand.is_none_or(|n| (1..=8192).contains(&n))
+            && match self.timeline.as_deref() {
+                None => self.earlier.is_none(),
+                Some(current) => {
+                    self.session_id.is_some()
+                        && !self.completion_only
+                        && valid_trail_id(current)
+                        && self.earlier.as_deref().is_none_or(|source| {
+                            source != current && self.expand.is_some() && valid_trail_id(source)
+                        })
+                }
+            }
     }
 }
 
 #[cfg(test)]
 mod compact_tests {
     use super::*;
+
+    // spec[verify session.timeline.one-across-harnesses]
+    #[test]
+    fn a_timeline_names_the_current_source_before_an_earlier_chapter_can_be_requested() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/session-timeline-v1.json")).unwrap();
+        assert_eq!(fixture["feature"], TIMELINE_FEATURE);
+        let parse = |v: serde_json::Value| serde_json::from_value::<ChapterQuery>(v).unwrap();
+        assert!(parse(fixture["query"].clone()).valid());
+        let expanded = parse(fixture["expand_query"].clone());
+        assert!(expanded.valid());
+        for changed in [
+            ChapterQuery {
+                session_id: None,
+                ..expanded.clone()
+            },
+            ChapterQuery {
+                expand: None,
+                ..expanded.clone()
+            },
+            ChapterQuery {
+                timeline: None,
+                ..expanded.clone()
+            },
+            ChapterQuery {
+                earlier: expanded.timeline.clone(),
+                ..expanded.clone()
+            },
+            ChapterQuery {
+                earlier: Some("other/path".into()),
+                ..expanded.clone()
+            },
+            ChapterQuery {
+                timeline: Some("invalid".into()),
+                ..expanded.clone()
+            },
+            ChapterQuery {
+                completion_only: true,
+                expand: None,
+                earlier: None,
+                ..expanded.clone()
+            },
+        ] {
+            assert!(!changed.valid());
+        }
+        let legacy =
+            parse(serde_json::json!({"host_id":"desk","task_id":"task","session_id":"wrapper"}));
+        assert!(legacy.valid());
+        let wire = serde_json::to_value(legacy).unwrap();
+        assert!(wire.get("timeline").is_none() && wire.get("earlier").is_none());
+    }
 
     // spec[verify summary.final.fallback] spec[verify naming.compat.features]
     #[test]
