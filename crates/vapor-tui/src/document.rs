@@ -77,7 +77,22 @@ impl Document {
                 ];
             }
         }
-        for run in blocks.iter_mut().flat_map(|block| &mut block.runs) {
+        Self::with_citations(source, blocks)
+    }
+
+    /// Keep the original address in the source and the reader's target.
+    /// The rendered reply can use the same app and page labels as Forum.
+    pub(crate) fn reply(source: &str) -> Self {
+        Self::with_citations(source, markdown_document(source))
+    }
+
+    fn with_citations(source: &str, mut blocks: Vec<MarkdownBlock>) -> Self {
+        for run in blocks.iter_mut().flat_map(|block| {
+            block
+                .runs
+                .iter_mut()
+                .chain(block.cells.iter_mut().flat_map(|cell| &mut cell.runs))
+        }) {
             if run.destination
                 && !run.code
                 && let Some(url) = run
@@ -618,6 +633,19 @@ mod tests {
         assert!(doc.text().contains("vapor://library/missing"));
         assert_eq!(source_text(&source), source);
         assert!(Document::read(&source).text().contains(saved));
+        let mixed = format!(
+            "| Map | Step |\n| --- | --- |\n| [North]({saved}) | [{saved}](https://example.org) |\n\n`{saved}`\n\n{source}"
+        );
+        let reply = Document::reply(&mixed);
+        assert!(
+            reply.text().contains("North (Links · p2)"),
+            "{}",
+            reply.text()
+        );
+        assert!(reply.text().contains("Map (Links · p2)"));
+        assert!(reply.text().contains("vapor://library/missing"));
+        assert_eq!(reply.text().matches(saved).count(), 2);
+        assert_eq!(reply.text().matches("https://example.org").count(), 2);
     }
 
     #[test]

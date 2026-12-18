@@ -162,7 +162,7 @@ impl Guide {
             guide.action("i new chat");
         }
         if state.workspace == WorkspaceTab::Sessions {
-            if state.viewing_diagram() {
+            if state.viewing_attachment_detail() {
                 guide.action("Esc back to original");
                 guide.action("x collapse original");
             } else if state.original.is_some() {

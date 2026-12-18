@@ -72,7 +72,13 @@ fn article() -> serde_json::Value {
 fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
     let (mut state, now) = open_turn();
     state.set_terminal_width(39);
-    let _ = checkpoint(&state, 39, "chip-open.svg");
+    let opened = checkpoint(&state, 39, "chip-open.svg");
+    assert!(
+        opened.contains(URL)
+            && opened.contains("Map (Links · p2)")
+            && !opened.contains("vapor://library"),
+        "{opened}"
+    );
     state.handle_key(KeyCode::End);
     let before = checkpoint(&state, 39, "chip-turn.svg");
     assert!(
