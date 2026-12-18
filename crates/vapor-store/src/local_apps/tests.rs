@@ -895,6 +895,27 @@ fn unversioned_foreign_or_previously_used_databases_are_never_initialized() {
 }
 
 #[test]
+fn two_windows_can_refresh_an_initialized_library_while_the_other_closes() {
+    let mut client = Client::new();
+    client.send(Create {
+        name: "Books".into(),
+    });
+    let initial = list(&client.root);
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let read = || {
+            start.wait();
+            for _ in 0..16 {
+                assert_eq!(list(&client.root), initial);
+            }
+        };
+        let second = scope.spawn(read);
+        read();
+        second.join().unwrap();
+    });
+}
+
+#[test]
 fn two_windows_can_open_a_new_library_together() {
     let root = app_test_parent()
         .unwrap()

@@ -175,12 +175,12 @@ pub fn execute(directory: &Path, request: AppsRequest) -> Result<AppsReply> {
     {
         return Err(STALE);
     }
-    // Two windows can open Apps together on first launch. Keep another window
-    // from reading a new, empty file before its schema and signer commit.
-    // Release the guard immediately for initialized libraries. SQLite orders
-    // all subsequent commands, including those from other processes.
-    static FIRST_OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let guard = FIRST_OPEN.lock().map_err(|_| DATABASE)?;
+    // Opening a window checks SQLite's journal files. Closing the last
+    // connection removes them, even for a read of an initialized library.
+    // Hold the guard from the private-file checks through connection drop.
+    // SQLite still orders writes from other processes.
+    static LIBRARY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LIBRARY.lock().map_err(|_| DATABASE)?;
     let (path, _) = prepare_app_database(directory).map_err(|_| DATABASE)?;
     let db = SqliteConn::open_observer(&path).map_err(|_| DATABASE)?;
     db.set_busy_timeout(Duration::from_secs(2))
@@ -188,12 +188,8 @@ pub fn execute(directory: &Path, request: AppsRequest) -> Result<AppsReply> {
     let mut db = db.into_companion_connection();
     let first_open = list && uninitialized(&db)?;
     if first_open {
-        // Leave the guard in its original scope so it outlives the connection
-        // and SQLite's cleanup of the first journal.
         db.execute_batch("PRAGMA journal_mode=WAL;")
             .map_err(|_| DATABASE)?;
-    } else {
-        drop(guard);
     }
     // Bound the separate version history as well as the app snapshot.
     db.execute_batch(

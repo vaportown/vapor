@@ -896,20 +896,14 @@ impl DaemonState {
             .map(|run| {
                 let db = db.clone();
                 async move {
-                    let result = self.reconcile_mission(&db, &run, now).await;
-                    let backoff = if run.estimated_settlement {
-                        (300u64, 86400u64)
-                    } else if run.launch_claimed {
-                        (15, 60)
-                    } else {
-                        (30, 1800)
-                    };
-                    let delay = backoff
-                        .0
-                        .saturating_mul(1u64 << run.retry_count.min(12))
-                        .min(backoff.1);
-                    db.mission_defer_recovery(host, &run, now.saturating_add(delay))?;
-                    result
+                    recover_with_backoff(
+                        &db,
+                        host,
+                        &run,
+                        now,
+                        self.reconcile_mission(&db, &run, now),
+                    )
+                    .await
                 }
             })
             .buffer_unordered(2);
@@ -933,6 +927,30 @@ impl DaemonState {
                 .map_or(limit, |due| due.saturating_sub(now).clamp(1, limit)),
         )
     }
+}
+
+async fn recover_with_backoff(
+    db: &VaporStore,
+    host: &str,
+    run: &StoredMissionRun,
+    now: u64,
+    reconcile: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let backoff = if run.estimated_settlement {
+        (300u64, 86400u64)
+    } else if run.launch_claimed {
+        (15, 60)
+    } else {
+        (30, 1800)
+    };
+    let delay = backoff
+        .0
+        .saturating_mul(1u64 << run.retry_count.min(12))
+        .min(backoff.1);
+    // Set the retry before the first receipt read. A concurrent SessionEnded
+    // resets even a first attempt (retry_count zero) and must stay due.
+    db.mission_defer_recovery(host, run, now.saturating_add(delay))?;
+    reconcile.await
 }
 
 async fn measured(home: &FsPath, run: &MissionRun) -> Option<MeasuredFuel> {
@@ -1040,6 +1058,44 @@ mod tests {
         let status = response.status();
         let data = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&data).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn mission_exit_during_recovery_remains_due() {
+        let host = "test-host";
+        let db = VaporStore::open_in_memory(host).unwrap();
+        let cmd = serde_json::from_value(json!({
+            "host":host,"mission_id":"sample","request_id":"new","expected_revision":0,
+            "action":{"kind":"create","brief":{"title":"Review","project":"sample","cwd":"/work",
+                "instructions":"Check both drafts","work_class":"routine","daily_microfuel":0,
+                "capacity_microfuel":100,"estimate_microfuel":20,"wake":{"kind":"at","at_secs":100}}}
+        })).unwrap();
+        db.mission_command(host, &cmd, 100).unwrap();
+        let id = db.mission_admit(host, 100).unwrap().unwrap().id;
+        assert!(db.mission_claim_launch(host, &id).unwrap());
+        let run = db
+            .mission_due_recoveries(host, 100, 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        // The wrapper finishes between the receipt read and a slow Rex reply.
+        recover_with_backoff(&db, host, &run, 100, async {
+            db.mission_retry_run(host, &id)
+        })
+        .await
+        .unwrap();
+        assert_eq!(db.mission_next_recovery(host).unwrap(), Some(0));
+        let due = db
+            .mission_due_recoveries(host, 100, 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(due.retry_count, 0);
+        assert!(!due.estimated_settlement);
+        recover_with_backoff(&db, host, &due, 100, async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(db.mission_next_recovery(host).unwrap(), Some(115));
     }
 
     #[tokio::test]

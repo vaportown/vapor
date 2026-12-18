@@ -283,6 +283,22 @@ class IntegrationScopes(unittest.TestCase):
         self.add("scripts/test-daemon-restart-guard.py", "fixture change")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
 
+    def test_mission_edit_alone_qualifies_the_release_archives(self):
+        self.add("scripts/test-mission-edit.py", "fixture change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
+    def test_runtime_suite_plan_qualifies_the_release_archives(self):
+        self.add("scripts/runtime-suites.py", "runtime suite change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
+    def test_host_health_record_alone_qualifies_the_release_archives(self):
+        self.add("scripts/test-host-health-record.py", "fixture change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
+    def test_nested_host_health_fixture_alone_qualifies_the_release_archives(self):
+        self.add("scripts/test-passive-host-health.py", "fixture change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
     def test_selection_disclosure_fixture_alone_qualifies_the_release_archives(self):
         self.add("scripts/test-selection-disclosure.py", "fixture change")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
