@@ -56,6 +56,7 @@ nix = { version = "0.28", features = ["signal", "process"] }
 
 [dev-dependencies]
 portable-pty = { workspace = true }
+vapor-vt.workspace = true
 vapor-test-support = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
