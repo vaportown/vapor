@@ -31,6 +31,24 @@ fn profile(name: &str) -> AccountRecord {
     }
 }
 
+// spec[verify harness.identity.not-fungible]
+#[test]
+fn an_observation_from_a_different_directory_cannot_refresh_the_enrollment() {
+    let row = profile("office");
+    let mut ledger = PoolLedger::new();
+    ledger.upsert_account(row.clone());
+    let mut different = row.clone();
+    different.config_dir.as_mut().unwrap().push(' ');
+    let mut inventory = LocalAccountInventory::default();
+    inventory.add_native(different, Some("1".repeat(64)), true);
+    let result = inventory.apply(&mut ledger, 0);
+    assert_eq!(
+        result.response.inventory[0].reason.as_deref(),
+        Some("conflict")
+    );
+    assert_eq!(ledger.get_account(&row.id), Some(&row));
+}
+
 #[test]
 fn verified_aliases_do_not_create_capacity_and_repeat_import_preserves_owner_hold() {
     let mut ledger = PoolLedger::new();

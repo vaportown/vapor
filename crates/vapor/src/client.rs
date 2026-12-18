@@ -436,10 +436,12 @@ impl LocalPoolStore {
             if !raw.trim().is_empty() {
                 let persisted: PersistedPool = serde_json::from_str(&raw)
                     .map_err(|e| format!("failed to parse local pool `{}`: {e}", path.display()))?;
-                for acc in persisted.accounts {
+                for mut acc in persisted.accounts {
                     if vapor_providers::onboarding::is_retired_managed_codex(&acc) {
                         continue;
                     }
+                    // A persisted file cannot attest to the current provider sign-in.
+                    acc.facets.remove(vapor_proto::NATIVE_LOGIN);
                     ledger.upsert_account(acc);
                 }
                 policy = persisted.policy;
@@ -471,7 +473,8 @@ impl LocalPoolStore {
     }
 
     /// Inserts or updates an account and persists to disk if a path is configured.
-    pub fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
+    pub fn upsert_account(&self, mut account: AccountRecord) -> Result<AccountRecord, String> {
+        account.facets.remove(vapor_proto::NATIVE_LOGIN);
         let mut guard = self
             .state
             .lock()
@@ -4856,6 +4859,33 @@ exit 1
         let resp = parse_http_response(raw).unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, br#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn standalone_pool_cannot_keep_a_provider_display_as_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let mut stale = sample_account("claude:old");
+        stale.facets.insert(
+            vapor_proto::NATIVE_LOGIN.into(),
+            serde_json::json!({
+                "email":"old@example.test","plan":"pro","observed_at_secs":1
+            }),
+        );
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"accounts":[&stale]})).unwrap(),
+        )
+        .unwrap();
+        let store = LocalPoolStore::open(path.clone()).unwrap();
+        assert_eq!(store.snapshot().unwrap().accounts[0].login_email(), None);
+        let stored = store.upsert_account(stale).unwrap();
+        assert_eq!(stored.login_email(), None);
+        assert!(
+            !std::fs::read_to_string(path)
+                .unwrap()
+                .contains("old@example.test")
+        );
     }
 
     #[test]

@@ -86,7 +86,7 @@ impl EnrollmentScan {
 }
 
 fn same_directory(a: &AccountRecord, b: &AccountRecord) -> bool {
-    a.config_dir.as_deref().map(clean_path) == b.config_dir.as_deref().map(clean_path)
+    a.config_dir.as_deref().map(Path::new) == b.config_dir.as_deref().map(Path::new)
 }
 
 fn enrollment<'a>(rows: &'a [AccountRecord], record: &AccountRecord) -> Option<&'a AccountRecord> {
@@ -152,27 +152,18 @@ fn include_enrolled_local_codex(
 
 fn probe_codex_logins(
     accounts: &[AccountRecord],
-    existing: &[AccountRecord],
     bin: &str,
-    host_id: Option<&HostId>,
-    hostname: &str,
     same_user: bool,
+    compare: bool,
 ) -> Vec<(
     Option<ProfileStamp>,
     Option<crate::codex_rpc::OnboardingLogin>,
 )> {
-    let multiple_codex = accounts
-        .iter()
-        .filter(|r| r.provider == ProviderKind::Codex)
-        .count()
-        > 1;
-    let retired_active = existing.iter().any(|row| {
-        crate::host_identity::local_enrollment(row, host_id, hostname) && retired_in_use(row)
-    });
-
     let mut stamps: Vec<Option<ProfileStamp>> = vec![None; accounts.len()];
-    let mut unique_paths: Vec<(&Path, bool, Vec<usize>)> = Vec::new();
-    let mut by_clean: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unique_paths: Vec<(&Path, Vec<usize>)> = Vec::new();
+    // Import checks for conflicts more broadly. A native observation belongs
+    // only to its directory, including Unix spaces and backslashes.
+    let mut by_path: BTreeMap<&Path, usize> = BTreeMap::new();
     for (idx, record) in accounts.iter().enumerate() {
         if record.provider != ProviderKind::Codex {
             continue;
@@ -183,23 +174,11 @@ fn probe_codex_logins(
         let path = Path::new(raw_dir);
         stamps[idx] = ProfileStamp::read(path);
         if same_user {
-            // A former alias can be the last profile on disk. Its email alone
-            // cannot clear the block, even when there is no peer left to scan.
-            let compare = multiple_codex
-                || (existing.iter().any(|row| {
-                    row.provider == ProviderKind::Codex
-                        && row.config_dir.as_deref().map(clean_path) == Some(clean_path(raw_dir))
-                        && needs_verified_seat(&provider_readiness(row))
-                }) && !retired_active);
-            let cleaned = clean_path(raw_dir).to_owned();
-            if let Some(&slot) = by_clean.get(&cleaned) {
-                unique_paths[slot].1 |= compare;
-                unique_paths[slot].2.push(idx);
-            } else {
-                let slot = unique_paths.len();
-                by_clean.insert(cleaned, slot);
-                unique_paths.push((path, compare, vec![idx]));
-            }
+            let slot = by_path.entry(path).or_insert_with(|| {
+                unique_paths.push((path, Vec::new()));
+                unique_paths.len() - 1
+            });
+            unique_paths[*slot].1.push(idx);
         }
     }
 
@@ -217,7 +196,7 @@ fn probe_codex_logins(
                             let mut local = Vec::new();
                             loop {
                                 let pos = next.fetch_add(1, Ordering::Relaxed);
-                                let Some((path, compare, _)) = unique_paths.get(pos) else {
+                                let Some((path, _)) = unique_paths.get(pos) else {
                                     break;
                                 };
                                 let remaining = deadline
@@ -226,7 +205,7 @@ fn probe_codex_logins(
                                 let login = (!remaining.is_zero())
                                     .then(|| {
                                         crate::codex_rpc::onboarding_login(
-                                            bin, path, *compare, remaining,
+                                            bin, path, compare, remaining,
                                         )
                                     })
                                     .flatten();
@@ -243,7 +222,7 @@ fn probe_codex_logins(
             });
         for chunk in worker_results {
             for (pos, login) in chunk {
-                for &idx in &unique_paths[pos].2 {
+                for &idx in &unique_paths[pos].1 {
                     logins[idx] = login.clone();
                 }
             }
@@ -251,6 +230,23 @@ fn probe_codex_logins(
     }
 
     stamps.into_iter().zip(logins).collect()
+}
+
+/// Refresh local displays in the same bounded batch as onboarding. Use
+/// the effective credential store. The billing probe pins a different one.
+pub fn codex_displays(
+    rows: &[AccountRecord],
+    bin: &str,
+    now: u64,
+    compare: bool,
+) -> Vec<NativeCodexDisplay> {
+    let results = probe_codex_logins(rows, bin, true, compare);
+    rows.iter()
+        .zip(results)
+        .filter_map(|(row, (stamp, login))| {
+            NativeCodexDisplay::capture(row, stamp?, &login?, now, compare)
+        })
+        .collect()
 }
 
 /// Read the declared local profile sources. Other machines' directories and
@@ -291,8 +287,26 @@ fn discover_local_inventory_for_host(
         .cloned()
         .collect();
     let same_user = std::env::var_os("HOME").is_some_and(|value| Path::new(&value) == home);
-    let mut codex_results =
-        probe_codex_logins(&accounts, existing, &bin, host_id, &hostname, same_user);
+    let mut codex = accounts
+        .iter()
+        .filter(|r| r.provider == ProviderKind::Codex);
+    let first = codex.next();
+    let retired_active = existing.iter().any(|row| {
+        crate::host_identity::local_enrollment(row, host_id, &hostname) && retired_in_use(row)
+    });
+
+    // A former alias can be the last profile on disk. Its email alone
+    // cannot clear the block, even when there is no peer left to scan.
+    let compare = codex.next().is_some()
+        || (!retired_active
+            && first.is_some_and(|candidate| {
+                existing.iter().any(|row| {
+                    row.provider == ProviderKind::Codex
+                        && same_directory(row, candidate)
+                        && needs_verified_seat(&provider_readiness(row))
+                })
+            }));
+    let mut codex_results = probe_codex_logins(&accounts, &bin, same_user, compare);
     // Slow Codex profiles cannot spend Claude's sign-in budget.
     let claude_deadline = Instant::now() + Duration::from_secs(6);
     let root = home.join(".config/vapor/profiles");
@@ -317,19 +331,13 @@ fn discover_local_inventory_for_host(
             // report the candidate without attributing the current user's login to it.
             let (stamp, login) = std::mem::take(&mut codex_results[idx]);
             if let Some(login) = login {
-                key = login.identity;
+                key = login.identity.clone();
                 login_hint = Some(login.email.to_lowercase());
-                if !managed_by_vapor
-                    && let Some(stamp) = stamp
+                if let Some(stamp) = stamp
                     && let Ok(time) =
                         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    && let Some(display) = NativeCodexDisplay::capture(
-                        &record,
-                        stamp,
-                        login.email,
-                        login.plan,
-                        time.as_secs(),
-                    )
+                    && let Some(display) =
+                        NativeCodexDisplay::capture(&record, stamp, &login, time.as_secs(), compare)
                 {
                     out.native_displays.push(display);
                 }

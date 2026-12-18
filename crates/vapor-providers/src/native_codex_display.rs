@@ -8,14 +8,31 @@ use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ProfileStamp {
+    auth: FileStamp,
+    config: Option<FileStamp>,
+}
+
+impl ProfileStamp {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let auth = FileStamp::read(path.join("auth.json").symlink_metadata().ok()?)?;
+        let config = match path.join("config.toml").symlink_metadata() {
+            Ok(meta) => Some(FileStamp::read(meta)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => return None,
+        };
+        Some(Self { auth, config })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
     length: u64,
     modified: SystemTime,
     #[cfg(unix)]
     file: (u64, u64),
 }
-impl ProfileStamp {
-    pub(crate) fn read(path: &Path) -> Option<Self> {
-        let meta = path.join("auth.json").symlink_metadata().ok()?;
+impl FileStamp {
+    fn read(meta: std::fs::Metadata) -> Option<Self> {
         if !meta.is_file() {
             return None;
         }
@@ -37,17 +54,21 @@ pub struct NativeCodexDisplay {
     plan: Option<String>,
     email: String,
     stamp: ProfileStamp,
+    label: String,
+    subject: Option<String>,
+    compared: bool,
 }
 impl NativeCodexDisplay {
     pub(crate) fn capture(
         row: &AccountRecord,
         stamp: ProfileStamp,
-        email: String,
-        plan: Option<String>,
+        login: &crate::codex_rpc::OnboardingLogin,
         observed: u64,
+        compared: bool,
     ) -> Option<Self> {
+        let email = vapor_proto::login_address(&login.email)?.to_owned();
         let profile = PathBuf::from(row.config_dir.as_deref()?);
-        if ProfileStamp::read(&profile) != Some(stamp.clone()) {
+        if !profile.is_absolute() || ProfileStamp::read(&profile).as_ref() != Some(&stamp) {
             return None;
         }
         Some(Self {
@@ -55,55 +76,54 @@ impl NativeCodexDisplay {
             profile,
             stamp,
             email,
-            plan,
+            plan: login.plan.clone(),
             observed,
+            label: row.label.clone(),
+            subject: login.identity.clone(),
+            compared,
         })
-    }
-    /// Asks the profile's own Codex app-server who is signed in. Vapor-created profiles
-    /// keep their labels.
-    pub fn observe(row: &AccountRecord, home: &Path, bin: &str, now: u64) -> Option<Self> {
-        let profile = Path::new(row.config_dir.as_deref()?);
-        if !Self::presentable(row) || profile.starts_with(home.join(".config/vapor/profiles")) {
-            return None;
-        }
-        let stamp = ProfileStamp::read(profile)?;
-        let timeout = std::time::Duration::from_secs(5);
-        let login = crate::codex_rpc::onboarding_login(bin, profile, false, timeout)?;
-        Self::capture(row, stamp, login.email, login.plan, now)
     }
 
     pub fn id(&self) -> &AccountId {
         &self.id
     }
 
+    /// A single profile needs a new comparison when a peer appears. A missing
+    /// identity after an attempted comparison should keep the usual cache lifetime.
+    pub fn comparison_attempted(&self) -> bool {
+        self.compared
+    }
+
     /// False once the observation nears expiry or the sign-in file changes.
     pub fn fresh_for_probe(&self, row: &AccountRecord, now: u64) -> bool {
-        row.id == self.id
+        self.current(row, now, 600)
+    }
+
+    fn current(&self, row: &AccountRecord, now: u64, lifetime: u64) -> bool {
+        row.provider == ProviderKind::Codex
+            && row.readiness != vapor_proto::AccountReadiness::SignedOut
+            && row.id == self.id
+            && row.label == self.label
             && row.config_dir.as_deref().map(Path::new) == Some(&self.profile)
             && now >= self.observed
-            && now - self.observed < 600
+            && now - self.observed < lifetime
             && ProfileStamp::read(&self.profile).as_ref() == Some(&self.stamp)
     }
 
-    fn presentable(row: &AccountRecord) -> bool {
-        row.provider == ProviderKind::Codex
-            && row.host_id.is_none()
+    /// Display the effective login. Return an alias key only if onboarding
+    /// established the payer and workspace across a quiet native comparison.
+    pub fn present(&self, row: &mut AccountRecord, now: u64) -> Option<&str> {
+        if !self.current(row, now, 900) {
+            return None;
+        }
+        if row.host_id.is_none()
             && row.pinned_host.is_none()
             && matches!(row.label.as_str(), "Codex (default)" | "Codex (env)")
-    }
-
-    pub fn present(&self, row: &mut AccountRecord, now: u64) {
-        if !Self::presentable(row)
-            || row.id != self.id
-            || row.config_dir.as_deref().map(Path::new) != Some(&self.profile)
-            || now < self.observed
-            || now - self.observed >= 900
-            || ProfileStamp::read(&self.profile).as_ref() != Some(&self.stamp)
         {
-            return;
+            row.label = format!("{} (local)", self.email);
         }
-        row.label = format!("{} (local)", self.email);
-        row.facets.insert("vapor-native-login".into(), serde_json::json!({"email":self.email,"plan":self.plan,"observed_at_secs":self.observed}));
+        row.facets.insert(vapor_proto::NATIVE_LOGIN.into(), serde_json::json!({"email":self.email,"plan":self.plan,"observed_at_secs":self.observed}));
+        self.subject.as_deref()
     }
 }
 
@@ -112,7 +132,7 @@ mod tests {
     use super::*;
     use vapor_proto::AccountReadiness;
     #[test]
-    fn only_local_matching_unchanged_generic_enrollments_receive_recent_observations() {
+    fn only_matching_unchanged_profiles_receive_recent_observations() {
         let path =
             std::env::temp_dir().join(format!("vapor-local-login-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&path).unwrap();
@@ -134,11 +154,16 @@ mod tests {
         let login = NativeCodexDisplay::capture(
             &row,
             ProfileStamp::read(&path).unwrap(),
-            "example@example.test".into(),
-            Some("pro".into()),
+            &crate::codex_rpc::OnboardingLogin {
+                email: "example@example.test".into(),
+                plan: Some("pro".into()),
+                identity: None,
+            },
             10,
+            false,
         )
         .unwrap();
+        assert!(!login.comparison_attempted());
         let mut displayed = row.clone();
         login.present(&mut displayed, 15);
         assert_eq!(displayed.label, "example@example.test (local)");
@@ -151,6 +176,16 @@ mod tests {
         let expected = custom.clone();
         login.present(&mut custom, 15);
         assert_eq!(custom, expected);
+        let mut signed_out = row.clone();
+        signed_out.readiness = AccountReadiness::SignedOut;
+        login.present(&mut signed_out, 15);
+        assert!(signed_out.facets.is_empty());
+        let config = path.join("config.toml");
+        std::fs::write(&config, "cli_auth_credentials_store = \"keyring\"\n").unwrap();
+        let mut configured = row.clone();
+        login.present(&mut configured, 15);
+        assert_eq!(configured, row);
+        std::fs::remove_file(config).unwrap();
         std::fs::write(path.join("auth.json"), "{\"changed\":true}\n").unwrap();
         let mut switched = row.clone();
         login.present(&mut switched, 20);

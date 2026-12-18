@@ -1934,14 +1934,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("{}", harness_table_header());
             for acc in &snap.accounts {
                 let state = format_readiness(&acc.readiness);
-                let note = sign_in_note(acc, snap.generated_at_secs)
-                    .map(|note| format!("  ({note})"))
-                    .unwrap_or_default();
+                let note = harness_notes(acc, snap.generated_at_secs);
                 println!(
                     "{:<24} {:<12} {:<20} {:<10} {:<8} {}{note}",
                     acc.id.0,
                     acc.provider.as_str(),
-                    acc.label,
+                    acc.display_name(),
                     state,
                     acc.active_sessions,
                     acc.config_dir.as_deref().unwrap_or("-")
@@ -2230,12 +2228,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             );
             println!("Active leases:  {}", snap.leases.len());
             for account in &snap.accounts {
-                let note = sign_in_note(account, snap.generated_at_secs)
-                    .map(|note| format!(" · {note}"))
-                    .unwrap_or_default();
+                let note = harness_notes(account, snap.generated_at_secs);
                 println!(
                     "  {} · {}{note}",
-                    account.label,
+                    account.display_name(),
                     vapor_tui::ui::account_runway(account)
                 );
             }
@@ -3495,6 +3491,32 @@ fn harness_table_header() -> String {
         "{:<24} {:<12} {:<20} {:<10} {:<8} CONFIG_DIR",
         "ID", "PROVIDER", "LABEL", "STATE", "SESSIONS"
     )
+}
+
+fn harness_notes(account: &AccountRecord, now: u64) -> String {
+    let mut notes = Vec::new();
+    if let Some(email) = account.login_email() {
+        notes.extend(account.login_plan().map(str::to_owned));
+        let label = account.label.trim();
+        if !label.is_empty()
+            && !label
+                .strip_suffix(" (local)")
+                .unwrap_or(label)
+                .eq_ignore_ascii_case(email)
+        {
+            notes.push(format!("label {label}"));
+        }
+        let peers: Vec<_> = account.same_login_as().collect();
+        if !peers.is_empty() {
+            notes.push(format!("same login as {}", peers.join(", ")));
+        }
+    }
+    notes.extend(sign_in_note(account, now));
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!("  ({})", notes.join(" · "))
+    }
 }
 
 /// Column names of `vapor sessions`.
@@ -5347,6 +5369,39 @@ mod tests {
         row.active_sessions = 1;
         row.readiness = AccountReadiness::Ready;
         assert_eq!(sign_in_note(&row, 1_000), None);
+    }
+
+    #[test]
+    fn harness_notes_keep_the_alias_and_distinguish_a_login_from_an_id() {
+        let mut row: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"codex:office", "provider":"codex", "label":"Work", "readiness":"ready",
+            "active_sessions":1, "active_frontier_sessions":0, "supports_images":true
+        }))
+        .unwrap();
+        assert_eq!(row.display_name(), "Work");
+        assert_eq!(harness_notes(&row, 10), "");
+        row.facets.insert(
+            vapor_proto::NATIVE_LOGIN.into(),
+            serde_json::json!({
+                "email":"work@example.test", "plan":"prolite", "observed_at_secs":10,
+                "same_login_as":["codex:home"]
+            }),
+        );
+        assert_eq!(row.display_name(), "work@example.test");
+        assert_eq!(
+            harness_notes(&row, 10),
+            "  (Pro Lite · label Work · same login as codex:home)"
+        );
+        row.label = "Work@example.test (local)".into();
+        assert_eq!(
+            harness_notes(&row, 10),
+            "  (Pro Lite · same login as codex:home)"
+        );
+        row.readiness = AccountReadiness::SignedOut;
+        let note = harness_notes(&row, 10);
+        assert!(note.contains("Leave active sessions running"));
+        assert!(!note.contains("Pro Lite") && !note.contains("codex:home"));
+        assert_eq!(row.id.0, "codex:office");
     }
 
     #[test]

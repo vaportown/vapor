@@ -11,7 +11,7 @@ use vapor_proto::{AccountRecord, HostId, ProviderKind};
 const MAX_AGE_SECS: u64 = 900;
 // Leave time for a normal three-minute probe tick and for that native read to finish.
 const REFRESH_AFTER_SECS: u64 = 11 * 60;
-const FACET: &str = "vapor-native-login";
+use vapor_proto::NATIVE_LOGIN as FACET;
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct NativeLogin {
