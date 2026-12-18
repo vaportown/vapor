@@ -908,7 +908,7 @@ dependencies = [
  "rand 0.10.4",
  "rcgen",
  "sec1",
- "sha2 0.11.3",
+ "sha2",
  "signature",
  "spki",
  "subtle",
@@ -2429,7 +2429,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -2443,7 +2443,7 @@ dependencies = [
  "fiat-crypto",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -3374,17 +3374,6 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
@@ -3615,7 +3604,7 @@ dependencies = [
  "pkcs8",
  "sec1",
  "security-framework",
- "sha2 0.11.3",
+ "sha2",
  "spki",
  "str0m-proto",
  "subtle",
@@ -3651,7 +3640,7 @@ dependencies = [
  "hmac",
  "p256",
  "sha1 0.11.0",
- "sha2 0.11.3",
+ "sha2",
  "str0m-proto",
  "time",
 ]
@@ -3736,7 +3725,7 @@ dependencies = [
  "md-5",
  "rand 0.10.4",
  "sha1 0.11.0",
- "sha2 0.11.3",
+ "sha2",
  "smallvec",
  "subtle",
  "thiserror 2.0.21",
@@ -4398,7 +4387,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "signal-hook",
  "tempfile",
  "tokio",
@@ -4446,7 +4435,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tiny-skia",
@@ -4522,7 +4511,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "vapor-os",
  "vapor-store",
@@ -4536,7 +4525,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
 ]
 
 [[package]]
@@ -4572,7 +4561,7 @@ dependencies = [
  "rustix 1.1.6",
  "seccompiler",
  "serde",
- "sha2 0.10.9",
+ "sha2",
  "socket2",
  "tempfile",
  "tokio",
@@ -4589,7 +4578,7 @@ dependencies = [
  "proptest",
  "rquickjs",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "vapor-os",
 ]
 
@@ -4610,7 +4599,7 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "vapor-core",
  "vapor-os",
  "vapor-proto",
@@ -4641,7 +4630,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "vapor-os",
  "vapor-proto",
@@ -4683,7 +4672,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "vapor-device",
  "vapor-events",
  "vapor-kernel",
@@ -4702,7 +4691,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "vapor-os",
 ]
 
@@ -4748,7 +4737,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "shell-words",
  "signal-hook",
  "tempfile",
@@ -4773,7 +4762,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "vapor-os",
  "vapor-test-support",
 ]
@@ -4790,7 +4779,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "str0m",
  "str0m-apple-crypto",
  "turn-client-proto",
@@ -4808,7 +4797,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "str0m",
  "str0m-rust-crypto",
  "turn-server-proto",
@@ -4850,7 +4839,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-rustls",
