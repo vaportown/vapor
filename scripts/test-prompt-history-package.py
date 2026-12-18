@@ -90,3 +90,5 @@ with tempfile.TemporaryDirectory(prefix="vapor-history-package-") as scratch:
         digest = hashlib.sha256(ledger.read_bytes()).digest()
         installed_import(extracted, root, env, int(sys.argv[2]), fixture_prompt)
         assert hashlib.sha256(ledger.read_bytes()).digest() == digest
+        reply = Path(__file__).resolve().parents[1] / "crates/vapord/tests/fixtures/mixed_reply.py"
+        subprocess.run([sys.executable, "-IB", reply, extracted, sys.argv[2]], timeout=75, check=True)

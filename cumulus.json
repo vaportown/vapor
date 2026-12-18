@@ -348,7 +348,7 @@
         {"path": "justfile", "line": "bunx --package \"{{vlint_pkg}}\" vlint map --summary"},
         {"path": "justfile", "range": {"start": "vlint-walks *goals:", "end": "bunx --package \"{{vlint_pkg}}\" vlint walk \"${goals[@]}\""}},
         {"path": "justfile", "contains": "[positional-arguments]\nvlint-walks *goals:"},
-        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run"},
+        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run", "equals": ["cargo", "test", "--no-fail-fast", "-p", "vapor-tui", "--test", "session_journey", "--test", "tui_render"]},
         {"path": "vlint.journeys.json", "pointer": "/journeys/first-run/run"},
         {"path": "vlint.journeys.json", "pointer": "/journeys/native-apps/run"}
       ],

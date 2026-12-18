@@ -19,9 +19,9 @@
   },
   "development.checks": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Cumulus 0.18.0 traced field.evidence to docs/field-memory.md and verified the one-to-eight limit in vapor-store/src/field_memory.rs. The one-trail wording and accepted status match .spec/index.json. Substituting dc685c7 in a disposable copy passed the local scan and failed both --verify-pin and the historical gate. Both agent guides and justfile use vlint 0.10.0. Ran the Bash recipe body for all 22 terminal goals, for two named goals and with an invalid goal. Verified the four search and recovery screens.",
-    "fingerprint": "1bdd3474465c9914f4a5a81c27689027d652b7ab8282702ac303db898be12b6a"
+    "date": "2026-12-18",
+    "evidence": "Cumulus traced field.evidence to docs/field-memory.md. The guide and vapor-store require one to eight observations. The accepted trail identity matches the pinned text. A disposable dc685c7 lock passed the local scan and failed both --verify-pin and the historical gate. Both agent guides and the Bash recipe pin vlint 0.10.0. The 26 terminal goals use three commands. The workspace binaries passed 289 tests and rendered all 649 expected images. Inspected wide, compact, empty and restored session views. The named pair mapped to one --no-fail-fast command. An unknown goal failed. Both claims reject a missing flag or an added --release.",
+    "fingerprint": "685e000f72f6e87a049021b30d755e304db88022b4e071b6b218337772252828"
   },
   "development.diagram": {
     "assessment": "supported",

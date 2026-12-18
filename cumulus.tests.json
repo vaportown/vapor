@@ -4328,7 +4328,7 @@
       "pointer": "/journeys/find-session/run",
       "value": ["cargo", "test", "-p", "vapor-tui", "--test", "session_journey", "--test", "tui_render"],
       "expect": ["development.checks", "terminal.replay"],
-      "expectBroken": ["terminal.replay"]
+      "expectBroken": ["development.checks", "terminal.replay"]
     },
     "terminal.output-priority": {
       "path": "crates/vapor-tui/tests/support/mod.rs",
@@ -4477,7 +4477,8 @@
       "path": "vlint.journeys.json",
       "pointer": "/journeys/find-session/run",
       "value": ["cargo", "test", "--release", "--no-fail-fast", "-p", "vapor-tui", "--test", "session_journey", "--test", "tui_render"],
-      "expect": ["development.checks", "terminal.replay"]
+      "expect": ["development.checks", "terminal.replay"],
+      "expectBroken": ["development.checks", "terminal.replay"]
     },
     "rotation.opus-balance": {
       "path": "crates/vapor-providers/src/antigravity/opus.rs",
