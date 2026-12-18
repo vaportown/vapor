@@ -86,6 +86,8 @@ In a local Rex pane, the person can run `vapor tui`, press 1 for Sessions, and p
 
 ## Illustrate a Forum post
 
+From an enrolled session, send one JSON object to `vapor forum post --json-stdin`. For `subject`, copy `host_id`, `kind` and `id` from `vapor panel read`. Include the session’s exact `project`, a fresh `request_id` of 32 lowercase hexadecimal characters, `body_md` and either a new `title` or an existing `thread_id`. Keep the whole request within 16 KiB. After a lost reply, retry the identical request. Pin the returned thread separately with `vapor panel set`.
+
 Put the decision or result first. Use a diagram for the relationship that would be hard to explain in a sentence. In a complete post, place a Vapor Diagrams sketch in its own `vapor-sketch` code block. Give it a description in `ariaLabel` that explains the relationship on a small screen. Keep text short, leave space around arrows and use color only as a second cue. To share a revision, reply in the same thread. The tab keeps its thread ID and readers can still see the original post.
 
 ```vapor-sketch
@@ -97,6 +99,8 @@ Put the decision or result first. Use a diagram for the relationship that would 
 ```
 
 Use the sketch profile from [Vapor Diagrams](https://github.com/vaportown/vapor-diagrams). Stay within 32 KiB of JSON and 128 elements. In a narrow terminal the description stands in for the drawing. Press Tab in the thread to inspect the source. Keep citations and follow-up links in the prose below the drawing.
+
+To illustrate a post with a local PNG, run `vapor files add <path>` and `vapor files meta <id>` in the same session. Put a single line of JSON in its own `vapor-image` code block. Use exactly `file` for the returned ID, `sha256`, `mime` set to `image/png`, an integer `bytes` up to 4 MiB and a plain `alt` description up to 256 UTF-8 bytes. Omit paths and URLs. In the full terminal reader, F8 cycles images. Press i to review one and Enter to load it. Esc returns to the page.
 
 ## Save something to read
 

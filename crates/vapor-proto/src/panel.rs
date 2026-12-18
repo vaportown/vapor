@@ -50,6 +50,52 @@ pub struct Tab {
     pub target: Option<String>,
 }
 
+/// A session can publish only in the task's own project. Reuse the same
+/// request_id and input after a lost acknowledgement. A pin is a separate edit.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Publication {
+    pub subject: Subject,
+    pub request_id: String,
+    pub project: String,
+    pub title: Option<String>,
+    pub thread_id: Option<String>,
+    pub body_md: String,
+}
+
+/// Acknowledges a publication from a specific wrapper without disclosing
+/// its session identifier in the response or in a synchronized post.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationReceipt {
+    pub subject: Subject,
+    pub request_id: String,
+    pub provider: crate::ProviderKind,
+    pub session_created_at_secs: u64,
+    pub post: crate::ForumPost,
+}
+
+impl Publication {
+    pub const MAX_BYTES: usize = 16 * 1024;
+
+    pub fn valid(&self) -> bool {
+        use crate::selection_effects::{identity_text, request_id};
+        self.subject.kind == Kind::Session
+            && self.subject.valid()
+            && request_id(&self.request_id)
+            && identity_text(&self.project, 256)
+            && self.project.trim() == self.project
+            && !self.body_md.trim().is_empty()
+            && self.body_md.len() <= Self::MAX_BYTES
+            && !self.body_md.contains('\0')
+            && match (&self.title, &self.thread_id) {
+                (Some(title), None) => identity_text(title, 256) && title.trim() == title,
+                (None, Some(id)) => crate::valid_forum_post_id(id),
+                _ => false,
+            }
+    }
+}
+
 fn pinned() -> bool {
     true
 }

@@ -114,6 +114,20 @@
       "run":["python3","scripts/test-mission-lifecycle.py","--case","limits","target/debug"],
       "sources":["scripts/test-mission-limits.py","scripts/test-mission-keep.py","scripts/test-mission-lifecycle.py","crates/vapor/src/mission.rs","crates/vapord/src/mission_commands/kept.rs","crates/vapor-store/src/mission_effects/limits.rs","crates/vapor-store/src/mission_effects/limits/control.rs","crates/vapor-store/src/mission_effects/executor/session.rs"]
     },
+    "publish-forum-page": {
+      "title": "Publish a Forum page, pin it and read the local sources",
+      "start": "A disposable host and one enrolled wrapper share a synthetic project. The local search service uses test vectors.",
+      "steps": [
+        {"action":"Save the harbor guide and a PNG. Try a false author and the wrong project.","expect":"The guide awaits review. Neither rejected request creates a post."},
+        {"action":"Publish the illustrated page. Repeat the same request and then change its text.","expect":"The retry returns the original post and the conflict leaves the panel unchanged."},
+        {"action":"Pin the thread from the current panel revision. Add an update and a reply.","expect":"A stale panel edit fails. The page, update and reply each open by their own IDs."},
+        {"action":"Request the selected PNG. Change the file digest, wrapper or host and try again.","expect":"Only the confirmed local selection returns the original bytes."},
+        {"action":"Keep and edit the saved guide. Find a heading on the second page of the local tide tables.","expect":"A stale edit fails. Reading each source returns its local Markdown."},
+        {"action":"Search for the original from the session and reader. Repeat with the vector service off.","expect":"The phrase finds both versions. On macOS a related phrase finds the original by meaning. Text search keeps working offline."}
+      ],
+      "run":["python3","scripts/test-forum-page.py"],
+      "sources":["scripts/test-forum-page.py","scripts/test-session-approval.py","crates/vapord/src/workspace_http/post_search.rs","crates/vapor/src/panel.rs","crates/vapor-proto/src/panel.rs","crates/vapord/src/panel.rs","crates/vapor-store/src/forum_publication.rs","crates/vapor-store/src/reading.rs"]
+    },
     "keep-music-takes": {
       "title": "Recover a saved Music project and hear a different take",
       "start": "A temporary host and an enrolled wrapper own one Forum tab. Point VAPOR_MUSIC_PACKAGE at an installed vapor-music 2.15.0 package.",
@@ -413,7 +427,7 @@
         {"action":"Press b after folding or click Back with Links open.","expect":"Both return to the same reply and reading position.","image":"chip-return.svg"},
         {"action":"Press F7 and l before repaint, then widen.","expect":"Map stays selected and waits for another key to open.","image":"chip-wide.svg"},
         {"action":"Press l without host access.","expect":"Retry replaces the reading.","image":"chip-offline.svg"},
-        {"action":"Reconnect and press r.","expect":"The cited PDF page opens.","image":"chip-pdf.svg"},
+        {"action":"Reconnect and press r.","expect":"Page two opens with a formatted heading and text. The first page stays hidden.","image":"chip-pdf.svg"},
         {"action":"Press Esc, /, bv+ and all four arrows.","expect":"Search keeps bv+ and hides the original turn’s shortcuts. Back stays clickable.","image":"chip-search.svg"},
         {"action":"Press Esc once.","expect":"The list stays open. Search closes.","image":"chip-search-cancelled.svg"},
         {"action":"Open search again and type b.","expect":"The search accepts the letter and offers Back by click.","image":"chip-search-back.svg"},
@@ -814,7 +828,7 @@
         {"action":"Press Escape again.","expect":"The original thread resumes at the trail markers.","image":"forum-panel-resume.svg"},
         {"action":"Search again, then cancel before the host answers.","expect":"Late results leave the thread and its scroll unchanged.","image":"forum-panel-cancel.svg"},
         {"action":"Shrink the session panel to its shortest height and search Forum for quiet cove.","expect":"The editor still shows the query and cursor.","image":"forum-short-query.svg"},
-        {"action":"Submit the search.","expect":"The first of three matches fits below the query.","image":"forum-short-first.svg"},
+        {"action":"Submit the search.","expect":"The first of three matches shows the drawing description below the query.","image":"forum-short-first.svg"},
         {"action":"Scroll down once over the two-row panel.","expect":"Cove 2 and its position in the results stay visible.","image":"forum-short-next.svg"},
         {"action":"Narrow the terminal to ten columns and press PgDn.","expect":"Cove 3 is visible and selected.","image":"forum-short-narrow.svg"},
         {"action":"Open Cove 3, widen the terminal and lose the connection.","expect":"The failed result stays visible. Click it to retry the same post.","image":"forum-short-retry.svg"},
@@ -858,13 +872,25 @@
         {"action":"Click Guide, receive the Trip record by mistake and try i and x.","expect":"The reader hides the unrelated article and keeps Back available. Neither key opens the underlying session.","image":"forum-links-missing.svg"},
         {"action":"Click Back.","expect":"The full illustration and Guide return unchanged.","image":"forum-links-return.svg"},
         {"action":"Open Guide and withdraw panel access before the read finishes.","expect":"The late response cannot restore either the saved article or the Forum post.","image":"forum-links-withdrawn.svg"},
+        {"action":"Open an illustrated page with f at 30 columns.","expect":"Formatted text, a sketch description, two image labels and Guide are readable without fetching image bytes.","image":"forum-image-page.svg"},
+        {"action":"Widen the terminal to 110 columns.","expect":"The drawing shows Camp, Walk, the arrow and Cove above the description. Tab still opens the exact source.","image":"forum-image-sketch.svg"},
+        {"action":"Return to 30 columns, press F8 and click the previous image control before repaint.","expect":"Image 2 stays selected. No image is fetched.","image":"forum-image-selected.svg"},
+        {"action":"Read and leave the source. Press i and shrink the screen to 19 columns.","expect":"The short screen keeps Back. Approval is unavailable until the file fits.","image":"forum-image-tiny.svg"},
+        {"action":"Return to 30 columns and seven rows.","expect":"The digest begins below the file ID. Approval waits until the details have been displayed.","image":"forum-image-digest.svg"},
+        {"action":"Press End and enlarge the screen.","expect":"Review the second image’s description, exact file ID, size and complete digest before deciding.","image":"forum-image-review.svg"},
+        {"action":"Cancel, reopen and click Enter Read PNG.","expect":"The session checks just this PNG and Back remains available.","image":"forum-image-loading.svg"},
+        {"action":"Cancel the read and try again with a stale answer.","expect":"The earlier preview stays hidden. Review offers another attempt.","image":"forum-image-denied.svg"},
+        {"action":"Press r, inspect the file and approve again.","expect":"The selected image appears with its description.","image":"forum-image-open.svg"},
+        {"action":"Press Esc.","expect":"The same passage, image number and saved Guide return.","image":"forum-image-return.svg"},
+        {"action":"Press l to read Guide.","expect":"The saved article opens as readable Markdown.","image":"forum-image-link.svg"},
+        {"action":"Return with b, approve another read and withdraw access.","expect":"A late answer cannot restore the page, article or picture.","image":"forum-image-closed.svg"},
         {"action":"Scroll to the end of the first page.","expect":"The footer offers only the next direction.","image":"forum-first-page.svg"},
         {"action":"Load the next page.","expect":"A partial card remains literal and the previous page is available.","image":"forum-next-page.svg"},
         {"action":"Scroll past 70,000 lines.","expect":"The final post remains reachable.","image":"forum-large-thread-last-post.svg"},
         {"action":"Disconnect and press r.","expect":"The stale post disappears and refresh requests the Forum page.","image":"forum-offline.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/document/sketch.rs","crates/vapord/src/workspace_http/post_search.rs","crates/vapor-search/src/query.rs","crates/vapor/src/client.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/app/panel/find.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor/src/command.rs","crates/vapor-app-core/plugins/forum-plugin.ts","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/forum_thread.rs","crates/vapor-tui/src/forum_panel.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor-tui/src/app/panel/thread.rs","crates/vapor-tui/src/app/panel/thread/full.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/tests/documents/forum_full.rs","crates/vapor-tui/src/app/panel/reader/chip.rs","crates/vapor-tui/src/app/reply.rs"]
+      "sources":["crates/vapor-app-core/src/markdown/forum_image.rs","crates/vapor-tui/src/app/panel/thread/full/image.rs","crates/vapor-tui/src/app/panel/illustration.rs","crates/vapor-tui/src/document/sketch.rs","crates/vapord/src/workspace_http/post_search.rs","crates/vapor-search/src/query.rs","crates/vapor/src/client.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/app/panel/find.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor/src/command.rs","crates/vapor-app-core/plugins/forum-plugin.ts","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/forum_thread.rs","crates/vapor-tui/src/forum_panel.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor-tui/src/app/panel/thread.rs","crates/vapor-tui/src/app/panel/thread/full.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/tests/documents/forum_full.rs","crates/vapor-tui/src/app/panel/reader/chip.rs","crates/vapor-tui/src/app/reply.rs"]
     },
     "read-markdown": {
       "title": "Read a Mission brief and inspect a Forum post’s source",

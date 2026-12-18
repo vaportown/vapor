@@ -5,6 +5,8 @@
 //! streaming, and exact copies. No URL or attachment in this model is an action.
 
 mod chunks;
+mod forum_image;
+pub use forum_image::ForumImage;
 
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::fmt::Write;

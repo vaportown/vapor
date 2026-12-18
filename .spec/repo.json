@@ -4,6 +4,15 @@
     "exclude": ["STYLE.md", "WRITING.md"]
   },
   "evidence": {
+    "forum.page.rich": [
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "publish-forum-page"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "read-forum"}
+    ],
+    "library.reader.markdown": [
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "publish-forum-page"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "read-forum"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}
+    ],
     "app.music.project": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "keep-music-takes"},
       {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}

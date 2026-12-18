@@ -61,6 +61,7 @@ mod forum_clocks;
 pub mod forum_events;
 mod forum_merge;
 mod forum_prime;
+mod forum_publication;
 pub mod forum_quotes;
 pub mod harness_health;
 pub mod hlc;
@@ -83,6 +84,7 @@ pub mod shepherd;
 #[cfg(target_env = "musl")]
 pub mod sqlite_alloc;
 pub use events::{Deadline, EventFilter, SystemClock, WaitClock};
+pub use forum_publication::confirmed_forum_post;
 pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer, verify_package_publisher};
 pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
 pub mod fuel_field;
@@ -1522,135 +1524,147 @@ impl VaporStore {
     ) -> Result<(ForumThread, ForumPost), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         forum_mutation(&mut guard, |guard| {
-            let now_ms = now_secs.saturating_mul(1000).max(now_ms_system());
-            let hlc_thread = guard.stamp(now_ms)?;
-            let tid = match thread_id.filter(|s| !s.trim().is_empty()) {
-                Some(existing) => existing.to_string(),
-                None => format!("thr-{}", hlc_thread.as_str()),
-            };
+            Self::append_forum_post(guard, project, thread_id, title, author, body, now_secs)
+        })
+    }
 
-            // spec[impl forum.compat.v1-routes]
-            // Older clients send only the thread ID. Bind a supplied project
-            // to that ID inside the same write transaction as the reply.
-            let existing_thread = guard.conn.query(
-                "SELECT id, project, title, status, created_by, created_at_secs
-                 FROM plugin_forum__threads WHERE id = ?1 AND (?2 = '' OR project = ?2)",
-                &[SqlVal::from(tid.as_str()), SqlVal::from(project)],
-            )?;
+    fn append_forum_post(
+        guard: &mut StoreInner,
+        project: &str,
+        thread_id: Option<&str>,
+        title: &str,
+        author: &str,
+        body: &str,
+        now_secs: u64,
+    ) -> Result<(ForumThread, ForumPost), String> {
+        let now_ms = now_secs.saturating_mul(1000).max(now_ms_system());
+        let hlc_thread = guard.stamp(now_ms)?;
+        let tid = match thread_id.filter(|s| !s.trim().is_empty()) {
+            Some(existing) => existing.to_string(),
+            None => format!("thr-{}", hlc_thread.as_str()),
+        };
 
-            let thread = if let Some(row) = existing_thread.first() {
-                let t = ForumThread {
-                    id: row.get_string(0),
-                    project: row.get_string(1),
-                    title: row.get_string(2),
-                    status: row.get_string(3),
-                    created_by: row.get_string(4),
-                    created_at_secs: row.get_u64(5),
-                    updated_at_secs: now_secs,
-                };
-                // A reply carries its own activity time. Replacing the reviewed
-                // thread solely for that time would strand its earlier posts.
-                if replication::uploads::keep_thread(&guard.conn, &t.id)? {
-                    guard
-                        .conn
-                        .execute("UPDATE _vapor_sync_suppress SET suppress=1 WHERE id=1", &[])?;
-                    record_reply_time(&guard.conn, &t.id, &t.project, now_secs)?;
-                    guard
-                        .conn
-                        .execute("UPDATE _vapor_sync_suppress SET suppress=0 WHERE id=1", &[])?;
-                } else {
-                    let mut env = serde_json::to_value(&t).unwrap_or_default();
-                    scrub_secrets(&mut env);
-                    guard.conn.execute_cached(
-                        "UPDATE plugin_forum__threads SET updated_at_secs=?2, hlc=?3, envelope_json=?4 WHERE id=?1",
-                        &[t.id.as_str().into(), now_secs.into(), hlc_thread.as_str().into(), env.to_string().into()],
-                    )?;
-                }
-                t
-            } else {
-                if thread_id.is_some() {
-                    return Err("thread not found".into());
-                }
-                let clean_title = if title.trim().is_empty() {
-                    body.lines()
-                        .next()
-                        .unwrap_or("Discussion")
-                        .chars()
-                        .take(64)
-                        .collect()
-                } else {
-                    title.trim().to_string()
-                };
-                let t = ForumThread {
-                    id: tid.clone(),
-                    project: project.to_string(),
-                    title: clean_title,
-                    status: "open".to_string(),
-                    created_by: author.to_string(),
-                    created_at_secs: now_secs,
-                    updated_at_secs: now_secs,
-                };
-                let mut env = serde_json::to_value(&t).unwrap_or_default();
-                scrub_secrets(&mut env);
-                guard.conn.execute(
-                "INSERT INTO plugin_forum__threads (id, project, title, status, created_by, hlc, envelope_json, created_at_secs, updated_at_secs)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                &[
-                    SqlVal::from(t.id.as_str()),
-                    SqlVal::from(t.project.as_str()),
-                    SqlVal::from(t.title.as_str()),
-                    SqlVal::from(t.status.as_str()),
-                    SqlVal::from(t.created_by.as_str()),
-                    SqlVal::from(hlc_thread.as_str()),
-                    SqlVal::from(env.to_string()),
-                    SqlVal::from(t.created_at_secs),
-                    SqlVal::from(t.updated_at_secs),
-                ],
-            )?;
-                t
-            };
-
-            let hlc_post = guard.stamp(now_ms)?;
-            let post_id = format!("post-{}", hlc_post.as_str());
-            let (clean_body, _) = scrub_text_secrets(body);
-            let post = ForumPost {
-                facets: Default::default(),
-                id: post_id,
-                thread_id: thread.id.clone(),
-                project: thread.project.clone(),
-                author: author.to_string(),
-                body: clean_body,
-                created_at_secs: now_secs,
-            };
-            let mut post_env = serde_json::to_value(&post).unwrap_or_default();
-            scrub_secrets(&mut post_env);
-            guard.conn.execute(
-            "INSERT INTO plugin_forum__posts (id, thread_id, project, author, body, hlc, envelope_json, created_at_secs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            &[
-                SqlVal::from(post.id.as_str()),
-                SqlVal::from(post.thread_id.as_str()),
-                SqlVal::from(post.project.as_str()),
-                SqlVal::from(post.author.as_str()),
-                SqlVal::from(post.body.as_str()),
-                SqlVal::from(hlc_post.as_str()),
-                SqlVal::from(post_env.to_string()),
-                SqlVal::from(post.created_at_secs),
-            ],
+        // spec[impl forum.compat.v1-routes]
+        // Older clients send only the thread ID. Bind a supplied project
+        // to that ID inside the same write transaction as the reply.
+        let existing_thread = guard.conn.query(
+            "SELECT id, project, title, status, created_by, created_at_secs
+             FROM plugin_forum__threads WHERE id = ?1 AND (?2 = '' OR project = ?2)",
+            &[SqlVal::from(tid.as_str()), SqlVal::from(project)],
         )?;
 
-            index_doc_locked(
-                &guard.conn,
-                guard.fts5_enabled,
-                &format!("forum_post:{}", post.id),
-                "forum_post",
-                &post.project,
-                &thread.title,
-                &post.body,
-                false,
-            )?;
-            Ok((thread, post))
-        })
+        let thread = if let Some(row) = existing_thread.first() {
+            let t = ForumThread {
+                id: row.get_string(0),
+                project: row.get_string(1),
+                title: row.get_string(2),
+                status: row.get_string(3),
+                created_by: row.get_string(4),
+                created_at_secs: row.get_u64(5),
+                updated_at_secs: now_secs,
+            };
+            // A reply carries its own activity time. Replacing the reviewed
+            // thread solely for that time would strand its earlier posts.
+            if replication::uploads::keep_thread(&guard.conn, &t.id)? {
+                guard
+                    .conn
+                    .execute("UPDATE _vapor_sync_suppress SET suppress=1 WHERE id=1", &[])?;
+                record_reply_time(&guard.conn, &t.id, &t.project, now_secs)?;
+                guard
+                    .conn
+                    .execute("UPDATE _vapor_sync_suppress SET suppress=0 WHERE id=1", &[])?;
+            } else {
+                let mut env = serde_json::to_value(&t).unwrap_or_default();
+                scrub_secrets(&mut env);
+                guard.conn.execute_cached(
+                    "UPDATE plugin_forum__threads SET updated_at_secs=?2, hlc=?3, envelope_json=?4 WHERE id=?1",
+                    &[t.id.as_str().into(), now_secs.into(), hlc_thread.as_str().into(), env.to_string().into()],
+                )?;
+            }
+            t
+        } else {
+            if thread_id.is_some() {
+                return Err("thread not found".into());
+            }
+            let clean_title = if title.trim().is_empty() {
+                body.lines()
+                    .next()
+                    .unwrap_or("Discussion")
+                    .chars()
+                    .take(64)
+                    .collect()
+            } else {
+                title.trim().to_string()
+            };
+            let t = ForumThread {
+                id: tid.clone(),
+                project: project.to_string(),
+                title: clean_title,
+                status: "open".to_string(),
+                created_by: author.to_string(),
+                created_at_secs: now_secs,
+                updated_at_secs: now_secs,
+            };
+            let mut env = serde_json::to_value(&t).unwrap_or_default();
+            scrub_secrets(&mut env);
+            guard.conn.execute(
+            "INSERT INTO plugin_forum__threads (id, project, title, status, created_by, hlc, envelope_json, created_at_secs, updated_at_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            &[
+                SqlVal::from(t.id.as_str()),
+                SqlVal::from(t.project.as_str()),
+                SqlVal::from(t.title.as_str()),
+                SqlVal::from(t.status.as_str()),
+                SqlVal::from(t.created_by.as_str()),
+                SqlVal::from(hlc_thread.as_str()),
+                SqlVal::from(env.to_string()),
+                SqlVal::from(t.created_at_secs),
+                SqlVal::from(t.updated_at_secs),
+            ],
+        )?;
+            t
+        };
+
+        let hlc_post = guard.stamp(now_ms)?;
+        let post_id = format!("post-{}", hlc_post.as_str());
+        let (clean_body, _) = scrub_text_secrets(body);
+        let post = ForumPost {
+            facets: Default::default(),
+            id: post_id,
+            thread_id: thread.id.clone(),
+            project: thread.project.clone(),
+            author: author.to_string(),
+            body: clean_body,
+            created_at_secs: now_secs,
+        };
+        let mut post_env = serde_json::to_value(&post).unwrap_or_default();
+        scrub_secrets(&mut post_env);
+        guard.conn.execute(
+        "INSERT INTO plugin_forum__posts (id, thread_id, project, author, body, hlc, envelope_json, created_at_secs)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        &[
+            SqlVal::from(post.id.as_str()),
+            SqlVal::from(post.thread_id.as_str()),
+            SqlVal::from(post.project.as_str()),
+            SqlVal::from(post.author.as_str()),
+            SqlVal::from(post.body.as_str()),
+            SqlVal::from(hlc_post.as_str()),
+            SqlVal::from(post_env.to_string()),
+            SqlVal::from(post.created_at_secs),
+        ],
+    )?;
+
+        index_doc_locked(
+            &guard.conn,
+            guard.fts5_enabled,
+            &format!("forum_post:{}", post.id),
+            "forum_post",
+            &post.project,
+            &thread.title,
+            &post.body,
+            false,
+        )?;
+        Ok((thread, post))
     }
 
     /// Asks a peer `agent` or `owner` question in `@vapor/forum`.

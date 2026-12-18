@@ -239,8 +239,37 @@ impl Requests {
 
 use vapor_tui::app::panel::{Answer, Request};
 
+async fn forum_image(query: &vapor_tui::app::panel::illustration::Query) -> Option<Answer> {
+    use vapor_files::preview::{BLOCK_BYTES, MAX_BYTES};
+    let size = query.size();
+    if !(1..=MAX_BYTES as usize).contains(&size) {
+        return None;
+    }
+    let mut image = Vec::with_capacity(size);
+    for i in 0..size.div_ceil(BLOCK_BYTES) {
+        let request = query.post(Some(i))?;
+        let bytes = crate::sessions_view::person_view_bytes("/v2/files/preview", &request)
+            .await
+            .ok()?;
+        if bytes.len() != (size - image.len()).min(BLOCK_BYTES) {
+            return None;
+        }
+        image.extend_from_slice(&bytes);
+    }
+    let check = query.post(None)?;
+    let query = query.clone();
+    let answer = tokio::task::spawn_blocking(move || query.answer(&image))
+        .await
+        .ok()??;
+    let end = crate::sessions_view::person_view_bytes("/v2/files/preview", &check)
+        .await
+        .ok()?;
+    end.is_empty().then_some(Answer::ForumImage(answer))
+}
+
 async fn tabs(request: &Request, client: &VaporClient) -> Option<Answer> {
     let (mode, data) = match request {
+        Request::ForumImage(q) => return forum_image(q).await,
         Request::Reader(q) => {
             let (path, body) = q.post()?;
             let bytes = crate::sessions_view::person_view_bytes(path, &body)

@@ -76,6 +76,7 @@ USAGE:
   vapor land [<number|url>] [--no-merge] [--wait]  Watch checks. Use --no-merge to skip merging, or --wait to wait.
   vapor msg send|reply --help             Ask a question or reply to another session on this host
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
+  vapor forum post --json-stdin           Publish in this session’s project. Reuse request_id on retry
   vapor forum show post/<id>              Read an attributed Forum post on its host
   vapor forum start post/<id> --json-stdin  Start a session in the confirmed Forum project
   vapor trail [ARGS...]                   Run Vapor Trail on this machine

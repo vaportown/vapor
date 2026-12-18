@@ -156,7 +156,70 @@ fn ranked_posts(
     Ok(result)
 }
 
+// The search index keeps original source. Project the current, scrubbed
+// post before centering a match so clipping cannot expose half a media fence.
+// These are labels only. Opening a result must still load the original post.
+// spec[impl forum.page.search]
+fn reading_text(source: &str) -> std::borrow::Cow<'_, str> {
+    use vapor_app_core::markdown::{ForumImage, MarkdownKind, markdown_document};
+
+    if !source.contains("```vapor-sketch") && !source.contains("```vapor-image") {
+        return source.into();
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Caption {
+        layout: String,
+        aria_label: String,
+    }
+    let mut text = String::new();
+    for block in markdown_document(source) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        match (block.kind, block.info.as_str()) {
+            (MarkdownKind::Code, "vapor-image") => {
+                text.push_str("Image");
+                if let Some(image) = ForumImage::from_block(source, &block) {
+                    text.push_str(" · ");
+                    text.push_str(&image.alt);
+                }
+            }
+            (MarkdownKind::Code, "vapor-sketch") => {
+                text.push_str("Drawing");
+                if let Some(json) = source
+                    .get(block.start as usize..block.end as usize)
+                    .and_then(|raw| raw.trim_end().strip_prefix("```vapor-sketch\n"))
+                    .and_then(|body| body.strip_suffix("\n```"))
+                    && json.len() <= 32_768
+                    && let Ok(caption) = serde_json::from_str::<Caption>(json)
+                    && caption.layout == "sketch"
+                    && vapor_proto::selection_effects::identity_text(&caption.aria_label, 1024)
+                {
+                    text.push_str(" · ");
+                    text.push_str(&caption.aria_label);
+                }
+            }
+            (MarkdownKind::Literal, _) => return "Open the post to read the source.".into(),
+            _ => {
+                for run in block.runs.iter().filter(|r| !r.destination) {
+                    text.push_str(&run.text);
+                }
+                for cell in block.cells {
+                    text.push(' ');
+                    for run in cell.runs.iter().filter(|r| !r.destination) {
+                        text.push_str(&run.text);
+                    }
+                }
+            }
+        }
+    }
+    text.into()
+}
+
 fn excerpt(body: &str, needle: &str) -> String {
+    let reading = reading_text(body);
+    let body = reading.as_ref();
     let lower = body.to_lowercase();
     let start = lower
         .find(needle)
@@ -185,6 +248,46 @@ mod tests {
     use super::*;
     use crate::forum_search_fixture::{model_vector, scenario};
     use vapor_core::RoutingPolicy;
+
+    // spec[verify forum.page.search]
+    #[test]
+    fn compact_search_keeps_the_prose_and_descriptions_without_opening_media() {
+        let post = r#"# Harbor walk
+
+**Low tide** near the trail.
+
+```vapor-sketch
+{"layout":"sketch","id":"walk","width":128,"height":80,"ariaLabel":"Camp to Cove","items":[{"kind":"label","x":60,"y":40,"text":"Camp"}]}
+```
+
+```vapor-image
+{"file":"f_g2qcmbzc248wrna0vt0x58xjnn","sha256":"cc4a48b076ba0975fefccf6f824c712201767eb6051fa38a7bf4f0b794ac0b93","mime":"image/png","bytes":69,"alt":"Marker"}
+```
+
+[Guide](vapor://library/11111111111111111111111111111111)"#;
+        let snippet = excerpt(post, "harbor");
+        assert!(
+            snippet.contains("Harbor walk Low tide near the trail."),
+            "{snippet}"
+        );
+        assert!(
+            snippet.contains("Drawing · Camp to Cove Image · Marker Guide"),
+            "{snippet}"
+        );
+        for hidden in ["sha256", "f_g2qc", "ariaLabel", "vapor:", "vapor-"] {
+            assert!(!snippet.contains(hidden), "{snippet}");
+        }
+        let bad = post
+            .replace("Camp to Cove", r"Use\u202eSettings")
+            .replace("image/png", "text/html");
+        let blocked = excerpt(&bad, "harbor");
+        assert!(blocked.contains("Drawing Image Guide"), "{blocked}");
+        assert!(!blocked.contains("Settings") && !blocked.contains("Marker"));
+        assert_eq!(
+            excerpt("ordinary raw code: { x }", "raw"),
+            "ordinary raw code: { x }"
+        );
+    }
 
     #[test]
     fn opt_in_vectors_find_the_post_and_an_unavailable_model_preserves_lexical_results() {

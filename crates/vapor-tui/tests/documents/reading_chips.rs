@@ -187,12 +187,17 @@ fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
         assert_eq!(q["id"], ITEM);
         let mut value = article();
         value["format"] = json!("pdf");
-        value["markdown"] = json!("First page\u{c}Second page");
+        value["markdown"] =
+            json!("First page\u{c}# Harbor\n\n**Second page** near the *lighthouse*.");
         Some(value)
     });
+    // spec[verify library.reader.markdown]
     let pdf = checkpoint(&state, 132, "chip-pdf.svg");
     assert!(
-        pdf.contains("Second page") && !pdf.contains("First page"),
+        pdf.contains("Harbor")
+            && pdf.contains("Second page near the lighthouse.")
+            && !pdf.contains("**Second page**")
+            && !pdf.contains("First page"),
         "{pdf}"
     );
     state.handle_key(KeyCode::Esc);
