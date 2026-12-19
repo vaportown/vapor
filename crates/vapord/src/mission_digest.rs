@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
 use vapor_proto::{
     AccountReadiness, AccountRecord, AcquireLeaseRequest, Lease, ProviderKind, SessionId,
-    missions::WorkClass,
+    chapters::SummaryObservation, missions::WorkClass,
 };
 use vapor_providers::{
     claude_usage::SummaryWindows,
@@ -1450,7 +1450,7 @@ pub(crate) async fn generate(
     approval: Approval,
     grant: Request,
     metadata: Value,
-) -> Result<(), &'static str> {
+) -> Result<SummaryObservation, &'static str> {
     let job = Job {
         state,
         db,
@@ -1461,7 +1461,10 @@ pub(crate) async fn generate(
         host: state.host_id().0.clone(),
     };
     match automatic::outcome(&metadata).ok_or("source")? {
-        automatic::Outcome::Local(label) => return job.terminal(metadata, label).await,
+        automatic::Outcome::Local(label) => {
+            job.terminal(metadata, label).await?;
+            return Ok(SummaryObservation::LocalStatus);
+        }
         automatic::Outcome::Completed => (),
     }
     let result = job.produce().await;
@@ -1484,9 +1487,13 @@ pub(crate) async fn generate(
     }
     match result {
         Err(reason @ ("unqualified" | "usage" | "duplicate" | "budget")) => {
-            job.recover().await.map_err(|_| reason)
+            job.recover().await.map_err(|_| reason)?;
+            Ok(SummaryObservation::ReplyFallback)
         }
-        other => other.map(drop),
+        Ok(Publication::Chapter(_)) => Ok(SummaryObservation::Summarized),
+        Ok(Publication::Turn) => Ok(SummaryObservation::TurnOnly),
+        Ok(Publication::Cached) => Ok(SummaryObservation::Cached),
+        Err(reason) => Err(reason),
     }
 }
 #[test]
