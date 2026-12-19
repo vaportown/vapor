@@ -11,8 +11,7 @@ use crate::{
 };
 use crossterm::event::{self, Event, KeyCode as Key, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
-    Frame, Terminal,
-    backend::CrosstermBackend,
+    Frame,
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::Line,
@@ -558,7 +557,8 @@ pub fn run(mut send: impl FnMut(Request) -> bool, receive: Receiver<Response>) -
     let signals = ExitSignals::watch()?;
     let mut guard = TerminalGuard::enter()?;
     let features = graphics::detect_terminal(None);
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut screen = crate::Screen::open()?;
+    let terminal = &mut screen.0;
     let mut viewer = Viewer::default();
     let mut action = viewer.open();
     let mut next = Instant::now();
@@ -623,7 +623,7 @@ pub fn run(mut send: impl FnMut(Request) -> bool, receive: Receiver<Response>) -
             action = viewer.check();
             continue;
         }
-        action = if event::poll(Duration::from_millis(66))? {
+        action = if guard.poll(Duration::from_millis(66))? {
             viewer.event(event::read()?)
         } else {
             Action::None

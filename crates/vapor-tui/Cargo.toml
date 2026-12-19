@@ -15,7 +15,9 @@ vapor-core = { workspace = true }
 vapor-os.workspace = true
 # Measure the same wrapped rows Ratatui draws when clamping a detail view after resize.
 ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
-crossterm = { workspace = true }
+# The Unix mio reader retries EOF inside a read loop, past the poll deadline.
+# The tty reader returns to poll on an empty read and propagates I/O errors.
+crossterm = { workspace = true, features = ["use-dev-tty"] }
 tiny-skia = { workspace = true }
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
 image-webp = "0.2.4"
