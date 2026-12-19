@@ -18,14 +18,19 @@ from pathlib import Path
 CRATES = Path(__file__).resolve().parents[1] / "crates"
 PTY = "e2e_pty_rotation"
 # Start the longest suites first, pairing CPU-bound suites with the two large
-# SQLite unit suites before starting daemon_api so three fsync-heavy binaries
-# do not contend simultaneously on four-vCPU hosted runners.
+# SQLite unit suites to limit their overlap with daemon_api.
 EARLY = (
     ("vapor-store", "lib"), ("vapord", "lib"), ("vapor", "lib"),
     ("vapor-sim", "dst_suite"), ("vapor-app-core", "lib"), ("vapor-core", "lib"),
     ("vapor-providers", "lib"), ("vapord", "daemon_api"), ("vapor-device", "lib"),
     ("vapor-search", "lib"), ("vapor-tui", "lib"), ("vapor-program", "engine"),
     ("vapor-sim", "dst_tui_chaos"),
+)
+# With a fourth worker the queue reaches daemon_api too soon. Let the
+# other long suites run first so the two SQLite suites have time to drain.
+FOUR_WORKER_EARLY = tuple(job for job in EARLY if job != ("vapord", "daemon_api")) + (
+    ("vapor", "backup"), ("vapor-tui", "session_journey"),
+    ("vapor-providers", "onboarding"), ("vapord", "daemon_api"),
 )
 
 
@@ -126,7 +131,7 @@ def workspace_targets(cargo):
     }
 
 
-def warm_suites(cargo, targets):
+def warm_suites(cargo, targets, *, workers=3):
     # A configured runner must launch its own binaries. An explicit target
     # also changes the artifact layout, even for a build on the same host.
     host, target = os.environ.get("HOST"), os.environ.get("TARGET")
@@ -186,22 +191,24 @@ def warm_suites(cargo, targets):
     if not pty or not helpers <= suites.keys():
         return None
 
+    early = FOUR_WORKER_EARLY if workers == 4 else EARLY
+
     def priority(key):
         package, role, name = key
         task = package, role if role == "lib" else name
-        return EARLY.index(task) if task in EARLY else len(EARLY)
+        return early.index(task) if task in early else len(early)
 
     return [suites[key] for key in sorted(suites, key=priority)], pty
 
 
-def plan_suites(cargo, targets, expected):
+def plan_suites(cargo, targets, expected, *, workers=3):
     built = {target_id(r["manifest_path"], r["target"]) for r in targets if r["profile"]["test"]}
     if not built.issubset(expected):
         # Falling back to a list of integrations derived from incomplete
         # metadata would silently skip a binary Cargo actually built.
         raise ValueError("A built test is missing from the Cargo inventory")
     if expected == built:
-        warm = warm_suites(cargo, targets)
+        warm = warm_suites(cargo, targets, workers=workers)
         if warm is not None:
             return warm
 
@@ -243,9 +250,12 @@ def test_temp_dir():
         if os.name == "posix" and len(parent) > 40 and os.access("/tmp", os.W_OK | os.X_OK)
         else hosted_scratch()
     )
+    workers = 3
     if base == "/dev/shm":
         print("Using the hosted runner's RAM filesystem for temporary test files.")
-    return tempfile.TemporaryDirectory(prefix="vws-", dir=base)
+        if os.cpu_count() == 4 and "RUST_TEST_THREADS" not in os.environ:
+            workers = 4
+    return tempfile.TemporaryDirectory(prefix="vws-", dir=base), workers
 
 
 def temp_env(temp_dir):
@@ -256,12 +266,12 @@ def temp_env(temp_dir):
     return env
 
 
-def run_suites(groups, pty, *, env=None, timeline=None):
+def run_suites(groups, pty, *, env=None, timeline=None, workers=3):
     def invoke(job):
         command, cwd, label = job
-        # libtest defaults to one worker per CPU *per binary*. In the
-        # three-way warm run, let the two SQLite suites share those CPUs
-        # while the third runs. Leave Cargo, explicit counts and PTYs alone.
+        # libtest defaults to one worker per CPU *per binary*. Let the
+        # SQLite suites share those CPUs during the warm run. Leave
+        # Cargo, explicit counts and PTYs alone.
         child_env = env
         if env is not None and "RUST_TEST_THREADS" not in env and label in (
             "vapor-store unit tests", "vapord unit tests", "vapord test daemon_api",
@@ -280,7 +290,8 @@ def run_suites(groups, pty, *, env=None, timeline=None):
             timeline.append(timing)
         return result
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    # Cargo fallback jobs have no binary label. Keep their pool unchanged.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers if pty[2] else 3) as pool:
         results = list(pool.map(invoke, groups))
     # The PTY tests already schedule their own workers. Run them alone,
     # inside the timer, even when an earlier suite failed.
@@ -294,7 +305,7 @@ def main():
     with open(targets_path) as reports:
         targets = read_targets(reports)
     expected = workspace_targets(cargo)
-    tmp = test_temp_dir()
+    tmp, workers = test_temp_dir()
     timeline = []
     leaks = []
     cleanup_error = None
@@ -302,8 +313,8 @@ def main():
         env = temp_env(tmp.name)
         before = os.times()
         start = time.monotonic()
-        groups, pty = plan_suites(cargo, targets, expected)
-        results = run_suites(groups, pty, env=env, timeline=timeline)
+        groups, pty = plan_suites(cargo, targets, expected, workers=workers)
+        results = run_suites(groups, pty, env=env, timeline=timeline, workers=workers)
         elapsed = time.monotonic() - start
         after = os.times()
         print(f"Test processes: {after.children_user - before.children_user:.2f}s user CPU, "

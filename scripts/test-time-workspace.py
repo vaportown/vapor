@@ -101,10 +101,10 @@ class WorkspaceTiming(unittest.TestCase):
         metadata = {"packages": list(packages.values()), "workspace_members": list(packages)}
         return timer.subprocess.CompletedProcess(["cargo", "metadata"], 0, stdout=json.dumps(metadata))
 
-    def plan(self, targets, cargo=CARGO, *, inventory=None):
+    def plan(self, targets, cargo=CARGO, *, inventory=None, workers=3):
         metadata = self.metadata(targets if inventory is None else inventory)
         with patch.object(timer.subprocess, "run", return_value=metadata):
-            return timer.plan_suites(cargo, targets, timer.workspace_targets(cargo))
+            return timer.plan_suites(cargo, targets, timer.workspace_targets(cargo), workers=workers)
 
     def test_every_warm_test_runs_once_in_its_crate_and_helpers_never_run(self):
         # Cargo emits ordinary binaries for integration tests alongside the
@@ -126,23 +126,45 @@ class WorkspaceTiming(unittest.TestCase):
         self.assertTrue(all(label for _, _, label in [*groups, pty]))
 
     def test_three_workers_drain_the_queue_before_the_pty_even_on_failure(self):
+        self.assert_warm_workers(3)
+
+    def test_four_workers_keep_the_full_queue_and_leave_the_pty_alone(self):
+        self.assert_warm_workers(4)
+
+    def assert_warm_workers(self, workers):
+        simulation = self.artifact("test", "dst_suite", "vapor-sim")
+        targets = self.targets + [
+            simulation,
+            self.artifact("test", "backup", "vapor"),
+            self.artifact("test", "session_journey", "vapor-tui"),
+        ]
+        groups, pty_job = self.plan(targets, workers=workers)
+        labels = [job[2] for job in groups]
+        api = labels.index("vapord test daemon_api")
+        for job in ["vapor test backup", "vapor-tui test session_journey", "vapor-providers test onboarding"]:
+            self.assertEqual(labels.index(job) < api, workers == 4)
+        self.assertLess(api, labels.index("vapor-store test sqlite_alloc"))
         active = set()
         started = []
         finished = []
         lock = threading.Lock()
-        start = threading.Barrier(3, timeout=5)
+        start = threading.Barrier(workers, timeout=5)
         pty = self.targets[-1]["executable"]
         failed = self.targets[1]["executable"]
 
         def invoke(command, **kwargs):
             with lock:
                 binary = command[0]
+                if kwargs["label"] in ("vapor-store unit tests", "vapord unit tests", "vapord test daemon_api"):
+                    self.assertEqual(kwargs["env"]["RUST_TEST_THREADS"], "2")
+                else:
+                    self.assertNotIn("RUST_TEST_THREADS", kwargs["env"])
                 if binary == pty:
                     self.assertFalse(active)
-                    self.assertEqual(len(finished), len(self.targets) - 1)
+                    self.assertEqual(len(finished), len(targets) - 1)
                 active.add(binary)
                 started.append(binary)
-                self.assertLessEqual(len(active), 3)
+                self.assertLessEqual(len(active), workers)
                 first = not finished
             if first:
                 start.wait()
@@ -151,16 +173,32 @@ class WorkspaceTiming(unittest.TestCase):
                 finished.append(binary)
             return (int(binary in [failed, pty]), [])
 
-        with patch.object(timer, "run", invoke):
-            results = timer.run_suites(*self.plan(self.targets))
+        with patch.object(os, "cpu_count", return_value=4), patch.object(timer, "run", invoke):
+            results = timer.run_suites(groups, pty_job, env={}, workers=workers)
         longest = [
             r["executable"] for r in self.targets
             if r["target"]["kind"] == ["lib"] and r["target"]["name"] in ("vapor_store", "vapord", "vapor")
         ]
-        self.assertCountEqual(started[:3], longest)
-        self.assertCountEqual(finished, [t["executable"] for t in self.targets])
+        if workers == 4:
+            longest.append(simulation["executable"])
+        self.assertCountEqual(started[:workers], longest)
+        self.assertCountEqual(finished, [t["executable"] for t in targets])
         self.assertEqual(sum(code for code, _ in results), 2)
         self.assertEqual(finished[-1], pty)
+
+    def test_incomplete_hosted_build_keeps_the_cargo_commands_and_pool(self):
+        missing = self.targets[1:]
+        fallback = self.plan(missing, inventory=self.targets)
+        hosted = self.plan(missing, inventory=self.targets, workers=4)
+        self.assertEqual(hosted, fallback)
+        futures = timer.concurrent.futures
+        with patch.object(futures, "ThreadPoolExecutor", wraps=futures.ThreadPoolExecutor) as pool, \
+                patch.object(timer, "run", return_value=(0, [])) as run:
+            timer.run_suites(*hosted, workers=4)
+        pool.assert_called_once_with(max_workers=3)
+        groups, pty = fallback
+        self.assertCountEqual([call.args[0] for call in run.call_args_list], [job[0] for job in [*groups, pty]])
+        self.assertEqual(run.call_args.args[0], pty[0])
 
     def assert_cargo_only(self, targets, cargo=CARGO, *, inventory=None):
         groups, pty = self.plan(targets, cargo, inventory=inventory)
@@ -363,11 +401,13 @@ class WorkspaceTiming(unittest.TestCase):
         report.write_text("".join(json.dumps(r) + "\n" for r in [*self.targets, FINISHED]))
         argv = [str(SCRIPT), str(result), str(report), *CARGO[:-1]]
         with patch.object(sys, "argv", argv), patch.object(sys, "stdout"), \
+                patch.object(timer, "test_temp_dir", return_value=(tempfile.TemporaryDirectory(), 4)), \
                 patch.object(timer.subprocess, "run", return_value=self.metadata(self.targets)), \
                 patch.object(timer, "run_suites", return_value=[(1, []), (0, [])]) as run:
             self.assertEqual(timer.main(), 1)
         self.assertEqual(run.call_count, 1)
-        self.assertEqual(run.call_args.args, self.plan(self.targets))
+        self.assertEqual(run.call_args.args, self.plan(self.targets, workers=4))
+        self.assertEqual(run.call_args.kwargs["workers"], 4)
         env = run.call_args.kwargs["env"]
         self.assertEqual(env["TMPDIR"], env["TEMP"])
         self.assertEqual(env["TMPDIR"], env["TMP"])
@@ -381,7 +421,7 @@ class WorkspaceTiming(unittest.TestCase):
         argv = [str(SCRIPT), str(result), str(report), *CARGO[:-1]]
         seen_tmp = []
 
-        def leak_in_temp(_groups, _pty, *, env=None, timeline=None):
+        def leak_in_temp(_groups, _pty, *, env=None, timeline=None, workers=3):
             tmp = Path(env["TMPDIR"])
             seen_tmp.append(tmp)
             (tmp / "leaked-dir").mkdir()
@@ -414,13 +454,13 @@ class WorkspaceTiming(unittest.TestCase):
             def cleanup(self):
                 raise OSError("directory not empty")
 
-        def leak_in_temp(_groups, _pty, *, env=None, timeline=None):
+        def leak_in_temp(_groups, _pty, *, env=None, timeline=None, workers=3):
             (Path(env["TMPDIR"]) / "stuck-dir").mkdir()
             return [(0, [])]
 
         with patch.object(sys, "argv", argv), patch.object(sys, "stdout"), \
                 patch.object(sys, "stderr", io.StringIO()) as errors, \
-                patch.object(timer, "test_temp_dir", return_value=FailingTempDir()), \
+                patch.object(timer, "test_temp_dir", return_value=(FailingTempDir(), 3)), \
                 patch.object(timer.subprocess, "run", return_value=self.metadata(self.targets)), \
                 patch.object(timer, "run_suites", side_effect=leak_in_temp):
             self.assertEqual(timer.main(), 1)
@@ -448,6 +488,26 @@ class WorkspaceTiming(unittest.TestCase):
             self.assertIsNone(timer.hosted_scratch())
             stat.side_effect = FileNotFoundError()
             self.assertIsNone(timer.hosted_scratch())
+
+    def test_only_four_hosted_linux_cpus_using_ram_scratch_get_a_fourth_worker(self):
+        fs = SimpleNamespace(f_frsize=4096, f_bavail=1024**2, f_flag=0)
+        for platform, cpus, overrides, expected in [
+            ("linux", 4, {}, 4),
+            ("linux", 2, {}, 3),
+            ("linux", 8, {}, 3),
+            ("darwin", 4, {}, 3),
+            ("linux", 4, {"RUNNER_ENVIRONMENT": "self-hosted"}, 3),
+            ("linux", 4, {"TMPDIR": "/dev/shm"}, 3),
+            ("linux", 4, {"RUST_TEST_THREADS": "5"}, 3),
+        ]:
+            env = {"RUNNER_ENVIRONMENT": "github-hosted", **overrides}
+            with self.subTest(platform=platform, cpus=cpus, overrides=overrides), \
+                    patch.dict(os.environ, env, clear=True), patch.object(sys, "platform", platform), \
+                    patch.object(os, "cpu_count", return_value=cpus), patch.object(os, "access", return_value=True), \
+                    patch.object(os, "ST_NOEXEC", 8, create=True), patch.object(os, "statvfs", return_value=fs, create=True), \
+                    patch.object(tempfile, "gettempdir", return_value="/tmp"), patch.object(tempfile, "TemporaryDirectory"), \
+                    patch.object(sys, "stdout"):
+                self.assertEqual(timer.test_temp_dir()[1], expected)
 
     def test_sqlite_workers_share_cpus_only_for_the_warm_binary_run(self):
         sqlite = ["vapor-store unit tests", "vapord unit tests", "vapord test daemon_api"]
