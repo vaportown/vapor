@@ -578,10 +578,34 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         sign_in()
         assert api("GET", routing)["ready"] == ["claude"], "Review dropped the locally pinned helper"
         # Advance only this retry in the disposable host, without a new session event.
-        with db:
-            updated = db.execute("UPDATE automatic_summary_queue SET due=0 WHERE host=? AND task=? AND seq=?",
-                                 (host, task, seq))
-            assert updated.rowcount == 1
+        def retry():
+            with db:
+                updated = db.execute("UPDATE automatic_summary_queue SET due=0 WHERE host=? AND task=? AND seq=?",
+                                     (host, task, seq))
+                assert updated.rowcount == 1
+
+        # spec[verify helper.headroom] The folder stayed put but the login
+        # or plan changed after /v1/probe. Wait for a fresh meter before paying.
+        if not grouped_prompts:
+            marker = home / "fixture-switch"
+            for switch in (
+                {"accountId":"another-seat"}, {"orgId":"another-org"}, {"planTier":"max_5x"},
+                # A switch after the two discovery checks, before reservation.
+                {"accountId":"late-switch", "after":2},
+            ):
+                marker.write_text(json.dumps(switch))
+                retry()
+                def blocked():
+                    assert not calls.exists(), "The helper spent against another subscription's meter"
+                    return db.execute(
+                        "SELECT 1 FROM automatic_summary_queue WHERE host=? AND task=? AND seq=? "
+                        "AND attempts=0 AND due>?", (host, task, seq, int(time.time()) + 2)).fetchone()
+                eventually(blocked, "The switched login must wait for a fresh meter", 15)
+                status = api("GET", path)
+                assert not status["used_microfuel"] and not status["reserved_microfuel"]
+                assert status["last_issue"] == "capacity"
+                marker.unlink()
+        retry()
 
     def generated():
         ready = api("GET", route)

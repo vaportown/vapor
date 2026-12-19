@@ -17,6 +17,7 @@ use vapor_proto::{
     missions::WorkClass,
 };
 use vapor_providers::{
+    claude_usage::SummaryWindows,
     digest::{Attempt, Input},
     mission_routing::{self, ModelRoute},
 };
@@ -308,7 +309,7 @@ async fn qualified(
     grant: &Request,
     session_id: SessionId,
     automatic: Option<&Choice>,
-) -> Result<(ModelRoute, AccountRecord, Lease, CapacityQuote), &'static str> {
+) -> Result<(ModelRoute, AccountRecord, Lease, Headroom), &'static str> {
     if !grant.vendors.contains(&ProviderKind::Claude) {
         return Err("unqualified");
     }
@@ -330,7 +331,7 @@ pub(crate) async fn qualified_helper(
     automatic: Option<&Choice>,
     family: ModelFamily,
     max_microfuel: u64,
-) -> Result<(ModelRoute, AccountRecord, Lease, CapacityQuote), &'static str> {
+) -> Result<(ModelRoute, AccountRecord, Lease, Headroom), &'static str> {
     let accounts = state.accounts().await;
     // The last usable login can disappear while Trail is reading the turn.
     // Classify the same pool snapshot that supplies the route candidates.
@@ -405,7 +406,7 @@ pub(crate) async fn qualified_helper(
             state,
             db,
             account,
-            &route.model,
+            &route,
             max_microfuel,
             automatic.is_some(),
             None,
@@ -438,22 +439,27 @@ pub(crate) async fn qualified_helper(
             continue;
         };
         if lease.account_id == account.id
-            && let Some(quote) = headroom(
+            && let Some(available) = headroom(
                 state,
                 db,
                 account,
-                &route.model,
+                &route,
                 max_microfuel,
                 automatic.is_some(),
                 Some(lease.token),
             )
             .await
         {
-            return Ok((route, account.clone(), lease, quote));
+            return Ok((route, account.clone(), lease, available));
         }
         let _ = state.release_lease(lease.token).await;
     }
     Err(if eligible { "capacity" } else { waiting })
+}
+
+pub(crate) struct Headroom {
+    meter: crate::trail::Capacity,
+    pub(crate) quote: CapacityQuote,
 }
 
 // spec[impl helper.headroom]
@@ -461,23 +467,27 @@ async fn headroom(
     state: &DaemonState,
     db: &VaporStore,
     account: &AccountRecord,
-    model: &str,
+    route: &ModelRoute,
     max: u64,
     automatic: bool,
     token: Option<vapor_proto::LeaseToken>,
-) -> Option<CapacityQuote> {
-    let (key, observed, weekly_only) = state.helper_capacity_binding(&account.id, token).await?;
+) -> Option<Headroom> {
+    let meter = state.helper_capacity_binding(&account.id, token).await?;
+    let observed = meter.at;
     let summary = if automatic {
+        if !route.matches_meter(&meter.identity.key, meter.identity.plan.as_deref()) {
+            return None;
+        }
         Some(SummaryLimit {
             usage: account.usage.as_ref()?,
-            weekly_only,
+            windows: meter.windows,
             max,
         })
     } else {
         None
     };
     let path = crate::trail::executable()?;
-    let model = mission_routing::forecast_model(account.provider, model)?;
+    let model = mission_routing::forecast_model(account.provider, &route.model)?;
     let db = db.clone();
     let host = state.host_id().0.clone();
     let quote = crate::blocking::run(move || db.summary_capacity(&host, observed))
@@ -487,7 +497,7 @@ async fn headroom(
     // Leave at least the same allowance for interactive work after this call.
     let fit = crate::trail::forecast_with_timeout(
         &path,
-        &key,
+        &meter.identity.key,
         Some(max.checked_mul(2)?.checked_add(quote.charged_since)? as f64 / 1_000_000.0),
         Some(model),
         // Automatic work runs in the background. Large local histories can
@@ -496,14 +506,17 @@ async fn headroom(
     )
     .await?;
     let fits = helper_fits(&fit, quote, DaemonState::now_secs(), summary)
-        && state.helper_capacity_binding(&account.id, token).await
-            == Some((key, observed, weekly_only));
-    fits.then_some(quote)
+        && state
+            .helper_capacity_binding(&account.id, token)
+            .await
+            .as_ref()
+            == Some(&meter);
+    fits.then_some(Headroom { meter, quote })
 }
 
 struct SummaryLimit<'a> {
     usage: &'a vapor_proto::UsageSnapshot,
-    weekly_only: bool,
+    windows: Option<SummaryWindows>,
     max: u64,
 }
 
@@ -525,9 +538,16 @@ impl SummaryLimit<'_> {
 
     fn permits(&self, buckets: &[&Value], quote: CapacityQuote) -> bool {
         const TWO_FUEL: u64 = 2_000_000;
+        match self.windows {
+            Some(SummaryWindows::SessionAndWeek) if self.usage.five_hour.is_some() => {}
+            Some(SummaryWindows::WeeklyOnly(reset))
+                if self.usage.five_hour.is_none()
+                    && self.usage.weekly.as_ref().and_then(|w| w.resets_at_secs) == Some(reset) => {
+            }
+            _ => return false,
+        }
         if !(1..=TWO_FUEL).contains(&self.max)
             || quote.charged_since > TWO_FUEL
-            || self.usage.five_hour.is_none() != self.weekly_only
             || self
                 .usage
                 .groups
@@ -549,7 +569,7 @@ impl SummaryLimit<'_> {
                     && (b["fit"] == "yes" || (b["fit"] == "unknown" && enough_fuel(b, required)))
             })
         };
-        buckets.len() == 1 + usize::from(!self.weekly_only)
+        buckets.len() == 1 + usize::from(self.usage.five_hour.is_some())
             && self
                 .usage
                 .weekly
@@ -642,7 +662,9 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
         "has_reference_price":true, "fit":"unknown", "conflicting_observations":0,
         "buckets":[bucket("primary",meter.five_hour.as_ref().unwrap()), bucket("weekly",meter.weekly.as_ref().unwrap())],
     });
-    let fits = |report: &Value, usage: &UsageSnapshot, weekly_only, max, charged_since| {
+    let both = Some(SummaryWindows::SessionAndWeek);
+    let week = Some(SummaryWindows::WeeklyOnly(observed + 604_800));
+    let fits = |report: &Value, usage: &UsageSnapshot, windows, max, charged_since| {
         helper_fits(
             report,
             CapacityQuote {
@@ -652,19 +674,62 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
             observed + 1,
             Some(SummaryLimit {
                 usage,
-                weekly_only,
+                windows,
                 max,
             }),
         )
     };
-    let permitted = |report: &Value| fits(report, &meter, false, 2_000_000, 0);
+    // The display parser keeps the first reading. A conflicting native
+    // section must not qualify a call even if Trail echoes those two bars.
+    let native = |tail: &str| {
+        let text = format!(
+            "Current session: 32% used · resets 1pm (UTC)\nCurrent week (all models): 54% used · resets Wed at 3pm (UTC){tail}"
+        );
+        let raw = json!({"type":"result","subtype":"success","is_error":false,"num_turns":0,
+            "duration_api_ms":0,"total_cost_usd":0,"result":text});
+        let parsed =
+            vapor_providers::claude_usage::parse_claude_usage_json(&raw.to_string(), 1_795_521_600)
+                .unwrap();
+        let usage = &parsed.snapshot;
+        let mut echoed = report.clone();
+        for (i, window) in [
+            usage.five_hour.as_ref().unwrap(),
+            usage.weekly.as_ref().unwrap(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            echoed["buckets"][i]["observed_at"] = json!(usage.observed_at_secs);
+            echoed["buckets"][i]["resets_at"] = json!(window.resets_at_secs.unwrap());
+        }
+        helper_fits(
+            &echoed,
+            CapacityQuote {
+                observed_at: usage.observed_at_secs,
+                ..quote
+            },
+            usage.observed_at_secs + 1,
+            Some(SummaryLimit {
+                usage,
+                windows: parsed.summary_windows,
+                max: 2_000_000,
+            }),
+        )
+    };
+    assert!(native(""));
+    assert!(
+        !native("\nCurrent session: 100% used"),
+        "ambiguous session quota"
+    );
+    let permitted = |report: &Value| fits(report, &meter, both, 2_000_000, 0);
     assert!(permitted(&report));
+    assert!(!fits(&report, &meter, None, 2_000_000, 0));
     assert!(
         !helper_fits(&report, quote, observed + 1, None),
         "manual grants require the usual forecast"
     );
-    assert!(!fits(&report, &meter, false, 2_000_001, 0));
-    assert!(!fits(&report, &meter, false, 2_000_000, 2_000_001));
+    assert!(!fits(&report, &meter, both, 2_000_001, 0));
+    assert!(!fits(&report, &meter, both, 2_000_000, 2_000_001));
     for (path, value) in [
         ("/fit", json!("no")),
         ("/has_reference_price", json!(false)),
@@ -692,11 +757,12 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
         !permitted(&short),
         "a partial report cannot replace the native reading"
     );
-    assert!(!fits(&short, &weekly, false, 2_000_000, 0));
-    assert!(fits(&short, &weekly, true, 2_000_000, 0));
+    assert!(!fits(&short, &weekly, both, 2_000_000, 0));
+    assert!(fits(&short, &weekly, week, 2_000_000, 0));
+    assert!(!fits(&short, &weekly, None, 2_000_000, 0));
     short["buckets"][0]["fuel_range_at_observation"] = json!([5, 400]);
-    assert!(fits(&short, &weekly, true, 2_000_000, 1_000_000));
-    assert!(!fits(&short, &weekly, true, 2_000_000, 1_000_001));
+    assert!(fits(&short, &weekly, week, 2_000_000, 1_000_000));
+    assert!(!fits(&short, &weekly, week, 2_000_000, 1_000_001));
     for (i, used) in [(0, 91), (1, 96)] {
         let mut high = meter.clone();
         let mut high_report = report.clone();
@@ -707,13 +773,13 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
             &mut high.weekly
         };
         window.as_mut().unwrap().used = BasisPoints(used * 100);
-        assert!(!fits(&high_report, &high, false, 2_000_000, 0));
+        assert!(!fits(&high_report, &high, both, 2_000_000, 0));
         high_report["fit"] = json!("yes");
         for b in high_report["buckets"].as_array_mut().unwrap() {
             b["fit"] = json!("yes");
         }
         assert!(
-            !fits(&high_report, &high, false, 2_000_000, 0),
+            !fits(&high_report, &high, both, 2_000_000, 0),
             "a fuel estimate cannot override the usage bar"
         );
         (if i == 0 {
@@ -725,7 +791,7 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
         .unwrap()
         .used = BasisPoints((used - 1) * 100);
         high_report["buckets"][i]["used_percent"] = json!(used - 1);
-        assert!(fits(&high_report, &high, false, 2_000_000, 0));
+        assert!(fits(&high_report, &high, both, 2_000_000, 0));
     }
 }
 
@@ -906,7 +972,7 @@ impl Job<'_> {
                 self.grant.exchange_id, self.grant.source_revision
             ),
         };
-        let (route, account, lease, quote) = qualified(
+        let (route, account, lease, headroom) = qualified(
             self.state,
             self.db,
             &self.grant,
@@ -933,7 +999,7 @@ impl Job<'_> {
                         &record,
                         prev,
                         (&prompt, &preview),
-                        self.reserve(&route, generation, prev, quote),
+                        self.reserve(&route, &account, lease.token, generation, prev, headroom),
                         || self.infer(&account, &route, &input),
                     )
                     .await
@@ -1227,10 +1293,32 @@ impl Job<'_> {
     async fn reserve(
         &self,
         route: &ModelRoute,
+        account: &AccountRecord,
+        token: vapor_proto::LeaseToken,
         generation: u64,
         previous: u64,
-        quote: CapacityQuote,
+        Headroom { meter, quote }: Headroom,
     ) -> Result<Reserved, &'static str> {
+        // spec[impl helper.headroom]
+        // A sign-in can change while Trail forecasts. Check the native seat
+        // and its plan again before reserving fuel or exposing the turn.
+        if matches!(self.authority, Authority::Automatic(_)) {
+            let profile = Path::new(account.config_dir.as_deref().ok_or("capacity")?);
+            let bin = route.program.to_str().ok_or("capacity")?;
+            let signed_in = crate::trail::claude_status(bin, profile)
+                .await
+                .and_then(|status| crate::trail::claude_identity(&status, profile));
+            if signed_in.as_ref() != Some(&meter.identity)
+                || self
+                    .state
+                    .helper_capacity_binding(&account.id, Some(token))
+                    .await
+                    .as_ref()
+                    != Some(&meter)
+            {
+                return Err("capacity");
+            }
+        }
         let db = self.db.clone();
         let authority = self.authority.clone();
         let grant = self.grant.clone();

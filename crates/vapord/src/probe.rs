@@ -33,7 +33,9 @@ use vapor_providers::claude_reset::{
     ClaudeResetCheckOutcome, check_claude_reset_via_browser, resolve_browser_token,
     resolve_browser_url,
 };
-use vapor_providers::claude_usage::{is_weekly_reset_candidate, probe_claude_usage_sync};
+use vapor_providers::claude_usage::{
+    SummaryWindows, is_weekly_reset_candidate, probe_claude_usage_sync,
+};
 use vapor_providers::codex_rpc::probe_codex_usage_sync;
 
 const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -164,7 +166,7 @@ pub(crate) struct Observation {
     pub native: bool,
     pub login: Option<Login>,
     /// From this native reading and its two matching subscription checks only.
-    pub weekly_only_reset: Option<u64>,
+    pub summary_windows: Option<SummaryWindows>,
 }
 
 impl Observation {
@@ -174,7 +176,7 @@ impl Observation {
             identity: None,
             native: false,
             login: None,
-            weekly_only_reset: None,
+            summary_windows: None,
         }
     }
 }
@@ -237,7 +239,7 @@ pub(crate) async fn probe_observations(
             let mut account = account;
             let mut readiness_changed = false;
             let mut reset_payer = None;
-            let mut weekly_only_reset = None;
+            let mut summary_windows = None;
             let mut login = None;
             let stamp = if show_logins && unique_profile {
                 Profile::read(&account)
@@ -308,14 +310,15 @@ pub(crate) async fn probe_observations(
                                 if let Some(seat) = &identity {
                                     // Verified Ultra subscriptions can omit the session meter.
                                     // The CLI identifies the former Max 20x plan by its old tier.
-                                    if [a, b].iter().all(|status| {
-                                        status["apiProvider"] == "firstParty"
-                                            && status["subscriptionType"] == "max"
-                                            && status["planTier"] == "max_20x"
-                                    }) && !report.five_hour_limit_reset_offered
-                                    {
-                                        weekly_only_reset = report.weekly_only_reset;
-                                    }
+                                    summary_windows = report.summary_windows.filter(|windows| {
+                                        !report.five_hour_limit_reset_offered
+                                            && (matches!(windows, SummaryWindows::SessionAndWeek)
+                                                || [a, b].iter().all(|status| {
+                                                    status["apiProvider"] == "firstParty"
+                                                        && status["subscriptionType"] == "max"
+                                                        && status["planTier"] == "max_20x"
+                                                }))
+                                    });
                                     login = Login::confirmed(
                                         stamp,
                                         a["email"].as_str(),
@@ -414,7 +417,7 @@ pub(crate) async fn probe_observations(
                     identity,
                     native,
                     login,
-                    weekly_only_reset,
+                    summary_windows,
                 },
             ))
         });
@@ -478,7 +481,7 @@ pub(crate) fn claude_model_only_session_limit(
     current: &AccountRecord,
     fresh: &AccountRecord,
     now_secs: u64,
-    weekly_only_reset: Option<u64>,
+    summary_windows: Option<SummaryWindows>,
 ) -> bool {
     let Some(noted_at) = vapor_core::lease::session_limit_noted_at(current, now_secs) else {
         return false;
@@ -490,14 +493,14 @@ pub(crate) fn claude_model_only_session_limit(
         return false;
     }
     vapor_providers::claude_usage::only_model_limit(fresh, now_secs)
-        || weekly_only_reset.is_some_and(|reset| {
+        || matches!(summary_windows, Some(SummaryWindows::WeeklyOnly(reset)) if
             // This path has no session meter. Require the probe from this pass
             // and a cooldown that ends at this exact named model reset.
             meter.observed_at_secs == now_secs
                 && vapor_providers::claude_usage::model_limit(fresh, Some("fable"), now_secs)
                 && !vapor_core::ranking::account_limit(current, now_secs)
                 && vapor_core::lease::account_quota_deadline(current, now_secs) == Some(reset)
-        })
+        )
 }
 
 /// Whether `current` carries an active session limit (`LIMIT_SEEN`, possibly underneath a
@@ -2847,13 +2850,13 @@ done
             r#"#!/bin/sh
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
     if [ -f "$CLAUDE_CONFIG_DIR/status.json" ]; then
-        cat "$CLAUDE_CONFIG_DIR/status.json"
+        exec cat "$CLAUDE_CONFIG_DIR/status.json"
         exit 0
     fi
     printf '{"loggedIn":true}\n'
     exit 0
 fi
-cat "$CLAUDE_CONFIG_DIR/usage.json"
+exec cat "$CLAUDE_CONFIG_DIR/usage.json"
 "#,
             0o755,
         );
@@ -2953,12 +2956,26 @@ cat "$CLAUDE_CONFIG_DIR/usage.json"
         let fable_open = weekly_only.replace("100% used", "92% used");
         for (name, tier, body) in [
             ("weekly-only", "max_20x", &weekly_only),
+            ("recent-session", "max_20x", &weekly_only),
             ("fable-open", "max_20x", &fable_open),
             ("wrong-plan", "max_5x", &weekly_only),
             ("partial", "max_20x", &missing_five_hour_body),
             ("other-reset", "max_20x", &weekly_only),
         ] {
-            let acc = add_account(&format!("claude:{name}"), name, body);
+            let mut acc = add_account(&format!("claude:{name}"), name, body);
+            if name == "recent-session" {
+                acc.usage = Some(UsageSnapshot {
+                    observed_at_secs: now - 20,
+                    five_hour: Some(QuotaWindow {
+                        used: BasisPoints::FULL,
+                        resets_at_secs: Some(now + 3_600),
+                        window_secs: 18_000,
+                    }),
+                    weekly: None,
+                    groups: vec![],
+                    earned_reset_available: false,
+                });
+            }
             let status = serde_json::json!({
                 "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
                 "orgId": "test", "accountId": name, "subscriptionType": "max", "planTier": tier,
@@ -2988,6 +3005,7 @@ cat "$CLAUDE_CONFIG_DIR/usage.json"
                 "claude:all-capped",
                 "claude:no-5h",
                 "claude:weekly-only",
+                "claude:recent-session",
                 "claude:fable-open",
                 "claude:wrong-plan",
                 "claude:partial",
@@ -3019,6 +3037,35 @@ cat "$CLAUDE_CONFIG_DIR/usage.json"
             .await
             .unwrap();
         let by_id = |id: &str| snap.accounts.iter().find(|a| a.id.0 == id).unwrap();
+
+        // A weekly-only report cannot erase an unexpired session limit.
+        // A second identical reading must not be able to lift it, either.
+        let single = crate::state::DaemonState::new(Default::default(), None, None);
+        let first = by_id("claude:recent-session");
+        single.upsert_account(first.clone()).await.unwrap();
+        let reprobe = || {
+            single.probe_local_usage_with_home_and_bins(
+                &home,
+                "missing-agy",
+                claude_bin.to_str().unwrap(),
+                "missing-codex",
+            )
+        };
+        let again = reprobe().await.unwrap();
+        let recent = &again.accounts[0];
+        assert!(
+            matches!(recent.readiness, AccountReadiness::Limited { .. }),
+            "lost session limit"
+        );
+        let retained = recent.usage.as_ref().unwrap();
+        assert_eq!(retained.observed_at_secs, now - 20);
+        assert_eq!(
+            retained.five_hour.as_ref().unwrap().resets_at_secs,
+            Some(now + 3_600)
+        );
+        write_profile("recent-session", &fable_only_body);
+        let explicit = reprobe().await.unwrap();
+        assert_eq!(explicit.accounts[0].readiness, AccountReadiness::Ready);
 
         let weekly = by_id("claude:weekly-only");
         assert_eq!(weekly.readiness, AccountReadiness::Ready);

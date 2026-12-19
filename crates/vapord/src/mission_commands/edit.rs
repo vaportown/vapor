@@ -88,7 +88,7 @@ async fn preview(
     }
     let trail = crate::trail::executable()?;
     let session = SessionId(format!("edit-{}", r.request_id));
-    let (route, account, lease, quote) =
+    let (route, account, lease, headroom) =
         qualified_helper(state, &db, session, None, ModelFamily::Opus, MAX_MICROFUEL)
             .await
             .ok()?;
@@ -103,7 +103,7 @@ async fn preview(
             return None;
         }
         let ticket = store
-            .reserve_mission_edit(r.clone(), &route.model, quote, now)
+            .reserve_mission_edit(r.clone(), &route.model, headroom.quote, now)
             .ok()??;
         let remaining = deadline
             .saturating_duration_since(Instant::now())

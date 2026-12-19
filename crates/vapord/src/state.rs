@@ -5198,7 +5198,7 @@ impl DaemonState {
                     identity,
                     native,
                     login,
-                    weekly_only_reset,
+                    summary_windows,
                 } in updated
                 {
                     let native_claude = native && account.provider == ProviderKind::Claude;
@@ -5225,6 +5225,23 @@ impl DaemonState {
                         .expect("probed enrollment");
                     if account.provider == ProviderKind::Claude
                         && current.readiness != before.readiness
+                    {
+                        continue;
+                    }
+                    // spec[impl session.rotation.at-limit]
+                    // An omitted session bar cannot disprove a full one. Keep
+                    // the original observation time until an explicit reading
+                    // replaces it or the limit expires, even across many probes.
+                    if native_claude
+                        && account
+                            .usage
+                            .as_ref()
+                            .is_some_and(|u| u.five_hour.is_none())
+                        && current.usage.as_ref().is_some_and(|u| {
+                            u.five_hour.as_ref().is_some_and(|w| {
+                                vapor_core::ranking::window_limited(w, u.observed_at_secs, now)
+                            })
+                        })
                     {
                         continue;
                     }
@@ -5256,7 +5273,7 @@ impl DaemonState {
                             current,
                             &account,
                             now,
-                            weekly_only_reset,
+                            summary_windows,
                         );
                     let clear_agy_third_party_limit = native_agy
                         && current.readiness == before.readiness
@@ -5313,14 +5330,14 @@ impl DaemonState {
                         if fresh && let Some(login) = login {
                             local_logins.insert(row.id.clone(), (version, login));
                         }
-                        stored.push((row, identity, fresh, version, weekly_only_reset.is_some()));
+                        stored.push((row, identity, fresh, version, summary_windows));
                     }
                 }
                 stored
             };
 
             self.persist().await?;
-            for (stored, identity, fresh, revision, weekly_only) in stored_accounts {
+            for (stored, identity, fresh, revision, summary_windows) in stored_accounts {
                 if rotation.is_some() {
                     changed.insert(stored.id.clone());
                 }
@@ -5329,7 +5346,8 @@ impl DaemonState {
                     && let Some(mut binding) =
                         crate::trail::Binding::from_meter(&stored, identity.key, revision)
                 {
-                    binding.weekly_only = weekly_only;
+                    binding.plan = identity.plan;
+                    binding.summary_windows = summary_windows;
                     bindings.insert(stored.id.clone(), binding);
                 }
                 let source = if fresh && rotation.is_some() {
@@ -5432,14 +5450,14 @@ impl DaemonState {
     ) -> Option<(String, u64)> {
         self.helper_capacity_binding(id, own)
             .await
-            .map(|(key, at, _)| (key, at))
+            .map(|capacity| (capacity.identity.key, capacity.at))
     }
 
     pub(crate) async fn helper_capacity_binding(
         &self,
         id: &AccountId,
         own: Option<LeaseToken>,
-    ) -> Option<(String, u64, bool)> {
+    ) -> Option<crate::trail::Capacity> {
         let ledger = self.inner.ledger.read().await;
         let account = ledger.get_account(id)?;
         let bindings = self.inner.runtime.trail_bindings.read().await;
@@ -5470,7 +5488,7 @@ impl DaemonState {
                 return None;
             }
         }
-        Some((bound.key.clone(), bound.at, bound.weekly_only))
+        Some(bound.capacity())
     }
 
     pub(crate) async fn trail_lease_binding(

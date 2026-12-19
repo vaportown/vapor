@@ -207,8 +207,17 @@ home=Path.home()
 weekly=(home/"fixture-weekly").exists()
 if args[:1]==["auth"]:
     plan={"subscriptionType":"max","planTier":"max_20x"} if weekly else {"subscriptionType":"pro"}
-    print(json.dumps({"loggedIn":True,"apiProvider":"firstParty","authMethod":"claude.ai",
-          "configDirectory":os.environ["CLAUDE_CONFIG_DIR"],"orgId":"fixture-org","accountId":"fixture-seat",**plan}))
+    status={"loggedIn":True,"apiProvider":"firstParty","authMethod":"claude.ai",
+            "configDirectory":os.environ["CLAUDE_CONFIG_DIR"],"orgId":"fixture-org","accountId":"fixture-seat",**plan}
+    switched=home/"fixture-switch"
+    if switched.exists():
+        change=json.loads(switched.read_text())
+        if change.get("after",0):
+            change["after"]-=1
+            switched.write_text(json.dumps(change))
+        else:
+            status.update(change)
+    print(json.dumps(status))
 elif "/usage" in args and weekly:
     reset=datetime.datetime.fromtimestamp(int((home/"fixture-reset").read_text())+86400,datetime.timezone.utc)
     when=reset.strftime("%a at %I:%M%p (UTC)")
