@@ -7824,16 +7824,30 @@
       "expect": ["pool.ranking"],
       "expectBroken": []
     },
+    "pool.empty": {
+      "path": "crates/vapor-core/src/lease.rs",
+      "before": "if self.accounts.is_empty() {",
+      "after": "if !self.accounts.is_empty() {",
+      "expect": ["pool.ranking", "pool.local", "routing.threshold"],
+      "expectBroken": []
+    },
     "pool.tier": {
       "path": "crates/vapor-core/src/lease.rs",
-      "before": "if effective_policy.allow_model_fallback && effective_tier == ModelTier::Frontier",
-      "after": "if effective_tier == ModelTier::Frontier",
+      "before": "else if allow_model_fallback {",
+      "after": "else if true {",
+      "expect": ["pool.ranking", "pool.local", "routing.threshold"],
+      "expectBroken": []
+    },
+    "pool.preference-order": {
+      "path": "crates/vapor-core/src/lease.rs",
+      "before": "(pass, preferred_account != Some(&acc.id))",
+      "after": "(preferred_account != Some(&acc.id), pass)",
       "expect": ["pool.ranking", "pool.local", "routing.threshold"],
       "expectBroken": []
     },
     "pool.cross-client": {
       "path": "crates/vapor-core/src/lease.rs",
-      "before": "if effective_policy.allow_cross_provider {",
+      "before": "if allow_cross_provider {",
       "after": "if false {",
       "expect": ["pool.ranking", "pool.local", "routing.threshold"],
       "expectBroken": []

@@ -506,14 +506,14 @@
   "pool.local": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "On dfbf733e with the host selection amendment, the CLI transport test distinguished disconnection from HTTP 204. The temporary pool selected A then B after registering B then A. The standalone pause and release test passed. The provider tests rejected the alias on local and remote placements when the active row's origin and pin differed.",
-    "fingerprint": "d77cd0913ce1c126d0a4a3ec6e677d94f20790c1d9608ed4bf70607fec01d706"
+    "evidence": "At 79f90110 with lease source ad576649, local_pool_store_persists_and_implements_pool_transport enrolled B then A, leased A then B while A was active, and reopened both rows. vapor_client_falls_back_to_local_pool_when_daemon_unreachable granted a local lease on disconnect and refused to grant one after HTTP 204.",
+    "fingerprint": "a0ba06965e66a1852a086f186606831e57c9d7d23bbf028540077eed75aed6e6"
   },
   "pool.ranking": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "On dfbf733e with origin selection before affinity, the ranking, sequential drain, hook, and active session tests passed. The 89% and 90% five-hour examples switch the preferred login at the documented threshold. Tests for a requested tier, fallback tier, and provider preference kept the same Antigravity owner. Reversing insertion order, changing the pin, or pausing the owner never made the alias eligible.",
-    "fingerprint": "51b4f05fc3589449e93913691f5429b89cb9b481c1417a41882d1f8fd79db1bb"
+    "evidence": "At 79f90110 with lease source ad576649, eligible_leases_follow_the_pool_order_with_and_without_health matched spread, health, and sequential drain with a held preference. The hook and named provider tests passed. The selector matched 16,384 generated decisions and 36,864 more for spread with health. With both Claude logins capped, Standard on Claude beat a preferred Codex login. Disabling model fallback selected Codex at Frontier.",
+    "fingerprint": "aaff511a04e0b989e51212cdc120235d14d606c137807ea38d331584bbbbe18d"
   },
   "pro.monthly": {
     "assessment": "supported",
@@ -620,8 +620,8 @@
   "routing.threshold": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "At 0ee74900 with the revised lease selection, readme_claude_launch passed for both routing strategies. Changing five-hour use from 89% to 90% moved the lease from A to B. With a 10-fuel reserve B received Frontier at 79% weekly use and A at 80%. The default reserve selected B at Standard at 80%. The ranking, lease, and differential tests passed.",
-    "fingerprint": "6fd1ca4c1eec96f8c3593f5b2e4c5b4c4628c031d90a59f514bf4edb8860787c"
+    "evidence": "At 79f90110 with lease source ad576649, readme_claude_launch passed for both strategies. Increasing five-hour use from 89% to 90% switched A to B. With 10 fuel reserved, Frontier switched from B at 79% weekly use to A at 80%. The default reserve picked B at Standard at 80%.",
+    "fingerprint": "c95f23f0dca3a2524603879f85a8bcaba6a6a58506e6215d781524496a0a3d02"
   },
   "session.continuation": {
     "assessment": "supported",

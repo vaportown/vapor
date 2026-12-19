@@ -14,7 +14,7 @@ use vapor_proto::{
 use crate::contracts::RoutingPolicy;
 use crate::ranking::{
     LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, can_use_frontier,
-    is_account_eligible, lifts_at, rank_accounts, select_cross_provider_tier, timed_hold,
+    is_account_eligible, lifts_at, select_cross_provider_tier, timed_hold,
 };
 
 const TEMPORARY_READINESS: &str = "vapor.temporary_readiness";
@@ -679,6 +679,9 @@ impl PoolLedger {
         policy: &RoutingPolicy,
         selection: LeaseSelection<'_>,
     ) -> Option<Lease> {
+        if self.accounts.is_empty() {
+            return None;
+        }
         let LeaseSelection {
             preferred_account,
             health,
@@ -686,84 +689,64 @@ impl PoolLedger {
             pressure,
             slot,
         } = selection;
-        let effective_policy = RoutingPolicy {
-            allow_model_fallback: policy.allow_model_fallback && req.allow_model_fallback,
-            allow_cross_provider: policy.allow_cross_provider && req.allow_cross_provider,
-            frontier_sessions_per_account: policy.frontier_sessions_per_account,
-            preferred_host: policy.preferred_host.clone(),
-        };
+        let allow_model_fallback = policy.allow_model_fallback && req.allow_model_fallback;
+        let allow_cross_provider = policy.allow_cross_provider && req.allow_cross_provider;
 
         self.expire_limits(now_secs);
-        let effective_tier = if effective_policy.allow_model_fallback {
+        let effective_tier = if allow_model_fallback {
             crate::fuel_governor::modulate_model_tier(req.tier, pressure)
         } else {
             req.tier
         };
-        let all_accounts: Vec<AccountRecord> = self.accounts().cloned().collect();
-        let mut ranked = if health.is_empty() && strategy == vapor_proto::DrainStrategy::Spread {
-            rank_accounts(&all_accounts, now_secs)
-        } else {
-            crate::health::rank_accounts_with_health(&all_accounts, health, strategy, now_secs)
-        };
-        // Resolve eligibility once for all three passes. Preference, a lower
-        // tier, and cross-provider fallback cannot promote a second name.
-        ranked.retain(|acc| slot.eligible(acc, req, now_secs));
-        // Stable preference among otherwise eligible candidates. Keep the existing
-        // provider/tier fallback ordering and the same admission checks below.
-        if let Some(preferred) = preferred_account {
-            ranked.sort_by_key(|account| account.id != *preferred);
+        // spec[impl routing.router.single]
+        // The first possible pass wins. A preference breaks ties within one
+        // pass. Use the same keys as the public rankers for the final tie.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Pass {
+            Requested,
+            LowerTier,
+            CrossProvider,
         }
-
-        // 1) Same provider, requested (or pressure-modulated) tier.
-        let selected = ranked
-            .iter()
-            .copied()
-            .find(|acc| {
-                acc.provider == req.provider
-                    && (effective_tier != ModelTier::Frontier
-                        || can_use_frontier(acc, &effective_policy))
-            })
-            .map(|acc| (acc.id.clone(), acc.provider, effective_tier))
-            // 2) Same provider model fallback (Frontier -> Standard).
-            .or_else(|| {
-                if effective_policy.allow_model_fallback && effective_tier == ModelTier::Frontier {
-                    ranked
-                        .iter()
-                        .copied()
-                        .find(|acc| acc.provider == req.provider)
-                        .map(|acc| (acc.id.clone(), acc.provider, ModelTier::Standard))
+        let candidates = self
+            .accounts()
+            .filter(|acc| slot.eligible(acc, req, now_secs))
+            .filter_map(|acc| {
+                let (pass, tier) = if acc.provider == req.provider {
+                    if effective_tier != ModelTier::Frontier || can_use_frontier(acc, policy) {
+                        (Pass::Requested, effective_tier)
+                    } else if allow_model_fallback {
+                        (Pass::LowerTier, ModelTier::Standard)
+                    } else {
+                        return None;
+                    }
+                } else if allow_cross_provider {
+                    let tier = select_cross_provider_tier(acc, effective_tier, policy);
+                    let tier = if allow_model_fallback {
+                        crate::fuel_governor::modulate_model_tier(tier, pressure)
+                    } else {
+                        tier
+                    };
+                    (Pass::CrossProvider, tier)
                 } else {
-                    None
-                }
-            })
-            // 3) Cross-provider fallback.
-            .or_else(|| {
-                if effective_policy.allow_cross_provider {
-                    ranked
-                        .iter()
-                        .copied()
-                        .find(|acc| acc.provider != req.provider)
-                        .map(|acc| {
-                            let tier = if effective_policy.allow_model_fallback {
-                                crate::fuel_governor::modulate_model_tier(
-                                    select_cross_provider_tier(
-                                        acc,
-                                        effective_tier,
-                                        &effective_policy,
-                                    ),
-                                    pressure,
-                                )
-                            } else {
-                                select_cross_provider_tier(acc, effective_tier, &effective_policy)
-                            };
-                            (acc.id.clone(), acc.provider, tier)
-                        })
-                } else {
-                    None
-                }
+                    return None;
+                };
+                Some(((pass, preferred_account != Some(&acc.id)), acc, tier))
             });
-
-        let (account_id, provider, tier) = selected?;
+        let (_, chosen, tier) = if health.is_empty()
+            && strategy == vapor_proto::DrainStrategy::Spread
+        {
+            candidates.min_by_key(|(priority, acc, _)| {
+                (*priority, crate::ranking::rank_key(acc, now_secs))
+            })
+        } else {
+            candidates.min_by_key(|(priority, acc, _)| {
+                (
+                    *priority,
+                    crate::health::health_rank_key(acc, health.get(&acc.id), strategy, now_secs),
+                )
+            })
+        }?;
+        let (account_id, provider) = (chosen.id.clone(), chosen.provider);
 
         let token = LeaseToken(self.next_token);
         self.next_token = self.next_token.checked_add(1)?;
@@ -1759,6 +1742,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(third.provider, ProviderKind::Claude);
+
+        // Both Claude logins are at the Frontier cap. A lower tier on Claude
+        // takes priority over the preferred login on another provider.
+        let other = AccountId("other".into());
+        let fourth = ledger
+            .acquire_with_preferred(
+                &make_req("four", ProviderKind::Claude, ModelTier::Frontier),
+                100,
+                &policy,
+                Some(&other),
+            )
+            .unwrap();
+        assert_eq!(fourth.provider, ProviderKind::Claude);
+        assert_eq!(fourth.tier, ModelTier::Standard);
+
+        let mut request = make_req("five", ProviderKind::Claude, ModelTier::Frontier);
+        request.allow_model_fallback = false;
+        let fifth = ledger
+            .acquire_with_preferred(&request, 100, &policy, Some(&other))
+            .unwrap();
+        assert_eq!(fifth.account_id, other);
+        assert_eq!(fifth.tier, ModelTier::Frontier);
+        ledger.verify_invariants().unwrap();
+    }
+
+    // spec[verify routing.router.single]
+    #[test]
+    fn empty_pool_refuses_a_lease_without_consuming_a_token() {
+        let mut ledger = PoolLedger::new();
+        let request = make_req("one", ProviderKind::Claude, ModelTier::Standard);
+        let policy = RoutingPolicy::default();
+        assert!(ledger.acquire(&request, 100, &policy).is_none());
+        ledger.upsert_account(make_account("a", ProviderKind::Claude));
+        let lease = ledger.acquire(&request, 101, &policy).unwrap();
+        assert_eq!(lease.token, LeaseToken(1));
         ledger.verify_invariants().unwrap();
     }
 
@@ -1767,6 +1785,66 @@ mod tests {
             used: vapor_proto::BasisPoints(used),
             resets_at_secs,
             window_secs: 604_800,
+        }
+    }
+
+    // spec[verify routing.router.single]
+    #[test]
+    fn eligible_leases_follow_the_pool_order_with_and_without_health() {
+        use crate::health::{rank_accounts_with_health, summarize_harness_health};
+        use vapor_proto::DrainStrategy::{SequentialDrain, Spread};
+
+        let mut paused = make_account("paused", ProviderKind::Claude);
+        paused.readiness = crate::ranking::hold_readiness("pause".into(), None);
+        let reserve = make_account("reserve", ProviderKind::Claude);
+        let mut used = make_account("used", ProviderKind::Claude);
+        used.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            weekly: Some(weekly(3_500, Some(604_900))),
+            ..Default::default()
+        });
+        let mut degraded = summarize_harness_health(&reserve, &[], 100);
+        degraded.degraded = true;
+        let health = BTreeMap::from([(reserve.id.clone(), degraded)]);
+        let empty = BTreeMap::new();
+        let accounts = [used, reserve];
+        for (strategy, scores, first) in [
+            (Spread, &empty, "reserve"),
+            (Spread, &health, "used"),
+            (SequentialDrain, &empty, "used"),
+        ] {
+            let mut ledger = PoolLedger::new();
+            ledger.upsert_account(paused.clone());
+            for row in &accounts {
+                ledger.upsert_account(row.clone());
+            }
+            let order = if strategy == Spread && scores.is_empty() {
+                crate::ranking::rank_accounts(&accounts, 100)
+            } else {
+                rank_accounts_with_health(&accounts, scores, strategy, 100)
+            };
+            assert_eq!(order[0].id.0, first);
+            let mut req = make_req("s", ProviderKind::Claude, ModelTier::Standard);
+            let mut acquire = |req: &AcquireLeaseRequest| {
+                ledger.acquire_with_selection(
+                    req,
+                    100,
+                    &RoutingPolicy::default(),
+                    LeaseSelection {
+                        preferred_account: Some(&paused.id),
+                        health: scores,
+                        strategy,
+                        ..Default::default()
+                    },
+                )
+            };
+            for expected in order {
+                let lease = acquire(&req).unwrap();
+                assert_eq!(lease.account_id, expected.id);
+                req.exclude_accounts.push(lease.account_id);
+            }
+            assert!(acquire(&req).is_none());
+            ledger.verify_invariants().unwrap();
         }
     }
 
