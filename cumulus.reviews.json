@@ -7,9 +7,9 @@
   },
   "apps.terminal": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Compared the shared person check with the terminal entry point. Both the credential test and its use have mutation cases. The native-apps replay opened two disposable libraries. Saving and installing a signed design kept the first library's private title and favorite local. The second copy opened empty, then a suggestion carried only the reviewed edits.",
-    "fingerprint": "72989401432b59daa3d79cf5d1a513bc956b53024d5dc9942cd725d94d0fe6a5"
+    "date": "2026-12-19",
+    "evidence": "Vapor based on fa4db3e1, 2026-12-19 UTC. Replayed native_apps_share_a_design_between_devices with the shipping key handler and renderer. Reviewed its thirteen captures and the workspace tests a_signed_file_takes_only_the_design_to_a_second_client and two_libraries_share_only_the_design_and_review_partial_edits. The second device started without private items, a design update kept its local item, and a suggestion included only the selected changes. The Pool shortcut leaves app actions unchanged.",
+    "fingerprint": "bec73fadd639627c527498b5ed05f48beecd65679454f7ae7af3e38d55dd1015"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -247,9 +247,9 @@
   },
   "install.first-run": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "The published vapor.town/install.sh and version 0.7.75 source shared SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533. scripts/test-install-release-choice.py passed with --open, no terminal, failed download, and a different vapor on PATH. The first-run replay at 30 and 100 columns showed the service and import prompts awaiting consent and the separate OpenCode choice. CLI tests passed for a lost import response, retry, and a configured pool. A fresh terminal canceled the OpenCode offer without installing either program.",
-    "fingerprint": "44f158b61b6a33b895d72b69c14e9776cc316c56e1b4d38f0773e4f8c893975b"
+    "date": "2026-12-19",
+    "evidence": "Vapor based on fa4db3e1, 2026-12-19 UTC. Compared scripts/install.sh with the published installer at vapor.town. Both had SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533. The release-choice tests covered --open with a terminal, no terminal, a failed download, and another Vapor on PATH. The workspace onboarding tests and ten first-run captures covered service consent, waiting, import, a configured host, and retry. The OpenCode option leaves those choices to the person.",
+    "fingerprint": "f7f886f66ec8c30cac6f2596e1f76cdf6a8b65e151f3cf1c86869b36a2e5b62c"
   },
   "install.glibc": {
     "assessment": "supported",
@@ -487,9 +487,9 @@
   },
   "opencode.supervised": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "OpenCode 2.6.4 on macOS arm64, 2026-12-18. Compared seven published release digests with the archive and executable pins. With outbound traffic restricted to loopback, scripts/opencode-onboarding.py exercised cancellation, synthetic sign-in, model changes, seven-day usage, and logout at 60 and 120 columns. The protocol replay counted four requests without an extra title call and required a one-time tool decision despite project allow rules. Fresh 30- and 120-column terminals handed o to the installer and declined without downloading. Paid inference and native Linux execution were not tested.",
-    "fingerprint": "027595abb2efbeb35f00570b813b79af3587a1c59599990364fda58468d4463f"
+    "date": "2026-12-19",
+    "evidence": "OpenCode 2.6.4 on macOS arm64, 2026-12-19 UTC, Vapor based on fa4db3e1. Replayed conflicting rules, two denied tool requests, usage, and interruption for both providers over loopback. The 60- and 120-column setup replays covered cancellation, a synthetic checkout with unchanged and increased funds, a $1 allowance, Auto, a single $0.003 receipt, and supervised Ollama. A 1.5B fixture saw four read-only tools. A shell call and a length stop each ended after one request. Workspace tests covered PKCE, host identity, simultaneous reservations, receipts, and disconnection. The public catalog supplied six Auto revisions. Verified detection of the signed Vapor Browser 0.13.20 release and private fallback arguments. No live checkout, sign-in, or inference.",
+    "fingerprint": "9a140a13963629249bec190cf90e14ccd653faaad1ca950c4b7b7c11ba55edd4"
   },
   "panel.tabs": {
     "assessment": "supported",

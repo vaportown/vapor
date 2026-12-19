@@ -2,14 +2,23 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-"""Replay setup with a synthetic key. Allow only loopback in the test environment.
+"""Replay setup and local inference with synthetic data. Allow only loopback in the test environment.
 
 python3 -I scripts/opencode-onboarding.py target/debug/vapor /path/to/opencode
+
+For the synthetic paid route, append the test executable printed by
+cargo test --locked -p vapor --lib --no-run. The test build contains the local
+OpenRouter server. The shipping CLI always uses OpenRouter's public endpoints.
 """
 
 import errno
 import fcntl
+import json
 import os
+from http.server import ThreadingHTTPServer
+import runpy
+import signal
+import threading
 from pathlib import Path
 import pty
 import re
@@ -58,29 +67,33 @@ def interact(command, env, home, width, steps, status):
                 os.write(main, b"\x1b[?1;2c")
             frame = (frame + block)[-131072:]
             visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", frame).lower()
-            if steps and steps[0][0] in visible:
-                _, answer = steps.pop(0)
+            while steps and steps[0][0] in visible:
+                expected, answer = steps.pop(0)
                 if answer is None:
                     require(not steps, "Stopped before the last expected prompt")
                     return
                 if answer:
                     os.write(main, answer)
-                frame = b""
+                    frame = b""
+                    break
+                # Status and the next control can be painted in one read.
+                visible = visible.split(expected, 1)[1]
+                frame = visible
         if steps:
             raise RuntimeError(f"Missing prompt {steps[0][0]!r} at width {width}")
         require(child.wait(timeout=5) == status, "Unexpected setup exit")
     finally:
         os.close(main)
         if child.poll() is None:
-            child.terminate()
+            os.killpg(child.pid, signal.SIGTERM)
             try:
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                child.kill()
+                os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
 
 
-def replay(vapor, opencode, home):
+def replay(vapor, opencode, home, unit):
     command = [str(vapor), "opencode"]
     bin_dir = Path(home, "bin")
     bin_dir.mkdir()
@@ -98,34 +111,110 @@ def replay(vapor, opencode, home):
     def play(steps, *args, width=60, status=0):
         interact(command + list(args), env, home, width, steps, status)
 
-    # Refuse to start the interactive installer with a mismatched binary.
-    require(b"No OpenRouter models" in check("models", status=1).stderr,
-            "Supply the pinned OpenCode executable and a fresh profile")
+    require(b"disconnected" in check("models", status=1).stderr,
+            "Fresh setup used an ambient credential")
     check("install")
-    check("--auto", status=2)
+    check("--auto", status=1)
     check("--model", "example/model", status=1)
-    connect = b"connect in opencode"
-    choose = b"number or filter"
-    confirm = b"start in this folder"
-    play([(connect, b"\r")])
-    play([(b"api key", b"\x03")], "login", status=1)
-    require(b"No OpenRouter models" in check("models", status=1).stderr,
-            "Interrupted sign-in left a connected account")
-    play([(connect, b"y\r"), (b"api key", b"fixture-invalid\r"),
-          (choose, b"qwen\r"), (choose, b"1\r"), (confirm, b"\r")])
-    models = check("models").stdout.splitlines()
-    play([(b"that model is unavailable", b"")], "--model", "fixture/absent", status=1)
-    require(b"last 7 days" in check("usage").stdout, "Expected seven-day usage")
+    check("budget", "1.999", status=2)
+    check("credits", status=1)
+    play([(b"weekly usd", b"oops\r"), (b"weekly usd", b"8.50\r"),
+          (b"in your browser?", b"n\r")], "login")
+    require(b"disconnected" in check("models", status=1).stderr,
+            "Cancelled sign-in left a connection")
+    play([(b"weekly limit", b"")], "budget", "8.50")
+    require(b"weekly limit $8.50" in check("usage", status=1).stderr, "Missing stored allowance")
     Path(home, "opencode.json").write_text("invalid")
-    for family, width in [(b"qwen", 120), (b"deepseek", 60)]:
-        selected = next(m for m in models if m.startswith(family + b"/"))
-        play([(confirm, b"y\r"), (family, None)], "--model", selected.decode(), width=width)
-    play([(b"account to log out", b"\r")], "logout")
-    require(b"No OpenRouter models" in check("models", status=1).stderr,
-            "Logout left OpenRouter connected")
+
+    for width in (60, 120):
+        play([(b"choose a source", b"q\r")], width=width)
+    if unit:
+        # The ignored test also validates the provider request and the settled
+        # receipt. Require both a rendered answer and a successful exit.
+        for width in (60, 120):
+            root = Path(home, f"paid-{width}")
+            paid = dict(env, VAPOR_TEST_OPENCODE_ROOT=str(root))
+            args = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
+                    "command::opencode::broker::tests::standalone_openrouter"]
+            interact(args, paid, home, width, [
+                (b"private checkout", b"\r"), (b"private checkout", b"\r"),
+                (b"balance \xc2\xb7 $9.00", b""), (b"match the model", b"\r"),
+                (b"start in this folder", b"y\r"),
+                (b"openrouter", b"show folder"), (b"folder", b"\r"),
+                (b"fixture-result", b"\x03\x03"),
+            ], 0)
+            receipt = json.loads((root / "allowance.json").read_bytes())
+            require(receipt["pending"] is None and receipt["spent"] == 3000000 and
+                    receipt["limit"] == 1000000000 and
+                    receipt["last"]["model"] == "qwen/qwen3-coder-next",
+                    "Wrong Auto route or receipt")
+        print("OpenRouter Auto and synthetic charges passed at 60 and 120 columns.", flush=True)
+
+    # Bind the local path before starting the client. Never send a prompt to
+    # a person's Ollama service or use their model catalog.
+    with ThreadingHTTPServer(("127.0.0.1", 11434), Local) as local:
+        local.provider, local.base = "ollama", "/v1"
+        local.parameters, local.truncate = 32_000_000_000, False
+        local.models, local.paths, local.receipts = [], [], {}
+        threading.Thread(target=local.serve_forever, daemon=True).start()
+        try:
+            for width in (60, 120):
+                play([(b"choose a source", b"l\r"), (b"number or filter", b"1\r"),
+                      (b"start in this folder", b"y\r"), (b"ollama", b"show folder"),
+                      (b"folder", b"\r"), (b"pwd", None)], width=width)
+            require(local.models == ["fixture/one", "fixture/one"], "Local model did not stay pinned")
+            require(local.paths.count("/api/show") >= 4, "Missing local metadata recheck")
+
+            # Send a forbidden shell call anyway, then an output limit. Both
+            # must stop in OpenCode without an automatic second request.
+            local.parameters = 1_500_000_000
+            for truncate, message in [(False, b"vapor blocked"), (True, b"output limit")]:
+                local.truncate = truncate
+                local.models.clear()
+                play([(b"read-only tools", b""), (b"start in this folder", b"y\r"),
+                      (b"ollama", b"show folder"), (b"folder", b"\r"),
+                      (message, b"\x03\x03")], "--local", "fixture/one", width=120)
+                require(local.models == ["fixture/one"], "Unexpected continuation")
+        finally:
+            local.shutdown()
+
+
+class Local(runpy.run_path(str(Path(__file__).with_name("opencode-protocol.py")))["Router"]):
+    def answer(self, body, attempt):
+        tools = {tool["function"]["name"] for tool in body.get("tools", [])}
+        if self.server.parameters == 1_500_000_000:
+            require(tools == {"read", "grep", "glob", "question"}, "Unexpected read-only tools")
+        else:
+            require("shell" in tools, "Missing supervised shell")
+        if self.server.truncate:
+            return dict(content="Partial answer"), "length"
+        return super().answer(body, attempt)
+
+    def do_GET(self):
+        self.server.paths.append(self.path)
+        if self.path != "/api/tags":
+            self.send_error(404)
+            return
+        self.send_json({"models": [
+            {"name": name, "model": name, "size": 1000, "digest": "a"*64}
+            for name in ["fixture/cloud", "fixture/one"]
+        ]})
+
+    def do_POST(self):
+        if self.path == "/api/show":
+            self.server.paths.append(self.path)
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            require(body["model"] == "fixture/one", "Wrong model metadata")
+            self.send_json({"capabilities": ["completion", "tools"], "model_info": {
+                "llama.context_length": 65536, "general.parameter_count": self.server.parameters,
+            }})
+        else:
+            require("Authorization" not in self.headers, "Local request carried a credential")
+            super().do_POST()
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as home:
-        replay(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), home)
-    print("OpenCode setup, cancellation, usage, model switches, and logout passed at 60 and 120 columns.")
+        unit = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 else None
+        replay(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), home, unit)
+    print("OpenCode setup, cancellation, allowance, local tool review, and model pinning passed at 60 and 120 columns.")

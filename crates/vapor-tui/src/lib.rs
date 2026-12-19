@@ -203,7 +203,14 @@ pub enum TuiExit {
     OpenCode,
 }
 
-/// The personal CLI can offer a separate OpenCode launch during setup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OpenCodeLaunch {
+    Disabled,
+    Offered,
+    Requested,
+}
+
+/// The personal CLI can offer OpenCode in setup and on the Pool screen.
 /// It closes the workspace feed before passing the terminal to OpenCode.
 pub fn run_tui_with_launch<F, U>(
     config: TuiConfig,
@@ -331,6 +338,9 @@ where
         config.daemon_label,
     );
     state.rex_focus_available = config.rex_focus_available;
+    if offer_opencode {
+        state.opencode = OpenCodeLaunch::Offered;
+    }
     state.apps_directory = config.local_apps;
     if state.apps_directory.is_some() {
         state.apps_worker.transport = config.space_transport;
@@ -467,7 +477,11 @@ where
 
     // A quit or a signal: the helper's last words go into the draft, never out.
     recorder.close(&mut state, Instant::now());
-    Ok(TuiExit::Quit)
+    Ok(if state.opencode == OpenCodeLaunch::Requested {
+        TuiExit::OpenCode
+    } else {
+        TuiExit::Quit
+    })
 }
 
 /// One terminal event, voice first in the composer. Returns the actions for the caller.

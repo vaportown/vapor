@@ -33,6 +33,7 @@ mod file;
 mod harden;
 #[cfg(any(test, feature = "test-store"))]
 mod memory;
+pub mod openrouter;
 mod prompt;
 
 use std::io;

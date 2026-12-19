@@ -1,0 +1,505 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! One broker per supervised PTY. Scope the listener to one client lifetime,
+//! one selected source, and one model or the previewed Auto pool. The only
+//! upstream credential stays in this process.
+
+use super::{
+    Profile,
+    api::{self, Router},
+    local::Device,
+    login,
+    wallet::{Wallet, now},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Bytes, Frame, Incoming},
+    header,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use ring::digest::{SHA256, digest};
+use serde_json::{Value, json};
+use std::{
+    convert::Infallible,
+    fs::File,
+    net::{Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::mpsc, task::JoinSet, time::timeout};
+use vapor_os::{peer, secrets::openrouter::Login};
+use vapor_providers::opencode::{
+    allowance::{EXHAUSTED, Ledger, PAUSED, PENDING, Usd},
+    request::{Prompt, Review},
+    routing::{AUTO, Catalog, Offer},
+    usage::{Balance, Stream, Usage},
+};
+
+type Body = UnsyncBoxBody<Bytes, Infallible>;
+type Answer = Response<Body>;
+
+const REFUSED: &str = "Only the OpenCode process started by Vapor can use this session.";
+const DUPLICATE: &str =
+    "Vapor stopped a repeated request. Review vapor opencode usage before retrying.";
+const LOCAL: &str = "Ollama did not complete the local request. Check the installed model.";
+const START: &str = "Could not start the private OpenCode connection.";
+
+pub(super) struct Cloud {
+    pub router: Router,
+    pub wallet: Wallet,
+    pub login: Login,
+    pub catalog: Catalog,
+    pub pin: Option<String>,
+}
+
+pub(super) enum Target {
+    Cloud(Cloud),
+    Local(Device),
+}
+
+impl Target {
+    pub(super) fn model(&self) -> &str {
+        match self {
+            Self::Cloud(cloud) => cloud.pin.as_deref().unwrap_or(AUTO),
+            Self::Local(device) => &device.weights.id,
+        }
+    }
+
+    pub(super) fn review(&self) -> Review {
+        match self {
+            Self::Local(device) => device.review,
+            Self::Cloud(cloud)
+                if cloud
+                    .pin
+                    .as_deref()
+                    .is_none_or(|id| cloud.catalog.automatic().any(|o| o.id == id)) =>
+            {
+                Review::Supervised
+            }
+            Self::Cloud(_) => Review::ReadOnly,
+        }
+    }
+
+    fn discovery(&self, method: &Method, path: &str) -> Option<Value> {
+        match self {
+            Self::Cloud(_)
+                if *method == Method::GET
+                    && matches!(
+                        path,
+                        "/api/v1/models/user?output_modalities=all" | "/api/v1/models/user"
+                    ) =>
+            {
+                Some(json!({"data":[{"id":self.model()}]}))
+            }
+            Self::Local(device) if *method == Method::GET && path == "/api/tags" => {
+                Some(device.tags())
+            }
+            Self::Local(device) if *method == Method::POST && path == "/api/show" => {
+                Some(device.show())
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn available(ledger: &Ledger, usage: Usage, balance: Option<Balance>) -> Usd {
+    let cash = balance.map_or(Usd::MAX, |b| b.purchased);
+    cash.min(usage.remaining.unwrap_or(Usd::MAX))
+        .min(ledger.remaining(usage.weekly).unwrap_or(Usd::MAX))
+}
+
+pub(super) fn ready(ledger: &Ledger, id: &str) -> Result<(), &'static str> {
+    if ledger.connection.as_deref() != Some(id) {
+        return Err("OpenRouter sign-in changed. Start a new session.");
+    }
+    if ledger.pending.is_some() {
+        return Err(PENDING);
+    }
+    if ledger.paused {
+        return Err(PAUSED);
+    }
+    Ok(())
+}
+
+struct Debit {
+    wallet: Wallet,
+    number: u64,
+    offer: Offer,
+    _exclusive: File,
+}
+
+impl Cloud {
+    async fn reserve(&self, prompt: &str) -> Result<Debit, &'static str> {
+        let exclusive = self.wallet.exclusive()?;
+        ready(&self.wallet.read()?, self.login.id())?;
+        let (usage, balance) = tokio::try_join!(
+            self.router.usage(&self.login),
+            self.router.balance(&self.login)
+        )?;
+        self.wallet.update(|ledger| {
+            ready(ledger, self.login.id())?;
+            let funds = available(ledger, usage, balance);
+            let offer = self
+                .catalog
+                .choose(self.pin.as_deref(), prompt, funds)
+                .ok_or(EXHAUSTED)?;
+            let number = ledger.reserve(
+                self.login.id(),
+                &offer.id,
+                offer.maximum,
+                funds,
+                usage.weekly,
+                now()?,
+            )?;
+            ledger.hold(number)?.canonical = Some(offer.canonical.clone());
+            Ok(Debit {
+                wallet: self.wallet.clone(),
+                number,
+                offer: offer.clone(),
+                _exclusive: exclusive,
+            })
+        })
+    }
+}
+
+impl Debit {
+    fn generation(&self, id: &str) -> Result<(), &'static str> {
+        self.wallet.update(|ledger| {
+            if ledger.last.as_ref().and_then(|r| r.generation.as_deref()) == Some(id) {
+                return Err(PENDING);
+            }
+            let hold = ledger.hold(self.number)?;
+            if hold.generation.is_some() {
+                return Err(PENDING);
+            }
+            hold.generation = Some(id.into());
+            Ok(())
+        })
+    }
+
+    fn reject(&self, status: StatusCode) -> Result<(), &'static str> {
+        if matches!(
+            status.as_u16(),
+            400 | 401 | 402 | 403 | 404 | 413 | 422 | 429
+        ) {
+            self.wallet.update(|ledger| ledger.reject(self.number))?;
+        }
+        Err(api::problem(status))
+    }
+
+    fn settle(&self, stream: &Stream) -> Result<(), &'static str> {
+        let charge = stream.receipt().ok_or(PENDING)?;
+        self.wallet
+            .update(|ledger| ledger.settle(self.number, charge, false))?;
+        if charge > self.offer.maximum {
+            return Err(PAUSED);
+        }
+        Ok(())
+    }
+}
+
+async fn relay(
+    mut source: Incoming,
+    tx: &mpsc::Sender<Bytes>,
+    model: &str,
+    review: Review,
+    debit: Option<&Debit>,
+) -> Result<(), &'static str> {
+    let mut stream = Stream::default();
+    let mut stopped = None;
+    while let Some(frame) = timeout(Duration::from_secs(120), source.frame())
+        .await
+        .map_err(|_| api::UNAVAILABLE)?
+    {
+        let Ok(data) = frame.map_err(|_| api::UNAVAILABLE)?.into_data() else {
+            continue;
+        };
+        let fresh = stream.generation.is_none();
+        let events = match debit {
+            Some(d) => stream.push(&data, &d.offer),
+            None => stream.local(&data, model).map_err(|_| LOCAL),
+        };
+        // Save the ID before forwarding even the first byte. If delivery is
+        // interrupted, a later usage check can reconcile this exact generation.
+        if fresh && let (Some(d), Some(id)) = (debit, stream.generation.as_deref()) {
+            d.generation(id)?;
+        }
+        for mut value in events? {
+            // Stop sending deltas immediately, then drain the same
+            // generation to account for its final receipt.
+            if stopped.is_some() {
+                continue;
+            }
+            if let Err(reason) = review.check_delta(&value) {
+                stopped = Some(reason);
+                continue;
+            }
+            value["model"] = Value::from(model);
+            tx.send(Bytes::from(format!("data: {value}\n\n")))
+                .await
+                .map_err(|_| PENDING)?;
+        }
+        if stream.ended() {
+            if let Some(d) = debit {
+                d.settle(&stream)?;
+            }
+            if let Some(reason) = stopped {
+                return Err(reason);
+            }
+            let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+            return Ok(());
+        }
+    }
+    Err(if debit.is_some() { PENDING } else { LOCAL })
+}
+
+fn response(status: StatusCode, value: Value) -> Answer {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Full::new(Bytes::from(value.to_string())).boxed_unsync())
+        .expect("constant JSON response")
+}
+
+fn stream(source: Incoming, model: String, review: Review, debit: Option<Debit>) -> Answer {
+    let (tx, rx) = mpsc::channel::<Bytes>(8);
+    tokio::spawn(async move {
+        tokio::select! {
+            _=tx.closed()=>(),
+            result=relay(source,&tx,&model,review,debit.as_ref())=>{
+                if let Err(reason)=result {
+                    let error=json!({"error":{"message":reason,"code":400}});
+                    let _=tx.send(Bytes::from(format!("data: {error}\n\ndata: [DONE]\n\n"))).await;
+                }
+            }
+        }
+    });
+    let body = futures_util::stream::unfold(rx, |mut rx| async move {
+        let chunk = rx.recv().await?;
+        Some((Ok::<_, Infallible>(Frame::data(chunk)), rx))
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(StreamBody::new(body).boxed_unsync())
+        .expect("constant event stream response")
+}
+
+struct Client {
+    launcher: u32,
+    birth: String,
+    child: Mutex<Option<(u32, String)>>,
+    authorization: String,
+    address: SocketAddr,
+}
+
+impl Client {
+    fn new(launcher: u32, token: &str, address: SocketAddr) -> Result<Self, &'static str> {
+        Ok(Self {
+            launcher,
+            birth: peer::process_birth(launcher).ok_or(START)?,
+            child: Mutex::new(None),
+            authorization: format!("Bearer {token}"),
+            address,
+        })
+    }
+
+    fn headers<B>(&self, request: &Request<B>) -> bool {
+        let h = request.headers();
+        request.uri().authority().is_none()
+            && !h.contains_key(header::ORIGIN)
+            && h.get_all(header::HOST).iter().count() == 1
+            && h[header::HOST].as_bytes() == self.address.to_string().as_bytes()
+            && h.get_all(header::AUTHORIZATION).iter().count() == 1
+            && h[header::AUTHORIZATION].as_bytes() == self.authorization.as_bytes()
+    }
+
+    fn owns(&self, source: SocketAddr) -> bool {
+        if peer::process_birth(self.launcher).as_deref() != Some(&self.birth) {
+            return false;
+        }
+        let Ok(mut worker) = self.child.lock() else {
+            return false;
+        };
+        if let Some((pid, birth)) = &*worker {
+            return peer::process_birth(*pid).as_ref() == Some(birth)
+                && peer::owns_loopback_connection(*pid, source, self.address);
+        }
+        // Check the known process directly. A system-wide port lookup can
+        // also see a transient copy of a descriptor during a concurrent fork.
+        if peer::owns_loopback_connection(self.launcher, source, self.address) {
+            *worker = Some((self.launcher, self.birth.clone()));
+            return true;
+        }
+        // In OpenCode --standalone the provider may run in the launcher's
+        // immediate worker. A shell launched from that worker cannot replace it.
+        let Some(pid) = peer::loopback_client_pid(self.address, source) else {
+            return false;
+        };
+        if pid != self.launcher && peer::parent_pid(pid) != Some(self.launcher) {
+            return false;
+        }
+        let Some(birth) = peer::process_birth(pid) else {
+            return false;
+        };
+        if !peer::owns_loopback_connection(pid, source, self.address) {
+            return false;
+        }
+        *worker = Some((pid, birth));
+        true
+    }
+}
+
+struct Session {
+    target: Target,
+    client: Client,
+    last_paid: Mutex<Option<[u8; 32]>>,
+}
+
+impl Session {
+    async fn request(
+        &self,
+        request: Request<Incoming>,
+        source: SocketAddr,
+    ) -> Result<Answer, &'static str> {
+        if !self.client.headers(&request) || !self.client.owns(source) {
+            return Err(REFUSED);
+        }
+        let path = request.uri().path_and_query().ok_or(REFUSED)?.as_str();
+        if let Some(value) = self.target.discovery(request.method(), path) {
+            return Ok(response(StatusCode::OK, value));
+        }
+        let endpoint = match self.target {
+            Target::Cloud(_) => "/api/v1/chat/completions",
+            Target::Local(_) => "/v1/chat/completions",
+        };
+        if request.method() != Method::POST || path != endpoint {
+            return Err(REFUSED);
+        }
+        let bytes = api::bounded(request.into_body(), 2 * 1024 * 1024).await?;
+        let raw: Value = serde_json::from_slice(&bytes).map_err(|_| REFUSED)?;
+        let review = self.target.review();
+        let model = self.target.model();
+        let prompt = Prompt::parse(raw, model, review)?;
+        let (upstream, debit) = match &self.target {
+            Target::Cloud(cloud) => {
+                let d = cloud.reserve(&prompt.text).await?;
+                let mut body = prompt.body(model, Some(&d.offer));
+                let hash = digest(
+                    &SHA256,
+                    &serde_json::to_vec(&body["messages"]).map_err(|_| REFUSED)?,
+                );
+                let key: [u8; 32] = hash.as_ref().try_into().expect("SHA256 length");
+                {
+                    let mut last = self.last_paid.lock().map_err(|_| REFUSED)?;
+                    if last.as_ref() == Some(&key) {
+                        d.wallet.update(|l| l.reject(d.number))?;
+                        return Err(DUPLICATE);
+                    }
+                    *last = Some(key);
+                }
+                // A client gone before send has spent nothing. Once handoff
+                // starts, every ambiguous failure keeps the reservation.
+                if !self.client.owns(source) {
+                    d.wallet.update(|l| l.reject(d.number))?;
+                    return Err(REFUSED);
+                }
+                let data = serde_json::to_vec(&body.take()).map_err(|_| REFUSED)?;
+                let result = cloud.router.chat(&cloud.login, data.into()).await?;
+                if result.status() != StatusCode::OK {
+                    d.reject(result.status())?;
+                }
+                (result, Some(d))
+            }
+            Target::Local(device) => {
+                device.recheck().await?;
+                let data = serde_json::to_vec(&prompt.body(model, None)).map_err(|_| REFUSED)?;
+                let result = api::ollama("/v1/chat/completions", Some(data.into())).await?;
+                if result.status() != StatusCode::OK {
+                    return Err(LOCAL);
+                }
+                (result, None)
+            }
+        };
+        if !upstream
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"))
+        {
+            return Err(if debit.is_some() { PENDING } else { LOCAL });
+        }
+        Ok(stream(
+            upstream.into_body(),
+            model.to_owned(),
+            review,
+            debit,
+        ))
+    }
+
+    async fn serve(&self, socket: tokio::net::TcpStream, source: SocketAddr) {
+        let handler = service_fn(|request| async move {
+            let result = self
+                .request(request, source)
+                .await
+                .unwrap_or_else(|reason| {
+                    response(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error":{"message":reason,"code":400}}),
+                    )
+                });
+            Ok::<_, Infallible>(result)
+        });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(5))
+            .max_buf_size(32 * 1024)
+            .serve_connection(TokioIo::new(socket), handler)
+            .await;
+    }
+}
+
+pub(super) async fn run(profile: Profile, target: Target) -> Result<i32, String> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|_| START)?;
+    let address = listener.local_addr().map_err(|_| START)?;
+    let token = URL_SAFE_NO_PAD.encode(login::random::<32>()?);
+    let mut child = tokio::process::Command::from(profile.launch(&target, address, &token))
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
+    let client = Client::new(child.id().ok_or(START)?, &token, address)?;
+    let session = Arc::new(Session {
+        target,
+        client,
+        last_paid: Mutex::new(None),
+    });
+    let mut handlers = JoinSet::new();
+    loop {
+        tokio::select! {
+            result=child.wait()=>{
+                let status=result.map_err(|_|"OpenCode stopped unexpectedly.")?;
+                handlers.shutdown().await;
+                if let Target::Cloud(cloud)=&session.target{
+                    super::print_ledger(&cloud.wallet.read()?);
+                }
+                return Ok(status.code().unwrap_or(1));
+            }
+            socket=listener.accept(), if handlers.len()<16=>{
+                let (socket,source)=socket.map_err(|_|START)?;
+                let session=session.clone();
+                handlers.spawn(async move{session.serve(socket,source).await;});
+            }
+            _=handlers.join_next(),if !handlers.is_empty()=>(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

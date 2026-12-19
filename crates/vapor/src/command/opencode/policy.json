@@ -3,7 +3,13 @@
   "share": "disabled",
   "automations": false,
   "default_agent": "build",
-  "agents": {"title": {"disabled": true}},
+  "compaction": {"auto": false, "background": false},
+  "agents": {
+    "title": {"disabled": true},
+    "summary": {"disabled": true},
+    "general": {"disabled": true},
+    "explore": {"disabled": true}
+  },
   "permissions": [{"action": "*", "resource": "*", "effect": "ask"}],
   "policies": [
     {"action": "provider.use", "resource": "*", "effect": "deny"},

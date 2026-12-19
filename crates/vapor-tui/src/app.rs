@@ -208,6 +208,7 @@ pub struct TuiState {
     pub rex_summary: String,
     pub daemon_label: String,
     pub rex_focus_available: bool,
+    pub(crate) opencode: crate::OpenCodeLaunch,
     pub status_message: Option<String>,
     pub should_quit: bool,
     /// The run's `/voice` setting and the open recording, if any.
@@ -523,6 +524,7 @@ impl TuiState {
             rex_summary: rex_summary.into(),
             daemon_label: daemon_label.into(),
             rex_focus_available: true,
+            opencode: crate::OpenCodeLaunch::Disabled,
             status_message: None,
             should_quit: false,
             voice: Default::default(),
@@ -2411,6 +2413,13 @@ impl TuiState {
             }
             // spec[impl ui.action.gesture]
             KeyCode::Char('r') if self.active_pane == ActivePane::Pool => self.try_open_reset_url(),
+            KeyCode::Char('o')
+                if modifiers.is_empty() && self.opencode == crate::OpenCodeLaunch::Offered =>
+            {
+                self.opencode = crate::OpenCodeLaunch::Requested;
+                self.should_quit = true;
+                None
+            }
             KeyCode::Char('g') => {
                 self.toggle_graphics();
                 None

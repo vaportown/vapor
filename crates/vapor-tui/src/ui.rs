@@ -1192,6 +1192,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
                     crate::pointer::WidgetId::MissionKey(crossterm::event::KeyCode::F(8))
                 }
                 FOCUS_THREAD => crate::pointer::WidgetId::FocusThread,
+                OPEN_CODE => crate::pointer::WidgetId::OpenCode,
                 "Esc threads" | "Esc list" => crate::pointer::WidgetId::Back,
                 _ => return,
             };
@@ -1298,6 +1299,7 @@ fn scroll_hint(width: u16) -> &'static str {
 }
 
 const FOCUS_THREAD: &str = "Tab focus";
+const OPEN_CODE: &str = "o OpenCode";
 
 fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'static str> {
     let mut keys = Vec::with_capacity(8);
@@ -1393,6 +1395,9 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
         WorkspaceTab::Pool => {
             if can_reset {
                 keys.push("r reset");
+            }
+            if state.opencode == crate::OpenCodeLaunch::Offered {
+                keys.push(OPEN_CODE);
             }
             if !state.snapshot.accounts.is_empty() || !state.snapshot.leases.is_empty() {
                 keys.extend(["Tab pane", "j/k nav", "p probe"]);
@@ -1807,5 +1812,56 @@ mod native_page_links {
         state.status_message = None;
         state.terminal_links = false;
         assert!(page_hyperlink(&state, area).is_none());
+    }
+}
+
+// spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
+#[test]
+fn pool_offers_open_models_only_on_a_personal_terminal() {
+    use crate::OpenCodeLaunch;
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    for width in [30u16, 120] {
+        for pointer in [false, true] {
+            let mut state =
+                TuiState::new(Default::default(), GraphicsMode::UnicodeTruecolor, "", "");
+            state.workspace = WorkspaceTab::Pool;
+            let mut view = Terminal::new(TestBackend::new(width, 22)).unwrap();
+            let mut draw = |state: &TuiState| {
+                view.draw(|frame| draw_frame(frame, state)).unwrap();
+                view.backend()
+                    .buffer()
+                    .content()
+                    .chunks(width as usize)
+                    .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+            };
+            assert!(!draw(&state).iter().any(|row| row.contains(OPEN_CODE)));
+            state.handle_key(KeyCode::Char('o'));
+            assert!(!state.should_quit);
+            state.opencode = OpenCodeLaunch::Offered;
+            let lines = draw(&state);
+            let (y, x) = lines
+                .iter()
+                .enumerate()
+                .find_map(|(i, row)| {
+                    row.find(OPEN_CODE)
+                        .map(|byte| (i, row[..byte].chars().count()))
+                })
+                .expect("OpenCode action on Pool");
+            if pointer {
+                state.handle_mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: x as u16,
+                    row: y as u16,
+                    modifiers: KeyModifiers::NONE,
+                });
+            } else {
+                state.handle_key(KeyCode::Char('o'));
+            }
+            assert!(state.should_quit);
+            assert_eq!(state.opencode, OpenCodeLaunch::Requested);
+        }
     }
 }

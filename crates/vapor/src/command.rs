@@ -1360,6 +1360,23 @@ pub async fn run_from_env() -> ExitCode {
     {
         eprintln!("{hint}");
     }
+    // A standalone OpenCode tool has no scoped Vapor identity. Only
+    // display bundled information, before opening any personal state.
+    if env::var_os(opencode::CHILD).is_some() {
+        let result = match parse_args(args) {
+            Ok(cmd @ (Command::Guide | Command::Help | Command::Version
+                | Command::OpenCode(opencode::Action::Help))) => run_command(cmd).await,
+            _ => Err("OpenCode tools have no Vapor session access. Run this command from a personal terminal.".into()),
+        };
+        return match result {
+            Ok(0) => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::FAILURE,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let telemetry = crate::telemetry::begin(&args);
     let cmd = match parse_args(args) {
         Ok(c) => c,
@@ -1465,7 +1482,7 @@ fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
 
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
-        Command::OpenCode(action) => opencode::run(action),
+        Command::OpenCode(action) => opencode::run(action).await,
         Command::Agent(provider) => agent::run(provider).await,
         Command::Panel(args) => crate::panel::run(&args).await,
         Command::Notes(args) => crate::panel::library("notes", &args).await,
@@ -1569,6 +1586,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             } else {
                 client.snapshot().await?
             };
+            let offer_opencode = personal
+                && daemon_label.trim_end_matches('/') == DEFAULT_DAEMON_URL
+                && opencode::available();
             let config = TuiConfig {
                 first_run: first_run.then_some(crate::onboarding::request),
                 space_transport: Some(crate::client::spaces::exchange),
@@ -1606,7 +1626,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let slot_host = env::var("VAPOR_HOST_ID").ok().filter(|s| !s.is_empty());
                 let result = run_tui_with_launch(
                     config,
-                    first_run && opencode::available(),
+                    offer_opencode,
                     |action, state| match action {
                         _ if status.get() == FeedStatus::Denied => {}
                         Some(action @ (TuiAction::NextMissions | TuiAction::PreviousMissions))
@@ -1784,7 +1804,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
 
             match exit {
                 TuiExit::Quit => Ok(0),
-                TuiExit::OpenCode => opencode::run(opencode::Action::Start(None)),
+                TuiExit::OpenCode => opencode::run(opencode::Action::Start(None)).await,
             }
         }
         Command::RexStatus => {
@@ -4321,7 +4341,10 @@ mod tests {
 
     #[test]
     fn parses_opencode_without_client_argument_passthrough() {
-        for action in ["install", "login", "logout", "models", "usage", "--help"] {
+        for action in [
+            "install", "login", "logout", "models", "usage", "credits", "resolve", "--local",
+            "--auto", "--help",
+        ] {
             assert!(matches!(
                 parse_args(vec_s(&["opencode", action])),
                 Ok(Command::OpenCode(_))
@@ -4332,7 +4355,7 @@ mod tests {
             Command::OpenCode(opencode::Action::Start(Some("qwen/coder:free".into())))
         );
         for args in [
-            vec!["--auto"],
+            vec!["--auto", "other"],
             vec!["login", "--answer"],
             vec!["--model", "--auto"],
             vec!["--model", "a/b", "--auto"],

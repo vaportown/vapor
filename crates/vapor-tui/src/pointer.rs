@@ -58,6 +58,7 @@ pub(crate) enum WidgetId {
     NewPrompt,
     Search,
     RexPane,
+    OpenCode,
     Back,
     KeepAwake,
     PageBody,
@@ -593,6 +594,11 @@ impl TuiState {
             (WidgetId::NewPrompt, _) if left => self.handle_key(KeyCode::Char('n')),
             (WidgetId::Search, _) if left => self.handle_key(KeyCode::Char('/')),
             (WidgetId::Archive, _) if left => self.handle_key(KeyCode::Char('a')),
+            (WidgetId::OpenCode, _)
+                if left && self.workspace == vapor_app_core::WorkspaceTab::Pool =>
+            {
+                self.handle_key(KeyCode::Char('o'))
+            }
             (WidgetId::RexPane, _) if left => self.handle_key(KeyCode::Char('o')),
             (WidgetId::Back, _) if left => {
                 self.detail_reader.clear();

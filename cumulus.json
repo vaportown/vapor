@@ -15,22 +15,43 @@
   "claims": {
     "opencode.supervised": {
       "maxAgeDays": 90,
-      "statement": "The person launches OpenCode with an OpenRouter model, a separate profile, and one-time tool review outside Vapor pool routing.",
+      "statement": "The person launches OpenCode with OpenRouter or local Ollama weights. Vapor chooses a model within the selected source, reserves paid requests, and requires tool review.",
       "sources": [
-        {"path": "crates/vapor/src/command.rs", "line": "Command::OpenCode(action) => opencode::run(action),"},
-        {"path": "crates/vapor/src/command.rs", "line": "TuiExit::OpenCode => opencode::run(opencode::Action::Start(None)),"},
+        {"path": "crates/vapor/src/command.rs", "line": "Command::OpenCode(action) => opencode::run(action).await,"},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "if env::var_os(opencode::CHILD).is_some() {", "end": "let telemetry = crate::telemetry::begin(&args);"}},
+        {"path": "crates/vapor/src/command.rs", "line": "TuiExit::OpenCode => opencode::run(opencode::Action::Start(None)).await,"},
         {"path": "crates/vapor-tui/src/onboarding.rs", "range": {"start": "fn can_start_opencode(&self) -> bool {", "end": "pub fn key(&mut self, key: KeyCode) -> Option<Action> {"}},
         {"path": "crates/vapor-tui/src/onboarding.rs", "line": "(_, Char('o')) if self.can_start_opencode() => return self.finish(Step::OpenCode),"},
         {"path": "crates/vapor/src/command/opencode.rs"},
+        {"path": "crates/vapor-tui/src/ui.rs", "line": "const OPEN_CODE: &str = \"o OpenCode\";"},
+        {"path": "crates/vapor-tui/src/app.rs", "line": "self.opencode = crate::OpenCodeLaunch::Requested;"},
+        {"path": "crates/vapor-tui/src/lib.rs", "line": "state.opencode = OpenCodeLaunch::Offered;"},
+        {"path": "crates/vapor/src/command/opencode/account.rs"},
+        {"path": "crates/vapor/src/command/opencode/api.rs"},
+        {"path": "crates/vapor/src/command/opencode/broker.rs"},
+        {"path": "crates/vapor/src/command/opencode/checkout.rs"},
+        {"path": "crates/vapor/src/command/opencode/local.rs"},
+        {"path": "crates/vapor/src/command/opencode/login.rs"},
+        {"path": "crates/vapor/src/command/opencode/wallet.rs"},
+        {"path": "crates/vapor/src/command/opencode/broker/tests.rs"},
+        {"path": "crates/vapor-providers/src/opencode/allowance.rs"},
+        {"path": "crates/vapor-providers/src/opencode/request.rs"},
+        {"path": "crates/vapor-providers/src/opencode/routing.rs"},
+        {"path": "crates/vapor-providers/src/opencode/usage.rs"},
+        {"path": "crates/vapor-os/src/secrets/openrouter.rs"},
+        {"path": "crates/vapor-os/src/secrets/openrouter.m"},
         {"path": "crates/vapor/src/command/opencode/install.rs"},
         {"path": "crates/vapor/src/command/opencode/policy.json"},
         {"path": "scripts/opencode-protocol.py"},
         {"path": "scripts/opencode-onboarding.py"}
       ],
       "targets": [
-        {"path": "crates/vapor/src/guide-supervision.md", "quote": "From a separate terminal, the person can run `vapor opencode`", "context": "line"}
+        {"path": "crates/vapor/src/guide-supervision.md", "quote": "From a separate terminal, the person can run `vapor opencode`", "context": "line"},
+        {"path": "crates/vapor/src/guide-supervision.md", "quote": "Use `vapor opencode login`", "context": "line"},
+        {"path": "crates/vapor/src/guide-supervision.md", "quote": "Use `vapor opencode --auto`", "context": "line"},
+        {"path": "crates/vapor/src/guide-supervision.md", "quote": "Use `vapor opencode credits`", "context": "line"}
       ],
-      "review": "Run the OpenCode example with the pinned binary. Check the provider, model, and one-time permission metadata with conflicting project rules. Replay scripts/opencode-onboarding.py with loopback only. Check setup, cancellation, the model list, usage, launch, and logout in a disposable home."
+      "review": "Run the OpenCode example with the pinned binary. Check the provider, model, and one-time permission metadata with conflicting project rules. Replay scripts/opencode-onboarding.py with loopback only. Check setup, cancellation, spending, and local tool review in a disposable home. Run loopback tests for sign-in, pricing, routing, interrupted receipts, and disconnection. Verify the private checkout command and fallback."
     },
     "agents.sdk": {
       "maxAgeDays": 90,
