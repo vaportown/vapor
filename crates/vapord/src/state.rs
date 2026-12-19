@@ -116,7 +116,7 @@ const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 const ROUTE_DISPATCH_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1500);
 const SELECT_ACCOUNT_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);
 /// How long a `name_task` plugin may take. Naming never holds anything up, so this is
-/// generous enough for a plugin that asks a model; past it the built-in namer answers.
+/// generous enough for a plugin that asks a model. A timeout preserves an established name.
 const NAME_TASK_PLUGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// The least time between two automatic renames of one task. A title that changes sooner
 /// waits, and the newest one is applied when the time is up.
@@ -1921,11 +1921,17 @@ impl DaemonState {
                     Err(err) => {
                         let err = format!("plugin '{plugin}' gave an unusable name: {err}");
                         self.inner.plugins.record_failure(&plugin, &err);
-                        eprintln!("vapord: {err}; using the built-in namer");
+                        eprintln!(
+                            "vapord: {err}. {}",
+                            crate::plugin_host::name_fallback_message(established)
+                        );
                     }
                 },
                 Some(Err(err)) => {
-                    eprintln!("vapord: name_task plugin failed ({err}); using the built-in namer");
+                    eprintln!(
+                        "vapord: name_task plugin failed ({err}). {}",
+                        crate::plugin_host::name_fallback_message(established)
+                    );
                 }
                 None => {}
             }
@@ -1957,7 +1963,7 @@ impl DaemonState {
             .await;
             let result = result.map_err(|e| e.to_string()).and_then(|r| r);
             if let Err(cause) = &result {
-                crate::plugin_host::warn_name_fallback(cause);
+                crate::plugin_host::warn_name_fallback(cause, established);
             }
             if let Ok(mut answer) = result {
                 if answer.use_local_title

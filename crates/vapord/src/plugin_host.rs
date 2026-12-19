@@ -264,12 +264,20 @@ pub fn name_failures(stderr: &str) -> Vec<String> {
         .collect()
 }
 
-/// Warns once that the helper could not name a task, so the daemon used its built-in
-/// title. Returns what was printed.
-pub(crate) fn warn_name_fallback(cause: &str) -> Option<String> {
+pub(crate) fn name_fallback_message(established: bool) -> &'static str {
+    if established {
+        "keeping the existing session name"
+    } else {
+        "using the built-in namer for the first name"
+    }
+}
+
+/// Warn once per failure and naming outcome.
+pub(crate) fn warn_name_fallback(cause: &str, established: bool) -> Option<String> {
     warn_once(format!(
-        "vapord: warning: the name_task plugins could not run ({}); using the built-in title",
-        log_safe(cause)
+        "vapord: warning: the name_task plugins could not run ({}). {}",
+        log_safe(cause),
+        name_fallback_message(established)
     ))
 }
 
@@ -704,15 +712,20 @@ mod art_tests {
 
     // The fallback warning from `state.rs` is printed once, with its cause made safe.
     #[test]
-    fn the_built_in_title_fallback_is_warned_once() {
-        let printed = warn_name_fallback("helper\nexited");
-        assert_eq!(
-            printed.as_deref(),
-            Some(
-                "vapord: warning: the name_task plugins could not run (helper\\nexited); using the built-in title"
-            )
-        );
-        assert_eq!(warn_name_fallback("helper\nexited"), None);
+    fn a_naming_failure_reports_the_correct_fallback_once() {
+        for (established, expected) in [
+            (false, "using the built-in namer for the first name"),
+            (true, "keeping the existing session name"),
+        ] {
+            let printed = warn_name_fallback("helper\nexited", established);
+            assert_eq!(
+                printed.unwrap(),
+                format!(
+                    "vapord: warning: the name_task plugins could not run (helper\\nexited). {expected}"
+                )
+            );
+            assert_eq!(warn_name_fallback("helper\nexited", established), None);
+        }
     }
 
     #[test]
