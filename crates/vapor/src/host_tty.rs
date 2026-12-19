@@ -395,6 +395,25 @@ pub(crate) fn adopt_host(carry: &HostCarry) {
     }
 }
 
+/// The person's terminal as a handed-over session found it, held from the new
+/// program's first step: raw, in the client's modes, and restored to what the first copy
+/// found when dropped, even if the session fails before its runner starts.
+pub(crate) struct HandedTerminal {
+    _raw: Option<RawModeGuard>,
+    _output: Option<imp::Output>,
+}
+
+/// Takes over the terminal a session was handed with. See [`HandedTerminal`].
+pub(crate) fn hold_handed(carry: &HostCarry) -> HandedTerminal {
+    let output = imp::output().ok();
+    let raw = RawModeGuard::enter().ok().flatten();
+    adopt_host(carry);
+    HandedTerminal {
+        _raw: raw,
+        _output: output,
+    }
+}
+
 /// Puts the terminal on stdin into raw mode and restores it when dropped.
 pub struct RawModeGuard(());
 

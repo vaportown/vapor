@@ -163,6 +163,9 @@ pub(crate) struct Handover {
     pub reports: ReportCarry,
     /// The launch key of the client's link to its session credential.
     pub access_key: Option<String>,
+    /// Harnesses the session saw at a limit, and when each limit lifts (Unix seconds).
+    #[serde(default)]
+    pub limited: std::collections::BTreeMap<AccountId, u64>,
 }
 
 impl std::fmt::Debug for Handover {
@@ -262,6 +265,8 @@ pub(crate) fn exec(program: &Path, handover: &Handover) -> String {
         drop(vapor_os::pty_handover::read_payload(pipe, MAX_MESSAGE));
         return format!("could not hand over the terminal: {e}");
     }
+    // The new release marks its own folder as in use.
+    crate::update_cli::forget_release();
     let mut command = std::process::Command::new(program);
     command
         .args(std::env::args_os().skip(1))
@@ -323,6 +328,7 @@ mod tests {
             host: HostCarry::default(),
             reports: ReportCarry::default(),
             access_key: Some("secret-key".into()),
+            limited: Default::default(),
         };
         let bytes = serde_json::to_vec(&handover).unwrap();
         assert!(bytes.len() < MAX_MESSAGE);

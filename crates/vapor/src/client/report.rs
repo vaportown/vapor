@@ -247,6 +247,17 @@ pub(crate) struct ReportCarry {
     enrollment: Option<(String, String, u64, u64)>,
 }
 
+impl Drop for ReportCarry {
+    fn drop(&mut self) {
+        for (token, _) in [self.wrapper.take(), self.session_token.take()]
+            .into_iter()
+            .flatten()
+        {
+            drop(vapor_os::secrets::Zeroizing::new(token));
+        }
+    }
+}
+
 impl std::fmt::Debug for ReportCarry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ReportCarry")
@@ -457,14 +468,15 @@ impl Reports {
 
     /// Takes over the roles an earlier copy of this program in this process held. Call
     /// before the first report.
-    pub(super) fn adopt(&self, carry: ReportCarry, ep: Option<&DaemonEndpoint>) {
+    pub(super) fn adopt(&self, mut carry: ReportCarry, ep: Option<&DaemonEndpoint>) {
         // Nothing else holds the state before this copy's first report.
         let Ok(mut state) = self.state.try_lock() else {
             return;
         };
-        state.wrapper = carry.wrapper;
+        state.wrapper = carry.wrapper.take();
         state.enrollment = carry
             .enrollment
+            .take()
             .zip(ep.filter(|ep| self.can_enroll(ep)))
             .map(
                 |((session, report_id, offered, candidate), ep)| Enrollment {
@@ -476,7 +488,7 @@ impl Reports {
                     last_attempt: None,
                 },
             );
-        *self.session_token.lock().unwrap_or_else(|e| e.into_inner()) = carry.session_token;
+        *self.session_token.lock().unwrap_or_else(|e| e.into_inner()) = carry.session_token.take();
         drop(state);
         self.advance_wrapper_generation();
     }

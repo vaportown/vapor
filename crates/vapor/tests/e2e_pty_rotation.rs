@@ -626,6 +626,17 @@ mod unix_e2e {
     // client, the client redrawn once, keys still reaching it, and the shell's terminal
     // restored when it ends. The test names the release, so it moves exactly once.
     fn real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client() {
+        release_handover(false);
+    }
+
+    // A new release that fails after it takes the terminal and before it adopts the
+    // client cannot keep the client, but it gives the shell back its terminal: cooked
+    // input and the client's modes turned off. Here the session's folder is gone.
+    fn real_pty_a_release_that_fails_to_take_over_restores_the_terminal() {
+        release_handover(true);
+    }
+
+    fn release_handover(fail: bool) {
         use portable_pty::{PtySize, native_pty_system};
         use std::os::unix::fs::OpenOptionsExt;
         use std::process::Command;
@@ -659,9 +670,11 @@ mod unix_e2e {
                 .open(pair.master.tty_name().unwrap())
                 .unwrap()
         };
+        let work = home.join("work");
+        fs::create_dir_all(&work).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
         cmd.stdin(terminal()).stdout(terminal()).stderr(terminal());
-        cmd.current_dir(&*home);
+        cmd.current_dir(&work);
         cmd.env_clear();
         cmd.env("HOME", &*home);
         cmd.env("PATH", format!("{}:/usr/bin:/bin", home.display()));
@@ -713,6 +726,16 @@ mod unix_e2e {
             .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
             .unwrap()
             .to_owned();
+        if fail {
+            fs::remove_dir(&work).unwrap();
+            let status = wrapper.wait().unwrap();
+            assert_ne!(status.code(), Some(0), "{}", shown());
+            assert_eq!(input_flags(), original, "{:?}", shown());
+            assert!(shown().contains("\x1b[?2004l"), "{:?}", shown());
+            assert!(!shown().contains("REDRAW"), "{:?}", shown());
+            drop(shell);
+            return;
+        }
         // The new copy makes the client draw everything once it holds the terminal.
         wait_for("REDRAW");
         let mut keys = pair.master.take_writer().unwrap();
@@ -9237,6 +9260,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
+        real_pty_a_release_that_fails_to_take_over_restores_the_terminal,
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
         real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu,

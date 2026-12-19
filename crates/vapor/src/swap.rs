@@ -3511,6 +3511,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         handed: &handover::Handover,
     ) -> Result<(vapor_proto::Lease, LivePty), String> {
         let account = self.find_account(&handed.account_id)?;
+        self.limited.replace(handed.limited.clone());
         let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
             .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
         if let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
@@ -4900,12 +4901,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && followup.is_quiet()
             {
                 handover_at = now + handover_timing.check_every;
-                if let (Some(program), Some(lease), Some(master_fd), Some(child_pid)) = (
-                    handover::target(env!("CARGO_PKG_VERSION")),
+                if let (Some(lease), Some(master_fd), Some(child_pid)) = (
                     rotation.active_lease().cloned(),
                     vapor_os::pty_handover::master_fd(active.master.as_ref()),
                     active.child.process_id(),
-                ) && active.drain_before_key(&mut host_out, self.config.answer_status_query)?
+                ) && let Some(program) = handover::target(env!("CARGO_PKG_VERSION"))
+                    && active.drain_before_key(&mut host_out, self.config.answer_status_query)?
                     && active.output_current()
                 {
                     let handed = handover::Handover {
@@ -4924,6 +4925,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .session_access
                             .as_ref()
                             .map(|access| access.carry().to_string()),
+                        limited: self.limited.borrow().clone(),
                     };
                     let _ = host_out.flush();
                     // Returns only when the new release did not start.

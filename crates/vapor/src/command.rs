@@ -2671,6 +2671,17 @@ async fn run_session_command(
     extra_args: Vec<String>,
     launch: SessionLaunch,
 ) -> Result<i32, String> {
+    // A session handed over across exec holds the person's terminal raw and in the
+    // client's modes. Take both over before anything that can fail, so a failure below
+    // still restores them.
+    let handover = match crate::swap::handover::inherited() {
+        Some(Ok(handed)) => Some(handed),
+        Some(Err(err)) => return Err(err),
+        None => None,
+    };
+    let _terminal = handover
+        .as_ref()
+        .map(|handed| crate::host_tty::hold_handed(&handed.host));
     let _release = crate::update_cli::hold_release();
     let client = if matches!(launch, SessionLaunch::Rex(_)) {
         VaporClient::local_from_env()?
@@ -2685,6 +2696,7 @@ async fn run_session_command(
         extra_args,
         Arc::clone(&spawned),
         launch,
+        handover,
     )
     .await;
     if result.is_err()
@@ -2706,15 +2718,14 @@ async fn run_provider(
     mut extra_args: Vec<String>,
     spawned: Arc<AtomicBool>,
     launch: SessionLaunch,
+    handover: Option<crate::swap::handover::Handover>,
 ) -> Result<i32, String> {
     let handle = tokio::runtime::Handle::current();
     let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())?;
-    let mut handover = match crate::swap::handover::inherited() {
-        Some(Ok(handed)) if task_id.is_none() && launch == SessionLaunch::Provider => Some(handed),
-        Some(Ok(_)) => return Err("A dispatched session cannot be handed over.".into()),
-        Some(Err(err)) => return Err(err),
-        None => None,
-    };
+    let mut handover = handover;
+    if handover.is_some() && (task_id.is_some() || launch != SessionLaunch::Provider) {
+        return Err("A dispatched session cannot be handed over.".into());
+    }
 
     let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
     let rex_env = RexEnv::detect();
@@ -3209,8 +3220,10 @@ async fn run_provider(
         let first = register.clone();
         let reopening = restore.as_ref().map(|item| item.conversation.clone());
         // Only a session a person started here by hand moves to a newer release.
-        let moves =
-            attach_task_id.is_none() && restore.is_none() && config.mission_run_id.is_none();
+        let moves = attach_task_id.is_none()
+            && restore.is_none()
+            && config.mission_run_id.is_none()
+            && env::var_os(crate::swap::SESSION_ID_ENV).is_none();
         let carry_client = client.clone();
         let mut runner = PtySessionRunner::new(config, client)
             .with_handover(handover)
