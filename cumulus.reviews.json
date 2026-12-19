@@ -542,7 +542,7 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence-phase2 7bb6a801: CI run 50439437070 measured x86_64-unknown-linux-gnu 23,693,400 runtime bytes (job 155632185681) and x86_64-unknown-linux-musl 25,003,072 (job 155632185702), about 100 KB over 22.5 and 23.75 MiB for the attention line and vapor ask turns; aarch64 musl and Apple passed. Image limits raised one step to 22.75 and 24.0 MiB with notes in budgets.json; docs/mission-delivery.md table reads 22.75 and 24 (verify-repo sync test passes); installed limits unchanged and met (30,140,528 and 32,727,424 bytes).",
+    "evidence": "feat/presence-phase2: CI run 50439437070 measured x86_64-unknown-linux-gnu 23,693,400 runtime bytes (job 155632185681) and x86_64-unknown-linux-musl 25,003,072 (job 155632185702), about 100 KB over 22.5 and 23.75 MiB; aarch64 musl and Apple passed. Image limits raised one step to 22.75 and 24.0 MiB (sync-budgets-from-run ceil_mib gives the same); docs table reads 22.75 and 24. Archive executablesMiB unchanged and met (30,140,528 and 32,727,424 bytes). The workspace installed_executables_mb budget (Fast job 155632185280, 30,166,728 bytes) was raised separately 28.75 -> 29.0. Base main already measured slightly over the image limits in #694 and #688.",
     "fingerprint": "3fc3fd8717bb7d6b7e9e08ef0b13f457b831562c68908b2bebeae07ef70c0f09"
   },
   "release.shares": {
