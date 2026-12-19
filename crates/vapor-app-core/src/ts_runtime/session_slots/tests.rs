@@ -38,13 +38,40 @@ fn repeated_builtin_visuals_use_bounded_evaluations_with_identical_results() {
     let reference = super::super::EVALUATIONS.get() - before;
     rows.push((String::new(), json!({"new_draft":true})));
     expected.insert(String::new(), json!({}));
+    let mut broken = rows.clone();
+    let (bad_id, bad_task) = &mut broken[15];
+    bad_task["id"] = json!("x".repeat(4097));
+    assert_eq!(
+        engine
+            .evaluate_slot(VISUAL, bad_task, ViewNode::DefaultSlot)
+            .unwrap(),
+        ViewNode::DefaultSlot,
+    );
+    let bad_id = bad_id.clone();
     let slots = UiSlotId::SESSION_SLOTS.map(String::from);
     let before = super::super::EVALUATIONS.get();
     let actual = engine.evaluate_session_slots(&slots, rows).unwrap();
     let runs = super::super::EVALUATIONS.get() - before;
-    assert_eq!(actual, Value::Object(expected));
+    assert_eq!(actual.as_object().unwrap(), &expected);
     assert_eq!(reference, 100);
-    assert!(runs <= 7, "100 icons needed {runs} QuickJS evaluations");
+
+    let before = super::super::EVALUATIONS.get();
+    let recovered = engine.evaluate_session_slots(&slots, broken).unwrap();
+    let retries = super::super::EVALUATIONS.get() - before;
+    expected.insert(bad_id.clone(), json!({}));
+    assert_eq!(recovered.as_object().unwrap(), &expected);
+    let case: Value = serde_json::from_str(include_str!(
+        "../../../../../specs/observations/plugin.region.compose-data.json"
+    ))
+    .unwrap();
+    let cost = json!({"quickjs_calls":runs, "bad_row_quickjs_calls":retries});
+    for (key, limit) in case["max_cost"].as_object().unwrap() {
+        assert!(
+            cost[key].as_u64().unwrap() <= limit.as_u64().unwrap(),
+            "{key} used {} calls, limit {limit}",
+            cost[key]
+        );
+    }
 
     // Same ID, single source edit. The result must follow this edit.
     let edited = BONSAI_NAMER_TS.replace("size_pt: 18", "size_pt: 21");
@@ -59,7 +86,9 @@ fn repeated_builtin_visuals_use_bounded_evaluations_with_identical_results() {
     let observations = json!({
         "builtin": {"icons": actual.as_object().unwrap().values().filter(|v| v[VISUAL]["kind"] == "icon_tile").count(),
                     "reference_calls": reference},
-        "cost": {"quickjs_calls": runs},
+        "recovery": {"icons": recovered.as_object().unwrap().values().filter(|v| v[VISUAL]["kind"] == "icon_tile").count(),
+                     "invalid_row_empty": recovered[&bad_id] == json!({})},
+        "cost": cost,
         "edited": {"size_pt": changed["edit"][VISUAL]["size_pt"], "quickjs_calls": dynamic},
     });
     println!("observation {observations}");
@@ -105,6 +134,33 @@ fn session_art_matches_the_interpreter_at_input_boundaries() {
         };
         assert_eq!(batch[&id], expected);
     }
+}
+
+// spec[verify plugin.region.compose-data]
+#[test]
+fn a_large_combined_result_retries_in_smaller_groups() {
+    let mut engine = TsPluginEngine::new();
+    engine.register_ts_plugin(NAMER, BONSAI_NAMER_TS).unwrap();
+    // Each tile fits on its own. The whole reply exceeds the evaluation's 512 KiB limit.
+    let glyph = "g".repeat(24 * 1024);
+    let rows = (0..24)
+        .map(|i| {
+            let id = format!("tile-{i}");
+            (
+                id.clone(),
+                json!({"id":id, "facets":{"session-art":{"fallback_glyph":glyph}}}),
+            )
+        })
+        .collect();
+    let before = super::super::EVALUATIONS.get();
+    let result = engine
+        .evaluate_session_slots(&[VISUAL.into()], rows)
+        .unwrap();
+    let calls = super::super::EVALUATIONS.get() - before;
+    for i in 0..24 {
+        assert!(result[format!("tile-{i}")][VISUAL]["fallback_glyph"] == glyph);
+    }
+    assert!(calls <= 3, "24 large tiles needed {calls} evaluations");
 }
 
 #[test]
