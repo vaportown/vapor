@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence-phase2 a81478a8: CI run 50439437070 measured x86_64-unknown-linux-gnu 23,693,400 runtime bytes (job 155632185681) and x86_64-unknown-linux-musl 25,003,072 (job 155632185702), about 100 KB over 22.5 and 23.75 MiB for the attention line and vapor ask turns; aarch64 musl and Apple passed in the same run. Image limits raised one step to 22.75 and 24.0 MiB with notes in budgets.json; docs/mission-delivery.md table matches; installed limits unchanged and met (30,140,528 and 32,727,424 bytes).",
-    "fingerprint": "2046aa870b8bf2e45759e65ed82a422583afe34aee3b164f6b12cdf67d08a6e4"
+    "evidence": "feat/presence-phase2 7bb6a801: CI run 50439437070 measured x86_64-unknown-linux-gnu 23,693,400 runtime bytes (job 155632185681) and x86_64-unknown-linux-musl 25,003,072 (job 155632185702), about 100 KB over 22.5 and 23.75 MiB for the attention line and vapor ask turns; aarch64 musl and Apple passed. Image limits raised one step to 22.75 and 24.0 MiB with notes in budgets.json; docs/mission-delivery.md table reads 22.75 and 24 (verify-repo sync test passes); installed limits unchanged and met (30,140,528 and 32,727,424 bytes).",
+    "fingerprint": "3fc3fd8717bb7d6b7e9e08ef0b13f457b831562c68908b2bebeae07ef70c0f09"
   },
   "release.shares": {
     "assessment": "supported",
