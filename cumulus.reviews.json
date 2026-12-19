@@ -410,8 +410,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence-phase2 3db28920: vapor ask --no-wait opens the question then releases any turn at once and prints the same record JSON; live on hra2 with a private vapord, ask --no-wait returned the open needs_you record and exit 0. Mission checkpoint, wake, and guide lines 67 and 209 unchanged; cargo test -p vapor and -p vapord passed.",
-    "fingerprint": "9aa59675b7a65553c81f8ac97bb1e79e164e148b1e9c06a11a78328e6980e71a"
+    "evidence": "feat/presence-phase2 after review fixes: vapor ask --no-wait waits 0 s for the turn, opens the question (quietly while another program holds the turn), releases any turn at once, and prints the same record JSON; live on hra2 with a private vapord ask --no-wait returned the open needs_you record and exit 0. Selector end moved to the new record-id guard. Mission checkpoint, wake, and guide lines unchanged.",
+    "fingerprint": "baf0b730fdb78a1cf664a7d348d29dc5df050b1b3c3ace86be78dbe0e0a1a0b0"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -482,8 +482,8 @@
   "notification.permission": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence-phase2 3db28920: vapor ask --permission takes an approval turn for at most half its time before opening, keeps one request per call with the same 300 s deadline set before the turn, renews the hold while waiting, and releases it after. Receipt checks and exit codes unchanged. scripts/test-session-approval.py target/debug passed on a private host on hra2 (approval, rejection, expiry, mismatched identity).",
-    "fingerprint": "24dd6802875f01f88a845462d2b94e97ca833715ca493eb9a1b7e008bc29f58b"
+    "evidence": "feat/presence-phase2 after review fixes: vapor ask --permission takes an approval turn for at most half its time with the deadline fixed before the turn, opens exactly one request, renews the hold while waiting (stopping at 600 s), and releases it after. While another program holds the turn the request is delivered quietly. Receipt checks and exit codes unchanged. scripts/test-session-approval.py target/debug passed on a private host on hra2.",
+    "fingerprint": "dcd5456e3da44a96d6048a33b568e5be2031fb77c2a026b08a6bd91467daa47f"
   },
   "opencode.supervised": {
     "assessment": "supported",
@@ -668,7 +668,7 @@
   "telemetry.events": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence-phase2 3db28920: AGENT_COMMANDS adds attention and command_name maps attention; README line 559 lists attention among agent commands that omit command_run. Event table, envelope, and crash filter unchanged. cargo test -p vapor (865 passed) on hra2 including telemetry tests; selector moved to the multi-line array and its edit case updated; cumulus test 1948/1948.",
+    "evidence": "feat/presence-phase2 after review fixes: AGENT_COMMANDS includes attention and command_name maps it; README 559 lists attention among agent commands without command_run. Event table, envelope, crash filter unchanged. cargo test -p vapor (869 of 870; the one failure is client::tests::standalone_unhold_checks_native_claude, unrelated and passing alone) on hra2; cumulus test 1954/1954.",
     "fingerprint": "f340ff00f382ae5b9e89ca965f034275a1228bad28a6a89fe3de0fb2fb4e02f5"
   },
   "telemetry.identity": {

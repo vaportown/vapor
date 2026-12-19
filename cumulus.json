@@ -3153,7 +3153,7 @@
         {"path": "crates/vapor/src/guide.md", "contains": "asks the person and waits"},
         {"path": "crates/vapor/src/guide.md", "contains": "For a private reply, run"},
         {"path": "crates/vapor/src/notification_cli.rs", "range": {"start": "fn ask(args: &[String]) -> Result<Plan, String> {", "end": "Ok(Plan::Ask(body, wait))"}},
-        {"path": "crates/vapor/src/notification_cli.rs", "range": {"start": "Plan::Ask(body, wait) => {", "end": "let id = record[\"id\"].as_str().ok_or(\"The daemon named no record.\")?;"}},
+        {"path": "crates/vapor/src/notification_cli.rs", "range": {"start": "Plan::Ask(body, wait) => {", "end": "let Some(id) = record[\"id\"].as_str() else {"}},
         {"path": "crates/vapor-store/src/notifications.rs", "range": {"start": "let mut response = json!({ \"notification\": row.view(), \"opened\": opened });", "end": "remember(conn, &w, \"open\", &row.id, &response)?;"}},
         {"path": "crates/vapor-store/src/notifications.rs", "range": {"start": "&& crate::missions::request_wait::keeps_notification(", "end": "let reason = match (ended, from_reports) {"}},
         {"path": "crates/vapor-store/src/missions/request_wait.rs"},
