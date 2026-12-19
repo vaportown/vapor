@@ -125,11 +125,22 @@ public struct AgentClient: Sendable {
             message = String(message[start.upperBound..<end.lowerBound])
             guard message.range(of: turn, options: .regularExpression) == nil else { return false }
         }
-        // Only discard a complete reasoning prefix. Unmatched markers fail below.
-        let text = message.replacingOccurrences(
-            of: #"(?is)^\s*(?:<think>.*?</think>|<\|channel\|?>.*?(?:<channel\|>|<\|channel\|>))"#,
-            with: "", options: .regularExpression
-        )
+        // The next marker must close the first one. Skipping a nested opener
+        // could make the tail of an unfinished thought look like an answer.
+        let marker = #"(?i)</?think>|<\|channel\|?>|<channel\|>"#
+        let text: String
+        if let first = message.range(of: marker, options: .regularExpression) {
+            guard message[..<first.lowerBound].allSatisfy(\.isWhitespace),
+                  let next = message.range(of: marker, options: .regularExpression,
+                                           range: first.upperBound..<message.endIndex) else { return false }
+            switch (message[first].lowercased(), message[next].lowercased()) {
+            case ("<think>", "</think>"), ("<|channel>", "<channel|>"), ("<|channel|>", "<|channel|>"):
+                text = String(message[next.upperBound...])
+            default: return false
+            }
+        } else {
+            text = message
+        }
         let malformed = #"[{}\[\]<>]|\x{FFFD}|```|[\x00-\x08\x0B\x0C\x0E-\x1F]"#
         let fields = #"(?i)"\w+"\s*:|\b(?:tool|function)_calls?\b|\b(?:call|tool|function)\s*[:=]"#
         let invocation = #"(?im)\b[a-z_]\w*\(|^\h*[a-z_]\w*\s+\(|\(\s*\)"#

@@ -194,6 +194,9 @@ private actor Model: LocalAgentBackend {
     let rejected = [
         "", " \r\n", "…", "\u{FFFD}", "Ready\0", "Ready<think>unfinished", "Ready<|channel>unfinished",
         "<think>private\nreasoning</think>", "<think>unfinished", "<|channel>thought\nwait<channel|>",
+        "<think><think>hidden</think>still hidden", "<|channel>thought\n<|channel>thought\nx<channel|>still hidden",
+        "<start_of_turn>model\n<think><think>x</think>still hidden<end_of_turn>",
+        "<think><|channel>mixed</think>still hidden", "<|channel>thought\n</think><channel|>Ready.",
         "<bos>\n<eos>", "<|endoftext|>", "\u{200B}\u{2060}", "call:duration", "<tool_call>duration</tool_call>",
         "<start_of_turn>model\n<end_of_turn>", "<start_of_turn>assistant\r\n \t<end_of_turn>",
         "<start_of_turn>model\n<think>hidden</think><end_of_turn>",
@@ -220,6 +223,7 @@ private actor Model: LocalAgentBackend {
         "Le clip est prêt.", "Il filmato è pronto.", "O clipe está pronto.",
         "¡Listo!", "準備完了", "✅", "<bos><think>first</think>Prêt.<eos>", "<|channel>thought<channel|>Sim",
         "<bos><start_of_turn>model\nReady.<end_of_turn><eos>",
+        "<|channel|>checking<|channel|>Ready.", "<think>2 < 3</think>Ready.",
         "<start_of_turn>assistant\r\n<think>checking</think>¡Listo!<end_of_turn>",
     ]
     for raw in accepted {
