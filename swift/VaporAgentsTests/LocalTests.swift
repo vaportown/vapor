@@ -7,6 +7,7 @@ import Testing
 @testable import VaporAgents
 
 private let ready = LocalAgentStatus(modelID: "model", displayName: "Test", bytes: 123, state: .ready)
+private let busy = LocalAgentStatus(modelID: "model", displayName: "Test", bytes: 123, state: .busy)
 
 @Test func everySessionMarkerPreventsASharedHostLaunch() throws {
     #expect(Set(AgentLaunchContext.markers).count == 6)
@@ -22,6 +23,7 @@ private let ready = LocalAgentStatus(modelID: "model", displayName: "Test", byte
 private actor Model: LocalAgentBackend {
     var calls = 0
     var checks = 0
+    var delays = [Duration]()
     var preparations = 0
     var lastPrompt: LocalAgentPrompt?
     let reply: String
@@ -29,27 +31,32 @@ private actor Model: LocalAgentBackend {
     let pause: Bool
     let delayStatus: Bool
     let sampleIssue: AgentError?
+    private var reports: [Result<LocalAgentStatus, AgentError>]
     let (started, begin) = AsyncStream<Void>.makeStream()
     let (finished, end) = AsyncStream<Void>.makeStream()
 
     init(_ reply: String = "Rain on water", state: LocalAgentStatus = ready, pause: Bool = false,
-         delayStatus: Bool = false, sampleIssue: AgentError? = nil) {
+         delayStatus: Bool = false, sampleIssue: AgentError? = nil,
+         reports: [Result<LocalAgentStatus, AgentError>] = []) {
         self.reply = reply
         self.state = state
         self.pause = pause
         self.delayStatus = delayStatus
         self.sampleIssue = sampleIssue
+        self.reports = reports
     }
 
-    func status() async -> LocalAgentStatus {
+    func status() async throws -> LocalAgentStatus {
         checks += 1
         if delayStatus {
             begin.yield()
             // Simulate a backend that returns stale metadata even after cancellation.
             try? await Task.sleep(for: .seconds(15))
         }
-        return state
+        return reports.isEmpty ? state : try reports.removeFirst().get()
     }
+
+    func recordDelay(_ delay: Duration) { delays.append(delay) }
 
     func prepare(progress: @escaping @Sendable (Double) -> Void) {
         preparations += 1
@@ -234,11 +241,14 @@ private struct Fixture {
     let server: LocalAgentServer
     let client: AgentClient
 
-    init(_ model: Model) throws {
+    init(_ model: Model, beforeRecheck: @escaping @Sendable () async throws -> Void = {}) throws {
         directory = URL(fileURLWithPath: "/tmp/agents-" + UUID().uuidString)
         endpoint = LocalEndpoint(path: directory.appendingPathComponent("test.sock").path, accepts: { _ in true })
         server = LocalAgentServer(backend: model, endpoint: endpoint)
-        client = AgentClient(local: LocalConnection(endpoint: endpoint))
+        client = AgentClient(local: LocalConnection(endpoint: endpoint), remote: RemoteAgent(directories: [])) { delay in
+            await model.recordDelay(delay)
+            try await beforeRecheck()
+        }
         try server.start()
     }
 
@@ -274,6 +284,8 @@ private func signal(_ events: AsyncStream<Void>) async throws {
     let reply = try await fixture.client.complete(preview, onText: chunks.append)
     #expect(reply.text == "雨 💧")
     #expect(chunks.text == reply.text)
+    #expect(await model.delays.isEmpty)
+    #expect(await model.checks == 2)
     #expect(await model.calls == 1)
     #expect(await model.preparations == 0)
     #expect(try await fixture.client.verifyLocal() == ready)
@@ -293,6 +305,105 @@ private func signal(_ events: AsyncStream<Void>) async throws {
     request.cancel()
     await #expect(throws: CancellationError.self) { try await request.value }
     try await signal(model.finished)
+}
+
+@Test func aSharedModelCanFinishStoppingBeforeTheNextPrompt() async throws {
+    let model = Model(reports: [.success(busy), .success(busy), .success(busy)])
+    let fixture = try Fixture(model)
+    defer { fixture.close() }
+    let preview = try fixture.client.preview(text: "Continue")
+    let chunks = Deltas()
+    let reply = try await fixture.client.complete(preview, onText: chunks.append)
+    #expect(chunks.text == reply.text)
+    #expect(await model.checks == 5) // Four status requests, then one server check on the prompt.
+    #expect(await model.delays == [.milliseconds(50), .milliseconds(100), .milliseconds(150)])
+    #expect(await model.calls == 1)
+    #expect(await model.lastPrompt == preview.request.prompt)
+}
+
+@Test func aBusySharedModelGetsOnlyFourRechecks() async throws {
+    let model = Model(state: busy)
+    let fixture = try Fixture(model)
+    defer { fixture.close() }
+    let preview = try fixture.client.preview(text: "Continue")
+    await #expect(throws: AgentError.busy) { try await fixture.client.complete(preview) }
+    #expect(await model.delays == [.milliseconds(50), .milliseconds(100), .milliseconds(150), .milliseconds(200)])
+    #expect(await model.checks == 5)
+    #expect(await model.calls == 0)
+    #expect(await model.preparations == 0)
+}
+
+@Test func cancellingTheWaitSkipsTheRecheckAndPrompt() async throws {
+    let model = Model(reports: [.success(busy)])
+    let (waiting, entered) = AsyncStream<Void>.makeStream()
+    let fixture = try Fixture(model) {
+        entered.yield()
+        try await Task.sleep(for: .seconds(15))
+    }
+    defer { fixture.close() }
+    let preview = try fixture.client.preview(text: "Continue")
+    let pending = Task { try await fixture.client.complete(preview) }
+    defer { pending.cancel() }
+    try await signal(waiting)
+    pending.cancel()
+    await #expect(throws: CancellationError.self) { try await pending.value }
+    #expect(await model.checks == 1)
+    #expect(await model.calls == 0)
+}
+
+@Test func onlyABusyStatusDelaysTheSharedRequest() async throws {
+    let installing = LocalAgentStatus(modelID: "model", displayName: "Test", bytes: 123, state: .installing)
+    let damaged = LocalAgentStatus(modelID: "model", displayName: "Test", bytes: 123, state: .damaged)
+    let cases: [([Result<LocalAgentStatus, AgentError>], AgentError)] = [
+        ([.success(installing)], .busy),
+        ([.success(busy), .success(installing)], .busy),
+        ([.success(busy), .success(damaged)], .setupRequired),
+        ([.failure(.busy)], .busy),
+        ([.success(busy), .failure(.busy)], .busy),
+        ([.success(busy), .failure(.timeout)], .timeout),
+        ([.success(busy), .failure(.vaporUnavailable)], .vaporUnavailable),
+    ]
+    for (reports, issue) in cases {
+        let model = Model(reports: reports)
+        let fixture = try Fixture(model)
+        defer { fixture.close() }
+        let preview = try fixture.client.preview(text: "Continue")
+        await #expect(throws: issue) { try await fixture.client.complete(preview) }
+        #expect(await model.checks == reports.count)
+        #expect(await model.delays.count == reports.count - 1)
+        #expect(await model.calls == 0)
+    }
+}
+
+@Test func aBusyErrorAfterSendingThePromptNeverReplaysIt() async throws {
+    // The server can reject a prompt at admission or the backend can fail during generation.
+    for atAdmission in [true, false] {
+        let model = atAdmission
+            ? Model(reports: [.success(busy), .success(ready), .success(busy)])
+            : Model(sampleIssue: .busy, reports: [.success(busy)])
+        let fixture = try Fixture(model)
+        defer { fixture.close() }
+        let preview = try fixture.client.preview(text: "Continue")
+        await #expect(throws: AgentError.busy) { try await fixture.client.complete(preview) }
+        #expect(await model.checks == 3)
+        #expect(await model.delays == [.milliseconds(50)])
+        #expect(await model.calls == (atAdmission ? 0 : 1))
+    }
+}
+
+@Test func busyChecksAndEmbeddedRequestsReturnImmediately() async throws {
+    let model = Model(state: busy)
+    let fixture = try Fixture(model)
+    defer { fixture.close() }
+    for check in [AgentSetup.Check.status(.local), .startLocal, .verifyLocal] {
+        #expect(try await fixture.client.check(check).action == .wait)
+    }
+    #expect(await model.delays.isEmpty)
+    #expect(await model.checks == 3)
+    let embedded = AgentClient(local: model)
+    await #expect(throws: AgentError.busy) { try await embedded.complete(embedded.preview(text: "Continue")) }
+    #expect(await model.checks == 4)
+    #expect(await model.calls == 0)
 }
 
 @Test func untrustedEndpointReceivesNoPrompt() async throws {
@@ -393,5 +504,6 @@ private let sample = Data(#"""
     }
     await #expect(throws: AgentError.consentRequired) { try await client.complete(first) }
     await #expect(throws: AgentError.vaporUnavailable) { try await client.complete(first, consentID: first.id) }
+    #expect(await model.checks == 0)
     #expect(await model.calls == 0)
 }

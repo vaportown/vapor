@@ -371,7 +371,7 @@ fn enroll(
     else {
         return Ok(false);
     };
-    db.exec_batch(include_str!("feedback.sql"))?;
+    db.exec_batch(&crate::schema::optional()?.feedback)?;
     seal_expired(db, now)?;
     if count(
         db,

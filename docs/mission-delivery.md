@@ -140,13 +140,13 @@ The second column limits the runtime alone. The third limits the runtime plus th
 
 | Release target | Runtime (MiB) | Runtime and plugin host (MiB) |
 | --- | ---: | ---: |
-| Linux x86-64 (GNU) | 22.75 | 28.75 |
-| Linux x86-64 (musl) | 24 | 31.25 |
-| Linux ARM64 (musl) | 19.25 | 25.75 |
-| Apple silicon Mac | 17.25 | 22.75 |
+| Linux x86-64 (GNU) | 23 | 29.25 |
+| Linux x86-64 (musl) | 24.25 | 31.5 |
+| Linux ARM64 (musl) | 19.5 | 26 |
+| Apple silicon Mac | 17.5 | 23 |
 
 <!-- claim[release.shares] -->
-[Linux CI](../scripts/check-budgets.sh) also builds the CLI and daemon separately to measure each one's share of the runtime. It subtracts half the bytes saved by linking them together from each standalone size, rounding each share up to a whole byte. The limit is 10 MiB for the CLI share and 12.75 MiB for the daemon share. See `vapor_bin_mb` and `vapord_bin_mb` in [the budgets](../budgets.json).
+[Linux CI](../scripts/check-budgets.sh) also builds the CLI and daemon separately to measure each one's share of the runtime. It subtracts half the bytes saved by linking them together from each standalone size, rounding each share up to a whole byte. The limit is 10.75 MiB for the CLI share and 12.75 MiB for the daemon share. See `vapor_bin_mb` and `vapord_bin_mb` in [the budgets](../budgets.json).
 
 [Startup and health tests](../scripts/test-runtime-footprint.py) measure startup time and peak resident memory for each command.
 

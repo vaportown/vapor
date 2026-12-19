@@ -9,6 +9,20 @@
         "opencode.supervised"
       ]
     },
+    "opencode.checkout": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide-supervision.md",
+      "before": "to fund OpenRouter in a private window",
+      "after": "to buy credits from Vapor",
+      "expect": ["opencode.supervised"]
+    },
+    "opencode.local": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide-supervision.md",
+      "before": "A local session never falls back to OpenRouter.",
+      "after": "A local session falls back to OpenRouter.",
+      "expect": ["opencode.supervised"]
+    },
     "opencode.control": {
       "path": "crates/vapor/src/command.rs",
       "before": "    OpenCode(opencode::Action),",
@@ -2607,7 +2621,7 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 19.25 | 25.75 |",
+      "before": "| Linux ARM64 (musl) | 19.5 | 26 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
@@ -7319,6 +7333,57 @@
       "expect": ["field.enrollment", "field.export"],
       "expectBroken": []
     },
+    "field.enrollment-schema": {
+      "path": "crates/vapor-store/src/schema_groups.rs",
+      "before": "feedback => \"field_memory/feedback.sql\",",
+      "after": "feedback => \"field_memory/schema.sql\",",
+      "expect": [
+        "field.enrollment"
+      ],
+      "expectBroken": [
+        "field.enrollment"
+      ]
+    },
+    "field.enrollment-install": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "db.exec_batch(&crate::schema::optional()?.feedback)?;",
+      "after": "db.exec_batch(&crate::schema::optional()?.memory)?;",
+      "expect": [
+        "field.enrollment"
+      ],
+      "expectBroken": [
+        "field.enrollment"
+      ]
+    },
+    "history.automatic-summary-schema": {
+      "path": "crates/vapor-store/src/schema_groups.rs",
+      "before": "summaries => \"automatic_summaries.sql\",",
+      "after": "summaries => \"digest_calls.sql\",",
+      "expect": [
+        "history.automatic"
+      ],
+      "expectBroken": [
+        "history.automatic"
+      ]
+    },
+    "history.automatic-calls-schema": {
+      "path": "crates/vapor-store/src/schema_groups.rs",
+      "before": "calls => \"digest_calls.sql\",",
+      "after": "calls => \"automatic_summaries.sql\",",
+      "expect": [
+        "history.automatic"
+      ],
+      "expectBroken": [
+        "history.automatic"
+      ]
+    },
+    "history.nearby-repair-schema": {
+      "path": "crates/vapor-store/src/schema_groups.rs",
+      "before": "repair => \"mission_shadow_repair.sql\",",
+      "after": "repair => \"mission_shadow.sql\",",
+      "expect": [],
+      "expectBroken": []
+    },
     "field.sample-daily": {
       "path": "crates/vapor-store/src/field_memory/feedback.rs",
       "before": "let day = now / DAY;",
@@ -9289,7 +9354,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 19.25 | 25.75 |",
+      "before": "| Linux ARM64 (musl) | 19.5 | 26 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"

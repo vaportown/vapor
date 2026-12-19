@@ -4,13 +4,13 @@
 //! The default local person's terminal is the only client that reads this
 //! file. The daemon confirms a stop or close, independently of the local mark.
 
+use super::FileLock;
 use crate::client::{
     DEFAULT_DAEMON_URL, VaporClient, encode_path_segment, local_history_home, local_token_path,
     read_token,
 };
 use serde::Deserialize;
 use std::{
-    fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -47,21 +47,11 @@ fn read(dir: &Path) -> io::Result<Marks> {
     Ok(marks)
 }
 
-struct TerminalLock(File);
-
-impl Drop for TerminalLock {
-    fn drop(&mut self) {
-        // On Unix, a child between fork and exec can keep our file
-        // description alive. End the lock when the write finishes.
-        let _ = self.0.unlock();
-    }
-}
-
-fn locked(dir: &Path) -> io::Result<TerminalLock> {
+fn locked(dir: &Path) -> io::Result<FileLock> {
     let file = vapor_os::private_file::open_app_record(&dir.join("terminal.lock"), true)?
         .ok_or(io::ErrorKind::NotFound)?;
     file.try_lock()?;
-    Ok(TerminalLock(file))
+    Ok(FileLock(file))
 }
 
 fn write(dir: &Path, request: &Request) -> io::Result<Marks> {

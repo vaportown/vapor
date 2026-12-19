@@ -26,7 +26,10 @@ vapor-telemetry = { workspace = true }
 vapor-update = { workspace = true }
 vapor-os = { workspace = true, features = ["secrets", "host-health", "sqlite-backup", "local-reply", "pty-handover"] }
 vapor-files.workspace = true
-hyper = { version = "1", features = ["client", "http1"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
+form_urlencoded = "1"
+tokio-rustls.workspace = true
+vapor-tls.workspace = true
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util.workspace = true
 futures-util.workspace = true

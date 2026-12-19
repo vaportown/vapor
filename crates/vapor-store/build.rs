@@ -6,6 +6,8 @@ use std::{env, fs, path::Path, path::PathBuf};
 #[path = "src/schema_inputs.rs"]
 mod inputs;
 
+include!("src/schema_groups.rs");
+
 fn main() {
     // SQLite scripts cannot contain NUL. One separates files and two mark
     // the boundaries where Rust must run a migration before the next file.
@@ -16,6 +18,16 @@ fn main() {
         })
         .join("\0\0");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    macro_rules! pack {
+        ($name:ident, $ty:ident, $($field:ident => $file:literal,)+) => {{
+            let files = [$(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/", $file))),+];
+            assert!(files.iter().all(|s| !s.is_empty() && !s.contains('\0')));
+            let data = files.join("\0");
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(data.as_bytes(), 9);
+            fs::write(out.join(concat!(stringify!($name), ".z")), packed).unwrap();
+        }};
+    }
+    schema_groups!(pack);
     let packed = miniz_oxide::deflate::compress_to_vec_zlib(sql.as_bytes(), 9);
     fs::write(out.join("schema.z"), packed).unwrap();
     fs::write(out.join("schema.len"), sql.len().to_string()).unwrap();

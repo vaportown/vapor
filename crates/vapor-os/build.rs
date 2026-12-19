@@ -11,6 +11,18 @@ fn main() {
     cc::Build::new()
         .file("src/process/macos_writers.c")
         .compile("vapor_macos_writers");
+    #[cfg(feature = "secrets")]
+    {
+        println!("cargo:rerun-if-changed=src/secrets/openrouter.m");
+        cc::Build::new()
+            .file("src/secrets/openrouter.m")
+            .flag("-fobjc-arc")
+            .compile("vapor_openrouter");
+        for framework in ["Foundation", "Security"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-lib=objc");
+    }
     #[cfg(feature = "host-health")]
     {
         cc::Build::new()

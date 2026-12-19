@@ -17,7 +17,6 @@ mod tests;
 mod write;
 
 const EXPIRED: &str = "Field memory deadline passed during the transaction";
-const SCHEMA: &str = include_str!("field_memory/schema.sql");
 const MAX_REFERENCES: usize = 32;
 const MAX_DEPTH: usize = 8;
 const MAX_VISITS: usize = 128;
@@ -402,7 +401,7 @@ impl VaporStore {
                 )?
                 .is_empty()
             {
-                db.exec_batch(SCHEMA)?;
+                db.exec_batch(&crate::schema::optional()?.memory)?;
             }
             work(db)
         })

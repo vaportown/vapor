@@ -154,6 +154,9 @@ Call `preview(text:using:)` for a question. Call `preview` with UTF-8 JSON for h
 
 `complete(_:consentID:onText:)` returns an `AgentReply` with `text` and `toolCalls`. A local text-only request streams deltas. Hosted and tool-enabled requests deliver text after validation. Treat deltas as provisional. Update UI on the main actor and ignore events from cancelled requests. Call `cancel()` on the Swift concurrency handle to interrupt generation.
 
+<!-- claim[agents.sdk] -->
+After cancellation, the shared model can report `.busy` while it stops. In [this checkout](../swift/VaporAgents/Client.swift), `complete` rechecks only that state before sending a prompt. The delays are 50, 100, 150, and 200 ms (500 ms total, excluding socket time). On `.ready`, the client sends the prompt once. A fourth busy recheck or any `.installing` result throws `AgentError.busy`. Cancellation, another unavailable state, or a thrown error ends the wait without sending. Setup checks and embedded backends skip this wait.
+
 Use `AgentToolCall.decode(_:)` for typed arguments. Validate domain rules such as selection identity, clip bounds, and whether a write is authorized separately. `run` performs up to five turns by default, configurable from 1 through 12. The handler receives the complete validated batch. Return one text observation per call in order. The final turn must produce an answer. A hosted `review` callback must return the current preview ID to continue.
 
 For an app-owned stream, call `AgentClient.validateJSONObject(_:)` on the original event bytes before decoding. It rejects repeated keys, invalid UTF-8, excessive nesting, and objects over 128 KiB. Call `AgentTool.validateArguments(_:)` on each complete argument object. For a model using the SDK’s envelope, call `preview.validateResponse(_:)` with a complete response like the following.

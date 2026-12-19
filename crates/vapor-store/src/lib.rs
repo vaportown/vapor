@@ -391,8 +391,8 @@ mod template {
                 let fts5_enabled = migrate(&empty)?;
                 // Paired-view tables live in the primary database. Each restored copy
                 // still opens its own witness and initializes a distinct authority.
-                empty.exec_batch(super::session_views::PAIRED_SCHEMA)?;
-                empty.exec_batch(include_str!("notifications/paired/schema.sql"))?;
+                empty.exec_batch(&crate::schema::shared()?.views)?;
+                empty.exec_batch(&crate::schema::shared()?.notifications)?;
                 if with_search_log {
                     let seeded =
                         VaporStore::with_attached_conn(empty, "0000000000000000", fts5_enabled);

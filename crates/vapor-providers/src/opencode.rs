@@ -1,9 +1,14 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Read-only observations for the OpenCode 2.6.4 protocol experiment.
+//! OpenCode 2.6.4 permission observations and per-request routing.
 //! A permission lists resources, but the explanation lives on the assistant tool.
 //! Neither snapshot authorizes a response or proves which model served the call.
+
+pub mod allowance;
+pub mod request;
+pub mod routing;
+pub mod usage;
 
 use serde::Deserialize;
 

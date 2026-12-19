@@ -45,15 +45,20 @@ def programs(stage):
         raise ValueError("the two command names must share one inode and the plugin host must be separate")
     # A release never carries the test builds' in-memory secret store: its run-time
     # flag exists only in builds with vapor-os's test-store feature.
-    # The store packs these scripts with the rest of its schema. Reusing
-    # them for upload review must not link the original SQL a second time.
+    # A direct include of a packed store script adds a second copy to a release.
+    # Scan both executables, including scripts installed on demand.
     store = Path(__file__).resolve().parents[1] / "crates/vapor-store/src"
+    scripts = {
+        script.relative_to(store).as_posix(): script.read_bytes()
+        for script in sorted(store.rglob("*.sql"))
+        if script.parent != store / "sealed"  # Separate sealed-sync feature
+    }
     for path in (cli, helper):
         data = path.read_bytes()
         if b"VAPOR_TEST_SECRET_STORE" in data:
             raise ValueError(f"{path.name} was built with the test secret store")
-        for name in ("replication/queue.sql", "forum_answers.sql", "replication/uploads.sql"):
-            if (store / name).read_bytes() in data:
+        for name, sql in scripts.items():
+            if sql in data:
                 raise ValueError(f"{path.name} embeds a second copy of {name}")
     return cli, helper
 

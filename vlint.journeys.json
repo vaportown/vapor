@@ -13,7 +13,8 @@
         {"action":"Cancel a hosted question or send approval through a pipe.","expect":"The preview names the provider. No request leaves the example."},
         {"action":"Approve a question and its tool result.","expect":"The selected provider returns a duration."},
         {"action":"Change the question.","expect":"The earlier approval fails."},
-        {"action":"Cancel a slow reply.","expect":"The host releases the slot."}
+        {"action":"Cancel a slow reply.","expect":"The host releases the slot."},
+        {"action":"Ask the shared local model while it reports busy. Try again and cancel during the wait.","expect":"The client checks status up to four more times. It sends the prompt once on readiness and skips it on cancellation."}
       ],
       "run":["python3","scripts/test-agent.py","--swift","--jobs","1"],
       "sources":["swift/AgentExample/AgentExample.swift","scripts/test-agent.py","swift/VaporAgents/Setup.swift","swift/VaporAgents/Client.swift","swift/VaporAgentsTests/LocalTests.swift","swift/VaporAgents/LocalCodingWorkspace.swift","swift/VaporAgentsTests/WorkspaceTests.swift","swift/VaporAgentsTests/RemoteTests.swift","crates/vapor/src/command/agent.rs"]

@@ -29,7 +29,7 @@ SPEC.loader.exec_module(MOD)
 
 
 class TestSyncBudgetsFromRun(unittest.TestCase):
-    def test_archive_rejects_second_copies_of_the_packed_upload_scripts(self):
+    def test_archive_rejects_second_copies_of_the_packed_store_scripts(self):
         source = SCRIPT.parents[1] / "crates/vapor-store/src"
         with tempfile.TemporaryDirectory() as directory:
             stage = Path(directory)
@@ -39,7 +39,8 @@ class TestSyncBudgetsFromRun(unittest.TestCase):
             os.link(cli, stage / "vapord")
             (stage / "vapor-trail-1.0.0").write_bytes(b"reader")
             for path, name in ((cli, "replication/queue.sql"), (host, "forum_answers.sql"),
-                               (host, "replication/uploads.sql")):
+                               (host, "replication/uploads.sql"), (cli, "mission_effects.sql"),
+                               (host, "selection_effects/guards.sql"), (cli, "field_memory/schema.sql")):
                 cli.write_bytes(b"runtime")
                 host.write_bytes(b"host")
                 path.write_bytes(b"prefix" + (source / name).read_bytes() + b"suffix")

@@ -35,6 +35,7 @@ mod history_cli;
 mod host_facts;
 mod host_health;
 pub mod host_tty;
+mod http1;
 pub mod land_cli;
 mod launch_choice;
 mod media;

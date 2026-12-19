@@ -13,10 +13,6 @@ use vapor_proto::{TaskOrigin, TaskRecord, TaskState};
 
 const VALID_EPOCH: &str = "SELECT 1 FROM _vapor_view_epoch e JOIN view_witness.session_view_witness_v1 w ON w.slot=e.slot AND w.stamp=e.stamp WHERE e.slot=1";
 
-/// The witness keeps a random stamp and spent launch digests outside the product database. Both databases
-/// must corroborate every authority change; a torn multi-database WAL commit fails closed.
-pub(super) const PAIRED_SCHEMA: &str = include_str!("session_views/paired.sql");
-
 fn fresh_file_witness(conn: &SqliteConn) -> Result<bool, String> {
     if conn.query("PRAGMA view_witness.user_version", &[])?[0].get_i64(0) != 0 {
         return Err("unsupported session view witness version".into());
@@ -59,6 +55,8 @@ pub(super) fn fresh_template_witness(conn: &SqliteConn) -> Result<(), String> {
     })
 }
 
+/// Each database must corroborate an authority change. The witness keeps a
+/// random stamp and spent launch digests outside the main database.
 pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
     let database = conn
         .query("PRAGMA database_list", &[])?
@@ -81,8 +79,9 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
     };
     conn.execute("ATTACH DATABASE ?1 AS view_witness", &[target.into()])?;
     conn.with_tx(|tx| {
-        tx.exec_batch(PAIRED_SCHEMA)?;
-        tx.exec_batch(include_str!("notifications/paired/schema.sql"))?;
+        let sql = crate::schema::shared()?;
+        tx.exec_batch(&sql.views)?;
+        tx.exec_batch(&sql.notifications)?;
         // ATTACH ':memory:' creates a private, empty witness for this connection.
         let fresh = anonymous || fresh_file_witness(tx)?;
         if fresh {
