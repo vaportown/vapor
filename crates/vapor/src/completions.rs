@@ -117,9 +117,12 @@ const COMMANDS: &[CommandSpec] = &[
         name: "opencode",
         description: "Start OpenCode with OpenRouter or local Ollama models",
         subcommands: &[
-            "install", "login", "logout", "models", "usage", "credits", "budget", "resolve",
+            "install", "setup", "status", "login", "logout", "models", "usage", "credits",
+            "budget", "resolve",
         ],
-        flags: &["--auto", "--model", "--local", "-h", "--help"],
+        flags: &[
+            "--auto", "--choice", "--model", "--local", "--json", "-h", "--help",
+        ],
     },
     CommandSpec {
         name: "agent",

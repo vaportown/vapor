@@ -27,6 +27,20 @@ pub(super) fn now() -> Result<u64, &'static str> {
 pub(super) struct Wallet(pub(super) PathBuf);
 
 impl Wallet {
+    /// Inspect an active browser sign-in or request without creating a lock file.
+    pub(super) fn busy(&self) -> Result<bool, &'static str> {
+        let lock = match private_file::open_regular(&self.0.join("request.lock")) {
+            Ok(file) if private_file::owned_private_regular(&file).unwrap_or(false) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            _ => return Err(UNAVAILABLE),
+        };
+        match lock.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(_) => Err(UNAVAILABLE),
+        }
+    }
+
     pub(super) fn exclusive(&self) -> Result<FileLock, &'static str> {
         let file = private_file::open(&self.0.join("request.lock"), Create::OpenOrCreate)
             .map_err(|_| UNAVAILABLE)?;
@@ -35,6 +49,34 @@ impl Wallet {
         }
         file.try_lock().map_err(|_| BUSY)?;
         Ok(FileLock(file))
+    }
+
+    /// Writers publish complete files by rename. A setup probe must not
+    /// create a lock, roll the week forward, or touch the password store.
+    pub(super) fn snapshot(&self) -> Result<Ledger, &'static str> {
+        let mut state = self.read_file()?;
+        state.advance(now()?)?;
+        Ok(state)
+    }
+
+    fn read_file(&self) -> Result<Ledger, &'static str> {
+        let path = self.0.join("allowance.json");
+        let state: Ledger = match private_file::open_regular(&path) {
+            Ok(file) if private_file::owned_private_regular(&file).unwrap_or(false) => {
+                let mut bytes = Vec::new();
+                file.take(8193)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| UNAVAILABLE)?;
+                if bytes.len() > 8192 {
+                    return Err(UNAVAILABLE);
+                }
+                serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ledger::default(),
+            _ => return Err(UNAVAILABLE),
+        };
+        check(&state)?;
+        Ok(state)
     }
 
     pub(super) fn read(&self) -> Result<Ledger, &'static str> {
@@ -51,21 +93,7 @@ impl Wallet {
             return Err(UNAVAILABLE);
         }
         let path = self.0.join("allowance.json");
-        let mut state: Ledger = match private_file::open_regular(&path) {
-            Ok(file) if private_file::owned_private_regular(&file).unwrap_or(false) => {
-                let mut bytes = Vec::new();
-                file.take(8193)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| UNAVAILABLE)?;
-                if bytes.len() > 8192 {
-                    return Err(UNAVAILABLE);
-                }
-                serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ledger::default(),
-            _ => return Err(UNAVAILABLE),
-        };
-        check(&state)?;
+        let mut state = self.read_file()?;
         let before = state.clone();
         state.advance(now()?)?;
         let result = change(&mut state)?;

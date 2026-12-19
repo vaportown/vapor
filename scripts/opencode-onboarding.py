@@ -111,9 +111,30 @@ def replay(vapor, opencode, home, unit):
     def play(steps, *args, width=60, status=0):
         interact(command + list(args), env, home, width, steps, status)
 
+    def agent(*args, status=0):
+        child_env = dict(env, VAPOR_SESSION_ID="session-fixture", VAPOR_ACCOUNT_ID="fixture")
+        result = subprocess.run(command + list(args), env=child_env, cwd=home, timeout=90,
+                                stdin=subprocess.DEVNULL, capture_output=True)
+        require(result.returncode == status, f"Unexpected agent exit for {args}")
+        return result
+
+    before = json.loads(agent("status", "--json").stdout)
+    require(not before["installed"] and before["openrouter"] == "disconnected",
+            "Unexpected state in a fresh profile")
+    require(not Path(home, ".local/share/vapor-opencode").exists(),
+            "Status created a profile")
     require(b"disconnected" in check("models", status=1).stderr,
             "Fresh setup used an ambient credential")
-    check("install")
+    agent("install")
+    state = json.loads(agent("status", "--json").stdout)
+    require(state["installed"] and len(state["defaults"]) == 3 and
+            {m["tier"] for m in state["defaults"]} == {"light"}, "Wrong defaults")
+    agent("usage", status=1)
+    agent("login", status=1)
+    agent("--auto", status=1)
+    for tier in ("standard", "frontier"):
+        require(b"No open-weight defaults" in check("--choice", tier, status=1).stderr,
+                "Unavailable tier requested a sign-in")
     check("--auto", status=1)
     check("--model", "example/model", status=1)
     check("budget", "1.999", status=2)
@@ -122,31 +143,52 @@ def replay(vapor, opencode, home, unit):
           (b"in your browser?", b"n\r")], "login")
     require(b"disconnected" in check("models", status=1).stderr,
             "Cancelled sign-in left a connection")
+    after = json.loads(agent("status", "--json").stdout)
+    require(after == state, "Cancelled sign-in changed the setup status")
     play([(b"weekly limit", b"")], "budget", "8.50")
     require(b"weekly limit $8.50" in check("usage", status=1).stderr, "Missing stored allowance")
+    # A saved profile is enough for an idempotent setup. There is no
+    # password-store entry or desktop in this test.
+    path = Path(home, ".local/share/vapor-opencode/allowance.json")
+    original = path.read_bytes()
+    saved = dict(json.loads(original), connection="24" * 16)
+    path.write_text(json.dumps(saved))
+    snapshot = path.read_bytes()
+    require(b"sign-in saved" in agent("setup").stdout, "Setup replaced a saved login")
+    require(json.loads(agent("status", "--json").stdout)["openrouter"] == "saved",
+            "Saved sign-in missing from status")
+    require(path.read_bytes() == snapshot, "Setup wrote to the saved account")
+    path.write_bytes(original)
     Path(home, "opencode.json").write_text("invalid")
 
     for width in (60, 120):
         play([(b"choose a source", b"q\r")], width=width)
     if unit:
         # The fixture checks each selected model, rate, and reservation.
-        # The fourth prompt has $0.015 left. Even the cheaper model
-        # needs $0.0151552, so the provider must see only three calls.
+        # The fifth prompt has $0.015 left. Even the cheapest model
+        # needs $0.0151552, so the provider must see only four calls.
         for width in (60, 120):
             root = Path(home, f"paid-{width}")
             paid = dict(env, VAPOR_TEST_OPENCODE_ROOT=str(root))
             args = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
                     "command::opencode::broker::tests::standalone_openrouter"]
             interact(args, paid, home, width, [
+                (b"kimi k3.1 pro", b""), (b"deepseek v4.1 flash 1214", b""),
+                (b"mistral 5 flash", b""), (b"choose a number", b"4\r"),
+                (b"from the list", b"2\r"), (b"deepseek v4.1 flash 1214", b""),
+                (b"start in this folder", b"\r"),
                 (b"private checkout", b"\r"),
                 # An unchanged balance offers a refresh. Enter cannot start
                 # another checkout, even after refreshing at zero.
                 (b"refresh balance", b"\r"), (b"refresh balance", b"c\r"),
                 (b"balance \xc2\xb7 $9.00", b""), (b"match the model", b"\r"),
-                (b"deepseek", b""), (b"charges can exceed", b""),
-                (b"providers can also bill", b""), (b"start in this folder", b"y\r"),
+                (b"kimi k3.1 pro", b""), (b"light", b""), (b"deepseek v4.1 flash 1214", b""),
+                (b"mistral 5 flash", b""), (b"charges can exceed", b""),
+                (b"providers can also bill", b""), (b"folder", b""),
+                (b"start in this folder", b"y\r"),
                 (b"openrouter", b"show folder"), (b"folder", b"\r"),
-                (b"fixture-result", b"investigate concurrency"), (b"concurrency", b"\r"),
+                (b"fixture-result", b"write release notes"), (b"notes", b"\r"),
+                (b"writing-reply", b"investigate concurrency"), (b"concurrency", b"\r"),
                 (b"expert-reply", b"investigate races"), (b"races", b"\r"),
                 (b"budget-reply", b"lastcheck"), (b"lastcheck", b"\r"),
                 (b"would exceed", b"\x03\x03"),
@@ -154,9 +196,9 @@ def replay(vapor, opencode, home, unit):
             receipt = json.loads((root / "allowance.json").read_bytes())
             require(receipt["pending"] is None and receipt["spent"] == 985000000 and
                     receipt["limit"] == 1000000000 and
-                    receipt["last"]["model"] == "qwen/qwen3-coder-next",
+                    receipt["last"]["model"] == "mistralai/mistral-5-flash",
                     "Wrong Auto route or receipt")
-        print("OpenRouter Auto, three receipts, and an allowance stop passed at 60 and 120 columns.", flush=True)
+        print("Model picker, all three Auto routes, four receipts, and an allowance stop passed at 60 and 120 columns.", flush=True)
 
     # Bind the local path before starting the client. Never send a prompt to
     # a person's Ollama service or use their model catalog.

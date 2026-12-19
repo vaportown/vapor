@@ -16,6 +16,20 @@
       "after": "to buy credits from Vapor",
       "expect": ["opencode.supervised"]
     },
+    "opencode.agent": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide-supervision.md",
+      "before": "An open window does not confirm sign-in.",
+      "after": "An open window confirms sign-in.",
+      "expect": ["opencode.supervised"]
+    },
+    "opencode.defaults": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide-supervision.md",
+      "before": "All three are in Light.",
+      "after": "All three are in Standard.",
+      "expect": ["opencode.supervised"]
+    },
     "opencode.local": {
       "kind": "document",
       "path": "crates/vapor/src/guide-supervision.md",

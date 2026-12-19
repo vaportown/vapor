@@ -12,6 +12,10 @@ Question the model behind the problem. Compare different approaches with the sam
 Prove the smallest useful change from start to finish before extending it. Try an interruption and a bad input. For a screen, use it from a fresh start at narrow and wide sizes. Check what people can see and do while data changes. Measure before and after. Lead with the result, show the evidence, and say what remains untested.
 <!-- hraness-vapor:end -->
 
+## Agent access
+
+Give each Vapor feature a command or API an agent can use from a session without a terminal. Cover onboarding and sign-in. Let the agent inspect progress, initiate the next step, and tell whether it finished. Keep passwords, payment details, and decisions that require a person in a separate prompt they control. Test the agent path from a fresh profile, after cancellation, and on return.
+
 ## Core engineering principles
 
 1. **Velocity and rigor, zero verification theater:**

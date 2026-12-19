@@ -4356,8 +4356,8 @@ mod tests {
     #[test]
     fn parses_opencode_without_client_argument_passthrough() {
         for action in [
-            "install", "login", "logout", "models", "usage", "credits", "resolve", "--local",
-            "--auto", "--help",
+            "install", "setup", "status", "login", "logout", "models", "usage", "credits",
+            "resolve", "--local", "--auto", "--help",
         ] {
             assert!(matches!(
                 parse_args(vec_s(&["opencode", action])),
@@ -4369,6 +4369,28 @@ mod tests {
             Command::OpenCode(opencode::Action::Start(Some("qwen/coder:free".into())))
         );
         for args in [
+            ["setup", "login"],
+            ["setup", "auto"],
+            ["setup", "credits"],
+            ["setup", "local"],
+            ["status", "--json"],
+            ["--choice", "light"],
+            ["--choice", "frontier"],
+            ["--choice", "standard"],
+        ] {
+            assert!(matches!(
+                parse_args(vec_s(&["opencode", args[0], args[1]])),
+                Ok(Command::OpenCode(_))
+            ));
+        }
+        for args in [
+            vec!["setup", "login", "--yes"],
+            vec!["setup", "auto", "start"],
+            vec!["setup", "budget"],
+            vec!["setup", "https://example.org"],
+            vec!["setup", "login\n"],
+            vec!["status", "--verbose"],
+            vec!["--choice", "opus"],
             vec!["--auto", "other"],
             vec!["login", "--answer"],
             vec!["--model", "--auto"],

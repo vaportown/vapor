@@ -127,6 +127,11 @@ impl Release {
             && fs::metadata(path).is_ok_and(|m| vapor_os::process::is_executable(&m) == Some(true))
     }
 
+    pub(super) fn managed(&self, root: &Path) -> Option<PathBuf> {
+        let local = root.join(VERSION).join("opencode");
+        self.verified(&local).then_some(local)
+    }
+
     pub(super) fn find(
         &self,
         root: &Path,
@@ -134,10 +139,10 @@ impl Release {
     ) -> Result<Option<PathBuf>, String> {
         let dir = root.join(VERSION);
         private_file::create_dir(&dir, true).map_err(|e| e.to_string())?;
-        let local = dir.join("opencode");
-        if self.verified(&local) {
+        if let Some(local) = self.managed(root) {
             return Ok(Some(local));
         }
+        let local = dir.join("opencode");
         let Some(source) = std::env::split_paths(paths)
             .filter(|p| p.is_absolute())
             .filter_map(|p| p.join("opencode").canonicalize().ok())

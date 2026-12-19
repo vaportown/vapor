@@ -488,8 +488,8 @@
   "opencode.supervised": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Vapor #695 on 3faa13af, macOS arm64, OpenCode 2.6.4, 2026-12-19 UTC. Loopback tests covered PKCE, disconnects, rate, hold, and revision changes, direct provider charges, payment refusal, and interrupted receipts. Holding a cloned file descriptor through release reproduced a busy error. After the shared FileLock change in wallet.rs e1d4f1ea, recovery could proceed immediately. Closing the inherited descriptor left the next reservation protected. Eight processes competed for $1 before and after the generation was recorded. In both runs only one reserved, and an abrupt exit preserved the hold for a single recovery. At 60 and 120 columns, Enter refreshed a zero balance. A second checkout showed $9 with the $1 allowance unchanged. Qwen, DeepSeek, then Qwen cost $0.985. The fourth prompt stopped before dispatch. Two public catalog snapshots yielded six Auto revisions each. Three stayed within the first approval after prices and holds changed. Verified signed Browser 0.13.20 discovery, fallback options, and profile cleanup. Replayed conflicting rules, tool denial, interruption, and length stop. Qwen3 0.6B on Ollama 0.40.24 answered once with four read-only tools and external traffic blocked. Sign-in, checkout, and paid receipts used fixtures.",
-    "fingerprint": "e966f48a175c80f05ead2a5b85c85d4428732c544bc23481898d9753dde2d9fa"
+    "evidence": "macOS arm64, 2026-12-19, OpenCode 2.6.4. Routing source 42a677f1, desktop setup 9abb9572, broker 0825b831. Compared 479 public listings and the Artificial Analysis v5.1 open-weight top three with hosted families on AI Charts. Confirmed all three exact revisions in Light, peak UTC rates, tier refusal, and read-only handling for mixed or unknown choices. Session tests covered redacted status and fixed desktop actions. The loopback terminal replay at 60 and 120 columns checked setup, cancellation, a saved login, picker, four receipts, the fifth request blocked, and Ollama review. The protocol replay blocked two shell tools per provider. No live inference or checkout charge.",
+    "fingerprint": "f7df22da1ab193e8a371178b802723f5aa5e37dd3c4202b92cb168fc9a161411"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Vapor #695 at 08383a47 with budgets.json bb2a342e. CI 50447856918 measured the x86-64 GNU installation at 30,421,616 bytes, the Mac at 23,857,344 bytes, and the workspace at 29.043800 MiB after combining #693 and #695. The guide and executable limits agree at 29.25 MiB on GNU and 23 MiB on the Mac. Verified the archive check in test-release-archive.py e5a0c942 and runtime-sizes.py c09e095f. Hardlinked command fixtures and a distinct helper in standard and official modes passed at the exact runtime, installation, and Trail limits and failed one byte over each (32 cases). The four workspace ceilings passed exactly and failed one byte over in check-budgets.sh. Both release_limits cases, 13 budget sync tests, and three timing tests passed.",
-    "fingerprint": "9016f0224a93242140a7aa2156294b579850603a20f015fa0362182acba63ff1"
+    "evidence": "Vapor #719 at 43d7dee3 with budgets.json fa6e6f1a. CI run 50489703556 measured 25,322,944 runtime bytes and 33,035,264 installed bytes on x86-64 musl, 5,120 bytes over the installation limit. The repository size tool proposed 31.75 MiB for that installation. The release table, all target ceilings, and the 6.25 MiB Trail limit agree with the two release_limits tests. Verified both package paths in release-build.yml and test-release-archive.py 88ce3c85 call runtime-sizes.py 18136c88. For all four targets in standard and official modes, hardlinked commands and a distinct helper passed at the caps and failed for one extra runtime, installed, or Trail byte, 32 cases. The 13 size sync and three budget timing tests passed.",
+    "fingerprint": "3c5f3e59889072507641fd87fa3919162e9fd9b83d7b888d6e5dd14244fe61b7"
   },
   "release.shares": {
     "assessment": "supported",

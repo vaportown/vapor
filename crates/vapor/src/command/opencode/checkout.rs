@@ -21,7 +21,7 @@ const EXECUTABLE: &str = "Contents/MacOS/vapor-browser";
 // application's identifier. Verify the bundle before even running --help.
 const REQUIREMENT: &str = r#"-R=identifier "town.vapor.browser" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "8AAP53VTW3""#;
 
-fn command(path: &Path) -> Command {
+pub(super) fn command(path: &Path) -> Command {
     let mut command = Command::new(path);
     command
         .env_clear()
