@@ -892,7 +892,7 @@ fn picker_reuses_one_probe_but_saving_and_launching_recheck_all_sonnet_releases(
     let profile = Path::new(account.config_dir.as_deref().unwrap());
     env.script("claude", r#"#!/bin/sh
 case "$1" in
-auth) printf '{"loggedIn":true,"apiProvider":"firstParty","authMethod":"claude.ai","configDirectory":"%s","orgId":"test-org","email":"fixture@example.test"}\n' "$CLAUDE_CONFIG_DIR";;
+auth) printf '{"loggedIn":true,"apiProvider":"firstParty","authMethod":"claude.ai","configDirectory":"%s","orgId":"test-org","email":"fixture@example.test","subscriptionType":"max","planTier":"max_20x"}\n' "$CLAUDE_CONFIG_DIR";;
 *) read -r msg
    printf 'x' >> "$CLAUDE_CONFIG_DIR/checks"
    if test -f "$CLAUDE_CONFIG_DIR/withdrawn"; then
@@ -926,7 +926,21 @@ esac
         );
     }
     assert_eq!(fs::read(profile.join("checks")).unwrap(), b"x");
-    assert_eq!(discover(Discovery::Summary).len(), 2);
+    let subject = r#"["test-org","fixture@example.test"]"#;
+    let key = trail::account_key(ProviderKind::Claude, subject);
+    let preview = discover(Discovery::SummaryPreview);
+    assert!(!preview[0].matches_meter(&key, Some("max_20x")));
+    let confirmed = discover(Discovery::Summary);
+    assert_eq!(confirmed.len(), 2);
+    let route = &confirmed[0];
+    assert!(route.matches_meter(&key, Some("max_20x")));
+    assert!(!route.matches_meter(&key, Some("max_5x")));
+    assert!(!route.matches_meter("other", Some("max_20x")));
+    assert!(!route.matches_meter(&key, None));
+    let wire = serde_json::to_string(route).unwrap();
+    assert!(!wire.contains(&key) && !wire.contains("max_20x"));
+    let restored: ModelRoute = serde_json::from_str(&wire).unwrap();
+    assert!(!restored.matches_meter(&key, Some("max_20x")));
     fs::write(profile.join("withdrawn"), []).unwrap();
     assert!(discover(Discovery::Summary).is_empty());
     assert_eq!(fs::read(profile.join("checks")).unwrap(), b"xxx");

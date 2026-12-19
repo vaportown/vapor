@@ -131,6 +131,15 @@ pub fn codex_subject(reading: &crate::codex_rpc::CodexRateLimitsReading) -> Opti
     }
 }
 
+/// The plan attached to both the native reading and model discovery.
+pub fn claude_plan(status: &Value) -> Option<&str> {
+    let family = status.get("subscriptionType")?.as_str()?;
+    match (family, status.get("planTier").and_then(Value::as_str)) {
+        ("max", Some(tier @ ("max_5x" | "max_20x"))) => Some(tier),
+        _ => Some(family),
+    }
+}
+
 /// Returns the first-party organization/seat identity from the native CLI in this profile.
 pub fn claude_subject(v: &Value, profile: &Path) -> Option<String> {
     if v.get("loggedIn")?.as_bool() != Some(true)

@@ -217,9 +217,9 @@
   },
   "history.automatic": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On 0.7.75 with main 41d6dc6b and the pinned Trail 0.6.14 reader, the isolated automatic and digest replays passed. Prior conversations stayed excluded. A sign-in wait survived repeated settings. Completed turns produced chapters without per-turn grants. Duplicate, interrupted, and oversized turns did not trigger extra calls. Withdrawing consent kept the late cost and suppressed publication. The private restart replay also verified ownership and original reply withdrawal.",
-    "fingerprint": "561f58e72adaafaf964fce3c75eed3f6dba9f9367df9948ad03df9174618db4d"
+    "date": "2026-12-19",
+    "evidence": "Reviewed automatic_summaries.rs, mission_digest.rs, and the packaged Mission tests at 1579fd37 with a2befc9b merged. With pinned Trail and a scripted provider, scripts/test-mission-lifecycle.py --case automatic excluded earlier conversations and waited for sign-in. Changing the seat, organization, or plan before or after discovery reserved nothing. Restoring matching readings produced three turn summaries and chapter titles. Withdrawal stopped publication and retained measured usage. The digest and 33- and 2048-prompt cases passed. Native probe tests and 36 dated and undated cache comparisons preserved each active limit until a reset or an explicit native reading.",
+    "fingerprint": "9a29115a42ebeb6146865c9967ffeaaec9600f46e885d97519f58104ea8f5117"
   },
   "history.import": {
     "assessment": "supported",
@@ -451,9 +451,9 @@
   },
   "mission.spare": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor fae2294, missions.rs, capacity.rs, and scripts/test-mission-lifecycle.py --case spare with Trail 0.6.7. A calibrated fixture launched and settled once. Stale usage, a distant reset, insufficient reserve, and an unpriced model all deferred the pass. The CLI stored a reserve of 100 for 3600 seconds and removed the condition on request. Daemon tests require the current enrollment.",
-    "fingerprint": "563a904cdc63c846284efec31e0e920622263f4c5078d605d80204743bbea268"
+    "date": "2026-12-19",
+    "evidence": "Compared mission_capacity_binding and helper_capacity_binding in state.rs, missions/capacity.rs, and mission_hold_capacity at 1579fd37 with the merged a2befc9b state and quota readers. Spare Missions read the enrolled key and observation time and require a calibrated forecast. The packaged --case spare fixture ran with sufficient capacity and measured usage. Stale readings, distant resets, missing prices, and insufficient reserve deferred work. The workspace tests cover re-enrollment, competing leases on the same seat, and removing the spare condition before launch. A partial reading that carries over an earlier limit cannot authorize work or spend a reset credit. An older cached weekly reading could not clear a longer restriction at a session reset.",
+    "fingerprint": "4d1682c3669e20de5297d77eb85c69452d92ff797afb0743ca200b3802be388e"
   },
   "mission.start": {
     "assessment": "supported",
@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "budgets.json raises aarch64-apple-darwin executablesMiB 22.5 -> 22.75 and aarch64-unknown-linux-musl 25.5 -> 25.75 for #689 (CI run 50429227565 measured 23,606,128 and 26,803,120 installed bytes). docs/mission-delivery.md rows match jq over releaseTargets; scripts/runtime-sizes.py unchanged; cargo test -p vapor --test release_limits passes.",
-    "fingerprint": "aba8d53386604aaf804c011d4e28278710d0abf8cb128085d577fd2d47249d56"
+    "evidence": "CI 50438225987 at 5dc85e59 measured x86-64 GNU at 23,602,448 runtime bytes and 30,054,376 installed, and x86-64 musl at 24,925,248 and 32,653,696. The size sync selected 22.75 and 24 MiB for those runtime images. The combined limits from #689, both ARM64 rows, and the 6.25 MiB Trail limit stay intact. Matched the four table rows with jq and release_limits, traced both release-build.yml paths through test-release-archive.py to runtime-sizes.py, and verified each limit at the boundary and one byte over with hard-linked commands and a separate plugin host.",
+    "fingerprint": "3fc3fd8717bb7d6b7e9e08ef0b13f457b831562c68908b2bebeae07ef70c0f09"
   },
   "release.shares": {
     "assessment": "supported",
