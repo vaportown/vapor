@@ -1,6 +1,6 @@
 # Add a local agent to a Swift app
 
-Give an editor a `duration` tool and ask, “How long is the clip?” The app reads the duration and returns `9`. The agent can answer without opening the video. Run the two-turn example on macOS 14 or later with Xcode 16 or later selected.
+Give an editor a `duration` tool and ask, “How long is the clip?” The app reads the duration and returns `9`. The agent can answer without opening the video. Run the two-turn example on macOS 14 or later with Xcode 16 or later selected. If `xcode-select -p` points to Command Line Tools, run `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` in this shell to use Xcode and its Swift Testing framework.
 
 <!-- watch[agents.sdk] -->
 ```bash
@@ -17,7 +17,7 @@ The clip lasts 9 seconds.
 The [example](../swift/AgentExample/AgentExample.swift) uses a scripted model and a sample duration. You can try it without signing in, downloading a model, or opening a video. Run each `agent-example` command from this checkout. To [add the library to your app](#set-up-by-hand), you can skip the clone.
 
 <!-- watch[agents.sdk] -->
-Once you have the checkout, you can repeat the scripted examples offline. Run `printf 'prepare\n' | swift run agent-example verify demo` to test a simulated model. To preview a hosted request without sending it, run `swift run agent-example clip codex </dev/null`. Expect “Canceled.” after the preview.
+Once you have the checkout, you can repeat the scripted examples offline. Run `printf 'prepare\n' | swift run agent-example verify demo` to test a simulated model. To preview a hosted request without sending it, run `swift run agent-example clip codex </dev/null`. Expect “Canceled before sending this request.” after the preview.
 
 <!-- claim[agents.sdk] -->
 VaporAgents gives Swift apps one interface for on-device requests, Claude Code, Codex, and Antigravity. The app chooses a destination for each request. A missing model, failed sign-in, or usage limit ends the attempt. Hosted requests require approval for that provider and the normalized request, including any tool results.
@@ -150,7 +150,7 @@ The `v0.7.77` pin above predates this helper. Use a local checkout containing th
 If your app loads its own weights, for example from a GGUF file, ask for a short answer without offering tools. Pass the complete reply to `AgentClient.isUsableSampleReply(text)`. This runs the same text check as `verifyLocal()` without starting a service or requiring a Vapor installation.
 
 <!-- claim[agents.sdk] -->
-The check looks for visible content after known reasoning and turn markers. It rejects empty answers, common tool syntax, JSON objects and arrays, and replies over 128 KiB. A pass cannot establish accuracy or authorize an action. Keep the reply untrusted.
+The check looks for visible content after a reasoning prefix. For output wrapped in `<start_of_turn>` and `<end_of_turn>`, it accepts one complete model or assistant turn. A role name alone or an echoed user turn fails. It rejects empty answers, common tool syntax, JSON objects and arrays, and replies over 128 KiB. A pass cannot establish accuracy or authorize an action. Keep the reply untrusted.
 
 ## Give the model one app action
 

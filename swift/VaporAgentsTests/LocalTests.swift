@@ -195,6 +195,12 @@ private actor Model: LocalAgentBackend {
         "", " \r\n", "…", "\u{FFFD}", "Ready\0", "Ready<think>unfinished", "Ready<|channel>unfinished",
         "<think>private\nreasoning</think>", "<think>unfinished", "<|channel>thought\nwait<channel|>",
         "<bos>\n<eos>", "<|endoftext|>", "\u{200B}\u{2060}", "call:duration", "<tool_call>duration</tool_call>",
+        "<start_of_turn>model\n<end_of_turn>", "<start_of_turn>assistant\r\n \t<end_of_turn>",
+        "<start_of_turn>model\n<think>hidden</think><end_of_turn>",
+        "<start_of_turn>user\nSay ready.<end_of_turn><start_of_turn>model\n<end_of_turn>",
+        "<start_of_turn>user\nSay ready.<end_of_turn>", "<start_of_turn>model\nReady.", "Ready.<end_of_turn>",
+        "<start_of_turn>model\nYes<end_of_turn><start_of_turn>model\nNo<end_of_turn>",
+        "<start_of_turn>model\ncall:duration<end_of_turn>",
         "duration()", "duration ()", "Ready.\nduration (clip)", "tool_calls: duration", "[TOOL_CALLS] duration",
         #"["Ready"]"#, #"["Ready""#, #"{"text":"Ready""#, #""text":"Ready""#, "```json\nReady\n```",
         #"{"text":"","tool_calls":[{"name":"duration","arguments":{}}]}"#,
@@ -213,6 +219,8 @@ private actor Model: LocalAgentBackend {
         "The clip is ready (9 seconds).", "Der Clip ist bereit.", "¡El clip está listo!",
         "Le clip est prêt.", "Il filmato è pronto.", "O clipe está pronto.",
         "¡Listo!", "準備完了", "✅", "<bos><think>first</think>Prêt.<eos>", "<|channel>thought<channel|>Sim",
+        "<bos><start_of_turn>model\nReady.<end_of_turn><eos>",
+        "<start_of_turn>assistant\r\n<think>checking</think>¡Listo!<end_of_turn>",
     ]
     for raw in accepted {
         #expect(AgentClient.isUsableSampleReply(raw))
@@ -222,6 +230,8 @@ private actor Model: LocalAgentBackend {
     }
     let roundTrips: [(String, AgentError?)] = [
         ("<think>hidden</think>", .invalidResponse), ("duration ()", .invalidResponse), ("¡Listo!", nil),
+        ("<start_of_turn>model\n<end_of_turn>", .invalidResponse),
+        ("<start_of_turn>model\nPrêt.<end_of_turn>", nil),
     ]
     for (raw, issue) in roundTrips {
         let fixture = try Fixture(Model(raw))

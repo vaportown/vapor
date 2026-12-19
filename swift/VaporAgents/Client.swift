@@ -109,11 +109,24 @@ public struct AgentClient: Sendable {
     /// and rejects common tool syntax. A pass cannot verify facts or authorize actions.
     public static func isUsableSampleReply(_ raw: String) -> Bool {
         guard raw.utf8.count <= 131_072 else { return false }
-        // Only discard a complete reasoning prefix. Unmatched markers fail below.
-        let text = raw.replacingOccurrences(
-            of: #"(?i)</?(?:eos|bos|pad|start_of_turn|end_of_turn)>|<\|(?:endoftext|eot_id|end)\|>"#,
+        var message = raw.replacingOccurrences(
+            of: #"(?i)</?(?:eos|bos|pad)>|<\|(?:endoftext|eot_id|end)\|>"#,
             with: "", options: .regularExpression
-        ).replacingOccurrences(
+        )
+        // A role header or an echoed user turn must not count as an answer.
+        // Accept plain output or exactly one complete assistant turn.
+        let turn = #"(?i)</?(?:start_of_turn|end_of_turn)>"#
+        if message.range(of: turn, options: .regularExpression) != nil {
+            let header = #"(?i)\A\s*<start_of_turn>\h*(?:model|assistant)\h*\R"#
+            let footer = #"(?i)<end_of_turn>\s*\z"#
+            guard let start = message.range(of: header, options: .regularExpression),
+                  let end = message.range(of: footer, options: .regularExpression),
+                  start.upperBound <= end.lowerBound else { return false }
+            message = String(message[start.upperBound..<end.lowerBound])
+            guard message.range(of: turn, options: .regularExpression) == nil else { return false }
+        }
+        // Only discard a complete reasoning prefix. Unmatched markers fail below.
+        let text = message.replacingOccurrences(
             of: #"(?is)^\s*(?:<think>.*?</think>|<\|channel\|?>.*?(?:<channel\|>|<\|channel\|>))"#,
             with: "", options: .regularExpression
         )

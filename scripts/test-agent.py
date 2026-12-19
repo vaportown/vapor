@@ -172,7 +172,7 @@ def check_example(home):
         for mode in ("ask", "clip"):
             # Neither EOF nor a piped word may approve a hosted request.
             output = run(mode, provider, reply="" if mode == "ask" else "send\n")
-            assert label in output and "Canceled" in output
+            assert label in output and "Canceled before sending this request." in output
             preview, = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
             roles = ["system", "user"] if mode == "clip" else ["user"]
             assert [m["role"] for m in preview["messages"]] == roles
