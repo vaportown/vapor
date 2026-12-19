@@ -21,27 +21,40 @@ use vapor_providers::rex_recovery::{Replacement, View};
 pub struct RexPane {
     pub block: String,
     pub pid: u32,
-    pub title: String,
+    /// Omit on placement-only rows so Rex cannot overwrite a person's edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rank: Option<usize>,
 }
 
-/// Indices of the labels Rex confirmed it wrote for this request.
-pub type PaneUpdate<'a> = std::pin::Pin<Box<dyn Future<Output = Vec<usize>> + Send + 'a>>;
+/// Both lists finish a label request. Only writes qualify for recovery.
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct PaneLabels {
+    #[serde(default)]
+    pub written: Vec<usize>,
+    #[serde(default)]
+    pub matched: Vec<usize>,
+}
 
-fn confirmed_labels(bytes: &[u8], rows: usize) -> Option<Vec<usize>> {
-    let reply: Value = serde_json::from_slice(bytes).ok()?;
-    let written = reply["written"].as_array()?;
-    if reply["labels"].as_u64()? != written.len() as u64 || written.len() > rows {
+pub type PaneUpdate<'a> = std::pin::Pin<Box<dyn Future<Output = PaneLabels> + Send + 'a>>;
+
+fn confirmed_labels(bytes: &[u8], rows: usize) -> Option<PaneLabels> {
+    #[derive(serde::Deserialize)]
+    struct Receipt {
+        labels: usize,
+        #[serde(flatten)]
+        indices: PaneLabels,
+    }
+    let Receipt { labels, indices } = serde_json::from_slice(bytes).ok()?;
+    if labels != indices.written.len() || labels + indices.matched.len() > rows {
         return None;
     }
-    let mut indices = Vec::with_capacity(written.len());
-    for value in written {
-        let index = usize::try_from(value.as_u64()?).ok()?;
-        if index >= rows || indices.contains(&index) {
+    let mut seen = std::collections::HashSet::new();
+    for &index in indices.written.iter().chain(&indices.matched) {
+        if index >= rows || !seen.insert(index) {
             return None;
         }
-        indices.push(index);
     }
     Some(indices)
 }
@@ -239,7 +252,7 @@ pub trait RexClient: Send + Sync {
 
     /// Never use an unguarded rename when the server cannot verify a live wrapper.
     fn present_panes<'a>(&'a self, _panes: &'a [RexPane]) -> PaneUpdate<'a> {
-        Box::pin(async { Vec::new() })
+        Box::pin(async { PaneLabels::default() })
     }
 
     /// Sets the label Rex shows for a block.
@@ -886,7 +899,7 @@ impl RexClient for CliRexClient {
     fn present_panes<'a>(&'a self, panes: &'a [RexPane]) -> PaneUpdate<'a> {
         Box::pin(async move {
             let Ok(bin) = self.resolve_binary() else {
-                return Vec::new();
+                return PaneLabels::default();
             };
             let mut cmd = tokio::process::Command::new(bin);
             cmd.args([
@@ -905,7 +918,7 @@ impl RexClient for CliRexClient {
             // A partial result needs a new view on the next tick. Never replay
             // the swaps from this one, even if the server missed its reply.
             let Ok(bytes) = serde_json::to_vec(&serde_json::json!({ "panes": panes })) else {
-                return Vec::new();
+                return PaneLabels::default();
             };
             let Ok(Some(reply)) = tokio::time::timeout(
                 REX_QUERY_DEADLINE,
@@ -913,7 +926,7 @@ impl RexClient for CliRexClient {
             )
             .await
             else {
-                return Vec::new();
+                return PaneLabels::default();
             };
             confirmed_labels(&reply, panes.len()).unwrap_or_default()
         })
@@ -2219,10 +2232,23 @@ mod tests {
     fn only_complete_write_receipts_can_identify_labels_for_recovery() {
         assert_eq!(
             confirmed_labels(br#"{"labels":2,"written":[2,0]}"#, 3),
-            Some(vec![2, 0])
+            Some(PaneLabels {
+                written: vec![2, 0],
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            confirmed_labels(br#"{"labels":0,"matched":[1]}"#, 2),
+            Some(PaneLabels {
+                matched: vec![1],
+                ..Default::default()
+            })
         );
         for invalid in [
             "{}",
+            r#"{"labels":1,"written":[0],"matched":[0]}"#,
+            r#"{"labels":0,"matched":[2]}"#,
+            r#"{"labels":0,"matched":[1,1]}"#,
             r#"{"labels":2,"written":[0]}"#,
             r#"{"labels":2,"written":[0,0]}"#,
             r#"{"labels":1,"written":[2]}"#,
@@ -2792,17 +2818,20 @@ exit 1
             let client = CliRexClient::with_binary(bin);
             let panes = [RexPane {
                 block: "block:private".into(),
-                title: "Review café menus".into(),
+                title: Some("Review café menus".into()),
                 pid: 197,
                 rank: Some(0),
             }];
             let written = client.present_panes(&panes).await;
-            assert!(written.is_empty());
+            assert_eq!(written, PaneLabels::default());
             let args = std::fs::read_to_string(dir.join("args")).unwrap();
             assert!(args.starts_with("do\n-e\n"));
             assert!(args.contains("\n--args\n-\n"));
             assert!(args.contains("\n--autostart=false\n"));
-            assert!(!args.contains(&panes[0].title) && !args.contains(&panes[0].block));
+            assert!(
+                !args.contains(panes[0].title.as_deref().unwrap())
+                    && !args.contains(&panes[0].block)
+            );
             let body = std::fs::read(dir.join("stdin")).unwrap();
             assert_eq!(
                 serde_json::from_slice::<Value>(&body).unwrap(),
@@ -3391,7 +3420,7 @@ exit 1
             let pane = |id: &str, rank, title: &str| RexPane {
                 block: id.into(),
                 pid: client.block_root_pid(sid, id).unwrap().unwrap(),
-                title: title.into(),
+                title: Some(title.into()),
                 rank: Some(rank),
             };
             let mut panes = [pane(right, 0, "Café review"), pane(left, 1, "修复排序")];
@@ -3402,7 +3431,7 @@ exit 1
             let pid = panes[0].pid;
             panes[0].pid = 1;
             let written = rt.block_on(client.present_panes(&panes));
-            assert_eq!(written, [1]);
+            assert_eq!(written.written, [1]);
             let held = inspect();
             let window = &held["windows"][0];
             assert_eq!(
@@ -3414,11 +3443,12 @@ exit 1
                     .as_array()
                     .unwrap()
                     .iter()
-                    .all(|b| b["label"] != panes[0].title)
+                    .all(|b| b["label"] != panes[0].title.as_deref().unwrap())
             );
             panes[0].pid = pid;
             let written = rt.block_on(client.present_panes(&panes));
-            assert_eq!(written, [0]);
+            assert_eq!(written.written, [0]);
+            assert_eq!(written.matched, [1]);
             let after = inspect();
             let window = &after["windows"][0];
             assert_eq!(
@@ -3435,11 +3465,13 @@ exit 1
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|b| b["block_id"] == pane.block && b["label"] == pane.title)
+                        .any(|b| b["block_id"] == pane.block
+                            && b["label"] == pane.title.as_deref().unwrap())
                 );
             }
             let written = rt.block_on(client.present_panes(&panes));
-            assert!(written.is_empty());
+            assert!(written.written.is_empty());
+            assert_eq!(written.matched.len(), 2);
             assert_eq!(inspect()["revision"], after["revision"]);
         }));
         let _ = server.kill();

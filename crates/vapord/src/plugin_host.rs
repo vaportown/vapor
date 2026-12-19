@@ -60,6 +60,8 @@ pub enum RenderAction {
     WorkspacePages,
     Name {
         context: Value,
+        #[serde(default)]
+        established: bool,
     },
 }
 pub fn session_slots(
@@ -172,8 +174,15 @@ pub(crate) fn plugin_slot_values(
 pub fn plugin_name(
     db: &VaporStore,
     context: Value,
+    established: bool,
 ) -> Result<Option<vapor_proto::NameTaskOutput>, String> {
-    let (value, stderr) = invoke_reporting(db, RenderAction::Name { context })?;
+    let (value, stderr) = invoke_reporting(
+        db,
+        RenderAction::Name {
+            context,
+            established,
+        },
+    )?;
     for line in name_failures(&stderr) {
         warn_once(line);
     }

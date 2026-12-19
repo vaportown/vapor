@@ -1803,6 +1803,7 @@ impl DaemonState {
         &self,
         task: &TaskRecord,
         reason: &str,
+        established: bool,
     ) -> io::Result<NameTaskOutput> {
         let signals = NameSignals {
             terminal_title: self.terminal_title_of(&task.id),
@@ -1831,7 +1832,9 @@ impl DaemonState {
         } else {
             None
         };
-        let answer = self.name_from_helpers(&request, context).await?;
+        let answer = self
+            .name_from_helpers(&request, context, established)
+            .await?;
         if self.connections_on() {
             let data = self
                 .checked_name_data(serde_json::to_value(answer)?)
@@ -1853,6 +1856,7 @@ impl DaemonState {
         &self,
         request: &NameTaskPluginRequest<'_>,
         checked_context: Option<serde_json::Value>,
+        established: bool,
     ) -> io::Result<NameTaskOutput> {
         let task = request.task.as_ref();
         let signals = request.signals.as_ref();
@@ -1862,10 +1866,13 @@ impl DaemonState {
             .terminal_title
             .as_deref()
             .and_then(|title| vapor_core::clean_terminal_title(title, &signals.cwd));
-        // Idle events and empty terminal reports must not replace a more specific
-        // topic with the opening request.
+        // A failed or empty hook never opts a named session back into
+        // automatic naming. Decide this from the original task, before
+        // redaction can turn two different titles into the same text.
         let fallback = || {
-            if normalized {
+            if established {
+                None
+            } else if normalized {
                 builtin_session_name(signals)
             } else {
                 native.clone()
@@ -1927,7 +1934,8 @@ impl DaemonState {
             && let Some(context) = checked_context.or_else(|| serde_json::to_value(request).ok())
         {
             let result = crate::blocking::run(move || {
-                let mut answer = crate::plugin_host::plugin_name(&db, context)?.unwrap_or_default();
+                let mut answer =
+                    crate::plugin_host::plugin_name(&db, context, established)?.unwrap_or_default();
                 // The generator persists its own bytes before publishing metadata. For an
                 // existing plugin-supplied reference, accept only an available PNG.
                 if answer.use_local_icon
@@ -1953,6 +1961,7 @@ impl DaemonState {
             }
             if let Ok(mut answer) = result {
                 if answer.use_local_title
+                    && !established
                     && !signals.prompt.trim().is_empty()
                     && native.is_none()
                     && normalized
@@ -2052,8 +2061,9 @@ impl DaemonState {
             note.auto_generation = note.auto_generation.wrapping_add(1);
             note.auto_generation
         };
-        let established = !task.title.trim().is_empty()
-            && task.title != base_title(&task)
+        let established = !task.title.trim().is_empty() && task.title != base_title(&task);
+        if established
+            && task.facets.contains_key("session-art")
             && self
                 .inner
                 .plugins
@@ -2068,11 +2078,11 @@ impl DaemonState {
                 })
                 .await
                 .unwrap_or(false)
-            };
-        if established && task.facets.contains_key("session-art") {
+            }
+        {
             return;
         }
-        let mut answer = match self.propose_task_name(&task, reason).await {
+        let answer = match self.propose_task_name(&task, reason, established).await {
             Ok(answer) => answer,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let delay = retry.map_or(Duration::from_secs(1), |(_, delay)| delay);
@@ -2081,11 +2091,6 @@ impl DaemonState {
             }
             Err(_) => return,
         };
-        // Older rows may still need an avatar. Never take a new title
-        // as a side effect of repairing their art.
-        if established {
-            answer.title = None;
-        }
         let renamed = {
             let Ok(mut store) = self.inner.tasks.write() else {
                 return;

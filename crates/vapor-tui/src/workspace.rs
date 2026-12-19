@@ -779,6 +779,7 @@ enum SessionLine<'a> {
     Mission(MissionRow<'a>),
     MissionState(MissionRow<'a>),
     Title(&'a PresentedSessionRow),
+    ChapterMatch(&'a PresentedSessionRow, &'a str),
     Turn(&'a PresentedSessionRow, &'a str, bool),
     Question(&'a PresentedSessionRow, &'a str),
     Activity(&'a PresentedSessionRow),
@@ -823,6 +824,7 @@ impl<'a> SessionLine<'a> {
         match self {
             Self::Section(_) | Self::Mission(_) | Self::MissionState(_) => None,
             Self::Title(row)
+            | Self::ChapterMatch(row, _)
             | Self::Turn(row, ..)
             | Self::Question(row, _)
             | Self::Activity(row)
@@ -885,6 +887,11 @@ impl<'a> SessionLine<'a> {
                     }
                 }
                 line
+            }
+            Self::ChapterMatch(_, text) => {
+                let prefix = Span::styled("   Chapter · ", Style::new().fg(MUTED));
+                let body = preview(text, prefix.width());
+                Line::from(vec![prefix, Span::raw(body)])
             }
             Self::Turn(_, text, pending) => {
                 // Put the reason first in narrow lists. The detail keeps the
@@ -998,12 +1005,9 @@ fn session_context(line: &mut Line<'_>, width: u16, provider: &str, mission: boo
 
 // spec[impl session.title.automatic]
 fn session_title(state: &TuiState, task: &vapor_proto::TaskRecord, slot: &str) -> String {
-    state
-        .session_summary(task)
-        .and_then(|summary| summary.chapter.title.as_ref())
-        .filter(|title| title.as_str() != "Summary unavailable")
-        .map(|title| title.replace(char::is_control, " "))
-        .unwrap_or_else(|| projected(state, Some(task), slot, &task.title))
+    // A changing chapter is still searchable and available in the reader.
+    // Both headings stay with the session while its summary refreshes.
+    projected(state, Some(task), slot, &task.title)
 }
 
 // spec[impl session.activity.thinking-first]
@@ -1261,6 +1265,23 @@ impl<'a> SessionLayout<'a> {
                         push(SessionLine::Question(row, &request.message));
                     }
                     if let Some(summary) = state.session_summary(&row.task) {
+                        // Explain a private search hit without turning the
+                        // changing chapter into the session's name.
+                        if !state.sessions.query.is_empty()
+                            && let Some(title) = summary.chapter.title.as_deref()
+                            && title != "Summary unavailable"
+                            && title != row.task.title
+                        {
+                            let lower = title.to_lowercase();
+                            if state
+                                .sessions
+                                .query
+                                .split_whitespace()
+                                .any(|word| lower.contains(&word.to_lowercase()))
+                            {
+                                push(SessionLine::ChapterMatch(row, title));
+                            }
+                        }
                         if summary.source == "supplied_digests" && summary.reply_excerpt.is_none() {
                             push(SessionLine::Turn(row, &summary.latest_turn.summary, false));
                         }

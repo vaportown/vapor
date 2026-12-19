@@ -477,7 +477,8 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     def check_pane():
         rows = presentations()
         assert [row["rank"] for row in rows if "rank" in row] == [0], rows
-        assert all(row["title"] == title and row["pid"] == pid for row in rows), rows
+        assert [row["title"] for row in rows if "title" in row] == [title], rows
+        assert all(row["pid"] == pid for row in rows), rows
 
     title = None
 
@@ -697,6 +698,15 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     (home / "missing-title").unlink()
 
     if not grouped_prompts:
+        # The weekly meter has whole-second precision. Charges in the same
+        # second as a reading still count against the next helper call.
+        # Start the next scenario with a genuinely newer reading, even on
+        # machines that completed several synthetic turns in one second.
+        with closing(sqlite3.connect(home / "vapor.db", timeout=5)) as db:
+            last_charge, = db.execute(
+                "SELECT max(at) FROM mission_budget_entries "
+                "WHERE budget_id='turn.summarize' AND movement='charge'").fetchone()
+        eventually(lambda: int(time.time()) > last_charge, "Meter clock did not advance", 3)
         api("POST", "/v1/probe")
 
     # Stop the provider after dispatch and revoke. Usage is still measured,
@@ -824,7 +834,13 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     def after_oversize():
         value = api("GET", oversized)
         return (value.get("latest_turn") or {}).get("summary") == "The second sample passed."
-    eventually(after_oversize, "An oversized turn stranded the next completed turn", 45)
+    try:
+        eventually(after_oversize, "An oversized turn stranded the next completed turn", 45)
+    except AssertionError as error:
+        status = api("GET", path)
+        raise AssertionError(f"{error} (issue={status.get('last_issue')}, "
+                             f"calls={len(calls.read_text().splitlines())}, "
+                             f"reserved={status['reserved_microfuel']})") from error
     view = api("GET", oversized + "&expand=1")
     rows = view["chapters"][0]["turns"]
     assert view["source"] == "supplied_digests" and "xxxxx" not in json.dumps(view), view

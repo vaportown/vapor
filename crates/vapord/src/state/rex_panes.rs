@@ -6,7 +6,7 @@
 
 use super::{DaemonState, TaskState};
 use crate::http::PrivateJson;
-use crate::rex_client::RexPane;
+use crate::rex_client::{PaneLabels, RexPane};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -18,8 +18,13 @@ use vapor_providers::rex_recovery::PreviousLabel;
 pub(super) struct Presentation {
     pub(super) wake: Notify,
     order: Mutex<Arrangement>,
-    confirmed: Mutex<HashMap<Cell, PreviousLabel>>,
+    labels: Mutex<HashMap<Cell, Label>>,
     writer: tokio::sync::Mutex<()>,
+}
+
+struct Label {
+    digest: PreviousLabel,
+    written: bool,
 }
 
 /// An arrangement is a request, not an invariant. Remember which one we
@@ -115,20 +120,39 @@ impl DaemonState {
         let digest = PreviousLabel::of(label);
         (matches!(label, "shell" | "Vapor")
             || label == task.title
-            || self.inner.runtime.panes.confirmed.lock().ok()?.get(&cell) == Some(&digest))
+            || self
+                .inner
+                .runtime
+                .panes
+                .labels
+                .lock()
+                .ok()?
+                .get(&cell)
+                .is_some_and(|label| label.written && label.digest == digest))
         .then_some(digest)
     }
 
-    fn record_labels(&self, cells: &[&Cell], panes: &[RexPane], written: Vec<usize>) {
+    fn record_labels(&self, cells: &[&Cell], panes: &[RexPane], receipt: PaneLabels) {
         let Ok(tasks) = self.inner.tasks.read() else {
             return;
         };
-        let Ok(mut labels) = self.inner.runtime.panes.confirmed.lock() else {
+        let Ok(mut labels) = self.inner.runtime.panes.labels.lock() else {
             return;
         };
-        for row in written {
-            if let (Some(&cell), Some(pane)) = (cells.get(row), panes.get(row)) {
-                labels.insert(cell.clone(), PreviousLabel::of(&pane.title));
+        for (written, rows) in [(true, receipt.written), (false, receipt.matched)] {
+            for row in rows {
+                if let (Some(&cell), Some(title)) = (
+                    cells.get(row),
+                    panes.get(row).and_then(|p| p.title.as_deref()),
+                ) {
+                    labels.insert(
+                        cell.clone(),
+                        Label {
+                            digest: PreviousLabel::of(title),
+                            written,
+                        },
+                    );
+                }
             }
         }
         // Keep the receipt across the transition from working to lost, but
@@ -200,42 +224,44 @@ impl DaemonState {
             if arrange {
                 order.pending = false;
             }
-            // A successful write belongs to that exact wrapper. On a timer
-            // tick, leave the person's subsequent Rex edits alone. Continue
-            // checking the label so a new redaction can replace it.
-            let Ok(confirmed) = desktop.confirmed.lock() else {
+            // After a write or an exact match, send only the rank. Leave
+            // manual edits alone unless the checked session title changes
+            // (including a new redaction).
+            let Ok(labels) = desktop.labels.lock() else {
                 return;
             };
             checked
                 .into_iter()
-                .filter(|(cell, title)| {
-                    (arrange && order.ranks.contains_key(*cell))
-                        || confirmed.get(*cell) != Some(&PreviousLabel::of(title))
-                })
-                .map(|(cell, title)| {
+                .filter_map(|(cell, title)| {
+                    let unchanged = labels
+                        .get(cell)
+                        .is_some_and(|label| label.digest == PreviousLabel::of(&title));
                     let rank = if arrange {
                         order.ranks.get(cell).copied()
                     } else {
                         None
                     };
-                    (
+                    if unchanged && rank.is_none() {
+                        return None;
+                    }
+                    Some((
                         cell,
                         RexPane {
                             block: cell.block_id.clone(),
                             pid: cell.pid,
-                            title,
+                            title: (!unchanged).then_some(title),
                             rank,
                         },
-                    )
+                    ))
                 })
                 .unzip()
         };
-        let written = if panes.is_empty() {
-            Vec::new()
+        let receipt = if panes.is_empty() {
+            PaneLabels::default()
         } else {
             self.inner.rex_client.present_panes(&panes).await
         };
-        self.record_labels(&cells, &panes, written);
+        self.record_labels(&cells, &panes, receipt);
     }
 
     /// Coalesce bursts on one writer. A restart, a delayed wrapper registration,
@@ -314,6 +340,13 @@ mod tests {
                 }
             );
         }
+        // A missing icon may still need a helper, but must never reopen naming.
+        row.facets.remove("session-art");
+        let answer = state
+            .propose_task_name(&row, "terminal_title", true)
+            .await
+            .unwrap();
+        assert!(answer.title.is_none());
     }
 
     #[test]
@@ -324,21 +357,29 @@ mod tests {
         let pane = RexPane {
             block: cell.block_id.clone(),
             pid: cell.pid,
-            title: "Compare café menus".into(),
+            title: Some("Compare café menus".into()),
             rank: None,
         };
-        let label = &pane.title;
+        let label = pane.title.as_ref().unwrap();
         assert_ne!(label, &row.title);
         state.hold_tasks().upsert(row.clone());
         let record = |written| state.record_labels(&[&cell], std::slice::from_ref(&pane), written);
-        record(Vec::new());
+        record(PaneLabels::default());
         assert!(state.previous_label(&row, label).is_none());
-        record(vec![0]);
+        record(PaneLabels {
+            matched: vec![0],
+            ..Default::default()
+        });
+        assert!(state.previous_label(&row, label).is_none());
+        record(PaneLabels {
+            written: vec![0],
+            ..Default::default()
+        });
         row.state = TaskState::Failed;
         row.facets
             .insert(vapor_proto::LOST_FACET.into(), json!({"rex_recovery":true}));
         state.hold_tasks().upsert(row.clone());
-        state.record_labels(&[], &[], vec![]);
+        state.record_labels(&[], &[], PaneLabels::default());
         assert_eq!(
             state.previous_label(&row, label),
             Some(PreviousLabel::of(label))
@@ -357,7 +398,7 @@ mod tests {
         let mut closed = row.clone();
         closed.state = TaskState::Exited;
         state.hold_tasks().upsert(closed);
-        state.record_labels(&[], &[], vec![]);
+        state.record_labels(&[], &[], PaneLabels::default());
         assert!(state.previous_label(&row, label).is_none());
     }
 

@@ -121,11 +121,18 @@ impl RexClient for InspectLaunch {
             self.renames
                 .lock()
                 .unwrap()
-                .extend(panes.iter().map(|pane| match pane.rank {
-                    Some(rank) => format!("{} {} at {rank}", pane.block, pane.title),
-                    None => format!("{} {}", pane.block, pane.title),
+                .extend(panes.iter().map(|pane| {
+                    let title = pane.title.as_deref().unwrap_or("<placement>");
+                    match pane.rank {
+                        Some(rank) => format!("{} {title} at {rank}", pane.block),
+                        None => format!("{} {title}", pane.block),
+                    }
                 }));
-            (0..panes.len()).collect()
+            // The first pane already has its launch label.
+            let (matched, written) = (0..panes.len())
+                .filter(|&i| panes[i].title.is_some())
+                .partition(|&i| panes[i].block == "one");
+            crate::rex_client::PaneLabels { matched, written }
         })
     }
     fn focus_block(
@@ -335,11 +342,11 @@ async fn rex_receives_an_order_once_even_when_labels_refresh_and_the_grid_reopen
     };
     let (a, b) = (cell("one", 1234), cell("two", 1235));
     let app = crate::http::router_with_auth(state.clone(), Some("person".into()));
-    for (rows, ordered) in [
-        (vec![&a, &b], true),
-        (vec![&a, &b], false),
-        (vec![&b, &a], true),
-        (vec![&b], false),
+    for (rows, ordered, title) in [
+        (vec![&a, &b], true, "Scrolling"),
+        (vec![&a, &b], false, ""),
+        (vec![&b, &a], true, "<placement>"),
+        (vec![&b], false, ""),
     ] {
         let grid = json!({"host_id":state.host_id(),"rows":rows});
         let request = axum::http::Request::post(vapor_proto::rex_grid::PATH)
@@ -361,7 +368,7 @@ async fn rex_receives_an_order_once_even_when_labels_refresh_and_the_grid_reopen
             assert_eq!(recorded.len(), rows.len());
             for (rank, cell) in rows.iter().enumerate() {
                 assert!(
-                    recorded.contains(&format!("{} Scrolling at {rank}", cell.block_id)),
+                    recorded.contains(&format!("{} {title} at {rank}", cell.block_id)),
                     "{recorded:?}"
                 );
             }

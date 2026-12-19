@@ -209,7 +209,8 @@ elif args[:2] == ["do", "-e"] and "session.set_block_label" in args[2]:
             tmp = out.with_suffix(".tmp")
             tmp.write_text(json.dumps(history + [row]))
             tmp.replace(out)
-    print(json.dumps({"labels":len(panes), "written":list(range(len(panes)))}))
+    written = [i for i, row in enumerate(panes) if "title" in row]
+    print(json.dumps({"labels":len(written), "written":written}))
 elif args[:2]==["session","new"]:
     cwd=args[args.index("--cwd")+1]
     command=args[args.index("--")+1:]

@@ -456,7 +456,7 @@ fn withdrawing_one_original_preserves_other_headlines_and_rejects_a_late_batch()
             "task_id":id,"session_id":id,"source":"supplied_digests",
             "trail_session_id":"codex:22635b11502532f4bbc60355",
             "chapter":{"first_turn":1,"last_turn":1,"title":format!("Tablet {id}"),"summary":"Review both sizes."},
-            "latest_turn":{"turn":1,"exchange_id":"e_1234567890abcdef12345678","summary":"Checked layout."}
+            "latest_turn":{"turn":1,"exchange_id":"e_1234567890abcdef12345678","summary":format!("Checked {id}.")}
         })).unwrap());
     }
     let mut state = compact_sessions(tasks);
@@ -484,13 +484,13 @@ fn withdrawing_one_original_preserves_other_headlines_and_rejects_a_late_batch()
         "north"
     };
     assert!(
-        !frame.contains(&format!("Tablet {}", query.task_id))
-            && frame.contains(&format!("Tablet {other}"))
+        !frame.contains(&format!("Checked {}.", query.task_id))
+            && frame.contains(&format!("Checked {other}."))
             && !frame.contains("Original body"),
         "{frame}"
     );
     let current = state.summary_query("studio", &visible).unwrap();
     assert!(!current.same_scope(&read));
     state.clear_session_summaries();
-    assert!(!checkpoint(&state, 110, "generated-withdraw-host.svg").contains("Tablet"));
+    assert!(!checkpoint(&state, 110, "generated-withdraw-host.svg").contains("Checked "));
 }
