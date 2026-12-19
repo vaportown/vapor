@@ -963,15 +963,19 @@ fn page_limit(limit: usize) -> Result<SqlVal, String> {
 }
 
 const RUN_COLS: &str = "id,mission_id,reserve,started,launch_claimed,checkpoint,settled,actual,brief_generation,admission,retry_count,retry_at,price_basis";
+fn run_identity(row: &SqlRow) -> MissionRun {
+    MissionRun {
+        id: row.get_string(0),
+        mission_id: row.get_string(1),
+        reserved_microfuel: row.get_i64(2),
+        started_at_secs: row.get_u64(3),
+    }
+}
+
 fn run_value(row: &SqlRow) -> Result<StoredMissionRun, String> {
     let actual = row.0.get(7).and_then(SqlVal::as_i64);
     Ok(StoredMissionRun {
-        run: MissionRun {
-            id: row.get_string(0),
-            mission_id: row.get_string(1),
-            reserved_microfuel: row.get_i64(2),
-            started_at_secs: row.get_u64(3),
-        },
+        run: run_identity(row),
         admission: decode(&row.get_string(9))?,
         retry_count: row.get_u64(10) as u32,
         retry_at_secs: row.get_u64(11),
@@ -991,6 +995,74 @@ fn run_row(db: &SqliteConn, host: &str, id: &str) -> Result<Option<SqlRow>, Stri
         .pop())
 }
 impl VaporStore {
+    /// Limit the live meter to claimed passes. Historical estimates are
+    /// retried separately and cannot authorize a stop.
+    pub fn mission_live_passes(&self, host: &str) -> Result<Vec<(MissionRun, bool)>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
+            return Err("Mission meter targets another host".into());
+        }
+        let rows = guard.conn.query(
+            "SELECT id,mission_id,reserve,started,
+                    EXISTS(SELECT 1 FROM mission_fuel_stops WHERE run_id=mission_runs.id)
+             FROM mission_runs
+             WHERE host=?1 AND actual IS NULL AND settled=0 AND launch_claimed=1",
+            &[host.into()],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|row| (run_identity(row), row.get_i64(4) != 0))
+            .collect())
+    }
+
+    // spec[impl mission.fuel.stop]
+    /// Record the first crossing without settling the pass. A grant, refill
+    /// or prior settlement during pricing must be visible to this decision.
+    pub fn mission_request_fuel_stop(
+        &self,
+        host: &str,
+        id: &str,
+        charge: &MeasuredFuel,
+        now: u64,
+    ) -> Result<bool, String> {
+        validate_time(now)?;
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
+            return Err("Mission meter targets another host".into());
+        }
+        guard.conn.with_tx(|db| {
+            let mut rows = db.query(
+                "SELECT m.data, r.reserve,
+                        EXISTS(SELECT 1 FROM mission_fuel_stops WHERE run_id=r.id)
+                 FROM mission_runs r
+                 JOIN mission_records m ON r.mission_id=m.id AND r.host=m.host
+                 WHERE r.host=?1 AND r.id=?2 AND r.launch_claimed=1
+                   AND r.settled=0 AND r.actual IS NULL",
+                &[host.into(), id.into()],
+            )?;
+            let Some(row) = rows.pop() else {
+                return Ok(false);
+            };
+            let mut ledger: Ledger = decode(&row.get_string(0))?;
+            if ledger.mission.active_run_id.as_deref() != Some(id) {
+                return Ok(false);
+            }
+            if row.get_i64(2) != 0 {
+                return Ok(true);
+            }
+            ledger.accrue(now);
+            ledger.charge(row.get_i64(1), Some(charge.microfuel))?;
+            if ledger.mission.balance_microfuel >= 0 {
+                return Ok(false);
+            }
+            db.execute(
+                "INSERT INTO mission_fuel_stops(run_id, observed) VALUES(?1,?2)",
+                &[id.into(), charge.microfuel.into()],
+            )?;
+            Ok(true)
+        })
+    }
+
     pub fn mission_run(&self, host: &str, id: &str) -> Result<Option<StoredMissionRun>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         run_row(&guard.conn, host, id)?
@@ -1307,7 +1379,8 @@ impl VaporStore {
             Ok(s.mission)
         })
     }
-    /// Settle a finished pass. Unpriced work retains its reservation until one complete receipt arrives.
+    /// An incomplete pass retains the larger of its reservation or its observed
+    /// crossing. A complete receipt replaces that hold at the original exit time.
     pub fn mission_settle(
         &self,
         host: &str,
@@ -1362,13 +1435,19 @@ impl VaporStore {
             if !run.estimated_settlement {
                 if actual_microfuel.is_none(){ settlement::start(db,&s)?; }
                 settlement::record(db,&s.mission.id,s.accrued_at,&settlement::Entry::Finish(run.run.reserved_microfuel),Some(id))?;
-                s.charge(run.run.reserved_microfuel,actual_microfuel)?;
+                let hold = if actual_microfuel.is_none() {
+                    settlement::stop_hold(db, id, run.run.reserved_microfuel)?
+                } else { None };
+                s.charge(run.run.reserved_microfuel,actual_microfuel.or(hold))?;
             }
             db.execute("UPDATE mission_capacity_holds SET finished_at=coalesce(finished_at,?2) WHERE run_id=?1", &[id.into(),now.into()])?;
             db.execute(
                 "UPDATE mission_runs SET actual=?2,price_basis=?3,settled=1,retry_at=0,retry_count=0 WHERE id=?1",
                 &[id.into(), actual_microfuel.map_or(SqlVal::Null, Into::into), price_basis.into()],
             )?;
+            if actual_microfuel.is_some() {
+                db.execute("DELETE FROM mission_fuel_stops WHERE run_id=?1", &[id.into()])?;
+            }
             if run.estimated_settlement && !settlement::replay(db,&mut s,id)? {
                 // Only development snapshots from before financial journaling
                 // can have an estimate without its history. A missing historical

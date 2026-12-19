@@ -51,7 +51,10 @@ The generation identifies the model revision, tokenizer, inference library, inpu
 ## Import native prompts
 
 <!-- claim[trail.bundle] -->
-Vapor ships with Trail 0.6.14. Run `vapor trail --version` to check the bundled reader.
+Vapor ships with Trail 0.6.16. Run `vapor trail --version` to check the bundled reader.
+
+<!-- watch[trail.bundle] -->
+If you share an index, upgrade every reader before the first sync. [Trail 0.6.16](https://github.com/vaportown/vapor-trail/releases/tag/v0.6.16) reads older sources again and marks them with parser revision 6. Trail 0.6.15 and the reader bundled with Vapor 0.7.76 refuse to sync or rebuild those sources afterward. Usage totals can fall when a reply matches the mail filter.
 
 <!-- claim[history.import] -->
 Run the command on the host that owns the sessions. The importer verifies the reader's release checksum and checks that the local daemon accepts your request. It uses Python 3.9 or later with SQLite support for reading a write-ahead log (WAL) in read-only mode. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.

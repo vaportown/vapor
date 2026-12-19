@@ -95,6 +95,16 @@ pub(super) fn policy(db: &SqliteConn, ledger: &Ledger) -> Result<(), String> {
     )
 }
 
+pub(super) fn stop_hold(db: &SqliteConn, id: &str, reserved: i64) -> Result<Option<i64>, String> {
+    Ok(db
+        .query(
+            "SELECT observed FROM mission_fuel_stops WHERE run_id=?1",
+            &[id.into()],
+        )?
+        .pop()
+        .map(|row| row.get_i64(0).max(reserved)))
+}
+
 pub(super) fn replay(db: &SqliteConn, ledger: &mut Ledger, run: &str) -> Result<bool, String> {
     let id = ledger.mission.id.as_str();
     let Some(row) = db
@@ -110,8 +120,13 @@ pub(super) fn replay(db: &SqliteConn, ledger: &mut Ledger, run: &str) -> Result<
     let mut last = 0i64;
     let mut first_unknown = None;
     loop {
-        let page=db.query("SELECT e.seq,e.at_secs,e.event,r.actual FROM mission_fuel_entries e
-               LEFT JOIN mission_runs r ON r.id=e.run_id WHERE e.mission=?1 AND e.seq>?2 ORDER BY e.seq LIMIT 128",&[id.into(),last.into()])?;
+        let page = db.query(
+            "SELECT e.seq,e.at_secs,e.event,r.actual,s.observed FROM mission_fuel_entries e
+               LEFT JOIN mission_runs r ON r.id=e.run_id
+               LEFT JOIN mission_fuel_stops s ON s.run_id=e.run_id
+               WHERE e.mission=?1 AND e.seq>?2 ORDER BY e.seq LIMIT 128",
+            &[id.into(), last.into()],
+        )?;
         if page.is_empty() {
             break;
         }
@@ -130,7 +145,13 @@ pub(super) fn replay(db: &SqliteConn, ledger: &mut Ledger, run: &str) -> Result<
                     if actual.is_none() && first_unknown.is_none() {
                         first_unknown = Some((last, encode(&replay)?));
                     }
-                    replay.charge(reserved, actual)?;
+                    // A different pass can still be awaiting its final price.
+                    let hold = row
+                        .0
+                        .get(4)
+                        .and_then(SqlVal::as_i64)
+                        .map(|n| n.max(reserved));
+                    replay.charge(reserved, actual.or(hold))?;
                 }
             }
         }

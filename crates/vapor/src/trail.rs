@@ -163,12 +163,14 @@ fn trail_session_for(id: &str, record: Option<Option<String>>) -> Option<String>
     }
 }
 
-pub(crate) fn mission_segment_started(
-    run: &str,
-    token: vapor_proto::LeaseToken,
-) -> std::io::Result<()> {
-    let home = std::env::var_os("HOME").ok_or_else(|| std::io::Error::other("missing HOME"))?;
-    vapor_providers::mission_receipts::start_segment(std::path::Path::new(&home), run, token)
+pub(crate) fn mission_fuel_stop(run: &str) -> bool {
+    std::env::var_os("HOME").is_some_and(|home| {
+        vapor_providers::mission_receipts::fuel_stop_requested(
+            std::path::Path::new(&home),
+            run,
+            std::process::id(),
+        )
+    })
 }
 
 pub(crate) fn mission_checkpointed(run: &str) -> bool {

@@ -474,6 +474,7 @@ struct RuntimeNotes {
     sync_wake: tokio::sync::Notify,
     sync_activity: StdMutex<crate::sync::Activity>,
     mission_wake: tokio::sync::Notify,
+    mission_meter: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
     /// `search.db` beside `vapor.db`, opened on first use.
     search: std::sync::OnceLock<Arc<vapor_search::SearchHandle>>,
@@ -565,6 +566,7 @@ impl Default for RuntimeNotes {
             sync_wake: tokio::sync::Notify::new(),
             sync_activity: StdMutex::default(),
             mission_wake: tokio::sync::Notify::new(),
+            mission_meter: tokio::sync::Notify::new(),
             naming: StdMutex::default(),
             seen: StdMutex::default(),
             auto_rename_interval_ms: AtomicU64::new(AUTO_RENAME_INTERVAL.as_millis() as u64),
@@ -808,6 +810,10 @@ impl DaemonState {
 
     pub(crate) fn mission_wake(&self) -> &tokio::sync::Notify {
         &self.inner.runtime.mission_wake
+    }
+
+    pub(crate) fn mission_meter(&self) -> &tokio::sync::Notify {
+        &self.inner.runtime.mission_meter
     }
 
     pub(crate) fn sync_wake(&self) -> &tokio::sync::Notify {
@@ -3036,6 +3042,8 @@ impl DaemonState {
                     "Mission pass already has a launch claim".into(),
                 ));
             }
+            // Wake the meter at the durable claim, before waiting for Rex.
+            self.mission_meter().notify_one();
             self.inner
                 .tasks
                 .write()
