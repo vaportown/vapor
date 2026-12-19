@@ -489,7 +489,16 @@ async fn execute(plan: Plan) -> Result<i32, String> {
         }
         Plan::Ask(body, wait) => {
             let started = std::time::Instant::now();
-            let turn = Turn::take(&client, wait, vapor_events::attention::Purpose::Question).await;
+            // Wait for the turn at most a minute, or the whole --wait when shorter. If
+            // another program keeps it, the question opens anyway and the host delivers
+            // it quietly, without sound or focus.
+            let turn_wait = wait.map_or(TURN_WAIT_SECS, |w| w.min(TURN_WAIT_SECS));
+            let turn = Turn::take(
+                &client,
+                Some(turn_wait),
+                vapor_events::attention::Purpose::Question,
+            )
+            .await;
             let opened = send(&client, "/v2/notifications", &with_session(body)).await;
             let opened = match opened {
                 Ok(opened) => opened,
@@ -509,7 +518,12 @@ async fn execute(plan: Plan) -> Result<i32, String> {
                 return Ok(0);
             }
             let left = wait.map(|w| w.saturating_sub(started.elapsed().as_secs()));
-            let id = record["id"].as_str().ok_or("The daemon named no record.")?;
+            let Some(id) = record["id"].as_str() else {
+                if let Some(turn) = &turn {
+                    turn.release(&client).await;
+                }
+                return Err("The daemon named no record.".into());
+            };
             let settled = await_answer(&client, id, left, turn.as_ref()).await;
             if let Some(turn) = &turn {
                 turn.release(&client).await;
@@ -522,17 +536,25 @@ async fn execute(plan: Plan) -> Result<i32, String> {
     }
 }
 
-/// The person's attention, held while a question waits for its answer.
+/// How long `vapor ask` waits for the turn before it opens the question quietly.
+const TURN_WAIT_SECS: u64 = 60;
+
+/// The person's attention, held while a question waits for its answer, for at most
+/// the longest hold the daemon grants. After that the question stays in Needs You
+/// and the next program gets the turn.
 struct Turn {
     token: String,
     id: String,
+    granted: std::time::Instant,
 }
 
 impl Turn {
     /// Waits for the turn to interrupt before a question opens, unless the person is
     /// away (the daemon delivers the question to the phone), on a call, or sharing
     /// (it delivers quietly). `None` when no turn is held: those states, a daemon
-    /// without the line, or `--no-wait` finding someone else holding it.
+    /// without the line, or another program keeping the turn past `wait`. The
+    /// question then opens anyway, and the daemon delivers it quietly while another
+    /// program holds the turn.
     // spec[impl person.ask.takes-attention]
     async fn take(
         client: &VaporClient,
@@ -550,6 +572,11 @@ impl Turn {
             &Ask {
                 purpose: Some(purpose),
                 wait_secs: Some(0),
+                session: crate::client::session_token_from_env()
+                    .is_none()
+                    .then(|| std::env::var("VAPOR_SESSION_ID").ok())
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty()),
                 // The hold ends when this command exits, even if it is killed.
                 pid: Some(std::process::id()),
                 ..Ask::default()
@@ -587,6 +614,7 @@ impl Turn {
         let turn = Turn {
             token,
             id: answer.id.clone(),
+            granted: std::time::Instant::now(),
         };
         if answer.state == Standing::Held && !routed(answer.presence) {
             return Some(turn);
@@ -597,8 +625,13 @@ impl Turn {
         None
     }
 
-    /// Extends the hold while the question waits.
+    /// Extends the hold while the question waits, and gives the turn up once it has
+    /// lasted the longest hold.
     async fn renew(&self, client: &VaporClient) {
+        if self.granted.elapsed().as_secs() >= vapor_events::attention::MAX_HOLD_SECS {
+            self.release(client).await;
+            return;
+        }
         let ask = vapor_events::attention::Ask {
             id: Some(self.id.clone()),
             ..Default::default()

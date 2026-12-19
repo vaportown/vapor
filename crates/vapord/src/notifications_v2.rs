@@ -486,7 +486,12 @@ pub(crate) fn deliver(
         return Ok(json!({ "deliver": surfaces, "written": 0 }));
     };
     let round = u32::try_from(event.data["round"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
-    let routes = route_by_presence(&surfaces, state.presence().follow().borrow().state);
+    let busy = state
+        .attention()
+        .lock()
+        .holder_session()
+        .is_some_and(|holder| holder != asker_session(event.subject.id(), db));
+    let routes = route_by_presence(&surfaces, state.presence().follow().borrow().state, busy);
     let written = db.deliver_notification(
         &state.host_id().0,
         &firing.id,
@@ -510,16 +515,32 @@ pub(crate) fn deliver(
 // spec[impl person.ask.quiet]
 // spec[impl person.ask.away-bit]
 // spec[impl person.ask.away-bit-by-surface]
+/// The session that opened a record, from its key (`session/<id>/...`), or `None`
+/// for the person's own programs.
+fn asker_session(id: &str, db: &VaporStore) -> Option<String> {
+    let key = db.notification(id).ok().flatten()?.key;
+    key.strip_prefix("session/")?
+        .split('/')
+        .next()
+        .map(str::to_owned)
+}
+
+/// Where a delivery goes. `present` follows the person: away sends it to the phone,
+/// and a call, a share, or another program holding the person's attention (`busy`)
+/// keeps it on the host without sound or focus. Only the surface and the word
+/// `quiet` are recorded, never the presence state.
 pub(crate) fn route_by_presence(
     surfaces: &[&'static str],
     presence: vapor_events::presence::State,
+    busy: bool,
 ) -> Vec<(&'static str, Option<&'static str>)> {
     use vapor_events::presence::State as P;
     let mut routes: Vec<(&'static str, Option<&'static str>)> = Vec::new();
     for &surface in surfaces {
         let route = match (surface, presence) {
-            ("present", P::Away) => ("ios", Some("away")),
+            ("present", P::Away) => ("ios", None),
             ("present", P::OnCall | P::Sharing) => ("present", Some("quiet")),
+            ("present", _) if busy => ("present", Some("quiet")),
             (surface, _) => (surface, None),
         };
         if !routes.iter().any(|(s, _)| *s == route.0) {
@@ -666,11 +687,27 @@ fn found(db: &VaporStore, id: &str) -> Result<NotificationRow, Refused> {
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such notification"))
 }
 
-async fn show(State(state): State<DaemonState>, Path(id): Path<String>) -> Response {
+async fn show(
+    State(state): State<DaemonState>,
+    rule: Option<Extension<HostRule>>,
+    Path(id): Path<String>,
+) -> Response {
+    let local = rule.is_some_and(|Extension(rule)| on_this_host(rule).is_ok());
     on_pool(state, move |_, db| {
         let row = found(db, &id)?;
         let mut shown = row.to_json();
-        shown["deliveries"] = json!(db.notification_deliveries(&id).map_err(unavailable)?);
+        let mut deliveries = db.notification_deliveries(&id).map_err(unavailable)?;
+        // A quiet delivery says the person is on a call, sharing, or busy with another
+        // program. That stays on this host.
+        // spec[impl person.ask.away-bit]
+        if !local {
+            for delivery in &mut deliveries {
+                if delivery["reason"] == "quiet" {
+                    delivery["reason"] = Value::Null;
+                }
+            }
+        }
+        shown["deliveries"] = json!(deliveries);
         Ok(shown)
     })
     .await
@@ -1531,22 +1568,32 @@ mod tests {
     // spec[verify person.ask.away-to-phone]
     // spec[verify person.ask.quiet]
     // spec[verify person.ask.away-bit-by-surface]
+    // spec[verify person.ask.away-bit]
     #[tokio::test]
     async fn present_deliveries_follow_presence() {
         use vapor_events::presence::{Reading, State as P};
         assert_eq!(
-            route_by_presence(&["present", "ios"], P::Away),
-            [("ios", Some("away"))],
-            "one phone delivery"
+            route_by_presence(&["present", "ios"], P::Away, false),
+            [("ios", None)],
+            "one phone delivery, and the surface alone says away"
         );
-        assert_eq!(route_by_presence(&["mac"], P::Away), [("mac", None)]);
+        assert_eq!(route_by_presence(&["mac"], P::Away, false), [("mac", None)]);
+        assert_eq!(
+            route_by_presence(&["present"], P::Available, true),
+            [("present", Some("quiet"))],
+            "another program holds the turn"
+        );
+        assert_eq!(
+            route_by_presence(&["present"], P::Away, true),
+            [("ios", None)]
+        );
         let (state, _) = adopted("s1").await;
         seed_built_in_triggers(&state).unwrap();
         // The first run starts the evaluator after the events already written.
         state.run_triggers().await.unwrap();
         let db = state.vapor_store().unwrap();
         for (presence, key, surface, reason) in [
-            (P::Away, "ask/away", "ios", Some("away")),
+            (P::Away, "ask/away", "ios", None),
             (P::OnCall, "ask/call", "present", Some("quiet")),
             (P::Sharing, "ask/share", "present", Some("quiet")),
             (P::Available, "ask/here", "present", None),
@@ -1566,6 +1613,56 @@ mod tests {
             assert_eq!(shown[0]["state"], "pending", "{presence}");
             assert_eq!(shown[0]["reason"].as_str(), reason, "{presence}");
         }
+
+        // While another program holds the person's attention, a question from someone
+        // else opens quietly; the holder's own question does not.
+        state.presence().publish(Reading {
+            state: P::Available,
+            since: now(),
+            sampled_at: now(),
+            unread: vec![],
+        });
+        let holder = crate::attention::Holder {
+            pid: None,
+            session: Some("task-x".into()),
+        };
+        state
+            .attention()
+            .lock()
+            .ask(
+                &vapor_events::attention::Ask {
+                    purpose: Some(vapor_events::attention::Purpose::Window),
+                    ..Default::default()
+                },
+                holder,
+                || "att_busy".into(),
+                0,
+            )
+            .unwrap();
+        state.attention().lock().step(0, P::Available, &|_| true);
+        let other = declared(&db, &state, "ask/other", Urgency::Active);
+        let own = declared(&db, &state, "session/task-x/ask/own", Urgency::Active);
+        state.run_triggers().await.unwrap();
+        let reason = |id: &str| db.notification_deliveries(id).unwrap()[0]["reason"].clone();
+        assert_eq!(reason(&other), "quiet");
+        assert_eq!(reason(&own), Value::Null);
+
+        // The word stays on this host.
+        let read = |rule: Option<HostRule>| {
+            let state = state.clone();
+            let other = other.clone();
+            async move {
+                let response = show(State(state), rule.map(Extension), Path(other)).await;
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()["deliveries"][0]["reason"].clone()
+            }
+        };
+        assert_eq!(read(Some(HostRule::Socket)).await, "quiet");
+        assert_eq!(read(Some(HostRule::Loopback(7845))).await, "quiet");
+        assert_eq!(read(Some(HostRule::Remote)).await, Value::Null);
+        assert_eq!(read(None).await, Value::Null);
     }
 
     mod parsers {

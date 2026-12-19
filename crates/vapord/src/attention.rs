@@ -89,6 +89,15 @@ pub(crate) enum Refusal {
     Bad(String),
     Unknown,
     Full,
+    /// A session asked about, or released, another session's request.
+    NotYours,
+}
+
+impl Holder {
+    /// A session may touch only its own requests; the person may touch any.
+    fn may_touch(&self, request: &Request) -> bool {
+        self.session.is_none() || self.session == request.holder.session
+    }
 }
 
 impl Line {
@@ -117,6 +126,9 @@ impl Line {
         }
         let asked_until = now + wait * 1000 + ABANDONED_AFTER_MS;
         if let Some(id) = &ask.id {
+            if !self.request(id).is_none_or(|r| holder.may_touch(r)) {
+                return Err(Refusal::NotYours);
+            }
             if let Some(request) = self.waiting.iter_mut().find(|r| &r.id == id) {
                 request.asked_until = request.asked_until.max(asked_until);
                 return Ok(id.clone());
@@ -156,6 +168,32 @@ impl Line {
     }
 
     /// Ends a request, waiting or held. Returns whether it was open.
+    /// A request waiting, held, or recently ended.
+    fn request(&self, id: &str) -> Option<&Request> {
+        self.waiting
+            .iter()
+            .find(|r| r.id == id)
+            .or(self
+                .held
+                .as_ref()
+                .map(|h| &h.request)
+                .filter(|r| r.id == id))
+            .or(self.ended.iter().map(|(r, _)| r).find(|r| r.id == id))
+    }
+
+    /// The session behind the hold, if anyone holds the turn: `Some(None)` for the
+    /// person's own programs.
+    pub(crate) fn holder_session(&self) -> Option<Option<String>> {
+        self.held.as_ref().map(|h| h.request.holder.session.clone())
+    }
+
+    pub(crate) fn release_by(&mut self, id: &str, caller: &Holder) -> Result<bool, Refusal> {
+        if !self.request(id).is_none_or(|r| caller.may_touch(r)) {
+            return Err(Refusal::NotYours);
+        }
+        self.release(id)
+    }
+
     pub(crate) fn release(&mut self, id: &str) -> Result<bool, Refusal> {
         if self.held.as_ref().is_some_and(|h| h.request.id == id) {
             let held = self.held.take().expect("checked");
@@ -384,7 +422,7 @@ impl Default for AttentionNotes {
 }
 
 impl AttentionNotes {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Line> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Line> {
         self.line.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -419,7 +457,9 @@ fn alive(state: &DaemonState, holder: &Holder) -> bool {
                 .task_id_for_session(session)
                 .and_then(|id| state.get_task(&id))
         });
-        return task.is_some_and(|t| {
+        // A session the daemon cannot find is unknown, not exited: the pid and the
+        // hold's expiry still end it.
+        return task.is_none_or(|t| {
             !matches!(
                 t.state,
                 vapor_proto::TaskState::Exited | vapor_proto::TaskState::Failed
@@ -494,6 +534,10 @@ fn refusal(refusal: Refusal) -> Response {
             StatusCode::TOO_MANY_REQUESTS,
             "too many programs are waiting for the person's attention",
         ),
+        Refusal::NotYours => refused(
+            StatusCode::FORBIDDEN,
+            "this attention request belongs to another session",
+        ),
     }
 }
 
@@ -504,11 +548,16 @@ fn attention_id() -> String {
 }
 
 /// Who asks. None for a wrapper token, which reports its session's lifecycle and never asks.
-fn holder_of(state: &DaemonState, writer: Option<&Writer>, pid: Option<u32>) -> Option<Holder> {
+fn holder_of(
+    state: &DaemonState,
+    writer: Option<&Writer>,
+    pid: Option<u32>,
+    named: Option<&str>,
+) -> Option<Holder> {
     let session = match writer {
         Some(Writer::Session { session }) => Some(session.clone()),
         Some(Writer::Wrapper { .. }) => return None,
-        _ => None,
+        _ => named.map(str::to_owned),
     };
     let session = session.map(|named| {
         if state.get_task(&named).is_some() {
@@ -534,7 +583,12 @@ async fn take(
             );
         }
     };
-    let holder = match holder_of(&state, writer.as_ref().map(|e| &e.0), ask.pid) {
+    let holder = match holder_of(
+        &state,
+        writer.as_ref().map(|e| &e.0),
+        ask.pid,
+        ask.session.as_deref(),
+    ) {
         Some(holder) => holder,
         None => {
             return refused(
@@ -569,9 +623,19 @@ async fn take(
     }
 }
 
-async fn release(AxumState(state): AxumState<DaemonState>, Path(id): Path<String>) -> Response {
+async fn release(
+    AxumState(state): AxumState<DaemonState>,
+    writer: Option<Extension<Writer>>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(caller) = holder_of(&state, writer.as_ref().map(|e| &e.0), None, None) else {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "a wrapper token reports its session's lifecycle; it does not release attention",
+        );
+    };
     let notes = state.attention();
-    let released = notes.lock().release(&id);
+    let released = notes.lock().release_by(&id, &caller);
     match released {
         Ok(changed) => {
             if changed {

@@ -121,6 +121,10 @@ pub struct Ask {
     /// The process that holds the attention; the hold ends when it exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// With the person's token, the session this request is for, as a notification
+    /// names it. A session token always speaks for its own session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// The daemon's answer about one request.

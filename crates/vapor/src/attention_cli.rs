@@ -23,8 +23,11 @@ the person is away the line waits. During a call or a screen share the turn come
 as behind, while they watch video as no_focus, and while they type after a short
 pause, or as no_focus after 8 seconds. --urgent goes ahead of the line and --now
 ignores presence; both take focus. The turn lasts --hold seconds (default 120, at
-most 600), until you release it, or until your session or --pid exits. `take`
-exits 0 with the turn, and 2 when --timeout passes first (default 600 seconds).
+most 600), until you release it, or until your session or --pid exits. Outside a
+session, pass --pid for the program that shows the window, or the turn lasts until
+--hold ends. A session can renew or release only its own requests. `take` exits 0
+with the turn, 2 when --timeout passes first (default 600 seconds, and the request
+is withdrawn), and 4 when the request ended without the turn.
 
 Presence and the line stay on this host.";
 
@@ -131,14 +134,18 @@ fn is_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Whether the daemon has no attention routes: an older daemon, or one reached
-/// through the relay.
+/// Whether the daemon has no attention routes: an older daemon (404 for an unknown
+/// route), or one reached through the relay or another host (a refusal with no
+/// message of the attention routes' own).
 fn missing(status: u16, body: &[u8]) -> bool {
-    (status == 404 || status == 403)
-        && serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
-            .and_then(|v| v["error"].as_str().map(str::to_owned))
-            .is_none_or(|e| e != "no such attention request")
+    let error = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_owned));
+    match status {
+        404 => error.is_none_or(|e| e != "no such attention request"),
+        403 => error.is_none_or(|e| !e.contains("attention") && !e.contains("another session")),
+        _ => false,
+    }
 }
 
 fn refusal(status: u16, body: &[u8]) -> String {
@@ -450,6 +457,14 @@ mod tests {
         assert!(missing(403, b""));
         assert!(!missing(404, br#"{"error":"no such attention request"}"#));
         assert!(!missing(400, br#"{"error":"bad"}"#));
+        assert!(!missing(
+            403,
+            br#"{"error":"this attention request belongs to another session"}"#
+        ));
+        assert!(!missing(
+            403,
+            br#"{"error":"a wrapper token reports its session's lifecycle; it does not ask for attention"}"#
+        ));
     }
 
     #[test]

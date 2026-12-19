@@ -414,9 +414,104 @@ async fn the_routes_take_wait_and_release() {
 async fn attention_never_reaches_the_relay() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);
     let relay = crate::http::relay_router(state);
-    for (method, path) in [("GET", "/v2/attention"), ("POST", "/v2/attention")] {
+    for (method, path) in [
+        ("GET", "/v2/attention"),
+        ("POST", "/v2/attention"),
+        ("POST", "/v2/attention/att_0123456789abcdef/release"),
+    ] {
         let body = (method == "POST").then(|| serde_json::json!({"purpose":"window"}));
         let (status, _) = crate::relay::execute_rpc(&relay, method, path, body).await;
-        assert_ne!(status, 200, "{method} {path}");
+        assert!(matches!(status, 403 | 404), "{method} {path}: {status}");
     }
+}
+
+#[test]
+fn a_session_touches_only_its_own_requests() {
+    let ids = Ids(Cell::new(0));
+    let mut line = Line::default();
+    let mine = Holder {
+        pid: None,
+        session: Some("task-a".into()),
+    };
+    let theirs = Holder {
+        pid: None,
+        session: Some("task-b".into()),
+    };
+    let id = line
+        .ask(&ask(Purpose::Window), mine.clone(), || ids.next(), 0)
+        .unwrap();
+    let renew = Ask {
+        id: Some(id.clone()),
+        ..Ask::default()
+    };
+    assert_eq!(
+        line.ask(&renew, theirs.clone(), || ids.next(), 1),
+        Err(Refusal::NotYours)
+    );
+    assert_eq!(line.release_by(&id, &theirs), Err(Refusal::NotYours));
+    assert_eq!(
+        line.ask(&renew, mine.clone(), || ids.next(), 1),
+        Ok(id.clone())
+    );
+    // The person may release any request.
+    assert_eq!(line.release_by(&id, &Holder::default()), Ok(true));
+    assert_eq!(standing(&line, &id).2, Some(Ending::Released));
+}
+
+#[tokio::test]
+async fn a_wrapper_token_neither_asks_nor_releases() {
+    use crate::tokens::Writer;
+    use axum::Extension;
+    use axum::extract::{Path, State as AxumState};
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let wrapper = || {
+        Some(Extension(Writer::Wrapper {
+            session: "s1".into(),
+        }))
+    };
+    let response = super::take(
+        AxumState(state.clone()),
+        wrapper(),
+        axum::body::Bytes::from_static(br#"{"purpose":"window"}"#),
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 403);
+    let id = state
+        .attention()
+        .lock()
+        .ask(
+            &ask(Purpose::Window),
+            Holder::default(),
+            || "att_1".into(),
+            0,
+        )
+        .unwrap();
+    let response = super::release(AxumState(state.clone()), wrapper(), Path(id.clone())).await;
+    assert_eq!(response.status().as_u16(), 403);
+    let response = super::release(
+        AxumState(state.clone()),
+        Some(Extension(Writer::Session {
+            session: "someone-else".into(),
+        })),
+        Path(id.clone()),
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 403, "another session's request");
+    let response = super::release(AxumState(state), None, Path(id)).await;
+    assert_eq!(response.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn an_unknown_session_holds_until_its_pid_or_expiry() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let stranger = Holder {
+        pid: None,
+        session: Some("no-such-session".into()),
+    };
+    assert!(super::alive(&state, &stranger));
+    let gone = Holder {
+        pid: Some(u32::MAX),
+        session: Some("no-such-session".into()),
+    };
+    assert!(!super::alive(&state, &gone));
 }
