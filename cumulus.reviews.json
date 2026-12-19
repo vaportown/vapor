@@ -217,9 +217,9 @@
   },
   "history.automatic": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On 0.7.75 with main 41d6dc6b and the pinned Trail 0.6.14 reader, the isolated automatic and digest replays passed. Prior conversations stayed excluded. A sign-in wait survived repeated settings. Completed turns produced chapters without per-turn grants. Duplicate, interrupted, and oversized turns did not trigger extra calls. Withdrawing consent kept the late cost and suppressed publication. The private restart replay also verified ownership and original reply withdrawal.",
-    "fingerprint": "561f58e72adaafaf964fce3c75eed3f6dba9f9367df9948ad03df9174618db4d"
+    "date": "2026-12-19",
+    "evidence": "Reviewed automatic_summaries.rs, mission_digest.rs, and the packaged Mission tests at 1579fd37 with a2befc9b merged. With pinned Trail and a scripted provider, scripts/test-mission-lifecycle.py --case automatic excluded earlier conversations and waited for sign-in. Changing the seat, organization, or plan before or after discovery reserved nothing. Restoring matching readings produced three turn summaries and chapter titles. Withdrawal stopped publication and retained measured usage. The digest and 33- and 2048-prompt cases passed. Native probe tests and 36 dated and undated cache comparisons preserved each active limit until a reset or an explicit native reading.",
+    "fingerprint": "9a29115a42ebeb6146865c9967ffeaaec9600f46e885d97519f58104ea8f5117"
   },
   "history.import": {
     "assessment": "supported",
@@ -337,9 +337,9 @@
   },
   "mission.answers": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "With missions.rs 645add3e the question, checkpoint, and context requests keep the same pass and capability checks. The lifecycle replay delivered the Forum answer after a pause. The Forum event and cursor tests covered competing answers, a missed event, and restart without a duplicate wake. The private mailbox replay kept a paused reply through restart for one successor.",
-    "fingerprint": "6666797622c53971bfe2bfc7552d8e3013042bd1e2cbd6c43e5be06f3ac6d8f8"
+    "date": "2026-12-19",
+    "evidence": "schema_inputs.rs b26726f1 keeps forum_answers.sql 3e3f65dd before missions.sql. The migration and upload upgrade tests compare the SQL bytes. missions.rs 2bd4d59d records the matching answer once. The workspace question and cursor tests passed. The lifecycle replay refused a different project, stayed paused on answer, and delivered the answer in one pass after resume.",
+    "fingerprint": "ad634c0769ab8599c168f40f3f6b6a642ce0e22cef9ec0e6e7e58d8634c42453"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -410,7 +410,7 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence-phase2 with spec 05449b0: vapor ask --no-wait and the record JSON unchanged; a question opened while another program holds a window or approval turn is delivered quietly (busy_for test, person.ask.quiet-when-held). turn_tests: away, call, or a held line give the request back and open without a turn (person.ask.open-without-attention). hra2: 3 passed.",
+    "evidence": "feat/presence-phase2 after merging main 55ae87f9: vapor ask --no-wait opens the question and prints the record JSON; any turn released at once; quiet while another program holds a window or approval turn (busy_for test). Live on hra2 ask --no-wait returned the open record, exit 0. Selector end is the record-id guard.",
     "fingerprint": "0f8e072cc00f1f2051d66d2453ab01e249576c27e6d2162c26a43dc97426d832"
   },
   "mission.refresh": {
@@ -451,9 +451,9 @@
   },
   "mission.spare": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor fae2294, missions.rs, capacity.rs, and scripts/test-mission-lifecycle.py --case spare with Trail 0.6.7. A calibrated fixture launched and settled once. Stale usage, a distant reset, insufficient reserve, and an unpriced model all deferred the pass. The CLI stored a reserve of 100 for 3600 seconds and removed the condition on request. Daemon tests require the current enrollment.",
-    "fingerprint": "563a904cdc63c846284efec31e0e920622263f4c5078d605d80204743bbea268"
+    "date": "2026-12-19",
+    "evidence": "Compared mission_capacity_binding and helper_capacity_binding in state.rs, missions/capacity.rs, and mission_hold_capacity at 1579fd37 with the merged a2befc9b state and quota readers. Spare Missions read the enrolled key and observation time and require a calibrated forecast. The packaged --case spare fixture ran with sufficient capacity and measured usage. Stale readings, distant resets, missing prices, and insufficient reserve deferred work. The workspace tests cover re-enrollment, competing leases on the same seat, and removing the spare condition before launch. A partial reading that carries over an earlier limit cannot authorize work or spend a reset credit. An older cached weekly reading could not clear a longer restriction at a session reset.",
+    "fingerprint": "4d1682c3669e20de5297d77eb85c69452d92ff797afb0743ca200b3802be388e"
   },
   "mission.start": {
     "assessment": "supported",
@@ -482,7 +482,7 @@
   "notification.permission": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence-phase2 with spec 05449b0: Turn::take split into take_with for tests; permission flow unchanged (approval turn bounded at half the time, one request, renew stops at 600 s per person.ask.hold-limit, release after). turn_tests drive Turn against a scripted loopback daemon on hra2: 3 passed.",
+    "evidence": "feat/presence-phase2 after merging main 55ae87f9: vapor ask --permission takes an approval turn for at most half its time with the deadline fixed first, opens one request, renews while waiting until 600 s (person.ask.hold-limit), releases after; quiet delivery while another program holds the turn. Guide line 78 and notifications.md 177 match. scripts/test-session-approval.py passed on a private host on hra2; turn_tests 3 passed.",
     "fingerprint": "18d9d5a8711fcecde637a45c647fb01f6b50df8e57af4178c7d5ebdd881c652c"
   },
   "opencode.supervised": {
@@ -542,7 +542,7 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence-phase2: CI run 50439437070 measured x86_64-unknown-linux-gnu 23,693,400 runtime bytes (job 155632185681) and x86_64-unknown-linux-musl 25,003,072 (job 155632185702), about 100 KB over 22.5 and 23.75 MiB; aarch64 musl and Apple passed. Image limits raised one step to 22.75 and 24.0 MiB (sync-budgets-from-run ceil_mib gives the same); docs table reads 22.75 and 24. Archive executablesMiB unchanged and met (30,140,528 and 32,727,424 bytes). The workspace installed_executables_mb budget (Fast job 155632185280, 30,166,728 bytes) was raised separately 28.75 -> 29.0. Base main already measured slightly over the image limits in #694 and #688.",
+    "evidence": "CI 50438225987 at 5dc85e59 measured x86-64 GNU at 23,602,448 runtime bytes and 30,054,376 installed, and x86-64 musl at 24,925,248 and 32,653,696. The size sync selected 22.75 and 24 MiB for those runtime images. The combined limits from #689, both ARM64 rows, and the 6.25 MiB Trail limit stay intact. Matched the four table rows with jq and release_limits, traced both release-build.yml paths through test-release-archive.py to runtime-sizes.py, and verified each limit at the boundary and one byte over with hard-linked commands and a separate plugin host.",
     "fingerprint": "3fc3fd8717bb7d6b7e9e08ef0b13f457b831562c68908b2bebeae07ef70c0f09"
   },
   "release.shares": {
@@ -643,9 +643,9 @@
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "uploads.rs blob 0811c1cb0ba5, uploads.sql 336ffbcf9ec9, and push.rs apply the preview high-water and recheck the stamp, sources, and exact rows before each object and page. Store tests passed 4,000 generated histories, late classification, a split request with a retried source, pause, file replacement, and restore. CLI and daemon tests exercised choice, refusal, preview failure, and a separate live permission read in management.rs 1b67f4037bb7.",
-    "fingerprint": "0ac0f119d586a9bcaf7e3d366cbb231b42ce277abf2b291aded8d701111c118f"
+    "date": "2026-12-19",
+    "evidence": "uploads.rs 3dc4795e takes the queue, answers, and review SQL from the packed schema in the same digest order. The ready trigger requires a choice for future edits. The store checks the preview limit, file binding, and permission stamp. Each send rechecks its rows. All 48 upload recovery tests passed, including the independent model, earlier schema, file replacement, pause, and restore. The sync CLI tests passed.",
+    "fingerprint": "2c2f3a6e88ef428d437cc392c31e5f64178a535927577f9a633e547661545bfd"
   },
   "sync.session-row": {
     "assessment": "supported",
@@ -668,7 +668,7 @@
   "telemetry.events": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence-phase2 after review fixes: AGENT_COMMANDS includes attention and command_name maps it; README 559 lists attention among agent commands without command_run. Event table, envelope, crash filter unchanged. cargo test -p vapor (869 of 870; the one failure is client::tests::standalone_unhold_checks_native_claude, unrelated and passing alone) on hra2; cumulus test 1954/1954.",
+    "evidence": "feat/presence-phase2 after merging main 55ae87f9: AGENT_COMMANDS includes attention and command_name maps it; README 561 lists attention among agent commands without command_run. Event table, envelope, crash filter unchanged. cargo test -p vapor lib 873 passed on hra2; cumulus test passes.",
     "fingerprint": "f340ff00f382ae5b9e89ca965f034275a1228bad28a6a89fe3de0fb2fb4e02f5"
   },
   "telemetry.identity": {

@@ -100,12 +100,22 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
         "pinned_host":None,"config_dir":str(profile),"readiness":"ready","usage":None,
         "active_sessions":0,"active_frontier_sessions":0,"supports_images":True}
     alias=hashlib.sha256(b'anthropic:["fixture-org","fixture-seat"]').hexdigest()
-    seed(home,trail,alias,now,reset,"fresh")
+    # spec[verify helper.headroom] spec[verify summary.turn.automatic]
+    # Start with a new subscription, before Trail can learn fuel per percentage
+    # point. Grouped prompts and explicit grants exercise a calibrated session.
+    weekly = automatic and grouped_prompts is None
+    if weekly:
+        (home / "fixture-weekly").touch()
+    else:
+        seed(home,trail,alias,now,reset,"fresh")
     def sign_in():
         api("POST", "/v1/accounts", account)
         api("POST", "/v1/probe")
         report = trail(["forecast","--account",alias,"--model","claude-sonnet-4-6","--fuel","2"])
-        assert report["has_reference_price"] and report["fit"]=="yes",report
+        assert report["has_reference_price"] and report["fit"] == ("unknown" if weekly else "yes"), report
+        if weekly:
+            assert {b["bucket"]:b["model_scope"] for b in report["buckets"]} == {
+                "weekly":"shared", "group-fable-weekly":"inapplicable"}, report
     if automatic:
         # The enrollment may use the local alias instead of the installation ID.
         account["pinned_host"] = "local"
@@ -568,10 +578,34 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         sign_in()
         assert api("GET", routing)["ready"] == ["claude"], "Review dropped the locally pinned helper"
         # Advance only this retry in the disposable host, without a new session event.
-        with db:
-            updated = db.execute("UPDATE automatic_summary_queue SET due=0 WHERE host=? AND task=? AND seq=?",
-                                 (host, task, seq))
-            assert updated.rowcount == 1
+        def retry():
+            with db:
+                updated = db.execute("UPDATE automatic_summary_queue SET due=0 WHERE host=? AND task=? AND seq=?",
+                                     (host, task, seq))
+                assert updated.rowcount == 1
+
+        # spec[verify helper.headroom] The folder stayed put but the login
+        # or plan changed after /v1/probe. Wait for a fresh meter before paying.
+        if not grouped_prompts:
+            marker = home / "fixture-switch"
+            for switch in (
+                {"accountId":"another-seat"}, {"orgId":"another-org"}, {"planTier":"max_5x"},
+                # A switch after the two discovery checks, before reservation.
+                {"accountId":"late-switch", "after":2},
+            ):
+                marker.write_text(json.dumps(switch))
+                retry()
+                def blocked():
+                    assert not calls.exists(), "The helper spent against another subscription's meter"
+                    return db.execute(
+                        "SELECT 1 FROM automatic_summary_queue WHERE host=? AND task=? AND seq=? "
+                        "AND attempts=0 AND due>?", (host, task, seq, int(time.time()) + 2)).fetchone()
+                eventually(blocked, "The switched login must wait for a fresh meter", 15)
+                status = api("GET", path)
+                assert not status["used_microfuel"] and not status["reserved_microfuel"]
+                assert status["last_issue"] == "capacity"
+                marker.unlink()
+        retry()
 
     def generated():
         ready = api("GET", route)
@@ -623,6 +657,9 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     assert len(rows) == 2 and rows[0]["summary"].startswith("Excerpt · Checked the sample."), rows
     assert calls.read_text().splitlines() == ["1", "2", "3", "1", "2"]
     (home / "missing-title").unlink()
+
+    if not grouped_prompts:
+        api("POST", "/v1/probe")
 
     # Stop the provider after dispatch and revoke. Usage is still measured,
     # but the late answer must never become the title or a generated summary.

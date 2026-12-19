@@ -34,6 +34,14 @@ pub fn supported_effort(value: &str) -> bool {
     EFFORTS.contains(&value)
 }
 
+// spec[impl helper.headroom]
+// A profile can change subscription without changing its folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaudeMeter {
+    key: String,
+    plan: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRoute {
     pub account_id: AccountId,
@@ -47,6 +55,8 @@ pub struct ModelRoute {
     pub program: PathBuf,
     #[serde(skip)]
     discovered_program: Option<catalog::Program>,
+    #[serde(skip)]
+    claude_meter: Option<ClaudeMeter>,
     #[serde(skip)]
     profile_key: String,
 }
@@ -85,6 +95,14 @@ impl ModelRoute {
         self.provider == account.provider
             && self.account_id == account.id
             && binding_key(account).is_some_and(|key| key == self.profile_key)
+    }
+
+    /// Only fresh discovery can confirm the subscription that supplied a meter.
+    pub fn matches_meter(&self, key: &str, plan: Option<&str>) -> bool {
+        self.claude_meter.as_ref().is_some_and(|meter| {
+            meter.key == key
+                && plan.is_some_and(|p| !p.is_empty() && meter.plan.as_deref() == Some(p))
+        })
     }
 
     /// These options accompany the adapter's exact --model argument.
@@ -436,7 +454,7 @@ fn probe(
     cwd: &Path,
     account: &AccountRecord,
     deadline: Instant,
-) -> Result<Vec<Offer>, String> {
+) -> Result<(Vec<Offer>, Option<ClaudeMeter>), String> {
     let profile = Path::new(
         account
             .config_dir
@@ -463,21 +481,25 @@ fn probe(
         }
         cmd
     };
-    match account.provider {
-        ProviderKind::Codex => Ok(codex_offers(&codex_rpc::mission_models(
+    let mut claude_meter = None;
+    let offers = match account.provider {
+        ProviderKind::Codex => codex_offers(&codex_rpc::mission_models(
             program.to_str().ok_or("Invalid Codex executable path")?,
             profile,
             cwd,
             deadline,
-        )?)),
+        )?),
         ProviderKind::Claude => {
-            let identity = || {
+            let identity = || -> Result<ClaudeMeter, String> {
                 let raw = capture(command().args(["auth", "status", "--json"]), None, deadline)?;
-                trail::claude_subject(
-                    &serde_json::from_str(&raw).map_err(|_| "Invalid Claude auth status")?,
-                    profile,
-                )
-                .ok_or("Cannot confirm Claude subscription identity".to_owned())
+                let status =
+                    serde_json::from_str(&raw).map_err(|_| "Invalid Claude auth status")?;
+                let subject = trail::claude_subject(&status, profile)
+                    .ok_or("Cannot confirm Claude subscription identity")?;
+                Ok(ClaudeMeter {
+                    key: trail::account_key(ProviderKind::Claude, &subject),
+                    plan: trail::claude_plan(&status).map(str::to_owned),
+                })
             };
             let before = identity()?;
             let raw = capture(
@@ -500,9 +522,8 @@ fn probe(
             if before != identity()? {
                 return Err("Claude account changed during model discovery".into());
             }
-            Ok(claude_offers(
-                &serde_json::from_str(&raw).map_err(|_| "Invalid Claude catalog")?,
-            ))
+            claude_meter = Some(before);
+            claude_offers(&serde_json::from_str(&raw).map_err(|_| "Invalid Claude catalog")?)
         }
         ProviderKind::Antigravity => {
             if profile.canonicalize().ok()
@@ -510,13 +531,10 @@ fn probe(
             {
                 return Err("Antigravity requires the enrolled home profile".into());
             }
-            Ok(agy_offers(&capture(
-                command().arg("models"),
-                None,
-                deadline,
-            )?))
+            agy_offers(&capture(command().arg("models"), None, deadline)?)
         }
-    }
+    };
+    Ok((offers, claude_meter))
 }
 
 /// A provider installation maintained by its own update command. Package manager
@@ -966,6 +984,7 @@ fn routes_at(
             mut offers,
             program,
             profile_key,
+            claude_meter,
         } = match result {
             Ok(rows) => rows,
             Err(_) => {
@@ -1010,6 +1029,7 @@ fn routes_at(
                         efforts: o.efforts,
                         program: bin.clone(),
                         discovered_program: Some(program.clone()),
+                        claude_meter: claude_meter.clone(),
                         profile_key: profile_key.clone(),
                     },
                 ));
@@ -1108,6 +1128,7 @@ impl ModelRoute {
             efforts: vec!["low", "medium"],
             program,
             discovered_program: None,
+            claude_meter: None,
             profile_key: binding_key(account).expect("test account profile_key"),
         }
     }
