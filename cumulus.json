@@ -2242,7 +2242,7 @@
         {"path": "crates/vapord/src/state.rs", "line": "const SELECT_ACCOUNT_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);"},
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "pub fn native_owner<'a>(", "end": "owner.map_or(Unavailable, |row| Owner(row.id.clone()))"}},
         {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "impl SlotAdmission {", "end": "pub struct LeaseSelection<'a> {"}},
-        {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "let effective_policy = RoutingPolicy {", "end": "let token = LeaseToken(self.next_token);"}},
+        {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "pub fn acquire_with_selection(", "end": "let token = LeaseToken(self.next_token);"}},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());", "end": "let mut native_resume = false;"}},
         {"path": "crates/vapor/src/swap.rs", "line": "&& !self.config.pin_initial_provider,"},
         {"path": "crates/vapor-proto/src/lib.rs", "line": "pub const EIGHTY_PERCENT: Self = Self(8_000);"}
@@ -2273,7 +2273,7 @@
         {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "impl Default for LeaseSelection<'_> {", "end": "pressure: vapor_proto::FuelPressureBand::Abundant,"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "pub fn native_owner<'a>(", "end": "owner.map_or(Unavailable, |row| Owner(row.id.clone()))"}},
         {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "impl SlotAdmission {", "end": "pub struct LeaseSelection<'a> {"}},
-        {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "let effective_policy = RoutingPolicy {", "end": "let token = LeaseToken(self.next_token);"}},
+        {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "pub fn acquire_with_selection(", "end": "let token = LeaseToken(self.next_token);"}},
         {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "fn project_window(", "end": "keyed.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));"}},
         {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "pub fn window_limited(window: &QuotaWindow, observed: u64, now: u64) -> bool {", "end": "pub const LIMIT_SEEN: &str = \"Usage limit reached in a session\";"}}
       ],

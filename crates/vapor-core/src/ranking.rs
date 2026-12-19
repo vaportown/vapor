@@ -156,16 +156,11 @@ pub fn rank_key(account: &AccountRecord, now_secs: u64) -> RankKey {
 /// Ranks accounts from best candidate to worst using exact integer arithmetic.
 ///
 /// Guarantees a strict, deterministic total order across all accounts.
-pub fn rank_accounts(accounts: &[AccountRecord], now_secs: u64) -> Vec<&AccountRecord> {
-    rank_candidates(accounts.iter(), now_secs)
-}
-
-pub(crate) fn rank_candidates<'a>(
-    accounts: impl Iterator<Item = &'a AccountRecord>,
-    now_secs: u64,
-) -> Vec<&'a AccountRecord> {
-    let mut keyed: Vec<(RankKey, &'a AccountRecord)> =
-        accounts.map(|acc| (rank_key(acc, now_secs), acc)).collect();
+pub fn rank_accounts<'a>(accounts: &'a [AccountRecord], now_secs: u64) -> Vec<&'a AccountRecord> {
+    let mut keyed: Vec<(RankKey, &'a AccountRecord)> = accounts
+        .iter()
+        .map(|acc| (rank_key(acc, now_secs), acc))
+        .collect();
     keyed.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
     keyed.into_iter().map(|(_, acc)| acc).collect()
 }

@@ -506,14 +506,14 @@
   "pool.local": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "On 152cd858 with lease source a4ba8a2e, local_pool_store_persists_and_implements_pool_transport registered B then A, leased A then B while A was active, and reopened both rows. vapor_client_falls_back_to_local_pool_when_daemon_unreachable granted a local lease on disconnect and refused to grant one after HTTP 204.",
-    "fingerprint": "36a44615316f60b52c1c97ca86cfbaf3b4915e8a5c30d3fd34c44af1195859c3"
+    "evidence": "At 79f90110 with lease source ad576649, local_pool_store_persists_and_implements_pool_transport enrolled B then A, leased A then B while A was active, and reopened both rows. vapor_client_falls_back_to_local_pool_when_daemon_unreachable granted a local lease on disconnect and refused to grant one after HTTP 204.",
+    "fingerprint": "a0ba06965e66a1852a086f186606831e57c9d7d23bbf028540077eed75aed6e6"
   },
   "pool.ranking": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "On 152cd858 with lease source a4ba8a2e, eligible_leases_follow_the_pool_order_with_and_without_health matched spread, health, and sequential order despite a held preference. The hook and named provider tests passed. A comparison with the previous selector matched all 16,384 generated cases, including reversed ordering, exclusions, pins, and missing readings.",
-    "fingerprint": "2f14f457adbad9683a59a8fdd1e9e8a604c9248d8e0005024abfdadaf2cd11b1"
+    "evidence": "At 79f90110 with lease source ad576649, eligible_leases_follow_the_pool_order_with_and_without_health matched spread, health, and sequential drain with a held preference. The hook and named provider tests passed. The selector matched 16,384 generated decisions and 36,864 more for spread with health. With both Claude logins capped, Standard on Claude beat a preferred Codex login. Disabling model fallback selected Codex at Frontier.",
+    "fingerprint": "aaff511a04e0b989e51212cdc120235d14d606c137807ea38d331584bbbbe18d"
   },
   "pro.monthly": {
     "assessment": "supported",
@@ -620,8 +620,8 @@
   "routing.threshold": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "On 152cd858 with ranking source 0af45a28 and lease source a4ba8a2e, readme_claude_launch passed under both strategies. Moving five-hour use from 89% to 90% switched A to B. With 10 fuel reserved, Frontier switched from B at 79% weekly use to A at 80%. The default reserve picked B at Standard at 80%.",
-    "fingerprint": "1e33a6f002fe988235d811e9fc1e8ee84aa8b1af77c60cf2a5907445fd677750"
+    "evidence": "At 79f90110 with lease source ad576649, readme_claude_launch passed for both strategies. Increasing five-hour use from 89% to 90% switched A to B. With 10 fuel reserved, Frontier switched from B at 79% weekly use to A at 80%. The default reserve picked B at Standard at 80%.",
+    "fingerprint": "c95f23f0dca3a2524603879f85a8bcaba6a6a58506e6215d781524496a0a3d02"
   },
   "session.continuation": {
     "assessment": "supported",

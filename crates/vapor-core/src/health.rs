@@ -262,16 +262,8 @@ pub fn rank_accounts_with_health<'a>(
     strategy: DrainStrategy,
     now_secs: u64,
 ) -> Vec<&'a AccountRecord> {
-    rank_candidates_with_health(accounts.iter(), health, strategy, now_secs)
-}
-
-pub(crate) fn rank_candidates_with_health<'a>(
-    accounts: impl Iterator<Item = &'a AccountRecord>,
-    health: &BTreeMap<AccountId, HarnessHealthSummary>,
-    strategy: DrainStrategy,
-    now_secs: u64,
-) -> Vec<&'a AccountRecord> {
     let mut keyed: Vec<(HealthAwareRankKey, &'a AccountRecord)> = accounts
+        .iter()
         .map(|acc| {
             (
                 health_rank_key(acc, health.get(&acc.id), strategy, now_secs),
