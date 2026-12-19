@@ -191,6 +191,14 @@ class IntegrationScopes(unittest.TestCase):
         self.add("specs/rotation-replay.py", "trace comparison")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "tla"})
 
+    def test_observer_change_replays_both_kinds_of_answers(self):
+        self.add("specs/observe.py", "report reader")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "tla"})
+
+    def test_expectation_change_replays_both_kinds_of_answers(self):
+        self.add("specs/observations/example.json", "expected result")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "tla"})
+
     def test_proof_runner_change_qualifies_its_own_verification(self):
         self.add("scripts/check-kani.py", "result contract")
         self.assertIn("kani", self.scopes(*self.integrate()))

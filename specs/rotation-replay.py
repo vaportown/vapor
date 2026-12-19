@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 """Replay a batch of real, synthetic Rust observations in one verified TLC process."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from copy import deepcopy
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ PLANS = {
     "retire": "limit grant admit renewed",
     "recovered": "limit grant admit recovered",
     "advanced": "limit grant admit advanced",
+    "recovered_advanced": "limit grant admit recovered_advanced",
     "late_timeout": "limit grant admit timeout",
     "typed_timeout": "limit grant type timeout",
     "retry_commit": "limit grant timeout grant admit commit",
@@ -43,7 +45,8 @@ INPUTS = {
     "no_account_available": ("exhausted", "NoAccountAvailable"),
 }
 CHECKS = {(True, False, False): "commit", (True, False, True): "renewed",
-          (False, False, False): "recovered", (True, True, False): "advanced"}
+          (False, False, False): "recovered", (True, True, False): "advanced",
+          (False, True, False): "recovered_advanced"}
 DISPOSITIONS = {"commit_in_place_swap": "committed",
                 "release_typed_replacement": "released_independent",
                 "retire_untyped_replacement": "retired"}
@@ -162,6 +165,9 @@ def run_tlc(cases, work):
 def fault_cases(good):
     # Change real observations, never the expected Rust behavior. These
     # corruptions must also be impossible at the precise cursor in TLC.
+    rows = deepcopy(good["commit"])
+    rows[-1]["input"] = good["recovered_advanced"][-1]["input"]
+    yield "commit after recovery and progress", rows, "NoStaleOriginalStop"
     for name in ("release", "typed_timeout", "typed_then_exhausted"):
         rows = deepcopy(good[name])
         index = next(i for i, row in enumerate(rows)
@@ -263,15 +269,70 @@ def replay(raw):
     check_fault(rows, len(rows), "TypeOK", len(rows))
     with tempfile.TemporaryDirectory() as work:
         run_tlc(cases, Path(work))
-    print(f"{len(good)} Rust traces, {len(cases) - len(good)} rejected projections, "
-          "8 additional identity, export and payload faults")
+    return {"histories": len(good), "rejected": len(cases) - len(good)}
+
+
+# spec[verify session.rotation.at-limit]
+# spec[verify session.switch.no-stale-stop]
+FLAGS = ("still_limited", "transcript_advanced", "quota_renewed")
+
+
+def histories():
+    """One limit, at most one failed candidate, then exhaustion or an original check."""
+    failures = [""] + [" ".join(filter(None, steps)) for steps in product(
+        ["grant"], ["", "type"], ["", "admit"], ["timeout", "limited"])]
+    for queue, failure in product(["", "p1 p2 p1"], failures):
+        prefix = " ".join(filter(None, ["limit", queue, failure]))
+        yield prefix + " exhausted"
+        for provider, typed, bits in product(["grant", "cross"], ["", " type"], product("01", repeat=3)):
+            yield f"{prefix} {provider}{typed} admit {''.join(bits)}"
+
+
+def stimulus(row):
+    event = row["input"]
+    if event["action"] == "original_check_result":
+        return "".join(str(int(event[k])) for k in FLAGS)
+    if event["action"] == "replacement_leased":
+        return {"claude": "grant", "codex": "cross"}[event["lease"]["provider"]]
+    return identify(event)[0]
+
+
+def matrix(raw, plans):
+    """Count only reached inputs. Check the shortest histories first for a usable witness."""
+    counts = Counter()
+    lines = raw.splitlines()
+    if not plans or len(lines) != len(plans):
+        raise ValueError(f"expected {len(plans)} histories, got {len(lines)}")
+    for plan, line in zip(plans, lines):
+        name, rows = json.loads(line, object_pairs_hook=unique_fields)
+        actions = plan.split()
+        if name != plan:
+            raise ValueError(f"expected history {plan}, got {name}")
+        try:
+            validate_events(rows, len(actions))
+        except TraceViolation as exc:
+            prefix = " ".join(actions[:exc.step])
+            raise ValueError(f"{prefix}: {exc}") from exc
+        if (rows[0]["active_before"]["provider"] != "claude"
+                or [stimulus(row) for row in rows] != actions):
+            raise ValueError(f"{plan}: wrong stimulus")
+        effects = {e["effect"] for e in rows[-1]["effects"]}
+        counts["commits"] += int("commit_in_place_swap" in effects)
+        counts["withdrawals"] += int(bool(effects.intersection(DISPOSITIONS.keys() - {"commit_in_place_swap"})))
+        counts["exhausted"] += int(actions[-1] == "exhausted")
+        counts["recovered_advanced"] += int(actions[-1] == "010")
+        counts["steps"] += len(rows)
+    return {"histories": len(lines), **counts}
 
 
 if __name__ == "__main__":
     start = time.monotonic()
-    output = subprocess.check_output(
-        ["cargo", "run", "--locked", "--quiet", "-p", "vapor-core", "--example", "rotation_traces"],
-        cwd=SPECS.parent, timeout=360, text=True)
+    command = ["cargo", "run", "--locked", "--quiet", "-p", "vapor-core", "--example", "rotation_traces"]
+    output = subprocess.check_output(command, cwd=SPECS.parent, timeout=360, text=True)
+    plans = sorted(histories(), key=lambda s: (len(s.split()), s))
+    generated = subprocess.check_output(command + ["--", "--plans"], input="\n".join(plans),
+                                        cwd=SPECS.parent, timeout=360, text=True)
     built = time.monotonic()
-    replay(output)
+    facts = {"reducer": matrix(generated, plans), "tlc": replay(output)}
+    print("observation " + json.dumps(facts, sort_keys=True))
     print(f"Build and record {built - start:.1f}s, validate and replay {time.monotonic() - built:.1f}s")

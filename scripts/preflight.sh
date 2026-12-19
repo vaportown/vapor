@@ -28,6 +28,12 @@ sed -n '/^vapor {VERSION} /,/^.*"$/p' "$ROOT_DIR/crates/vapor/src/help.rs" \
 echo "==> Checking formatting..."
 cargo fmt --manifest-path "$ROOT_DIR/Cargo.toml" --all -- --check
 
+if [[ -n "${PLATFORM_LEDGER_BASE:-}" ]]; then
+  echo "==> Checking expected behavior and operation counts..."
+  (cd "$ROOT_DIR" && python3 -IB specs/test_observe.py && \
+    python3 -IB specs/observe.py plan --base "$PLATFORM_LEDGER_BASE" --preserve --json >/dev/null)
+fi
+
 echo "==> Running scripts/verify-repo.sh (base: ${PLATFORM_LEDGER_BASE:-none})..."
 bash "$ROOT_DIR/scripts/verify-repo.sh"
 
