@@ -274,24 +274,7 @@ async fn session_check() -> Result<String, String> {
         .ok()
         .filter(|s| !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic()))
         .ok_or("Run this check inside a Vapor session on its host.")?;
-    let client = VaporClient::local_from_env()?;
-    let endpoint = client
-        .endpoint()
-        .filter(|e| !e.is_tls())
-        .ok_or("Run this check on the session’s host.")?;
-    let access = crate::client::session_access::for_delivery(endpoint).await?;
-    // A session credential identifies its own caller. Supply neither a
-    // target session nor a personal fallback if the session has ended.
-    let bytes = client
-        .actor_response(
-            "GET",
-            "/v1/history/auto-summaries/check",
-            None,
-            Some(access.as_str()),
-            None,
-            Box::new(|| Err("Resume this session to refresh its access.".into())),
-        )
-        .await?;
+    let bytes = crate::client::session_summary::check().await?;
     check_output(&bytes)
 }
 

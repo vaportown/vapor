@@ -104,20 +104,15 @@ pub(super) async fn read(
     let Writer::Session { session } = &writer else {
         return Err(StatusCode::FORBIDDEN);
     };
-    let live = || {
-        let id = state
-            .task_id_for_session(session)
-            .ok_or(StatusCode::FORBIDDEN)?;
-        state
-            .get_task(&id)
-            .filter(|t| {
-                t.host_id.as_ref() == Some(state.host_id())
-                    && t.session_id.as_ref().is_some_and(|s| s.0 == *session)
-                    && !matches!(t.state, TaskState::Exited | TaskState::Failed)
-            })
-            .ok_or(StatusCode::FORBIDDEN)
+    let live = |t: &TaskRecord| {
+        t.host_id.as_ref() == Some(state.host_id())
+            && t.session_id.as_ref().is_some_and(|s| s.0 == *session)
+            && !matches!(t.state, TaskState::Exited | TaskState::Failed)
     };
-    let record = live()?.id;
+    let record = state
+        .task_id_for_session(session)
+        .filter(|id| state.with_approval_task(id, live) == Some(true))
+        .ok_or(StatusCode::FORBIDDEN)?;
     let db = state
         .vapor_store()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -128,23 +123,31 @@ pub(super) async fn read(
             .ok()
             .and_then(Result::ok)
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let task = live()?;
-    if record != task.id || guard.authenticated_writer(&headers).ok().as_ref() != Some(&writer) {
+    // Recheck after the database read. Borrow the binding in place so
+    // even large prompts and unrelated facets stay out of the check.
+    if guard.authenticated_writer(&headers).ok().as_ref() != Some(&writer)
+        || state.task_id_for_session(session).as_ref() != Some(&record)
+    {
         return Err(StatusCode::FORBIDDEN);
     }
-    let gate = policy.gate(task.provider.as_str());
-    let last_check = match gate {
-        SummaryGate::Off | SummaryGate::OutsideScope => SummaryObservation::Unknown,
-        _ => state
-            .summary_checks()
-            .result(&task, session, policy.revision())
-            .unwrap_or_default(),
-    };
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(SessionSummaryCheck { gate, last_check }),
-    )
-        .into_response())
+    let report = state
+        .with_approval_task(&record, |task| {
+            if !live(task) {
+                return None;
+            }
+            let gate = policy.gate(task.provider.as_str());
+            let last_check = match gate {
+                SummaryGate::Off | SummaryGate::OutsideScope => SummaryObservation::Unknown,
+                _ => state
+                    .summary_checks()
+                    .result(task, session, policy.revision())
+                    .unwrap_or_default(),
+            };
+            Some(SessionSummaryCheck { gate, last_check })
+        })
+        .flatten()
+        .ok_or(StatusCode::FORBIDDEN)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response())
 }
 
 // spec[verify summary.turn.automatic] spec[verify helper.vendor-setting]

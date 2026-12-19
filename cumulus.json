@@ -454,6 +454,7 @@
       "sources": [
         {"path": "crates/vapord/src/automatic_summaries.rs"},
         {"path": "crates/vapord/src/session_summary_check.rs"},
+        {"path": "crates/vapor/src/client/session_summary.rs"},
         {"path": "crates/vapor-proto/src/chapters.rs", "range": {"start": "pub const SUMMARY_EFFORTS: [&str; 5] = [\"low\", \"medium\", \"high\", \"xhigh\", \"max\"];", "end": "/// Local input to a scope digest. A rename or progress update may change the"}},
         {"path": "crates/vapor/src/history_cli.rs", "range": {"start": "pub(crate) async fn automatic(", "end": "let home = crate::client::local_history_home(\"Prompt history\")?;"}},
         {"path": "crates/vapor-store/src/mission_effects/automatic.rs"},

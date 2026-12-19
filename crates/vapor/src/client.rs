@@ -89,6 +89,7 @@ mod report;
 pub(crate) use report::ReportCarry;
 pub(crate) mod session_access;
 mod session_approval;
+pub(crate) mod session_summary;
 
 // Share the Tokio task implementation across the wrapper's background jobs.
 // Box once per task, outside the event and approval loops.
@@ -136,13 +137,6 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
 
 // Keep local settings failures actionable without printing arbitrary error bodies.
 fn settings_error(path: &str, status: u16, version: Option<&str>) -> Option<String> {
-    if path == "/v1/history/auto-summaries/check" {
-        return Some(match status {
-            401 | 403 => "Resume the Vapor session on this host to check its summaries.",
-            404 => "This host does not offer session summary checks. Ask the person to check the host version.",
-            _ => "The host could not check this session’s summaries.",
-        }.to_owned());
-    }
     let feature = match path {
         "/v1/history/auto-summaries" => "automatic summaries",
         "/v1/history/auto-summaries/models" | "/v1/history/auto-summaries/selection" => {
@@ -4506,19 +4500,6 @@ exit 1
     fn summary_picker_and_save_allow_discovery_and_old_hosts_show_recovery() {
         let status = "/v1/history/auto-summaries";
         let models = "/v1/history/auto-summaries/models";
-        let check = "/v1/history/auto-summaries/check";
-        assert!(
-            settings_error(check, 404, None)
-                .unwrap()
-                .contains("host version")
-        );
-        for code in [401, 403] {
-            assert!(
-                settings_error(check, code, None)
-                    .unwrap()
-                    .contains("Resume")
-            );
-        }
         let selected = "/v1/history/auto-summaries/selection";
         assert_eq!(actor_io_timeout("POST", selected), Duration::from_secs(25));
         assert_eq!(
@@ -4572,7 +4553,7 @@ exit 1
         }
     }
 
-    async fn accept_tcp_bounded(listener: &TcpListener) -> tokio::net::TcpStream {
+    pub(super) async fn accept_tcp_bounded(listener: &TcpListener) -> tokio::net::TcpStream {
         tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
             .expect("client test TCP server timed out waiting for connection")
