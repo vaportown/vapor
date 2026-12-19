@@ -80,6 +80,15 @@ impl ReportedStatuses {
             .all(|record| record.status.activity == SessionActivity::Idle || record.modal_dialog)
     }
 
+    /// [`Self::allows_limit_dialog`] once the limit menu has outlasted the grace period:
+    /// running work no longer holds the session, but a permission, question, sign-in, or
+    /// other specific block still does.
+    pub(super) fn allows_limit_dialog_beside_work(&self) -> bool {
+        self.records.iter().all(|record| {
+            record.status.activity != SessionActivity::NeedsYou || record.modal_dialog
+        })
+    }
+
     // spec[impl notification.needs-you.detected]
     pub(super) fn current(&self) -> Status {
         // Present an actionable record before active work, then idle. At equal priority use
