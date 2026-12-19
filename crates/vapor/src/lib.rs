@@ -13,6 +13,7 @@ pub use command::run_from_env;
 
 pub mod approvals;
 pub mod approve_hook;
+pub mod attention_cli;
 pub mod autopilot;
 mod backup_cli;
 mod checkpoint_reminder;

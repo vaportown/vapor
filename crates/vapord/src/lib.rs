@@ -17,6 +17,7 @@ mod field_memory;
 mod files;
 #[cfg(feature = "paired-file-preview")]
 pub use files::paired_preview;
+mod attention;
 mod forge_client;
 mod forum_claims;
 mod forum_quotes;

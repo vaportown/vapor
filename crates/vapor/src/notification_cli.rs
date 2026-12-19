@@ -53,6 +53,10 @@ a question with the same --key is open, asking again finds it instead of opening
 answered, the same key asks anew. Keys belong to the session that asks. --forum
 asks the Mission's Forum instead.
 
+Before it opens the question, ask waits for its turn to interrupt (see `vapor
+attention`). While the person is away the question goes to the phone, and during
+a call or a screen share it is listed quietly with no window.
+
 Use --permission inside a session outside a Mission. Quote one action and its
 target. The person can allow or reject it once. The request expires after 300
 seconds or the --wait interval of 1 to 300 seconds. Only Allow once exits 0.
@@ -362,7 +366,7 @@ fn report(args: &[String]) -> Result<Plan, String> {
 }
 
 /// The token a write sends: the session's own inside a session, else the person's.
-fn token(client: &VaporClient) -> Result<String, String> {
+pub(crate) fn token(client: &VaporClient) -> Result<String, String> {
     let local = client.endpoint().is_some_and(|e| e.is_local());
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let session = crate::client::session_token_from_env_strict()?;
@@ -421,9 +425,17 @@ async fn send(client: &VaporClient, path: &str, body: &Value) -> Result<Value, S
 
 /// Waits for the answer to record `id`, a minute at a time, up to `limit` seconds
 /// or until it resolves for `None`.
-async fn await_answer(client: &VaporClient, id: &str, limit: Option<u64>) -> Result<Value, String> {
+async fn await_answer(
+    client: &VaporClient,
+    id: &str,
+    limit: Option<u64>,
+    turn: Option<&Turn>,
+) -> Result<Value, String> {
     let started = std::time::Instant::now();
     loop {
+        if let Some(turn) = turn {
+            turn.renew(client).await;
+        }
         let left = limit.map(|l| l.saturating_sub(started.elapsed().as_secs()));
         let wait = left.unwrap_or(60).min(60);
         let (status, reply) = client
@@ -476,18 +488,127 @@ async fn execute(plan: Plan) -> Result<i32, String> {
             Ok(0)
         }
         Plan::Ask(body, wait) => {
-            let opened = send(&client, "/v2/notifications", &with_session(body)).await?;
+            let started = std::time::Instant::now();
+            let turn = Turn::take(&client, wait, vapor_events::attention::Purpose::Question).await;
+            let opened = send(&client, "/v2/notifications", &with_session(body)).await;
+            let opened = match opened {
+                Ok(opened) => opened,
+                Err(err) => {
+                    if let Some(turn) = &turn {
+                        turn.release(&client).await;
+                    }
+                    return Err(err);
+                }
+            };
             let record = &opened["notification"];
             if wait == Some(0) {
+                if let Some(turn) = &turn {
+                    turn.release(&client).await;
+                }
                 println!("{}", pretty(record));
                 return Ok(0);
             }
+            let left = wait.map(|w| w.saturating_sub(started.elapsed().as_secs()));
             let id = record["id"].as_str().ok_or("The daemon named no record.")?;
-            let settled = await_answer(&client, id, wait).await?;
+            let settled = await_answer(&client, id, left, turn.as_ref()).await;
+            if let Some(turn) = &turn {
+                turn.release(&client).await;
+            }
+            let settled = settled?;
             println!("{}", pretty(&settled));
             Ok(ask_exit(&settled))
         }
         Plan::Help(_) | Plan::Forum(_) => Ok(0),
+    }
+}
+
+/// The person's attention, held while a question waits for its answer.
+struct Turn {
+    token: String,
+    id: String,
+}
+
+impl Turn {
+    /// Waits for the turn to interrupt before a question opens, unless the person is
+    /// away (the daemon delivers the question to the phone), on a call, or sharing
+    /// (it delivers quietly). `None` when no turn is held: those states, a daemon
+    /// without the line, or `--no-wait` finding someone else holding it.
+    // spec[impl person.ask.takes-attention]
+    async fn take(
+        client: &VaporClient,
+        wait: Option<u64>,
+        purpose: vapor_events::attention::Purpose,
+    ) -> Option<Turn> {
+        use crate::attention_cli::{Keep, ask_once, release, take};
+        use vapor_events::attention::{Ask, Standing};
+        use vapor_events::presence::State as P;
+        let token = token(client).ok()?;
+        let routed = |presence: P| matches!(presence, P::Away | P::OnCall | P::Sharing);
+        let first = ask_once(
+            client,
+            &token,
+            &Ask {
+                purpose: Some(purpose),
+                wait_secs: Some(0),
+                // The hold ends when this command exits, even if it is killed.
+                pid: Some(std::process::id()),
+                ..Ask::default()
+            },
+        )
+        .await
+        .ok()??;
+        let mut answer = first;
+        if answer.state == Standing::Waiting && !routed(answer.presence) && wait != Some(0) {
+            let timeout = std::time::Duration::from_secs(wait.unwrap_or(24 * 3600));
+            let ask = Ask {
+                id: Some(answer.id.clone()),
+                ..Ask::default()
+            };
+            let mut told = false;
+            if let Ok(Some(next)) = take(client, &token, ask, timeout, |waiting| {
+                if !told {
+                    eprintln!(
+                        "Waiting for the person's attention before asking ({} ahead, presence {}).",
+                        waiting.ahead, waiting.presence
+                    );
+                    told = true;
+                }
+                if routed(waiting.presence) {
+                    Keep::Stop
+                } else {
+                    Keep::Waiting
+                }
+            })
+            .await
+            {
+                answer = next;
+            }
+        }
+        let turn = Turn {
+            token,
+            id: answer.id.clone(),
+        };
+        if answer.state == Standing::Held && !routed(answer.presence) {
+            return Some(turn);
+        }
+        if answer.state != Standing::Ended {
+            let _ = release(client, &turn.token, &turn.id).await;
+        }
+        None
+    }
+
+    /// Extends the hold while the question waits.
+    async fn renew(&self, client: &VaporClient) {
+        let ask = vapor_events::attention::Ask {
+            id: Some(self.id.clone()),
+            ..Default::default()
+        };
+        let _ = crate::attention_cli::ask_once(client, &self.token, &ask).await;
+    }
+
+    // spec[impl person.ask.release]
+    async fn release(&self, client: &VaporClient) {
+        let _ = crate::attention_cli::release(client, &self.token, &self.id).await;
     }
 }
 

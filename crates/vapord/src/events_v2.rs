@@ -859,6 +859,8 @@ pub(crate) fn routes(
             // Presence stays on the host: never through Cloud Relay or another interface.
             // spec[impl person.presence.stays-on-host]
             .merge(crate::presence::routes())
+            // spec[impl person.attention.stays-on-host]
+            .merge(crate::attention::routes())
             .merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
             .merge(
                 crate::session_approval::routes(enrollment).layer(axum::Extension(guard.clone())),

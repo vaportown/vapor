@@ -119,6 +119,8 @@ Run `vapor trigger ls` to see the delivery rules. On startup the daemon creates 
 
 These triggers act on declared records. Each delivery row identifies a record, surface, device, and round. The opening starts a round, as does each reminder, end of a snooze, or rise in urgency. A delivery attempted during a snooze or against a passive or resolved record is marked suppressed with a reason.
 
+A `present` delivery follows the person's [presence](events.md) on the host. While the person is away, the row names surface `ios` with reason `away`, for a paired phone to pick up. On a call or while sharing the screen, the row stays on `present` with reason `quiet`, so a surface shows it without sound or focus. Presence never leaves the host: the row carries only the surface and that one-word reason.
+
 For an active or time-sensitive `needs_you` request, expect the first reminder five minutes after opening. The interval doubles to a maximum of one hour. Acknowledgement leaves reminders on. A delivery row tells you the host recorded the attempt. Look for `notification.acknowledged` to see whether someone marked the record seen.
 
 ## Commands
@@ -152,6 +154,37 @@ Use `--wait` to bound the command's wait. To set a deadline on the question itse
 | 5 | The person dismissed it |
 
 Use `vapor ask --forum` to ask the Mission's Forum. `vapor mission ask-question --text` uses Forum during a Mission pass and `vapor ask` elsewhere.
+
+## Take turns interrupting the person
+
+`vapor ask` takes a turn before it puts a question in front of the person, and any program can do the same with `vapor attention`, so only one agent interrupts at a time. The host keeps one line of requests. The holder shows its question or window, then releases the turn, and the next request in line gets it.
+
+```text
+vapor attention take --for <window | question | approval> [--urgent] [--now]
+                     [--hold <seconds>] [--timeout <seconds>] [--pid <pid>] [--json]
+vapor attention release <id> [--json]
+vapor attention status [--json]
+```
+
+`take` waits for the turn and prints its id and how to show: `front`, `no_focus`, or `behind`. While the person is away, a request waits. On a call or while sharing the screen, the holder shows `behind` without taking focus. While the person watches video, it shows `no_focus`. While the person types, it waits for a pause of 1.5 seconds, at most 8 seconds. `--urgent` moves a request ahead of ordinary ones. Both `--urgent` and `--now` ignore presence and show `front` once the current holder finishes. A turn lasts 120 seconds by default and at most 600. It also ends when the holder's process or session exits, or after 15 seconds when nobody asks about a waiting request.
+
+| Exit | Meaning |
+| ---: | --- |
+| 0 | The turn is yours |
+| 2 | The wait ended first, and the request was withdrawn |
+| 4 | The request ended without the turn |
+
+`vapor ask` routes by presence. While the person is away, on a call, or sharing the screen, it opens the question without taking a turn and the delivery follows the rules in [Delivery](#delivery). Otherwise it takes a `question` turn first, keeps it while it waits for the answer, and releases it at the end. With `--no-wait` it releases the turn as soon as the question is open. `vapor ask --permission` takes an `approval` turn the same way, waits for it at most half of its time, and keeps the request's deadline.
+
+The routes share the `/v2` prefix and the rules in [Routes](#routes). A wrapper token is refused.
+
+| Route | Body or reply |
+| --- | --- |
+| `GET /attention` | The person's presence, the holder, and the requests waiting |
+| `POST /attention` | `{"purpose":"question","urgent":false,"now":false,"hold_secs":120,"wait_secs":30,"pid":123}`, or `{"id":"att_..."}` to ask again about a request, renew its hold, or keep its place |
+| `POST /attention/<id>/release` | Ends the request, waiting or held |
+
+`POST /attention` waits up to `wait_secs`, at most 60, and answers with `id`, `purpose`, `state` (`waiting`, `held`, or `ended`), `presentation`, `ahead`, `presence`, `expires_at`, and `ended`.
 
 ## Retention
 

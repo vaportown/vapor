@@ -486,18 +486,47 @@ pub(crate) fn deliver(
         return Ok(json!({ "deliver": surfaces, "written": 0 }));
     };
     let round = u32::try_from(event.data["round"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
+    let routes = route_by_presence(&surfaces, state.presence().follow().borrow().state);
     let written = db.deliver_notification(
         &state.host_id().0,
         &firing.id,
         event.subject.id(),
         round,
-        &surfaces,
+        &routes,
         now(),
     )?;
     if written > 0 {
         wake_readers(state, db);
     }
     Ok(json!({ "deliver": surfaces, "round": round, "written": written }))
+}
+
+/// Resolves `present`, wherever the person is, by the presence reading: the phone
+/// while the person is away, and this host marked `quiet` during a call or a screen
+/// share, so no window or sound appears on a screen others may see. Only the choice
+/// of the phone says anything about presence, and it stays in this host's log until
+/// a phone surface reads it.
+// spec[impl person.ask.away-to-phone]
+// spec[impl person.ask.quiet]
+// spec[impl person.ask.away-bit]
+// spec[impl person.ask.away-bit-by-surface]
+pub(crate) fn route_by_presence(
+    surfaces: &[&'static str],
+    presence: vapor_events::presence::State,
+) -> Vec<(&'static str, Option<&'static str>)> {
+    use vapor_events::presence::State as P;
+    let mut routes: Vec<(&'static str, Option<&'static str>)> = Vec::new();
+    for &surface in surfaces {
+        let route = match (surface, presence) {
+            ("present", P::Away) => ("ios", Some("away")),
+            ("present", P::OnCall | P::Sharing) => ("present", Some("quiet")),
+            (surface, _) => (surface, None),
+        };
+        if !routes.iter().any(|(s, _)| *s == route.0) {
+            routes.push(route);
+        }
+    }
+    routes
 }
 
 pub(crate) fn routes() -> Router<DaemonState> {
@@ -1495,6 +1524,48 @@ mod tests {
             state.state_path().is_none(),
             "nothing opened a database file"
         );
+    }
+
+    // A question delivered to wherever the person is follows presence: to the phone
+    // while the person is away, and quiet on this host during a call or a share.
+    // spec[verify person.ask.away-to-phone]
+    // spec[verify person.ask.quiet]
+    // spec[verify person.ask.away-bit-by-surface]
+    #[tokio::test]
+    async fn present_deliveries_follow_presence() {
+        use vapor_events::presence::{Reading, State as P};
+        assert_eq!(
+            route_by_presence(&["present", "ios"], P::Away),
+            [("ios", Some("away"))],
+            "one phone delivery"
+        );
+        assert_eq!(route_by_presence(&["mac"], P::Away), [("mac", None)]);
+        let (state, _) = adopted("s1").await;
+        seed_built_in_triggers(&state).unwrap();
+        // The first run starts the evaluator after the events already written.
+        state.run_triggers().await.unwrap();
+        let db = state.vapor_store().unwrap();
+        for (presence, key, surface, reason) in [
+            (P::Away, "ask/away", "ios", Some("away")),
+            (P::OnCall, "ask/call", "present", Some("quiet")),
+            (P::Sharing, "ask/share", "present", Some("quiet")),
+            (P::Available, "ask/here", "present", None),
+            (P::Typing, "ask/typing", "present", None),
+        ] {
+            state.presence().publish(Reading {
+                state: presence,
+                since: now(),
+                sampled_at: now(),
+                unread: vec![],
+            });
+            let id = declared(&db, &state, key, Urgency::Active);
+            state.run_triggers().await.unwrap();
+            let shown = db.notification_deliveries(&id).unwrap();
+            assert_eq!(shown.len(), 1, "{presence}");
+            assert_eq!(shown[0]["surface"], surface, "{presence}");
+            assert_eq!(shown[0]["state"], "pending", "{presence}");
+            assert_eq!(shown[0]["reason"].as_str(), reason, "{presence}");
+        }
     }
 
     mod parsers {
