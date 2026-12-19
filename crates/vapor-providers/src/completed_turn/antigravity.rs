@@ -4,9 +4,11 @@
 //! A finished step prevents replay. Reviewing it also requires complete text.
 
 use crate::stage::TranscriptRevision;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use vapor_proto::{ProviderKind, PublicTurn};
 
 use super::{CompletedTurn, EXPANDED_TAIL_BYTES, MAX_PRIOR_TURNS, read_turn_tail, turn_id};
@@ -131,7 +133,10 @@ fn answer_body(step: &Value) -> bool {
 
 fn last_step(path: &Path, at_limit: bool) -> Result<Option<Value>, ()> {
     let window = read_turn_tail(ProviderKind::Antigravity, path).map_err(|_| ())?;
-    let records = window.records();
+    parse_last_step(window.records(), at_limit)
+}
+
+fn parse_last_step(records: &str, at_limit: bool) -> Result<Option<Value>, ()> {
     if !records.is_empty() && !records.ends_with('\n') {
         return Err(());
     }
@@ -208,12 +213,78 @@ pub fn antigravity_retry_current(primary: &TranscriptRevision) -> bool {
     primary.unchanged() && sibling_revision(&sibling).is_some_and(|after| after == before)
 }
 
+// Two equal-length writes can share a filesystem timestamp. Seal the bytes
+// used to choose the step, before lossy UTF-8 decoding, and retain no text.
+struct ObservedTail {
+    revision: TranscriptRevision,
+    offset: u64,
+    digest: [u8; 32],
+}
+
+impl ObservedTail {
+    fn read(revision: TranscriptRevision) -> Option<(Self, Option<Value>)> {
+        let mut file = vapor_os::private_file::open_regular(revision.path()).ok()?;
+        let len = revision.watermark.byte_len;
+        // Match read_turn_tail's two windows, including the byte before
+        // a clipped tail that determines whether its first line is whole.
+        for limit in [super::DEFAULT_TAIL_BYTES, EXPANDED_TAIL_BYTES] {
+            let offset = len.saturating_sub(limit as u64 + 1);
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            let mut bytes = vec![0; (len - offset) as usize];
+            file.read_exact(&mut bytes).ok()?;
+            let clipped = bytes.len() > limit;
+            let whole = if clipped {
+                bytes.splitn(2, |b| *b == b'\n').nth(1).unwrap_or_default()
+            } else {
+                &bytes
+            };
+            let records = String::from_utf8_lossy(whole);
+            if clipped
+                && limit == super::DEFAULT_TAIL_BYTES
+                && !super::tail_has_boundary(ProviderKind::Antigravity, &records)
+            {
+                continue;
+            }
+            if clipped && records.is_empty() {
+                return None;
+            }
+            let step = parse_last_step(&records, true).ok()?;
+            let digest = Sha256::digest(&bytes).into();
+            return Some((
+                Self {
+                    revision,
+                    offset,
+                    digest,
+                },
+                step,
+            ));
+        }
+        None
+    }
+
+    fn matches_bytes(&self) -> bool {
+        // Reject a replacement before reading it. Check both revisions again
+        // after the reads so a change during verification also invalidates it.
+        if !self.revision.unchanged() {
+            return false;
+        }
+        let Ok(mut file) = vapor_os::private_file::open_regular(self.revision.path()) else {
+            return false;
+        };
+        let len = self.revision.watermark.byte_len - self.offset;
+        let mut digest = Sha256::new();
+        file.seek(SeekFrom::Start(self.offset)).is_ok()
+            && std::io::copy(&mut file.take(len), &mut digest).ok() == Some(len)
+            && digest.finalize()[..] == self.digest
+    }
+}
+
 /// Evidence tied to both files, including the absence of a sibling.
 /// A whole-second answer may belong to a client launched that second.
 /// Its latest possible timestamp may prevent replay but never start work.
 pub struct AntigravityLimitSnapshot {
-    primary: TranscriptRevision,
-    full: Option<TranscriptRevision>,
+    primary: ObservedTail,
+    full: Option<ObservedTail>,
     pub answer_ms: Option<u64>,
 }
 
@@ -224,20 +295,21 @@ impl AntigravityLimitSnapshot {
         let path = primary.path();
         let sibling = path.with_file_name("transcript_full.jsonl");
         let full = sibling_revision(&sibling)?;
-        let preview = last_step(path, true).ok()?;
-        let other = full
-            .as_ref()
-            .map(|_| last_step(&sibling, true))
-            .transpose()
-            .ok()?
-            .flatten();
+        let (primary, preview) = ObservedTail::read(primary.clone())?;
+        let (full, other) = match full {
+            Some(revision) => {
+                let (tail, step) = ObservedTail::read(revision)?;
+                (Some(tail), step)
+            }
+            None => (None, None),
+        };
         let last = reconcile_latest(preview.as_ref(), other.as_ref()).ok()?;
         let answer_ms = match last.filter(|step| finished(step)) {
             Some(step) if answer_body(step) => Some(record_latest_ms(&step["created_at"])?),
             _ => None,
         };
         let observed = Self {
-            primary: primary.clone(),
+            primary,
             full,
             answer_ms,
         };
@@ -246,9 +318,14 @@ impl AntigravityLimitSnapshot {
 
     #[must_use]
     pub fn unchanged(&self) -> bool {
-        self.primary.unchanged()
-            && sibling_revision(&self.primary.path().with_file_name("transcript_full.jsonl"))
-                .is_some_and(|current| current == self.full)
+        let primary = &self.primary.revision;
+        self.primary.matches_bytes()
+            && self.full.as_ref().is_none_or(ObservedTail::matches_bytes)
+            && primary.unchanged()
+            && sibling_revision(&primary.path().with_file_name("transcript_full.jsonl"))
+                .is_some_and(|current| {
+                    current.as_ref() == self.full.as_ref().map(|tail| &tail.revision)
+                })
     }
 }
 
@@ -387,4 +464,49 @@ pub(super) fn read(path: &Path) -> Option<CompletedTurn> {
     }
     let turn = antigravity_completed_turn(tail, full.as_deref())?;
     (primary.unchanged() && sibling_revision(&sibling)? == before).then_some(turn)
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn equal_metadata_does_not_hide_a_rewritten_antigravity_tail() {
+    let dir = crate::claude_usage::test_dir();
+    let path = dir.join("transcript.jsonl");
+    let full = dir.join("transcript_full.jsonl");
+    let answer = concat!(
+        r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":1,"#,
+        r#""created_at":"2026-12-13T01:00:02Z","content":"Done."}"#,
+        "\n"
+    );
+    let rewrite = |edited: &Path, before: &[u8], after: &[u8]| {
+        assert_eq!(before.len(), after.len());
+        std::fs::write(&path, before).unwrap();
+        std::fs::write(&full, before).unwrap();
+        let revision = || TranscriptRevision::read(&path).unwrap();
+        let mut snapshot = AntigravityLimitSnapshot::read(&revision()).unwrap();
+        assert!(snapshot.answer_ms.is_some() && snapshot.unchanged());
+        std::fs::write(edited, after).unwrap();
+        // Simulate a filesystem clock tick shared by the two writes. Leave
+        // all observed content intact and substitute only the stat results.
+        snapshot.primary.revision = revision();
+        snapshot.full.as_mut().unwrap().revision = TranscriptRevision::read(&full).unwrap();
+        assert!(!snapshot.unchanged());
+    };
+    for edited in [&path, &full] {
+        rewrite(
+            edited,
+            answer.as_bytes(),
+            answer.replace("Done.", "Stop.").as_bytes(),
+        );
+        // The answer and even the decoded text can agree after a rewrite.
+        let log = |byte| {
+            [
+                b"{\"note\":\"".as_slice(),
+                &[byte],
+                b"\"}\n",
+                answer.as_bytes(),
+            ]
+            .concat()
+        };
+        rewrite(edited, &log(0xfe), &log(0xff));
+    }
 }
