@@ -50,7 +50,7 @@ class RuntimeSuites(unittest.TestCase):
             suites = runner["plan"](Path("/fixture"), target)
             missions = [entry for entry in suites if "--case" in entry[0]]
             self.assertCountEqual([cmd[-1] for cmd, _ in missions],
-                                  ["lifecycle", "digest", "automatic", "spare", "keep", "edit"])
+                                  ["lifecycle", "digest", "automatic", "spare", "keep", "edit", "fuel"])
             for cmd, limit in missions:
                 self.assertEqual(Path(cmd[1]), runner["MISSION"])
                 self.assertEqual(cmd[2:4], ["/fixture", "--case"])

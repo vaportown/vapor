@@ -1,8 +1,9 @@
 --------------------------- MODULE MissionOverlap ---------------------------
 (*
- * Design check for spec[ref trigger.overlap.no-second-session+2]. The store tests
- * start at command admission. This model also includes the proposed link
- * between a mission's trigger firings and those commands.
+ * Design check for spec[ref trigger.overlap.no-second-session+2]. The tests
+ * exercise Mission event wakes and trigger starts separately, including a
+ * lost launch reply. This model also includes the proposed link between
+ * a Mission's trigger firings and those commands.
  *
  * Three distinct firings compete for one mission. Two is an example limit
  * for kept and group missions. Durable admission reserves a slot before the

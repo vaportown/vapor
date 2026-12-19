@@ -1968,7 +1968,7 @@
     },
     "history.reader-version": {
       "path": "scripts/backfill-prompt-history.py",
-      "before": "!= b\"vapor-trail 0.6.14\"",
+      "before": "!= b\"vapor-trail 0.6.16\"",
       "after": "!= b\"vapor-trail 0.6.5\"",
       "expect": ["history.import"],
       "expectBroken": []
@@ -1976,8 +1976,15 @@
     "trail.package-guide": {
       "kind": "document",
       "path": "docs/prompt-history.md",
-      "before": "Vapor ships with Trail 0.6.14",
+      "before": "Vapor ships with Trail 0.6.16",
       "after": "Vapor ships with Trail 0.6.5",
+      "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"]
+    },
+    "trail.shared-index": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "upgrade every reader before the first sync",
+      "after": "upgrade every reader after the first sync",
       "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"]
     },
     "history.import-encoded-field": {
@@ -6145,7 +6152,7 @@
     },
     "trail.stage": {
       "path": "scripts/stage-trail.sh",
-      "before": "version=0.6.14",
+      "before": "version=0.6.16",
       "after": "version=0.6.6",
       "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": ["trail.bundle"]
@@ -6166,14 +6173,14 @@
     },
     "trail.digest": {
       "path": "scripts/trail-release.sha256",
-      "before": "5a857b11382e2f13",
-      "after": "0a857b11382e2f13",
+      "before": "54b0c5c69f0e16d8",
+      "after": "04b0c5c69f0e16d8",
       "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "trail.path": {
       "path": "crates/vapor-providers/src/trail.rs",
-      "before": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.14\";",
+      "before": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.16\";",
       "after": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.6\";",
       "expect": ["history.automatic", "history.import", "history.original", "history.timeline", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
@@ -7324,6 +7331,57 @@
       "before": "summary.incomplete_passes > 0",
       "after": "summary.incomplete_passes > 1",
       "expect": ["field.enrollment", "field.export"],
+      "expectBroken": []
+    },
+    "field.enrollment-schema": {
+      "path": "crates/vapor-store/src/schema_groups.rs",
+      "before": "feedback => \"field_memory/feedback.sql\",",
+      "after": "feedback => \"field_memory/schema.sql\",",
+      "expect": [
+        "field.enrollment"
+      ],
+      "expectBroken": [
+        "field.enrollment"
+      ]
+    },
+    "field.enrollment-install": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "db.exec_batch(&crate::schema::optional()?.feedback)?;",
+      "after": "db.exec_batch(&crate::schema::optional()?.memory)?;",
+      "expect": [
+        "field.enrollment"
+      ],
+      "expectBroken": [
+        "field.enrollment"
+      ]
+    },
+    "history.automatic-summary-schema": {
+      "path": "crates/vapor-store/src/schema_groups.rs",
+      "before": "summaries => \"automatic_summaries.sql\",",
+      "after": "summaries => \"digest_calls.sql\",",
+      "expect": [
+        "history.automatic"
+      ],
+      "expectBroken": [
+        "history.automatic"
+      ]
+    },
+    "history.automatic-calls-schema": {
+      "path": "crates/vapor-store/src/schema_groups.rs",
+      "before": "calls => \"digest_calls.sql\",",
+      "after": "calls => \"automatic_summaries.sql\",",
+      "expect": [
+        "history.automatic"
+      ],
+      "expectBroken": [
+        "history.automatic"
+      ]
+    },
+    "history.nearby-repair-schema": {
+      "path": "crates/vapor-store/src/schema_groups.rs",
+      "before": "repair => \"mission_shadow_repair.sql\",",
+      "after": "repair => \"mission_shadow.sql\",",
+      "expect": [],
       "expectBroken": []
     },
     "field.sample-daily": {
@@ -11907,8 +11965,8 @@
     },
     "mission.fuel-late": {
       "path": "crates/vapor-store/src/missions/settlement.rs",
-      "before": "replay.charge(reserved, actual)?;",
-      "after": "replay.charge(reserved, None)?;",
+      "before": "replay.charge(reserved, actual.or(hold))?;",
+      "after": "replay.charge(reserved, hold)?;",
       "expect": ["mission.fuel"],
       "expectBroken": []
     },
@@ -11921,8 +11979,8 @@
     },
     "mission.fuel-claim": {
       "path": "crates/vapord/src/missions.rs",
-      "before": "if !receipt[\"reason\"].is_null() {",
-      "after": "if receipt[\"reason\"].is_null() {",
+      "before": "#[serde(deny_unknown_fields)]\n    struct Receipt {",
+      "after": "struct Receipt {",
       "expect": ["mission.fuel"],
       "expectBroken": []
     },
@@ -12041,8 +12099,8 @@
     "mission.delivery-charge": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "Provisional settlement keeps its estimate.",
-      "after": "Provisional settlement refunds the estimate.",
+      "before": "holds the larger of the estimate and the recorded crossing",
+      "after": "holds the smaller of the estimate and the recorded crossing",
       "expect": ["mission.fuel", "mission.shares", "mission.spare"]
     },
     "mission.delivery-host": {
@@ -12749,6 +12807,61 @@
       "after": "(\"show\", [flag]) if flag == \"--yaml\"",
       "expect": ["mission.history"],
       "expectBroken": []
+    },
+    "mission.fuel-stop-boundary": {
+      "path": "crates/vapor-store/src/missions.rs",
+      "before": "if ledger.mission.balance_microfuel >= 0 {",
+      "after": "if ledger.mission.balance_microfuel > 0 {",
+      "expect": ["mission.fuel"],
+      "expectBroken": []
+    },
+    "mission.fuel-open-correction": {
+      "kind": "document",
+      "path": "docs/mission-delivery.md",
+      "before": "Trail prices the completed turn at 500.15 fuel.",
+      "after": "Trail prices the completed turn at 300 fuel.",
+      "expect": ["mission.fuel"]
+    },
+    "mission.fuel-open-source": {
+      "path": "scripts/test-mission-fuel.py",
+      "before": "assert state[\"balance_microfuel\"] == balance < 0",
+      "after": "assert state[\"balance_microfuel\"] == balance <= 0",
+      "expect": ["mission.fuel"],
+      "expectBroken": []
+    },
+    "mission.fuel-open-control": {
+      "path": "scripts/test-mission-lifecycle.py",
+      "before": "# Keep this child alive after a complete turn crosses the budget.",
+      "after": "# Keep the synthetic child alive after a priced turn.",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.fuel-stop-guide": {
+      "kind": "document",
+      "path": "docs/missions.md",
+      "before": "Spending exactly the balance does not trigger a stop.",
+      "after": "Spending exactly the balance triggers a stop.",
+      "expect": ["mission.fuel"]
+    },
+    "mission.interrupted-balance": {
+      "kind": "document",
+      "path": "docs/missions.md",
+      "before": "spending that triggered a stop, whichever is higher",
+      "after": "spending that triggered a stop, whichever is lower",
+      "expect": ["mission.fuel"]
+    },
+    "mission.replay-hold": {
+      "path": "crates/vapor-store/src/missions/settlement.rs",
+      "before": "replay.charge(reserved, actual.or(hold))?",
+      "after": "replay.charge(reserved, actual)?",
+      "expect": ["mission.fuel"],
+      "expectBroken": []
+    },
+    "mission.fuel-history-control": {
+      "path": "crates/vapor-store/src/missions.rs",
+      "before": "/// Newest first. An opaque run ID resumes the same host and Mission in strict order.",
+      "after": "/// Mission history in reverse order.",
+      "expect": []
     },
     "mission.next-wake": {
       "path": "crates/vapor/src/mission.rs",

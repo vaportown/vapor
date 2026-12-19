@@ -315,11 +315,9 @@ pub(super) fn prune_listings(conn: &SqliteConn, now: u64) -> std::result::Result
     Ok(())
 }
 
-const JOURNAL_GUARDS: &str = include_str!("selection_effects/guards.sql");
-
 pub(super) fn migrate(conn: &SqliteConn) -> std::result::Result<(), String> {
     // The general inbox always has a readable, possibly empty, journal.
-    conn.exec_batch(include_str!("selection_effects.sql"))?;
+    conn.exec_batch(&crate::schema::shared()?.selections)?;
     guard_filled_journal(conn)
 }
 
@@ -327,7 +325,7 @@ pub(super) fn migrate(conn: &SqliteConn) -> std::result::Result<(), String> {
 /// own transaction does.
 pub(super) fn guard_filled_journal(conn: &SqliteConn) -> std::result::Result<(), String> {
     if journal_has_rows(conn)? {
-        conn.exec_batch(JOURNAL_GUARDS)?;
+        conn.exec_batch(&crate::schema::shared()?.guards)?;
     }
     Ok(())
 }
@@ -470,7 +468,7 @@ impl VaporStore {
                     )?
                     .is_empty()
                 {
-                    tx.exec_batch(JOURNAL_GUARDS)?;
+                    tx.exec_batch(&crate::schema::shared()?.guards)?;
                 }
                 tx.execute_cached(
                     PREPARE,

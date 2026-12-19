@@ -4637,6 +4637,37 @@ mod tests {
         assert_eq!(waiting, vec![1, 1]);
     }
 
+    // spec[verify trigger.overlap.policy]
+    // spec[ref trigger.overlap.no-second-session+2]
+    // Exercise the executor's one-slot and two-slot policies independently
+    // of Mission event wakes. Definitions still reject Mission targets.
+    #[tokio::test]
+    async fn starts_without_an_acknowledgement_hold_their_slot_across_replay() {
+        for (limit, policy) in [
+            (1, json!({})),
+            (2, json!({"overlap": "parallel", "parallel": 2})),
+        ] {
+            let label = format!("start-lost-ack-{limit}");
+            let rex = Arc::new(FakeRex::default());
+            let (first, firing, key) = left_start(&label, &rex, false, policy).await;
+            // The host started the reserved session. Lose its reply and
+            // admit a third event before the executor can recover the first.
+            rex.spawn(&key).unwrap();
+            ended(&first);
+            crate::triggers_v2::pass(&first).unwrap();
+            let second = fake(first.restarted(), &rex, &label);
+            second.reload_tasks();
+            for _ in 0..2 {
+                second.run_triggers().await.unwrap();
+                second.runs_settled(0).await;
+                let launches = rex.launched();
+                assert_eq!(launches.len(), limit);
+                assert_eq!(launches.iter().filter(|id| **id == key).count(), 1);
+                assert_eq!(second.trigger_sessions()[&firing.trigger].len(), limit);
+            }
+        }
+    }
+
     // The guard that keeps a test from reaching an actual client: a start in a test
     // whose daemon has no fake Rex client fails its firing with a reason no other
     // test ever sees, and writes no record.

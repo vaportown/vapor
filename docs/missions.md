@@ -90,7 +90,14 @@ With a 0.7.4 or later host, `vapor mission list` and `vapor mission show guide` 
 <!-- claim[trail.record] -->
 One fuel represents one US cent of API-equivalent usage at Trail's reference rates. Your provider's subscription and quota windows govern harness availability. [How Trail measures fuel](https://github.com/vaportown/vapor-trail#fuel-budgets-and-subscription-value)
 
-The example starts with 90 fuel. Its allowance refills continuously at 60 fuel per day, up to 90. Before a pass starts, Vapor sets aside 30 fuel. The agent can finish its work if it uses more. If a pass begins with 30 fuel and uses 42, its balance falls to −12 before refill. At 60 per day, it takes about 16 hours and 48 minutes to reach 30 again.
+<!-- claim[mission.fuel] -->
+The example starts with 90 fuel. Its allowance refills continuously at 60 fuel per day, up to 90. Before a pass starts, Vapor sets aside 30 fuel. The pass can use more than 30 while the Mission has fuel left.
+
+<!-- claim[mission.fuel] -->
+Vapor stops a running session when Trail reports that the pass has spent more than the available balance, including the amount set aside. Spending exactly the balance does not trigger a stop. Trail can count usage while a turn is open. An incomplete record, a missing worker transcript, or a missing price can delay the report until after the session ends.
+
+<!-- claim[mission.fuel] -->
+If a pass begins with 30 fuel and uses 42, its balance falls to −12 before refill. At 60 per day, it takes about 16 hours and 48 minutes to reach 30 again.
 
 | Funding choice | How to use it |
 | --- | --- |
@@ -103,7 +110,7 @@ Use Vapor 0.7.2 or later on the execution host to read or replace a shared allow
 
 Spare capacity adds a condition to the Mission's allowance. It needs a recent meter reading, a matching reference price, and a forecast for that harness. A stale meter, an unknown price, or a distant reset keeps the pass waiting. If you remove and reimport a harness, Vapor waits for a reading from the new enrollment. Use `vapor mission spare guide off` to remove the condition from the brief.
 
-In pass history, **measured** means Trail could price the linked native sessions and their workers. **Estimated** means Vapor kept the reserved amount while it waits for complete evidence. A later receipt corrects the balance at the original settlement time, accounting for intervening grants, refills, and passes.
+In pass history, **measured** means Trail could price the linked native sessions and their workers. **Estimated** means Vapor is waiting for a complete receipt. It holds the reserved amount or the spending that triggered a stop, whichever is higher. A later receipt corrects the balance at the original settlement time, accounting for intervening grants, refills, and passes.
 
 ## Choose the model
 

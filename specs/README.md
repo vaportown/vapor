@@ -26,10 +26,10 @@ The SQLite tests exercise these transitions with real connections in `mission_pa
 
 The permit tests race launch with cancellation. Two intentionally faulty configurations keep a used permit or keep a fenced permit. The [store tests](../crates/vapor-store/src/mission_effects/tests/recovery.rs) also reopen a temporary database after a receiver has applied a prompt but before its acknowledgment arrives. Requeuing the claimed row in the fixture makes the receiver count two applications. A confirmed refusal permits a fresh request.
 
-Two models check proposed behavior beyond the current store tests.
+Two models connect admission and settlement to the running session.
 
-- `MissionFuel.tla` distinguishes reaching a budget from crossing it. It counts a receipt once and requires a stop after crossing, assuming recovery and eventual delivery. The implementation tests stop at reservation and settlement. They do not observe a live turn stopping.
-- `MissionOverlap.tla` counts a reserved launch even before acknowledgment. Three firings compete for one ordinary slot or two example slots for a kept or group Mission. The store tests drive admission directly. Trigger definitions currently reject Mission targets.
+- `MissionFuel.tla` distinguishes reaching a budget from crossing it. It counts a receipt once and requires a stop after crossing, assuming recovery and eventual delivery. The lifecycle tests cover a complete turn after a restart and a correction during an open tool call. The wrapper stops the client in both cases. The host holds the crossing amount when the final price is unavailable. The model leaves out the time Trail needs to price a record and the time the wrapper takes to stop.
+- `MissionOverlap.tla` counts a reserved launch even before acknowledgment. Three firings compete for one ordinary slot or two example slots for a kept or group Mission. The lifecycle test holds a launch reply across a second Mission wake and replays the wake after restart. Separately, `starts_without_an_acknowledgement_hold_their_slot_across_replay` counts host starts for trigger policies with one and two slots. The link from a trigger definition to a Mission remains a design check because definitions reject Mission targets.
 
 ### 4. `NotificationRecord.tla` (`NotificationRecord.cfg`)
 

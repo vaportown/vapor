@@ -264,8 +264,8 @@ impl VaporStore {
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.conn.with_tx(|db| {
-            db.exec_batch(include_str!("../digest_calls.sql"))?;
-            db.exec_batch(include_str!("../automatic_summaries.sql"))?;
+            db.exec_batch(&crate::schema::optional()?.calls)?;
+            db.exec_batch(&crate::schema::optional()?.summaries)?;
             // Retrying a save after a lost response must preserve the original
             // opt-in time, pending sessions and any matching in-flight work.
             let existing = policy(db, host, now)?;
@@ -316,7 +316,7 @@ impl VaporStore {
         };
         inner.conn.with_tx(|db| {
             if !has_options(db)? {
-                db.exec_batch(include_str!("../automatic_summaries.sql"))?;
+                db.exec_batch(&crate::schema::optional()?.summaries)?;
             }
             // A legacy grant can finish its first call after an upgrade.
             // Derive its defaults from the database. A worker may only change

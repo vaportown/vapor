@@ -50,7 +50,7 @@ def executable(path, contents):
 
 
 def delayed_verifier(directory, home):
-    """Intercept one Trail verification in a private copy, then run the packaged verifier."""
+    """Observe the packaged reader and coordinate the synthetic writes in a private copy."""
     stage = home / "digest-release"
     stage.mkdir(mode=0o700)
     for name in ("vapor", "vapord", "vapor-plugin-host"):
@@ -63,6 +63,25 @@ program = Path(__file__).with_name("verify-trail")
 command = sys.argv[1]
 args = [str(program), *sys.argv[1:]]
 arm = Path.home() / ("block-" + command)
+if command == "mission-receipt" and "--live" in args and (Path.home()/"open-turn").exists():
+    payload = sys.stdin.buffer.read()
+    reading = subprocess.run(args, input=payload, stdout=subprocess.PIPE, timeout=10)
+    if reading.returncode == 0:
+        charge = json.loads(reading.stdout).get("observed_microfuel")
+        if charge in (300_000_000, 500_000_000):
+            (Path.home()/f"observed-{charge}").write_bytes(payload)
+    sys.stdout.buffer.write(reading.stdout)
+    sys.exit(reading.returncode)
+if command == "mission-receipt" and (Path.home()/"observed-500000000").exists():
+    # Let the host read the open call once. Keep the retry from overtaking
+    # the fixture while it checks the hold and appends the closing rows.
+    first = Path.home()/"read-open-turn"
+    if first.exists():
+        deadline = time.monotonic() + 8
+        while not (Path.home()/"closed-turn").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+    first.touch()
 if command not in {"summary-verify", "summary-input"} or not arm.exists():
     os.execv(program, args)
 payload = sys.stdin.buffer.read()
@@ -155,7 +174,7 @@ def check_panel(run, prompt, after_checkpoint=False):
 
 
 def replay(directory, spare=False, digest=False, automatic=False, grouped_prompts=None, keep=False,
-           limits=False, edit=False, edit_namespace=None):
+           limits=False, edit=False, edit_namespace=None, fuel=False):
     if edit_namespace is not None:
         if not edit:
             raise RuntimeError("Only the edit replay uses a personal CLI")
@@ -164,7 +183,9 @@ def replay(directory, spare=False, digest=False, automatic=False, grouped_prompt
     directory = directory.resolve()
     with tempfile.TemporaryDirectory(prefix="vm-") as temporary:
         home = Path(temporary).resolve()
-        if digest:
+        if fuel:
+            (home/"open-turn").write_text(str(Path(__file__).with_name("test-mission-fuel.py").resolve()))
+        if digest or fuel:
             directory = delayed_verifier(directory, home)
         sock = home / "v.sock"
         project = home / "src" / "sample"
@@ -173,7 +194,7 @@ def replay(directory, spare=False, digest=False, automatic=False, grouped_prompt
         profile.mkdir()
         tools = home / "bin"
         tools.mkdir()
-        executable(tools / "rex", """import json, os, subprocess, sys
+        executable(tools / "rex", """import json, os, subprocess, sys, time
 from pathlib import Path
 args=sys.argv[1:]
 if args[:2]==["session","ls"]:
@@ -194,6 +215,10 @@ elif args[:2]==["session","new"]:
     with (Path.home()/"wrapper.log").open("ab") as log:
         child=subprocess.Popen(command,cwd=cwd,stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
     with (Path.home()/"wrappers").open("a") as f: print(child.pid,command[-1],file=f)
+    deadline = time.monotonic()+15
+    while (Path.home()/"hold-launch").exists():
+        assert time.monotonic()<deadline, "launch acknowledgment was never released"
+        time.sleep(0.025)
     print(json.dumps({"session_id":"fixture-rex","window_id":"win","block_id":"block"}))
 elif args[:2]==["block","inspect"]:
     print(json.dumps({"child":{"pid":1}}))
@@ -289,17 +314,27 @@ else:
     ident=args[args.index("--session-id")+1]
     project=Path(os.environ["CLAUDE_CONFIG_DIR"])/"projects"/re.sub(r"[^A-Za-z0-9-]","-",os.getcwd())
     project.mkdir(parents=True,exist_ok=True)
-    timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
     first = not (home/"native-run").exists()
     second = not first and not (home/"second-native").exists()
     third = not first and not second and not (home/"third-native").exists()
+    if third:
+        (home/"third-started").write_text(os.environ["VAPOR_TASK_ID"])
+        deadline = time.monotonic()+30
+        while not (home/"release-third").exists():
+            assert time.monotonic()<deadline, "event pass did not resume"
+            time.sleep(0.025)
+    timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
     # The release-event pass uses 500 fuel at the fixture model's reference price.
     usage = {"input_tokens": 400000, "output_tokens": 20000} if third else {"input_tokens": 105, "output_tokens": 11}
     rows=[{"type":"user","uuid":"prompt-"+ident,"timestamp":timestamp,"sessionId":ident,"message":{"content":"Repair the sample project"}},
           {"type":"assistant","uuid":"answer-"+ident,"timestamp":timestamp,"sessionId":ident,"message":{
             "id":"r-"+ident,"model":"claude-fable-5","usage":usage,
             "stop_reason":"end_turn","content":[{"type":"text","text":"Repaired fixture."}]}}]
-    (project/(ident+".jsonl")).write_text("".join(json.dumps(row)+chr(10) for row in rows))
+    if third and (home/"open-turn").exists():
+        import runpy
+        runpy.run_path((home/"open-turn").read_text())["correct"](home,project/(ident+".jsonl"),rows)
+    else:
+        (project/(ident+".jsonl")).write_text("".join(json.dumps(row)+chr(10) for row in rows))
     run=os.environ["VAPOR_TASK_ID"]
     if first:
         if (home/"panel-script").is_file():
@@ -313,6 +348,10 @@ else:
     elif third:
         assert "review-published-17" in args[args.index("--")+1], "exact event missing in next prompt"
         (home/"third-native").write_text(run)
+        # Keep this child alive after a complete turn crosses the budget.
+        # A wrapper that only settles on natural exit will let it continue.
+        time.sleep(20)
+        (home/"continued-after-crossing").touch()
     else:
         assert not (home/"funded-native").exists(), "duplicate funded pass"
         (home/"funded-native").write_text(run)
@@ -402,7 +441,7 @@ else:
                 if spare:
                     replay_spare(directory, home, env, sock, host, brief, profile)
                     return
-                brief.update(daily_microfuel=0, capacity_microfuel=400_000_000, estimate_microfuel=200_000_000)
+                brief.update(daily_microfuel=0, capacity_microfuel=450_000_000, estimate_microfuel=200_000_000)
                 (home / "panel-script").write_text(str(Path(__file__).resolve()))
                 (home / "panel-host").write_text(host)
                 created = command({"kind":"create","brief":brief}, 0, "create")
@@ -456,15 +495,49 @@ else:
                 assert view()["brief"]["work_class"]=="taste"
                 assert history()[0]["state"]=="measured"
                 assert history()[0]["work_class"]=="complex"
+                # spec[verify trigger.overlap.no-second-session+2]
+                # Race the supported event wake with a delayed Rex acknowledgment.
+                # The remaining balance could fund another reservation.
+                (home/"hold-launch").touch()
                 event={"kind":"signal","key":"review.published","event_id":"review-published-17"}
                 revision=view()["revision"]
                 command(event,revision,"publish")
                 command(event,revision,"publish")
+                eventually((home/"third-started").exists, "event pass did not start")
+                live = view()
+                current = live["active_run_id"]
+                assert current and current == (home/"third-started").read_text()
+                assert live["balance_microfuel"] >= brief["estimate_microfuel"]
+                again = dict(event, event_id="review-published-18")
+                pending = command(again, live["revision"], "while-launching")
+                assert pending["pending_wake"] and pending["active_run_id"] == current
+                (home/"hold-launch").unlink()
+                overrun = home / ".local/state/vapor/mission-runs" / current
+                eventually((overrun/"rex").exists, "the host did not acknowledge this pass")
+                daemon.terminate()
+                assert daemon.wait(timeout=10) == 0
+                daemon = subprocess.Popen(daemon_args, env=env, stdout=log, stderr=log)
+                eventually(sock.exists, "daemon did not restart with a live pass")
+                repeated = command(again, view()["revision"], "replay-while-running")
+                assert repeated["active_run_id"] == current
+                assert len(history()) == len((home/"wrappers").read_text().splitlines()) == 3
+                (home/"release-third").touch()
                 eventually((home/"third-native").exists,"named event did not reach the native provider")
+                if fuel:
+                    runpy.run_path((home/"open-turn").read_text())["settle"](
+                        home, overrun, view, history, eventually)
+                    return
                 def all_settled(count):
                     passes=history()
                     return len(passes)==count and all(p["actual_microfuel"] for p in passes)
                 eventually(lambda: all_settled(3),"event-driven pass did not settle",75)
+                # spec[verify mission.fuel.stop]
+                assert not (home/"continued-after-crossing").exists(), "the over-budget child kept running"
+                assert (home/"third-native").read_text() == current
+                owner = (overrun/"wrapper").read_text()
+                assert (overrun/"fuel-stop").read_text() == f"{overrun.name}/{owner}"
+                assert (overrun/"finished").read_bytes() == b"failed", "a live stop must report interruption"
+                assert history()[0]["actual_microfuel"] == 500_000_000
                 assert view()["brief"]["wake"]=={"kind":"manual"}
                 assert len((home/"wrappers").read_text().splitlines())==3
                 spent = sum(p["actual_microfuel"] for p in history())
@@ -642,7 +715,7 @@ def replay_spare(directory, home, env, sock, host, brief, profile):
 
 
 # The archive and release-budget jobs run this same list in isolated processes.
-DEFAULT_CASES = ("lifecycle", "digest", "automatic", "spare", "keep", "edit")
+DEFAULT_CASES = ("lifecycle", "digest", "automatic", "spare", "keep", "edit", "fuel")
 
 
 if __name__ == "__main__":

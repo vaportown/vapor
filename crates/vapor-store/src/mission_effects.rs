@@ -15,8 +15,6 @@ impl super::StoreInner {
     }
 }
 
-const SCHEMA: &str = include_str!("mission_effects.sql");
-
 impl VaporStore {
     /// Whether this process requested the on level, independent of saved tables.
     pub fn mission_effects_enabled(&self) -> bool {
@@ -45,8 +43,8 @@ impl VaporStore {
                     ))?;
                 }
             }
-            conn.exec_batch(include_str!("digest_calls.sql"))?;
-            conn.exec_batch(SCHEMA)
+            conn.exec_batch(&crate::schema::optional()?.calls)?;
+            conn.exec_batch(&crate::schema::optional()?.effects)
         })?;
         inner.mission_effects_enabled = true;
         Ok(())
@@ -86,7 +84,7 @@ fn migrate_inbox(conn: &SqliteConn) -> Result<(), String> {
     {
         return Err("the session inbox has an unrecognized schema".into());
     }
-    conn.exec_batch(include_str!("mission_effect_inbox.sql"))
+    conn.exec_batch(&crate::schema::optional()?.inbox)
 }
 
 mod admission;

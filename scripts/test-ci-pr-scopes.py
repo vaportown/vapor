@@ -318,6 +318,10 @@ class IntegrationScopes(unittest.TestCase):
         self.add("scripts/test-mission-edit.py", "fixture change")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
 
+    def test_live_fuel_fixture_alone_qualifies_the_release_archives(self):
+        self.add("scripts/test-mission-fuel.py", "fixture change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
     def test_runtime_suite_plan_qualifies_the_release_archives(self):
         self.add("scripts/runtime-suites.py", "runtime suite change")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})

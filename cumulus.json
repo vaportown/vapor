@@ -449,6 +449,8 @@
       "sources": [
         {"path": "crates/vapord/src/automatic_summaries.rs"},
         {"path": "crates/vapor-store/src/mission_effects/automatic.rs"},
+        {"path": "crates/vapor-store/src/schema_groups.rs", "line": "summaries => \"automatic_summaries.sql\","},
+        {"path": "crates/vapor-store/src/schema_groups.rs", "line": "calls => \"digest_calls.sql\","},
         {"path": "crates/vapord/src/mission_digest.rs"},
         {"path": "crates/vapor-providers/src/digest.rs"},
         {"path": "crates/vapor/src/history_cli.rs", "contains": "[\"auto-summaries\", options @ ..] => automatic(&client, &home, options).await?"},
@@ -1382,7 +1384,7 @@
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "let input = match admission {", "end": "let (next, _) = rotation.step(input);"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn transcript_limit_frame(&self) -> bool {", "end": "fn delivery_refusal(&self, typed: bool, entered: bool) -> Option<PromptDelivery> {"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CheckOriginalBeforeStop => {", "end": "quota_renewed: false,"}},
-        {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CommitInPlaceSwap {", "end": "active.kill_and_reap();"}}
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CommitInPlaceSwap {", "end": ".write_all(&active.modes.reset_bytes())"}}
       ],
       "targets": [
         {"path": "README.md", "quote": "**At a limit**", "context": "line"},
@@ -1987,7 +1989,8 @@
         {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "let Some(run) = reader.run else { return Ok(()) };", "end": "expire_ranks(db, reader.now)?;"}},
         {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "let op = q.lookup_id.as_deref();", "end": "db.execute_cached(\"UPDATE _field_feedback_pass SET observed_unkeyed=1 WHERE project=?1 AND run=?2 AND observed_unkeyed=0\",&scope)?;"}},
         {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "let old=db.query_cached(\"SELECT id,fingerprint,policy_hash,pages,until_sec FROM _field_feedback_lookup WHERE pass_id=?1 AND operation=?2\",&keys)?;", "end": "|| pages.get(&q.offset).is_some_and(|prior| *prior != rows);"}},
-        {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "if enrollment.mode == Mode::Off {", "end": "db.exec_batch(include_str!(\"feedback.sql\"))?;"}},
+        {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "if enrollment.mode == Mode::Off {", "end": "db.exec_batch(&crate::schema::optional()?.feedback)?;"}},
+        {"path": "crates/vapor-store/src/schema_groups.rs", "line": "feedback => \"field_memory/feedback.sql\","},
         {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "\"SELECT mode,until_sec FROM _field_feedback_policy WHERE project=?1\",", "end": "db.execute_cached(\"INSERT INTO _field_feedback_policy(project,mode,until_sec,seed) VALUES(?1,?2,?3,randomblob(16))\","}},
         {"path": "crates/vapor-store/src/field_memory/feedback.sql", "range": {"start": "CREATE TRIGGER IF NOT EXISTS field_feedback_drop_pass AFTER DELETE ON _field_feedback_pass BEGIN", "end": "DELETE FROM _field_feedback_pass WHERE project=OLD.project;"}},
         {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "let setup=db.query_cached(\"SELECT p.seed,p.mode,p.until_sec,t.pass_id,t.phase,t.offered,t.response FROM _field_feedback_policy p JOIN _field_feedback_pass t ON t.project=p.project WHERE t.project=?1 AND t.run=?2 AND p.until_sec>?3 AND p.observer_failed=0\", &[scope[0].clone(),scope[1].clone(),now.into()])?;", "end": "let mut reader = match Reader::open(db, host, project, Some(run), now, check)? {"}},
@@ -2746,8 +2749,8 @@
       "statement": "Vapor stages a versioned Trail reader beside the CLI. The staging script and history importer use the release checksums for the selected target.",
       "sources": [
         {"path": "scripts/stage-trail.sh", "range": {"start": "x86_64-pc-windows-msvc) suffix=.exe ;;", "end": "mv -f \"$stage\" \"$dest/$name\""}},
-        {"path": "scripts/test-release-archive.py", "line": "assert subprocess.check_output([str(extracted / \"vapor\"), \"trail\", \"--version\"], text=True, timeout=10).strip() == \"vapor-trail 0.6.14\""},
-        {"path": "scripts/stage-trail.sh", "line": "version=0.6.14"},
+        {"path": "scripts/test-release-archive.py", "line": "assert subprocess.check_output([str(extracted / \"vapor\"), \"trail\", \"--version\"], text=True, timeout=10).strip() == \"vapor-trail 0.6.16\""},
+        {"path": "scripts/stage-trail.sh", "line": "version=0.6.16"},
         {"path": "scripts/stage-trail.sh", "line": "name=vapor-trail-$version$suffix"},
         {"path": ".github/workflows/windows-host-qualification.yml", "line": "run: sh scripts/stage-trail.sh target/windows-trail x86_64-pc-windows-msvc"},
         {"path": ".github/workflows/windows-host-qualification.yml", "range": {"start": "$files += $reader[0].FullName", "end": "throw \"The extracted Windows Trail reader differs from the release pin.\""}},
@@ -3254,7 +3257,7 @@
         {"path": "crates/vapord/src/state.rs", "line": "self.follow_forum_switch(&db);"},
         {"path": "crates/vapor-store/src/lib.rs", "range": {"start": "let question = match &guard.forum_events {", "end": "before.record_if_answered(conn, host, &ch.pk, now_ms)?;"}},
         {"path": "crates/vapord/src/command.rs", "line": "let mission_supervisor = state.spawn_mission_supervisor();"},
-        {"path": "crates/vapord/src/missions.rs", "range": {"start": "pub fn spawn_mission_supervisor(&self) -> tokio::task::JoinHandle<()> {", "end": "let delay = match state.mission_tick(now).await {"}},
+        {"path": "crates/vapord/src/missions.rs", "range": {"start": "pub fn spawn_mission_supervisor(&self) -> tokio::task::JoinHandle<()> {", "end": "let delay = match self.mission_tick(now).await {"}},
         {"path": "crates/vapord/src/missions/forum_wake.rs", "range": {"start": "pub(crate) fn reconcile_forum_wakes(&self, now_ms: u64) -> Result<usize, String> {", "end": "db.mission_forum_reconcile(&self.host_id().0, now_ms)"}},
         {"path": "crates/vapor-store/src/forum_events.rs", "range": {"start": "pub fn record_forum_events(&self, host: Option<&str>, now_ms: u64) -> Result<(), String> {", "end": "guard.forum_events = host.map(str::to_owned);"}},
         {"path": "crates/vapor-store/src/schema_inputs.rs", "line": "include_str!(\"events.sql\"),"}
@@ -3271,11 +3274,22 @@
     },
     "mission.fuel": {
       "maxAgeDays": 120,
-      "statement": "A Mission starts with its savings cap, accrues its daily allowance over time, and reserves the estimate before a pass. The pass can finish in debt. An unfunded wake waits for a refill or grant. A late receipt corrects a prior estimate.",
+      "statement": "A Mission starts with its savings cap, accrues its daily allowance over time, and reserves the estimate before a pass. The host stops a running session when a measured charge exceeds the reservation and remaining balance together. The pass can finish in debt. An unfunded wake waits for a refill or grant. Until the final receipt arrives, the host holds the larger of the estimate and the charge that triggered a stop.",
       "scope": "The worked example has no intervening charges, grants, or rate changes. Check the historical host boundary separately from the CLI version.",
       "sources": [
         {"path": ".spec/index.json", "pointer": "/statements/fuel.price.basis/text"},
         {"path": ".spec/index.json", "pointer": "/statements/fuel.price.basis/status"},
+        {"path": ".spec/index.json", "pointer": "/statements/mission.fuel.stop/text"},
+        {"path": ".spec/index.json", "pointer": "/statements/mission.fuel.stop/status"},
+        {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "pub fn mission_request_fuel_stop(", "end": "pub fn mission_run(&self, host: &str, id: &str) -> Result<Option<StoredMissionRun>, String> {"}},
+        {"path": "crates/vapor-store/src/missions.sql", "line": "observed INTEGER NOT NULL CHECK(observed>0)"},
+        {"path": "crates/vapord/src/missions/live_fuel.rs"},
+        {"path": "scripts/test-mission-fuel.py"},
+        {"path": "scripts/test-mission-lifecycle.py", "line": "DEFAULT_CASES = (\"lifecycle\", \"digest\", \"automatic\", \"spare\", \"keep\", \"edit\", \"fuel\")"},
+        {"path": "crates/vapord/src/missions.rs", "line": "tokio::join!(live_fuel::watch(&state), state.schedule_missions());"},
+        {"path": "crates/vapord/src/state.rs", "line": "self.mission_meter().notify_one();"},
+        {"path": "crates/vapor-providers/src/mission_receipts.rs", "range": {"start": "pub fn request_fuel_stop(home: &Path, run: &str) -> io::Result<()> {", "end": "pub fn start_segment(home: &Path, run: &str, token: LeaseToken) -> io::Result<()> {"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "if self.config.fuel_stop_due(&mut fuel_check) {", "end": "let mut client_reported = false;"}},
         {"path": "docs/mission-delivery.md", "line": "On a 0.7.4 host, both 0.7.3 and 0.7.4 clients showed **waiting for fuel** when an answer arrived before the Mission had repaid its fuel debt. The test covered a daily refill and a zero-refill Mission. Reusing a consumed question at a later checkpoint left the Mission idle. [Vapor 0.7.4](https://github.com/vaportown/vapor/releases/tag/v0.7.4) · [List, detail, and terminal regressions](https://github.com/vaportown/vapor/pull/84)", "url": "https://github.com/vaportown/vapor/releases/tag/v0.7.4"},
         {"path": "crates/vapor/src/mission.rs", "line": "const UNIT: i64 = 1_000_000;"},
         {"path": "crates/vapor/src/mission.rs", "range": {"start": "fn amount(s: &str) -> Result<i64, String> {", "end": "fn fuel(amount: i64) -> String {"}},
@@ -3293,22 +3307,21 @@
         {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "pub fn mission_settle_receipt(", "end": "if run.estimated_settlement && !settlement::replay(db,&mut s,id)? {"}},
         {"path": "crates/vapor-store/src/missions/settlement.rs"},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "fn pass_state(entry: &StoredMissionRun, home: &FsPath, rex_available: bool) -> &'static str {", "end": "return \"estimated\";"}},
-        {"path": "crates/vapord/src/missions.rs", "range": {"start": "async fn measured(home: &FsPath, run: &MissionRun) -> Option<MeasuredFuel> {", "end": "MeasuredFuel::new(microfuel, basis).ok()"}},
+        {"path": "crates/vapord/src/missions.rs", "range": {"start": "async fn measured(home: &FsPath, run: &MissionRun) -> Option<MeasuredFuel> {", "end": "MeasuredFuel::new(amount, basis).ok()"}},
         {"path": "scripts/test-mission-lifecycle.py", "range": {"start": "assert balance < 0 and view()[\"balance_microfuel\"] == balance", "end": "assert final[\"reserved_microfuel\"] == estimate"}}
       ],
       "targets": [
-        {"path": "README.md", "quote": "Set a daily fuel allowance", "context": "line"},
         {"path": "docs/missions.md", "quote": "--event release.published", "context": "line"},
         {"path": "docs/missions.md", "quote": "With a 0.7.4 or later host", "context": "line"},
-        {"path": "docs/missions.md", "quote": "Its allowance refills continuously", "context": "line"},
         {"path": "docs/missions.md", "quote": "| A fixed allowance |", "context": "line"},
         {"path": "docs/missions.md", "quote": "| A one-time allocation |", "context": "line"},
         {"path": "docs/missions.md", "quote": "In pass history, **measured**", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "A tool call stays open", "context": "line"},
         {"path": "docs/mission-delivery.md", "quote": "On a 0.7.4 host, both", "context": "line"},
         {"path": "docs/mission-delivery.md", "quote": "The host accrues allowance", "context": "line"}
       ],
       "terms": ["waiting for fuel", "daily fuel allowance", "one-time allocation", "vapor mission grant"],
-      "review": "Compare the example with the create command. Subtract the measured amount from the starting balance and compute when the next estimate fits. Check list and show after a wake with zero daily fuel. Run the grant retry and late receipt tests with a refill and a cap.",
+      "review": "Compare the example with the create command. Check that equality permits the pass to continue and a priced crossing stops its client, including after a restart. Subtract the measured amount from the starting balance and compute when the next estimate fits. Check list and show after a wake with zero daily fuel. Run the grant retry and late receipt tests with a refill and a cap.",
       "dependsOn": ["mission.commands"]
     },
     "mission.shares": {

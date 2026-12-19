@@ -99,8 +99,70 @@ pub fn mark_checkpoint(home: &Path, run: &str) -> io::Result<()> {
     mark(&run_dir(home, run)?.join("checkpoint"))
 }
 
+/// Only the wrapper that claimed this pass can act on its stop request.
+pub fn request_fuel_stop(home: &Path, run: &str) -> io::Result<()> {
+    let dir = run_dir(home, run)?;
+    if completion(&dir)?.is_some() {
+        return Ok(());
+    }
+    let Claim::Owner(owner) = claim(&dir)? else {
+        return Err(io::Error::other("no active Mission wrapper"));
+    };
+    let bytes = format!("{run}/{owner}");
+    let path = dir.join("fuel-stop");
+    match publish(&path, bytes.as_bytes()) {
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && fuel_stop_requested(home, run, owner) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+pub fn fuel_stop_requested(home: &Path, run: &str, pid: u32) -> bool {
+    let Ok(dir) = run_dir(home, run) else {
+        return false;
+    };
+    if !dir.join("fuel-stop").is_file() {
+        return false;
+    }
+    let expected = format!("{run}/{pid}");
+    read_marker_bounded(&dir, "fuel-stop", expected.len())
+        .is_ok_and(|marker| marker.as_deref() == Some(expected.as_bytes()))
+        && claim(&dir).ok() == Some(Claim::Owner(pid))
+        && matches!(completion(&dir), Ok(None))
+}
+
+fn segment(dir: &Path, token: LeaseToken) -> PathBuf {
+    dir.join(format!("segment-{}", token.0))
+}
+
 pub fn start_segment(home: &Path, run: &str, token: LeaseToken) -> io::Result<()> {
-    mark(&run_dir(home, run)?.join(format!("segment-{}", token.0)))
+    mark(&segment(&run_dir(home, run)?, token))
+}
+
+// spec[impl mission.fuel.stop]
+/// Require a transcript before the child can run. Only a definite failure
+/// to start the child cancels that requirement. An interruption, or an
+/// error after spawn, leaves the segment in the pass.
+pub fn spawn_segment<T>(
+    home: &Path,
+    run: &str,
+    token: LeaseToken,
+    spawn: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let dir = run_dir(home, run)?;
+    let path = segment(&dir, token);
+    // A repeated lease cannot take ownership of an earlier launch.
+    publish(&path, b"1")?;
+    let child = spawn();
+    if child.is_err() {
+        fs::remove_file(path)?;
+        File::open(dir)?.sync_all()?;
+    }
+    child
 }
 
 pub fn observe(home: &Path, run: &str, token: LeaseToken, source: &Source) -> io::Result<()> {
@@ -190,6 +252,10 @@ fn parse_claim(bytes: &[u8]) -> io::Result<Claim> {
 }
 
 fn read_marker(dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    read_marker_bounded(dir, name, FENCED.len())
+}
+
+fn read_marker_bounded(dir: &Path, name: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
     // The configured root may be an alias. The pass and its marker may not.
     let (root, pass) = dir
         .parent()
@@ -203,9 +269,9 @@ fn read_marker(dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     if !private_file::owned_private_regular(&file)? {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    // FENCED is the longest marker. Keep one extra byte to reject a prefix.
-    let mut bytes = Vec::with_capacity(FENCED.len() + 1);
-    file.take(FENCED.len() as u64 + 1).read_to_end(&mut bytes)?;
+    // Keep one extra byte to reject a prefix.
+    let mut bytes = Vec::with_capacity(limit + 1);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     Ok(Some(bytes))
 }
 
@@ -432,6 +498,57 @@ mod tests {
         assert!(result.is_err() && !wrote);
     }
 
+    // spec[verify mission.fuel.stop]
+    #[test]
+    fn only_a_definite_spawn_failure_can_release_its_own_segment() {
+        let home =
+            std::env::temp_dir().join(format!("vapor-segments-{:032x}", rand::random::<u128>()));
+        let run = "mission-0123456789abcdef0123456789abcdef";
+        prepare(&home, run).unwrap();
+        let current = || sources(&home, run).unwrap();
+        let first = LeaseToken(1);
+        let source = Source {
+            harness: "claude".into(),
+            id: "first".into(),
+            path: home.join("first.jsonl"),
+        };
+        spawn_segment(&home, run, first, || Ok(())).unwrap();
+        observe(&home, run, first, &source).unwrap();
+        let failed = spawn_segment(&home, run, LeaseToken(2), || {
+            assert!(current().is_none());
+            Err::<(), _>(io::ErrorKind::NotFound.into())
+        });
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(current(), Some(vec![(first, source)]));
+
+        let third = LeaseToken(3);
+        spawn_segment(&home, run, third, || Ok(())).unwrap();
+        // Assembly can fail even after the child starts. A repeat launch
+        // must neither run a second child nor erase the missing source.
+        let repeated = spawn_segment::<()>(&home, run, third, || panic!("duplicate spawn"));
+        assert_eq!(repeated.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(current().is_none());
+        observe(
+            &home,
+            run,
+            third,
+            &Source {
+                harness: "claude".into(),
+                id: "third".into(),
+                path: home.join("third.jsonl"),
+            },
+        )
+        .unwrap();
+        assert_eq!(current().unwrap().len(), 2);
+
+        let interrupted = std::panic::catch_unwind(|| {
+            let _ = spawn_segment::<()>(&home, run, LeaseToken(4), || panic!("interrupted"));
+        });
+        assert!(interrupted.is_err());
+        assert!(current().is_none());
+        fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn invalid_process_numbers_cannot_claim_a_pass() {
         let home =
@@ -441,6 +558,51 @@ mod tests {
         let invalid = [0, u32::MAX].map(|pid| claim_wrapper(&home, run, pid).is_err());
         fs::remove_dir_all(home).unwrap();
         assert_eq!(invalid, [true, true]);
+    }
+
+    // spec[verify mission.fuel.stop]
+    #[test]
+    fn a_fuel_stop_obeys_the_same_claim_as_wrapper_recovery() {
+        let home = std::env::temp_dir().join(format!("vapor-stop-{:032x}", rand::random::<u128>()));
+        let run = "mission-0123456789abcdef0123456789abcdef";
+        let other = "mission-fedcba9876543210fedcba9876543210";
+        prepare(&home, run).unwrap();
+        prepare(&home, other).unwrap();
+        assert!(fence_unstarted_wrapper(&home, run).unwrap());
+        assert!(request_fuel_stop(&home, run).is_err());
+        let dir = run_dir(&home, other).unwrap();
+        publish(&dir.join("wrapper"), u32::MAX.to_string().as_bytes()).unwrap();
+        assert!(wrapper_claimed(&home, other).is_err());
+        let result = request_fuel_stop(&home, other);
+        let accepted = fuel_stop_requested(&home, other, u32::MAX);
+        fs::remove_dir_all(home).unwrap();
+        assert!(result.is_err());
+        assert!(!accepted);
+    }
+
+    // spec[verify mission.fuel.stop]
+    #[test]
+    fn a_fuel_stop_only_reaches_the_wrapper_of_the_overdrawn_pass() {
+        let home = std::env::temp_dir().join(format!("vapor-stop-{:032x}", rand::random::<u128>()));
+        let run = "mission-0123456789abcdef0123456789abcdef";
+        let other = "mission-fedcba9876543210fedcba9876543210";
+        prepare(&home, run).unwrap();
+        prepare(&home, other).unwrap();
+        claim_wrapper(&home, run, 101).unwrap();
+        claim_wrapper(&home, other, 101).unwrap();
+        assert!(!fuel_stop_requested(&home, run, 101));
+        request_fuel_stop(&home, run).unwrap();
+        request_fuel_stop(&home, run).unwrap();
+        assert!(fuel_stop_requested(&home, run, 101));
+        assert!(!fuel_stop_requested(&home, run, 102));
+        assert!(!fuel_stop_requested(&home, other, 101));
+        let marker = fs::read(run_dir(&home, run).unwrap().join("fuel-stop")).unwrap();
+        publish(&run_dir(&home, other).unwrap().join("fuel-stop"), &marker).unwrap();
+        assert!(!fuel_stop_requested(&home, other, 101));
+        assert!(request_fuel_stop(&home, other).is_err());
+        finish_wrapper(&home, run, 101, false).unwrap();
+        assert!(!fuel_stop_requested(&home, run, 101));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
