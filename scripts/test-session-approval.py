@@ -66,6 +66,15 @@ if os.environ.get("FIXTURE_IDLE"):
                 time.sleep(.05)
         while refused(os.environ):
             time.sleep(.25)
+        # spec[verify summary.turn.automatic] spec[verify helper.vendor-setting]
+        # The wrapper link also renews the check after a host restart.
+        args = ["history", "auto-summaries"]
+        check = json.loads(cli(*args, "check"))
+        assert check == {"gate": "off" if phase == "authorized" else "enabled", "last_check": "unknown"}
+        for options in [["status"], ["models"], ["off"], ["check", "another-session"]]:
+            denied = subprocess.run([os.environ["FIXTURE_CLI"], *args, *options],
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+            assert denied.returncode and not denied.stdout
         # This session knows the original file's ID. It was never granted a copy.
         assert refused(os.environ, "cat", (home / "file-id").read_text())
         assert refused(os.environ, "meta", (home / "file-id").read_text())
@@ -865,6 +874,12 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired
                 return sum(e["type"] == "session.started" and e["data"].get("wrapper_session") == subject["session_id"]
                            for e in page["events"])
             assert start_count() == 1
+            # The disposable profile has no conversation text. Only its personal
+            # client can change the policy, even with a live session on this host.
+            summaries = "/v1/history/auto-summaries"
+            assert request(summaries, owner=True)[1]["revision"] == 0
+            settings = {"action":"on", "source":"claude", "daily_fuel":2, "turn_fuel":1}
+            assert request(summaries, settings, owner=True)[1]["enabled"]
             idle_host.terminate()
             idle_host.wait(timeout=5)
             with process(host, project, env):
@@ -872,6 +887,9 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired
                 (home / "idle-restarted").touch()
                 wait_for((home / "idle-renewed").exists, "the silent session lost access on restart", 20)
                 assert start_count() == 1 and wrapper.poll() is None
+                policy = request(summaries, owner=True)[1]
+                assert policy["enabled"] and policy["used_microfuel"] == 0 and policy["revision"] == 1
+                assert not request(summaries, {"action":"off"}, owner=True)[1]["enabled"]
                 (home / "idle-exit").touch()
                 assert wrapper.wait(timeout=10) == 0
                 # Earlier test wrappers were interrupted. Their sockets should

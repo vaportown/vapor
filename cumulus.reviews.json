@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Source da8e6de6 with the automatic worker, queue, and packaged regression diff 6253c0e255a8. Reviewed history_cli, policy, helper, and all 11 passages. Packaged automatic and digest runs verified two chapters, pre-consent exclusion, repeated settings, local interruption and oversize handling, and settlement after withdrawal. Eight more turns from an older conversation triggered no extra Trail processes during 32 events and one final check after the deadline. Five terminal replays covered idle, busy, sign-in, and restart cases. Seat, plan, and withdrawal changes during confirmation all stopped before reservation.",
-    "fingerprint": "1f1ba581848bbab1c775eb1a7aa1e5731653d718a1e78ac5df6a4019249fa049"
+    "evidence": "Replayed the automatic, manual digest, and session approval fixtures against dbe85607 with the session check. A live wrapper observed pre-consent exclusion, capacity, turn and chapter publication, turn-only recovery, and withdrawal. Interrupted and oversized turns stayed local. A private host restart retained scope. The client sent exactly one request on 401, 403, 404, and 503. The handler inspected the session binding in place, and only the two labels crossed the session boundary.",
+    "fingerprint": "bbe2fd539c974b4f77e3777b921b658af0322f2ecc2b767aec529fc73ec54549"
   },
   "history.import": {
     "assessment": "supported",
