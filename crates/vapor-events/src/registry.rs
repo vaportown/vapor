@@ -285,7 +285,7 @@ pub const FAMILIES: &[Family] = &[
             fact("machine.woke"),
             fact("machine.sleeping"),
             fact("machine.power.changed"),
-            fact("machine.presence.changed"),
+            live(fact("machine.presence.changed")),
         ],
     },
     Family {

@@ -75,6 +75,7 @@ enum Command {
     Files(Vec<String>),
     Directory,
     Notification(Vec<String>),
+    Presence(Vec<String>),
     Connection(Vec<String>),
     Ask(Vec<String>),
     Report(Vec<String>),
@@ -261,6 +262,7 @@ where
         "files" => Ok(Command::Files(iter.collect())),
         "trigger" | "triggers" => Ok(Command::Trigger(iter.collect())),
         "notification" | "notifications" => Ok(Command::Notification(iter.collect())),
+        "presence" => Ok(Command::Presence(iter.collect())),
         "connection" | "connections" => Ok(Command::Connection(iter.collect())),
         "ask" => Ok(Command::Ask(iter.collect())),
         "report" => Ok(Command::Report(iter.collect())),
@@ -1415,6 +1417,7 @@ USAGE:
   vapor sync --help                       Inspect the local queue and recover edits
   vapor trigger --help                    Run actions when events happen on this host
   vapor notification --help               Read and answer what needs you on this host
+  vapor presence [wait --until available] Check whether the person is free before you interrupt
   vapor ask <question...>                 From a session: ask the person and wait for the answer
   vapor report <title...> [--problem]     From a session: leave the person a report
   vapor land [<number|url>] [--no-merge] [--wait]  Watch checks. Use --no-merge to skip merging, or --wait to wait.
@@ -1649,6 +1652,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Directory => crate::file_cli::directory::terminal().await,
         Command::Trigger(args) => crate::trigger_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
+        Command::Presence(args) => crate::presence_cli::run(&args).await,
         Command::Connection(args) => crate::connection_cli::run(&args).await,
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
         Command::Report(args) => crate::notification_cli::run_report(&args).await,

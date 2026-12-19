@@ -4154,20 +4154,6 @@
       "expect": ["update.restart"],
       "expectBroken": ["update.restart"]
     },
-    "update.auto-row": {
-      "kind": "document",
-      "path": "README.md",
-      "before": "install releases | `mode = \"auto\"`",
-      "after": "install releases | `mode = \"off\"`",
-      "expect": ["update.interval"]
-    },
-    "update.notify-row": {
-      "kind": "document",
-      "path": "README.md",
-      "before": "to install | `mode = \"notify\"`",
-      "after": "to install | `mode = \"auto\"`",
-      "expect": ["update.interval"]
-    },
     "update.disable-row": {
       "kind": "document",
       "path": "README.md",

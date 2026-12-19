@@ -4,6 +4,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=src/process/macos_writers.c");
     println!("cargo:rerun-if-changed=src/host_health/macos.m");
+    println!("cargo:rerun-if-changed=src/presence/macos.m");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -20,5 +21,21 @@ fn main() {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
         println!("cargo:rustc-link-lib=objc");
+    }
+    #[cfg(feature = "presence")]
+    {
+        cc::Build::new()
+            .file("src/presence/macos.m")
+            .flag("-fobjc-arc")
+            .compile("vapor_presence");
+        for framework in [
+            "Foundation",
+            "IOKit",
+            "CoreGraphics",
+            "CoreAudio",
+            "CoreMediaIO",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
     }
 }

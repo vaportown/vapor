@@ -2585,7 +2585,7 @@
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "const TRAIL_WAIT_REPORT: &str = \"trail session-waits\";", "end": "| TRAIL_WAIT_REPORT"}},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "pub(crate) fn begin(args: &[String]) -> Run {", "end": "run.signed_in_before = recorder.paths().cloud.exists();"}},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "if passive(self.command) {", "end": "recorder.daily_active();"}},
-        {"path": "crates/vapor/src/telemetry.rs", "line": "const AGENT_COMMANDS: &[&str] = &[\"event\", \"report\", \"notification\", \"ask\", \"land\"];"},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "const AGENT_COMMANDS: &[&str] = &[\"event\", \"report\", \"notification\", \"presence\", \"ask\", \"land\"];"},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "pub(crate) fn command_name(args: &[String]) -> &'static str {", "end": "_ => \"unknown\","}},
         {"path": "crates/vapor/src/trail.rs", "range": {"start": "pub(crate) fn is_wait_report(mut args: &[String]) -> bool {", "end": "command => return command == \"session-waits\","}},
         {"path": "crates/vapor-telemetry/src/event.rs", "range": {"start": "impl App {", "end": "pub enum Event {"}},

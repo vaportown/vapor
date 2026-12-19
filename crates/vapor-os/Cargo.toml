@@ -19,6 +19,8 @@ host-health = [
     "windows-sys/Win32_System_Power",
     "windows-sys/Win32_System_WindowsProgramming",
 ]
+# What the host can read about the person at its console, for the daemon's presence.
+presence = []
 # The store selects the native SQLite implementation through this interface.
 sqlite = ["dep:rusqlite"]
 sqlite-backup = ["sqlite", "rusqlite/backup"]

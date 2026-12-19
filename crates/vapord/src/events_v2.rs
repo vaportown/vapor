@@ -856,6 +856,9 @@ pub(crate) fn routes(
         .fallback(not_found);
     let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         routes
+            // Presence stays on the host: never through Cloud Relay or another interface.
+            // spec[impl person.presence.stays-on-host]
+            .merge(crate::presence::routes())
             .merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
             .merge(
                 crate::session_approval::routes(enrollment).layer(axum::Extension(guard.clone())),
@@ -1143,6 +1146,17 @@ fn filter(query: &PageQuery) -> EventFilter {
     }
 }
 
+/// Removes the events that stay on this host from a page read off it: presence
+/// changes never leave through Cloud Relay or a listener on another interface.
+/// `next` still moves past them, so the reader does not scan them again.
+// spec[impl person.presence.stays-on-host]
+fn withhold_host_only(rule: HostRule, page: &mut Page) {
+    if !matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        page.events
+            .retain(|event| event.event_type.as_str() != vapor_events::presence::CHANGED);
+    }
+}
+
 /// One page of the log, read on the blocking pool (see [`log_position`]).
 async fn read_page(
     state: &DaemonState,
@@ -1163,7 +1177,11 @@ async fn read_page(
 
 // spec[impl event.log.single]
 // spec[impl event.cursor.resume]
-async fn events_page(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Response {
+async fn events_page(
+    State(state): State<DaemonState>,
+    axum::Extension(rule): axum::Extension<HostRule>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let query = match PageQuery::parse(raw.as_deref()) {
         Ok(query) => query,
         Err(err) => return bad_request(err),
@@ -1175,11 +1193,12 @@ async fn events_page(State(state): State<DaemonState>, RawQuery(raw): RawQuery) 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(query.wait_secs);
     loop {
         head.mark_unchanged();
-        let page = match read_page(&state, query.after, query.limit, &filter).await {
+        let mut page = match read_page(&state, query.after, query.limit, &filter).await {
             Ok(page) => page,
             Err(err) => return unavailable(err),
         };
         let empty = page.events.is_empty() && page.gap.is_none();
+        withhold_host_only(rule, &mut page);
         if !empty || query.wait_secs == 0 || *closed.borrow() {
             return Json(page).into_response();
         }
@@ -1196,6 +1215,7 @@ async fn events_page(State(state): State<DaemonState>, RawQuery(raw): RawQuery) 
 async fn events_stream(
     ws: WebSocketUpgrade,
     State(state): State<DaemonState>,
+    axum::Extension(rule): axum::Extension<HostRule>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     let query = match PageQuery::parse(raw.as_deref()) {
@@ -1205,7 +1225,7 @@ async fn events_stream(
         Ok(_) => return bad_request("the stream takes after, type, and subject only".into()),
         Err(err) => return bad_request(err),
     };
-    ws.on_upgrade(move |socket| stream(socket, state, query))
+    ws.on_upgrade(move |socket| stream(socket, state, rule, query))
 }
 
 async fn send(socket: &mut WebSocket, frame: &StreamFrame) -> Result<(), ()> {
@@ -1220,7 +1240,7 @@ async fn send(socket: &mut WebSocket, frame: &StreamFrame) -> Result<(), ()> {
 /// recorded. The stream reads the log itself, so a slow reader only waits; it never
 /// skips an event or receives a substitute.
 // spec[impl event.cursor.resume]
-async fn stream(mut socket: WebSocket, state: DaemonState, query: PageQuery) {
+async fn stream(mut socket: WebSocket, state: DaemonState, rule: HostRule, query: PageQuery) {
     let filter = filter(&query);
     let mut after = query.after;
     let mut head = state.event_log().head.subscribe();
@@ -1242,7 +1262,7 @@ async fn stream(mut socket: WebSocket, state: DaemonState, query: PageQuery) {
             break;
         }
         head.mark_unchanged();
-        let page = match read_page(&state, after, STREAM_BATCH, &filter).await {
+        let mut page = match read_page(&state, after, STREAM_BATCH, &filter).await {
             Ok(page) => page,
             Err(_) => break,
         };
@@ -1260,6 +1280,7 @@ async fn stream(mut socket: WebSocket, state: DaemonState, query: PageQuery) {
             return;
         }
         let caught_up = page.events.len() < STREAM_BATCH;
+        withhold_host_only(rule, &mut page);
         for event in page.events {
             if send(
                 &mut socket,
