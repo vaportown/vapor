@@ -14,7 +14,7 @@ import textwrap
 import unittest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
-ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "local_files", "paired_preview", "client", "release", "apple_sdk", "windows"}
+ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "local_files", "paired_preview", "client", "release", "release_version", "apple_sdk", "windows"}
 
 
 def run_block(marker):
@@ -71,6 +71,8 @@ class IntegrationScopes(unittest.TestCase):
         seed.git("init", "-q", "-b", "main")
         seed.git("config", "user.name", "Fixture")
         seed.git("config", "user.email", "fixture@example.invalid")
+        cls.manifest = '[workspace.package]\nversion = "1.2.3"\nedition = "2024"\nlicense = "MIT"\n'
+        seed.add("Cargo.toml", cls.manifest)
         seed.add("docs/note.md", "old")
         seed.add("specs/unchanged.cfg", "stays in this directory")
         seed.add("specs/RemovalFixture.cfg", "model")
@@ -118,6 +120,41 @@ class IntegrationScopes(unittest.TestCase):
         self.assertEqual(values.keys(), ALL)
         self.assertTrue(all(v in ("true", "false") for v in values.values()))
         return {scope for scope, value in values.items() if value == "true"}
+
+    def test_new_workspace_version_checks_official_sizes_on_any_branch(self):
+        self.add("Cargo.toml", "[workspace.package]\nversion = '1.2.4'\n")
+        base, head = self.integrate()
+        # The job measures committed inputs, even if a prior step edits the checkout.
+        (self.root / "Cargo.toml").write_text(self.manifest)
+        self.assertLessEqual({"release", "release_version"}, self.scopes(base, head))
+
+    def test_dependency_version_alone_keeps_one_build_per_target(self):
+        self.add("Cargo.toml", self.manifest + '[workspace.dependencies]\nexample = { version = "1.2.4" }\n')
+        selected = self.scopes(*self.integrate())
+        self.assertIn("release", selected)
+        self.assertNotIn("release_version", selected)
+
+    def test_base_only_version_bump_does_not_mark_a_topic_for_release(self):
+        self.add("Cargo.toml", self.manifest + '[workspace.dependencies]\nexample = "2"\n')
+        head = self.commit()
+        self.git("switch", "-q", "main")
+        self.add("Cargo.toml", self.manifest.replace("1.2.3", "1.2.4"))
+        self.commit("advance the base version")
+        self.git("merge", "-q", "--no-ff", "--no-edit", "topic")
+        selected = self.scopes(self.original, head)
+        self.assertIn("release", selected)
+        self.assertNotIn("release_version", selected)
+
+    def test_release_build_and_mac_timeout_use_the_same_decision(self):
+        ci = WORKFLOW.read_text()
+        build = WORKFLOW.with_name("release-build.yml").read_text()
+        self.assertIn("release_version: ${{ steps.filter.outputs.release_version }}", ci)
+        self.assertIn("check_official_size: ${{ startsWith(github.head_ref, 'release/') || "
+                      "needs.changes.outputs.release_version == 'true' }}", ci)
+        self.assertIn("check_official_size:", build)
+        self.assertRegex(build, r"timeout-minutes: .*aarch64-apple-darwin.*inputs\.check_official_size .*40")
+        self.assertRegex(build, r"if: .*inputs\.check_official_size .*steps\.archive\.outcome == 'success'")
+        self.assertIn("VAPOR_OFFICIAL_BUILD: \"1\"", build)
 
     def test_base_only_model_and_crate_changes_do_not_expand_a_documentation_pr(self):
         self.add("docs/note.md", "changed on PR")
@@ -400,7 +437,7 @@ class IntegrationScopes(unittest.TestCase):
         self.git("switch", "-q", "--detach", merge)
         (self.root / ".git/shallow").write_text(merge + "\n")
         self.assertEqual(self.scopes(base, head), ALL)
-        self.assertEqual(self.scopes(base, head, event="push"), ALL - {"release", "tlaheavy", "apple_sdk", "windows", "paired_preview"})
+        self.assertEqual(self.scopes(base, head, event="push"), ALL - {"release", "release_version", "tlaheavy", "apple_sdk", "windows", "paired_preview"})
 
 class RequiredResults(unittest.TestCase):
     @classmethod

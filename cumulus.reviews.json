@@ -571,9 +571,9 @@
   },
   "review.passages": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Checked Cumulus 0.16.0 on 6cf28453 and the verification branch. Editing the withdrawal warning alone reopened update.rollback and left the source filter empty. An unmarked heading produced a candidate and preserved the strict export. Field replay and five staged move controls distinguished lost markers, exact exclusions and edited moves. Missing and expired unrelated reviews each blocked the required check. Source edits to scope detection and the required result check reopened this claim.",
-    "fingerprint": "5f69debf6a45c7d29390a9acfcad632456fd7f166e2f6a3f1f8860fee139c089"
+    "date": "2026-12-19",
+    "evidence": "With Cumulus 0.16.0 from the pinned release I replayed the Field guide and all 46 edits for this claim on ffba75fe with the version selector. The withdrawal edit and the CLI heading reopened their passages outside the source filter. Expired and missing pricing reviews each blocked the check. Moving a paragraph lost coverage until I moved its marker. An exact move outside Markdown failed. An edited move appeared as unregistered.",
+    "fingerprint": "7096c5f6013db39e7ceeaa2217587da231d6706a87aedd544288857a7816ffb5"
   },
   "rex.recovery": {
     "assessment": "supported",

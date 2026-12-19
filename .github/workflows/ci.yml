@@ -40,6 +40,7 @@ jobs:
       vocab: ${{ steps.filter.outputs.vocab }}
       client: ${{ steps.filter.outputs.client }}
       release: ${{ steps.filter.outputs.release }}
+      release_version: ${{ steps.filter.outputs.release_version }}
       apple_sdk: ${{ steps.filter.outputs.apple_sdk }}
       local_files: ${{ steps.filter.outputs.local_files }}
       paired_preview: ${{ steps.filter.outputs.paired_preview }}
@@ -103,6 +104,7 @@ jobs:
               echo "tlaheavy=false"
               # A push to main builds no release archives; a tag does, in release.yml.
               echo "release=false"
+              echo "release_version=false"
               echo "apple_sdk=false"
               echo "windows=false"
               # Preview transport is an opt-in qualification on matching PRs and manual runs.
@@ -127,7 +129,7 @@ jobs:
              grep -q '^"' <<< "$DIFF"; then
             # Missing parents, an unexpected integration, or a quoted filename:
             # there is no dependable line-oriented path list.
-            for scope in code tla tlaheavy lean kani tamarin macos view shadow vocab client local_files paired_preview release apple_sdk windows; do
+            for scope in code tla tlaheavy lean kani tamarin macos view shadow vocab client local_files paired_preview release release_version apple_sdk windows; do
               echo "$scope=true" >> "$GITHUB_OUTPUT"
             done
             exit 0
@@ -154,6 +156,21 @@ jobs:
           grep -Eq '^(crates/(vapor-kernel|vapor-store|vapord|vapor-proto|vapor-events)/|Cargo\.(toml|lock)|budgets\.json|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "shadow=true" >> "$GITHUB_OUTPUT" || echo "shadow=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/(vapor-vocab|vapor-kernel|vapor-events|vapor-program)/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-vocab|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "vocab=true" >> "$GITHUB_OUTPUT" || echo "vocab=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/(vapor-vocab|vapor-events|vapor-client)/|crates/vapord/|crates/vapor-store/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-client|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "client=true" >> "$GITHUB_OUTPUT" || echo "client=false" >> "$GITHUB_OUTPUT"
+          # Compare the integration with its first parent. A base-only version bump
+          # must not make a dependency edit pay for another link on each platform.
+          if grep -Fxq 'Cargo.toml' <<< "$DIFF"; then
+            python3 -IB - "$MERGE_BASE" >> "$GITHUB_OUTPUT" <<'PY'
+          import subprocess, sys, tomllib
+
+          def version(revision):
+              raw = subprocess.check_output(["git", "show", revision + ":Cargo.toml"])
+              return tomllib.loads(raw.decode())["workspace"]["package"]["version"]
+
+          print("release_version=" + str(version(sys.argv[1]) != version("HEAD")).lower())
+          PY
+          else
+            echo "release_version=false" >> "$GITHUB_OUTPUT"
+          fi
           # Every input of the release builds. This is the only copy of the list:
           # add a path here when release-build.yml starts to read it.
           RELEASE='^(crates/|Cargo\.(toml|lock)$|budgets\.json$'
@@ -743,6 +760,7 @@ jobs:
     uses: ./.github/workflows/release-build.yml
     with:
       check_apple_sdk: ${{ needs.changes.outputs.apple_sdk == 'true' }}
+      check_official_size: ${{ startsWith(github.head_ref, 'release/') || needs.changes.outputs.release_version == 'true' }}
 
   required:
     name: Required
