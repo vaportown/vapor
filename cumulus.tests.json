@@ -43,6 +43,20 @@
       "after": "case .ready: .useLocal",
       "expect": ["agents.sdk"]
     },
+    "agents.package": {
+      "kind": "document",
+      "path": "docs/agents-swift.md",
+      "before": "revision: \"85c45cae25aea2f6619383960fd34b68faca3452\"",
+      "after": "branch: \"main\"",
+      "expect": ["agents.sdk"]
+    },
+    "agents.installation": {
+      "kind": "document",
+      "path": "docs/agents-swift.md",
+      "before": "let setup: AgentSetup = AgentClient().installation()",
+      "after": "let setup: AgentSetup = try await AgentClient().check(.startLocal)",
+      "expect": ["agents.sdk"]
+    },
     "agents.creation": {
       "path": "swift/VaporAgents/WorkspaceCreation.swift",
       "before": "guard renameatx_np(parent, temporary, parent, name, flags) == 0 else {",
@@ -2579,7 +2593,7 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 19.25 | 25.5 |",
+      "before": "| Linux ARM64 (musl) | 19.25 | 25.75 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
@@ -5994,8 +6008,8 @@
     },
     "continue.opt-out": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "Continuation::new(self.config.auto_continue, unix_ms(active.started_at))",
-      "after": "Continuation::new(true, unix_ms(active.started_at))",
+      "before": "Continuation::new(self.config.auto_continue, history_ms)",
+      "after": "Continuation::new(true, history_ms)",
       "expect": ["session.continuation"]
     },
     "continue.pause": {
@@ -7762,15 +7776,29 @@
     },
     "pool.local-choice": {
       "path": "crates/vapor/src/client.rs",
-      "before": "Ok(guard.ledger.acquire(&req, now, &policy))",
-      "after": "Ok(None)",
+      "before": ".acquire_with_selection(&req, now, &policy, selection))",
+      "after": ".acquire(&req, now, &policy))",
       "expect": ["pool.local"],
       "expectBroken": ["pool.local"]
     },
+    "pool.slot-owner": {
+      "path": "crates/vapor-providers/src/antigravity.rs",
+      "before": "if local || placement_here {",
+      "after": "if local && placement_here {",
+      "expect": ["pool.local", "pool.ranking"],
+      "expectBroken": []
+    },
+    "pool.slot-alias": {
+      "path": "crates/vapor-core/src/lease.rs",
+      "before": "if owner != &acc.id {",
+      "after": "if owner == &acc.id {",
+      "expect": ["pool.local", "pool.ranking"],
+      "expectBroken": []
+    },
     "pool.local-strategy": {
       "path": "crates/vapor-core/src/lease.rs",
-      "before": "vapor_proto::DrainStrategy::Spread,\n            vapor_proto::FuelPressureBand::Abundant,",
-      "after": "vapor_proto::DrainStrategy::SequentialDrain,\n            vapor_proto::FuelPressureBand::Abundant,",
+      "before": "strategy: vapor_proto::DrainStrategy::Spread,",
+      "after": "strategy: vapor_proto::DrainStrategy::SequentialDrain,",
       "expect": ["pool.local"],
       "expectBroken": []
     },
@@ -9247,7 +9275,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 19.25 | 25.5 |",
+      "before": "| Linux ARM64 (musl) | 19.25 | 25.75 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
@@ -13267,9 +13295,16 @@
     },
     "mission.preview-owner": {
       "path": "crates/vapor-providers/src/mission_routing.rs",
-      "before": "let owner = antigravity::native_owner(local.iter().copied()).map(|row| &row.id);",
+      "before": "let owner = antigravity::local_owner(accounts.iter(), install, hostname).map(|row| &row.id);",
       "after": "let owner = None;",
       "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.origin-before-pin": {
+      "path": "crates/vapor-providers/src/antigravity.rs",
+      "before": "Some(origin) => Some(origin) == installation || origin.0 == hostname,",
+      "after": "Some(_) => local(row),",
+      "expect": ["mission.families", "pool.local", "pool.ranking"],
       "expectBroken": []
     },
     "mission.preview-priority": {

@@ -16,6 +16,8 @@
 //! - [`private_file`]: files and folders only the person running Vapor can read.
 //! - [`process`]: whether a process is alive and how old it is, process groups, waiting
 //!   on a child's output, and the watchdog that ends a helper past its limits.
+//! - `pty_handover` (feature `pty-handover`): handing a wrapped client's terminal to a
+//!   newer copy of this program across `exec`.
 //! - [`sandbox`]: confining a helper under a named profile before it runs.
 //! - `secrets` (feature `secrets`): the connection store and the type that holds a
 //!   secret in memory.
@@ -73,6 +75,8 @@ pub mod peer;
 pub mod presence;
 pub mod private_file;
 pub mod process;
+#[cfg(feature = "pty-handover")]
+pub mod pty_handover;
 pub mod sandbox;
 #[cfg(any(test, feature = "secrets"))]
 pub mod secrets;

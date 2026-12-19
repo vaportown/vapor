@@ -16,6 +16,8 @@ mod reset_checks;
 pub(crate) mod rex_panes;
 mod rex_recovery;
 mod rotation_probe;
+#[cfg(test)]
+mod slot_owner;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -5171,9 +5173,22 @@ impl DaemonState {
         let rotation = eligible.as_ref();
 
         // Profile probes run on this machine. Remote pins cannot identify a local login.
+        let hostname = local_hostname();
+        let owner = vapor_providers::antigravity::local_owner(
+            accounts.iter(),
+            Some(self.host_id()),
+            &hostname,
+        )
+        .map(|a| a.id.clone());
         let accounts: Vec<_> = accounts
             .into_iter()
-            .filter(|account| crate::trail::local_enrollment(account, self.host_id()))
+            .filter(|account| {
+                if account.provider == ProviderKind::Antigravity {
+                    owner.as_ref() == Some(&account.id)
+                } else {
+                    crate::trail::local_enrollment(account, self.host_id())
+                }
+            })
             .collect();
         let trail = crate::trail::executable();
         let meters = crate::probe::probe_observations(
@@ -5221,11 +5236,13 @@ impl DaemonState {
                         continue;
                     }
                     if native_agy
-                        && crate::probe::antigravity_meter_owner(
-                            ledger
-                                .accounts()
-                                .filter(|row| crate::trail::local_enrollment(row, self.host_id())),
-                        ) != Some(&account.id)
+                        && vapor_providers::antigravity::local_owner(
+                            ledger.accounts(),
+                            Some(self.host_id()),
+                            &hostname,
+                        )
+                        .map(|row| &row.id)
+                            != Some(&account.id)
                     {
                         continue;
                     }
@@ -6034,14 +6051,20 @@ impl DaemonState {
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let lifted = ledger.expire_limits(now);
-            let acquired = ledger.acquire_with_governor(
+            let slot = vapor_providers::antigravity::slot_admission(&ledger, &req, local, || {
+                Some(self.host_id().clone())
+            });
+            let acquired = ledger.acquire_with_selection(
                 &req,
                 now,
                 &self.inner.policy,
-                preferred_account.as_ref(),
-                &health,
-                strategy,
-                horizon.pressure,
+                vapor_core::lease::LeaseSelection {
+                    slot: &slot,
+                    preferred_account: preferred_account.as_ref(),
+                    health: &health,
+                    strategy,
+                    pressure: horizon.pressure,
+                },
             );
             if let Some(lease) = &acquired {
                 self.local_leases().acquired(&ledger, lease, local);

@@ -86,6 +86,7 @@ pub const CLOUD_TOKEN_ENV: &str = "VAPOR_CLOUD_TOKEN";
 
 mod input;
 mod report;
+pub(crate) use report::ReportCarry;
 pub(crate) mod session_access;
 mod session_approval;
 
@@ -734,7 +735,17 @@ impl PoolTransport for LocalPoolStore {
         let now = now_secs();
         let _ = guard.ledger.expire_stale(now);
         let policy = guard.policy.clone();
-        Ok(guard.ledger.acquire(&req, now, &policy))
+        let slot = vapor_providers::antigravity::slot_admission(&guard.ledger, &req, true, || {
+            vapor_os::paths::local_client_home()
+                .and_then(|home| vapor_providers::host_identity::load_host_id(&home))
+        });
+        let selection = vapor_core::lease::LeaseSelection {
+            slot: &slot,
+            ..Default::default()
+        };
+        Ok(guard
+            .ledger
+            .acquire_with_selection(&req, now, &policy, selection))
     }
 
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
@@ -885,6 +896,18 @@ impl VaporClient {
     }
 
     /// Returns the configured daemon endpoint, if any.
+    /// The report roles this wrapper holds, for the copy of Vapor it hands its session
+    /// to. Call from a thread outside the async runtime.
+    pub(crate) fn report_carry(&self) -> report::ReportCarry {
+        self.reports.carry()
+    }
+
+    /// Takes over report roles an earlier copy of Vapor in this process held. Call
+    /// before the first report.
+    pub(crate) fn adopt_report_carry(&self, carry: report::ReportCarry) {
+        self.reports.adopt(carry, self.endpoint());
+    }
+
     pub fn endpoint(&self) -> Option<&DaemonEndpoint> {
         self.endpoint.as_ref()
     }
@@ -5039,6 +5062,44 @@ exit 1
             !std::fs::read_to_string(path)
                 .unwrap()
                 .contains("old@example.test")
+        );
+    }
+
+    // spec[verify harness.slot.exclusive-switching]
+    #[test]
+    fn standalone_leases_cannot_reach_a_paused_login_through_an_old_name() {
+        let store = LocalPoolStore::in_memory();
+        let mut local = sample_account("antigravity:local");
+        local.provider = ProviderKind::Antigravity;
+        let mut active = local.clone();
+        active.id = AccountId("antigravity:work".into());
+        active.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"active"}),
+        );
+        let mut remote = local.clone();
+        remote.id = AccountId("antigravity:remote".into());
+        remote.host_id = Some(HostId("other-installation".into()));
+        store.upsert_account(remote).unwrap();
+        store.upsert_account(local).unwrap();
+        store.upsert_account(active.clone()).unwrap();
+        let request = AcquireLeaseRequest {
+            session_id: SessionId("direct".into()),
+            host_id: HostId("local".into()),
+            provider: ProviderKind::Antigravity,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        store.hold_account(&active.id, "pause".into()).unwrap();
+        assert!(store.acquire_lease(request.clone()).unwrap().is_none());
+        store.upsert_account(active.clone()).unwrap();
+        assert_eq!(
+            store.acquire_lease(request).unwrap().unwrap().account_id,
+            active.id
         );
     }
 

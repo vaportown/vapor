@@ -53,6 +53,15 @@ impl InPlaceRotation {
         }
     }
 
+    /// The machine as it stands after `epoch` committed swaps ended on `lease`, with no
+    /// switch in progress: how a later copy of the wrapper takes over a running session.
+    pub fn resumed(lease: Lease, epoch: SwapEpoch) -> Self {
+        Self {
+            swap_epoch: epoch,
+            ..Self::new(Some(lease))
+        }
+    }
+
     pub fn phase(&self) -> RotationPhase {
         self.phase
     }
@@ -396,6 +405,17 @@ mod tests {
             has_images: false,
             queued_at_secs: 120,
         }
+    }
+
+    #[test]
+    fn a_resumed_machine_is_running_on_its_lease_at_its_epoch() {
+        let lease = make_lease(7, "acc-b");
+        let sm = InPlaceRotation::resumed(lease.clone(), SwapEpoch(3));
+        assert_eq!(sm.phase(), RotationPhase::Running);
+        assert_eq!(sm.swap_epoch(), SwapEpoch(3));
+        assert_eq!(sm.active_lease(), Some(&lease));
+        assert!(sm.pending_lease().is_none() && sm.watermark().is_none());
+        assert_eq!(sm.step_count(), 0);
     }
 
     #[test]

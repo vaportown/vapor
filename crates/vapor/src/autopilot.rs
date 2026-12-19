@@ -1483,6 +1483,11 @@ pub struct Continuation {
 }
 
 impl Continuation {
+    /// Whether no retry is waiting for its time or for its Enter.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.waiting.is_none() && self.pending_enter.is_none()
+    }
+
     #[must_use]
     pub fn new(enabled: bool, client_started_ms: u64) -> Self {
         Self {
@@ -1854,6 +1859,14 @@ impl Inbox {
             typing: None,
             unconfirmed: None,
         }
+    }
+
+    /// Whether nothing is waiting, being typed, or waiting for its outcome to be told.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.waiting.is_empty()
+            && self.settled.is_empty()
+            && self.typing.is_none()
+            && self.unconfirmed.is_none()
     }
 
     pub(crate) fn confirming_reply(&self) -> bool {

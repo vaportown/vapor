@@ -167,6 +167,8 @@ fn is_session_token(value: &[u8]) -> bool {
 pub(crate) struct Prepared {
     socket: Listener,
     link: Link,
+    /// The launch key, kept for a later copy of this program to serve the same link.
+    secret: LaunchKey,
 }
 
 // spec[impl files.agents.scoped-access] spec[impl forum.compat.v1-routes]
@@ -178,28 +180,60 @@ impl Prepared {
         let link = Link::new(&secret, session, ep)?;
         let socket = Listener::bind(&link.path()?).ok()?;
         let marker = secret.marker(&link.address)?;
-        Some((Self { socket, link }, marker))
+        Some((
+            Self {
+                socket,
+                link,
+                secret,
+            },
+            marker,
+        ))
+    }
+
+    /// Serves again the link a previous program in this process prepared with `key`
+    /// (from [`Active::carry`]), for the client it already started.
+    pub(crate) fn resume(session: &str, ep: &DaemonEndpoint, key: &str) -> Option<Self> {
+        tokio::runtime::Handle::try_current().ok()?;
+        let secret = LaunchKey::decode(key)?;
+        let link = Link::new(&secret, session, ep)?;
+        let socket = Listener::bind(&link.path()?).ok()?;
+        Some(Self {
+            socket,
+            link,
+            secret,
+        })
     }
 
     pub(crate) fn serve(mut self, pid: u32, token: SessionTokenSource) -> Option<Active> {
         let birth = vapor_os::peer::process_birth(pid)?;
         let runtime = tokio::runtime::Handle::try_current().ok()?;
-        Some(Active(super::spawn_session_task(&runtime, async move {
-            while self
-                .socket
-                .reply(pid, &birth, || self.link.seal(token()?))
-                .await
-                .is_ok()
-            {}
-        })))
+        let mut key = Zeroizing::new(String::with_capacity(base64::encoded_len(KEY_LEN, true)?));
+        STANDARD.encode_string(self.secret.0.as_slice(), &mut key);
+        Some(Active(
+            key,
+            super::spawn_session_task(&runtime, async move {
+                while self
+                    .socket
+                    .reply(pid, &birth, || self.link.seal(token()?))
+                    .await
+                    .is_ok()
+                {}
+            }),
+        ))
     }
 }
 
 /// The active PTY owns the listener. A replacement creates its own link.
-pub(crate) struct Active(tokio::task::JoinHandle<()>);
+pub(crate) struct Active(Zeroizing<String>, tokio::task::JoinHandle<()>);
+impl Active {
+    /// The launch key, for a later copy of this program in the same process.
+    pub(crate) fn carry(&self) -> Zeroizing<String> {
+        self.0.clone()
+    }
+}
 impl Drop for Active {
     fn drop(&mut self) {
-        self.0.abort();
+        self.1.abort();
     }
 }
 
@@ -346,16 +380,21 @@ mod tests {
             result => result.unwrap(),
         };
         let secret = LaunchKey::random().unwrap();
+        let key_copy = LaunchKey(Zeroizing::new(*secret.0));
         let link = Link::new(&secret, "session", &local()).unwrap();
         let client = Link::new(&secret, "session", &local()).unwrap();
         let current = Arc::new(Mutex::new(None));
         let source = Arc::clone(&current);
-        let mut active = Prepared { socket, link }
-            .serve(
-                std::process::id(),
-                Arc::new(move || source.lock().unwrap().clone()),
-            )
-            .unwrap();
+        let mut active = Prepared {
+            socket,
+            link,
+            secret,
+        }
+        .serve(
+            std::process::id(),
+            Arc::new(move || source.lock().unwrap().clone()),
+        )
+        .unwrap();
         // Before enrollment, after a late grant, during refusal, after renewal.
         for next in [None, Some(fixture("a")), None, Some(fixture("b"))] {
             *current.lock().unwrap() = next.clone();
@@ -369,8 +408,12 @@ mod tests {
             let reply = client.open(packet);
             assert!(reply.as_deref() == next.as_ref());
         }
-        active.0.abort();
-        assert!((&mut active.0).await.unwrap_err().is_cancelled());
+        assert_eq!(
+            LaunchKey::decode(&active.carry()).map(|k| *k.0),
+            Some(*key_copy.0)
+        );
+        active.1.abort();
+        assert!((&mut active.1).await.unwrap_err().is_cancelled());
         assert!(!path.exists());
     }
 }

@@ -208,6 +208,14 @@ pub(crate) struct AutoFollowup {
 }
 
 impl AutoFollowup {
+    /// Whether no review, retry, recap, or typed follow-up is under way.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.pending_judge.is_none()
+            && self.pending_paste.is_none()
+            && self.retry.is_none()
+            && self.recap.is_none()
+    }
+
     #[must_use]
     pub(crate) fn new(
         enabled: bool,
