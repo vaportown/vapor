@@ -647,18 +647,35 @@ mod unix_e2e {
         account.provider = ProviderKind::Codex;
         store.upsert_account(account).unwrap();
         let idle = frame_file(&home, "idle", samples::CODEX_IDLE);
+        // A WINCH trap can interrupt /bin/sh's read on macOS and drop the
+        // last character. Keep the bytes across redraws, including a short read.
         write_executable_script(
             &home.join("codex"),
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty -echo\n\
-                 trap 'printf \"REDRAW\\r\\n\"; cat \"{idle}\"' WINCH\n\
-                 printf '\\033[?2004hpid=%s\\r\\n' $$\ncat '{idle}'\n\
-                 while true; do\n\
-                   IFS= read -r line || continue\n\
-                   printf 'GOT:%s pid=%s\\r\\n' \"$line\" $$\n\
-                   [ \"$line\" = quit ] && exit 3\n\
-                   cat '{idle}'\n\
-                 done\n"
+                r#"#!/bin/sh
+stty -echo || exit 2
+exec perl -e '
+  use IO::Select;
+  $| = 1;
+  alarm 20;
+  my $idle = do {{ local $/; <> }};
+  $SIG{{WINCH}} = sub {{ print "REDRAW\r\n$idle" }};
+  print "\e[?2004hpid=$$ ready\r\n$idle";
+  my $input = IO::Select->new(\*STDIN);
+  my $line = "";
+  while (1) {{
+    next unless $input->can_read(0.25);
+    my $n = sysread(STDIN, $line, 256, length $line);
+    next if !defined($n) && $!{{EINTR}};
+    exit 4 unless $n;
+    next unless chomp $line;
+    print "GOT:$line pid=$$\r\n";
+    exit 3 if $line eq "quit";
+    print $idle;
+    $line = "";
+  }}
+' '{idle}'
+"#
             ),
         );
         let pair = native_pty_system().openpty(PtySize::default()).unwrap();
@@ -718,14 +735,12 @@ mod unix_e2e {
         drop(cmd);
         drop(pair.slave);
         let shell = terminal();
-        wait_for("pid=");
-        let first = shown();
-        let pid = first
-            .split("pid=")
-            .nth(1)
-            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
-            .unwrap()
-            .to_owned();
+        wait_for(" ready\r");
+        let pid = shown()
+            .split_once("pid=")
+            .and_then(|(_, rest)| rest.split_once(" ready\r"))
+            .and_then(|(pid, _)| pid.parse::<u32>().ok())
+            .expect("complete client PID");
         if fail {
             fs::remove_dir(&work).unwrap();
             let status = wrapper.wait().unwrap();
@@ -740,7 +755,7 @@ mod unix_e2e {
         wait_for("REDRAW");
         let mut keys = pair.master.take_writer().unwrap();
         keys.write_all(b"hello\r").unwrap();
-        wait_for(&format!("GOT:hello pid={pid}"));
+        wait_for(&format!("GOT:hello pid={pid}\r"));
         keys.write_all(b"quit\r").unwrap();
         let status = wrapper.wait().unwrap();
         assert_eq!(status.code(), Some(3), "{}", shown());
