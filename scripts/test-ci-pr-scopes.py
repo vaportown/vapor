@@ -20,7 +20,7 @@ ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "s
 def run_block(marker):
     step = WORKFLOW.read_text().split(marker + "\n", 1)[1]
     lines = step.split("        run: |\n", 1)[1].splitlines()
-    end = next(i for i, line in enumerate(lines) if line.strip() and not line.startswith("          "))
+    end = next((i for i, line in enumerate(lines) if line.strip() and not line.startswith("          ")), len(lines))
     return textwrap.dedent("\n".join(lines[:end]))
 
 
@@ -120,6 +120,55 @@ class IntegrationScopes(unittest.TestCase):
         self.assertEqual(values.keys(), ALL)
         self.assertTrue(all(v in ("true", "false") for v in values.values()))
         return {scope for scope, value in values.items() if value == "true"}
+
+    def test_required_reads_selected_results_with_the_first_parents_reader(self):
+        # The reader in the topic accepts anything. The one on the base records
+        # every invocation and insists on receiving the report for its own job.
+        self.git("switch", "-q", "main")
+        self.add("specs/observe.py", textwrap.dedent("""\
+            import sys
+            print(*sys.argv[1:])
+            if sys.argv[1] == "check" and sys.stdin.read() != sys.argv[3]:
+                raise SystemExit("wrong report")
+        """))
+        base = self.commit()
+        self.git("switch", "-q", "topic")
+        self.git("merge", "-q", "--ff-only", "main")
+        self.add("specs/observe.py", "pass")
+        self.integrate()
+        commit = self.git("rev-parse", "HEAD")
+        temp = self.root / ".git/reports"
+        fast = temp / "observations-fast/fast.json"
+        formal = temp / "observations-formal-tla/rotation.json"
+        for report in (fast, formal):
+            report.parent.mkdir(parents=True)
+        block = run_block("      - name: Verify the selected observation reports")
+
+        def review(code, tla, sha=commit):
+            return subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", block], cwd=self.root, text=True,
+                env={**os.environ, "GITHUB_SHA": sha, "RUNNER_TEMP": str(temp),
+                     "FAST_RESULT": code, "TLA_RESULT": tla},
+                timeout=10, capture_output=True,
+            )
+
+        self.assertNotEqual(review("success", "skipped").returncode, 0)
+        fast.write_text("fast")
+        self.assertNotEqual(review("success", "success").returncode, 0)
+        formal.write_text("fast")
+        self.assertIn("wrong report", review("skipped", "success").stderr)
+        formal.write_text("formal-tla")
+        self.assertNotEqual(review("success", "success", sha=base).returncode, 0)
+        for code, tla in (("success", "skipped"), ("skipped", "success"), ("success", "success")):
+            with self.subTest(code=code, tla=tla):
+                result = review(code, tla)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = [f"plan --base {base} --preserve"]
+                if code == "success":
+                    expected.append("check --job fast --host x86_64-unknown-linux-gnu")
+                if tla == "success":
+                    expected.append("check --job formal-tla --host x86_64-unknown-linux-gnu")
+                self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_new_workspace_version_checks_official_sizes_on_any_branch(self):
         self.add("Cargo.toml", "[workspace.package]\nversion = '1.2.4'\n")
@@ -454,7 +503,7 @@ class RequiredResults(unittest.TestCase):
             if not match:
                 raise AssertionError(f"{job} needs a tested condition")
             cls.scopes[job] = match[1]
-        cls.script = textwrap.dedent(required.split("        run: |\n", 1)[1])
+        cls.script = run_block("      - name: Check every result")
 
     def sample(self, selected):
         jobs = {"changes": {"result": "success", "outputs": {}}}
