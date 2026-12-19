@@ -7,9 +7,9 @@
   },
   "apps.terminal": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Compared the shared person check with the terminal entry point. Both the credential test and its use have mutation cases. The native-apps replay opened two disposable libraries. Saving and installing a signed design kept the first library's private title and favorite local. The second copy opened empty, then a suggestion carried only the reviewed edits.",
-    "fingerprint": "72989401432b59daa3d79cf5d1a513bc956b53024d5dc9942cd725d94d0fe6a5"
+    "date": "2026-12-19",
+    "evidence": "Vapor based on fa4db3e1, 2026-12-19 UTC. Replayed native_apps_share_a_design_between_devices with the shipping key handler and renderer. Reviewed its thirteen captures and the workspace tests a_signed_file_takes_only_the_design_to_a_second_client and two_libraries_share_only_the_design_and_review_partial_edits. The second device started without private items, a design update kept its local item, and a suggestion included only the selected changes. The Pool shortcut leaves app actions unchanged.",
+    "fingerprint": "bec73fadd639627c527498b5ed05f48beecd65679454f7ae7af3e38d55dd1015"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -247,9 +247,9 @@
   },
   "install.first-run": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "The published vapor.town/install.sh and version 0.7.75 source shared SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533. scripts/test-install-release-choice.py passed with --open, no terminal, failed download, and a different vapor on PATH. The first-run replay at 30 and 100 columns showed the service and import prompts awaiting consent and the separate OpenCode choice. CLI tests passed for a lost import response, retry, and a configured pool. A fresh terminal canceled the OpenCode offer without installing either program.",
-    "fingerprint": "44f158b61b6a33b895d72b69c14e9776cc316c56e1b4d38f0773e4f8c893975b"
+    "date": "2026-12-19",
+    "evidence": "Vapor based on fa4db3e1, 2026-12-19 UTC. Compared scripts/install.sh with the published installer at vapor.town. Both had SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533. The release-choice tests covered --open with a terminal, no terminal, a failed download, and another Vapor on PATH. The workspace onboarding tests and ten first-run captures covered service consent, waiting, import, a configured host, and retry. The OpenCode option leaves those choices to the person.",
+    "fingerprint": "f7f886f66ec8c30cac6f2596e1f76cdf6a8b65e151f3cf1c86869b36a2e5b62c"
   },
   "install.glibc": {
     "assessment": "supported",
@@ -487,9 +487,9 @@
   },
   "opencode.supervised": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "OpenCode 2.6.4 on macOS arm64, 2026-12-18. Compared seven published release digests with the archive and executable pins. With outbound traffic restricted to loopback, scripts/opencode-onboarding.py exercised cancellation, synthetic sign-in, model changes, seven-day usage, and logout at 60 and 120 columns. The protocol replay counted four requests without an extra title call and required a one-time tool decision despite project allow rules. Fresh 30- and 120-column terminals handed o to the installer and declined without downloading. Paid inference and native Linux execution were not tested.",
-    "fingerprint": "027595abb2efbeb35f00570b813b79af3587a1c59599990364fda58468d4463f"
+    "date": "2026-12-19",
+    "evidence": "Vapor #695 on 3faa13af, macOS arm64, OpenCode 2.6.4, 2026-12-19 UTC. Loopback tests covered PKCE, disconnects, rate, hold, and revision changes, direct provider charges, payment refusal, and interrupted receipts. Holding a cloned file descriptor through release reproduced a busy error. After the shared FileLock change in wallet.rs e1d4f1ea, recovery could proceed immediately. Closing the inherited descriptor left the next reservation protected. Eight processes competed for $1 before and after the generation was recorded. In both runs only one reserved, and an abrupt exit preserved the hold for a single recovery. At 60 and 120 columns, Enter refreshed a zero balance. A second checkout showed $9 with the $1 allowance unchanged. Qwen, DeepSeek, then Qwen cost $0.985. The fourth prompt stopped before dispatch. Two public catalog snapshots yielded six Auto revisions each. Three stayed within the first approval after prices and holds changed. Verified signed Browser 0.13.20 discovery, fallback options, and profile cleanup. Replayed conflicting rules, tool denial, interruption, and length stop. Qwen3 0.6B on Ollama 0.40.24 answered once with four read-only tools and external traffic blocked. Sign-in, checkout, and paid receipts used fixtures.",
+    "fingerprint": "e966f48a175c80f05ead2a5b85c85d4428732c544bc23481898d9753dde2d9fa"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -542,14 +542,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "CI 50438225987 at 5dc85e59 measured x86-64 GNU at 23,602,448 runtime bytes and 30,054,376 installed, and x86-64 musl at 24,925,248 and 32,653,696. The size sync selected 22.75 and 24 MiB for those runtime images. The combined limits from #689, both ARM64 rows, and the 6.25 MiB Trail limit stay intact. Matched the four table rows with jq and release_limits, traced both release-build.yml paths through test-release-archive.py to runtime-sizes.py, and verified each limit at the boundary and one byte over with hard-linked commands and a separate plugin host.",
-    "fingerprint": "3fc3fd8717bb7d6b7e9e08ef0b13f457b831562c68908b2bebeae07ef70c0f09"
+    "evidence": "Vapor #695 at 08383a47 with budgets.json bb2a342e. CI 50447856918 measured the x86-64 GNU installation at 30,421,616 bytes, the Mac at 23,857,344 bytes, and the workspace at 29.043800 MiB after combining #693 and #695. The guide and executable limits agree at 29.25 MiB on GNU and 23 MiB on the Mac. Verified the archive check in test-release-archive.py e5a0c942 and runtime-sizes.py c09e095f. Hardlinked command fixtures and a distinct helper in standard and official modes passed at the exact runtime, installation, and Trail limits and failed one byte over each (32 cases). The four workspace ceilings passed exactly and failed one byte over in check-budgets.sh. Both release_limits cases, 13 budget sync tests, and three timing tests passed.",
+    "fingerprint": "9016f0224a93242140a7aa2156294b579850603a20f015fa0362182acba63ff1"
   },
   "release.shares": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Linux Fast at 125aff4 measured 12,427,648 CLI bytes, 15,265,696 daemon bytes, and a 23,389,600-byte runtime. Replaying runtime-sizes.py gave shares of 10,275,776 and 13,113,824 bytes. Adding one daemon byte kept the CLI share and raised the daemon share one byte. The guide and budgets agree on 10 and 12.75 MiB.",
-    "fingerprint": "d61501dde57b01182a0492e9aabc0e6173d7529521b1d581bc76c2f0bab3e683"
+    "date": "2026-12-19",
+    "evidence": "CI 50437855310 measured 11,199,928 bytes for the CLI share. At 55ae87f9 with #695, check-budgets.sh 2109df41 builds both sizes and runtime-sizes.py c09e095f applies the limits in budgets.json 0c2b04b0 (10.75 and 12.75 MiB). A 111-byte CLI and 149-byte daemon with either 6 or 7 bytes saved both produced shares of 108 and 146 bytes. The release table and share tests passed.",
+    "fingerprint": "641062c541485e5858d5dc9886e2299a60661dceff3b8bc2b04d2c7557b5f3bb"
   },
   "reset.background": {
     "assessment": "supported",

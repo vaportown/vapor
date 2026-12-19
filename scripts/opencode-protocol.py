@@ -52,6 +52,14 @@ class Router(BaseHTTPRequestHandler):
         else:
             self.send_json({"data": []})
 
+    def answer(self, body, attempt):
+        if attempt < 3:
+            tool = dict(index=0, id=f"call_{attempt}", type="function", function=dict(
+                name="shell", arguments=json.dumps(dict(command="pwd", description="Show folder"))
+            ))
+            return dict(tool_calls=[tool]), "tool_calls"
+        return dict(content="Finished"), "stop"
+
     def do_POST(self):
         self.server.paths.append(self.path)
         size = int(self.headers.get("Content-Length", 0))
@@ -75,13 +83,7 @@ class Router(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        tool = dict(index=0, id=f"call_{attempt}", type="function", function=dict(
-            name="shell", arguments=json.dumps(dict(command="pwd", description="Show folder"))
-        ))
-        if attempt < 3:
-            delta, finish = dict(tool_calls=[tool]), "tool_calls"
-        else:
-            delta, finish = dict(content="Finished"), "stop"
+        delta, finish = self.answer(body, attempt)
         for part, end in [(dict(role="assistant", **delta), None), ({}, finish)]:
             data = dict(id=f"gen-{attempt}", object="chat.completion.chunk", created=1,
                         model=model, choices=[dict(index=0, delta=part, finish_reason=end)])

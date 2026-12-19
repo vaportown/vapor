@@ -245,6 +245,7 @@
     "routing.config.conditional-write",
     "routing.config.visible",
     "routing.explain.output",
+    "routing.filter.extra-billing",
     "routing.sets.defaults",
     "search.cli.old-form",
     "search.content.forget",

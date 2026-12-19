@@ -9,6 +9,20 @@
         "opencode.supervised"
       ]
     },
+    "opencode.checkout": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide-supervision.md",
+      "before": "to fund OpenRouter in a private window",
+      "after": "to buy credits from Vapor",
+      "expect": ["opencode.supervised"]
+    },
+    "opencode.local": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide-supervision.md",
+      "before": "A local session never falls back to OpenRouter.",
+      "after": "A local session falls back to OpenRouter.",
+      "expect": ["opencode.supervised"]
+    },
     "opencode.control": {
       "path": "crates/vapor/src/command.rs",
       "before": "    OpenCode(opencode::Action),",
@@ -2600,7 +2614,7 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 19.25 | 25.75 |",
+      "before": "| Linux ARM64 (musl) | 19.5 | 26 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
@@ -9282,7 +9296,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 19.25 | 25.75 |",
+      "before": "| Linux ARM64 (musl) | 19.5 | 26 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"

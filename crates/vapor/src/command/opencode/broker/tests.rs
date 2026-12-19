@@ -1,0 +1,588 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const SESSION: &str = "disposable-local-capability";
+const GRANT: &str = "synthetic-upstream-credential";
+const ID: &str = "0123456789abcdef0123456789abcdef";
+const MODEL: &str = "qwen/qwen3-coder-next";
+const COMPLEX: &str = "deepseek/deepseek-v4-pro";
+
+fn models() -> Value {
+    json!({"data":[{"id":MODEL,"canonical_slug":"qwen/qwen3-coder-next-2025-02-03","is_open_weight":true,
+        "context_length":131072,"supported_parameters":["tools","max_tokens"],
+        "architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+        "pricing":{"prompt":"0.0000001","completion":"0.0000005"}}]})
+}
+fn catalog() -> Catalog {
+    Catalog::parse(&models()).unwrap()
+}
+
+fn ledger(root: &std::path::Path) -> Wallet {
+    let wallet = Wallet(root.into());
+    wallet
+        .update(|l| {
+            l.connection = Some(ID.into());
+            l.limit = Usd::budget("1");
+            Ok(())
+        })
+        .unwrap();
+    wallet
+}
+
+#[derive(Clone, Copy)]
+enum Outcome {
+    Complete,
+    Auto,
+    DirectBilling,
+    Interrupted,
+    Declined,
+    Changed,
+    Unavailable,
+    WrongModel,
+    Truncated,
+}
+
+struct Fixture {
+    host: SocketAddr,
+    calls: Arc<AtomicUsize>,
+    credits: Arc<AtomicUsize>,
+    handle: tokio::task::JoinHandle<()>,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl Fixture {
+    async fn serve(wallet: Wallet, mode: Outcome) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let host = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let credits = Arc::new(AtomicUsize::new(10));
+        let balance = credits.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok(Ok((socket, _))) =
+                    timeout(Duration::from_secs(120), listener.accept()).await
+                else {
+                    break;
+                };
+                let handler = service_fn(|req: Request<Incoming>| {
+                    let wallet = wallet.clone();
+                    let count = count.clone();
+                    let balance = balance.clone();
+                    async move {
+                        let path = req.uri().path_and_query().unwrap().to_string();
+                        if path == "/api/v1/auth/keys" {
+                            assert!(!req.headers().contains_key(header::AUTHORIZATION));
+                            return Ok::<_, Infallible>(response(
+                                StatusCode::OK,
+                                json!({"key":GRANT}),
+                            ));
+                        }
+                        assert_eq!(
+                            req.headers()[header::AUTHORIZATION],
+                            format!("Bearer {GRANT}")
+                        );
+                        let result = match path.as_str() {
+                            "/api/v1/key" => response(
+                                StatusCode::OK,
+                                json!({"data":{"usage_weekly":0,"byok_usage_weekly":0,
+                                "limit_remaining":null,"is_management_key":false,"budgets":[]}}),
+                            ),
+                            "/api/v1/models/user" => {
+                                let mut catalog = models();
+                                if matches!(mode, Outcome::Auto) {
+                                    let mut second = catalog["data"][0].clone();
+                                    second["id"] = json!(COMPLEX);
+                                    second["canonical_slug"] =
+                                        json!("deepseek/deepseek-v4-pro-20260423");
+                                    second["pricing"]["prompt"] = json!("0.0000075");
+                                    catalog["data"].as_array_mut().unwrap().push(second);
+                                }
+                                if matches!(mode, Outcome::Changed) {
+                                    catalog["data"][0]["canonical_slug"] = json!("qwen/unreviewed");
+                                }
+                                response(StatusCode::OK, catalog)
+                            }
+                            "/api/v1/credits" => response(
+                                StatusCode::OK,
+                                json!({"data":{"total_credits":balance.load(Ordering::SeqCst),"total_usage":1}}),
+                            ),
+                            "/api/v1/generation?id=gen-fixture-0" => response(
+                                StatusCode::OK,
+                                json!({"data":{
+                                "id":"gen-fixture-0","model":MODEL,"total_cost":0.014,"is_byok":false,"cancelled":true}}),
+                            ),
+                            "/api/v1/chat/completions" => {
+                                let step = count.fetch_add(1, Ordering::SeqCst);
+                                let held = wallet.read().unwrap().pending.unwrap();
+                                let body: Value = serde_json::from_slice(
+                                    &req.into_body().collect().await.unwrap().to_bytes(),
+                                )
+                                .unwrap();
+                                assert_eq!(body["model"], held.model);
+                                // Routine work starts on Qwen. The next two prompts
+                                // both ask for an investigation. Only the first can
+                                // afford the DeepSeek hold. Block the fourth prompt.
+                                let (expected, price, answer, charge) = match (mode, step) {
+                                    (Outcome::Auto, 1) => (COMPLEX, "7.500", "expert-reply", 0.979),
+                                    (Outcome::Auto, 2) => (MODEL, "0.100", "budget-reply", 0.003),
+                                    (Outcome::Auto, 3..) => {
+                                        panic!("request sent without enough funds")
+                                    }
+                                    _ => (MODEL, "0.100", "fixture-result", 0.003),
+                                };
+                                assert_eq!(body["model"], expected);
+                                let maximum = if expected == COMPLEX {
+                                    "$0.985088000"
+                                } else {
+                                    "$0.015155200"
+                                };
+                                assert_eq!(held.maximum.precise(), maximum);
+                                assert_eq!(body["provider"]["max_price"]["prompt"], price);
+                                assert_eq!(body["provider"]["allow_fallbacks"], false);
+                                assert_eq!(body["max_tokens"], 4096);
+                                let private = json!({"error":{"message":GRANT}});
+                                match mode {
+                                    Outcome::Declined if count.load(Ordering::SeqCst) == 1 => {
+                                        response(StatusCode::PAYMENT_REQUIRED, private)
+                                    }
+                                    Outcome::Unavailable => {
+                                        response(StatusCode::BAD_GATEWAY, private)
+                                    }
+                                    _ => {
+                                        let model = if matches!(mode, Outcome::WrongModel) {
+                                            "wrong/model"
+                                        } else {
+                                            expected
+                                        };
+                                        let generation = format!("gen-fixture-{step}");
+                                        let event = json!({"id":generation,"model":model,
+                                            "object":"chat.completion.chunk","created":1,
+                                            "choices":[{"index":0,"delta":{"role":"assistant","content":answer},"finish_reason":null}]});
+                                        let finish = if matches!(mode, Outcome::Truncated) {
+                                            "length"
+                                        } else {
+                                            "stop"
+                                        };
+                                        let mut receipt = json!({"id":generation,"model":model,
+                                            "object":"chat.completion.chunk","created":1,
+                                            "choices":[{"index":0,"delta":{},"finish_reason":finish}],
+                                            "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"cost":charge,"is_byok":false}});
+                                        if matches!(mode, Outcome::DirectBilling) {
+                                            receipt["usage"] = json!({"cost":0,"is_byok":true,
+                                                "cost_details":{"upstream_inference_cost":0.03}});
+                                        }
+                                        let mut wire = format!("data: {event}\n\n");
+                                        if !matches!(mode, Outcome::Interrupted) {
+                                            wire.push_str(&format!(
+                                                "data: {receipt}\n\ndata: [DONE]\n\n"
+                                            ));
+                                        }
+                                        Response::builder()
+                                            .header(header::CONTENT_TYPE, "text/event-stream")
+                                            .body(Full::new(Bytes::from(wire)).boxed_unsync())
+                                            .unwrap()
+                                    }
+                                }
+                            }
+                            _ => panic!("unexpected endpoint"),
+                        };
+                        Ok::<_, Infallible>(result)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), handler)
+                    .await;
+            }
+        });
+        Self {
+            host,
+            calls,
+            credits,
+            handle,
+        }
+    }
+
+    fn cloud(&self, wallet: Wallet) -> Cloud {
+        Cloud {
+            wallet,
+            router: Router::Fixture(self.host),
+            login: Login::new(ID, GRANT.as_bytes()).unwrap(),
+            catalog: catalog(),
+            pin: None,
+        }
+    }
+}
+
+async fn request(session: &Session, listener: &TcpListener, token: &str, extra: &str) -> String {
+    let addr = listener.local_addr().unwrap();
+    let query=json!({"model":session.target.model(),"stream":true,"messages":[{"role":"user","content":"private synthetic prompt"}]}).to_string();
+    let ((), reply) = tokio::join!(
+        async {
+            let (socket, peer) = timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            session.serve(socket, peer).await;
+        },
+        async {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let wire = format!(
+                "POST /api/v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{query}",
+                query.len()
+            );
+            client.write_all(wire.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            timeout(Duration::from_secs(10), client.read_to_string(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            reply
+        }
+    );
+    assert!(!reply.contains(GRANT));
+    reply
+}
+
+async fn session(target: Target) -> (Session, TcpListener) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let client = Client::new(std::process::id(), SESSION, listener.local_addr().unwrap()).unwrap();
+    (
+        Session {
+            target,
+            client,
+            last_paid: Mutex::new(None),
+        },
+        listener,
+    )
+}
+
+#[tokio::test]
+async fn broker_binds_the_launchers_socket_and_process_lifetime() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let pid = std::process::id();
+    let mut client = Client::new(pid, SESSION, address).unwrap();
+    let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let source = socket.local_addr().unwrap();
+    let (_server, remote) = timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source, remote);
+    assert!(client.owns(source));
+    assert_eq!(
+        *client.child.lock().unwrap(),
+        Some((pid, client.birth.clone()))
+    );
+    assert!(!client.owns(address));
+    client.birth.push('x');
+    assert!(!client.owns(source));
+}
+
+// spec[verify routing.filter.extra-billing]
+#[tokio::test]
+async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credential() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    for (token, header) in [
+        ("wrong", ""),
+        (SESSION, "Origin: http://localhost\r\n"),
+        (SESSION, "Authorization: Bearer second\r\n"),
+    ] {
+        let reply = request(&s, &l, token, header).await;
+        assert!(reply.contains(REFUSED));
+    }
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    let reply = request(&s, &l, SESSION, "").await;
+    assert!(
+        reply.contains("fixture-result") && reply.contains(AUTO) && reply.contains("[DONE]"),
+        "{reply}"
+    );
+    assert_eq!(wallet.read().unwrap().spent.precise(), "$0.003000000");
+    assert!(request(&s, &l, SESSION, "").await.contains(DUPLICATE));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+    let file = std::fs::read_to_string(root.path().join("allowance.json")).unwrap();
+    for value in [GRANT, SESSION, "private synthetic prompt", "fixture-result"] {
+        assert!(!file.contains(value));
+    }
+}
+
+#[tokio::test]
+async fn a_zero_credit_charge_can_exceed_the_hold_and_pause_routing() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::DirectBilling).await;
+    let cloud = fixture.cloud(wallet.clone());
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    let _ = request(&s, &l, SESSION, "").await;
+    let state = wallet.read().unwrap();
+    assert!(state.pending.is_none());
+    assert_eq!(state.spent, Usd::budget("0.03").unwrap());
+    assert!(state.paused);
+    assert!(matches!(cloud.reserve("next").await, Err(PAUSED)));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn two_terminals_cannot_both_reserve_the_final_cents() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    wallet
+        .update(|l| {
+            l.limit = Usd::budget("0.02");
+            Ok(())
+        })
+        .unwrap();
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let left = fixture.cloud(wallet.clone());
+    let right = fixture.cloud(wallet.clone());
+    let (a, b) = tokio::join!(left.reserve("one"), right.reserve("two"));
+    assert_ne!(a.is_ok(), b.is_ok());
+    let held = a.or(b).unwrap();
+    assert_eq!(wallet.read().unwrap().pending.unwrap().number, held.number);
+    let n = held.number;
+    drop(held);
+    assert_eq!(
+        right.reserve("after interruption").await.err(),
+        Some(PENDING)
+    );
+    wallet
+        .update(|l| l.settle(n, Usd::budget("0.01").unwrap(), false))
+        .unwrap();
+    assert!(matches!(left.reserve("last cent").await, Err(EXHAUSTED)));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn truncated_answer_accounts_for_the_receipt_without_requesting_more_tokens() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Truncated).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    let reply = request(&s, &l, SESSION, "").await;
+    assert!(reply.contains("output limit"), "{reply}");
+    assert!(!reply.contains("length"));
+    let paid = wallet.read().unwrap();
+    assert!(paid.pending.is_none());
+    assert_eq!(paid.spent.precise(), "$0.003000000");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn reject_a_changed_model_before_sending_either_auto_or_a_pin() {
+    for pin in [None, Some(MODEL.to_owned())] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = ledger(root.path());
+        let fixture = Fixture::serve(wallet.clone(), Outcome::Changed).await;
+        let mut cloud = fixture.cloud(wallet.clone());
+        cloud.pin = pin;
+        let (s, l) = session(Target::Cloud(cloud)).await;
+        let reply = request(&s, &l, SESSION, "").await;
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        assert!(wallet.read().unwrap().pending.is_none());
+        assert!(reply.contains("Start OpenCode again"), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn a_payment_refusal_permits_a_retry_but_a_paid_response_does_not() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Declined).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    assert!(
+        !request(&s, &l, SESSION, "")
+            .await
+            .contains("fixture-result")
+    );
+    assert!(wallet.read().unwrap().pending.is_none());
+    assert!(
+        request(&s, &l, SESSION, "")
+            .await
+            .contains("fixture-result")
+    );
+    assert!(request(&s, &l, SESSION, "").await.contains(DUPLICATE));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(wallet.read().unwrap().spent.precise(), "$0.003000000");
+}
+
+#[tokio::test]
+async fn conditional_debits_and_interrupted_stream_recovery() {
+    for mode in [
+        Outcome::Interrupted,
+        Outcome::Declined,
+        Outcome::Unavailable,
+        Outcome::WrongModel,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = ledger(root.path());
+        let fixture = Fixture::serve(wallet.clone(), mode).await;
+        let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+        let reply = request(&s, &l, SESSION, "").await;
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1, "{reply}");
+        let state = wallet.read().unwrap();
+        assert_eq!(state.spent, Usd::ZERO);
+        match mode {
+            Outcome::Declined => assert!(state.pending.is_none()),
+            Outcome::Interrupted => {
+                assert_eq!(
+                    state.pending.unwrap().generation.as_deref(),
+                    Some("gen-fixture-0")
+                );
+                let account = super::super::Account {
+                    wallet: wallet.clone(),
+                    router: Router::Fixture(fixture.host),
+                };
+                let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+                account.status(&login).await.unwrap();
+                account.status(&login).await.unwrap();
+                assert_eq!(wallet.read().unwrap().spent.precise(), "$0.014000000");
+            }
+            _ => {
+                assert!(state.pending.is_some());
+                assert!(!reply.contains("fixture-result"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let router = Router::Fixture(fixture.host);
+    let login = router
+        .exchange(zeroize::Zeroizing::new(b"{}".to_vec()), ID)
+        .await
+        .unwrap();
+    assert_eq!(login.id(), ID);
+    assert_eq!(login.bearer(), GRANT.as_bytes());
+    let target = Target::Cloud(fixture.cloud(wallet.clone()));
+    let profile = Profile {
+        binary: "opencode".into(),
+        root: root.path().join("managed"),
+    };
+    let command = profile.launch(&target, fixture.host, SESSION);
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["--standalone"]);
+    let env = command
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
+    assert_eq!(
+        std::path::Path::new(env["XDG_DATA_HOME"]),
+        profile.root.join("openrouter").join(ID).join("data")
+    );
+    assert_eq!(env["VAPOR_OPENCODE_CHILD"], "1");
+    assert!(!env.contains_key("OPENROUTER_API_KEY"));
+    assert!(!env.values().any(|v| v.contains(GRANT)));
+    let cfg: Value = serde_json::from_str(env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert_eq!(cfg["model"], "openrouter/vapor/auto");
+    assert_eq!(cfg["agents"]["build"]["model"], cfg["model"]);
+    for name in ["title", "summary", "general", "explore"] {
+        assert_eq!(cfg["agents"][name]["disabled"], true);
+    }
+    assert_eq!(cfg["compaction"]["auto"], false);
+    assert_eq!(cfg["compaction"]["background"], false);
+    assert_eq!(cfg["agents"]["build"]["steps"], 8);
+    assert_eq!(cfg["provider"]["openrouter"]["options"]["apiKey"], SESSION);
+    for name in [
+        "experimental.tool.auto",
+        "experimental.permission.save",
+        "plugin.use",
+        "mcp.use",
+    ] {
+        assert!(
+            cfg["policies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["action"] == name && p["effect"] == "deny")
+        );
+    }
+    assert_eq!(cfg["permissions"][0]["effect"], "deny");
+    assert!(
+        cfg["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["effect"] != "allow")
+    );
+    wallet
+        .update(|l| {
+            l.connection = None;
+            Ok(())
+        })
+        .unwrap();
+    let (s, l) = session(target).await;
+    assert!(
+        request(&s, &l, SESSION, "")
+            .await
+            .contains("sign-in changed")
+    );
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
+// scripts/opencode-onboarding.py supplies a private home, PATH with the
+// pinned executable, terminal input, and assertions on the synthetic receipt.
+// The production executable has no fixture mode or override for OpenRouter.
+#[tokio::test]
+#[ignore = "Needs the pinned OpenCode executable and the onboarding PTY driver"]
+async fn standalone_openrouter() {
+    use std::io::IsTerminal as _;
+    assert!(std::io::stdin().is_terminal());
+    let root = std::path::PathBuf::from(std::env::var_os("VAPOR_TEST_OPENCODE_ROOT").unwrap());
+    std::fs::create_dir(&root).unwrap();
+    // Verify and stage before the menu, so the test never invokes the installer.
+    super::super::install::release()
+        .unwrap()
+        .find(&root, &std::env::var_os("PATH").unwrap())
+        .unwrap()
+        .unwrap();
+    let wallet = ledger(&root);
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Auto).await;
+    fixture.credits.store(1, Ordering::SeqCst);
+    let account = super::super::Account {
+        wallet: wallet.clone(),
+        router: Router::Fixture(fixture.host),
+    };
+    let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+    let mut attempts = 0;
+    let open = || {
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        attempts += 1;
+        // Closing the first checkout changes nothing. Only the second
+        // updates the provider, and neither one starts a paid session.
+        if attempts == 2 {
+            fixture.credits.store(10, Ordering::SeqCst);
+        }
+        Ok(())
+    };
+    timeout(
+        Duration::from_secs(120),
+        super::super::connected(&root, &account, login, open),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
+    let final_state = wallet.read().unwrap();
+    assert!(final_state.pending.is_none());
+    assert_eq!(final_state.spent.precise(), "$0.985000000");
+}

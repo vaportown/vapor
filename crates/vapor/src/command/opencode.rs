@@ -1,17 +1,37 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Launch OpenCode outside the subscription pool. Only OpenCode performs
-//! sign-in. Its prompts and the terminal session inherit the person's TTY.
+//! Personal OpenCode sessions. The funding source never joins the subscription
+//! pool. The pinned client receives a session-only loopback capability.
+
+mod account;
+mod api;
+mod broker;
+mod checkout;
 mod install;
+mod local;
+mod login;
+mod loopback;
+mod wallet;
 
+use account::{Account, print_ledger};
+use api::Router;
+use broker::{Cloud, Target};
+use serde_json::json;
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
-use vapor_os::{command_output, private_file};
+use vapor_os::{private_file, secrets};
+use vapor_providers::opencode::{
+    allowance::Usd,
+    request::Review,
+    routing::{AUTO, CONTEXT, OUTPUT, valid_model},
+};
+use wallet::Wallet;
 
-const USAGE: &str = "usage: vapor opencode [install | login | logout | models | usage | --model <organization/model>]";
+pub(super) const CHILD: &str = "VAPOR_OPENCODE_CHILD";
+const USAGE: &str = "usage: vapor opencode [--auto | --model <organization/model> | --local [model] | install | login | logout | models | usage | credits | budget <USD|off> | resolve]";
 const POLICY: &str = include_str!("opencode/policy.json");
 
 #[derive(Debug, PartialEq, Eq)]
@@ -21,61 +41,50 @@ pub(super) enum Action {
     Logout,
     Models,
     Usage,
+    Credits,
+    Budget(Option<Usd>),
+    Resolve,
     Start(Option<String>),
+    Auto,
+    Local(Option<String>),
     Help,
 }
 
 pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
-    match args.as_slice() {
-        [] => Ok(Action::Start(None)),
+    let action = match args.as_slice() {
+        [] => Action::Start(None),
         [op] => match op.as_str() {
-            "install" => Ok(Action::Install),
-            "login" => Ok(Action::Login),
-            "logout" => Ok(Action::Logout),
-            "models" => Ok(Action::Models),
-            "usage" => Ok(Action::Usage),
-            "--help" | "-h" => Ok(Action::Help),
-            _ => Err(USAGE.into()),
+            "install" => Action::Install,
+            "login" => Action::Login,
+            "logout" => Action::Logout,
+            "models" => Action::Models,
+            "usage" => Action::Usage,
+            "credits" => Action::Credits,
+            "resolve" => Action::Resolve,
+            "--auto" => Action::Auto,
+            "--local" => Action::Local(None),
+            "--help" | "-h" => Action::Help,
+            _ => return Err(USAGE.into()),
         },
-        [flag, id] if flag == "--model" && valid_model(id) => Ok(Action::Start(Some(id.clone()))),
-        _ => Err(USAGE.into()),
-    }
-}
-
-fn valid_model(id: &str) -> bool {
-    id.len() <= 160
-        && !matches!(id, "openrouter/auto" | "openrouter/free")
-        && id.split_once('/').is_some_and(|(org, name)| {
-            [org, name].iter().all(|part| {
-                part.as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                    && part
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
-            })
-        })
-}
-
-fn catalog(bytes: &[u8]) -> Vec<String> {
-    let mut ids: Vec<_> = bytes
-        .split(|b| *b == b'\n')
-        .filter_map(|line| std::str::from_utf8(line).ok()?.strip_prefix("openrouter/"))
-        .filter(|id| valid_model(id))
-        .map(str::to_owned)
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+        [flag, id] if flag == "--model" && valid_model(id) => Action::Start(Some(id.clone())),
+        [flag, id] if flag == "--local" && local::valid(id) => Action::Local(Some(id.clone())),
+        [cmd, amount] if cmd == "budget" => Action::Budget(account::amount(amount)?),
+        _ => return Err(USAGE.into()),
+    };
+    Ok(action)
 }
 
 fn ask(message: &str) -> Result<String, String> {
     eprint!("{message} ");
     io::stderr().flush().map_err(|e| e.to_string())?;
     let mut line = String::new();
-    io::stdin()
+    if io::stdin()
         .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        == 0
+    {
+        return Err("OpenCode setup stopped.".into());
+    }
     Ok(line.trim().to_owned())
 }
 
@@ -103,7 +112,7 @@ fn choose(
         if visible.is_empty() {
             eprintln!("No matches. Try a different filter.");
         } else {
-            eprintln!("\nOpenRouter · {}–{} of {}", offset + 1, end, matches.len());
+            eprintln!("\nModels · {}–{} of {}", offset + 1, end, matches.len());
             for (i, id) in visible.iter().enumerate() {
                 eprintln!("  {}  {id}", i + 1);
             }
@@ -145,13 +154,31 @@ struct Profile {
 
 impl Profile {
     // spec[impl harness.credentials.untouched]
-    fn command(&self, model: Option<&str>) -> Command {
+    fn launch(&self, target: &Target, address: SocketAddr, token: &str) -> Command {
+        let (provider, base, context) = match target {
+            Target::Cloud(_) => ("openrouter", "api/v1", CONTEXT),
+            Target::Local(device) => ("ollama", "v1", device.context),
+        };
+        // A replacement authorization gets fresh conversations and caches.
+        // Switching models on the same connection preserves the profile.
+        let mut store = self.root.join(provider);
+        if let Target::Cloud(cloud) = target {
+            store.push(cloud.login.id());
+        }
+        let id = target.model();
+        let name = if id == AUTO { "Vapor Auto" } else { id };
         let mut config: serde_json::Value =
             serde_json::from_str(POLICY).expect("bundled OpenCode policy");
-        if let Some(id) = model {
-            config["model"] = format!("openrouter/{id}").into();
-            config["agents"]["build"]["model"] = config["model"].clone();
-        }
+        config["model"] = format!("{provider}/{id}").into();
+        config["agents"]["build"]["model"] = config["model"].clone();
+        config["agents"]["build"]["steps"] = target.review().steps().into();
+        config["enabled_providers"] = json!([provider]);
+        config["provider"][provider] = json!({
+            "options":{"baseURL":format!("http://{address}/{base}"),"apiKey":token},
+            "models":{(id):{"name":name,"limit":{"context":context,"output":OUTPUT}}}
+        });
+        config["permissions"] = target.review().permissions();
+        config["policies"][1]["resource"] = json!(provider);
         let mut cmd = Command::new(&self.binary);
         cmd.env_clear();
         for key in [
@@ -178,128 +205,19 @@ impl Profile {
             ("XDG_CACHE_HOME", "cache"),
             ("XDG_STATE_HOME", "state"),
         ] {
-            cmd.env(key, self.root.join(dir));
+            cmd.env(key, store.join(dir));
         }
         cmd.env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
             .env("OPENCODE_CONFIG_PROJECT_DISABLE", "1")
             .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
             .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
-            .env("OPENCODE_CONFIG_CONTENT", config.to_string());
+            .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
+            .env(CHILD, "1")
+            .env("OPENCODE_CONFIG_CONTENT", config.to_string())
+            .arg("--standalone");
         cmd
-    }
-
-    fn models(&self) -> Result<Vec<String>, String> {
-        let start = Instant::now();
-        let mut cmd = self.command(None);
-        cmd.current_dir(&self.root).args(["models", "--standalone"]);
-        let output = command_output::capture(&mut cmd, 2 * 1024 * 1024, || {
-            start.elapsed() >= Duration::from_secs(60)
-        })
-        .map_err(|e| {
-            format!("Could not list OpenRouter models ({e}). Retry vapor opencode models.")
-        })?;
-        if !output.status.success() {
-            return Err(
-                "OpenCode could not list models. Run vapor opencode login to check your sign-in."
-                    .into(),
-            );
-        }
-        Ok(catalog(&output.stdout))
-    }
-
-    fn usage(&self) -> Result<(), String> {
-        eprintln!(
-            "OpenCode estimates for this profile over the last 7 days.\nCheck charges at https://openrouter.ai/activity\nManage credits at https://openrouter.ai/settings/credits"
-        );
-        let status = self
-            .command(None)
-            .current_dir(&self.root)
-            .args(["stats", "--standalone", "--cost", "--models", "--days", "7"])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err("OpenCode could not read usage for this profile.".into());
-        }
-        Ok(())
-    }
-
-    fn auth(&self, login: bool) -> Result<(), String> {
-        if login {
-            eprintln!(
-                "OpenCode stores your OpenRouter key in a separate profile.\nCreate a separate key at https://openrouter.ai/settings/keys\nSet a credit limit. Choose Weekly to reset it each Monday at 00:00 UTC.\nRequests in progress can exceed the limit.\nEnter the key only at OpenCode’s prompt."
-            );
-        } else {
-            eprintln!(
-                "Choose the account to remove from this profile.\nRevoke the key at https://openrouter.ai/settings/keys"
-            );
-        }
-        let action = if login { "login" } else { "logout" };
-        let status = self
-            .command(None)
-            .current_dir(&self.root)
-            .args(["auth", action, "openrouter", "--standalone"])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!(
-                "OpenCode did not finish. Retry vapor opencode {action}."
-            ));
-        }
-        Ok(())
-    }
-
-    fn launch(&self, model: &str) -> Command {
-        let mut cmd = self.command(Some(model));
-        cmd.arg("--standalone");
-        cmd
-    }
-
-    // spec[impl routing.filter.extra-billing]
-    fn start(&self, requested: Option<String>) -> Result<i32, String> {
-        eprintln!(
-            "OpenRouter · OpenCode {}\nReading the OpenCode model list…",
-            install::VERSION
-        );
-        let mut ids = self.models()?;
-        if ids.is_empty() {
-            if !confirm("No OpenRouter models found. Connect in OpenCode? [y/N]")? {
-                return Ok(0);
-            }
-            self.auth(true)?;
-            ids = self.models()?;
-        }
-        if ids.is_empty() {
-            return Err(NO_MODELS.into());
-        }
-        let model = match requested {
-            Some(id) if ids.contains(&id) => id,
-            Some(_) => {
-                return Err(
-                    "That model is unavailable. Run vapor opencode models to choose another."
-                        .into(),
-                );
-            }
-            None => match choose(&ids, ask)? {
-                Some(id) => id.to_owned(),
-                None => return Ok(0),
-            },
-        };
-        eprintln!(
-            "\nOpenRouter · {model}\nPrompts and code can reach OpenRouter and its model hosts.\nOpenRouter bills your account, including retries.\nCheck credits at https://openrouter.ai/settings/credits\nA listed model may require additional access.\nReview tool requests in OpenCode. Vapor leaves rotation and follow-ups off.\nRun vapor opencode usage to check estimates."
-        );
-        if !confirm("Start in this folder? [y/N]")? {
-            return Ok(0);
-        }
-        let mut cmd = self.launch(&model);
-        Err(format!(
-            "Could not start OpenCode. Run vapor opencode install. ({})",
-            vapor_os::update::exec(&mut cmd)
-        ))
     }
 }
-
-const NO_MODELS: &str =
-    "No OpenRouter models found. Check connectivity and run vapor opencode login.";
 
 fn root() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
@@ -318,13 +236,257 @@ fn root() -> Result<PathBuf, String> {
 }
 
 pub(super) fn available() -> bool {
-    io::stderr().is_terminal() && install::release().is_ok()
+    io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+        && install::release().is_ok()
 }
 
-pub(super) fn run(action: Action) -> Result<i32, String> {
+fn profile(root: &Path, installing: bool) -> Result<Option<Profile>, String> {
+    let release = install::release()?;
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let binary = match release.find(root, &paths)? {
+        Some(path) => path,
+        None => {
+            if !installing
+                && !confirm(&format!(
+                    "Install OpenCode {} from GitHub? [y/N]",
+                    install::VERSION
+                ))?
+            {
+                return Ok(None);
+            }
+            release.install(root)?
+        }
+    };
+    Ok(Some(Profile {
+        root: root.join("managed"),
+        binary,
+    }))
+}
+
+fn describe(review: Review) {
+    match review {
+        Review::Supervised => eprintln!("Review edits, commands, and web access in OpenCode."),
+        Review::ReadOnly => eprintln!("Read-only tools. Review each file request in OpenCode."),
+    }
+    eprintln!(
+        "Up to {} model steps per prompt, including tool replies.",
+        review.steps()
+    );
+    eprintln!("You approve tools. Vapor sends no follow-up prompts.");
+}
+
+async fn start_local(root: &Path, pin: Option<String>) -> Result<i32, String> {
+    let models = local::list().await?;
+    let ids = models.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+    let id = if let Some(id) = pin.as_deref() {
+        id
+    } else {
+        eprintln!("Ollama · installed on this computer");
+        let Some(id) = choose(&ids, ask)? else {
+            return Ok(0);
+        };
+        id
+    };
+    let model = models
+        .iter()
+        .find(|m| m.id == id)
+        .ok_or("That model is unavailable. Run vapor opencode --local.")?;
+    let target = Target::Local(model.verify().await?);
+    eprintln!(
+        "Ollama · {id}\nOpenCode sends prompts to Ollama on this computer.\nOpenRouter does not bill local requests."
+    );
+    describe(target.review());
+    if !confirm("Start in this folder? [y/N]")? {
+        return Ok(0);
+    }
+    let Some(profile) = profile(root, false)? else {
+        return Ok(0);
+    };
+    broker::run(profile, target).await
+}
+
+enum Selection {
+    Auto,
+    Choose,
+    Pin(String),
+}
+
+async fn start_cloud(
+    root: &Path,
+    account: &Account,
+    login: secrets::openrouter::Login,
+    selection: Selection,
+) -> Result<i32, String> {
+    let router = account.router;
+    let wallet = account.wallet.clone();
+    let ledger = wallet.read()?;
+    broker::ready(&ledger, login.id())?;
+    let (catalog, usage, balance) = tokio::try_join!(
+        router.catalog(&login),
+        router.usage(&login),
+        router.balance(&login)
+    )?;
+    let funds = broker::available(&ledger, usage, balance);
+    let pin = match selection {
+        Selection::Auto => None,
+        Selection::Pin(id) => Some(id),
+        Selection::Choose => {
+            let ids = catalog.offers().map(|m| m.id.clone()).collect::<Vec<_>>();
+            if ids.is_empty() {
+                return Err("No eligible open-weight models. Check access on OpenRouter.".into());
+            }
+            let Some(id) = choose(&ids, ask)? else {
+                return Ok(0);
+            };
+            Some(id.into())
+        }
+    };
+    account::print_usage(usage, balance, &ledger);
+    let (minimum, catalog) = match pin.as_deref() {
+        Some(id) => {
+            let offer = catalog
+                .get(id)
+                .ok_or("That model is unavailable. Run vapor opencode models.")?;
+            account::print_offer(offer);
+            (offer.maximum, catalog)
+        }
+        None => {
+            let smallest = catalog
+                .automatic()
+                .map(|o| o.maximum)
+                .min()
+                .ok_or("No Auto models. Run vapor opencode models to pick one.")?;
+            account::preview(&catalog, funds);
+            (smallest, catalog.auto_pool(funds))
+        }
+    };
+    if minimum > funds {
+        let reason = if ledger.remaining(usage.weekly).is_some_and(|v| v < minimum) {
+            "The hold exceeds this week’s allowance. Choose a lower-cost model or wait for the reset."
+        } else if usage.remaining.is_some_and(|v| v < minimum) {
+            "The hold exceeds an OpenRouter spending limit. Review the limit on OpenRouter."
+        } else {
+            "The hold exceeds the OpenRouter balance. Run vapor opencode credits or choose a lower-cost model."
+        };
+        return Err(reason.into());
+    }
+    let target = Target::Cloud(Cloud {
+        router,
+        wallet,
+        login,
+        catalog,
+        pin,
+    });
+    eprintln!(
+        "Final charges can exceed the hold.\n\nOpenRouter bills per request.\nLinked providers can also bill you directly.\nPrompts and code can reach OpenRouter and its model hosts."
+    );
+    describe(target.review());
+    let start = if target.model() == AUTO {
+        "Start in this folder with any eligible Auto model? [y/N]"
+    } else {
+        "Start in this folder? [y/N]"
+    };
+    if !confirm(start)? {
+        return Ok(0);
+    }
+    let Some(profile) = profile(root, false)? else {
+        return Ok(0);
+    };
+    broker::run(profile, target).await
+}
+
+async fn setup(root: &Path, account: &Account) -> Result<i32, String> {
+    eprintln!(
+        "OpenCode · open models\n  Enter  OpenRouter · use your own credits\n  l      Local · installed Ollama models\n  q      Cancel"
+    );
+    loop {
+        match ask("Choose a source")?.to_ascii_lowercase().as_str() {
+            "" | "o" => break,
+            "l" => return start_local(root, None).await,
+            "q" => return Ok(0),
+            _ => eprintln!("Press Enter for OpenRouter, l for Ollama, or q to cancel."),
+        }
+    }
+    let Some(login) = account.login_or_connect().await? else {
+        return Ok(0);
+    };
+    connected(root, account, login, checkout::open).await
+}
+
+async fn connected(
+    root: &Path,
+    account: &Account,
+    login: secrets::openrouter::Login,
+    mut open: impl FnMut() -> Result<(), String>,
+) -> Result<i32, String> {
+    use account::Next;
+    let mut next = account.status(&login).await?;
+    let mut opened_checkout = false;
+    loop {
+        let (primary, default) = match next {
+            // A payment may still be processing. Enter must not suggest
+            // buying more credits until the person has checked the balance.
+            Next::Fund if opened_checkout => ("Refresh balance · check before paying again", "u"),
+            Next::Fund => ("Add credits · private checkout", "c"),
+            Next::Review => ("Review pending charges", "r"),
+            Next::Refresh => ("Refresh usage · spending limit reached", "u"),
+            Next::Auto => ("Auto · match the model to the work", "a"),
+        };
+        eprintln!("\n  Enter  {primary}");
+        if next == Next::Review {
+            eprintln!("  u      Refresh usage");
+        } else {
+            eprintln!("  m      Choose a model");
+            if default != "c" {
+                eprintln!("  c      Add credits");
+            }
+            eprintln!("  b      Set weekly allowance");
+            if default != "u" {
+                eprintln!("  u      Refresh usage");
+            }
+        }
+        eprintln!("  q      Cancel");
+        let key = ask("OpenRouter choice")?.to_ascii_lowercase();
+        let action = if key.is_empty() {
+            default
+        } else {
+            key.as_str()
+        };
+        next = match action {
+            "a" if next == Next::Auto => {
+                return start_cloud(root, account, login, Selection::Auto).await;
+            }
+            "m" if next != Next::Review => {
+                return start_cloud(root, account, login, Selection::Choose).await;
+            }
+            "c" if next != Next::Review => {
+                opened_checkout = true;
+                account.credits(&login, &mut open).await?
+            }
+            "b" if next != Next::Review => {
+                account.set_budget(account::choose_limit(account.wallet.read()?.limit)?)?;
+                account.status(&login).await?
+            }
+            "r" if next == Next::Review => {
+                account.resolve()?;
+                account.status(&login).await?
+            }
+            "u" => account.status(&login).await?,
+            "q" => return Ok(0),
+            _ => {
+                eprintln!("Choose an action above.");
+                continue;
+            }
+        };
+    }
+}
+
+pub(super) async fn run(action: Action) -> Result<i32, String> {
     if action == Action::Help {
         println!(
-            "{USAGE}\nRun vapor opencode in a terminal to set up OpenRouter and select a model.\nOpenCode handles sign-in and tool approvals. Use OpenRouter to manage spending."
+            "{USAGE}\nRun vapor opencode for guided setup.\n  --auto       Choose an open-weight model for each OpenRouter request\n  --model ID   Pin a model from vapor opencode models\n  --local      Choose installed Ollama weights on this computer\n  login        Connect OpenRouter in your browser\n  credits      Add credits in a private payment window\n  budget USD   Set a weekly allowance on this computer, or use off\n  usage        Refresh spending, credits, and pending receipts\n  resolve      Review an interrupted request or an unexpected charge\n  logout       Disconnect this computer\n  install      Install the pinned OpenCode release"
         );
         return Ok(0);
     }
@@ -334,44 +496,81 @@ pub(super) fn run(action: Action) -> Result<i32, String> {
     {
         return Err("Run vapor opencode in an interactive terminal.".into());
     }
-    let release = install::release()?;
     let root = root()?;
-    let paths = std::env::var_os("PATH").unwrap_or_default();
-    let binary = match release.find(&root, &paths)? {
-        Some(path) => path,
-        None if action == Action::Install => release.install(&root)?,
-        None if matches!(action, Action::Start(_)) => {
-            if !confirm(&format!(
-                "Install OpenCode {} from GitHub for OpenRouter? [y/N]",
-                install::VERSION
-            ))? {
-                return Ok(0);
-            }
-            release.install(&root)?
-        }
-        None => {
-            return Err("Run vapor opencode install to get the supported OpenCode release.".into());
-        }
+    let account = Account {
+        wallet: Wallet(root.clone()),
+        router: Router::OpenRouter,
     };
-    let profile = Profile { binary, root };
+    let _ = secrets::protect_process();
     match action {
-        Action::Start(id) => return profile.start(id),
-        Action::Models => {
-            let ids = profile.models()?;
-            if ids.is_empty() {
-                return Err(NO_MODELS.into());
-            }
-            for id in ids {
-                println!("{id}");
+        Action::Help => unreachable!(),
+        Action::Install => {
+            profile(&root, true)?;
+            println!(
+                "OpenCode {} is ready. Run vapor opencode.",
+                install::VERSION
+            );
+        }
+        Action::Local(id) => return start_local(&root, id).await,
+        Action::Start(None) => return setup(&root, &account).await,
+        Action::Login => {
+            if let Some(login) = account.connect().await? {
+                account.status(&login).await?;
             }
         }
-        Action::Usage => profile.usage()?,
-        Action::Login | Action::Logout => profile.auth(action == Action::Login)?,
-        Action::Install => println!(
-            "OpenCode {} is ready. Run vapor opencode.",
-            install::VERSION
-        ),
-        Action::Help => unreachable!(),
+        Action::Logout => account.logout()?,
+        Action::Budget(limit) => {
+            if limit.is_some() || confirm("Remove this computer’s weekly allowance? [y/N]")? {
+                account.set_budget(limit)?;
+            }
+        }
+        Action::Resolve => account.resolve()?,
+        Action::Models
+        | Action::Usage
+        | Action::Credits
+        | Action::Auto
+        | Action::Start(Some(_)) => {
+            let login = if matches!(action, Action::Usage | Action::Models) {
+                let Some(login) = account.load()? else {
+                    if action == Action::Usage {
+                        print_ledger(&account.wallet.read()?);
+                    }
+                    return Err("OpenRouter is disconnected. Run vapor opencode login.".into());
+                };
+                login
+            } else {
+                let Some(login) = account.login_or_connect().await? else {
+                    return Ok(0);
+                };
+                login
+            };
+            match action {
+                Action::Models => {
+                    let catalog = account.router.catalog(&login).await?;
+                    for model in catalog.offers() {
+                        println!("{}", model.id);
+                    }
+                    if catalog.offers().next().is_none() {
+                        return Err(
+                            "No eligible open-weight models. Check OpenRouter access.".into()
+                        );
+                    }
+                }
+                Action::Usage => {
+                    if account.status(&login).await? == account::Next::Fund {
+                        eprintln!("Add credits with vapor opencode credits.");
+                    }
+                }
+                Action::Credits => {
+                    account.credits(&login, checkout::open).await?;
+                }
+                Action::Auto => return start_cloud(&root, &account, login, Selection::Auto).await,
+                Action::Start(Some(id)) => {
+                    return start_cloud(&root, &account, login, Selection::Pin(id)).await;
+                }
+                _ => unreachable!(),
+            }
+        }
     }
     Ok(0)
 }
@@ -381,13 +580,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_named_openrouter_models_reach_the_terminal() {
-        let raw = b"openrouter/z/y:free\nopenrouter/a/b\nopenrouter/z/y:free\nother/c/d\n\
-                    openrouter/b/\x1b[1m\nopenrouter/c/d#high\nopenrouter/../x\nopenrouter/foo/../../a\n\
-                    openrouter/auto\nopenrouter/openrouter/auto\nopenrouter/openrouter/free\n";
-        assert_eq!(catalog(raw), ["a/b", "z/y:free"]);
+    fn arguments_reject_overrides_and_invalid_amounts() {
+        for id in [
+            "../x",
+            "a/b/c",
+            "openrouter/auto",
+            "vapor/auto",
+            "z/y:online",
+            "lab/\u{1b}[3m",
+        ] {
+            assert!(parse(vec!["--model".into(), id.into()]).is_err());
+        }
+        assert_eq!(
+            parse(vec!["budget".into(), "0.25".into()]).unwrap(),
+            Action::Budget(Usd::budget("0.25"))
+        );
+        for invalid in ["0", "1.999", "-1", "NaN"] {
+            assert!(parse(vec!["budget".into(), invalid.into()]).is_err());
+        }
     }
-
     #[test]
     fn choosing_requires_a_visible_number_or_full_id() {
         let ids: Vec<_> = (0..12).map(|i| format!("lab/model-{i}")).collect();
@@ -405,42 +616,5 @@ mod tests {
                 expected
             );
         }
-    }
-
-    // spec[test harness.credentials.untouched]
-    // spec[test routing.filter.extra-billing]
-    #[test]
-    fn new_session_pins_openrouter_without_automatic_permissions_or_prompt() {
-        let profile = Profile {
-            binary: "opencode".into(),
-            root: "profile".into(),
-        };
-        let cmd = profile.launch("lab/model");
-        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--standalone"]);
-        let env = cmd
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
-        assert!(!env.contains_key("OPENROUTER_API_KEY"));
-        let config: serde_json::Value =
-            serde_json::from_str(env["OPENCODE_CONFIG_CONTENT"]).unwrap();
-        assert_eq!(config["model"], "openrouter/lab/model");
-        assert_eq!(config["agents"]["build"]["model"], config["model"]);
-        assert_eq!(config["agents"]["title"]["disabled"], true);
-        let policies = config["policies"].as_array().unwrap();
-        for action in [
-            "experimental.tool.auto",
-            "experimental.permission.save",
-            "plugin.use",
-            "mcp.use",
-        ] {
-            assert!(
-                policies.iter().any(|p| p["action"] == action
-                    && p["resource"] == "*"
-                    && p["effect"] == "deny")
-            );
-        }
-        assert_eq!(config["permissions"][0]["effect"], "ask");
     }
 }

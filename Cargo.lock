@@ -4354,6 +4354,7 @@ version = "0.7.76"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
+ "form_urlencoded",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -4368,6 +4369,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "unicode-normalization",
  "vapor-core",
@@ -4381,6 +4383,7 @@ dependencies = [
  "vapor-store",
  "vapor-telemetry",
  "vapor-test-support",
+ "vapor-tls",
  "vapor-tui",
  "vapor-update",
  "vapor-vt",

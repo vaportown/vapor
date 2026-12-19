@@ -253,3 +253,26 @@ async fn blank_session_credential_never_falls_back_to_local_token_on_trigger_or_
         "blank session credential must never send a write request with the local token"
     );
 }
+
+#[tokio::test]
+async fn opencode_tools_without_a_vapor_session_can_read_help_but_never_act_as_the_person() {
+    let home = tempfile::tempdir().unwrap();
+    for (args, allowed) in [
+        (&["telemetry", "status"][..], false),
+        (&["opencode", "usage"], false),
+        (&["guide"], true),
+        (&["opencode", "--help"], true),
+    ] {
+        let output = vapor_cmd(home.path())
+            .env("VAPOR_OPENCODE_CHILD", "1")
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.success(), allowed, "{args:?}");
+        if !allowed {
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("personal terminal"));
+        }
+    }
+}
