@@ -6,12 +6,13 @@ use serde_json::Value;
 use vapor_proto::{UiSlotId, ViewNode};
 
 const VISUAL: &str = UiSlotId::SESSION_ROW_LEADING_VISUAL;
-const BATCH: usize = 16;
+const BATCH: usize = 32;
+const RETRY_BATCH: usize = 16;
 
-// Only the shipped, stateless renderer can share a context across rows. Keep
-// the ordinary invocation limits. On any error, evaluate the rows separately
-// so a malformed task cannot suppress another task's icon.
-fn visuals(plugin: &Plugin, rows: &[(String, Value)]) -> Option<Vec<ViewNode>> {
+// Only the shipped, stateless renderer can share a context across rows.
+// A thrown render returns null for that row. Retry it in a fresh interpreter.
+// A failed invocation leaves the whole group for the caller to retry.
+fn visuals(plugin: &Plugin, rows: &[(String, Value)]) -> Option<Vec<Option<ViewNode>>> {
     let tasks = rows
         .iter()
         .map(|(id, task)| {
@@ -25,14 +26,27 @@ fn visuals(plugin: &Plugin, rows: &[(String, Value)]) -> Option<Vec<ViewNode>> {
     let Value::Array(outputs) = run(
         plugin.limits,
         Some(&plugin.js),
-        "(() => {const s=__plugin.slots[__key];return __arg.map(task=>[s.mode ?? 'around',s.render(task,{slotId:__key})])})()",
+        "(() => {
+            const s = __plugin.slots[__key]
+            return __arg.map(task => {
+                try {
+                    return [s.mode ?? 'around', s.render(task, {slotId: __key})]
+                } catch {
+                    return null
+                }
+            })
+        })()",
         &Value::Array(tasks),
         VISUAL,
-    ).ok()? else { return None };
+    )
+    .ok()?
+    else {
+        return None;
+    };
     (outputs.len() == rows.len()).then(|| {
         outputs
             .into_iter()
-            .map(|out| plugin.apply_slot(out, ViewNode::DefaultSlot))
+            .map(|out| (!out.is_null()).then(|| plugin.apply_slot(out, ViewNode::DefaultSlot)))
             .collect()
     })
 }
@@ -77,19 +91,32 @@ impl TsPluginEngine {
             .bundled_visual()
             .filter(|_| slots.iter().any(|s| s == VISUAL));
         let mut projected = serde_json::Map::new();
-        for chunk in rows.chunks(BATCH) {
+        let mut rows = rows.as_slice();
+        let mut batch_size = BATCH;
+        while !rows.is_empty() {
+            let (chunk, rest) = rows.split_at(rows.len().min(batch_size));
             let icons = renderer
                 .filter(|_| chunk.len() > 1)
                 .and_then(|p| visuals(p, chunk));
+            // Large tiles can exceed the result limit together. Shrink once
+            // for this request before falling back to individual calls.
+            if renderer.is_some() && icons.is_none() && chunk.len() > RETRY_BATCH {
+                batch_size = RETRY_BATCH;
+                continue;
+            }
+            rows = rest;
             for (index, (id, entity)) in chunk.iter().enumerate() {
                 let mut lenses = serde_json::Map::new();
                 for slot in slots {
                     if id.is_empty() && !slot.starts_with("composer.") {
                         continue;
                     }
-                    let node = match &icons {
-                        Some(icons) if slot == VISUAL => icons[index].clone(),
-                        _ => self.evaluate_slot(slot, entity, ViewNode::DefaultSlot)?,
+                    let node = if slot == VISUAL
+                        && let Some(icon) = icons.as_ref().and_then(|icons| icons[index].as_ref())
+                    {
+                        icon.clone()
+                    } else {
+                        self.evaluate_slot(slot, entity, ViewNode::DefaultSlot)?
                     };
                     if node != ViewNode::DefaultSlot {
                         lenses.insert(
