@@ -290,6 +290,12 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &["--stdin", "--json", "-h", "--help"],
     },
     CommandSpec {
+        name: "presence",
+        description: "Check whether the person is free before you interrupt",
+        subcommands: &["wait"],
+        flags: &["--until", "--timeout", "--json", "-h", "--help"],
+    },
+    CommandSpec {
         name: "connection",
         description: "Inspect and manage host connections",
         subcommands: &[],
@@ -771,6 +777,7 @@ mod tests {
         "event",
         "trigger",
         "notification",
+        "presence",
         "plugin",
         "doctor",
         "update",

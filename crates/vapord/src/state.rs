@@ -494,6 +494,7 @@ struct RuntimeNotes {
     triggers: crate::triggers_v2::TriggerNotes,
     tokens: crate::tokens::TokenNotes,
     notifications: crate::notifications_v2::NotificationNotes,
+    presence: crate::presence::PresenceNotes,
     browser: browser_needs::BrowserNeeds,
     /// Held while one wrapper report is checked and applied.
     reports: StdMutex<()>,
@@ -583,6 +584,7 @@ impl Default for RuntimeNotes {
             triggers: crate::triggers_v2::TriggerNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
             notifications: crate::notifications_v2::NotificationNotes::default(),
+            presence: crate::presence::PresenceNotes::default(),
             browser: browser_needs::BrowserNeeds::default(),
             reports: StdMutex::default(),
             approval_order: StdMutex::default(),
@@ -1248,6 +1250,11 @@ impl DaemonState {
     /// What the notification records remember of each session's reported need.
     pub(crate) fn notifications(&self) -> &crate::notifications_v2::NotificationNotes {
         &self.inner.runtime.notifications
+    }
+
+    /// The latest presence reading of the person at this host.
+    pub(crate) fn presence(&self) -> &crate::presence::PresenceNotes {
+        &self.inner.runtime.presence
     }
 
     /// The lock one wrapper report holds while it is checked and applied.

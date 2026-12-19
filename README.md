@@ -556,7 +556,7 @@ Events use a random installation ID or your opaque vapor.town user ID. Signing o
 When `vapord` recognizes a rejected device credential for the current user, it tries to clear the queue and rotate the installation ID. A rejection for a superseded credential leaves the queue alone.
 
 <!-- claim[telemetry.events] -->
-The CLI skips usage recording for `telemetry`, `agent`, `backup`, `sync`, `workflow`, `facts`, `describe`, `health`, `host health`, and `trail session-waits`. When `event`, `report`, `notification`, `ask`, or `land` finishes, the CLI omits the normal `command_run` event.
+The CLI skips usage recording for `telemetry`, `agent`, `backup`, `sync`, `workflow`, `facts`, `describe`, `health`, `host health`, and `trail session-waits`. When `event`, `report`, `notification`, `presence`, `ask`, or `land` finishes, the CLI omits the normal `command_run` event.
 
 | Event | Recorded when | Properties |
 | --- | --- | --- |
