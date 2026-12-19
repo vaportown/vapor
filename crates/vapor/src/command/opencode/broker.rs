@@ -13,6 +13,7 @@ use super::{
     loopback::{self, Answer},
     wallet::{Wallet, now},
 };
+use crate::command::FileLock;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::FutureExt;
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -25,7 +26,6 @@ use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
-    fs::File,
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
@@ -126,7 +126,7 @@ struct Debit {
     wallet: Wallet,
     number: u64,
     offer: Offer,
-    _exclusive: File,
+    _exclusive: FileLock,
 }
 
 impl Cloud {

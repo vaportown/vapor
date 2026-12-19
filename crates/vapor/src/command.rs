@@ -47,6 +47,17 @@ mod opencode;
 mod session_marks;
 mod work_list;
 
+#[derive(Debug)]
+struct FileLock(fs::File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can keep the file description open.
+        // Release the lock as soon as our operation ends.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) async fn active_offer(
     subject: &vapor_proto::session_approval::Subject,
 ) -> Option<vapor_proto::session_input::Availability> {

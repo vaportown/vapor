@@ -5,7 +5,7 @@
 //! A separate nonblocking lock covers the entire paid call, including recovery.
 //! A crash drops the latter but leaves the persisted hold intact.
 
-use std::fs::File;
+use crate::command::FileLock;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,14 +27,14 @@ pub(super) fn now() -> Result<u64, &'static str> {
 pub(super) struct Wallet(pub(super) PathBuf);
 
 impl Wallet {
-    pub(super) fn exclusive(&self) -> Result<File, &'static str> {
+    pub(super) fn exclusive(&self) -> Result<FileLock, &'static str> {
         let file = private_file::open(&self.0.join("request.lock"), Create::OpenOrCreate)
             .map_err(|_| UNAVAILABLE)?;
         if !private_file::owned_private_regular(&file).unwrap_or(false) {
             return Err(UNAVAILABLE);
         }
         file.try_lock().map_err(|_| BUSY)?;
-        Ok(file)
+        Ok(FileLock(file))
     }
 
     pub(super) fn read(&self) -> Result<Ledger, &'static str> {
@@ -46,7 +46,8 @@ impl Wallet {
         change: impl FnOnce(&mut Ledger) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
         let lock = private_file::lock(&self.0.join("allowance.lock")).map_err(|_| UNAVAILABLE)?;
-        if !private_file::owned_private_regular(&lock).unwrap_or(false) {
+        let lock = FileLock(lock);
+        if !private_file::owned_private_regular(&lock.0).unwrap_or(false) {
             return Err(UNAVAILABLE);
         }
         let path = self.0.join("allowance.json");
@@ -107,7 +108,23 @@ fn check(state: &Ledger) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use vapor_providers::opencode::allowance::{PENDING, Usd};
+
+    #[test]
+    fn inherited_descriptor_does_not_extend_a_finished_request() {
+        let root = tempfile::tempdir().unwrap();
+        let w = Wallet(root.path().into());
+        let active = w.exclusive().unwrap();
+        // A concurrent fork shares the open file description until exec.
+        let inherited = active.0.try_clone().unwrap();
+        assert_eq!(w.exclusive().unwrap_err(), BUSY);
+        drop(active);
+        let _next = w.exclusive().unwrap();
+        drop(inherited);
+        assert_eq!(w.exclusive().unwrap_err(), BUSY);
+    }
+
     #[test]
     fn crash_releases_lock_but_only_a_receipt_closes_the_hold() {
         let root = tempfile::tempdir().unwrap();

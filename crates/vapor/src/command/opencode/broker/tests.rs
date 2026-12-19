@@ -356,10 +356,10 @@ async fn two_terminals_cannot_both_reserve_the_final_cents() {
     assert_eq!(wallet.read().unwrap().pending.unwrap().number, held.number);
     let n = held.number;
     drop(held);
-    assert!(matches!(
-        right.reserve("after interruption").await,
-        Err(PENDING)
-    ));
+    assert_eq!(
+        right.reserve("after interruption").await.err(),
+        Some(PENDING)
+    );
     wallet
         .update(|l| l.settle(n, Usd::budget("0.01").unwrap(), false))
         .unwrap();
