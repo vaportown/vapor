@@ -16,6 +16,8 @@ mod reset_checks;
 pub(crate) mod rex_panes;
 mod rex_recovery;
 mod rotation_probe;
+#[cfg(test)]
+mod slot_owner;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -6020,14 +6022,20 @@ impl DaemonState {
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let lifted = ledger.expire_limits(now);
-            let acquired = ledger.acquire_with_governor(
+            let slot = vapor_providers::antigravity::slot_admission(&ledger, &req, local, || {
+                Some(self.host_id().clone())
+            });
+            let acquired = ledger.acquire_with_selection(
                 &req,
                 now,
                 &self.inner.policy,
-                preferred_account.as_ref(),
-                &health,
-                strategy,
-                horizon.pressure,
+                vapor_core::lease::LeaseSelection {
+                    slot: &slot,
+                    preferred_account: preferred_account.as_ref(),
+                    health: &health,
+                    strategy,
+                    pressure: horizon.pressure,
+                },
             );
             if let Some(lease) = &acquired {
                 self.local_leases().acquired(&ledger, lease, local);

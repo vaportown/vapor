@@ -51,6 +51,55 @@ pub fn native_owner<'a>(
     owner.or(if count == 1 { legacy } else { None })
 }
 
+/// Resolve the same login as the meter before a pause, preference or
+/// exclusion can change which name looks available. Only the local listener
+/// can treat another spelling of this installation as a matching pin.
+// spec[impl harness.slot.exclusive-switching]
+pub fn slot_admission(
+    ledger: &vapor_core::PoolLedger,
+    req: &vapor_proto::AcquireLeaseRequest,
+    local: bool,
+    installation: impl FnOnce() -> Option<vapor_proto::HostId>,
+) -> vapor_core::lease::SlotAdmission {
+    use vapor_core::lease::SlotAdmission::{ByPin, Owner, Unavailable};
+    if req.provider != ProviderKind::Antigravity && !req.allow_cross_provider {
+        return ByPin;
+    }
+    let rows = || {
+        ledger
+            .accounts()
+            .filter(|a| a.provider == ProviderKind::Antigravity)
+    };
+    let owner =
+        if rows().any(|a| a.host_id.is_some() || a.pinned_host.is_some()) {
+            let host = installation();
+            let hostname = crate::host_identity::local_hostname();
+            let placement_here = req.host_id.0 == "local"
+                || req.host_id.0 == hostname
+                || Some(&req.host_id) == host.as_ref();
+            if local || placement_here {
+                native_owner(rows().filter(|a| {
+                    crate::host_identity::local_enrollment(a, host.as_ref(), &hostname)
+                }))
+                .filter(|a| {
+                    (local && placement_here)
+                        || a.pinned_host.as_ref().is_none_or(|pin| pin == &req.host_id)
+                })
+            } else {
+                // A different host can have a slot of its own. A local row
+                // without a pin does not establish ownership there.
+                native_owner(rows().filter(|a| {
+                    (a.host_id.is_some() || a.pinned_host.is_some())
+                        && a.host_id.as_ref().is_none_or(|id| id == &req.host_id)
+                        && a.pinned_host.as_ref().is_none_or(|pin| pin == &req.host_id)
+                }))
+            }
+        } else {
+            native_owner(rows())
+        };
+    owner.map_or(Unavailable, |row| Owner(row.id.clone()))
+}
+
 /// Maximum number of models returned by [`parse_agy_models`].
 pub const MAX_ANTIGRAVITY_MODELS: usize = 256;
 
