@@ -2364,7 +2364,9 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
                     | SameRepaint
             ))
         );
-        let typed = fs::read_to_string(dir.join("retry")).unwrap_or_default();
+        // One unexpected byte can be the start of a multibyte key.
+        // Every case opens this capture, including those expecting no input.
+        let typed = fs::read(dir.join("retry")).unwrap();
         if matches!(
             case,
             PersonTyped
@@ -2382,14 +2384,14 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
         }
         match case {
             Available | Narrow | Refused | SameRepaint => {
-                assert_eq!(typed, format!("{expected}\r"))
+                assert_eq!(typed, format!("{expected}\r").as_bytes())
             }
             ChangedDraft | EchoChangedID | EchoNewRefusal(_) | EchoRepaint | EchoApproval
             | EchoFull => {
-                assert_eq!(typed, expected)
+                assert_eq!(typed, expected.as_bytes())
             }
             PersonTyped => assert_eq!(fs::read(dir.join("person")).unwrap(), b"draft"),
-            _ => assert!(typed.is_empty(), "{typed}"),
+            _ => assert!(typed.is_empty()),
         }
         assert_eq!(dir.join("moved").exists(), rotating);
         if case == ChangedDraft {
