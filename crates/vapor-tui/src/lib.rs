@@ -30,7 +30,7 @@ pub mod workflow_view;
 mod workspace;
 mod wrapped;
 
-use std::io::{self, Stdout, Write};
+use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use crossterm::{
@@ -83,6 +83,7 @@ impl Default for TuiConfig {
 /// Panic-safe RAII guard that enters raw mode + alternate screen and restores
 /// terminal state (including Kitty Graphics cleanup) on drop.
 struct TerminalGuard {
+    input: Option<vapor_os::terminal_input::RawInput>,
     keyboard_flags_pushed: bool,
     overlay: graphics::Overlay,
 }
@@ -90,6 +91,9 @@ struct TerminalGuard {
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
+        let input = vapor_os::terminal_input::RawInput::prepare().inspect_err(|_| {
+            let _ = disable_raw_mode();
+        })?;
         let mut stdout = io::stdout();
         if let Err(err) = execute!(
             stdout,
@@ -122,9 +126,43 @@ impl TerminalGuard {
         )
         .is_ok();
         Ok(Self {
+            input,
             keyboard_flags_pushed,
             overlay: Default::default(),
         })
+    }
+
+    fn poll(&self, timeout: Duration) -> io::Result<bool> {
+        // The tty reader skips buffered keys at a zero deadline. Give it
+        // one short probe before waiting, including when draining a paste.
+        const PROBE: Duration = Duration::from_micros(32);
+        let Some(input) = &self.input else {
+            return event::poll(timeout.max(PROBE));
+        };
+        if event::poll(PROBE)? {
+            return Ok(true);
+        }
+        // Wait in the OS so a hangup can end the wait, even without SIGHUP.
+        input.wait(timeout)?;
+        event::poll(PROBE)
+    }
+}
+
+struct Screen(Terminal<CrosstermBackend<Box<dyn Write>>>);
+
+impl Screen {
+    fn open() -> io::Result<Self> {
+        let writer: Box<dyn Write> = Box::new(io::stdout());
+        Terminal::new(CrosstermBackend::new(writer)).map(Self)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        // TerminalGuard restores the cursor with the other modes. Ratatui's
+        // own drop prints to stderr if showing the cursor fails, which can
+        // panic when both streams belonged to the disconnected terminal.
+        *self.0.backend_mut() = CrosstermBackend::new(Box::new(io::sink()));
     }
 }
 
@@ -223,21 +261,16 @@ where
     F: FnMut(Option<TuiAction>, &mut TuiState),
     U: FnMut(&mut TuiState),
 {
-    let signals = ExitSignals::watch()?;
-    let result = run_loop(
-        config,
-        offer_opencode,
-        on_tick_or_action,
-        apply_updates,
-        &signals,
-        feed_ready,
-    );
-    // Everything the loop owned, the recorder's helper included, is gone by now.
-    if let Some(signal) = signals.received() {
-        drop(signals);
-        signal_hook::low_level::emulate_default_handler(signal)?;
-    }
-    result
+    ExitSignals::run(|signals| {
+        run_loop(
+            config,
+            offer_opencode,
+            on_tick_or_action,
+            apply_updates,
+            signals,
+            feed_ready,
+        )
+    })
 }
 
 /// SIGHUP (the terminal closed) and SIGTERM, recorded for the run loop to end on.
@@ -268,6 +301,18 @@ fn default_armed() -> &'static std::sync::Arc<std::sync::atomic::AtomicBool> {
 }
 
 impl ExitSignals {
+    /// Release the screen, terminal modes, and any recorder before
+    /// delivering the signal that ended the reader.
+    fn run<T>(reader: impl FnOnce(&Self) -> io::Result<T>) -> io::Result<T> {
+        let signals = Self::watch()?;
+        let result = reader(&signals);
+        if let Some(signal) = signals.received() {
+            drop(signals);
+            signal_hook::low_level::emulate_default_handler(signal)?;
+        }
+        result
+    }
+
     pub(crate) fn watch() -> io::Result<Self> {
         default_armed().store(false, std::sync::atomic::Ordering::SeqCst);
         let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -322,10 +367,10 @@ where
 {
     let mut recorder = dictation::VoiceDriver::new(Box::new(dictation::app_helper));
     let mut guard = TerminalGuard::enter()?;
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
+    let mut screen = Screen::open()?;
+    let terminal = &mut screen.0;
     if let Some(request) = config.first_run
-        && let Some(exit) = onboarding::run(&mut terminal, signals, request, offer_opencode)?
+        && let Some(exit) = onboarding::run(terminal, &guard, signals, request, offer_opencode)?
     {
         return Ok(exit);
     }
@@ -388,7 +433,7 @@ where
         }
         state.advance_pool_clock(Instant::now());
         let area = render_synchronized_frame(
-            &mut terminal,
+            terminal,
             &mut state,
             &mut guard.overlay,
             &mut previous_link,
@@ -412,7 +457,7 @@ where
         } else {
             wait
         };
-        let mut ready = state.poll_input(wait, &feed_ready)?;
+        let mut ready = state.poll_input(&guard, wait, &feed_ready)?;
         let started = Instant::now();
         while ready && !state.should_quit {
             let event = event::read()?;
@@ -447,7 +492,7 @@ where
             {
                 break;
             }
-            ready = event::poll(Duration::ZERO)?;
+            ready = guard.poll(Duration::ZERO)?;
         }
         // Voice decides that a hold ended only after every pending key was read.
         let busy = Instant::now();

@@ -11,8 +11,7 @@ use crossterm::event::{
     self, Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::{
-    Frame, Terminal,
-    backend::CrosstermBackend,
+    Frame,
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     widgets::{Cell, Paragraph, Row, Table, TableState},
@@ -392,15 +391,20 @@ pub fn run(
     mut update: impl FnMut() -> Option<String>,
     mut navigate: impl FnMut(SessionsNavigation) -> bool,
 ) -> io::Result<i32> {
-    let _guard = TerminalGuard::enter()?;
+    let signals = crate::ExitSignals::watch()?;
+    let guard = TerminalGuard::enter()?;
     let no_color = crate::graphics::no_color();
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut screen = crate::Screen::open()?;
+    let terminal = &mut screen.0;
     let mut state = SessionsPanel {
         message: "Loading sessions…",
         ..Default::default()
     };
     let mut redraw = true;
     loop {
+        if let Some(signal) = signals.received() {
+            return Ok(128 + signal);
+        }
         if let Some(frame) = update() {
             state.update(&frame);
             redraw = true;
@@ -412,7 +416,7 @@ pub fn run(
             })?;
             redraw = false;
         }
-        if !event::poll(Duration::from_millis(70))? {
+        if !guard.poll(Duration::from_millis(70))? {
             continue;
         }
         match event::read()? {
@@ -435,6 +439,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
     fn row(id: &str, name: &str, rev: &str) -> SessionViewRow {
         SessionViewRow {
             id: id.into(),
