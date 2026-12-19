@@ -410,8 +410,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence-phase2 after review fixes: vapor ask --no-wait waits 0 s for the turn, opens the question (quietly while another program holds the turn), releases any turn at once, and prints the same record JSON; live on hra2 with a private vapord ask --no-wait returned the open needs_you record and exit 0. Selector end moved to the new record-id guard. Mission checkpoint, wake, and guide lines unchanged.",
-    "fingerprint": "baf0b730fdb78a1cf664a7d348d29dc5df050b1b3c3ace86be78dbe0e0a1a0b0"
+    "evidence": "feat/presence-phase2 with spec 05449b0: vapor ask --no-wait and the record JSON unchanged; a question opened while another program holds a window or approval turn is delivered quietly (busy_for test, person.ask.quiet-when-held). turn_tests: away, call, or a held line give the request back and open without a turn (person.ask.open-without-attention). hra2: 3 passed.",
+    "fingerprint": "0f8e072cc00f1f2051d66d2453ab01e249576c27e6d2162c26a43dc97426d832"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -482,8 +482,8 @@
   "notification.permission": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence-phase2 after review fixes: vapor ask --permission takes an approval turn for at most half its time with the deadline fixed before the turn, opens exactly one request, renews the hold while waiting (stopping at 600 s), and releases it after. While another program holds the turn the request is delivered quietly. Receipt checks and exit codes unchanged. scripts/test-session-approval.py target/debug passed on a private host on hra2.",
-    "fingerprint": "dcd5456e3da44a96d6048a33b568e5be2031fb77c2a026b08a6bd91467daa47f"
+    "evidence": "feat/presence-phase2 with spec 05449b0: Turn::take split into take_with for tests; permission flow unchanged (approval turn bounded at half the time, one request, renew stops at 600 s per person.ask.hold-limit, release after). turn_tests drive Turn against a scripted loopback daemon on hra2: 3 passed.",
+    "fingerprint": "18d9d5a8711fcecde637a45c647fb01f6b50df8e57af4178c7d5ebdd881c652c"
   },
   "opencode.supervised": {
     "assessment": "supported",

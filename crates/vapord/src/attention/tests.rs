@@ -458,6 +458,7 @@ fn a_session_touches_only_its_own_requests() {
     assert_eq!(standing(&line, &id).2, Some(Ending::Released));
 }
 
+// spec[verify person.ask.quiet-when-held]
 #[test]
 fn another_programs_turn_quiets_a_question() {
     let held = |purpose: Purpose, session: Option<&str>| {

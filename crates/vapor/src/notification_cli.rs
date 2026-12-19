@@ -492,6 +492,7 @@ async fn execute(plan: Plan) -> Result<i32, String> {
             // Wait for the turn at most a minute, or the whole --wait when shorter. If
             // another program keeps it, the question opens anyway and the host delivers
             // it quietly, without sound or focus.
+            // spec[impl person.ask.open-without-attention]
             let turn_wait = wait.map_or(TURN_WAIT_SECS, |w| w.min(TURN_WAIT_SECS));
             let turn = Turn::take(
                 &client,
@@ -561,10 +562,25 @@ impl Turn {
         wait: Option<u64>,
         purpose: vapor_events::attention::Purpose,
     ) -> Option<Turn> {
+        let token = token(client).ok()?;
+        let session = crate::client::session_token_from_env()
+            .is_none()
+            .then(|| std::env::var("VAPOR_SESSION_ID").ok())
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        Self::take_with(client, token, wait, purpose, session).await
+    }
+
+    async fn take_with(
+        client: &VaporClient,
+        token: String,
+        wait: Option<u64>,
+        purpose: vapor_events::attention::Purpose,
+        session: Option<String>,
+    ) -> Option<Turn> {
         use crate::attention_cli::{Keep, ask_once, release, take};
         use vapor_events::attention::{Ask, Standing};
         use vapor_events::presence::State as P;
-        let token = token(client).ok()?;
         let routed = |presence: P| matches!(presence, P::Away | P::OnCall | P::Sharing);
         let first = ask_once(
             client,
@@ -572,11 +588,7 @@ impl Turn {
             &Ask {
                 purpose: Some(purpose),
                 wait_secs: Some(0),
-                session: crate::client::session_token_from_env()
-                    .is_none()
-                    .then(|| std::env::var("VAPOR_SESSION_ID").ok())
-                    .flatten()
-                    .filter(|s| !s.trim().is_empty()),
+                session,
                 // The hold ends when this command exits, even if it is killed.
                 pid: Some(std::process::id()),
                 ..Ask::default()
@@ -627,6 +639,7 @@ impl Turn {
 
     /// Extends the hold while the question waits, and gives the turn up once it has
     /// lasted the longest hold.
+    // spec[impl person.ask.hold-limit]
     async fn renew(&self, client: &VaporClient) {
         if self.granted.elapsed().as_secs() >= vapor_events::attention::MAX_HOLD_SECS {
             self.release(client).await;
@@ -687,6 +700,156 @@ pub async fn run_ask(args: &[String]) -> Result<i32, String> {
 /// Runs `vapor report ...` and returns the exit code.
 pub async fn run_report(args: &[String]) -> Result<i32, String> {
     execute(report(args)?).await
+}
+
+#[cfg(test)]
+mod turn_tests {
+    //! `vapor ask`'s turn against a scripted daemon on a loopback port.
+    use super::Turn;
+    use crate::VaporClient;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use vapor_events::attention::Purpose;
+
+    type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// Answers each request with the next reply, and records its path and body.
+    async fn daemon(replies: Vec<Value>) -> (VaporClient, Seen) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Seen = Arc::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (head, body) = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(at) = text.find("\r\n\r\n") {
+                        let length = text[..at]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= at + 4 + length {
+                            break (
+                                text[..at].to_owned(),
+                                text[at + 4..at + 4 + length].to_owned(),
+                            );
+                        }
+                    }
+                };
+                let path = head.split(' ').nth(1).unwrap().to_owned();
+                log.lock()
+                    .unwrap()
+                    .push((path, serde_json::from_str(&body).unwrap_or(Value::Null)));
+                let text = reply.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (VaporClient::new(&url, None).unwrap(), seen)
+    }
+
+    fn answer(state: &str, presence: &str, ahead: u64) -> Value {
+        json!({"id":"att_0123456789abcdef","purpose":"question","state":state,
+               "presentation": (state == "held").then_some("front"),
+               "ahead":ahead,"presence":presence})
+    }
+
+    fn paths(seen: &Seen) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
+    // spec[verify person.ask.takes-attention]
+    #[tokio::test]
+    async fn a_question_takes_the_free_turn_and_names_its_session_and_process() {
+        let (client, seen) = daemon(vec![answer("held", "available", 0)]).await;
+        let turn = Turn::take_with(
+            &client,
+            "t".into(),
+            Some(60),
+            Purpose::Question,
+            Some("s1".into()),
+        )
+        .await
+        .expect("the turn is free");
+        assert_eq!(turn.id, "att_0123456789abcdef");
+        let (path, body) = seen.lock().unwrap()[0].clone();
+        assert_eq!(path, "/v2/attention");
+        assert_eq!(body["purpose"], "question");
+        assert_eq!(body["wait_secs"], 0);
+        assert_eq!(body["session"], "s1");
+        assert_eq!(body["pid"], std::process::id());
+    }
+
+    // spec[verify person.ask.open-without-attention]
+    #[tokio::test]
+    async fn away_or_busy_gives_the_request_back_and_opens_without_a_turn() {
+        for (presence, ahead) in [("away", 0), ("on_call", 0), ("available", 1)] {
+            let (client, seen) = daemon(vec![
+                answer("waiting", presence, ahead),
+                answer("ended", presence, 0),
+            ])
+            .await;
+            // --no-wait: no wait for the turn at all.
+            let turn = Turn::take_with(&client, "t".into(), Some(0), Purpose::Question, None).await;
+            assert!(turn.is_none(), "{presence}");
+            assert_eq!(
+                paths(&seen),
+                [
+                    "/v2/attention",
+                    "/v2/attention/att_0123456789abcdef/release"
+                ],
+                "{presence}: the waiting request is withdrawn"
+            );
+        }
+    }
+
+    // spec[verify person.ask.release]
+    // spec[verify person.ask.hold-limit]
+    #[tokio::test]
+    async fn a_hold_is_renewed_until_the_longest_hold_then_given_up() {
+        let (client, seen) = daemon(vec![
+            answer("held", "available", 0),
+            answer("ended", "available", 0),
+        ])
+        .await;
+        let mut turn = Turn {
+            token: "t".into(),
+            id: "att_0123456789abcdef".into(),
+            granted: std::time::Instant::now(),
+        };
+        turn.renew(&client).await;
+        let max = std::time::Duration::from_secs(vapor_events::attention::MAX_HOLD_SECS);
+        turn.granted = std::time::Instant::now()
+            .checked_sub(max)
+            .expect("the clock reaches back ten minutes");
+        turn.renew(&client).await;
+        assert_eq!(
+            paths(&seen),
+            [
+                "/v2/attention",
+                "/v2/attention/att_0123456789abcdef/release"
+            ]
+        );
+        assert_eq!(seen.lock().unwrap()[0].1["id"], "att_0123456789abcdef");
+    }
 }
 
 #[cfg(test)]

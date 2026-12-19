@@ -185,6 +185,7 @@ impl Line {
     /// programs) would interrupt someone else's turn. A session's own turn never
     /// quiets its questions. Without a session, only a `question` turn can be the
     /// asker's own: a window or an approval held by another program quiets it.
+    // spec[impl person.ask.quiet-when-held]
     pub(crate) fn busy_for(&self, asker: Option<&str>) -> bool {
         self.held.as_ref().is_some_and(|h| {
             let own = h.request.holder.session.as_deref() == asker

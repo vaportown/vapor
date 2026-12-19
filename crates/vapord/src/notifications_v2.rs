@@ -1566,6 +1566,7 @@ mod tests {
     // spec[verify person.ask.quiet]
     // spec[verify person.ask.away-bit-by-surface]
     // spec[verify person.ask.away-bit]
+    // spec[verify person.ask.quiet-when-held]
     #[tokio::test]
     async fn present_deliveries_follow_presence() {
         use vapor_events::presence::{Reading, State as P};
