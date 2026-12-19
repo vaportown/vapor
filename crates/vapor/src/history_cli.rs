@@ -261,8 +261,42 @@ pub(crate) async fn automatic(
         .await
 }
 
+fn check_output(bytes: &[u8]) -> Result<String, String> {
+    const INVALID: &str = "The host returned an invalid summary check.";
+    let report = serde_json::from_slice::<vapor_proto::chapters::SessionSummaryCheck>(bytes)
+        .map_err(|_| INVALID)?;
+    serde_json::to_string(&report).map_err(|_| INVALID.into())
+}
+
+// spec[impl summary.turn.automatic] spec[impl helper.vendor-setting]
+async fn session_check() -> Result<String, String> {
+    std::env::var(crate::swap::SESSION_ID_ENV)
+        .ok()
+        .filter(|s| !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or("Run this check inside a Vapor session on its host.")?;
+    let client = VaporClient::local_from_env()?;
+    let endpoint = client
+        .endpoint()
+        .filter(|e| !e.is_tls())
+        .ok_or("Run this check on the session’s host.")?;
+    let access = crate::client::session_access::for_delivery(endpoint).await?;
+    // A session credential identifies its own caller. Supply neither a
+    // target session nor a personal fallback if the session has ended.
+    let bytes = client
+        .actor_response(
+            "GET",
+            "/v1/history/auto-summaries/check",
+            None,
+            Some(access.as_str()),
+            None,
+            Box::new(|| Err("Resume this session to refresh its access.".into())),
+        )
+        .await?;
+    check_output(&bytes)
+}
+
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor history auto-summaries (status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL]) | (prompts|chapters|session-summaries|turn|attachment) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
+    let usage = "usage: vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL]) | (prompts|chapters|session-summaries|turn|attachment) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     if args.as_slice() == ["chapters", "--help"] {
         println!(
@@ -272,6 +306,10 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     }
     if args.as_slice() == ["import", "--help"] {
         println!("{IMPORT_HELP}");
+        return Ok(0);
+    }
+    if args.as_slice() == ["auto-summaries", "check"] {
+        println!("{}", session_check().await?);
         return Ok(0);
     }
     let home = crate::client::local_history_home("Prompt history")?;
@@ -344,6 +382,28 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec[verify summary.turn.automatic]
+    #[test]
+    fn a_session_check_can_only_print_the_two_known_labels() {
+        let expected = r#"{"gate":"waiting_for_fuel","last_check":"earlier_conversation"}"#;
+        assert_eq!(check_output(expected.as_bytes()).unwrap(), expected);
+        for bad in [
+            r#"{"gate":"off","last_check":"unknown","message":"private"}"#,
+            r#"{"gate":"private","last_check":"unknown"}"#,
+            r#"{"gate":"enabled","last_check":"private"}"#,
+            r#"{"gate":"enabled","last_check":"unknown","last_check":"summarized"}"#,
+            r#"{"gate":"off"}"#,
+            "private",
+        ] {
+            assert!(
+                !check_output(bad.as_bytes())
+                    .unwrap_err()
+                    .contains("private")
+            );
+        }
+    }
+
     // spec[verify summary.turn.automatic]
     #[test]
     fn a_guarded_decline_never_reaches_the_legacy_unit_variant() {

@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Source da8e6de6 with the automatic worker, queue, and packaged regression diff 6253c0e255a8. Reviewed history_cli, policy, helper, and all 11 passages. Packaged automatic and digest runs verified two chapters, pre-consent exclusion, repeated settings, local interruption and oversize handling, and settlement after withdrawal. Eight more turns from an older conversation triggered no extra Trail processes during 32 events and one final check after the deadline. Five terminal replays covered idle, busy, sign-in, and restart cases. Seat, plan, and withdrawal changes during confirmation all stopped before reservation.",
-    "fingerprint": "1f1ba581848bbab1c775eb1a7aa1e5731653d718a1e78ac5df6a4019249fa049"
+    "evidence": "Reviewed the automatic policy, session binding, model selection, publication, and fallback paths against dbe85607 and the scoped check. The isolated automatic and digest journeys produced two chapters, withheld pre-consent turns, recovered from interruptions and oversized input, and settled late usage after withdrawal. The approval journey renewed the CLI across a private restart without exposing settings or spending fuel. The new HTTP, CLI, and allowance tests covered a closed session, malformed input, conversation switches, revision changes, reservations, and midnight reset. The capacity tests covered idle and busy logins, fresh meters after a restart, and a turn starting during approval.",
+    "fingerprint": "2a19e0057fd434be0582756d4e4236e160be9be4403e4bf5eddad0b2c7381786"
   },
   "history.import": {
     "assessment": "supported",

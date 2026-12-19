@@ -14,6 +14,43 @@ use serde::{Deserialize, Serialize};
 // spec[impl helper.no-step-up]
 pub const SUMMARY_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
+/// A session may check its own eligibility without reading settings or text.
+// spec[impl summary.turn.automatic] spec[impl summary.reader.recovery]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSummaryCheck {
+    pub gate: SummaryGate,
+    pub last_check: SummaryObservation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryGate {
+    Off,
+    OutsideScope,
+    WaitingForFuel,
+    Enabled,
+}
+
+/// The last observed outcome belongs to one session, conversation, and policy.
+/// It says nothing about a newer turn or whether a past result remains available.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryObservation {
+    #[default]
+    Unknown,
+    EarlierConversation,
+    WaitingForCapacity,
+    WaitingForFuel,
+    WaitingForModel,
+    Summarized,
+    TurnOnly,
+    LocalStatus,
+    ReplyFallback,
+    Cached,
+    Unavailable,
+}
+
 /// Local input to a scope digest. A rename or progress update may change the
 /// displayed text while the person is reading. A different instruction, workflow,
 /// wrapper or project must end that read. Never publish these inputs in a reply.
