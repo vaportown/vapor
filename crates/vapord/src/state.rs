@@ -5159,9 +5159,22 @@ impl DaemonState {
         let rotation = eligible.as_ref();
 
         // Profile probes run on this machine. Remote pins cannot identify a local login.
+        let hostname = local_hostname();
+        let owner = vapor_providers::antigravity::local_owner(
+            accounts.iter(),
+            Some(self.host_id()),
+            &hostname,
+        )
+        .map(|a| a.id.clone());
         let accounts: Vec<_> = accounts
             .into_iter()
-            .filter(|account| crate::trail::local_enrollment(account, self.host_id()))
+            .filter(|account| {
+                if account.provider == ProviderKind::Antigravity {
+                    owner.as_ref() == Some(&account.id)
+                } else {
+                    crate::trail::local_enrollment(account, self.host_id())
+                }
+            })
             .collect();
         let trail = crate::trail::executable();
         let meters = crate::probe::probe_observations(
@@ -5209,11 +5222,13 @@ impl DaemonState {
                         continue;
                     }
                     if native_agy
-                        && crate::probe::antigravity_meter_owner(
-                            ledger
-                                .accounts()
-                                .filter(|row| crate::trail::local_enrollment(row, self.host_id())),
-                        ) != Some(&account.id)
+                        && vapor_providers::antigravity::local_owner(
+                            ledger.accounts(),
+                            Some(self.host_id()),
+                            &hostname,
+                        )
+                        .map(|row| &row.id)
+                            != Some(&account.id)
                     {
                         continue;
                     }

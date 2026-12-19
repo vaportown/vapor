@@ -51,6 +51,21 @@ pub fn native_owner<'a>(
     owner.or(if count == 1 { legacy } else { None })
 }
 
+/// An origin identifies the installation. Consult affinity only after choosing
+/// its owner. A row without an origin uses its pin for placement.
+pub fn local_owner<'a>(
+    rows: impl Iterator<Item = &'a AccountRecord>,
+    installation: Option<&vapor_proto::HostId>,
+    hostname: &str,
+) -> Option<&'a AccountRecord> {
+    let local = |row| crate::host_identity::local_enrollment(row, installation, hostname);
+    native_owner(rows.filter(|row| match &row.host_id {
+        Some(origin) => Some(origin) == installation || origin.0 == hostname,
+        None => local(row),
+    }))
+    .filter(|row| local(row))
+}
+
 /// Resolve the same login as the meter before a pause, preference or
 /// exclusion can change which name looks available. Only the local listener
 /// can treat another spelling of this installation as a matching pin.
@@ -70,33 +85,29 @@ pub fn slot_admission(
             .accounts()
             .filter(|a| a.provider == ProviderKind::Antigravity)
     };
-    let owner =
-        if rows().any(|a| a.host_id.is_some() || a.pinned_host.is_some()) {
-            let host = installation();
-            let hostname = crate::host_identity::local_hostname();
-            let placement_here = req.host_id.0 == "local"
-                || req.host_id.0 == hostname
-                || Some(&req.host_id) == host.as_ref();
+    let owner = if rows().any(|a| a.host_id.is_some() || a.pinned_host.is_some()) {
+        let host = installation();
+        let hostname = crate::host_identity::local_hostname();
+        let placement_here = req.host_id.0 == "local"
+            || req.host_id.0 == hostname
+            || Some(&req.host_id) == host.as_ref();
+        let candidate =
             if local || placement_here {
-                native_owner(rows().filter(|a| {
-                    crate::host_identity::local_enrollment(a, host.as_ref(), &hostname)
-                }))
-                .filter(|a| {
-                    (local && placement_here)
-                        || a.pinned_host.as_ref().is_none_or(|pin| pin == &req.host_id)
-                })
+                local_owner(rows(), host.as_ref(), &hostname)
             } else {
-                // A different host can have a slot of its own. A local row
-                // without a pin does not establish ownership there.
+                // Resolve all enrollments at the destination, even when the
+                // active row has a different affinity or is switching.
                 native_owner(rows().filter(|a| {
-                    (a.host_id.is_some() || a.pinned_host.is_some())
-                        && a.host_id.as_ref().is_none_or(|id| id == &req.host_id)
-                        && a.pinned_host.as_ref().is_none_or(|pin| pin == &req.host_id)
+                    a.host_id.as_ref().or(a.pinned_host.as_ref()) == Some(&req.host_id)
                 }))
-            }
-        } else {
-            native_owner(rows())
-        };
+            };
+        candidate.filter(|a| {
+            (local && placement_here)
+                || a.pinned_host.as_ref().is_none_or(|pin| pin == &req.host_id)
+        })
+    } else {
+        native_owner(rows())
+    };
     owner.map_or(Unavailable, |row| Owner(row.id.clone()))
 }
 
@@ -1388,6 +1399,72 @@ mod tests {
             active_sessions: 0,
             active_frontier_sessions: 0,
             supports_images: provider != ProviderKind::Antigravity,
+        }
+    }
+
+    // spec[verify harness.slot.exclusive-switching]
+    #[test]
+    fn explicit_origin_selects_the_login_before_host_affinity() {
+        use vapor_proto::{
+            AcquireLeaseRequest, EXCLUSIVE_SLOT_FACET, HostId, ModelTier, SessionId,
+        };
+
+        let here = HostId("home-installation".into());
+        let away = HostId("other-installation".into());
+        let provider = ProviderKind::Antigravity;
+        for local in [false, true] {
+            let host = if local { &here } else { &away };
+            let wrong = if local { &away } else { &here };
+            let req = AcquireLeaseRequest {
+                session_id: SessionId("one".into()),
+                host_id: host.clone(),
+                provider,
+                tier: ModelTier::Standard,
+                exclude_accounts: vec![],
+                allow_model_fallback: true,
+                allow_cross_provider: false,
+                has_queued_images: false,
+                ttl_secs: 60,
+            };
+            for pin_alias in [None, Some(host.clone())] {
+                let mut alias = sample_account("legacy", provider);
+                alias.host_id = Some(host.clone());
+                alias.pinned_host = pin_alias;
+                let mut named = sample_account("named", provider);
+                named.host_id = Some(host.clone());
+                named.pinned_host = Some(wrong.clone());
+                for state in ["active", "switching"] {
+                    named
+                        .facets
+                        .insert(EXCLUSIVE_SLOT_FACET.into(), json!({"state":state}));
+                    let mut ledger = vapor_core::PoolLedger::default();
+                    ledger.upsert_account(alias.clone());
+                    ledger.upsert_account(named.clone());
+                    let slot = slot_admission(&ledger, &req, local, || Some(here.clone()));
+                    assert!(
+                        !slot.eligible(&alias, &req, 1),
+                        "local={local} state={state}"
+                    );
+                    assert!(!slot.eligible(&named, &req, 1));
+                    if local {
+                        let rows = [named.clone(), alias.clone()];
+                        assert!(
+                            crate::mission_routing::local_catalogs(&rows, Some(&here), "here")
+                                .is_empty()
+                        );
+                    }
+                }
+                named
+                    .facets
+                    .insert(EXCLUSIVE_SLOT_FACET.into(), json!({"state":"active"}));
+                named.pinned_host = Some(host.clone());
+                let mut ledger = vapor_core::PoolLedger::default();
+                ledger.upsert_account(named.clone());
+                ledger.upsert_account(alias.clone());
+                let slot = slot_admission(&ledger, &req, local, || Some(here.clone()));
+                assert!(slot.eligible(&named, &req, 1));
+                assert!(!slot.eligible(&alias, &req, 1));
+            }
         }
     }
 

@@ -373,9 +373,9 @@
   },
   "mission.families": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Compared the three orders in docs/missions.md with MissionRoutingPreferences on 1f306d78 and the summary picker changes. The core and provider routing tests passed, including numeric releases, quota and model limits, manual holds, and a switching login. Reversing the returned order in a Cumulus probe flagged both routing claims.",
-    "fingerprint": "5430f0a919a9da37e459abe0e86e8e815843b4354945976ac519249cb12cdd5d"
+    "date": "2026-12-19",
+    "evidence": "On dfbf733e with local_owner used by the catalog and the meter, the default orders in vapor-core/src/mission_routing.rs match all three guide rows. The catalog, numeric release, group limit, manual hold, and preview tests passed. Reversing the returned routes in a Cumulus probe broke both mission.families and mission.effort. With an active enrollment pinned away from its origin, neither the preview nor a lease selected its local alias.",
+    "fingerprint": "e9ca58da263e2dd8ce4f4e70d08ac26e916cb1ba4260afbf467b6eec535e2250"
   },
   "mission.fuel": {
     "assessment": "supported",
@@ -500,14 +500,14 @@
   "pool.local": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "At 0ee74900 with client.rs and lease.rs updated, the temporary pool test inserted B then A and selected A then B before releasing A. The transport test found no lease on HTTP 204 and a local lease after disconnection. A paused Antigravity login with a second name yielded no local lease. Restoring the owner selected that login.",
-    "fingerprint": "56a5251876bb534a73ee3a00f696c900d2f083c9f973ffdd7bb4463fcf97019c"
+    "evidence": "On dfbf733e with the host selection amendment, the CLI transport test distinguished disconnection from HTTP 204. The temporary pool selected A then B after registering B then A. The standalone pause and release test passed. The provider tests rejected the alias on local and remote placements when the active row's origin and pin differed.",
+    "fingerprint": "d77cd0913ce1c126d0a4a3ec6e677d94f20790c1d9608ed4bf70607fec01d706"
   },
   "pool.ranking": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "At 0ee74900 with the slot admission change, lease.rs ranks by the requested provider, tier, and governor and filters ineligible choices before a preference. The sequential drain and health tests, the selection hook replay in daemon_api, the 1,000 ms bound in state.rs, and the exact pin and fallback tests agree. I verified both enrollment orders through preview, lease, and recovery.",
-    "fingerprint": "5afaafe3d5dbb80105235aa8fffa8259bc00b98727f8d7f534856e31baaf8342"
+    "evidence": "On dfbf733e with origin selection before affinity, the ranking, sequential drain, hook, and active session tests passed. The 89% and 90% five-hour examples switch the preferred login at the documented threshold. Tests for a requested tier, fallback tier, and provider preference kept the same Antigravity owner. Reversing insertion order, changing the pin, or pausing the owner never made the alias eligible.",
+    "fingerprint": "51b4f05fc3589449e93913691f5429b89cb9b481c1417a41882d1f8fd79db1bb"
   },
   "pro.monthly": {
     "assessment": "supported",

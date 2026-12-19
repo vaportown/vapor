@@ -172,6 +172,31 @@ printf '%s\n' '{raw}'
             }
             sample(&s, home, &tag("ready"), true, false).await;
             sample(&s, home, &tag("skipped"), true, true).await;
+            if fail == "third" {
+                let mut misplaced = login(OWNER, home);
+                misplaced.host_id = Some(host.clone());
+                misplaced.pinned_host = Some(HostId("another-installation".into()));
+                s.upsert_account(misplaced).await.unwrap();
+                sample(&s, home, &tag("different pin"), false, false).await;
+                s.probe_local_usage_with_home_and_bins(
+                    home,
+                    agy.to_str().unwrap(),
+                    "missing",
+                    "missing",
+                )
+                .await
+                .unwrap();
+                let ledger = s.ledger().read().await;
+                assert!(
+                    ledger
+                        .get_account(&AccountId(ALIAS.into()))
+                        .unwrap()
+                        .usage
+                        .is_none()
+                );
+                drop(ledger);
+                s.upsert_account(login(OWNER, home)).await.unwrap();
+            }
             s.ledger()
                 .write()
                 .await

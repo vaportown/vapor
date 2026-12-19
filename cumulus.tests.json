@@ -13272,9 +13272,16 @@
     },
     "mission.preview-owner": {
       "path": "crates/vapor-providers/src/mission_routing.rs",
-      "before": "let owner = antigravity::native_owner(local.iter().copied()).map(|row| &row.id);",
+      "before": "let owner = antigravity::local_owner(accounts.iter(), install, hostname).map(|row| &row.id);",
       "after": "let owner = None;",
       "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.origin-before-pin": {
+      "path": "crates/vapor-providers/src/antigravity.rs",
+      "before": "Some(origin) => Some(origin) == installation || origin.0 == hostname,",
+      "after": "Some(_) => local(row),",
+      "expect": ["mission.families", "pool.local", "pool.ranking"],
       "expectBroken": []
     },
     "mission.preview-priority": {
