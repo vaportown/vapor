@@ -14,6 +14,12 @@
       "after": "Update interface controls on the main actor.",
       "expect": []
     },
+    "agents.setup": {
+      "path": "swift/VaporAgents/Setup.swift",
+      "before": "case .ready: tested ? .useLocal : .verifyLocal",
+      "after": "case .ready: .useLocal",
+      "expect": ["agents.sdk"]
+    },
     "agents.creation": {
       "path": "swift/VaporAgents/WorkspaceCreation.swift",
       "before": "guard renameatx_np(parent, temporary, parent, name, flags) == 0 else {",

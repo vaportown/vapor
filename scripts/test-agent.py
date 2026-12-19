@@ -101,7 +101,8 @@ def check_guide(home):
         snippets.extend(
             block for block in re.findall(r"```swift\n(.*?)\n```", text, re.S) if "import VaporAgents" in block
         )
-    assert len(snippets) >= 4, "Missing Swift guide examples"
+    assert len(snippets) >= 5, "Missing Swift guide examples"
+    assert any("class AgentPicker" in snippet for snippet in snippets), "Missing cancellation example"
     source = home / "Guide.swift"
     source.write_text("\n\n".join(snippets) + """
 
@@ -136,6 +137,19 @@ def check_example(home):
         return result.stdout
 
     assert "9 seconds" in run("demo")
+    for answer, prepared, tested in [
+        ("\n", False, False),
+        ("check\nwrong\ntest\n", False, False),
+        ("check\nprepare\n\n", True, False),
+        ("check\nprepare\ntest\n", True, True),
+    ]:
+        result = run("setup", "demo", reply=answer)
+        assert ("Type prepare" in result) == answer.startswith("check")
+        assert ("100%" in result) == prepared
+        assert ("Type test" in result) == prepared
+        assert ("answered" in result) == tested
+        assert ("Canceled." in result) == (not tested)
+        assert "vapor://" not in result
     assert "100%" not in run("verify", "demo")
     setup = run("verify", "demo", reply="prepare\n")
     assert "100%" in setup and "answered" in setup

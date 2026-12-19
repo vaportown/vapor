@@ -2,8 +2,8 @@
   "agents.sdk": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Protocol 1, VaporAgents tree fd0155b9. The use-agent-sdk replay compiled the Swift guide and passed 50 tests with the signed 0.7.72 CLI and a disposable daemon. Scripted providers checked consent, cancellation, protocol and provider mismatches, and two-turn tool calls. Competing creations saved one file. A replaced parent received no file. An isolated in-process run with networking blocked used Gemma 4 E2B and VaporML from Mac 0.14.89. After Apply it returned 120. After Undo it read the restored source and returned 32 despite the earlier answer. A named creation needed separate approval for removal. No live subscriptions or signed app connection were used.",
-    "fingerprint": "8335c2cbb31bc0ea5a4e15880bd04ec29beb7fad563aaddb94a23b8dac45227c"
+    "evidence": "Protocol 1, VaporAgents tree 4cb6205d. The use-agent-sdk replay compiled the Swift 6 guide and passed 59 tests with the CLI and disposable daemon from bc95a491. Passive checks made no model or CLI requests. A sleeping helper offered Start. Model files alone, hidden reasoning, and tool envelopes failed to confirm a sample. Cancellation dropped a late status. The private socket and scripted clients covered separate approval, provider and protocol mismatches, slot release, and two-turn tool calls. A follow-up read the restored file. Competing creations saved one file and removal needed approval. Earlier isolated model evidence on fd0155b9 used Gemma 4 E2B with networking blocked. This replay used no installed weights, signed app connection, or live subscriptions.",
+    "fingerprint": "6fa2aba25ea7df8f65791a656803177b2056fab38bed854d18581a41c9fcbe26"
   },
   "apps.terminal": {
     "assessment": "supported",

@@ -25,6 +25,16 @@ struct AgentExample {
     static func run(_ args: [String]) async throws {
         let client = AgentClient()
         switch args.first {
+        case "setup":
+            guard args.count <= 2 else { throw AgentError.invalidRequest }
+            if args.last == "demo" {
+                try await setup(AgentClient(local: ScriptedModel(ready: false)), provider: .local, simulated: true)
+            } else if args.count == 1 {
+                for provider in AgentProvider.allCases { showSetup(client.installation(provider)) }
+            } else {
+                guard let provider = AgentProvider(rawValue: args[1]) else { throw AgentError.invalidRequest }
+                try await setup(client, provider: provider, simulated: false)
+            }
         case "demo" where args.count == 1, nil:
             try await clip(AgentClient(local: ScriptedModel()), using: .local)
         case "verify" where args == ["verify", "demo"]:
@@ -69,6 +79,7 @@ struct AgentExample {
         default:
             print("""
             swift run agent-example demo
+            swift run agent-example setup [demo|local|claude|codex|agy]
             swift run agent-example status
             swift run agent-example verify [demo]
             swift run agent-example ask [local|claude|codex|agy]
@@ -77,6 +88,48 @@ struct AgentExample {
             swift run agent-example create demo|local
             """)
         }
+    }
+
+    static func showSetup(_ setup: AgentSetup) {
+        print("\(setup.provider.displayName)  \(setup.guidance)")
+        if let model = setup.local { show("\(model.displayName)  \(model.bytes) bytes") }
+    }
+
+    /// Check only the chosen destination. A shared installation delegates
+    /// downloads to Vapor. The scripted backend demonstrates app-owned setup.
+    static func setup(_ client: AgentClient, provider: AgentProvider, simulated: Bool) async throws {
+        func confirm(_ action: String) throws {
+            print("Type \(action) to continue. Press Return to cancel.")
+            guard simulated || (isatty(STDIN_FILENO) == 1 && isatty(STDOUT_FILENO) == 1),
+                  readLine() == action else { throw CancellationError() }
+        }
+        if simulated { print("Scripted model. This example downloads nothing.") }
+        var observation = client.installation(provider)
+        showSetup(observation)
+        switch observation.action {
+        case .startLocal:
+            try confirm("start")
+            observation = try await client.check(.startLocal)
+        case .checkStatus:
+            try confirm("check")
+            observation = try await client.check(.status(provider))
+        default: return
+        }
+        showSetup(observation)
+        if observation.action == .setUp || observation.action == .repair {
+            if let url = observation.setupURL {
+                print("Open \(url) after approval. Return here and check again.")
+                return
+            }
+            guard simulated else { return }
+            try confirm("prepare")
+            try await client.prepare { print("Setup \(Int($0 * 100))%") }
+            observation = try await client.check(.status(.local))
+            showSetup(observation)
+        }
+        guard observation.action == .verifyLocal else { return }
+        try confirm("test")
+        showSetup(try await client.check(.verifyLocal))
     }
 
     static func verify(_ client: AgentClient) async throws {

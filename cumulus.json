@@ -15,10 +15,12 @@
   "claims": {
     "agents.sdk": {
       "maxAgeDays": 90,
-      "statement": "VaporAgents keeps each request on the selected provider, requires a matching approval for hosted requests, and confines local code proposals to files in a selected folder.",
+      "statement": "VaporAgents separates installation checks from sample replies, keeps each request on the selected provider, requires a matching approval for hosted requests, and confines local code proposals to files in a selected folder.",
       "sources": [
         {"path": "Package.swift"},
         {"path": "swift/VaporAgents/Agent.swift"},
+        {"path": "swift/VaporAgents/Setup.swift"},
+        {"path": "swift/VaporAgents/Client.swift", "range": {"start": "var usesSharedModel: Bool { local is LocalConnection }", "end": "try await local.prepare(progress: progress)"}},
         {"path": "swift/VaporAgents/Client.swift", "range": {"start": "public func verifyLocal() async throws -> LocalAgentStatus {", "end": "return AgentPreview(provider: provider, text: text, id: id, request: request)"}},
         {"path": "swift/VaporAgents/Client.swift", "line": "guard !preview.requiresConsent || consentID == preview.id else { throw AgentError.consentRequired }"},
         {"path": "swift/VaporAgents/Client.swift", "range": {"start": "switch preview.provider {", "end": "let reply = try preview.validateResponse(raw)"}},
@@ -42,7 +44,7 @@
       "targets": [
         {"path": "crates/vapor/src/guide.md", "quote": "Use VaporAgents in a Mac app", "context": "line"}
       ],
-      "review": "Run the Swift duration example and the use-agent-sdk replay. Verify no prompt crosses the socket on a protocol mismatch, a changed preview needs approval, each hosted turn stays with the chosen provider, and a local edit needs a reviewed file identity. Check that a follow-up reads the latest bytes, a new file cannot replace an existing entry, and removing it requires separate confirmation. Separate these scripted checks from tests with a signed app and installed weights."
+      "review": "Run the Swift duration example and the use-agent-sdk replay. Check that opening the picker requests no status, only an explicit test can confirm a reply, and cancellation discards a late status. Verify no prompt crosses the socket on a protocol mismatch, a changed preview needs approval, each hosted turn stays with the chosen provider, and a local edit needs a reviewed file identity. Check that a follow-up reads the latest bytes, a new file cannot replace an existing entry, and removing it requires separate confirmation. Separate these scripted checks from tests with a signed app and installed weights."
     },
     "rex.recovery": {
       "maxAgeDays": 120,

@@ -25,6 +25,7 @@ private struct RemoteFixture {
         assert len(sys.argv) == 4
         assert sys.argv[1] == 'agent' and sys.argv[3] == '--stdio'
         provider = sys.argv[2]
+        pathlib.Path(__file__).with_name('started').write_text(provider)
         send(\#(greeting))
         prefix = sys.stdin.buffer.read(4)
         if prefix:
@@ -47,6 +48,28 @@ private struct RemoteFixture {
     var sent: Bool { FileManager.default.fileExists(atPath: folder.appendingPathComponent("sent").path) }
 
     func close() { try? FileManager.default.removeItem(at: folder) }
+}
+
+@Test func installationDoesNotInvokeTheCLIAndRuntimeStatusSendsNoPrompt() async throws {
+    for available in [false, true] {
+        let greeting = available
+            ? "{'version':1,'provider':provider,'ready':True}"
+            : "{'version':1,'provider':provider,'ready':False,'issue':'providerUnavailable'}"
+        let fixture = try RemoteFixture(greeting: greeting, respond: false)
+        defer { fixture.close() }
+        let started = fixture.folder.appendingPathComponent("started")
+        for provider in [AgentProvider.claude, .codex, .agy] {
+            let installed = fixture.client.installation(provider)
+            #expect(installed.provider == provider && installed.action == .checkStatus)
+            #expect(!FileManager.default.fileExists(atPath: started.path))
+            let result = try await fixture.client.check(.status(provider))
+            #expect(try String(contentsOf: started, encoding: .utf8) == provider.rawValue)
+            #expect(result.provider == provider && result.setupURL == nil && result.local == nil)
+            #expect(result.action == (available ? .reviewRequest : .checkSignIn))
+            #expect(!fixture.sent)
+            try FileManager.default.removeItem(at: started)
+        }
+    }
 }
 
 @Test func everyHostedTurnUsesThePinnedProvider() async throws {

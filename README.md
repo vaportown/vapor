@@ -19,6 +19,8 @@
   ·
   <a href="#cli-reference">CLI</a>
   ·
+  <a href="docs/agents-swift.md">Swift SDK</a>
+  ·
   <a href="#documentation">Docs</a>
   ·
   <a href="#faq">FAQ</a>
@@ -173,7 +175,7 @@ The default channel is `channel = "stable"`. To try beta releases, set `channel 
 
 ## Quickstart
 
-If you completed setup in the terminal, [start a session](#start-a-session). For manual setup, follow the steps below.
+Finished setup? [Start a session](#start-a-session).
 
 In the terminal where you installed Vapor, add the default install directory to your search path. Use your chosen directory if you changed it.
 
