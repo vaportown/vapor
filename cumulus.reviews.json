@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Base 951a44259d, staged daemon, store, and search diff SHA-256 2f3e5a01d2fd7c1b. Reviewed the worker, digest reservations, lease ownership, terminal input, and both consent stores. Synthetic packaged cases covered pre-consent exclusion, resumed sign-in, duplicate delivery, two chapters, interrupted and oversized turns, withdrawal, and late receipts. Six terminal replays delivered twelve summaries including a restart and a lost working event. A spare login took priority. With Mission effects off, forgetting a conversation, changing the login, or changing the plan during the final check each prevented the call and fuel reservation. Eleven capacity tests covered delayed, silent, and changing holders. Separate SQLite connections verified that a forget or suppression cannot cross a reservation. The query plan and neighboring keys verified the exact session range.",
-    "fingerprint": "70c0c63e5732c63ff2e540e300760f34ddbdf7bfe21ce39325943d347d778ffa"
+    "evidence": "Source da8e6de6 with the automatic worker, queue, and packaged regression diff 6253c0e255a8. Reviewed history_cli, policy, helper, and all 11 passages. Packaged automatic and digest runs verified two chapters, pre-consent exclusion, repeated settings, local interruption and oversize handling, and settlement after withdrawal. Eight more turns from an older conversation triggered no extra Trail processes during 32 events and one final check after the deadline. Five terminal replays covered idle, busy, sign-in, and restart cases. Seat, plan, and withdrawal changes during confirmation all stopped before reservation.",
+    "fingerprint": "1f1ba581848bbab1c775eb1a7aa1e5731653d718a1e78ac5df6a4019249fa049"
   },
   "history.import": {
     "assessment": "supported",

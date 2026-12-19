@@ -81,6 +81,8 @@ pub enum Progress {
     CaughtUp,
     Pending,
     Capacity,
+    /// A newer event can wake this task before the fixed deadline.
+    RecheckAt(u64),
     Deferred,
     Done,
 }
@@ -176,6 +178,10 @@ fn policy(db: &SqliteConn, host: &str, now: u64) -> Result<Policy, String> {
     Ok(p)
 }
 impl Policy {
+    pub fn revision(&self) -> u64 {
+        self.epoch
+    }
+
     pub fn allows_mission_summary(&self, started: u64, claude_only: bool) -> bool {
         self.enabled
             && started > self.since
@@ -419,6 +425,7 @@ impl VaporStore {
             Progress::Deferred => Some((now, w.attempts)),
             Progress::CaughtUp => Some((now.saturating_add(2), 0)),
             Progress::Capacity => Some((now.saturating_add(60), w.attempts)),
+            Progress::RecheckAt(at) => Some((at, w.attempts)),
             Progress::Pending if w.attempts < 5 => {
                 Some((now.saturating_add(2 << w.attempts), w.attempts + 1))
             }
@@ -965,4 +972,42 @@ fn an_exclusion_after_selection_blocks_reservation_and_publication() {
         db.auto_summary_status(host, 15).unwrap().reserved_microfuel,
         0
     );
+}
+
+// spec[verify summary.turn.automatic]
+#[test]
+fn an_earlier_conversation_rechecks_once_unless_a_new_event_wakes_it_first() {
+    let fixture = crate::mission_shadow::tests::Fixture::new();
+    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    let host = "fixture";
+    db.set_auto_summary(host, "all", 20, 2, 10).unwrap();
+    let publish = || {
+        db.inner.lock().unwrap().conn.execute_cached(
+            "INSERT INTO events(source,type,class,time,received,host,subject,trust,data)
+             VALUES('test','session.updated','state',11,11,'fixture','session/one','internal','{}')", &[]).unwrap();
+    };
+    let take = |at| db.next_summary(host, at).unwrap().unwrap();
+    let wait = |at| assert!(db.next_summary(host, at).unwrap().is_none());
+    publish();
+    let first = take(11);
+    db.finish_summary(&first, Progress::RecheckAt(31), 12)
+        .unwrap();
+    wait(13);
+    publish();
+    let replacement = take(14);
+    assert!(replacement.seq > first.seq);
+    assert_eq!(replacement.attempts, 0);
+    db.finish_summary(&replacement, Progress::RecheckAt(31), 14)
+        .unwrap();
+    // The stale completion must not erase the replacement's last check.
+    db.finish_summary(&first, Progress::Done, 15).unwrap();
+    wait(30);
+    let due = take(31);
+    assert_eq!(due.seq, replacement.seq);
+    assert_eq!(due.attempts, 0);
+    db.finish_summary(&due, Progress::Done, 31).unwrap();
+    wait(32);
+    let start = db.set_auto_summary(host, "all", 20, 3, 32).unwrap();
+    let changed = db.set_auto_summary(host, "claude", 20, 3, 32).unwrap();
+    assert_ne!(start.revision(), changed.revision());
 }
