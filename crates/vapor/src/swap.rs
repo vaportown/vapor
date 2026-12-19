@@ -9,6 +9,7 @@ use admission::{AdmissionResult, StartupRetry, wait_for_replacement_admission};
 mod agy_opus;
 mod availability;
 mod context;
+pub(crate) mod handover;
 use context::ConversationContext;
 mod inbox_recipient;
 #[cfg(test)]
@@ -1138,6 +1139,10 @@ struct NativeProgress {
 struct LivePty {
     cwd: String,
     agy: Option<agy_opus::Client>,
+    /// The client's program and the `HOME` it was given, for a later copy of this program.
+    cwd_program: (String, Option<String>),
+    /// How the client was launched, for a later copy of this program.
+    launch: Launch,
     session_access: Option<crate::client::session_access::Active>,
     trail_source: Option<crate::trail::NativeSource>,
     /// Native conversation tracking and metadata indexing do not require a billing identity.
@@ -1308,6 +1313,16 @@ impl CopyWatch {
     }
 }
 
+/// The parts of a client's launch the PTY keeps reading after it starts.
+#[derive(Debug, Clone)]
+struct Launch {
+    explicit_id: Option<String>,
+    named: Option<String>,
+    started_at: SystemTime,
+    collect: bool,
+    index_metadata: bool,
+}
+
 impl LivePty {
     fn spawn(
         spec: &SpawnSpec,
@@ -1371,6 +1386,7 @@ impl LivePty {
         // Only Vapor speaks for this pane. The clients and the programs they
         // launch run inside its PTY and must not be able to replace its record.
         cmd.env_remove("OSC7577_TOKEN");
+        cmd.env_remove(handover::HANDOVER_ENV);
 
         // The first refusal can already be on disk when spawn returns.
         let started_at = SystemTime::now();
@@ -1382,12 +1398,101 @@ impl LivePty {
         // Drop the slave handle in the parent so master reads receive EOF when child exits.
         drop(pair.slave);
 
-        let mut reader = pair
-            .master
+        Self::assemble(
+            spec,
+            account,
+            provider,
+            size,
+            pair.master,
+            child,
+            Launch {
+                explicit_id,
+                named,
+                started_at,
+                collect,
+                index_metadata,
+            },
+            mission_run_id,
+        )
+    }
+
+    /// Takes over the client a previous copy of this program in this process started, as
+    /// `carry` describes it, on the terminal `master` with the child `child`.
+    fn adopt(
+        carry: &handover::ClientCarry,
+        account: AccountRecord,
+        size: TermSize,
+        master: Box<dyn MasterPty + Send>,
+        child: Box<dyn Child + Send + Sync>,
+        mission_run_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let spec = carry.spec();
+        let started_at = UNIX_EPOCH + Duration::from_millis(carry.started_at_ms);
+        let mut pty = Self::assemble(
+            &spec,
+            account,
+            carry.provider,
+            size,
+            master,
+            child,
+            Launch {
+                explicit_id: carry.explicit_id.clone(),
+                named: carry.native_id.clone(),
+                started_at,
+                collect: carry.collect,
+                index_metadata: carry.index_metadata,
+            },
+            mission_run_id,
+        )?;
+        pty.modes.feed(&carry.modes);
+        pty.review_route = carry.review_route.into();
+        pty.resumed = carry.resumed.clone();
+        pty.forks = carry.forks;
+        Ok(pty)
+    }
+
+    /// What [`Self::adopt`] needs in the next copy of this program.
+    fn client_carry(&self) -> handover::ClientCarry {
+        handover::ClientCarry {
+            provider: self.provider,
+            program: self.cwd_program.0.clone(),
+            cwd: self.cwd.clone(),
+            home: self.cwd_program.1.clone(),
+            started_at_ms: unix_ms(self.started_at),
+            explicit_id: self.launch.explicit_id.clone(),
+            native_id: self.native_id.clone(),
+            collect: self.launch.collect,
+            index_metadata: self.launch.index_metadata,
+            modes: self.modes.restore_bytes(),
+            review_route: self.review_route.into(),
+            resumed: self.resumed.clone(),
+            forks: self.forks,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        spec: &SpawnSpec,
+        account: AccountRecord,
+        provider: ProviderKind,
+        size: TermSize,
+        master: Box<dyn MasterPty + Send>,
+        child: Box<dyn Child + Send + Sync>,
+        launch: Launch,
+        mission_run_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let TermSize { rows, cols } = size;
+        let Launch {
+            explicit_id,
+            named,
+            started_at,
+            collect,
+            index_metadata,
+        } = launch.clone();
+        let mut reader = master
             .try_clone_reader()
             .map_err(|e| format!("failed to clone PTY reader: {e}"))?;
-        let writer = pair
-            .master
+        let writer = master
             .take_writer()
             .map_err(|e| format!("failed to take PTY writer: {e}"))?;
 
@@ -1477,12 +1582,21 @@ impl LivePty {
             .flatten();
         Ok(Self {
             cwd: spec.cwd.clone(),
+            cwd_program: (
+                spec.program.clone(),
+                spec.env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "HOME")
+                    .map(|(_, v)| v.clone()),
+            ),
+            launch,
             agy: (provider == ProviderKind::Antigravity).then(|| agy_opus::Client::new(spec)),
             session_access: None,
             native_id,
             trail_source,
             conversation_source,
-            master: pair.master,
+            master,
             writer: Arc::new(Mutex::new(writer)),
             child,
             rx,
@@ -2985,7 +3099,15 @@ pub struct PtySessionRunner<T: PoolTransport> {
     limited: RefCell<BTreeMap<AccountId, u64>>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
     signed_out_claude: RefCell<Vec<AccountId>>,
+    /// The session an earlier copy of Vapor in this process handed over across `exec`.
+    handover: Option<handover::Handover>,
+    /// Reads the report roles this wrapper holds, for handing the session to a newer
+    /// release. `None` keeps the session on this release.
+    report_carry: Option<ReportCarrySource>,
 }
+
+/// Reads the daemon roles a wrapper holds, for the release it hands its session to.
+pub(crate) type ReportCarrySource = Box<dyn Fn() -> crate::client::ReportCarry + Send + Sync>;
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     pub fn new(config: RunnerConfig, transport: T) -> Self {
@@ -3026,7 +3148,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             size: Cell::new(size),
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
+            handover: None,
+            report_carry: None,
         }
+    }
+
+    /// Takes over the session an earlier copy of Vapor in this process handed over,
+    /// instead of leasing a harness and starting a client.
+    pub(crate) fn with_handover(mut self, handover: Option<handover::Handover>) -> Self {
+        self.handover = handover;
+        self
+    }
+
+    /// Lets an idle session move to a newer installed release, handing over the daemon
+    /// roles `carry` reads.
+    pub(crate) fn with_release_handover(mut self, carry: ReportCarrySource) -> Self {
+        self.report_carry = Some(carry);
+        self
     }
 
     /// Remembers that `account` showed a usage limit, until the reset its meters name, or
@@ -3294,6 +3432,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 None
             }
         };
+        // The terminal is already raw and in the client's modes. Restore what the
+        // earlier copy found when this session ends.
+        if let Some(handover) = &self.handover {
+            host_tty::adopt_host(&handover.host);
+        }
         if self.size_source.is_none() {
             self.size_source = Some(Arc::new(host_tty::current_size));
         }
@@ -3351,9 +3494,55 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     fn run_with_input<W: Write>(
         mut self,
-        mut host_out: W,
+        host_out: W,
         host_in: Option<HostInputQueue>,
     ) -> Result<SessionOutcome, String> {
+        let handover = self.handover.take();
+        let (initial_lease, active) = match &handover {
+            Some(handed) => self.adopt_handed(handed)?,
+            None => self.lease_and_spawn()?,
+        };
+        self.run_active(host_out, host_in, handover, initial_lease, active)
+    }
+
+    /// Takes over the client an earlier copy of Vapor in this process handed over.
+    fn adopt_handed(
+        &self,
+        handed: &handover::Handover,
+    ) -> Result<(vapor_proto::Lease, LivePty), String> {
+        let account = self.find_account(&handed.account_id)?;
+        self.limited.replace(handed.limited.clone());
+        let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
+            .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
+        if let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
+            self.size.set(size);
+        }
+        let mut pty = LivePty::adopt(
+            &handed.client,
+            account,
+            self.size.get(),
+            master,
+            child,
+            self.config.mission_run_id.as_deref(),
+        )?;
+        pty.copier = AccountCopier::new(false, None, pty.started, self.config.pace);
+        pty.limit_background_grace = self.config.pace.limit_background_grace;
+        if let (Some(ep), Some(key), Some(pid), Some(source)) = (
+            &self.local_access,
+            &handed.access_key,
+            pty.child.process_id(),
+            &self.session_token,
+        ) {
+            pty.session_access =
+                crate::client::session_access::Prepared::resume(&self.config.session_id.0, ep, key)
+                    .and_then(|prepared| prepared.serve(pid, Arc::clone(source)));
+        }
+        // The new screen model starts blank. A size change makes the client draw it all.
+        pty.force_redraw(self.size.get());
+        Ok((handed.lease.clone(), pty))
+    }
+
+    fn lease_and_spawn(&self) -> Result<(vapor_proto::Lease, LivePty), String> {
         let mut initial_req = AcquireLeaseRequest {
             session_id: self.config.session_id.clone(),
             host_id: self.config.host_id.clone(),
@@ -3394,14 +3583,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             no_eligible_harness_error(self.config.provider, &accounts, now_secs())
         })?;
 
-        let mut active = match self.spawn_for_lease(&initial_lease, true) {
-            Ok(pty) => pty,
+        match self.spawn_for_lease(&initial_lease, true) {
+            Ok(pty) => Ok((initial_lease, pty)),
             Err(e) => {
                 let _ = self.transport.release_lease(initial_lease.token);
-                return Err(e);
+                Err(e)
             }
-        };
+        }
+    }
 
+    fn run_active<W: Write>(
+        mut self,
+        mut host_out: W,
+        host_in: Option<HostInputQueue>,
+        handover: Option<handover::Handover>,
+        initial_lease: vapor_proto::Lease,
+        mut active: LivePty,
+    ) -> Result<SessionOutcome, String> {
         self.keep_conversation_files();
 
         let mut recovery = self
@@ -3462,12 +3660,27 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.health.native(initial_lease.token),
         );
 
-        let mut rotation = InPlaceRotation::new(Some(initial_lease));
-        for prompt in &self.config.initial_queued_prompts {
-            let _ = rotation.step(RotationInput::UserQueuedPrompt {
-                prompt: prompt.clone(),
-            });
+        let mut rotation = match &handover {
+            // The prompts the session was opened with went to the first client.
+            Some(handed) => InPlaceRotation::resumed(initial_lease, SwapEpoch(handed.swap_epoch)),
+            None => InPlaceRotation::new(Some(initial_lease)),
+        };
+        if handover.is_none() {
+            for prompt in &self.config.initial_queued_prompts {
+                let _ = rotation.step(RotationInput::UserQueuedPrompt {
+                    prompt: prompt.clone(),
+                });
+            }
         }
+        // Turns before a handover belong to the copy that supervised them: its
+        // continuations and follow-ups are not repeated here.
+        let history_ms = if handover.is_some() {
+            unix_ms(SystemTime::now())
+        } else {
+            unix_ms(active.started_at)
+        };
+        let adopted = handover.is_some();
+        drop(handover);
 
         let mut pending_pty: Option<LivePty> = None;
         let mut handoff_receipts: Vec<HandoffReceipt> = Vec::new();
@@ -3503,7 +3716,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // is doing, and continue a turn that failed transiently.
         let allowed_folders = allowed_folders(active.provider, &self.config.cwd);
         let mut answerer = FolderAnswerer::new(
-            self.config.auto_approve_folder,
+            self.config.auto_approve_folder && !adopted,
             allowed_folders.clone(),
             active.started,
             self.config.pace,
@@ -3515,9 +3728,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Instant::now(),
             self.config.pace,
         );
-        let mut continuation =
-            Continuation::new(self.config.auto_continue, unix_ms(active.started_at))
-                .with_timing(self.config.continue_policy, self.config.pace);
+        let mut continuation = Continuation::new(self.config.auto_continue, history_ms)
+            .with_timing(self.config.continue_policy, self.config.pace);
         let allow_live_followup = self.followup_judge.is_some() || self.spawn_customizer.is_none();
         let followup_enabled = self.config.mission_run_id.is_none()
             && !self.config.private_mailbox
@@ -3530,7 +3742,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut followup = AutoFollowup::new(
             followup_enabled,
             self.config.approvals.max_auto_followups,
-            unix_ms(active.started_at),
+            history_ms,
             self.config.pace,
         );
         followup.watch = self.health.watch();
@@ -3626,6 +3838,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         )?;
 
         let mut checkpoint_check = Instant::now();
+        // When an idle session next looks for a newer installed release.
+        let handover_timing = handover::timing();
+        let mut handover_at = Instant::now() + handover_timing.check_every;
         let mut exit_requested = false;
         // Whether the client's output reached its end after the client exited.
         let mut output_ended = true;
@@ -4662,6 +4877,62 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // ---- Supervision, on every pass: after output and on every quiet tick. ----
             let now = Instant::now();
             let typed_ago = router.since_last_typed();
+            if let Some(carry) = &self.report_carry
+                && handover_at <= now
+                && rotation.phase() == RotationPhase::Running
+                && pending_pty.is_none()
+                && pending_handoff.is_none()
+                && park.is_none()
+                && limit == LimitLatch::default()
+                && limit_input.is_none()
+                && active.blocked_handoff.is_none()
+                && active.redraw_restore.is_none()
+                && view.at_empty_prompt
+                && view.accepts_request(&active)
+                && active.native_activity() == SessionActivity::Idle
+                && tracker.is_idle()
+                && !router.has_draft()
+                && typed_ago.is_none_or(|ago| ago >= handover_timing.person_quiet)
+                && now.duration_since(active.last_output) >= handover_timing.output_quiet
+                && active.output_current()
+                && approver.is_quiet()
+                && inbox.inbox.is_quiet()
+                && continuation.is_quiet()
+                && followup.is_quiet()
+            {
+                handover_at = now + handover_timing.check_every;
+                if let (Some(lease), Some(master_fd), Some(child_pid)) = (
+                    rotation.active_lease().cloned(),
+                    vapor_os::pty_handover::master_fd(active.master.as_ref()),
+                    active.child.process_id(),
+                ) && let Some(program) = handover::target(env!("CARGO_PKG_VERSION"))
+                    && active.drain_before_key(&mut host_out, self.config.answer_status_query)?
+                    && active.output_current()
+                {
+                    let handed = handover::Handover {
+                        protocol: handover::PROTOCOL,
+                        from_version: env!("CARGO_PKG_VERSION").to_owned(),
+                        session_id: self.config.session_id.clone(),
+                        master_fd,
+                        child_pid,
+                        lease,
+                        account_id: active.account.id.clone(),
+                        swap_epoch: rotation.swap_epoch().0,
+                        client: active.client_carry(),
+                        host: host_tty::host_carry(),
+                        reports: carry(),
+                        access_key: active
+                            .session_access
+                            .as_ref()
+                            .map(|access| access.carry().to_string()),
+                        limited: self.limited.borrow().clone(),
+                    };
+                    let _ = host_out.flush();
+                    // Returns only when the new release did not start.
+                    let _failed = handover::exec(&program, &handed);
+                    handover_at = now + handover_timing.check_every * 60;
+                }
+            }
             let mut selection = router.selection();
             if let Some(first) = approver.menu_input_start() {
                 selection.generation = first;
@@ -11156,6 +11427,14 @@ mod tests {
         let now = Instant::now();
         let mut pty = LivePty {
             cwd: "/tmp/example".into(),
+            cwd_program: ("claude".into(), None),
+            launch: Launch {
+                explicit_id: None,
+                named: None,
+                started_at: SystemTime::now(),
+                collect: false,
+                index_metadata: false,
+            },
             agy: None,
             session_access: None,
             native_id: vapor_providers::trail::new_claude_id(&[]),

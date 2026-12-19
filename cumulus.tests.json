@@ -2593,7 +2593,7 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 19.25 | 25.5 |",
+      "before": "| Linux ARM64 (musl) | 19.25 | 25.75 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
@@ -6008,8 +6008,8 @@
     },
     "continue.opt-out": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "Continuation::new(self.config.auto_continue, unix_ms(active.started_at))",
-      "after": "Continuation::new(true, unix_ms(active.started_at))",
+      "before": "Continuation::new(self.config.auto_continue, history_ms)",
+      "after": "Continuation::new(true, history_ms)",
       "expect": ["session.continuation"]
     },
     "continue.pause": {
@@ -9275,7 +9275,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 19.25 | 25.5 |",
+      "before": "| Linux ARM64 (musl) | 19.25 | 25.75 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"

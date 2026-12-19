@@ -356,6 +356,23 @@ pub(crate) fn hold_release() -> Option<tempfile::TempPath> {
     tempfile::TempPath::try_from_path(marker).ok()
 }
 
+/// Removes the marker [`hold_release`] left for this process, before the process runs
+/// another release in its place.
+pub(crate) fn forget_release() {
+    let (Ok(program), Ok(ctx)) = (
+        vapor_os::update::running_program(),
+        Context::discover(VERSION),
+    ) else {
+        return;
+    };
+    if let Some(folder) = vapor_os::update::release_program(&ctx.layout.versions_dir(), &program)
+        .as_deref()
+        .and_then(std::path::Path::parent)
+    {
+        let _ = std::fs::remove_file(folder.join(format!(".running.{}", std::process::id())));
+    }
+}
+
 /// At most once a day, one line on an interactive terminal about a release the
 /// background check found or installed. Reads only local files.
 pub fn daily_notice() {
