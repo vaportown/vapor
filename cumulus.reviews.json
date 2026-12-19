@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "budgets.json raises aarch64-apple-darwin executablesMiB 22.5 -> 22.75 and aarch64-unknown-linux-musl 25.5 -> 25.75 for #689 (CI run 50429227565 measured 23,606,128 and 26,803,120 installed bytes). docs/mission-delivery.md rows match jq over releaseTargets; scripts/runtime-sizes.py unchanged; cargo test -p vapor --test release_limits passes.",
-    "fingerprint": "aba8d53386604aaf804c011d4e28278710d0abf8cb128085d577fd2d47249d56"
+    "evidence": "CI 50438225987 at 5dc85e59 measured x86-64 GNU at 23,602,448 runtime bytes and 30,054,376 installed, and x86-64 musl at 24,925,248 and 32,653,696. The size sync selected 22.75 and 24 MiB for those runtime images. The combined limits from #689, both ARM64 rows, and the 6.25 MiB Trail limit stay intact. Matched the four table rows with jq and release_limits, traced both release-build.yml paths through test-release-archive.py to runtime-sizes.py, and verified each limit at the boundary and one byte over with hard-linked commands and a separate plugin host.",
+    "fingerprint": "3fc3fd8717bb7d6b7e9e08ef0b13f457b831562c68908b2bebeae07ef70c0f09"
   },
   "release.shares": {
     "assessment": "supported",
