@@ -623,7 +623,7 @@ mod unix_e2e {
     }
 
     // An idle session moves to a newer release in place: the same wrapper process and
-    // client, the client redrawn once, keys still reaching it, and the shell's terminal
+    // client, keys reaching it across a redraw, and the shell's terminal
     // restored when it ends. The test names the release, so it moves exactly once.
     fn real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client() {
         release_handover(false);
@@ -646,21 +646,34 @@ mod unix_e2e {
         let mut account = make_claude_account("codex:work", "Work", &home);
         account.provider = ProviderKind::Codex;
         store.upsert_account(account).unwrap();
-        let idle = frame_file(&home, "idle", samples::CODEX_IDLE);
-        write_executable_script(
-            &home.join("codex"),
-            &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty -echo\n\
-                 trap 'printf \"REDRAW\\r\\n\"; cat \"{idle}\"' WINCH\n\
-                 printf '\\033[?2004hpid=%s\\r\\n' $$\ncat '{idle}'\n\
-                 while true; do\n\
-                   IFS= read -r line || continue\n\
-                   printf 'GOT:%s pid=%s\\r\\n' \"$line\" $$\n\
-                   [ \"$line\" = quit ] && exit 3\n\
-                   cat '{idle}'\n\
-                 done\n"
-            ),
-        );
+        // A WINCH trap can lose a byte in macOS sh's read. Keep the draft across
+        // signals and retry only an interrupted read that returned no byte.
+        let client = r#"#!/usr/bin/env perl
+use strict;
+$| = 1;
+alarm 20;
+system("stty", "raw", "-echo") == 0 or exit 2;
+my $idle = do { local $/; <DATA> };
+my $line = "";
+$SIG{WINCH} = sub { print "REDRAW:$line pid=$$\r\n$idle" };
+print "\e[?2004hpid=$$ READY\r\n$idle";
+while (1) {
+    my $n = sysread(STDIN, my $key, 1);
+    next if !defined($n) && $!{EINTR};
+    $n or exit 2;
+    if ($key ne "\r") {
+        $line .= $key;
+        print "DRAFT:$line\r\n";
+        next;
+    }
+    print "GOT:$line pid=$$\r\n";
+    exit 3 if $line eq "quit";
+    $line = "";
+    print $idle;
+}
+__DATA__
+"#;
+        write_executable_script(&home.join("codex"), &[client, samples::CODEX_IDLE].concat());
         let pair = native_pty_system().openpty(PtySize::default()).unwrap();
         let terminal = || {
             fs::OpenOptions::new()
@@ -690,71 +703,84 @@ mod unix_e2e {
         };
         let original = input_flags();
         assert_ne!(original, 0);
-        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
         let mut reader = pair.master.try_clone_reader().unwrap();
-        let sink = Arc::clone(&seen);
+        let (sink, output) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 {
+                if n == 0 || sink.send(buf[..n].to_vec()).is_err() {
                     break;
                 }
-                sink.lock().unwrap().extend_from_slice(&buf[..n]);
             }
         });
-        let shown = || String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
-        let wait_for = |what: &str| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            while !shown().contains(what) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "no {what:?} in {:?}",
-                    shown()
-                );
-                std::thread::sleep(Duration::from_millis(20));
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+        let mut seen = Vec::new();
+        let mut wait_for = |what: &str| loop {
+            let shown = String::from_utf8_lossy(&seen);
+            if shown.contains(what) {
+                return shown.into_owned();
             }
+            let chunk = output
+                .recv_timeout(remaining())
+                .unwrap_or_else(|_| panic!("no {what:?} in {shown:?}"));
+            seen.extend_from_slice(&chunk);
         };
         let mut wrapper = cmd.spawn().unwrap();
+        let (done, exit) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(wrapper.wait());
+        });
         drop(cmd);
         drop(pair.slave);
-        let shell = terminal();
-        wait_for("pid=");
-        let first = shown();
-        let pid = first
-            .split("pid=")
-            .nth(1)
-            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
-            .unwrap()
-            .to_owned();
+        let mut shell = terminal();
+        let mut keys = pair.master.take_writer().unwrap();
+        let first = wait_for(" READY\r\n");
+        let (_, ready) = first.split_once("\x1b[?2004hpid=").unwrap();
+        let (pid, _) = ready.split_once(" READY").unwrap();
+        let pid = pid.parse::<u32>().unwrap();
         if fail {
             fs::remove_dir(&work).unwrap();
-            let status = wrapper.wait().unwrap();
-            assert_ne!(status.code(), Some(0), "{}", shown());
-            assert_eq!(input_flags(), original, "{:?}", shown());
-            assert!(shown().contains("\x1b[?2004l"), "{:?}", shown());
-            assert!(!shown().contains("REDRAW"), "{:?}", shown());
-            drop(shell);
+        } else {
+            // The new copy makes the client draw everything once it holds the terminal.
+            wait_for(&format!("REDRAW: pid={pid}\r\n"));
+            // Put a resize between two parts of the same line, even if the automatic
+            // size restore has already happened. The same client must keep the draft.
+            keys.write_all(b"hell").unwrap();
+            wait_for("DRAFT:hell\r\n");
+            pair.master
+                .resize(PtySize {
+                    rows: 30,
+                    ..PtySize::default()
+                })
+                .unwrap();
+            wait_for(&format!("REDRAW:hell pid={pid}\r\n"));
+            keys.write_all(b"o\r").unwrap();
+            wait_for(&format!("GOT:hello pid={pid}\r\n"));
+            keys.write_all(b"quit\r").unwrap();
+        }
+        let status = exit
+            .recv_timeout(remaining())
+            .expect("wrapper exit")
+            .unwrap();
+        // Drain through the shell's first output before checking the terminal reset.
+        shell.write_all(b"back at shell\n").unwrap();
+        let shown = wait_for("back at shell");
+        assert_eq!(input_flags(), original, "{shown:?}");
+        // Bracketed paste was the client's; the new copy turned it off on exit.
+        assert!(shown.contains("\x1b[?2004l"), "{shown:?}");
+        if fail {
+            assert_ne!(status.code(), Some(0), "{shown:?}");
+            assert!(!shown.contains("REDRAW"), "{shown:?}");
             return;
         }
-        // The new copy makes the client draw everything once it holds the terminal.
-        wait_for("REDRAW");
-        let mut keys = pair.master.take_writer().unwrap();
-        keys.write_all(b"hello\r").unwrap();
-        wait_for(&format!("GOT:hello pid={pid}"));
-        keys.write_all(b"quit\r").unwrap();
-        let status = wrapper.wait().unwrap();
-        assert_eq!(status.code(), Some(3), "{}", shown());
-        assert_eq!(input_flags(), original);
-        // Bracketed paste was the client's; the new copy turned it off on exit.
-        assert!(shown().contains("\x1b[?2004l"), "{:?}", shown());
+        assert_eq!(status.code(), Some(3), "{shown:?}");
         // The new copy printed nothing of its own startup.
         assert_eq!(
-            shown().matches("\nvapor: ").count() + usize::from(shown().starts_with("vapor: ")),
+            shown.matches("\nvapor: ").count() + usize::from(shown.starts_with("vapor: ")),
             1,
-            "{:?}",
-            shown()
+            "{shown:?}"
         );
-        drop(shell);
     }
 
     enum TerminalExit {
