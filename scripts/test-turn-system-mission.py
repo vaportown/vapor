@@ -471,14 +471,32 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     grid = "rex-session-grid-v1" in {entry["name"] for entry in api("GET", "/v2/meta")["features"]}
     presented = home / "presented.json"
 
+    def presentations():
+        return json.loads(presented.read_text()) if presented.exists() else []
+
+    def check_pane():
+        rows = presentations()
+        assert [row["rank"] for row in rows if "rank" in row] == [0], rows
+        assert [row["title"] for row in rows if "title" in row] == [title], rows
+        assert all(row["pid"] == pid for row in rows), rows
+
+    title = None
+
     def bind(wrapper, conversation, provider="claude"):
+        nonlocal title
         pane = {"pid": pid, "rex_block": "block:automatic"} if grid and wrapper == "automatic" else {"pid": 0}
         task = api("POST", "/v1/sessions/adopt", {**pane, "host_id":host, "session_id":wrapper,
             "account_id":provider+":fixture", "provider":provider, "native_session_id":conversation, "cwd":str(home)})
         if wrapper == "automatic":
             if grid:
                 row = {"task_id":task["id"], "session_id":wrapper, "block_id":pane["rex_block"], "pid":pid}
-                api("POST", "/v1/rex/session-grid", {"host_id":host, "rows":[row]}, expected_status=204)
+                title = task.get("title") or task["project"]
+                assert title
+                position = {"host_id":host, "rows":[row]}
+                api("POST", "/v1/rex/session-grid", position, expected_status=204)
+                eventually(lambda: any("rank" in cell for cell in presentations()), "Missing initial pane placement")
+                check_pane()
+                api("POST", "/v1/rex/session-grid", position, expected_status=204)
             verify_panel(api, host, "session", task["id"])
             import runpy
             from pathlib import Path
@@ -647,12 +665,12 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     assert [t["summary"] for t in first["turns"]] == ["Checked the sample.", "The second sample passed."]
     assert second["turns"] == [ready["latest_turn"]]
     verify_terminal_summary(api, ready, expanded)
+    # spec[verify session.title.generated+2]
+    assert ready["chapters"][-1]["title"] == "Release announcement"
     if grid:
-        # spec[verify session.title.generated+2]
-        title = ready["chapters"][-1]["title"]
-        label = {"block":"block:automatic", "pid":pid, "rank":0, "title":title}
-        eventually(lambda: presented.exists() and json.loads(presented.read_text()) == label,
-                   "The pane missed the generated title and grid position")
+        # The private chapter changed. An existing pane keeps its public session name.
+        assert ready["chapters"][-1]["title"] != title
+        check_pane()
     assert api("GET", path)["used_microfuel"] == 1_350_000
     report("automatic", "duplicate")
     assert calls.read_text().splitlines() == ["1", "2", "3"]
@@ -680,6 +698,15 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     (home / "missing-title").unlink()
 
     if not grouped_prompts:
+        # The weekly meter has whole-second precision. Charges in the same
+        # second as a reading still count against the next helper call.
+        # Start the next scenario with a genuinely newer reading, even on
+        # machines that completed several synthetic turns in one second.
+        with closing(sqlite3.connect(home / "vapor.db", timeout=5)) as db:
+            last_charge, = db.execute(
+                "SELECT max(at) FROM mission_budget_entries "
+                "WHERE budget_id='turn.summarize' AND movement='charge'").fetchone()
+        eventually(lambda: int(time.time()) > last_charge, "Meter clock did not advance", 3)
         api("POST", "/v1/probe")
 
     # Stop the provider after dispatch and revoke. Usage is still measured,
@@ -713,10 +740,9 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     assert api("GET", route)["chapters"] == ready["chapters"]
     if grid:
         api("POST", "/v1/history/forget", {"session_id":ready["trail_session_id"]})
-        eventually(lambda: json.loads(presented.read_text())["title"] != title,
-                   "The pane kept the title of forgotten history")
+        check_pane()
         assert len(calls.read_text().splitlines()) == 6
-        print("Verified the pane rank, generated chapter title, and withdrawal without extra model calls.")
+        print("Verified one placement and a stable public pane label across chapter changes and withdrawal.")
     reset = api("POST", path, settings | {"daily_fuel":2})
     assert reset["used_microfuel"] == 2_700_000
     api("POST", path, {"action":"off"})
@@ -808,7 +834,13 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     def after_oversize():
         value = api("GET", oversized)
         return (value.get("latest_turn") or {}).get("summary") == "The second sample passed."
-    eventually(after_oversize, "An oversized turn stranded the next completed turn", 45)
+    try:
+        eventually(after_oversize, "An oversized turn stranded the next completed turn", 45)
+    except AssertionError as error:
+        status = api("GET", path)
+        raise AssertionError(f"{error} (issue={status.get('last_issue')}, "
+                             f"calls={len(calls.read_text().splitlines())}, "
+                             f"reserved={status['reserved_microfuel']})") from error
     view = api("GET", oversized + "&expand=1")
     rows = view["chapters"][0]["turns"]
     assert view["source"] == "supplied_digests" and "xxxxx" not in json.dumps(view), view

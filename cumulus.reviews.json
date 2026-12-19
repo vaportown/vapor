@@ -218,14 +218,14 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Replayed the automatic, manual digest, and session approval fixtures against dbe85607 with the session check. A live wrapper observed pre-consent exclusion, capacity, turn and chapter publication, turn-only recovery, and withdrawal. Interrupted and oversized turns stayed local. A private host restart retained scope. The client sent exactly one request on 401, 403, 404, and 503. The handler inspected the session binding in place, and only the two labels crossed the session boundary.",
-    "fingerprint": "bbe2fd539c974b4f77e3777b921b658af0322f2ecc2b767aec529fc73ec54549"
+    "evidence": "Reviewed the worker, prompt guards and session check together on 4b5d3f13 with the Rex update. The automatic and digest replays covered pre-consent exclusion, capacity, resumed sign-in, interrupted and oversized turns, turn-only recovery and withdrawal. Session callers can read only two status labels. Publishing and withdrawing the two chapters no longer writes to Rex. The label stays tied to the public session name. The tests retain idle login, busy wrapper, fresh meter and consent boundary checks.",
+    "fingerprint": "a12f828cbf88a05d200a4742f468edeef9f955e28b3e66c8974a7d339563aa32"
   },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "The 0.7.77 candidate on 3faa13af returned only human prompts. Checks rejected a wrong version and checksum, a session caller, and a nondefault host. The importer counted 66 prompts in three pages and retried only the 65 IDs from the changed source without editing the live index. The history limits test covered plan and apply requests, escaped pages over 5 MiB, interruption, and retry.",
-    "fingerprint": "5b151abd85ec040a31f58db4a26f817d78743b72d4b8a2e235b9c067eaca5992"
+    "evidence": "Checked 0f19d719 with the pinned Trail 0.6.16 reader. The packaged test refused a session caller and returned only the human prompt. The importer rejected a mismatched checksum and version. A synthetic client received 65 prompts in two pages in plan mode. After an append the refresh retried the original 65 IDs only, left the index unchanged, and a repeated apply reported zero changes. The limits test covered escaped requests over 5 MiB, interruption, ordered splitting and retry.",
+    "fingerprint": "164cc06eef1ec72911d9623752ed7c28b373d73ad96630541e5335a5f3b9a454"
   },
   "history.original": {
     "assessment": "supported",

@@ -88,7 +88,17 @@ fn main() -> Result<(), String> {
             file.take(256 * 1024 + 1).read_to_string(&mut source).ok()?;
             Some(source)
         });
-        if local.is_none_or(|source| engine.register_ts_plugin(&id, &source).is_err()) {
+        // A wildcard slot grant may belong to a display-only plugin.
+        // Keep its hooks and any ejected namer, but do not fall through
+        // to a built-in title when a session already has a name.
+        let named = matches!(
+            &request.action,
+            RenderAction::Name {
+                established: true,
+                ..
+            }
+        );
+        if local.is_none_or(|source| engine.register_ts_plugin(&id, &source).is_err()) && !named {
             engine.register_ts_plugin(&id, builtin)?;
         }
     }
@@ -123,7 +133,7 @@ fn main() -> Result<(), String> {
             };
             serde_json::to_value(result)
         }
-        RenderAction::Name { context } => {
+        RenderAction::Name { context, .. } => {
             let mut failed = Vec::new();
             let answer = engine.evaluate_name_task_reporting(&context, &mut failed)?;
             // The daemon logs these lines; they name the plugin and the limit, nothing

@@ -3808,6 +3808,7 @@ perl -e '
             ProviderKind::Antigravity,
             ANSWER_STEP,
             None,
+            None,
             sink,
         );
         assert!(captured.contains("HANDOFF_ACCEPTED"), "{captured}");
@@ -3947,18 +3948,15 @@ perl -e '
 
     fn real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes() {
         let dir = unique_temp_dir("rotation-before-typing");
-        let idle = frame_file(
-            &dir,
-            "idle",
-            &format!("{}\x1b]7501;?\x07", samples::CLAUDE_IDLE),
-        );
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let marker = dir.join("redraw");
         let other = frame_file(
             &dir,
             "other",
             &samples::CLAUDE_IDLE.replace("❯ ", "❯ Keep this draft"),
         );
-        // Admission answers the client's capability query. Use that response to draw the
-        // second screen during settling, before Vapor writes the handoff.
+        // A capability reply can arrive before the final empty-editor check.
+        // Change the editor only after the swap banner, before prompt delivery.
         write_executable_script(
             &dir.join("mock_claude_b.sh"),
             &format!(
@@ -3966,14 +3964,23 @@ perl -e '
              {WATCHDOG}\n\
              stty raw -echo\n\
              cat '{idle}'\n\
-             dd bs=65536 count=1 >/dev/null 2>&1\n\
-             cat '{other}'\n\
+             while [ ! -f '{start}' ]; do sleep 0.01; done\n\
+             cat '{other}' && : > '{start}.drawn'\n\
              {KEYS_AFTER_HOLD}\n\
-             printf '\\033[2J\\033[HBEFORE_TYPING=[%s]\\r\\n' \"$more\"\n"
+             printf '\\033[2J\\033[HBEFORE_TYPING=[%s]\\r\\n' \"$more\"\n",
+                start = marker.display(),
             ),
         );
         let (events, sink) = event_log();
-        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, ANSWER_STEP, None, sink);
+        let captured = run_blocked_handoff_to(
+            &dir,
+            ProviderKind::Claude,
+            ProviderKind::Claude,
+            ANSWER_STEP,
+            None,
+            Some(marker),
+            sink,
+        );
         assert!(captured.contains("BEFORE_TYPING=[]"), "{captured}");
         assert!(
             captured.contains(&format!(
@@ -4023,7 +4030,7 @@ perl -e '
         input: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
         sink: impl Fn(PoolEvent) + Send + Sync + 'static,
     ) -> String {
-        run_blocked_handoff_to(dir, provider, provider, step, input, sink)
+        run_blocked_handoff_to(dir, provider, provider, step, input, None, sink)
     }
 
     /// [`run_blocked_handoff`] from a harness of `provider` to one of `target`.
@@ -4033,6 +4040,7 @@ perl -e '
         target: ProviderKind,
         step: Duration,
         input: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+        redraw: Option<PathBuf>,
         sink: impl Fn(PoolEvent) + Send + Sync + 'static,
     ) -> String {
         let cfg_a = dir.join("cfg-a");
@@ -4083,19 +4091,14 @@ perl -e '
             });
         // An acknowledgement outside the PTY lets the client inspect queued keys
         // without simulating a person taking over the keyboard.
-        let fifo = dir.join("hold.fifo");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let ack = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(fifo)
-            .unwrap();
+        let ack = signal_fifo(&dir.join("hold.fifo"));
+        let terminal = RedrawOnSwap {
+            screen: host_out.clone(),
+            banner: "Continued on Account B",
+            start: redraw,
+            focus: None,
+            colour: None,
+        };
         let committed = std::sync::atomic::AtomicBool::new(false);
         let outcome = runner
             .with_event_callback(move |event| {
@@ -4111,7 +4114,7 @@ perl -e '
                 }
                 sink(event);
             })
-            .run_with_writer(host_out.clone(), input)
+            .run_with_writer(terminal, input)
             .expect("PtySessionRunner should complete cleanly");
         assert_eq!(
             (outcome.exit_code, outcome.handoff_receipts.len()),
@@ -7088,6 +7091,7 @@ perl -e '
     /// a busy runner, where a slow editor must not receive Enter.
     struct RedrawOnSwap {
         screen: SharedBuf,
+        banner: &'static str,
         start: Option<PathBuf>,
         focus: Option<mpsc::Sender<Vec<u8>>>,
         colour: Option<mpsc::Sender<Vec<u8>>>,
@@ -7097,7 +7101,7 @@ perl -e '
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             let n = self.screen.write(bytes)?;
             if self.focus.is_some()
-                && self.screen.as_string().contains("Continued on Codex B")
+                && self.screen.as_string().contains(self.banner)
                 && let Some(tx) = self.focus.take()
             {
                 tx.send(b"\x1b[I".to_vec()).unwrap();
@@ -7109,7 +7113,7 @@ perl -e '
                 tx.send(AFTER_PASTE_REPLIES.to_vec()).unwrap();
             }
             if self.start.is_some()
-                && self.screen.as_string().contains("Continued on Codex B")
+                && self.screen.as_string().contains(self.banner)
                 && let Some(start) = self.start.take()
             {
                 fs::write(&start, [])?;
@@ -7119,7 +7123,7 @@ perl -e '
                     if std::time::Instant::now() >= deadline {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
-                            "missing welcome redraw",
+                            "missing replacement redraw",
                         ));
                     }
                     std::thread::sleep(Duration::from_millis(5));
@@ -7347,6 +7351,7 @@ perl -e '
         let (tx, rx) = mpsc::channel();
         let terminal = RedrawOnSwap {
             screen: host_out.clone(),
+            banner: "Continued on Codex B",
             focus: (startup == CodexStartup::Reports).then(|| tx.clone()),
             colour: (startup == CodexStartup::Reports).then_some(tx),
             start: matches!(

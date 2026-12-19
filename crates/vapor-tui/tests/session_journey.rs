@@ -444,7 +444,8 @@ fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     let ready = checkpoint(&state, 110, "summary-ready.svg");
     assert_eq!(ready.matches("Waiting").count(), 2);
     assert!(!ready.contains("Thinking"));
-    assert!(ready.contains("Tablet preset"));
+    // The current chapter remains searchable without changing either heading.
+    assert_eq!(ready.matches("Check the preset").count(), 2, "{ready}");
     assert!(ready.contains("Check both screen sizes."));
     assert_eq!(ready.matches("Width verified.").count(), 2);
     assert!(ready.find("Check both screen sizes.") < ready.rfind("Width verified."));
@@ -579,7 +580,8 @@ fn find_session_then_recover_generated_title_search_after_a_withdrawal() {
     state.apply_session_summaries(&read, Some(rows.clone()));
     assert_eq!(state.sessions.total_matching, 2);
     let matches = checkpoint(&state, 110, "search-titles.svg");
-    assert!(matches.contains("Tablet north"));
+    assert!(matches.contains("Original request"));
+    assert!(matches.contains("Chapter · Tablet north"));
     assert!(matches.contains("Tablet south"));
     state.handle_key(KeyCode::Char('x'));
     assert_eq!(state.sessions.total_matching, 0);
@@ -3578,7 +3580,7 @@ fn compact_chapters_must_match_the_observed_conversation() {
     let other = serde_json::from_value(batch.clone()).unwrap();
     assert!(!read.query.accepts(&other));
     assert!(!state.apply_session_summaries(&read, Some(other)));
-    assert!(!chapter_frame(&state).contains("Two columns"));
+    assert!(!chapter_frame(&state).contains("The columns fit."));
     batch["sessions"][0]["trail_session_id"] = chapter_response()["trail_session_id"].clone();
     let matching = serde_json::from_value(batch).unwrap();
     assert!(read.query.accepts(&matching));
@@ -3586,7 +3588,9 @@ fn compact_chapters_must_match_the_observed_conversation() {
     assert!(!state.apply_session_summaries(&read, Some(matching.clone())));
     let fresh = state.summary_query("desk", &["a".into()]).unwrap();
     assert!(state.apply_session_summaries(&fresh, Some(matching)));
-    assert!(chapter_frame(&state).contains("Two columns"));
+    let recovered = chapter_frame(&state);
+    assert!(recovered.contains("Review the layout"));
+    assert!(recovered.contains("The columns fit."));
 }
 
 #[test]
@@ -4874,7 +4878,8 @@ fn session_reply_keeps_live_context_and_yields_to_grid_navigation() {
         ]
         .map(line);
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{text}");
-        assert_eq!(line("Two columns"), line(activity), "{text}");
+        // The 32-column editor may clip the session name beside activity.
+        assert_eq!(line("Review the"), line(activity), "{text}");
         assert!(!text.contains("Terminal · Codex"), "{text}");
         if rows.len() <= 18 {
             assert!(text.contains("✦ Compared both tablet sizes."), "{text}");

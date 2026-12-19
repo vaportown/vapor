@@ -1143,7 +1143,7 @@ impl Job<'_> {
         {
             return Err("withdrawn");
         }
-        let result = history_op(&self.history, move |db| {
+        history_op(&self.history, move |db| {
             let commit = || db.commit_digest(&host, &record, generation, prev, text);
             match authority {
                 Authority::Manual(_) => commit(),
@@ -1153,11 +1153,7 @@ impl Job<'_> {
                     .unwrap_or(Ok(DigestCommit::Withheld)),
             }
         })
-        .await;
-        if matches!(result, Ok(DigestCommit::Applied { .. })) {
-            self.state.pane_titles_changed();
-        }
-        result
+        .await
     }
 
     // spec[impl summary.final.fallback]

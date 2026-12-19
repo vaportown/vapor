@@ -5,38 +5,67 @@
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
+use tokio::io::AsyncWriteExt;
+use tokio::time::{Duration, timeout};
+
+async fn render(dir: &std::path::Path, input: &Value) -> Value {
+    timeout(Duration::from_secs(10), async {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_vapor-plugin-host"))
+            .env("VAPOR_LOCAL_PLUGIN_DIR", dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(&serde_json::to_vec(input).unwrap())
+            .await
+            .unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    })
+    .await
+    .expect("bounded session renderer")
+}
+
+#[tokio::test]
+async fn only_an_explicit_hook_can_rename_an_established_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = json!({"action":{"kind":"name","context":{
+        "task":{"id":"1","title":"Review checkout"},
+        "signals":{"terminal_title":"Read the handoff"}
+    }},"plugins":[]});
+    assert_eq!(
+        render(dir.path(), &request).await["title"],
+        "Read the handoff"
+    );
+    // Equivalent to a fallthrough after a wildcard grant without nameTask.
+    request["action"]["established"] = json!(true);
+    assert!(render(dir.path(), &request).await.is_null());
+    let local = dir.path().join("bonsai-namer");
+    std::fs::create_dir(&local).unwrap();
+    for (body, title) in [
+        ("{}", Value::Null),
+        ("'Chosen title'", json!("Chosen title")),
+    ] {
+        let source = format!(
+            "export default definePlugin({{id:'@vapor/bonsai-namer',nameTask(){{return {body}}}}})"
+        );
+        std::fs::write(local.join("plugin.ts"), source).unwrap();
+        assert_eq!(render(dir.path(), &request).await["title"], title);
+    }
+}
 
 #[tokio::test]
 async fn only_the_current_bundled_presenter_can_omit_unchanged_icons() {
-    use tokio::io::AsyncWriteExt;
-    use tokio::time::{Duration, timeout};
-    async fn render(dir: &std::path::Path, input: &Value) -> Value {
-        timeout(Duration::from_secs(10), async {
-            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_vapor-plugin-host"))
-                .env("VAPOR_LOCAL_PLUGIN_DIR", dir)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            let mut stdin = child.stdin.take().unwrap();
-            stdin
-                .write_all(&serde_json::to_vec(input).unwrap())
-                .await
-                .unwrap();
-            drop(stdin);
-            let out = child.wait_with_output().await.unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            serde_json::from_slice(&out.stdout).unwrap()
-        })
-        .await
-        .expect("bounded session renderer")
-    }
     let dir = tempfile::tempdir().unwrap();
     let visual = "session.row.leading_visual";
     let mut input = json!({"plugins":[], "action":{

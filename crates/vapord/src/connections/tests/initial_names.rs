@@ -118,12 +118,21 @@ impl RexClient for InspectLaunch {
         panes: &'a [crate::rex_client::RexPane],
     ) -> crate::rex_client::PaneUpdate<'a> {
         Box::pin(async move {
-            self.renames.lock().unwrap().extend(
-                panes
-                    .iter()
-                    .map(|pane| format!("{} {}", pane.block, pane.title)),
-            );
-            (0..panes.len()).collect()
+            self.renames
+                .lock()
+                .unwrap()
+                .extend(panes.iter().map(|pane| {
+                    let title = pane.title.as_deref().unwrap_or("<placement>");
+                    match pane.rank {
+                        Some(rank) => format!("{} {title} at {rank}", pane.block),
+                        None => format!("{} {title}", pane.block),
+                    }
+                }));
+            // The first pane already has its launch label.
+            let (matched, written) = (0..panes.len())
+                .filter(|&i| panes[i].title.is_some())
+                .partition(|&i| panes[i].block == "one");
+            crate::rex_client::PaneLabels { matched, written }
         })
     }
     fn focus_block(
@@ -304,6 +313,67 @@ async fn a_terminal_with_only_a_block_gets_the_full_session_title() {
             "active-block 补全支付流程"
         ]
     );
+}
+
+// spec[verify session.grid.stable-order]
+#[tokio::test]
+async fn rex_receives_an_order_once_even_when_labels_refresh_and_the_grid_reopens() {
+    let state = daemon(true);
+    let rex = Arc::new(InspectLaunch {
+        renames: Default::default(),
+        db: state.vapor_store().unwrap(),
+        prompt: String::new(),
+        cwd: String::new(),
+        expected_label: String::new(),
+        expected_provider: ProviderKind::Codex,
+    });
+    let state = state.with_rex_client(rex.clone());
+    let cell = |id: &str, pid: u32| {
+        let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
+            "id":id, "host_id":state.host_id(), "title":"Scrolling", "prompt":"private wording",
+            "provider":"codex", "cwd":"/fixture", "project":"fixture", "rex_session":"",
+            "rex_block":id, "state":"working", "session_id":id, "pid":pid,
+            "headline":"","created_at_secs":1,"updated_at_secs":1,"origin":"terminal"
+        }))
+        .unwrap();
+        let cell = vapor_proto::rex_grid::Cell::local(&task, state.host_id()).unwrap();
+        state.hold_tasks().upsert(task);
+        cell
+    };
+    let (a, b) = (cell("one", 1234), cell("two", 1235));
+    let app = crate::http::router_with_auth(state.clone(), Some("person".into()));
+    for (rows, ordered, title) in [
+        (vec![&a, &b], true, "Scrolling"),
+        (vec![&a, &b], false, ""),
+        (vec![&b, &a], true, "<placement>"),
+        (vec![&b], false, ""),
+    ] {
+        let grid = json!({"host_id":state.host_id(),"rows":rows});
+        let request = axum::http::Request::post(vapor_proto::rex_grid::PATH)
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer person")
+            .body(axum::body::Body::from(grid.to_string()))
+            .unwrap();
+        let result = tower::ServiceExt::oneshot(app.clone(), request)
+            .await
+            .unwrap();
+        assert_eq!(result.status(), axum::http::StatusCode::NO_CONTENT);
+        for needs_order in [ordered, false] {
+            state.present_rex_panes().await;
+            let recorded = std::mem::take(&mut *rex.renames.lock().unwrap());
+            if !needs_order {
+                assert!(recorded.is_empty(), "{recorded:?}");
+                continue;
+            }
+            assert_eq!(recorded.len(), rows.len());
+            for (rank, cell) in rows.iter().enumerate() {
+                assert!(
+                    recorded.contains(&format!("{} {title} at {rank}", cell.block_id)),
+                    "{recorded:?}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

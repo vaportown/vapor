@@ -6,57 +6,44 @@
 
 use super::{DaemonState, TaskState};
 use crate::http::PrivateJson;
-use crate::rex_client::RexPane;
+use crate::rex_client::{PaneLabels, RexPane};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::Notify;
 use vapor_proto::rex_grid::{Cell, Grid, MAX_BYTES, PATH};
 use vapor_providers::rex_recovery::PreviousLabel;
-use vapor_store::ChapterBinding;
 
 #[derive(Default)]
 pub(super) struct Presentation {
     pub(super) wake: Notify,
-    order: Mutex<HashMap<Cell, usize>>,
-    confirmed: Mutex<HashMap<Cell, PreviousLabel>>,
-    titles: tokio::sync::Mutex<crate::prompt_history::PaneTitles>,
+    order: Mutex<Arrangement>,
+    labels: Mutex<HashMap<Cell, Label>>,
+    writer: tokio::sync::Mutex<()>,
 }
 
-#[derive(PartialEq, Eq)]
-struct Topic {
-    fallback: String,
-    binding: Option<ChapterBinding>,
+struct Label {
+    digest: PreviousLabel,
+    written: bool,
 }
 
-impl Topic {
-    fn new(task: &vapor_proto::TaskRecord, cell: &Cell) -> Self {
-        let provider = task.provider.as_str();
-        let binding = task
-            .facets
-            .get(vapor_proto::NATIVE_SESSION_FACET)
-            .filter(|facet| facet["provider"].as_str() == Some(provider))
-            .and_then(|facet| facet["id"].as_str())
-            .filter(|id| vapor_proto::is_conversation_id(id))
-            .map(|native| ChapterBinding {
-                provider: provider.into(),
-                wrapper: Some(cell.session_id.clone()),
-                native: Some(native.into()),
-                project: task.project.clone(),
-            });
-        Self {
-            fallback: if task.title.trim().is_empty() {
-                // The request and a reply excerpt stay inside the reader.
-                if task.project.trim().is_empty() {
-                    "Untitled session".to_owned()
-                } else {
-                    task.project.clone()
-                }
-            } else {
-                task.title.clone()
-            },
-            binding,
-        }
+/// An arrangement is a request, not an invariant. Remember which one we
+/// applied so a label refresh, a duplicate POST or reopening the window
+/// cannot undo a pane move the person made in Rex.
+#[derive(Default)]
+struct Arrangement {
+    ranks: HashMap<Cell, usize>,
+    pending: bool,
+}
+
+fn session_label(task: &vapor_proto::TaskRecord) -> String {
+    // Chapter titles and reply excerpts stay inside the local reader.
+    if !task.title.trim().is_empty() {
+        task.title.clone()
+    } else if !task.project.trim().is_empty() {
+        task.project.clone()
+    } else {
+        "Untitled session".to_owned()
     }
 }
 
@@ -106,9 +93,19 @@ async fn project(
     let Ok(mut current) = panes.order.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if *current != ranks {
-        *current = ranks;
-        panes.wake.notify_one();
+    if current.ranks != ranks {
+        // Closing a session can shorten the grid without requesting a move.
+        // Only compare complete registrations, so a new wrapper in a reused
+        // block gets its own placement.
+        let mut prior = vec![None; ranks.len()];
+        for (cell, position) in &ranks {
+            prior[*position] = current.ranks.get(cell).copied();
+        }
+        let pending = current.pending || prior.contains(&None) || !prior.is_sorted();
+        *current = Arrangement { ranks, pending };
+        if pending {
+            panes.wake.notify_one();
+        }
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -123,20 +120,39 @@ impl DaemonState {
         let digest = PreviousLabel::of(label);
         (matches!(label, "shell" | "Vapor")
             || label == task.title
-            || self.inner.runtime.panes.confirmed.lock().ok()?.get(&cell) == Some(&digest))
+            || self
+                .inner
+                .runtime
+                .panes
+                .labels
+                .lock()
+                .ok()?
+                .get(&cell)
+                .is_some_and(|label| label.written && label.digest == digest))
         .then_some(digest)
     }
 
-    fn record_labels(&self, cells: &[&Cell], panes: &[RexPane], written: Vec<usize>) {
+    fn record_labels(&self, cells: &[&Cell], panes: &[RexPane], receipt: PaneLabels) {
         let Ok(tasks) = self.inner.tasks.read() else {
             return;
         };
-        let Ok(mut labels) = self.inner.runtime.panes.confirmed.lock() else {
+        let Ok(mut labels) = self.inner.runtime.panes.labels.lock() else {
             return;
         };
-        for row in written {
-            if let (Some(&cell), Some(pane)) = (cells.get(row), panes.get(row)) {
-                labels.insert(cell.clone(), PreviousLabel::of(&pane.title));
+        for (written, rows) in [(true, receipt.written), (false, receipt.matched)] {
+            for row in rows {
+                if let (Some(&cell), Some(title)) = (
+                    cells.get(row),
+                    panes.get(row).and_then(|p| p.title.as_deref()),
+                ) {
+                    labels.insert(
+                        cell.clone(),
+                        Label {
+                            digest: PreviousLabel::of(title),
+                            written,
+                        },
+                    );
+                }
             }
         }
         // Keep the receipt across the transition from working to lost, but
@@ -150,13 +166,9 @@ impl DaemonState {
         });
     }
 
-    pub(crate) fn pane_titles_changed(&self) {
-        self.inner.runtime.panes.wake.notify_one();
-    }
-
-    // Copy only the displayed topic and the identity needed to reject a
-    // conversation replacement, even if its wrapper and pane stay open.
-    fn local_panes(&self) -> Option<HashMap<Cell, Topic>> {
+    // A pane label depends on its registered session, never on the
+    // latest chapter, transcript, or foreground app.
+    fn local_panes(&self) -> Option<HashMap<Cell, String>> {
         let tasks = self.inner.tasks.read().ok()?;
         let mut rows = HashMap::new();
         let mut seen = HashSet::new();
@@ -173,60 +185,63 @@ impl DaemonState {
                 conflicts.insert(block);
             }
             if let Some(cell) = Cell::local(task, self.host_id()) {
-                let topic = Topic::new(task, &cell);
-                rows.insert(cell, topic);
+                rows.insert(cell, session_label(task));
             }
         }
         rows.retain(|cell, _| !conflicts.contains(&cell.block_id));
         Some(rows)
     }
 
-    // spec[impl session.title.automatic] spec[impl session.title.regenerated]
-    // spec[impl session.title.fallback-scrubbed]
+    // spec[impl session.title.automatic] spec[impl session.title.fallback-scrubbed]
     pub(crate) async fn present_rex_panes(&self) {
-        let mut titles = self.inner.runtime.panes.titles.lock().await;
+        let desktop = &self.inner.runtime.panes;
+        let _writer = desktop.writer.lock().await;
         let snapshot = self.local_panes().unwrap_or_default();
-        titles
-            .refresh(
-                self,
-                snapshot
-                    .iter()
-                    .filter_map(|(cell, topic)| Some((cell.clone(), topic.binding.clone()?)))
-                    .collect(),
-            )
-            .await;
-        let mut checked = Vec::new();
-        for (cell, topic) in &snapshot {
-            let generated = titles.get(cell, topic.binding.as_ref());
-            let label = match generated {
-                Some(text) => self.checked_name_text(text.to_owned()).await.ok(),
-                None => self
-                    .checked_tidy_name(vapor_search::history::scrub(&topic.fallback))
-                    .await
-                    .ok()
-                    .flatten(),
-            };
-            if let Some(label) = label.filter(|s| !s.trim().is_empty() && s.chars().count() <= 96) {
-                checked.push((cell, label, generated.is_some()));
+        let mut checked = HashMap::new();
+        for (cell, text) in &snapshot {
+            if let Ok(Some(title)) = self
+                .checked_tidy_name(vapor_search::history::scrub(text))
+                .await
+            {
+                checked.insert(cell, title);
             }
         }
-        titles.recheck(self).await;
-        // Registry reads can yield to a newer name, a moved block, or a new
-        // owner. Resolve the exact binding again before starting Rex.
+        // A registry check can yield to a newer name, a moved block, or a
+        // new owner. Resolve every exact registration again before Rex.
         let Some(live) = self.local_panes() else {
             return;
         };
+        checked.retain(|cell, _| live.get(*cell) == snapshot.get(*cell));
         let (cells, panes): (Vec<_>, Vec<_>) = {
-            let Ok(order) = self.inner.runtime.panes.order.lock() else {
+            let Ok(mut order) = desktop.order.lock() else {
+                return;
+            };
+            // Wait if a label could not be checked. Consume the request
+            // before the call because Rex may have moved panes even if its
+            // answer never arrives. Never replay an uncertain swap.
+            let arrange =
+                order.pending && order.ranks.keys().all(|cell| checked.contains_key(cell));
+            if arrange {
+                order.pending = false;
+            }
+            // After a write or an exact match, send only the rank. Leave
+            // manual edits alone unless the checked session title changes
+            // (including a new redaction).
+            let Ok(labels) = desktop.labels.lock() else {
                 return;
             };
             checked
                 .into_iter()
-                .filter_map(|(cell, title, generated)| {
-                    let topic = live.get(cell)?;
-                    if Some(topic) != snapshot.get(cell)
-                        || (generated && titles.get(cell, topic.binding.as_ref()).is_none())
-                    {
+                .filter_map(|(cell, title)| {
+                    let unchanged = labels
+                        .get(cell)
+                        .is_some_and(|label| label.digest == PreviousLabel::of(&title));
+                    let rank = if arrange {
+                        order.ranks.get(cell).copied()
+                    } else {
+                        None
+                    };
+                    if unchanged && rank.is_none() {
                         return None;
                     }
                     Some((
@@ -234,20 +249,19 @@ impl DaemonState {
                         RexPane {
                             block: cell.block_id.clone(),
                             pid: cell.pid,
-                            title,
-                            rank: order.get(cell).copied(),
+                            title: (!unchanged).then_some(title),
+                            rank,
                         },
                     ))
                 })
                 .unzip()
         };
-        drop(titles);
-        let written = if panes.is_empty() {
-            Vec::new()
+        let receipt = if panes.is_empty() {
+            PaneLabels::default()
         } else {
             self.inner.rex_client.present_panes(&panes).await
         };
-        self.record_labels(&cells, &panes, written);
+        self.record_labels(&cells, &panes, receipt);
     }
 
     /// Coalesce bursts on one writer. A restart, a delayed wrapper registration,
@@ -289,29 +303,83 @@ mod tests {
         .unwrap()
     }
 
+    // spec[verify session.title.automatic]
+    #[tokio::test]
+    async fn a_terminal_names_a_session_once_across_handoffs_idle_and_restart() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let mut row = task(&state, "one");
+        row.title = "fixture".into();
+        row.prompt.clear();
+        row.facets
+            .insert("session-art".into(), json!({"source":"fixture"}));
+        for (index, signal) in [
+            "Claude Code",
+            "Improve menu scrolling",
+            "Read handoff and resume",
+            "Recap harness handoff",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let fresh = DaemonState::new(Default::default(), None, None);
+            let active = if index == 3 { &fresh } else { &state };
+            active.set_auto_rename_interval_for_test(Duration::ZERO);
+            active.skip_auto_name_for_test();
+            active.hold_tasks().upsert(row.clone());
+            active.observe_terminal_title(&vapor_proto::SessionId("one".into()), signal);
+            active.auto_name_task("one", "terminal_title", None).await;
+            active.auto_name_task("one", "idle", None).await;
+            row = active.get_task("one").unwrap();
+            assert_eq!(active.terminal_title_of("one").as_deref(), Some(*signal));
+            assert_eq!(
+                row.title,
+                if index == 0 {
+                    "fixture"
+                } else {
+                    "Improve menu scrolling"
+                }
+            );
+        }
+        // A missing icon may still need a helper, but must never reopen naming.
+        row.facets.remove("session-art");
+        let answer = state
+            .propose_task_name(&row, "terminal_title", true)
+            .await
+            .unwrap();
+        assert!(answer.title.is_none());
+    }
+
     #[test]
-    fn a_lost_wrapper_keeps_only_its_last_confirmed_chapter_label() {
+    fn a_lost_wrapper_keeps_only_its_last_confirmed_pane_label() {
         let state = DaemonState::new(Default::default(), None, None);
         let mut row = task(&state, "one");
         let cell = Cell::local(&row, state.host_id()).unwrap();
         let pane = RexPane {
             block: cell.block_id.clone(),
             pid: cell.pid,
-            title: "Compare café menus".into(),
+            title: Some("Compare café menus".into()),
             rank: None,
         };
-        let label = &pane.title;
+        let label = pane.title.as_ref().unwrap();
         assert_ne!(label, &row.title);
         state.hold_tasks().upsert(row.clone());
         let record = |written| state.record_labels(&[&cell], std::slice::from_ref(&pane), written);
-        record(Vec::new());
+        record(PaneLabels::default());
         assert!(state.previous_label(&row, label).is_none());
-        record(vec![0]);
+        record(PaneLabels {
+            matched: vec![0],
+            ..Default::default()
+        });
+        assert!(state.previous_label(&row, label).is_none());
+        record(PaneLabels {
+            written: vec![0],
+            ..Default::default()
+        });
         row.state = TaskState::Failed;
         row.facets
             .insert(vapor_proto::LOST_FACET.into(), json!({"rex_recovery":true}));
         state.hold_tasks().upsert(row.clone());
-        state.record_labels(&[], &[], vec![]);
+        state.record_labels(&[], &[], PaneLabels::default());
         assert_eq!(
             state.previous_label(&row, label),
             Some(PreviousLabel::of(label))
@@ -330,7 +398,7 @@ mod tests {
         let mut closed = row.clone();
         closed.state = TaskState::Exited;
         state.hold_tasks().upsert(closed);
-        state.record_labels(&[], &[], vec![]);
+        state.record_labels(&[], &[], PaneLabels::default());
         assert!(state.previous_label(&row, label).is_none());
     }
 
@@ -338,11 +406,10 @@ mod tests {
     fn a_blank_title_never_copies_a_prompt_into_rex() {
         let state = DaemonState::new(Default::default(), None, None);
         let mut row = task(&state, "one");
-        let cell = Cell::local(&row, state.host_id()).unwrap();
         row.title.clear();
-        assert_eq!(Topic::new(&row, &cell).fallback, "example");
+        assert_eq!(session_label(&row), "example");
         row.project.clear();
-        assert_eq!(Topic::new(&row, &cell).fallback, "Untitled session");
+        assert_eq!(session_label(&row), "Untitled session");
     }
 
     #[test]
@@ -402,7 +469,17 @@ mod tests {
         let relay = crate::http::relay_router(state.clone());
         let reply = relay.oneshot(request("local-fixture")).await.unwrap();
         assert!(!reply.status().is_success());
-        assert!(state.inner.runtime.panes.order.lock().unwrap().is_empty());
+        assert!(
+            state
+                .inner
+                .runtime
+                .panes
+                .order
+                .lock()
+                .unwrap()
+                .ranks
+                .is_empty()
+        );
         let reply = app.oneshot(request("local-fixture")).await.unwrap();
         assert_eq!(reply.status(), StatusCode::NO_CONTENT);
     }
@@ -440,7 +517,17 @@ mod tests {
                 .unwrap();
             assert!(!String::from_utf8_lossy(&bytes).contains("private draft"));
         }
-        assert!(state.inner.runtime.panes.order.lock().unwrap().is_empty());
+        assert!(
+            state
+                .inner
+                .runtime
+                .panes
+                .order
+                .lock()
+                .unwrap()
+                .ranks
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -487,8 +574,12 @@ mod tests {
         stale["rows"].as_array_mut().unwrap().reverse();
         assert_eq!(submit(stale, true).await, StatusCode::CONFLICT);
         let order = state.inner.runtime.panes.order.lock().unwrap();
-        assert_eq!(order.get(&first), Some(&1));
-        assert_eq!(order.get(&second), Some(&0));
-        assert!(!order.contains_key(&Cell::local(&b, state.host_id()).unwrap()));
+        assert_eq!(order.ranks.get(&first), Some(&1));
+        assert_eq!(order.ranks.get(&second), Some(&0));
+        assert!(
+            !order
+                .ranks
+                .contains_key(&Cell::local(&b, state.host_id()).unwrap())
+        );
     }
 }

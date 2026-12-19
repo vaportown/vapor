@@ -85,6 +85,7 @@ fn session_preview_marks_only_clipped_text_and_keeps_the_full_reader() {
         style::{Color, Modifier},
     };
     let mut work = host_session("studio");
+    work.title = "Review checkout across devices".to_string();
     work.headline = "Reading files".into();
     bind_summary(&mut work);
     let mut state = compact_sessions(vec![task("a", "Check quantities", "working"), work]);
@@ -94,7 +95,7 @@ fn session_preview_marks_only_clipped_text_and_keeps_the_full_reader() {
         "host_id":"studio", "sessions":[{
             "task_id":"shared","session_id":"wrapper","source":"supplied_digests",
             "trail_session_id":"codex:22635b11502532f4bbc60355",
-            "chapter":{"first_turn":1,"last_turn":1,"title":"Review checkout across devices","summary":"Compare two browsers."},
+            "chapter":{"first_turn":1,"last_turn":1,"title":"Latest comparison","summary":"Compare two browsers."},
             "latest_turn":{"turn":1,"exchange_id":"a","summary":"Testing one cart in two tabs."},
             "pending_from":2,
             "pending_turn":{"turn":2,"exchange_id":"b","request":"Compare totals.","response":"Checking whether both tabs agree."}

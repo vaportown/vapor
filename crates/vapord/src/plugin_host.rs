@@ -60,6 +60,8 @@ pub enum RenderAction {
     WorkspacePages,
     Name {
         context: Value,
+        #[serde(default)]
+        established: bool,
     },
 }
 pub fn session_slots(
@@ -172,8 +174,15 @@ pub(crate) fn plugin_slot_values(
 pub fn plugin_name(
     db: &VaporStore,
     context: Value,
+    established: bool,
 ) -> Result<Option<vapor_proto::NameTaskOutput>, String> {
-    let (value, stderr) = invoke_reporting(db, RenderAction::Name { context })?;
+    let (value, stderr) = invoke_reporting(
+        db,
+        RenderAction::Name {
+            context,
+            established,
+        },
+    )?;
     for line in name_failures(&stderr) {
         warn_once(line);
     }
@@ -255,12 +264,20 @@ pub fn name_failures(stderr: &str) -> Vec<String> {
         .collect()
 }
 
-/// Warns once that the helper could not name a task, so the daemon used its built-in
-/// title. Returns what was printed.
-pub(crate) fn warn_name_fallback(cause: &str) -> Option<String> {
+pub(crate) fn name_fallback_message(established: bool) -> &'static str {
+    if established {
+        "keeping the existing session name"
+    } else {
+        "using the built-in namer for the first name"
+    }
+}
+
+/// Warn once per failure and naming outcome.
+pub(crate) fn warn_name_fallback(cause: &str, established: bool) -> Option<String> {
     warn_once(format!(
-        "vapord: warning: the name_task plugins could not run ({}); using the built-in title",
-        log_safe(cause)
+        "vapord: warning: the name_task plugins could not run ({}). {}",
+        log_safe(cause),
+        name_fallback_message(established)
     ))
 }
 
@@ -365,6 +382,27 @@ pub(crate) fn generate_procedural_art(
     Ok(GeneratedArt { data, facet: icon })
 }
 
+fn accepts_slot(plugin: &RegisteredPluginRecord, scopes: &[&str]) -> bool {
+    plugin.enabled
+        && !scopes.is_empty()
+        && plugin
+            .approved_permissions
+            .ui_slots
+            .iter()
+            .any(|slot| slot == "*" || scopes.contains(&slot.as_str()))
+}
+
+/// A person can replace the embedded namer by ejecting it or granting
+/// another extension its slot. Check both before skipping a name event.
+pub(crate) fn has_name_extension(db: &VaporStore) -> bool {
+    local_directory().is_some_and(|dir| dir.join("bonsai-namer/plugin.ts").is_file())
+        || db.list_registered_plugins().is_ok_and(|plugins| {
+            plugins
+                .iter()
+                .any(|plugin| accepts_slot(plugin, &["name_task"]))
+        })
+}
+
 fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
     invoke_reporting(db, action).map(|(value, _)| value)
 }
@@ -387,13 +425,7 @@ fn invoke_reporting(db: &VaporStore, action: RenderAction) -> Result<(Value, Str
     let plugins = db
         .list_registered_plugins()?
         .into_iter()
-        .filter(|p| {
-            p.enabled
-                && p.approved_permissions
-                    .ui_slots
-                    .iter()
-                    .any(|s| !scopes.is_empty() && (s == "*" || scopes.contains(&s.as_str())))
-        })
+        .filter(|p| accepts_slot(p, &scopes))
         .collect();
     let mut request = RenderRequest { action, plugins };
     let mut input = serde_json::to_string(&request).map_err(|e| e.to_string())?;
@@ -680,15 +712,20 @@ mod art_tests {
 
     // The fallback warning from `state.rs` is printed once, with its cause made safe.
     #[test]
-    fn the_built_in_title_fallback_is_warned_once() {
-        let printed = warn_name_fallback("helper\nexited");
-        assert_eq!(
-            printed.as_deref(),
-            Some(
-                "vapord: warning: the name_task plugins could not run (helper\\nexited); using the built-in title"
-            )
-        );
-        assert_eq!(warn_name_fallback("helper\nexited"), None);
+    fn a_naming_failure_reports_the_correct_fallback_once() {
+        for (established, expected) in [
+            (false, "using the built-in namer for the first name"),
+            (true, "keeping the existing session name"),
+        ] {
+            let printed = warn_name_fallback("helper\nexited", established);
+            assert_eq!(
+                printed.unwrap(),
+                format!(
+                    "vapord: warning: the name_task plugins could not run (helper\\nexited). {expected}"
+                )
+            );
+            assert_eq!(warn_name_fallback("helper\nexited", established), None);
+        }
     }
 
     #[test]

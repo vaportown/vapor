@@ -2069,9 +2069,14 @@ impl RexClient for MockRexClient {
             self.inner.lock().unwrap().renames.extend(
                 panes
                     .iter()
-                    .map(|pane| (pane.block.clone(), pane.title.clone())),
+                    .filter_map(|pane| Some((pane.block.clone(), pane.title.clone()?))),
             );
-            (0..panes.len()).collect()
+            vapord::rex_client::PaneLabels {
+                written: (0..panes.len())
+                    .filter(|&i| panes[i].title.is_some())
+                    .collect(),
+                ..Default::default()
+            }
         })
     }
 
@@ -4971,11 +4976,10 @@ async fn sessions_never_accept_manual_titles() {
 }
 
 #[tokio::test]
-#[ignore = "after the timed run: waits on real rename pauses (see long_run)"]
-async fn automatic_titles_follow_the_newest_terminal_topic() {
+#[ignore = "after the timed run: waits for pane synchronization (see long_run)"]
+async fn the_first_terminal_topic_names_the_session_and_its_pane() {
     let mock = Arc::new(MockRexClient::new());
     let (_dir, state) = state_with_project("rename", &mock);
-    state.set_auto_rename_interval_for_test(Duration::from_millis(80));
 
     // The launch slug and request fallback agree before the first terminal topic.
     let task = state
@@ -5014,17 +5018,6 @@ async fn automatic_titles_follow_the_newest_terminal_topic() {
         Some("ci"),
         "window labels are what routing matches on, and stay"
     );
-
-    // Titles that change faster than the pause allows: only the newest lands, after it.
-    report_title(&state, "sess-rename", "Router lint: step 1");
-    report_title(&state, "sess-rename", "Router lint: step 2");
-    tokio::time::sleep(Duration::from_millis(15)).await;
-    assert_eq!(
-        state.get_task(&task.id).unwrap().title,
-        "Router lint cleanup",
-        "a second automatic rename waits for the pause"
-    );
-    wait_for_title(&state, &task.id, "Router lint: step 2").await;
 }
 
 /// Writes a plugin folder: a manifest and an executable `run.sh` with `body`.
@@ -5046,7 +5039,7 @@ fn write_plugin(plugins: &std::path::Path, name: &str, manifest_extra: &str, bod
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "after the timed run: runs plugin processes (see long_run)"]
-async fn a_name_task_plugin_replaces_the_built_in_namer_and_failures_fall_back_to_it() {
+async fn a_name_task_plugin_can_rename_but_a_failed_hook_preserves_the_last_good_name() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let mock = Arc::new(MockRexClient::new());
@@ -5139,7 +5132,7 @@ esac"#,
         "json: Second topic"
     );
 
-    // A plugin that fails is recorded, and the built-in namer answers instead.
+    // A failed explicit hook must not hand an established name back to the terminal.
     write_plugin(
         &plugins,
         "my-namer",
@@ -5147,34 +5140,31 @@ esac"#,
         "cat >/dev/null\nexit 3",
     );
     report_title(&state, "sess-plugin", "Third topic");
-    wait_for_title(&state, &task.id, "Third topic").await;
-    // Every rename is announced, and none of them was to the title the plugin passed on.
-    let mut announced = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if state.list_plugins().iter().any(|plugin| {
+                plugin.name == "my-namer"
+                    && plugin
+                        .last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("exited with"))
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no recorded failure for the naming hook");
+    assert_eq!(
+        state.get_task(&task.id).unwrap().title,
+        "json: Second topic"
+    );
     while let Ok(event) = updates.try_recv() {
         if let PoolEvent::TaskUpdated(updated) = event {
-            announced.push(updated.title);
+            assert_eq!(updated.title, "json: Second topic");
         }
     }
-    assert!(
-        announced.contains(&"Third topic".to_string()),
-        "{announced:?}"
-    );
-    assert!(
-        announced.iter().all(|title| !title.contains("keep")),
-        "an empty answer keeps the current name: {announced:?}"
-    );
-    let failed = state
-        .list_plugins()
-        .into_iter()
-        .find(|p| p.name == "my-namer")
-        .unwrap();
-    assert!(
-        failed
-            .last_error
-            .as_deref()
-            .is_some_and(|e| e.contains("exited with")),
-        "{failed:?}"
-    );
 
     // On an opted-in host both inputs to a real hook and its independently authored
     // reply are checked. The missing data folder and test feature select memory.

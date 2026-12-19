@@ -42,7 +42,7 @@ fn fixture() -> (DaemonState, Arc<RecoverableStore>) {
     });
     let state = restarted(store.clone()).with_plugins(crate::plugins::PluginRegistry::default());
     let task = serde_json::from_value(json!({
-        "id":"retry-name", "session_id":"local", "title":"Initial", "prompt":"",
+        "id":"retry-name", "session_id":"local", "title":"fixture", "prompt":"",
         "provider":"codex","cwd":"/fixture","project":"fixture","rex_session":"",
         "state":"working","headline":"","created_at_secs":1,"updated_at_secs":1,
         "origin":"terminal","facets":{"session-art":{"source":"fixture"}}
@@ -78,7 +78,7 @@ async fn a_failed_automatic_name_recovers_without_another_terminal_title() {
     let (state, store) = fixture();
     report(&state, "Latest task name");
     until(|| store.attempts.load(Ordering::Acquire) > 0).await;
-    assert_eq!(state.get_task("retry-name").unwrap().title, "Initial");
+    assert_eq!(state.get_task("retry-name").unwrap().title, "fixture");
     store.unavailable.store(false, Ordering::Release);
     until(|| state.get_task("retry-name").unwrap().title == "Latest task name").await;
 }

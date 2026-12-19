@@ -15,9 +15,9 @@ use std::path::Path;
 
 /// Every test of this binary the timed run leaves out, by its libtest name.
 const LONG_RUN: &[&str] = &[
-    "a_name_task_plugin_replaces_the_built_in_namer_and_failures_fall_back_to_it",
+    "a_name_task_plugin_can_rename_but_a_failed_hook_preserves_the_last_good_name",
     "account_fixture_rejects_an_external_home_before_writing",
-    "automatic_titles_follow_the_newest_terminal_topic",
+    "the_first_terminal_topic_names_the_session_and_its_pane",
     "claim_reset_dispatches_to_claude_capability_plugin",
     "dispatch_persists_model_title_and_content_addressed_icon",
     "emit_event_broadcasts_over_ws_and_triggers_observer_plugin",

@@ -139,7 +139,7 @@ A capability answers a question before Vapor proceeds. The first enabled hook de
 
 | Capability | Reply | Deadline | If the invocation fails |
 | --- | --- | --- | --- |
-| `name_task` | `{"title":"Review the migration"}` or the first nonempty line of text. Empty output or `{}` keeps the name | 10 s | Use the built-in namer |
+| `name_task` | `{"title":"Review the migration"}` or the first nonempty line of text. Empty output or `{}` keeps the name | 10 s | Keep the existing name. The built-in namer can still supply the first name |
 | `route_dispatch` | [Placement or provider preferences](programmable-routing.md#move-the-review-to-a-release-window) | 1.5 s | Keep the plan from dispatch rules |
 | `select_account` | [An eligible harness ID](programmable-routing.md#prefer-one-harness) | 1 s | Use the usual ranking |
 | `claim_reset:<provider>` | A result such as `{"status":"not_offered"}` | Manifest timeout | A failed call returns `not_claimed` with a reason |
@@ -148,9 +148,9 @@ A reset hook that submits a claim can return `submitted`. Vapor requests another
 
 ### Naming sessions
 
-Vapor names sessions automatically. The local Sessions view uses the latest verified chapter title. Until a chapter is available, it shows the session's topic, the opening words of the prompt, or the working directory for an interactive session.
+Vapor starts with the request or the terminal’s folder. The built-in namer uses the first useful topic it finds and keeps that name across turns and client switches. Rex shows the session name. The chapter title and summary can change as the work progresses. Chapter text stays out of the pane label and the plugin request.
 
-The `name_task` capability supplies that fallback when a session starts, the client changes the terminal title, or a turn finishes. The built-in namer (`builtin:session-namer`) strips status glyphs, client names, and directory prefixes. Vapor updates the matching Rex pane label at most once every few seconds per session. Private chapter text stays outside the plugin request.
+A `name_task` hook can supply its own name when a session starts, the client changes the terminal title, or a turn finishes. Return an empty object to keep the name the person recognizes.
 
 A naming request carries `action`, `reason`, the session record, and `signals`. Look under `signals` for `terminal_title`, `prompt`, `cwd`, `headline`, and `state`.
 

@@ -116,7 +116,7 @@ const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 const ROUTE_DISPATCH_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1500);
 const SELECT_ACCOUNT_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);
 /// How long a `name_task` plugin may take. Naming never holds anything up, so this is
-/// generous enough for a plugin that asks a model; past it the built-in namer answers.
+/// generous enough for a plugin that asks a model. A timeout preserves an established name.
 const NAME_TASK_PLUGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// The least time between two automatic renames of one task. A title that changes sooner
 /// waits, and the newest one is applied when the time is up.
@@ -1760,7 +1760,8 @@ impl DaemonState {
             .clone()
     }
 
-    /// Records the window title a session's client set and renames its task to follow it.
+    /// Keep reporting the live window title to extensions. The built-in
+    /// namer can replace the launch placeholder only once.
     fn observe_terminal_title(&self, session_id: &vapor_proto::SessionId, title: &str) {
         let Some(task) = self.newest_wrapper_task(&session_id.0, |_| true) else {
             return;
@@ -1810,6 +1811,7 @@ impl DaemonState {
         &self,
         task: &TaskRecord,
         reason: &str,
+        established: bool,
     ) -> io::Result<NameTaskOutput> {
         let signals = NameSignals {
             terminal_title: self.terminal_title_of(&task.id),
@@ -1838,7 +1840,9 @@ impl DaemonState {
         } else {
             None
         };
-        let answer = self.name_from_helpers(&request, context).await?;
+        let answer = self
+            .name_from_helpers(&request, context, established)
+            .await?;
         if self.connections_on() {
             let data = self
                 .checked_name_data(serde_json::to_value(answer)?)
@@ -1860,6 +1864,7 @@ impl DaemonState {
         &self,
         request: &NameTaskPluginRequest<'_>,
         checked_context: Option<serde_json::Value>,
+        established: bool,
     ) -> io::Result<NameTaskOutput> {
         let task = request.task.as_ref();
         let signals = request.signals.as_ref();
@@ -1869,10 +1874,13 @@ impl DaemonState {
             .terminal_title
             .as_deref()
             .and_then(|title| vapor_core::clean_terminal_title(title, &signals.cwd));
-        // Idle events and empty terminal reports must not replace a more specific
-        // topic with the opening request.
+        // A failed or empty hook never opts a named session back into
+        // automatic naming. Decide this from the original task, before
+        // redaction can turn two different titles into the same text.
         let fallback = || {
-            if normalized {
+            if established {
+                None
+            } else if normalized {
                 builtin_session_name(signals)
             } else {
                 native.clone()
@@ -1921,11 +1929,17 @@ impl DaemonState {
                     Err(err) => {
                         let err = format!("plugin '{plugin}' gave an unusable name: {err}");
                         self.inner.plugins.record_failure(&plugin, &err);
-                        eprintln!("vapord: {err}; using the built-in namer");
+                        eprintln!(
+                            "vapord: {err}. {}",
+                            crate::plugin_host::name_fallback_message(established)
+                        );
                     }
                 },
                 Some(Err(err)) => {
-                    eprintln!("vapord: name_task plugin failed ({err}); using the built-in namer");
+                    eprintln!(
+                        "vapord: name_task plugin failed ({err}). {}",
+                        crate::plugin_host::name_fallback_message(established)
+                    );
                 }
                 None => {}
             }
@@ -1934,7 +1948,8 @@ impl DaemonState {
             && let Some(context) = checked_context.or_else(|| serde_json::to_value(request).ok())
         {
             let result = crate::blocking::run(move || {
-                let mut answer = crate::plugin_host::plugin_name(&db, context)?.unwrap_or_default();
+                let mut answer =
+                    crate::plugin_host::plugin_name(&db, context, established)?.unwrap_or_default();
                 // The generator persists its own bytes before publishing metadata. For an
                 // existing plugin-supplied reference, accept only an available PNG.
                 if answer.use_local_icon
@@ -1956,10 +1971,11 @@ impl DaemonState {
             .await;
             let result = result.map_err(|e| e.to_string()).and_then(|r| r);
             if let Err(cause) = &result {
-                crate::plugin_host::warn_name_fallback(cause);
+                crate::plugin_host::warn_name_fallback(cause, established);
             }
             if let Ok(mut answer) = result {
                 if answer.use_local_title
+                    && !established
                     && !signals.prompt.trim().is_empty()
                     && native.is_none()
                     && normalized
@@ -2015,7 +2031,9 @@ impl DaemonState {
         });
     }
 
-    /// Apply the newest automatic name once per [`AUTO_RENAME_INTERVAL`].
+    /// A task starts with the launch slug or the adopted terminal's folder.
+    /// Once named, the task itself records the choice across restarts. A
+    /// person-installed naming hook still receives its documented events.
     async fn auto_name_task(
         &self,
         task_id: &str,
@@ -2057,7 +2075,28 @@ impl DaemonState {
             note.auto_generation = note.auto_generation.wrapping_add(1);
             note.auto_generation
         };
-        let answer = match self.propose_task_name(&task, reason).await {
+        let established = !task.title.trim().is_empty() && task.title != base_title(&task);
+        if established
+            && task.facets.contains_key("session-art")
+            && self
+                .inner
+                .plugins
+                .active_capability_plugin("name_task")
+                .is_none()
+            && {
+                let state = self.clone();
+                !crate::blocking::run(move || {
+                    state
+                        .vapor_store()
+                        .is_ok_and(|db| crate::plugin_host::has_name_extension(&db))
+                })
+                .await
+                .unwrap_or(false)
+            }
+        {
+            return;
+        }
+        let answer = match self.propose_task_name(&task, reason, established).await {
             Ok(answer) => answer,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let delay = retry.map_or(Duration::from_secs(1), |(_, delay)| delay);

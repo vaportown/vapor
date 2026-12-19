@@ -103,7 +103,7 @@ Run `vapor history auto-summaries check` inside a session on its host. A check r
 
 The person can check `vapor history auto-summaries status` and `vapor history auto-summaries models`. Only they may run `vapor history auto-summaries on --source claude --daily-fuel 20 --turn-fuel 2` with optional `--model NAME --effort LEVEL`. For new Claude conversations, Sonnet receives redacted requests and replies, attachment labels, turn number, and up to two chapter summaries. `--source all` adds Codex and Antigravity. Fuel resets at midnight UTC. `vapor history auto-summaries off` stops future calls. Sent calls can cost fuel. Guard either change with `--if-host ID --if-revision N`. Observation grants never authorize calls.
 
-The latest chapter names the session. Only the local client can read chapters and turns with `vapor history session-summaries --query-stdin`. With `history-reply-excerpt-v1`, completed turns without summaries can show redacted final replies.
+Rex keeps the session name while the latest chapter describes the current objective. Only the local client can read chapters and turns with `vapor history session-summaries --query-stdin`. With `history-reply-excerpt-v1`, completed turns without summaries can show redacted final replies.
 
 In a local Rex pane, the person can run `vapor tui`, press 1 for Sessions, and press `n` to start a session beside the list. Press `o` on a live session to open its pane. Routing rules can choose a different tab.
 

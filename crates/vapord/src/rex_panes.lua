@@ -72,15 +72,20 @@ local function sync(session, group)
       for _, block in ipairs(layer.blocks or {}) do
         local row = group[block.block_id]
         if row and block.host_id == server.host_id and block.creator_name == "com.superlogical.terminal"
-           and (block.label == row.title or owns(row)) then
+           and (not row.title or block.label == row.title or owns(row)) then
           eligible[row.block] = row
-          if block.label ~= row.title then
+          if row.title and block.label == row.title then
+            -- Launch may already have set this label. Suppress retries but
+            -- never use an observed match as a write receipt for recovery.
+            counts.matched = counts.matched or {}
+            counts.matched[#counts.matched + 1] = row.index
+          elseif row.title then
             local result = rex.call("session.set_block_label", {
               session_id = session, block_id = row.block, label = row.title,
             })
             if not result or result.revision ~= revision + 1 then return end
             revision, counts.labels = result.revision, counts.labels + 1
-            -- Only an acknowledged write can identify an old chapter label
+            -- Only an acknowledged write can identify a previous session label
             -- during recovery. Echo a row number, never the label.
             counts.written = counts.written or {}
             counts.written[counts.labels] = row.index

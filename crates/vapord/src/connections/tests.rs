@@ -1374,31 +1374,37 @@ async fn registered_values_stay_out_of_automatic_session_names() {
             .0
             .is_success()
     );
-    let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
-        "id":"t-naming","session_id":"pane","prompt":"","title":"Initial","provider":"codex",
+    let mut task: vapor_proto::TaskRecord = serde_json::from_value(json!({
+        "id":"t-naming","session_id":"pane","prompt":"","title":"","provider":"codex",
         "cwd":format!("/fixture/{VALUE}"),"project":"synthetic","rex_session":"",
         "state":"working","headline":"","created_at_secs":1,"updated_at_secs":1,
         "origin":"terminal","facets":{"session-art":{"source":"fixture"}}
     }))
     .unwrap();
-    state.hold_tasks().upsert(task);
-    state.set_auto_rename_interval_for_test(std::time::Duration::ZERO);
+    // Exercise both checks as first names. A later signal on a named
+    // session would correctly skip the namer altogether.
     let (first, rest) = VALUE.split_at(16);
-    for (title, expected) in [
+    for (index, (title, expected)) in [
         (
             format!("Investigate {VALUE}"),
             "Investigate [connection forge]",
         ),
         (format!("{first}\u{7}{rest}"), "[connection forge]"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        task.id = format!("t-naming-{index}");
+        task.session_id = Some(vapor_proto::SessionId(format!("pane-{index}")));
+        state.hold_tasks().upsert(task.clone());
         state.emit_event(vapor_proto::PoolEvent::SessionTitle {
-            session_id: vapor_proto::SessionId("pane".into()),
+            session_id: task.session_id.clone().unwrap(),
             title,
         });
-        naming_retry::until(|| state.get_task("t-naming").unwrap().title == expected).await;
+        naming_retry::until(|| state.get_task(&task.id).unwrap().title == expected).await;
     }
     assert_eq!(
-        state.get_task("t-naming").unwrap().cwd,
+        state.get_task(&task.id).unwrap().cwd,
         format!("/fixture/{VALUE}")
     );
 }

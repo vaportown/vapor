@@ -77,6 +77,8 @@ local function receipts(change)
 end
 local result = receipts("confirmed")
 assert(result.labels == 1 and #result.written == 1 and result.written[1] == 0)
+local matched = receipts("same")
+assert(matched.matched and #matched.matched == 1 and matched.matched[1] == 0, "lost a matching launch label")
 for _, change in ipairs({"other", "same", "lost", "stale"}) do
   assert(not receipts(change).written, "claimed an unconfirmed label")
 end
@@ -97,6 +99,12 @@ local function exercise(n)
     desired[i] = "pane" .. i
     owner[desired[i]] = i + 10
     register(desired[i], i - 1, i + 10)
+    -- Every permutation includes an existing placement-only pane whose
+    -- owner changed its label. Any set_block_label call fails this test.
+    if i == 1 then
+      rows[i].title = nil
+      blocks[i].label = "Keep my label"
+    end
   end
   register("shell", n, 999)
   local slots, moves, lose, interrupted, geometry
