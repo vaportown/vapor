@@ -486,11 +486,8 @@ pub(crate) fn deliver(
         return Ok(json!({ "deliver": surfaces, "written": 0 }));
     };
     let round = u32::try_from(event.data["round"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
-    let busy = state
-        .attention()
-        .lock()
-        .holder_session()
-        .is_some_and(|holder| holder != asker_session(event.subject.id(), db));
+    let asker = asker_session(event.subject.id(), db);
+    let busy = state.attention().lock().busy_for(asker.as_deref());
     let routes = route_by_presence(&surfaces, state.presence().follow().borrow().state, busy);
     let written = db.deliver_notification(
         &state.host_id().0,

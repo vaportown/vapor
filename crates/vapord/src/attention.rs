@@ -181,10 +181,16 @@ impl Line {
             .or(self.ended.iter().map(|(r, _)| r).find(|r| r.id == id))
     }
 
-    /// The session behind the hold, if anyone holds the turn: `Some(None)` for the
-    /// person's own programs.
-    pub(crate) fn holder_session(&self) -> Option<Option<String>> {
-        self.held.as_ref().map(|h| h.request.holder.session.clone())
+    /// Whether a question from `asker` (its session, or `None` for the person's own
+    /// programs) would interrupt someone else's turn. A session's own turn never
+    /// quiets its questions. Without a session, only a `question` turn can be the
+    /// asker's own: a window or an approval held by another program quiets it.
+    pub(crate) fn busy_for(&self, asker: Option<&str>) -> bool {
+        self.held.as_ref().is_some_and(|h| {
+            let own = h.request.holder.session.as_deref() == asker
+                && (asker.is_some() || h.request.purpose == Purpose::Question);
+            !own
+        })
     }
 
     pub(crate) fn release_by(&mut self, id: &str, caller: &Holder) -> Result<bool, Refusal> {

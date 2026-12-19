@@ -458,6 +458,34 @@ fn a_session_touches_only_its_own_requests() {
     assert_eq!(standing(&line, &id).2, Some(Ending::Released));
 }
 
+#[test]
+fn another_programs_turn_quiets_a_question() {
+    let held = |purpose: Purpose, session: Option<&str>| {
+        let mut line = Line::default();
+        let holder = Holder {
+            pid: None,
+            session: session.map(str::to_owned),
+        };
+        line.ask(&ask(purpose), holder, || "att_h".into(), 0)
+            .unwrap();
+        line.step(0, P::Available, &all_alive);
+        line
+    };
+    assert!(!Line::default().busy_for(None), "nobody holds the turn");
+    assert!(
+        !held(Purpose::Window, Some("a")).busy_for(Some("a")),
+        "its own session"
+    );
+    assert!(held(Purpose::Window, Some("a")).busy_for(Some("b")));
+    assert!(held(Purpose::Window, Some("a")).busy_for(None));
+    assert!(held(Purpose::Window, None).busy_for(Some("a")));
+    // Two of the person's programs: a window turn quiets a question, while a
+    // question turn is the asker's own.
+    assert!(held(Purpose::Window, None).busy_for(None));
+    assert!(held(Purpose::Approval, None).busy_for(None));
+    assert!(!held(Purpose::Question, None).busy_for(None));
+}
+
 #[tokio::test]
 async fn a_wrapper_token_neither_asks_nor_releases() {
     use crate::tokens::Writer;
