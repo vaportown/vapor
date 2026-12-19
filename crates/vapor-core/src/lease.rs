@@ -14,7 +14,7 @@ use vapor_proto::{
 use crate::contracts::RoutingPolicy;
 use crate::ranking::{
     LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, can_use_frontier,
-    is_account_eligible, lifts_at, rank_accounts, select_cross_provider_tier, timed_hold,
+    is_account_eligible, lifts_at, rank_candidates, select_cross_provider_tier, timed_hold,
 };
 
 const TEMPORARY_READINESS: &str = "vapor.temporary_readiness";
@@ -699,15 +699,17 @@ impl PoolLedger {
         } else {
             req.tier
         };
-        let all_accounts: Vec<AccountRecord> = self.accounts().cloned().collect();
+        // spec[impl routing.router.single]
+        // Apply the caller's slot decision before ranking. Each key depends on
+        // one row and its health, so filtering preserves the order of eligible rows.
+        let eligible = self
+            .accounts()
+            .filter(|acc| slot.eligible(acc, req, now_secs));
         let mut ranked = if health.is_empty() && strategy == vapor_proto::DrainStrategy::Spread {
-            rank_accounts(&all_accounts, now_secs)
+            rank_candidates(eligible, now_secs)
         } else {
-            crate::health::rank_accounts_with_health(&all_accounts, health, strategy, now_secs)
+            crate::health::rank_candidates_with_health(eligible, health, strategy, now_secs)
         };
-        // Resolve eligibility once for all three passes. Preference, a lower
-        // tier, and cross-provider fallback cannot promote a second name.
-        ranked.retain(|acc| slot.eligible(acc, req, now_secs));
         // Stable preference among otherwise eligible candidates. Keep the existing
         // provider/tier fallback ordering and the same admission checks below.
         if let Some(preferred) = preferred_account {
@@ -1767,6 +1769,66 @@ mod tests {
             used: vapor_proto::BasisPoints(used),
             resets_at_secs,
             window_secs: 604_800,
+        }
+    }
+
+    // spec[verify routing.router.single]
+    #[test]
+    fn eligible_leases_follow_the_pool_order_with_and_without_health() {
+        use crate::health::{rank_accounts_with_health, summarize_harness_health};
+        use vapor_proto::DrainStrategy::{SequentialDrain, Spread};
+
+        let mut paused = make_account("paused", ProviderKind::Claude);
+        paused.readiness = crate::ranking::hold_readiness("pause".into(), None);
+        let reserve = make_account("reserve", ProviderKind::Claude);
+        let mut used = make_account("used", ProviderKind::Claude);
+        used.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            weekly: Some(weekly(3_500, Some(604_900))),
+            ..Default::default()
+        });
+        let mut degraded = summarize_harness_health(&reserve, &[], 100);
+        degraded.degraded = true;
+        let health = BTreeMap::from([(reserve.id.clone(), degraded)]);
+        let empty = BTreeMap::new();
+        let accounts = [used, reserve];
+        for (strategy, scores, first) in [
+            (Spread, &empty, "reserve"),
+            (Spread, &health, "used"),
+            (SequentialDrain, &empty, "used"),
+        ] {
+            let mut ledger = PoolLedger::new();
+            ledger.upsert_account(paused.clone());
+            for row in &accounts {
+                ledger.upsert_account(row.clone());
+            }
+            let order = if strategy == Spread && scores.is_empty() {
+                crate::ranking::rank_accounts(&accounts, 100)
+            } else {
+                rank_accounts_with_health(&accounts, scores, strategy, 100)
+            };
+            assert_eq!(order[0].id.0, first);
+            let mut req = make_req("s", ProviderKind::Claude, ModelTier::Standard);
+            let mut acquire = |req: &AcquireLeaseRequest| {
+                ledger.acquire_with_selection(
+                    req,
+                    100,
+                    &RoutingPolicy::default(),
+                    LeaseSelection {
+                        preferred_account: Some(&paused.id),
+                        health: scores,
+                        strategy,
+                        ..Default::default()
+                    },
+                )
+            };
+            for expected in order {
+                let lease = acquire(&req).unwrap();
+                assert_eq!(lease.account_id, expected.id);
+                req.exclude_accounts.push(lease.account_id);
+            }
+            assert!(acquire(&req).is_none());
+            ledger.verify_invariants().unwrap();
         }
     }
 
