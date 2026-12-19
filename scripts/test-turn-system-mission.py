@@ -485,14 +485,14 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
             runpy.run_path(str(Path(__file__).with_name("test-panel-readers.py")))["verify"](api,host,task["id"])
         return "/v1/history/chapters?" + urlencode({"task_id":task["id"], "host_id":host, "session_id":wrapper})
 
-    def report(wrapper, identifier):
+    def report(wrapper, identifier, activity="idle"):
         event = {"id":identifier, "type":"session.activity.changed", "event":{"type":"session_status",
-            "session_id":wrapper, "activity":"idle", "attention":None, "detail":None}}
+            "session_id":wrapper, "activity":activity, "attention":None, "detail":None}}
         for _ in range(2):
             api("POST", "/v2/events/reports", event)
 
     # A session first seen after enabling can still contain pre-consent work.
-    bind("older", native)
+    earlier = bind("older", native)
     report("older", "old-session")
     calls = home / "digest-operating-calls"
     later = policy["since"] + 1
@@ -531,14 +531,19 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
 
     # No activity follows the last turn. Signing in after it must restore the
     # pending chapters, but must never revive work cancelled while offline.
+    def queued(db, task):
+        return db.execute(
+            "SELECT seq,due FROM automatic_summary_queue WHERE host=? AND task=? AND attempts=0 "
+            "AND seq=(SELECT max(seq) FROM events WHERE host=? AND subject=? AND trust='internal' "
+            "AND type IN ('session.ended','session.updated','session.activity.changed'))",
+            (host, task, host, "session/" + task)).fetchone()
+
     def waiting(db, route):
         task = parse_qs(urlsplit(route).query)["task_id"][0]
         def deferred():
-            return db.execute(
-                "SELECT task,seq FROM automatic_summary_queue WHERE host=? AND task=? AND attempts=0 AND due>? "
-                "AND seq=(SELECT max(seq) FROM events WHERE host=? AND subject=? AND trust='internal' "
-                "AND type IN ('session.ended','session.updated','session.activity.changed'))",
-                (host, task, int(time.time()) + 2, host, "session/" + task)).fetchone()
+            row = queued(db, task)
+            if row and row[1] > int(time.time()) + 2:
+                return task, row[0]
         return eventually(deferred, "The signed-out host dropped an eligible summary", 15)
 
     def read_without_model(route, expected):
@@ -556,6 +561,22 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         retired = bind("cancelled", fixture("66", 1))
         report("cancelled", "cancelled")
         old, _ = waiting(db, retired)
+        # spec[verify summary.turn.automatic]
+        # The earlier session was checked before this signed-out one. More
+        # activity must leave one bounded recheck, without spending retries.
+        prior = parse_qs(urlsplit(earlier).query)["task_id"][0]
+        def recheck():
+            row = queued(db, prior)
+            now = int(time.time())
+            if row and now < row[1] <= now + 20:
+                return row
+        report("older", "old-working", "working")
+        first_seq, due = eventually(recheck, "Repeated activity lost the earlier session's recheck", 5)
+        report("older", "old-idle")
+        def same_deadline():
+            row = recheck()
+            return row and row[0] > first_seq and row[1] == due
+        eventually(same_deadline, "New activity postponed the earlier session's recheck", 5)
         # Waiting for one session must not monopolize the worker.
         other = bind("neighbour", fixture("77", 1))
         report("neighbour", "neighbour")

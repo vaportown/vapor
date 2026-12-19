@@ -433,6 +433,56 @@ pub(crate) fn outcome(meta: &serde_json::Value) -> Option<Outcome> {
     }
 }
 
+// A burst of public activity on an older conversation need not start Trail
+// twice per event. Remember only a negative first-turn check for this worker.
+// A hit can postpone a read, never authorize one. Recheck even after a quiet
+// period so a correction to the first turn cannot strand an eligible session.
+// spec[impl summary.turn.automatic] spec[ref trail.identity.one-per-session]
+#[derive(Default)]
+struct EarlierSessions(std::sync::Mutex<Vec<Earlier>>);
+
+struct Earlier {
+    sid: String,
+    revision: u64,
+    until: u64,
+}
+
+impl EarlierSessions {
+    const WINDOW: u64 = 20;
+
+    fn check_at(&self, sid: &str, revision: u64, now: u64) -> Option<u64> {
+        let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        entries.iter().find_map(|e| {
+            (e.revision == revision
+                && e.sid == sid
+                && (1..=Self::WINDOW).contains(&e.until.saturating_sub(now)))
+            .then_some(e.until)
+        })
+    }
+
+    fn note(&self, sid: String, revision: u64, now: u64) {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let until = now.saturating_add(Self::WINDOW);
+        entries.retain(|e| now < e.until && e.until <= until);
+        // The two lanes can finish the same native conversation through
+        // different wrappers. Keep the original deadline.
+        if entries
+            .iter()
+            .any(|e| e.revision == revision && e.sid == sid)
+        {
+            return;
+        }
+        if entries.len() == 64 {
+            entries.remove(0);
+        }
+        entries.push(Earlier {
+            sid,
+            revision,
+            until,
+        });
+    }
+}
+
 // Read only metadata until both the *first* and the selected turn prove
 // eligibility. A late index update cannot enroll a pre-existing conversation.
 async fn advance(
@@ -440,6 +490,7 @@ async fn advance(
     db: &VaporStore,
     w: &Work,
     local_only: bool,
+    earlier: &EarlierSessions,
 ) -> Option<Progress> {
     let q = ChapterQuery {
         host_id: w.host.clone(),
@@ -456,6 +507,9 @@ async fn advance(
         || !admitted(state, &sid).await.ok()?
     {
         return Some(Progress::Done);
+    }
+    if let Some(at) = earlier.check_at(&sid, w.policy.revision(), DaemonState::now_secs()) {
+        return Some(Progress::RecheckAt(at));
     }
     let report = indexed(&sid, true).await?;
     let rows = report.chapters.first()?.turns.as_ref()?;
@@ -493,6 +547,9 @@ async fn advance(
         }
         let started = meta["started_at_secs"].as_u64()?;
         if started <= w.policy.since {
+            if r.turn == 1 && started != 0 {
+                earlier.note(sid, w.policy.revision(), DaemonState::now_secs());
+            }
             return Some(Progress::Done);
         }
         if started > DaemonState::now_secs() {
@@ -539,6 +596,7 @@ pub(crate) async fn worker(state: DaemonState) {
     let mut calls = tokio::task::JoinSet::new();
     let mut active = String::new();
     let mut deferred = Vec::new();
+    let earlier = Arc::new(EarlierSessions::default());
     loop {
         if deferred.len() == MAX_DEFERRED {
             let _ = calls.join_next().await;
@@ -562,14 +620,15 @@ pub(crate) async fn worker(state: DaemonState) {
             if calls.is_empty() {
                 active.clone_from(&work.record);
                 let (state, db) = (state.clone(), db.clone());
+                let earlier = earlier.clone();
                 calls.spawn(async move {
-                    let progress = advance(&state, &db, &work, false)
+                    let progress = advance(&state, &db, &work, false, &earlier)
                         .await
                         .unwrap_or(Progress::Pending);
                     finish(&db, work, progress).await;
                 });
             } else {
-                match advance(&state, &db, &work, true)
+                match advance(&state, &db, &work, true, &earlier)
                     .await
                     .unwrap_or(Progress::Pending)
                 {
@@ -612,4 +671,31 @@ fn unfinished_private_or_inconsistent_metadata_cannot_enroll_a_turn() {
         outcome(&json!({"action":"suppress","status":"Failed"})),
         None
     );
+}
+
+// spec[verify summary.turn.automatic] spec[ref trail.identity.one-per-session]
+#[test]
+fn an_earlier_conversation_can_only_delay_its_own_repeated_checks() {
+    let previous = EarlierSessions::default();
+    let first = "claude:one";
+    let next = "claude:two";
+    // A visit to an older conversation is never evidence about a second
+    // conversation in the same terminal, or about a replacement policy.
+    assert_eq!(previous.check_at(first, 1, 10), None);
+    previous.note(first.to_owned(), 1, 10);
+    assert_eq!(previous.check_at(first, 1, 11), Some(30));
+    assert_eq!(previous.check_at(next, 1, 11), None);
+    assert_eq!(previous.check_at(first, 2, 11), None);
+    previous.note(first.to_owned(), 1, 28);
+    assert_eq!(previous.check_at(first, 1, 29), Some(30));
+    // A new event cannot push the deadline out. A clock rollback, expiry,
+    // or restart forces an authoritative read even for the same native ID.
+    assert_eq!(previous.check_at(first, 1, 9), None);
+    assert_eq!(previous.check_at(first, 1, 30), None);
+    assert_eq!(EarlierSessions::default().check_at(first, 1, 11), None);
+    for id in 0..64 {
+        previous.note(format!("codex:{id}"), 1, 12);
+    }
+    assert_eq!(previous.check_at(first, 1, 13), None);
+    assert_eq!(previous.check_at("codex:63", 1, 13), Some(32));
 }
