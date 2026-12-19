@@ -80,7 +80,7 @@ local function sync(session, group)
             })
             if not result or result.revision ~= revision + 1 then return end
             revision, counts.labels = result.revision, counts.labels + 1
-            -- Only an acknowledged write can identify an old chapter label
+            -- Only an acknowledged write can identify a previous session label
             -- during recovery. Echo a row number, never the label.
             counts.written = counts.written or {}
             counts.written[counts.labels] = row.index

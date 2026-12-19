@@ -365,6 +365,27 @@ pub(crate) fn generate_procedural_art(
     Ok(GeneratedArt { data, facet: icon })
 }
 
+fn accepts_slot(plugin: &RegisteredPluginRecord, scopes: &[&str]) -> bool {
+    plugin.enabled
+        && !scopes.is_empty()
+        && plugin
+            .approved_permissions
+            .ui_slots
+            .iter()
+            .any(|slot| slot == "*" || scopes.contains(&slot.as_str()))
+}
+
+/// A person can replace the embedded namer by ejecting it or granting
+/// another extension its slot. Check both before skipping a name event.
+pub(crate) fn has_name_extension(db: &VaporStore) -> bool {
+    local_directory().is_some_and(|dir| dir.join("bonsai-namer/plugin.ts").is_file())
+        || db.list_registered_plugins().is_ok_and(|plugins| {
+            plugins
+                .iter()
+                .any(|plugin| accepts_slot(plugin, &["name_task"]))
+        })
+}
+
 fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
     invoke_reporting(db, action).map(|(value, _)| value)
 }
@@ -387,13 +408,7 @@ fn invoke_reporting(db: &VaporStore, action: RenderAction) -> Result<(Value, Str
     let plugins = db
         .list_registered_plugins()?
         .into_iter()
-        .filter(|p| {
-            p.enabled
-                && p.approved_permissions
-                    .ui_slots
-                    .iter()
-                    .any(|s| !scopes.is_empty() && (s == "*" || scopes.contains(&s.as_str())))
-        })
+        .filter(|p| accepts_slot(p, &scopes))
         .collect();
     let mut request = RenderRequest { action, plugins };
     let mut input = serde_json::to_string(&request).map_err(|e| e.to_string())?;

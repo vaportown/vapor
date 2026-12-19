@@ -201,7 +201,7 @@ Clients can discover each feature through `GET /v2/meta` on the local host.
 
 | Feature | How to read the result |
 | --- | --- |
-| `history-chapters-v1` | Each chapter has its first and last turn, a summary through the last turn, and a title if available. The latest chapter can name the session. |
+| `history-chapters-v1` | Each chapter has its first and last turn, a summary through the last turn, and a title if available. The chapter describes the current objective. The session keeps its name across chapters. |
 | `history-session-timeline-v1` | Include [earlier conversations](#read-across-a-switch) registered by the same local wrapper. |
 | `history-turn-original-v1` | Read a complete scrubbed reply and its attachment references. Request each captured attachment separately. |
 | `history-turn-completion-v1` | Add `"completion_only":true` with a current wrapper and omit `expand`. A ready result has the bound Trail session. `latest_completed` is null or names an exchange with its original finish time in Unix milliseconds, `ended_at_ms`. A bell can use that timestamp without reading the text. |
