@@ -67,6 +67,7 @@ For a longer review, use `vapor prs track <url>`. Add `--external` for an upstre
 - `vapor ask "<question>"` asks the person and waits. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. It prints the answer as JSON.
 - Its exit code says what happened: 0 when the person answered, 2 when the wait ran out, and 3 when the question expired. It exits 4 when the question was withdrawn or replaced, and 5 when the person dismissed it.
 - A shell tool may stop a long wait. Add `--key <key>` so asking again finds the open question, or `--no-wait` to return at once.
+- `vapor presence` prints whether the person at this host is away, on a call, sharing, watching, typing, idle, available, or unknown. `vapor presence wait --until available --timeout 60` waits for that state and exits 2 when the time runs out. It exits 3 when the host cannot tell, so ask the person in the usual way.
 - `vapor report "<title>" --body "<text>"` leaves a report the person reads later. It never interrupts. Add `--problem` when something went wrong.
 - `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
 - The person can share one offered form with a paired device. `vapor notification paired prepare --stdin` shows the recipient and form. Only the person can use `vapor notification paired approve --stdin` to grant access, `vapor notification paired grants --stdin` to find grant IDs on this host, or `vapor notification paired revoke --stdin` to withdraw access.
@@ -274,11 +275,3 @@ Use `vapor field app inspect FILE` to verify a signed app and preview it with sa
 The local person can review a Fuel point with `vapor field fuel-marks prepare --stdin`, then confirm it with `vapor field fuel-marks save --stdin`. The same command accepts `status`, `search`, and `forget` for saved points. Saving a point in Field grants no permission to send it to a model.
 
 For a separate disclosure, the person can run `vapor field selection prepare --stdin` with the reviewed Fuel mark and the receiving session. Review the exact line and destination before `vapor field selection confirm --stdin`. Use `status` to check an uncertain result or `cancel` to withdraw a pending request. Never retry an uncertain disclosure.
-
-## Turn things off
-
-- `vapor claude --no-primer` (or `codex`, `agy`), or `VAPOR_PRIMER=0`, starts a session without the short Vapor note. A resumed Claude Code conversation keeps the system prompt it started with, so the note stays in a conversation that began with it.
-- `--no-auto-approve` or `VAPOR_AUTO_APPROVE=0` stops Vapor answering the launch question.
-- `--no-auto-continue` or `VAPOR_AUTO_CONTINUE=0` stops timed retries, the Antigravity retry with Opus, and automatic follow-ups.
-- `--no-auto-followup` or `VAPOR_AUTO_FOLLOWUP=0` stops Vapor sending automatic follow-ups after finished turns. Set `"auto_followup": false` or `"max_auto_followups"` in `~/.config/vapor/approvals.json` to configure the default.
-- `--approvals review` asks the person about each permission request, and `--approvals off` asks without a judge.

@@ -116,6 +116,7 @@ For the list on your host, run `vapor event types` or read `event_types` in `GET
 | `trigger.fired`, `trigger.suppressed` | A trigger fires or a limit holds it back. See [triggers](triggers.md) |
 | `trigger.action.finished`, `trigger.action.failed` | A command or session launch returns an outcome. Look for the exit status or session ID. A timeout or uncertain result can count as failure. Command output and prompts stay out |
 | `user.<name>` | A trigger runs `emit`. You can choose any valid name under `user.` |
+| `machine.presence.changed` | The person at this host becomes away, idle, typing, watching, on a call, sharing, available, or unknown, and the new state holds for 10 seconds. `vapor presence` reads the current state |
 | `forum.post.changed` | A Forum question gets an answer on this host or another device with [event-based wake enabled](#did-the-forum-answer-reach-this-host) |
 
 ### Which copy did the session use?

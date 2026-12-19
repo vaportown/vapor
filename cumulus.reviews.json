@@ -205,9 +205,9 @@
   },
   "health.recovery": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Merge of main 4df66bdf into the 0.7.75 candidate. For this claim main changed the Codex turn readers in vapor-providers and the continuity tests, reviewed there on dc95a95c with 180 extended PTY tests and 488 provider tests. This branch changed private_file.rs and swap.rs: the Unix reader still opens relative to the checked directory, Windows checks each ancestor and the opened file, and the wrapper applies its own variables over the PTY builder base, which on Unix are the same values. The two sides touch different files. On the merged tree on a second Mac, strict workspace Clippy passed, all 489 provider tests passed, and 248 wrapper tests for switching, rotation and health passed. 173 of the 180 extended PTY tests and 16 of the 18 default ones passed in a run on a machine at a load average above 20. The nine that failed each passed three of three runs alone, including the cleared editor without work and the late receipt without duplicate input.",
-    "fingerprint": "b06775ce3949c1543108d66e5604e175844457f61a51a959c70c989a76c55083"
+    "date": "2026-12-19",
+    "evidence": "crates/vapor/src/swap/prompt.rs on fix/agy-handoff-banner: Antigravity joins Codex and Claude Code in waiting for the full pasted handoff before Enter, and an Antigravity frame with no recognizable editor between draft frames keeps the wait open. Handoff delivery outcomes, health counters, denominators, and the submitted/unconfirmed/started states in docs/health.md are unchanged. Ran cargo test -p vapor --test e2e_pty_rotation -- --include-ignored (200 passed, including the new real_pty_antigravity_banner_redraw_waits_for_the_pasted_handoff, which reproduced \"the editor changed after the handoff was typed\" without the change) and cargo test --workspace.",
+    "fingerprint": "c38da846916d5e1746678ad750d660fdd6bc999e5b10a018db24b2e680df2836"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -218,7 +218,7 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Compared automatic_summaries.rs, mission_digest.rs, and the packaged Mission tests at 99096f57 plus the subscription check. scripts/test-mission-lifecycle.py --case automatic with pinned Trail and a scripted provider excluded earlier conversations, waited for sign-in, and charged nothing across seat, organization, and plan changes and a change after discovery. Matching readings admitted three turns and their chapter titles. Withdrawal prevented publication and retained measured usage. The digest, 33-prompt, and 2048-prompt fixtures passed. Conflicting readings and a repeated missing session meter failed before the guard and passed with it.",
+    "evidence": "Compared automatic_summaries.rs, mission_digest.rs, and the packaged Mission tests at e047cb92 with dbf50318 and the overlapping window check. scripts/test-mission-lifecycle.py --case automatic with pinned Trail and a scripted provider excluded earlier conversations, waited for sign-in, and charged nothing across seat, organization, and plan changes and a change after discovery. Matching readings admitted three turns and their chapter titles. Withdrawal prevented publication and retained measured usage. The digest, 33-prompt, and 2048-prompt fixtures passed. Regressions for conflicting reports, repeated partial readings, and an overlapping weekly limit passed. Both native and cached readings retained active limits until a reset.",
     "fingerprint": "9a29115a42ebeb6146865c9967ffeaaec9600f46e885d97519f58104ea8f5117"
   },
   "history.import": {
@@ -248,8 +248,8 @@
   "install.first-run": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The installer on 3a0ecd37 matched vapor.town/install.sh on December 18, 2026 (SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533). The installer tests covered --open, no terminal, a failed download, and a competing executable. The CLI and first-run tests verified consent for setup, import, and summaries, both local Antigravity ID forms, recovery after a lost import reply, and original replies at 30 columns.",
-    "fingerprint": "8fbe5a8e4a7d121025af416b722b178481084699ecbf06c3178f5387bd046396"
+    "evidence": "The published vapor.town/install.sh and version 0.7.75 source shared SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533. scripts/test-install-release-choice.py passed with --open, no terminal, failed download, and a different vapor on PATH. The first-run replay at 30 and 100 columns showed the service and import prompts awaiting consent and the separate OpenCode choice. CLI tests passed for a lost import response, retry, and a configured pool. A fresh terminal canceled the OpenCode offer without installing either program.",
+    "fingerprint": "44f158b61b6a33b895d72b69c14e9776cc316c56e1b4d38f0773e4f8c893975b"
   },
   "install.glibc": {
     "assessment": "supported",
@@ -409,9 +409,9 @@
   },
   "mission.private": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "With missions.rs 8e100f5c the decoder retains the capability and run checks. In a private fixture, ask --no-wait accepted text and rejected one choice. The checkpoint kept its wake and blocked an early launch. We paused the Mission, restarted the host, and answered while paused. One pass received the reply after resume. Store and approval tests covered expiry, removal, changes to the brief, private delivery, and redaction. The selector on 5acf496f covers the same private override through FixedRule and Off in approvals.rs.",
-    "fingerprint": "db1d04c9ee7ad4a925ff629a1b765718484aeea3fcf3717047aa75bb6bc81a8b"
+    "date": "2026-12-19",
+    "evidence": "feat/presence #681: guide.md's vapor presence bullet in Reach the person says wait exits 2 at the timeout and 3 when the host cannot tell; the vapor ask lines and private Mission reply text are unchanged.",
+    "fingerprint": "0d8bf762a2af677055ce7f35bd8d63deb283b1222d23f2633d4bb236e9d8c1bc"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -452,7 +452,7 @@
   "mission.spare": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Compared mission_capacity_binding and helper_capacity_binding in state.rs, missions/capacity.rs, and mission_hold_capacity at 99096f57 with the revised meter binding. Spare Missions read the enrolled key and observation time and require a calibrated forecast. The packaged --case spare fixture ran with sufficient capacity and measured usage. Stale readings, distant resets, missing prices, and insufficient reserve deferred work. The workspace tests cover re-enrollment, competing leases on the same seat, and removing the spare condition before launch.",
+    "evidence": "Compared mission_capacity_binding and helper_capacity_binding in state.rs, missions/capacity.rs, and mission_hold_capacity at e047cb92 with dbf50318 and the revised probe. Spare Missions read the enrolled key and observation time and require a calibrated forecast. The packaged --case spare fixture ran with sufficient capacity and measured usage. Stale readings, distant resets, missing prices, and insufficient reserve deferred work. The workspace tests cover re-enrollment, competing leases on the same seat, and removing the spare condition before launch. A partial reading that carries over an earlier limit cannot authorize work or spend a reset credit.",
     "fingerprint": "4d1682c3669e20de5297d77eb85c69452d92ff797afb0743ca200b3802be388e"
   },
   "mission.start": {
@@ -484,6 +484,12 @@
     "date": "2026-12-17",
     "evidence": "In test-session-approval.py the 0.7.56 CLI, isolated host and synthetic wrapper verified expiry, Allow once, interruption and Reject once with distinct host and session bound records. An altered version failed with 409, the interrupted call left no typed input, and a later verdict did not create a second request. The compatibility run against 0.7.54 accepted the same form. Only Allow once returns 0.",
     "fingerprint": "310488ffaedaaae657362baa61e33939c7c3253679d0047ad06b78cf920fadab"
+  },
+  "opencode.supervised": {
+    "assessment": "supported",
+    "date": "2026-12-18",
+    "evidence": "OpenCode 2.6.4 on macOS arm64, 2026-12-18. Compared seven published release digests with the archive and executable pins. With outbound traffic restricted to loopback, scripts/opencode-onboarding.py exercised cancellation, synthetic sign-in, model changes, seven-day usage, and logout at 60 and 120 columns. The protocol replay counted four requests without an extra title call and required a one-time tool decision despite project allow rules. Fresh 30- and 120-column terminals handed o to the installer and declined without downloading. Paid inference and native Linux execution were not tested.",
+    "fingerprint": "027595abb2efbeb35f00570b813b79af3587a1c59599990364fda58468d4463f"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -619,9 +625,9 @@
   },
   "session.continuation": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "In tree 0525e1fa on 7f76facb, the interrupted policy, autopilot, and client flag tests passed. The wait grows from 15 seconds to 30 minutes. The thirteenth failure in six hours and a usage limit leave the prompt alone. An edit before Enter prevents submission. The guide and trigger settings match the flag and environment opt-outs.",
-    "fingerprint": "c534bb465d6f75772424800edec42ba0e1f6c699467111eb4de8caa0b5358aa0"
+    "date": "2026-12-18",
+    "evidence": "Verified against command.rs, interrupted.rs, swap.rs, and autopilot.rs. The VAPOR_AUTO_CONTINUE opt-out reaches the wrapper, which checks the idle prompt and matching draft before Enter. The interruption and autopilot tests cover the 15-second wait, doubling to 30 minutes, the thirteenth failure in six hours, quota, typing, and changed text. The assembled guide matches the original opt-out wording byte for byte after moving it to guide-supervision.md.",
+    "fingerprint": "1ef2fdb1d40939859cbe6108bf7e73b05fc56d90dcbe7bba888fde68865dd732"
   },
   "spaces.terminal": {
     "assessment": "supported",
@@ -661,9 +667,9 @@
   },
   "telemetry.events": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Vapor 0.7.72 source, crates/vapor/src/telemetry.rs. The passive command match skips setup and completion for agent. The name map returns only agent. Checked the README event list against the command match, completion filter, telemetry fields, and consent notice. The scripted provider replay passed in a private home.",
-    "fingerprint": "362b187167b4ab16092538bf9b0b8ad9d6b197d08eef7151f717eeabe241e314"
+    "date": "2026-12-19",
+    "evidence": "feat/presence #681: crates/vapor/src/telemetry.rs AGENT_COMMANDS adds presence and command_name maps presence; README telemetry paragraph lists presence among the agent commands that omit command_run; passive list unchanged; telemetry tests assert name(presence wait ...) == presence.",
+    "fingerprint": "7a5081987619bfdff8e4eb2b17e1e210797e37a04f5e6d937cd28ce1e25535a5"
   },
   "telemetry.identity": {
     "assessment": "supported",

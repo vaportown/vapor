@@ -114,6 +114,12 @@ const COMMANDS: &[CommandSpec] = &[
         flags: PROVIDER_FLAGS,
     },
     CommandSpec {
+        name: "opencode",
+        description: "Start OpenCode with OpenRouter and manual tool review",
+        subcommands: &["install", "login", "logout", "models", "usage"],
+        flags: &["--model", "-h", "--help"],
+    },
+    CommandSpec {
         name: "agent",
         description: "Answer one app request on the selected provider",
         subcommands: &["claude", "codex", "agy"],
@@ -282,6 +288,12 @@ const COMMANDS: &[CommandSpec] = &[
         description: "Read and answer what needs you on this host",
         subcommands: &["ls", "form", "paired"],
         flags: &["--stdin", "--json", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "presence",
+        description: "Check whether the person is free before you interrupt",
+        subcommands: &["wait"],
+        flags: &["--until", "--timeout", "--json", "-h", "--help"],
     },
     CommandSpec {
         name: "connection",
@@ -748,6 +760,7 @@ mod tests {
         "claude",
         "codex",
         "agy",
+        "opencode",
         "agent",
         "dispatch",
         "guide",
@@ -764,6 +777,7 @@ mod tests {
         "event",
         "trigger",
         "notification",
+        "presence",
         "plugin",
         "doctor",
         "update",

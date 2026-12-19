@@ -659,7 +659,7 @@
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "machine.presence.changed"
         }
       ]

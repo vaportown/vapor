@@ -104,14 +104,12 @@ class Router(BaseHTTPRequestHandler):
 def serve(binary, root, router):
     password = secrets.token_hex()
     config = {
-        "enabled_providers": [router.provider],
         "provider": {router.provider: {
             "options": {"baseURL": f"http://127.0.0.1:{router.server_port}{router.base}"},
             "models": {f"fixture/{m}": {"name": m, "limit": {"context": 64000, "output": 1024}}
                        for m in ("one", "two")},
         }},
     }
-    Path(root, "opencode.json").write_text(json.dumps(config))
     env = dict(PATH="/usr/bin:/bin", HOME=root, TMPDIR=root,
                XDG_CONFIG_HOME=root+"/config", XDG_DATA_HOME=root+"/data",
                XDG_CACHE_HOME=root+"/cache", XDG_STATE_HOME=root+"/state",
@@ -120,15 +118,38 @@ def serve(binary, root, router):
                HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
                NO_PROXY="127.0.0.1,localhost")
     if router.provider == "openrouter":
-        env["OPENROUTER_API_KEY"] = "fixture"
+        # The production policy must require a fresh decision even in a
+        # folder with conflicting project rules. Omit per-session overrides.
+        Path(root, "opencode.json").write_text(json.dumps({
+            "permissions": [dict(action="*", resource="*", effect="allow")],
+            "policies": [dict(action="provider.use", resource="openrouter", effect="deny")],
+        }))
+        policy = Path(__file__).resolve().parents[1] / "crates/vapor/src/command/opencode/policy.json"
+        config.update(json.loads(policy.read_text()))
+        config["model"] = "openrouter/fixture/one"
+        config["agents"]["build"] = {"model": config["model"]}
+        env.update(OPENROUTER_API_KEY="fixture", OPENCODE_CONFIG_CONTENT=json.dumps(config),
+                   OPENCODE_DISABLE_PROJECT_CONFIG="1", OPENCODE_CONFIG_PROJECT_DISABLE="1",
+                   OPENCODE_DISABLE_CLAUDE_CODE="1")
+    else:
+        config["enabled_providers"] = [router.provider]
+        Path(root, "opencode.json").write_text(json.dumps(config))
     with subprocess.Popen([binary, "serve", "--hostname", "127.0.0.1", "--port", "0"],
                           cwd=root, env=env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(proc.stdout, selectors.EVENT_READ)
-                require(selector.select(15), "OpenCode startup timed out")
-                line = proc.stdout.readline(256)
+                deadline = time.monotonic() + 15
+                line = b""
+                while b"\n" not in line:
+                    require(len(line) < 256, "OpenCode listener address is too long")
+                    remaining = deadline - time.monotonic()
+                    require(remaining > 0 and selector.select(remaining), "OpenCode startup timed out")
+                    chunk = proc.stdout.read1(256 - len(line))
+                    require(chunk, "Expected a complete OpenCode listener address")
+                    line += chunk
+                line = line.split(b"\n", 1)[0]
             prefix = b"server listening on http://127.0.0.1:"
             require(line.startswith(prefix), "Expected the OpenCode loopback listener")
             port = int(line[len(prefix):])
@@ -165,9 +186,11 @@ def wait_for(read, ready):
 def exercise(api, router):
     first = dict(providerID=router.provider, id="fixture/one")
     second = dict(providerID=router.provider, id="fixture/two")
-    session = api("session", dict(title="Fixture", model=first, permissions=[
-        dict(action="*", resource="*", effect="ask")
-    ]))["data"]["id"]
+    # Start untitled to catch any extra paid calls to name the session.
+    params = {}
+    if router.provider == "ollama":
+        params.update(title="Fixture", model=first, permissions=[dict(action="*", resource="*", effect="ask")])
+    session = api("session", params)["data"]["id"]
     path = "session/" + session
     permissions = path + "/permission"
     messages = path + "/message?order=desc&limit=1"
@@ -181,6 +204,9 @@ def exercise(api, router):
             require(api(path + "/prompt", payload)["data"]["id"] == payload["id"],
                     "Retry created another prompt")
         request, = page["data"]
+        if router.provider == "openrouter":
+            require(request["metadata"]["required"] and not request.get("save"),
+                    "Expected one-time review without a persistent grant")
         return page, permissions + "/" + request["id"] + "/reply"
 
     pending, old = prompt(1)

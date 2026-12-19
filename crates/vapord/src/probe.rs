@@ -399,7 +399,17 @@ pub(crate) async fn probe_observations(
                 account.usage = None;
                 return readiness_changed.then_some((idx, Observation::without_meter(account)));
             };
-            if full && account.provider == ProviderKind::Claude {
+            // Only a single native reading can authorize spending. A mix of
+            // readings can keep a limit in effect, but cannot certify a reset.
+            let carried = account.provider == ProviderKind::Claude
+                && account
+                    .usage
+                    .as_ref()
+                    .is_some_and(|previous| retain_claude_limits(previous, &mut usage, now_secs));
+            if carried {
+                summary_windows = None;
+                usage.earned_reset_available = false;
+            } else if full && account.provider == ProviderKind::Claude {
                 usage.earned_reset_available = verify_claude_reset_offer(
                     &account,
                     &usage,
@@ -414,8 +424,8 @@ pub(crate) async fn probe_observations(
                 idx,
                 Observation {
                     account,
-                    identity,
-                    native,
+                    identity: identity.filter(|_| !carried),
+                    native: native && !carried,
                     login,
                     summary_windows,
                 },
@@ -470,6 +480,36 @@ fn all_usage_windows(usage: &UsageSnapshot) -> impl Iterator<Item = &QuotaWindow
             .iter()
             .flat_map(|group| group.five_hour.iter().chain(&group.weekly)),
     )
+}
+
+// spec[impl session.rotation.at-limit] spec[impl helper.headroom]
+// A partial probe can report a new limit lasting beyond the one it
+// omitted. Keep both, including when the partial reading came from disk.
+fn retain_claude_limits(previous: &UsageSnapshot, next: &mut UsageSnapshot, now: u64) -> bool {
+    let undated_full = next
+        .five_hour
+        .iter()
+        .chain(&next.weekly)
+        .any(|w| w.used == BasisPoints::FULL && w.resets_at_secs.is_none());
+    let mut carried = false;
+    for (old, new) in [
+        (&previous.five_hour, &mut next.five_hour),
+        (&previous.weekly, &mut next.weekly),
+    ] {
+        if new.is_none()
+            && let Some(window) = old
+            && vapor_core::ranking::window_limited(window, previous.observed_at_secs, now)
+        {
+            *new = Some(window.clone());
+            carried = true;
+        }
+    }
+    // Preserve the original age, including the fallback expiry of an
+    // undated limit. A newly full, undated bar has its own later expiry.
+    if carried && !undated_full {
+        next.observed_at_secs = previous.observed_at_secs.min(next.observed_at_secs);
+    }
+    carried
 }
 
 /// Whether `current` carries an active session limit (`LIMIT_SEEN`, possibly underneath a
@@ -2841,6 +2881,57 @@ done
         let _ = fs::remove_dir_all(&home);
     }
 
+    // spec[verify session.rotation.at-limit] spec[verify helper.headroom]
+    #[test]
+    fn a_partial_meter_preserves_only_active_limits_and_their_age() {
+        let weekly = UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: None,
+                window_secs: WEEKLY_WINDOW_SECS,
+            }),
+            groups: vec![],
+            earned_reset_available: false,
+        };
+        let mut next = UsageSnapshot {
+            observed_at_secs: 950,
+            weekly: None,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints(500),
+                resets_at_secs: Some(2000),
+                window_secs: FIVE_HOUR_WINDOW_SECS,
+            }),
+            ..weekly.clone()
+        };
+        let session = next.clone();
+        assert!(retain_claude_limits(&weekly, &mut next, 950));
+        assert_eq!(next.observed_at_secs, weekly.observed_at_secs);
+        assert_eq!(next.weekly, weekly.weekly);
+        let mut expired = session.clone();
+        assert!(!retain_claude_limits(&next, &mut expired, 1001));
+        assert_eq!(expired, session);
+        let mut current = weekly.clone();
+        current.weekly.as_mut().unwrap().used = BasisPoints(2500);
+        assert!(!retain_claude_limits(&weekly, &mut current, 950));
+        assert!(!retain_claude_limits(&current, &mut expired, 950));
+
+        // An older, dated week must not shorten a new undated session limit.
+        current.weekly = Some(QuotaWindow {
+            resets_at_secs: Some(4000),
+            ..weekly.weekly.unwrap()
+        });
+        let mut full = session;
+        full.observed_at_secs = 2000;
+        let bar = full.five_hour.as_mut().unwrap();
+        bar.used = BasisPoints::FULL;
+        bar.resets_at_secs = None;
+        assert!(retain_claude_limits(&current, &mut full, 2000));
+        assert_eq!(full.observed_at_secs, 2000);
+        assert_eq!(full.weekly, current.weekly);
+    }
+
     #[tokio::test]
     async fn native_claude_probe_lifts_session_limit_on_model_only_cap_and_preserves_timed_hold() {
         let home = unique_temp_dir("claude-model-limit-probe");
@@ -2954,16 +3045,18 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             "You are currently using your subscription to power your Claude Code usage\n\n{missing_five_hour_body}"
         );
         let fable_open = weekly_only.replace("100% used", "92% used");
+        let full_week = weekly_only.replace("54% used", "100% used");
         for (name, tier, body) in [
             ("weekly-only", "max_20x", &weekly_only),
             ("recent-session", "max_20x", &weekly_only),
+            ("longer-week", "max_20x", &full_week),
             ("fable-open", "max_20x", &fable_open),
             ("wrong-plan", "max_5x", &weekly_only),
             ("partial", "max_20x", &missing_five_hour_body),
             ("other-reset", "max_20x", &weekly_only),
         ] {
             let mut acc = add_account(&format!("claude:{name}"), name, body);
-            if name == "recent-session" {
+            if matches!(name, "recent-session" | "longer-week") {
                 acc.usage = Some(UsageSnapshot {
                     observed_at_secs: now - 20,
                     five_hour: Some(QuotaWindow {
@@ -2984,6 +3077,12 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             state.upsert_account(acc).await.unwrap();
         }
 
+        let longer = AccountId("claude:longer-week".into());
+        state
+            .ledger()
+            .write()
+            .await
+            .sync_meter_readiness(&longer, now);
         let hold_until = now + 600;
         for held in ["claude:held-limit", "claude:held-only"] {
             state
@@ -3051,6 +3150,19 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
                 "missing-codex",
             )
         };
+        // A missing native result can fall back to a dated cache with
+        // only a weekly bar. Follow it with another native reading.
+        let cache = home.join(".config/vapor");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("usage.json"), serde_json::json!({
+            "observed_at_secs": now-1,
+            "providers":{"claude":{"accounts":[{"id":"recent-session","weekly":{"usedPercent": 37}}]}}
+        }).to_string()).unwrap();
+        fs::write(home.join("recent-session/usage.json"), "{}").unwrap();
+        let cached = reprobe().await.unwrap();
+        let bars = cached.accounts[0].usage.as_ref().unwrap();
+        assert_eq!(bars.weekly.as_ref().unwrap().used, BasisPoints(3700));
+        write_profile("recent-session", &weekly_only);
         let again = reprobe().await.unwrap();
         let recent = &again.accounts[0];
         assert!(
@@ -3063,9 +3175,61 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             retained.five_hour.as_ref().unwrap().resets_at_secs,
             Some(now + 3_600)
         );
+        assert_eq!(retained.weekly.as_ref().unwrap().used, BasisPoints(5400));
+        assert_eq!(single.mission_capacity_binding(&first.id, None).await, None);
+        let (readings, _) = probe_observations(
+            std::slice::from_ref(recent),
+            &home,
+            now,
+            "missing-agy",
+            claude_bin.to_str().unwrap(),
+            "missing-codex",
+            ProbeScope {
+                collect_identity: true,
+                rotation: None,
+            },
+        )
+        .await;
+        assert_eq!(readings.len(), 1);
+        let merged = &readings[0];
+        assert!(!merged.native && merged.identity.is_none() && merged.summary_windows.is_none());
+        assert!(
+            !merged
+                .account
+                .usage
+                .as_ref()
+                .unwrap()
+                .earned_reset_available
+        );
         write_profile("recent-session", &fable_only_body);
         let explicit = reprobe().await.unwrap();
         assert_eq!(explicit.accounts[0].readiness, AccountReadiness::Ready);
+
+        // A longer, newly full week must block the next lease after the
+        // session reset even if there are no more successful probes.
+        {
+            let mut ledger = vapor_core::lease::PoolLedger::new();
+            ledger.upsert_account(by_id(&longer.0).clone());
+            let at = now + 3_600;
+            ledger.expire_limits(at);
+            let row = ledger.get_account(&longer).unwrap();
+            assert!(
+                !vapor_core::ranking::is_account_eligible(row, state.host_id(), &[], false, at),
+                "the longer weekly restriction was dropped"
+            );
+            assert_eq!(
+                vapor_core::lease::account_quota_deadline(row, at),
+                Some(week_ts)
+            );
+            ledger.expire_limits(week_ts);
+            assert!(vapor_core::ranking::is_account_eligible(
+                ledger.get_account(&longer).unwrap(),
+                state.host_id(),
+                &[],
+                false,
+                week_ts
+            ));
+        }
 
         let weekly = by_id("claude:weekly-only");
         assert_eq!(weekly.readiness, AccountReadiness::Ready);

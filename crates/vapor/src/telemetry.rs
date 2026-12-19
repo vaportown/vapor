@@ -132,7 +132,7 @@ impl Run {
 }
 
 /// Subcommands that agent sessions run on their own; `command_run` leaves them out.
-const AGENT_COMMANDS: &[&str] = &["event", "report", "notification", "ask", "land"];
+const AGENT_COMMANDS: &[&str] = &["event", "report", "notification", "presence", "ask", "land"];
 
 const HARNESS: &[(&str, &str)] = &[
     ("ls", "harness ls"),
@@ -201,6 +201,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "event" | "events" => "event",
         "trigger" | "triggers" => "trigger",
         "notification" | "notifications" => "notification",
+        "presence" => "presence",
         "ask" => "ask",
         "report" => "report",
         "land" => "land",
@@ -371,6 +372,7 @@ mod tests {
         assert_eq!(name(&["harness", "secret-name"]), "harness");
         assert_eq!(name(&["daemon", "restart"]), "daemon restart");
         assert_eq!(name(&["search", "my private query"]), "search");
+        assert_eq!(name(&["presence", "wait", "--until", "idle"]), "presence");
         assert_eq!(
             name(&["trail", "--d", "ledger", "session-waits"]),
             TRAIL_WAIT_REPORT

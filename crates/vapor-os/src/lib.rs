@@ -11,6 +11,8 @@
 //! - [`paths`]: the folders Vapor keeps its configuration, data, state, and caches in.
 //! - [`peer`]: which local process is on the other end of a connection, and whose
 //!   descendant it is.
+//! - `presence` (feature `presence`): whether the person at the console is away, typing,
+//!   on a call, sharing the screen, or watching video, as raw readings.
 //! - [`private_file`]: files and folders only the person running Vapor can read.
 //! - [`process`]: whether a process is alive and how old it is, process groups, waiting
 //!   on a child's output, and the watchdog that ends a helper past its limits.
@@ -67,6 +69,8 @@ pub mod local_reply;
 pub mod object_dir;
 pub mod paths;
 pub mod peer;
+#[cfg(feature = "presence")]
+pub mod presence;
 pub mod private_file;
 pub mod process;
 pub mod sandbox;

@@ -37,6 +37,8 @@ USAGE:
       asks you without a judge. Under --approvals auto, Vapor can also inspect a finished
       response at an idle prompt and send a follow-up when reasonable requested work
       remains. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
+  vapor opencode [--model <organization/model>]   Start OpenCode with OpenRouter and manual tool review
+  vapor opencode install | login | logout | models | usage   Manage OpenCode and check usage estimates
   vapor agent <claude|codex|agy> --stdio   Answer one app request on the selected provider
   vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--request-id <id> [--check-receipt]] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch --provider <claude|codex|agy> --host <host-id> --request-id <id> [--check-receipt] --prompt-stdin [--json] [--project <p>] [--cwd <dir>]
@@ -72,6 +74,7 @@ USAGE:
   vapor sync --help                       Inspect the local queue and recover edits
   vapor trigger --help                    Run actions when events happen on this host
   vapor notification --help               Read and answer what needs you on this host
+  vapor presence [wait --until available] Check whether the person is free before you interrupt
   vapor ask <question...>                 From a session: ask the person and wait for the answer
   vapor report <title...> [--problem]     From a session: leave the person a report
   vapor land [<number|url>] [--no-merge] [--wait]  Watch checks. Use --no-merge to skip merging, or --wait to wait.
