@@ -379,6 +379,9 @@ jobs:
           key: tla2tools-${{ steps.tlc.outputs.sha256 }}
       - name: Check the cold installer and cached digest
         run: python3 specs/test_tla2tools.py
+      - name: Check search results and worker failures
+        if: matrix.part == 'sync'
+        run: python3 -IB specs/test_check.py
       - name: Check TLA+ specs
         env:
           TLA_SET: main-${{ matrix.part }}

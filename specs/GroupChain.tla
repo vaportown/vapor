@@ -469,6 +469,9 @@ Seal(d) ==
     /\ ~stopped[d]
     /\ (hold[d] = {} \/ Mutant = "seal_while_held")
     /\ d \in St(head[d]).mem
+    \* Skip only a stuttering step. A first seal while held must
+    \* set heldSealed even if this epoch was already sealed.
+    /\ IF St(head[d]).eid \in sealedE THEN hold[d] # {} /\ ~heldSealed ELSE TRUE
     /\ sealedE' = sealedE \cup {St(head[d]).eid}
     /\ heldSealed' = (heldSealed \/ hold[d] # {})
     /\ UNCHANGED <<pool, rhead, app, pend, refused, missed>>
@@ -498,13 +501,14 @@ FetchHonest(d) ==
 FetchLiar(d) ==
     /\ Liar
     /\ \E i \in Ids :
-         \/ Accepts(d, i) /\ Accept(d, i)
+         IF Accepts(d, i) THEN Accept(d, i)
          \* Served an invalid version: the head stays, the split is shown.
-         \/ /\ Invalid(d, i) /\ ~stopped[d]
-            /\ stopped' = [stopped EXCEPT ![d] = TRUE]
-            /\ UNCHANGED <<head, acc, keys, posted, ghostPre, hremv, rolled,
-                           replayed, hold, answered, compared, owe, leaked,
-                           heldSealed, granted, stopMoved>>
+         \* Invalid excludes refounds and requires a failed ValidFor.
+         ELSE /\ ~stopped[d] /\ Invalid(d, i)
+              /\ stopped' = [stopped EXCEPT ![d] = TRUE]
+              /\ UNCHANGED <<head, acc, keys, posted, ghostPre, hremv, rolled,
+                             replayed, hold, answered, compared, owe, leaked,
+                             heldSealed, granted, stopMoved>>
     /\ UNCHANGED <<pool, rhead, app, sealedE, pend, refused, missed>>
 
 \* The person answers a held device on d. Keep: d posts the keys it held
@@ -543,6 +547,9 @@ Deliver(d, e) ==
         oneChain == hd \in Path(he) \/ he \in Path(hd)
     IN
     /\ d # e
+    \* [Next]_vars includes stuttering. A first comparison can matter
+    \* even when heads agree or the receiver has already stopped.
+    /\ IF Compare /\ <<d, e>> \notin compared THEN TRUE ELSE ~stopped[e] /\ ~oneChain
     /\ stopped' = [stopped EXCEPT ![e] = @ \/ (~oneChain /\ Detects(he, hd))]
     /\ missed' = (missed \/ (~oneChain /\ ~stopped'[e]))
     \* Tracked only with `Compare`, in the configurations that test OneChain;
