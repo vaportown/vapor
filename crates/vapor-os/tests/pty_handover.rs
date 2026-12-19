@@ -18,9 +18,11 @@ fn adopted_terminal_reads_writes_and_waits_like_a_spawned_one() {
         .openpty(portable_pty::PtySize::default())
         .unwrap();
     let mut cmd = portable_pty::CommandBuilder::new("sh");
+    // Fail after five seconds without a byte, including a lost newline.
     cmd.args([
         "-c",
-        "stty raw -echo; IFS= read -r line; printf 'got:%s' \"$line\"; exit 7",
+        "stty raw -echo min 0 time 50 && IFS= read -r line || exit 5; \
+         printf 'got:%s' \"$line\"; exit 7",
     ]);
     let child = pair.slave.spawn_command(cmd).unwrap();
     drop(pair.slave);
