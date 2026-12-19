@@ -110,6 +110,7 @@
     "health.session.work",
     "helper.call-cap",
     "helper.headroom",
+    "helper.leased",
     "helper.no-step-up",
     "helper.no-tools",
     "helper.small-tier",

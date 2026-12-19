@@ -505,6 +505,20 @@ pub struct DigestTurn {
     pub chapter_so_far: String,
 }
 
+// spec[impl search.content.forget]
+// The primary key uses binary order. The byte after '/' is '0', so
+// this range selects exactly the keys below one session's trailing slash.
+// Both lookups share one snapshot even outside a digest transaction.
+const SESSION_EXCLUSIONS: &str = "SELECT 1 FROM meta WHERE key=?1
+    UNION ALL SELECT 1 FROM meta WHERE key>=?2||'/' AND key<?2||'0' LIMIT 1";
+
+fn excluded_session(conn: &SqliteConn, host: &str, session: &str) -> Result<bool, String> {
+    let forgotten = format!("forgotten:{session}");
+    let prefix = format!("excluded:{host}/{session}");
+    conn.query_cached(SESSION_EXCLUSIONS, &[forgotten.into(), prefix.into()])
+        .map(|rows| !rows.is_empty())
+}
+
 impl SearchIndex {
     /// Activity-only fallback must respect withdrawals even when an earlier
     /// retained prefix remains publishable.
@@ -516,15 +530,19 @@ impl SearchIndex {
         if !valid_session(session) {
             return Err(invalid("Invalid history session"));
         }
-        let forgotten = format!("forgotten:{session}");
-        let prefix = format!("excluded:{host}/{session}/");
-        self.conn
-            .query_cached(
-                "SELECT 1 FROM meta WHERE key=?1 OR substr(key,1,length(?2))=?2 LIMIT 1",
-                &[forgotten.into(), prefix.into()],
-            )
-            .map(|rows| !rows.is_empty())
-            .map_err(SearchError::from_index)
+        excluded_session(&self.conn, host, session).map_err(SearchError::from_index)
+    }
+
+    // spec[impl summary.turn.automatic] spec[impl search.content.forget]
+    /// Serialize the final admission with forget and native suppression.
+    /// Hold this guard only through the local reservation, never through inference.
+    pub fn hold_summary_source<'a>(
+        &'a self,
+        host: &str,
+        session: &str,
+    ) -> Result<Option<impl Drop + use<'a>>, SearchError> {
+        let hold = self.conn.try_immediate().map_err(SearchError::from_index)?;
+        Ok((!self.history_session_has_exclusions(host, session)?).then_some(hold))
     }
 
     /// Invalidation key for a verified local chapter. Revisions come from the
@@ -624,18 +642,8 @@ impl SearchIndex {
                     });
                 }
             }
-            if turns.is_empty() {
-                let prefix = format!("excluded:{host}/{session}/");
-                if !self
-                    .conn
-                    .query_cached(
-                        "SELECT 1 FROM meta WHERE substr(key,1,length(?1))=?1 LIMIT 1",
-                        &[prefix.into()],
-                    )?
-                    .is_empty()
-                {
-                    return Ok(None);
-                }
+            if turns.is_empty() && excluded_session(&self.conn, host, session)? {
+                return Ok(None);
             }
             Ok(Some(turns))
         })();
@@ -829,6 +837,91 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].short_turn, "First turn");
         assert_eq!(turns[1].chapter_so_far, "Two observations");
+    }
+
+    // spec[verify search.content.forget] spec[verify summary.turn.automatic]
+    #[test]
+    fn session_exclusions_seek_only_the_matching_history_keys() {
+        let db = SearchIndex::open_in_memory().unwrap();
+        let plan = db
+            .conn
+            .query(
+                &format!("EXPLAIN QUERY PLAN {SESSION_EXCLUSIONS}"),
+                &["forgotten".into(), "excluded".into()],
+            )
+            .unwrap();
+        for row in plan {
+            assert!(
+                !row.get_string(3).contains("SCAN meta"),
+                "full metadata scan"
+            );
+        }
+        let session = "codex:000000000000000000000012";
+        let suppressed =
+            |host: &str, sid: &str| db.history_session_has_exclusions(host, sid).unwrap();
+        let key = format!("excluded:{HOST}/{SESSION}");
+        // Both immediate neighbors and wildcard-like host characters are literal.
+        for suffix in [".", "0", "0/other"] {
+            db.conn
+                .execute(
+                    "INSERT INTO meta(key,value) VALUES(?1,'1')",
+                    &[format!("{key}{suffix}").into()],
+                )
+                .unwrap();
+        }
+        assert!(!suppressed(HOST, SESSION));
+        apply(&db, Change::Suppress { exchange_id: id(1) });
+        assert!(!suppressed("digest-%", SESSION));
+        assert!(!suppressed(HOST, session));
+        assert!(suppressed(HOST, SESSION));
+        assert!(db.digest_lane(HOST, SESSION).unwrap().is_none());
+        assert!(db.digest_lane(HOST, session).unwrap().unwrap().is_empty());
+        db.history_forget(HOST, session).unwrap();
+        assert!(suppressed("other", session));
+    }
+
+    // spec[verify summary.turn.automatic] spec[verify search.content.forget]
+    #[test]
+    fn reservation_cannot_cross_a_forget_or_suppression() {
+        for forget in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = path(&dir.path().join("vapor.db"));
+            let index = SearchIndex::open_history(&file, true).unwrap();
+            let writer = SearchIndex::open_history(&file, false).unwrap();
+            writer
+                .conn
+                .set_busy_timeout(std::time::Duration::ZERO)
+                .unwrap();
+            index
+                .conn
+                .set_busy_timeout(std::time::Duration::from_millis(123))
+                .unwrap();
+            let timeout =
+                || index.conn.query_cached("PRAGMA busy_timeout", &[]).unwrap()[0].get_u64(0);
+            let check = || index.hold_summary_source(HOST, SESSION);
+            let held = check().unwrap().unwrap();
+            assert_eq!(timeout(), 123);
+            assert!(writer.history_forget(HOST, SESSION).is_err());
+            drop(held);
+            let writing = writer.conn.try_immediate().unwrap();
+            assert!(check().is_err());
+            assert_eq!(timeout(), 123);
+            drop(writing);
+            assert!(check().unwrap().is_some());
+            if forget {
+                writer.history_forget(HOST, SESSION).unwrap();
+            } else {
+                apply(&writer, Change::Suppress { exchange_id: id(1) });
+            }
+            assert!(check().unwrap().is_none());
+            assert!(index.hold_summary_source(HOST, "invalid").is_err());
+            assert!(
+                index
+                    .hold_summary_source(HOST, "claude:111111111111111111111111")
+                    .unwrap()
+                    .is_some()
+            );
+        }
     }
 
     #[test]

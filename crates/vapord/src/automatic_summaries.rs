@@ -396,6 +396,10 @@ async fn settings(
 }
 
 pub(crate) async fn current(state: &DaemonState, approval: &Approval) -> bool {
+    bound(state, approval).await && admitted(state, &approval.session).await == Ok(true)
+}
+
+pub(crate) async fn bound(state: &DaemonState, approval: &Approval) -> bool {
     let q = ChapterQuery {
         host_id: approval.job.host.clone(),
         task_id: approval.job.record.clone(),
@@ -406,7 +410,6 @@ pub(crate) async fn current(state: &DaemonState, approval: &Approval) -> bool {
         earlier: None,
     };
     matches!(chapters::binding(state,&q).await,Ok(Some((row,sid))) if row==approval.binding && sid==approval.session)
-        && admitted(state, &approval.session).await == Ok(true)
 }
 
 /// Trail verifies local status positions without returning any content.

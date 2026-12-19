@@ -12058,7 +12058,63 @@
       "path": "crates/vapord/src/state.rs",
       "before": "(ledger.account_revision(&account.id) == Some(binding.revision))",
       "after": "true",
+      "expect": ["history.automatic", "mission.spare"],
+      "expectBroken": []
+    },
+    "history.automatic-capacity": {
+      "path": "crates/vapord/src/state.rs",
+      "before": "use_capacity(capacity)",
+      "after": "use_capacity(bound.capacity())",
+      "expect": ["history.automatic", "mission.spare"],
+      "expectBroken": ["mission.spare"]
+    },
+    "mission.spare-quiet": {
+      "path": "crates/vapord/src/state.rs",
+      "before": "self.helper_capacity_binding(id, own, false)",
+      "after": "self.helper_capacity_binding(id, own, true)",
       "expect": ["mission.spare"],
+      "expectBroken": []
+    },
+    "history.automatic-live": {
+      "path": "crates/vapord/src/session_approval/input.rs",
+      "before": "offer.prompt_revision == self.revision",
+      "after": "true",
+      "expect": ["history.automatic", "links.saved"],
+      "expectBroken": []
+    },
+    "history.automatic-reserve": {
+      "path": "crates/vapord/src/state.rs",
+      "before": ".while_idle(&latest.idle, || reserve(confirmed, Self::now_secs()))",
+      "after": ".while_idle(&[], || reserve(confirmed, Self::now_secs()))",
+      "expect": ["history.automatic"],
+      "expectBroken": []
+    },
+    "history.automatic-withdrawal": {
+      "path": "crates/vapor-search/src/history/digests.rs",
+      "before": "Ok((!self.history_session_has_exclusions(host, session)?).then_some(hold))",
+      "after": "Ok(Some(hold))",
+      "expect": ["history.automatic"],
+      "expectBroken": []
+    },
+    "history.automatic-withdrawal-control": {
+      "path": "crates/vapor-search/src/history/digests.rs",
+      "before": "ORDER BY turn DESC LIMIT 1",
+      "after": "ORDER BY turn ASC LIMIT 1",
+      "expect": [],
+      "expectBroken": []
+    },
+    "history.automatic-reservation-writer": {
+      "path": "crates/vapor-store/src/sqlite_ffi.rs",
+      "before": "rusqlite::Transaction::new_unchecked(&self.0, rusqlite::TransactionBehavior::Immediate)",
+      "after": "self.0.unchecked_transaction()",
+      "expect": ["history.automatic"],
+      "expectBroken": []
+    },
+    "history.automatic-owner": {
+      "path": "crates/vapord/src/state/lease_origins.rs",
+      "before": "e.owner == owner(lease, binding)",
+      "after": "true",
+      "expect": ["history.automatic", "sync.live-relay"],
       "expectBroken": []
     },
     "mission.event-type-meta": {

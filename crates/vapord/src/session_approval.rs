@@ -113,6 +113,7 @@ struct Presence {
     seen: Instant,
     wake: watch::Sender<()>,
     input: Option<input::Offer>,
+    prompt: watch::Sender<bool>,
 }
 
 pub(crate) fn routes(allow_enrollment: bool) -> Router<DaemonState> {
@@ -364,6 +365,7 @@ fn synchronize(
                 seen: now,
                 wake: watch::channel(()).0,
                 input: None,
+                prompt: watch::channel(false).0,
             });
             if live.subject != subject
                 || live.pid != pid
@@ -456,6 +458,38 @@ async fn sync(
             Err(Error::FORBIDDEN)
         }
     }))
+}
+
+#[cfg(test)]
+pub(crate) fn test_prompt_request(
+    state: &DaemonState,
+    session: &vapor_proto::SessionId,
+) -> watch::Receiver<()> {
+    state.approval_controls().0.lock().unwrap()[&session.0]
+        .wake
+        .subscribe()
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_wrapper(state: &DaemonState, session: &vapor_proto::SessionId) {
+    let request = Synchronize {
+        sequence: 1,
+        session_id: session.0.clone(),
+        instance: "c".repeat(32),
+        limits: Limits {
+            permissions: vapor_proto::session_approval::PermissionMode::Review,
+            launch_questions: false,
+            transient_retries: true,
+        },
+        applied_revision: None,
+    };
+    synchronize(
+        state,
+        Some(Peer::Process(std::process::id())),
+        &request,
+        true,
+    )
+    .unwrap();
 }
 
 #[cfg(test)]

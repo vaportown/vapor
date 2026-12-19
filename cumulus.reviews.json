@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "I ran the automatic and digest cases on the tree 8d707174 package with Trail 0.6.16. Pre-consent turns stayed out, sign-in after the final turn recovered, and two chapters advanced without another grant. Grouped runs covered 33 and 2,048 prompts. Redelivery avoided a second call. Interrupted and oversized turns stayed local. Withdrawal blocked publication while the host settled work in flight.",
-    "fingerprint": "c72a76d1a2cc6a875f5b638207f1abdf630a0762e88d054e2cb63eb015776133"
+    "evidence": "Base 951a44259d, staged daemon, store, and search diff SHA-256 2f3e5a01d2fd7c1b. Reviewed the worker, digest reservations, lease ownership, terminal input, and both consent stores. Synthetic packaged cases covered pre-consent exclusion, resumed sign-in, duplicate delivery, two chapters, interrupted and oversized turns, withdrawal, and late receipts. Six terminal replays delivered twelve summaries including a restart and a lost working event. A spare login took priority. With Mission effects off, forgetting a conversation, changing the login, or changing the plan during the final check each prevented the call and fuel reservation. Eleven capacity tests covered delayed, silent, and changing holders. Separate SQLite connections verified that a forget or suppression cannot cross a reservation. The query plan and neighboring keys verified the exact session range.",
+    "fingerprint": "70c0c63e5732c63ff2e540e300760f34ddbdf7bfe21ce39325943d347d778ffa"
   },
   "history.import": {
     "assessment": "supported",
@@ -313,9 +313,9 @@
   },
   "links.saved": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion left the address absent. Private note addresses required a local choice. Reviewed the combined queue and steering paths. Pending phone text stays in memory. Saving a URL requires confirmed submission and continuous opt-in through delivery and settlement. Revoked and refused drafts cannot add links. The terminal shows the a shortcut for Auto-save only while Links has focus. Cancelled and rejected pastes kept the draft during replay. The isolated host saved only accepted personal links while capture was enabled.",
-    "fingerprint": "aca282b666fbc47f51b3e4d724f592feda791e7303973a116954277737cc3cc1"
+    "date": "2026-12-19",
+    "evidence": "Base 951a44259d, staged vapord diff SHA-256 16d380a9c5934c42. Reviewed the input offer, writing capture, reader, and link store. The shared check retains the lease, enrollment, and child process tests before an exchange. Only confirmed writing and submitted replies can contribute. Workspace tests covered a draft, interrupted delivery, duplicate submission, stale edits, disabled and reenabled capture, link preferences, the review of both texts, PDF search by page and heading, and passage fallback.",
+    "fingerprint": "78794921e1508516754eb1045af37a852a0d795eb0bd331273a34553fbfdc4cf"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -397,8 +397,8 @@
   },
   "mission.keep": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On tree d645db13244c, test-mission-lifecycle.py --case keep preserved the wrapper, native session, Mission, Trail exchange and journal. The fixture rejected stale and wrapped requests. Only one named child started when capacity returned. Both admissions replayed after restart without another launch.",
+    "date": "2026-12-19",
+    "evidence": "Base ffba75fe7d, staged vapord diff SHA-256 15698bee1c611cac. Reviewed session_approval.rs, mission_commands/kept.rs, and Mission admission. Keep requires the live wrapper for a new request. The added idle check applies to summaries only. The packaged keep case preserved the running wrapper and exchange, queued one child after capacity returned, and recovered both receipts across restart without another launch. Stale and agent requests were refused.",
     "fingerprint": "2b1c9aab449052022c9843651148c5351abdb628f190f1577a7503edd5790883"
   },
   "mission.limits": {
@@ -452,8 +452,8 @@
   "mission.spare": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "I ran the packaged spare case in tree 35b9b315 with Trail 0.6.16. A stale meter, a distant reset, insufficient reserve, and a missing price deferred the pass. The enrollment tests required the current target. After a measured launch, a second pass waited for a new reading. I paused it and used vapor mission spare guide off to remove the condition.",
-    "fingerprint": "cf1df3465623dfadbfa34ff0853143c31faba2d23354a5b642c593a81be50cc3"
+    "evidence": "Base 951a44259d, staged vapord diff SHA-256 16d380a9c5934c42. Reviewed missions/capacity.rs, state.rs, and the allowance checks. The packaged spare case waited for a current priced forecast, the reset window, and interactive reserve, then admitted and settled a calibrated pass. The lease and enrollment tests refused an expired claim and a changed enrollment. The idle login test allowed a summary while the same login remained unavailable to a spare pass. The disable action removes the capacity condition and preserves the allowance.",
+    "fingerprint": "788a883ea5bf8e88a4738f8c5b700061cb8fac6396eedb3f04bc5f9caeb2c8fb"
   },
   "mission.start": {
     "assessment": "supported",
@@ -637,9 +637,9 @@
   },
   "sync.live-relay": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Reviewed host_identity.rs 2638d4e0 and the saved sign-in reader. Windows checks ownership and the open entry before loading the choice. Unix still opens the same source. Five identity and 45 relay tests passed, including private discovery, events and RPCs, repair and status-only delivery. The service checks retained approval on reinstall only for the same sign-in. The signed cutoff and withdrawal logic is unchanged.",
-    "fingerprint": "d5a3fcc3f4ec4cd501d7b2f93f671a9777473eb2fba45b03e8bde80eaa7a2921"
+    "date": "2026-12-19",
+    "evidence": "Base 951a44259d, staged vapord diff SHA-256 16d380a9c5934c42. Reviewed lease_origins.rs, relay/privacy.rs, relay.rs, and the installation checks. A private pool save writes one comparison per verified lease. The public snapshot test excludes that metadata. Relay filtering checks the complete lease against the listener receipt. Fifteen relay privacy tests covered discovery, hostname replacement, private edits, status events, restart, and content requests.",
+    "fingerprint": "637c5fb054ae1bf0e50939ae73fc8f52cb6359be470d218844b9d33c8938f5ae"
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",

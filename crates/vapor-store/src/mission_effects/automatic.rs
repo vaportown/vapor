@@ -98,21 +98,19 @@ pub struct Approval {
     pub session: String,
 }
 
-fn installed(db: &SqliteConn) -> Result<bool, String> {
+fn table(db: &SqliteConn, name: &str) -> Result<bool, String> {
     Ok(!db
         .query_cached(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='automatic_summaries'",
-            &[],
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+            &[name.into()],
         )?
         .is_empty())
 }
+fn installed(db: &SqliteConn) -> Result<bool, String> {
+    table(db, "automatic_summaries")
+}
 fn has_options(db: &SqliteConn) -> Result<bool, String> {
-    Ok(!db
-        .query_cached(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='automatic_summary_options'",
-            &[],
-        )?
-        .is_empty())
+    table(db, "automatic_summary_options")
 }
 
 fn used(db: &SqliteConn, host: &str, now: u64) -> Result<(u64, u64), String> {
@@ -205,6 +203,12 @@ impl Approval {
             && p.since < now
             && (p.source == "all" || p.source == self.binding.provider)
             && self.binding.wrapper.is_some()
+            // Observation grants can withdraw before the history write.
+            // Automatic summaries also work without the observation tables.
+            && (!table(db, "summary_scope_exclusions")? || db.query_cached(
+                "SELECT 1 FROM summary_scope_exclusions WHERE host=?1 AND sid=?2",
+                &[job.host.as_str().into(), self.session.as_str().into()],
+            )?.is_empty())
             && chapter_binding_from(db, device, &job.host, &job.record)?.as_ref()
                 == Some(&self.binding))
     }
@@ -482,16 +486,20 @@ impl VaporStore {
             .is_empty())
     }
 
-    pub fn reserve_summary(
+    // spec[impl summary.turn.automatic] spec[impl search.content.forget]
+    pub fn reserve_summary<G>(
         &self,
-        approval: &Approval,
-        grant: &Request,
+        (approval, grant): (&Approval, &Request),
         lineage: (u64, u64),
         (model, effort): (&str, &str),
         quote: CapacityQuote,
         at: u64,
+        hold_source: impl FnOnce(&str, &str) -> Result<Option<G>, String>,
     ) -> Result<Reserved, String> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Use the publication lock order (store, then history). Keep the
+        // history writer excluded through commit, including the rollback path.
+        let mut source = None;
         let host = &*approval.job.host;
         let key = digest::identity(host, grant, lineage.0, lineage.1)?;
         inner.conn.with_tx(|db| {
@@ -521,6 +529,10 @@ impl VaporStore {
                 > approval.job.policy.daily_microfuel
             {
                 return Ok(Reserved::Refused("budget"));
+            }
+            source = hold_source(host, &approval.session)?;
+            if source.is_none() {
+                return Ok(Reserved::Refused("withdrawn"));
             }
             db.execute_cached(
                 "INSERT INTO mission_digest_calls(identity,host,mission,effect,model,begun,reserved) VALUES(?1,?2,'automatic-summaries',?1,?3,?4,?5)",
@@ -887,4 +899,70 @@ fn upgrading_a_legacy_grant_does_not_reset_its_eligibility() {
     assert_eq!(updated.last_generated_at_secs, 10);
     assert_eq!(updated.since, 5);
     assert_eq!(updated.source, "claude");
+}
+
+// spec[verify summary.turn.automatic] spec[verify search.content.forget]
+#[test]
+fn an_exclusion_after_selection_blocks_reservation_and_publication() {
+    let host = "local-host";
+    let db = VaporStore::open_in_memory(host).unwrap();
+    db.enable_mission_shadow(host).unwrap();
+    db.enable_mission_effects().unwrap();
+    let mut task = crate::tests::sample_task("task", "review", 12);
+    task.host_id = Some(vapor_proto::HostId(host.into()));
+    task.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    db.upsert_task(&task).unwrap();
+    let policy = db.set_auto_summary(host, "all", 20, 2, 10).unwrap();
+    let grant = digest::request(&serde_json::json!({
+        "session_id":"claude:0123456789abcdef01234567", "exchange_id":"e_0123456789abcdef01234567",
+        "source_revision":"a".repeat(64), "context":"session_chapter_summaries",
+        "retain":"local_summaries", "vendors":["claude"], "max_microfuel":2_000_000
+    }))
+    .unwrap();
+    let approval = Approval {
+        job: Work {
+            host: host.into(),
+            record: task.id.clone(),
+            policy,
+            attempts: 0,
+            seq: 1,
+        },
+        binding: db.task_chapter_binding(host, &task.id).unwrap().unwrap(),
+        session: grant.session_id.clone(),
+    };
+    let current = || {
+        db.with_summary_approval(&approval, 15, || ())
+            .unwrap()
+            .is_some()
+    };
+    assert!(current());
+    let quote = db.summary_capacity(host, 12).unwrap();
+    db.exclude_summary_scope("claude:111111111111111111111111")
+        .unwrap();
+    assert!(current());
+    let reserve = |permitted: bool| {
+        db.reserve_summary(
+            (&approval, &grant),
+            (1, 0),
+            ("claude-sonnet-4", "low"),
+            quote,
+            15,
+            |h, sid| {
+                assert_eq!((h, sid), (host, grant.session_id.as_str()));
+                Ok(permitted.then_some(()))
+            },
+        )
+        .unwrap()
+    };
+    assert!(matches!(reserve(false), Reserved::Refused("withdrawn")));
+    assert!(current());
+    db.exclude_summary_scope(&approval.session).unwrap();
+    let result = reserve(true);
+    assert!(matches!(result, Reserved::Refused("withdrawn")));
+    assert!(!current());
+    assert!(!db.attempted_summary(host, &grant, 1, 0).unwrap());
+    assert_eq!(
+        db.auto_summary_status(host, 15).unwrap().reserved_microfuel,
+        0
+    );
 }
