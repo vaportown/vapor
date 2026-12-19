@@ -15,11 +15,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Paragraph, Wrap},
 };
-use std::{
-    io::{self, Stdout},
-    thread::JoinHandle,
-    time::Duration,
-};
+use std::{io, thread::JoinHandle, time::Duration};
 use vapor_core::mission_routing::MissionRoutingPreferences;
 use vapor_proto::{ProviderKind, surface};
 
@@ -427,8 +423,9 @@ impl Panel {
 }
 
 // spec[impl onboarding.first-run.cli]
-pub(super) fn run(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+pub(super) fn run<W: io::Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    guard: &crate::TerminalGuard,
     signals: &crate::ExitSignals,
     request: Request,
     offer_opencode: bool,
@@ -463,7 +460,7 @@ pub(super) fn run(
             })?;
             redraw = false;
         }
-        if !event::poll(Duration::from_millis(60))? {
+        if !guard.poll(Duration::from_millis(60))? {
             continue;
         }
         let action = match event::read()? {

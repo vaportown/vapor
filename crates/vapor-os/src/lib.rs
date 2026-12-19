@@ -13,6 +13,7 @@
 //!   descendant it is.
 //! - `presence` (feature `presence`): whether the person at the console is away, typing,
 //!   on a call, sharing the screen, or watching video, as raw readings.
+//! - [`terminal_input`]: waiting for keys and detecting a terminal hangup.
 //! - [`private_file`]: files and folders only the person running Vapor can read.
 //! - [`process`]: whether a process is alive and how old it is, process groups, waiting
 //!   on a child's output, and the watchdog that ends a helper past its limits.
@@ -81,6 +82,7 @@ pub mod sandbox;
 #[cfg(any(test, feature = "secrets"))]
 pub mod secrets;
 pub mod service;
+pub mod terminal_input;
 pub mod unix_http;
 pub mod update;
 #[cfg(feature = "vapor-view")]
