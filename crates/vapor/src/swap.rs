@@ -1187,6 +1187,11 @@ struct LivePty {
     /// `blocked` (`dialog open`) report, which accompanies Claude's own limit menu without
     /// invalidating `LimitDialog`.
     native_dialog_progress: Option<NativeProgress>,
+    /// When Claude's limit menu was first read on a complete frame, until a complete frame
+    /// shows anything else.
+    limit_menu_since: std::cell::Cell<Option<Instant>>,
+    /// How long that menu must stand before background work stops holding the session.
+    limit_background_grace: Duration,
     reported: Option<ReportedStatuses>,
     /// A full reset withdrew screen-based questions since the last supervision pass.
     screen_reset: bool,
@@ -1505,6 +1510,8 @@ impl LivePty {
             progress_seq: 0,
             native_progress: None,
             native_dialog_progress: None,
+            limit_menu_since: std::cell::Cell::new(None),
+            limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,
             blocked_handoff: None,
@@ -1850,6 +1857,9 @@ impl LivePty {
                     // blocked handoff. Its caller can reassert that independently owned hold.
                     reported |= self.blocked_handoff.is_some();
                     self.screen_reset |= matches!(event, TerminalStatusEvent::FullReset);
+                    if matches!(event, TerminalStatusEvent::FullReset) {
+                        self.limit_menu_since.set(None);
+                    }
                     if let Some(records) = &mut self.reported {
                         if matches!(event, TerminalStatusEvent::FullReset) {
                             records.clear(None);
@@ -2158,6 +2168,37 @@ impl LivePty {
             .map_or(SessionActivity::Idle, |reports| reports.current().activity)
     }
 
+    /// Whether Claude's limit menu has stood on screen for the whole grace period, so work
+    /// the client reports as running no longer holds the session at the limit. Its
+    /// background agents and shells keep the main turn waiting, and agents on the same
+    /// harness stop at the same limit.
+    fn limit_menu_outlasted_background(&self, cls: ScreenClassification) -> bool {
+        self.provider == ProviderKind::Claude
+            && matches!(
+                cls,
+                ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+            )
+            && self
+                .limit_menu_since
+                .get()
+                .is_some_and(|since| since.elapsed() >= self.limit_background_grace)
+    }
+
+    /// Records when a complete frame first showed Claude's limit menu, and forgets it once a
+    /// complete frame shows anything else.
+    fn note_limit_menu(&self, cls: ScreenClassification) {
+        let menu = self.provider == ProviderKind::Claude
+            && matches!(
+                cls,
+                ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+            );
+        match (menu, self.limit_menu_since.get()) {
+            (true, None) => self.limit_menu_since.set(Some(Instant::now())),
+            (false, Some(_)) => self.limit_menu_since.set(None),
+            _ => {}
+        }
+    }
+
     // spec[impl session.rotation.at-limit]
     fn limit_activity_allows(&self, cls: ScreenClassification) -> bool {
         if self.provider == ProviderKind::Claude
@@ -2166,9 +2207,14 @@ impl LivePty {
                 ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
             )
         {
-            self.reported
-                .as_ref()
-                .is_none_or(ReportedStatuses::allows_limit_dialog)
+            let outlasted = self.limit_menu_outlasted_background(cls);
+            self.reported.as_ref().is_none_or(|reports| {
+                if outlasted {
+                    reports.allows_limit_dialog_beside_work()
+                } else {
+                    reports.allows_limit_dialog()
+                }
+            })
         } else {
             self.native_activity() == SessionActivity::Idle
         }
@@ -2176,9 +2222,10 @@ impl LivePty {
 
     fn limit_frame_current(&self, cls: ScreenClassification) -> bool {
         let epoch = self.screen.screen_epoch();
-        let work_stale = self
-            .native_progress
-            .is_some_and(|p| p.screen_epoch == epoch);
+        let work_stale = !self.limit_menu_outlasted_background(cls)
+            && self
+                .native_progress
+                .is_some_and(|p| p.screen_epoch == epoch);
         let is_claude_limit_dialog = self.provider == ProviderKind::Claude
             && matches!(
                 cls,
@@ -6145,7 +6192,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && evidence.failed_at_refusal(active, reads_at_refusal, staged.as_ref());
                     let still_limited = (caught_up || failed_exit)
                         && active.screen.frame_complete()
-                        && active.native_progress == progress
+                        && (active.native_progress == progress
+                            || active.limit_menu_outlasted_background(check_view.classification))
                         && match evidence.failure_id {
                             None => {
                                 let is_dialog = matches!(
@@ -6950,6 +6998,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             pty.started,
             self.config.pace,
         );
+        pty.limit_background_grace = self.config.pace.limit_background_grace;
         pty.known_conversations = known;
         pty.resumed = resumed;
         pty.forks = forks;
@@ -7606,6 +7655,7 @@ impl ScreenView {
         let cols = pty.screen.cols();
         let cursor = Some(pty.screen.cursor());
         let classification = classify_lines(provider, &lines, Some(cols), cursor);
+        pty.note_limit_menu(classification);
         if is_limit_state(classification).is_some() && !pty.limit_frame_current(classification) {
             return unknown();
         }
@@ -11135,6 +11185,8 @@ mod tests {
             progress_seq: 0,
             native_progress: None,
             native_dialog_progress: None,
+            limit_menu_since: std::cell::Cell::new(None),
+            limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,
             blocked_handoff: None,
@@ -12808,6 +12860,78 @@ mod tests {
     }
 
     #[test]
+    fn claude_limit_menu_outlasts_background_work_after_the_grace_period() {
+        // spec[verify session.rotation.at-limit]
+        // Regression: a Claude session stopped at its model limit while background agents
+        // and shells kept reporting work. Every agent had stopped at the same limit, yet the
+        // working report held the session on the menu with a harness free to take over.
+        const DIALOG_OPEN: &[u8] =
+            b"\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07";
+        const WORKING_BG: &[u8] = b"\x1b]7501;state=working:id=bg\x07";
+        const WORKING_TOP: &[u8] = b"\x1b]7501;state=working:app=claude-code\x07";
+        let menu = || ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog);
+        for working in [WORKING_BG, WORKING_TOP] {
+            let (mut pty, _tx, _, _) = idle_handoff_client();
+            pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+            pty.draw(working);
+            if working == WORKING_BG {
+                pty.draw(DIALOG_OPEN);
+            }
+            // Within the grace period the work holds the session.
+            assert!(is_limit_state(ScreenView::read(&pty).classification).is_none());
+            assert!(pty.limit_menu_since.get().is_some());
+            // Once the menu has stood for the grace period, it is the limit to act on.
+            pty.limit_menu_since
+                .set(Instant::now().checked_sub(pty.limit_background_grace));
+            assert_eq!(ScreenView::read(&pty).classification, menu());
+            assert!(pty.limit_activity_allows(menu()));
+        }
+
+        // A permission, question, or sign-in request still holds the session after the
+        // grace period: the person is needed.
+        for blocked in [
+            b"\x1b]7501;state=blocked:app=claude-code:kind=permission\x07".as_slice(),
+            b"\x1b]7501;state=blocked:app=claude-code:kind=question\x07".as_slice(),
+            b"\x1b]7501;state=blocked:app=claude-code:kind=auth\x07".as_slice(),
+            b"\x1b]7501;state=blocked:app=claude-code:id=worker/1:msg=ZGlhbG9nIG9wZW4=\x07"
+                .as_slice(),
+        ] {
+            let (mut pty, _tx, _, _) = idle_handoff_client();
+            pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+            pty.draw(blocked);
+            let _ = ScreenView::read(&pty);
+            pty.limit_menu_since
+                .set(Instant::now().checked_sub(pty.limit_background_grace));
+            assert!(
+                is_limit_state(ScreenView::read(&pty).classification).is_none(),
+                "{blocked:?}"
+            );
+        }
+
+        // A screen without the menu restarts the grace period.
+        let (mut pty, _tx, _, _) = idle_handoff_client();
+        pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        pty.draw(WORKING_BG);
+        let _ = ScreenView::read(&pty);
+        pty.limit_menu_since
+            .set(Instant::now().checked_sub(pty.limit_background_grace));
+        pty.draw(b"\x1b[2J\x1b[H");
+        pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+        let _ = ScreenView::read(&pty);
+        assert!(pty.limit_menu_since.get().is_none());
+        pty.draw(b"\x1b[2J\x1b[H");
+        pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        pty.draw(WORKING_BG);
+        assert!(is_limit_state(ScreenView::read(&pty).classification).is_none());
+
+        // So does a full reset, even with no frame read in between.
+        pty.limit_menu_since
+            .set(Instant::now().checked_sub(pty.limit_background_grace));
+        pty.draw(b"\x1bc");
+        assert!(pty.limit_menu_since.get().is_none());
+    }
+
+    #[test]
     fn claude_dialog_open_still_blocks_idle_composer_limits_and_non_dialog_blocks() {
         // spec[verify session.rotation.at-limit]
         const DIALOG_OPEN: &[u8] =
@@ -12893,29 +13017,46 @@ mod tests {
 
         // `CheckOriginalBeforeStop` withdraws when `ClientResetWait` receives `dialog open`
         // (even followed immediately by `state=idle` without a redraw), or when `LimitDialog`
-        // receives a scoped/background/permission report during admission.
-        for (initial_frame, late_output) in [
+        // receives a scoped/background/permission report during admission. Once the limit
+        // menu has outlasted the background grace period, a background report no longer
+        // withdraws the walk, but a permission request still does.
+        for (initial_frame, late_output, outlasted) in [
             (
                 vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes(),
                 DIALOG_OPEN,
+                false,
             ),
             (
                 vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes(),
                 b"\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07\x1b]7501;state=idle:app=claude-code\x07"
                     .as_slice(),
+                false,
             ),
             (
                 vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
                 WORKING_BG,
+                false,
             ),
             (
                 vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
                 b"\x1b]7501;state=blocked:app=claude-code:kind=permission\x07".as_slice(),
+                false,
             ),
             (
                 vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
                 b"\x1b]7501;state=blocked:app=claude-code:id=worker/1:msg=ZGlhbG9nIG9wZW4=\x07"
                     .as_slice(),
+                false,
+            ),
+            (
+                vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
+                WORKING_BG,
+                true,
+            ),
+            (
+                vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
+                b"\x1b]7501;state=blocked:app=claude-code:kind=permission\x07".as_slice(),
+                true,
             ),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -12925,6 +13066,11 @@ mod tests {
             let (mut active, original, _, pace) = idle_handoff_client();
             active.draw(initial_frame);
             assert!(is_limit_state(ScreenView::read(&active).classification).is_some());
+            if outlasted {
+                active
+                    .limit_menu_since
+                    .set(Instant::now().checked_sub(active.limit_background_grace));
+            }
             let (mut rep, _next, _, _) = idle_handoff_client();
             rep.account.id = AccountId("claude:next".into());
             let router = InputRouter::new(Arc::clone(&active.writer));
@@ -13002,8 +13148,18 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert!(outcome == WalkOutcome::Withdrawn, "{late_output:?}");
-            assert_eq!(rotation.swap_epoch(), SwapEpoch(0));
+            let commits = outlasted && late_output == WORKING_BG;
+            let expected = if commits {
+                WalkOutcome::Committed
+            } else {
+                WalkOutcome::Withdrawn
+            };
+            assert!(outcome == expected, "{late_output:?} outlasted={outlasted}");
+            assert_eq!(
+                rotation.swap_epoch(),
+                SwapEpoch(u64::from(commits)),
+                "{late_output:?}"
+            );
         }
 
         // During replacement admission, a replacement at `CLAUDE_LIMIT_MENU` + `dialog open`

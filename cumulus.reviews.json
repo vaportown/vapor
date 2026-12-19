@@ -410,8 +410,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "feat/presence #681 at 32e5e597: guide.md's vapor presence bullet in Reach the person says wait exits 2 at the timeout and 3 when the host cannot tell; the vapor ask lines and private Mission reply text are unchanged.",
-    "fingerprint": "0d8bf762a2af677055ce7f35bd8d63deb283b1222d23f2633d4bb236e9d8c1bc"
+    "evidence": "With missions.rs 8e100f5c the decoder retains the capability and run checks. In a private fixture, ask --no-wait accepted text and rejected one choice. The checkpoint kept its wake and blocked an early launch. We paused the Mission, restarted the host, and answered while paused. One pass received the reply after resume. Store and approval tests covered expiry, removal, changes to the brief, private delivery, and redaction. The selector on 5acf496f covers the same private override through FixedRule and Off in approvals.rs.",
+    "fingerprint": "db1d04c9ee7ad4a925ff629a1b765718484aeea3fcf3717047aa75bb6bc81a8b"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -536,7 +536,7 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "feat/presence #681: CI run 50406398223 x86_64-unknown-linux-musl archive measured 32,534,912 installed bytes, 29,056 over 31.0 MiB; budgets.json raises that target's executablesMiB to 31.25 with the measurement in its note, and docs/mission-delivery.md's table matches (release_limits.rs passes); other targets and scripts/runtime-sizes.py unchanged.",
+    "evidence": "budgets.json raises x86_64-unknown-linux-musl executablesMiB 31.0 -> 31.25 for #682 (CI run 50409236280 measured 32,510,336 installed bytes, 8,192 over #671). docs/mission-delivery.md table row updated to 31.25; jq over releaseTargets matches the table; scripts/runtime-sizes.py archive logic unchanged; cargo test -p vapor --test release_limits passed (2 tests).",
     "fingerprint": "7b0b960b836c66e1234ace27e79752be57c476b4acbc9a9dd137610c55bab81d"
   },
   "release.shares": {
@@ -590,8 +590,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Merge of main 4df66bdf into the 0.7.75 candidate. Main changed the Codex turn readers and continuity tests, reviewed there on dc95a95c: original progress during admission cancelled the switch, and the provider tests rejected foreign turns, later starts and activity after a refusal. This branch changed swap.rs only where the wrapper copies its own variables onto the client command, and private_file.rs, where the Unix reader is unchanged and Windows uses the non-following reader. Admission, original progress and the final switch are untouched by that copy. On the merged tree on a second Mac, all 489 provider tests and 248 wrapper tests for switching, rotation and health passed. The real PTY rotation tests passed, 189 of 198 in a run on a loaded machine and the other nine three of three alone.",
-    "fingerprint": "8e31ce5318e68e4806dd974c34465eb489c5648516be624c4c41eb0be7789c5e"
+    "evidence": "crates/vapor/src/swap.rs on fix/limit-menu-background-grace (rebased on 97af7ddc): limit_frame_current, limit_activity_allows, and the CheckOriginalBeforeStop still_limited check. After Pace::limit_background_grace (60 s) with the Claude limit menu still on screen, a working report alone no longer withdraws the switch; a redraw away from the menu, a permission, question, auth, or scoped block, or transcript progress still cancels it, so README step 3 (cancel once progress shows on screen or in the transcript) holds. Ran cargo test -p vapor --lib claude_dialog_open_still_blocks_idle_composer_limits_and_non_dialog_blocks and claude_limit_menu_outlasts_background_work_after_the_grace_period, cargo test -p vapor --test e2e_pty_rotation (18 passed), and the PTY part of scripts/long-tests.sh (passed).",
+    "fingerprint": "eea4b066e459b56fbca018d1e88a7d3d62bc78310bc7ad05d317ebf28f812c99"
   },
   "rotation.pane": {
     "assessment": "supported",
@@ -662,8 +662,8 @@
   "telemetry.events": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "feat/presence: crates/vapor/src/telemetry.rs AGENT_COMMANDS adds presence and command_name maps presence; README telemetry paragraph lists presence among the agent commands that omit command_run; passive list unchanged; telemetry tests assert name(presence wait ...) == presence.",
-    "fingerprint": "7a5081987619bfdff8e4eb2b17e1e210797e37a04f5e6d937cd28ce1e25535a5"
+    "evidence": "Vapor 0.7.72 source, crates/vapor/src/telemetry.rs. The passive command match skips setup and completion for agent. The name map returns only agent. Checked the README event list against the command match, completion filter, telemetry fields, and consent notice. The scripted provider replay passed in a private home.",
+    "fingerprint": "362b187167b4ab16092538bf9b0b8ad9d6b197d08eef7151f717eeabe241e314"
   },
   "telemetry.identity": {
     "assessment": "supported",
