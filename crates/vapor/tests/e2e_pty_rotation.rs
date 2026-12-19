@@ -7062,6 +7062,10 @@ perl -e '
                     // As in AfterPaste, start the reader before showing idle. If
                     // the mock starts dd after the no-echo window, its first
                     // read can include both the paste and a late Enter.
+                    // Keep the short echo separate. A PTY read can split the
+                    // final footer inside the model name, so frame that redraw
+                    // as one synchronized update. Replies must reach the mock
+                    // while the update is open, and Enter only after it closes.
                     let reports = u8::from(startup == CodexStartup::Reports);
                     let replies = frame_file(
                         &dir,
@@ -7091,10 +7095,12 @@ perl -e '
                                 exit 9 if IO::Select->new(\*STDIN)->can_read(0.20);
                             }}
                             $line =~ s/(.{{63}})/$1\r\n  /g;
-                            print "\033[2J\033[H  Local  ^x b cycle\r\n────────────────────\r\n› $line\r\n";
+                            print "\033[?2026h\033[2J\033[H  Local  ^x b cycle\r\n────────────────────\r\n› $line\r\n";
                             print "────────────────────\r\n  GPT-6.3-Astra persistent · ~\r\n";
                             print "  ← for agents   ∞ Persistent · ⚠ 3 warnings · f2 to view";
                             $expect->($reports) if {reports};
+                            exit 9 if IO::Select->new(\*STDIN)->can_read(0);
+                            print "\033[?2026l";
                             sysread(STDIN, my $key, 65536) or exit 7;
                             exit 8 unless $key eq "\r";
                         ' '{idle}' '{painted}' '{replies}' || exit $?"#
