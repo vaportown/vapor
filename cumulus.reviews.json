@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Base 951a44259d, staged vapord diff SHA-256 16d380a9c5934c42. Reviewed the automatic worker, digest reservations, lease ownership, and session input. The packaged cases covered pre-consent exclusion, resumed sign-in, duplicate reports, two chapters, interrupted and oversized turns, withdrawal, and late receipts. A local scripted terminal replay wrote two summaries into one titled chapter across a restart. An unused login took priority. A lost working event kept the display idle but the busy wrapper prevented a reservation. Nine capacity tests covered an in-flight prompt between approval polls, delayed and missing prompts, enrollment, identity, a new turn during consent, and a new lease during the final check. Lease and meter lookups use the original profile and payer. Forecasts follow ledger order and the picker tries unused logins first.",
-    "fingerprint": "f28b69bc903d1c8caab86a540566119f62acb8cfe207a48aa15f7dd0a1847278"
+    "evidence": "Base 951a44259d, staged daemon, store, and search diff SHA-256 2f3e5a01d2fd7c1b. Reviewed the worker, digest reservations, lease ownership, terminal input, and both consent stores. Synthetic packaged cases covered pre-consent exclusion, resumed sign-in, duplicate delivery, two chapters, interrupted and oversized turns, withdrawal, and late receipts. Six terminal replays delivered twelve summaries including a restart and a lost working event. A spare login took priority. With Mission effects off, forgetting a conversation, changing the login, or changing the plan during the final check each prevented the call and fuel reservation. Eleven capacity tests covered delayed, silent, and changing holders. Separate SQLite connections verified that a forget or suppression cannot cross a reservation. The query plan and neighboring keys verified the exact session range.",
+    "fingerprint": "70c0c63e5732c63ff2e540e300760f34ddbdf7bfe21ce39325943d347d778ffa"
   },
   "history.import": {
     "assessment": "supported",

@@ -317,12 +317,13 @@ async fn a_turn_starting_during_consent_cannot_reserve_fuel() {
         .helper_capacity_binding(&account.id, Some(helper.token), true)
         .await
         .unwrap();
+    let mut request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
     let (checking, started) = tokio::sync::oneshot::channel();
     let (complete, done) = tokio::sync::oneshot::channel();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let reserve = {
         let calls = calls.clone();
-        move |_| {
+        move |(), _| {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
@@ -334,11 +335,13 @@ async fn a_turn_starting_during_consent_cannot_reserve_fuel() {
         async {
             checking.send(()).unwrap();
             done.await.unwrap();
-            true
+            Ok(())
         },
         reserve,
     );
     let transition = async {
+        request.changed().await.unwrap();
+        test_prompt(&state, &lease, 2, true).await;
         started.await.unwrap();
         report(&state, &lease, SessionActivity::Working);
         complete.send(()).unwrap();
@@ -370,8 +373,8 @@ async fn a_new_lease_during_the_final_prompt_check_defers_the_reservation() {
             &account.id,
             helper.token,
             expected.clone(),
-            std::future::ready(true),
-            |_| Ok("reserved"),
+            std::future::ready(Ok(())),
+            |(), _| Ok("reserved"),
         )
     };
     // No poll arrives. Virtual time advances to the confirmation deadline.
@@ -432,4 +435,91 @@ async fn a_prompt_in_flight_between_approval_polls_can_complete_the_forecast() {
         test_prompt(&state, &lease, 2, true),
     );
     assert!(capacity.is_some(), "missed the in-flight empty prompt");
+}
+
+// spec[verify summary.turn.automatic] spec[verify helper.headroom]
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_during_prompt_confirmation_prevents_the_call() {
+    check_prompt_change(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_login_change_during_prompt_confirmation_prevents_the_call() {
+    check_prompt_change(false).await;
+}
+
+async fn check_prompt_change(forget: bool) {
+    use vapor_search::{SearchIndex, history::DigestSource};
+    use vapor_store::mission_effects::digest::Reserved;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (state, account, lease) = fixture(dir.path(), false).await;
+    crate::session_approval::register_test_wrapper(&state, &lease.session_id);
+    test_prompt(&state, &lease, 1, true).await;
+    let helper = acquire(&state, "summary").await;
+    let meter = state
+        .helper_capacity_binding(&account.id, Some(helper.token), true)
+        .await
+        .unwrap();
+    let identity = meter.identity.clone();
+    let signed_in = std::cell::RefCell::new(identity.clone());
+    let history = SearchIndex::open_in_memory().unwrap();
+    let source = DigestSource {
+        session_id: "claude:0123456789abcdef01234567".into(),
+        exchange_id: "e_0123456789abcdef01234567".into(),
+        source_revision: "a".repeat(64),
+        turn: 1,
+        previous_exchange_id: None,
+        member_exchange_ids: vec![],
+        local_status: None,
+        started_at_secs: 1,
+        project: None,
+    };
+    let host = &state.host_id().0;
+    let session = &source.session_id;
+    let permitted = || {
+        *signed_in.borrow() == identity
+            && !history
+                .history_session_has_exclusions(host, session)
+                .unwrap()
+    };
+    assert!(permitted());
+    let mut request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
+    let reservations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = reservations.clone();
+    let reservation = state.reserve_automatic_summary(
+        &account.id,
+        helper.token,
+        meter,
+        async { permitted().then_some(()).ok_or("withdrawn") },
+        move |(), _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Reserved::Granted)
+        },
+    );
+    let called = std::cell::Cell::new(false);
+    let call = state.chapter_reads().call_digest(
+        &source,
+        0,
+        ("request", "reply"),
+        reservation,
+        || async {
+            called.set(true);
+            Ok(())
+        },
+    );
+    let change = async {
+        request.changed().await.unwrap();
+        if forget {
+            history.history_forget(host, session).unwrap();
+        } else {
+            // The native sign-in changes while the profile and the cached meter stay put.
+            signed_in.borrow_mut().key = "other-payer".into();
+        }
+        test_prompt(&state, &lease, 2, true).await;
+    };
+    let (outcome, ()) = tokio::join!(call, change);
+    assert_eq!(reservations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!called.get());
+    assert_eq!(outcome, Err("withdrawn"));
 }

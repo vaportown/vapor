@@ -1309,19 +1309,6 @@ impl Job<'_> {
         previous: u64,
         Headroom { meter, quote }: Headroom,
     ) -> Result<Reserved, &'static str> {
-        // spec[impl helper.headroom]
-        // A sign-in can change while Trail forecasts. Check the native seat
-        // and its plan again before reserving fuel or exposing the turn.
-        if matches!(self.authority, Authority::Automatic(_)) {
-            let profile = Path::new(account.config_dir.as_deref().ok_or("capacity")?);
-            let bin = route.program.to_str().ok_or("capacity")?;
-            let signed_in = crate::trail::claude_status(bin, profile)
-                .await
-                .and_then(|status| crate::trail::claude_identity(&status, profile));
-            if signed_in.as_ref() != Some(&meter.identity) {
-                return Err("capacity");
-            }
-        }
         let db = self.db.clone();
         let m = route.model.clone();
         match self.authority.clone() {
@@ -1342,26 +1329,43 @@ impl Job<'_> {
             Authority::Automatic(approval) => {
                 let grant = self.grant.clone();
                 let effort = route.effort.clone();
+                let identity = meter.identity.clone();
+                // spec[impl helper.headroom] spec[impl summary.turn.automatic]
+                // Probe the native seat after the terminal has answered. Open
+                // the index here so that no file setup runs under the pool locks.
+                let confirm = async {
+                    if !automatic::bound(self.state, &approval).await {
+                        return Err("withdrawn");
+                    }
+                    let history = history_op(&self.history, Ok).await?;
+                    let profile = Path::new(account.config_dir.as_deref().ok_or("capacity")?);
+                    let bin = route.program.to_str().ok_or("capacity")?;
+                    let signed_in = crate::trail::claude_status(bin, profile)
+                        .await
+                        .and_then(|status| crate::trail::claude_identity(&status, profile));
+                    if signed_in.as_ref() != Some(&identity) {
+                        return Err("capacity");
+                    }
+                    Ok(history)
+                };
                 self.state
-                    .reserve_automatic_summary(
-                        &account.id,
-                        token,
-                        meter,
-                        automatic::current(self.state, &approval),
-                        {
-                            let approval = approval.clone();
-                            move |at| {
-                                db.reserve_summary(
-                                    &approval,
-                                    &grant,
-                                    (generation, previous),
-                                    (&m, &effort),
-                                    quote,
-                                    at,
-                                )
-                            }
-                        },
-                    )
+                    .reserve_automatic_summary(&account.id, token, meter, confirm, {
+                        let approval = approval.clone();
+                        move |history, at| {
+                            db.reserve_summary(
+                                (&approval, &grant),
+                                (generation, previous),
+                                (&m, &effort),
+                                quote,
+                                at,
+                                |host, session| {
+                                    history
+                                        .hold_summary_source(host, session)
+                                        .map_err(|e| e.to_string())
+                                },
+                            )
+                        }
+                    })
                     .await
             }
         }

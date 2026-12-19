@@ -449,6 +449,8 @@
       "sources": [
         {"path": "crates/vapord/src/automatic_summaries.rs"},
         {"path": "crates/vapor-store/src/mission_effects/automatic.rs"},
+        {"path": "crates/vapor-search/src/history/digests.rs", "range": {"start": "pub chapter_so_far: String,", "end": "pub fn digest_tip(&self, host: &str, session: &str) -> Result<Option<u64>, SearchError> {"}},
+        {"path": "crates/vapor-store/src/sqlite_ffi.rs", "range": {"start": "fn query_with(", "end": "tx.commit().map_err(text)?;"}},
         {"path": "crates/vapor-store/src/schema_groups.rs", "line": "summaries => \"automatic_summaries.sql\","},
         {"path": "crates/vapor-store/src/schema_groups.rs", "line": "calls => \"digest_calls.sql\","},
         {"path": "crates/vapord/src/mission_digest.rs"},

@@ -5606,21 +5606,20 @@ impl DaemonState {
         use_capacity(capacity)
     }
 
-    pub(crate) async fn reserve_automatic_summary<T: Send + 'static>(
+    pub(crate) async fn reserve_automatic_summary<T: Send + 'static, C: Send + 'static>(
         &self,
         id: &AccountId,
         token: LeaseToken,
         meter: crate::trail::Capacity,
-        current: impl std::future::Future<Output = bool>,
-        reserve: impl FnOnce(u64) -> Result<T, String> + Send + 'static,
+        confirm: impl std::future::Future<Output = Result<C, &'static str>>,
+        reserve: impl FnOnce(C, u64) -> Result<T, String> + Send + 'static,
     ) -> Result<T, &'static str> {
-        if !current.await {
-            return Err("withdrawn");
-        }
         self.approval_controls()
             .refresh_prompts(&meter.idle)
             .await
             .ok_or("capacity")?;
+        // The login or history may change during the prompt wait.
+        let confirmed = confirm.await?;
         let state = self.clone();
         let id = id.clone();
         // spec[impl summary.turn.automatic] spec[impl helper.headroom]
@@ -5642,7 +5641,7 @@ impl DaemonState {
                     }
                     state
                         .approval_controls()
-                        .while_idle(&latest.idle, || reserve(Self::now_secs()))
+                        .while_idle(&latest.idle, || reserve(confirmed, Self::now_secs()))
                 },
             )
         })
