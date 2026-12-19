@@ -803,3 +803,40 @@ jobs:
           if failed:
               raise SystemExit(f"Unexpected selection or result: {', '.join(failed)}")
           PY
+      # Check the files independently of the jobs that wrote them. The first
+      # parent is the base of the tested merge, including any intervening work.
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: needs.fast.result == 'success' || needs.formal-tla.result == 'success'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.fast.result == 'success'
+        with:
+          name: observations-fast
+          path: ${{ runner.temp }}/observations-fast
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.formal-tla.result == 'success'
+        with:
+          name: observations-formal-tla
+          path: ${{ runner.temp }}/observations-formal-tla
+          digest-mismatch: error
+      - name: Verify the selected observation reports
+        if: needs.fast.result == 'success' || needs.formal-tla.result == 'success'
+        env:
+          FAST_RESULT: ${{ needs.fast.result }}
+          TLA_RESULT: ${{ needs.formal-tla.result }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=$(git rev-parse --verify HEAD^1)
+          reader="$RUNNER_TEMP/base-observe.py"
+          git show "$base:specs/observe.py" > "$reader"
+          python3 -IB "$reader" plan --base "$base" --preserve
+          if [ "$FAST_RESULT" = success ]; then
+            python3 -IB "$reader" check --job fast --host x86_64-unknown-linux-gnu < "$RUNNER_TEMP/observations-fast/fast.json"
+          fi
+          if [ "$TLA_RESULT" = success ]; then
+            python3 -IB "$reader" check --job formal-tla --host x86_64-unknown-linux-gnu < "$RUNNER_TEMP/observations-formal-tla/rotation.json"
+          fi
