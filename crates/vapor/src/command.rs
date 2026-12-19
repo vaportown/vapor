@@ -2676,7 +2676,10 @@ async fn run_session_command(
     // still restores them.
     let handover = match crate::swap::handover::inherited() {
         Some(Ok(handed)) => Some(handed),
-        Some(Err(err)) => return Err(err),
+        Some(Err(err)) => {
+            crate::host_tty::reset_lost_handover();
+            return Err(err);
+        }
         None => None,
     };
     let _terminal = handover

@@ -274,6 +274,10 @@ pub(crate) fn exec(program: &Path, handover: &Handover) -> String {
     let err = vapor_os::update::exec(&mut command);
     drop(vapor_os::pty_handover::read_payload(pipe, MAX_MESSAGE));
     let _ = vapor_os::pty_handover::close_on_exec(handover.master_fd);
+    // This release keeps running: mark its folder in use again until the process ends.
+    if let Some(marker) = crate::update_cli::hold_release() {
+        let _ = marker.keep();
+    }
     format!("could not start {}: {err}", program.display())
 }
 

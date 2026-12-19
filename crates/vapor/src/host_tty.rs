@@ -249,6 +249,24 @@ mod imp {
         true
     }
 
+    /// Gives the terminal on stdin and stdout ordinary line editing and echo, and turns
+    /// off every mode a client may have set, when what to restore is unknown.
+    pub fn reset_unknown() {
+        if let Ok(mut attrs) = get_attrs(STDIN_FD) {
+            attrs.c_lflag |= libc::ICANON | libc::ECHO | libc::ECHOE | libc::ISIG | libc::IEXTEN;
+            attrs.c_iflag |= libc::ICRNL;
+            attrs.c_oflag |= libc::OPOST | libc::ONLCR;
+            let _ = set_attrs(STDIN_FD, &attrs);
+        }
+        if is_tty(STDOUT_FD) {
+            let mut modes = TermModes::default();
+            modes.feed(b"\x1b[?1049h\x1b[?1015h\x1b[?2031h");
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(&modes.reset_bytes());
+            let _ = out.flush();
+        }
+    }
+
     /// The modes the terminal holds from this session's output, as bytes that set them.
     pub fn host_modes() -> Option<Vec<u8>> {
         let modes = MODES.lock().unwrap_or_else(|e| e.into_inner());
@@ -280,6 +298,7 @@ mod imp {
     pub fn saved_attrs() -> Option<Vec<u8>> {
         None
     }
+    pub fn reset_unknown() {}
     pub fn adopt_saved(_: &[u8]) -> bool {
         false
     }
@@ -401,6 +420,12 @@ pub(crate) fn adopt_host(carry: &HostCarry) {
 pub(crate) struct HandedTerminal {
     _raw: Option<RawModeGuard>,
     _output: Option<imp::Output>,
+}
+
+/// Gives the person a usable terminal after a handed session whose terminal state could
+/// not be read: line editing and echo on, and every client mode off.
+pub(crate) fn reset_lost_handover() {
+    imp::reset_unknown();
 }
 
 /// Takes over the terminal a session was handed with. See [`HandedTerminal`].
