@@ -18,6 +18,8 @@ mod rex_recovery;
 mod rotation_probe;
 #[cfg(test)]
 mod slot_owner;
+#[cfg(test)]
+mod summary_capacity_tests;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -469,8 +471,8 @@ struct RuntimeNotes {
     /// Host-exclusive login slot switch state (e.g., Antigravity).
     slot_switches: crate::slot_switch::SlotSwitchNotes,
     local_leases: LocalLeases,
-    trail_leases: RwLock<BTreeMap<LeaseToken, (String, String)>>,
-    trail_bindings: RwLock<BTreeMap<AccountId, crate::trail::Binding>>,
+    trail_leases: RwLock<HashMap<LeaseToken, (String, String)>>,
+    trail_bindings: RwLock<HashMap<AccountId, crate::trail::Binding>>,
     sync_wake: tokio::sync::Notify,
     sync_activity: StdMutex<crate::sync::Activity>,
     mission_wake: tokio::sync::Notify,
@@ -1376,6 +1378,19 @@ impl DaemonState {
             #[cfg(test)]
             self.event_log().note_wait("tasks");
             self.inner.tasks.write().ok().and_then(|mut store| {
+                // spec[impl summary.turn.automatic]
+                // Invalidate the old prompt even when the list displays
+                // NeedsYou without a reason as an unchanged idle task.
+                if let PoolEvent::SessionStatus {
+                    session_id,
+                    activity,
+                    attention,
+                    ..
+                } = &event
+                    && (*activity != vapor_proto::SessionActivity::Idle || attention.is_some())
+                {
+                    self.approval_controls().interrupt_prompt(&session_id.0);
+                }
                 let task = store.apply_pool_event(&event, Self::now_secs())?;
                 if matches!(event, PoolEvent::HandoffCommitted(_)) {
                     self.inner.runtime.browser.switching(&task);
@@ -5222,7 +5237,7 @@ impl DaemonState {
             .0
         };
         let mut native_codex = Vec::new();
-        let mut bindings = BTreeMap::new();
+        let mut bindings = HashMap::new();
         let mut changed = BTreeSet::new();
         let mut local_logins = BTreeMap::new();
         let mut needs_seat_comparison = false;
@@ -5422,9 +5437,14 @@ impl DaemonState {
             drop(current);
             return Ok(self.snapshot().await);
         }
-        let pending: Vec<_> = bindings
+        // The ledger orders the accounts. Follow it, independent of the
+        // order in which the probes completed or the meter index was built.
+        let pending: Vec<_> = accounts
             .iter()
-            .map(|(id, b)| (id.clone(), b.key.clone(), b.at))
+            .filter_map(|account| {
+                let b = bindings.get(&account.id)?;
+                Some((account.id.clone(), b.key.clone(), b.at))
+            })
             .collect();
         *self.inner.runtime.trail_bindings.write().await = bindings;
         if let Some(path) = trail
@@ -5470,7 +5490,7 @@ impl DaemonState {
         id: &AccountId,
         own: Option<LeaseToken>,
     ) -> Option<(String, u64)> {
-        self.helper_capacity_binding(id, own)
+        self.helper_capacity_binding(id, own, false)
             .await
             .map(|capacity| (capacity.identity.key, capacity.at))
     }
@@ -5479,10 +5499,32 @@ impl DaemonState {
         &self,
         id: &AccountId,
         own: Option<LeaseToken>,
+        automatic: bool,
     ) -> Option<crate::trail::Capacity> {
-        let ledger = self.inner.ledger.read().await;
+        let check = async |pending: Option<&mut crate::session_approval::input::PendingPrompts>| {
+            let ledger = self.inner.ledger.read().await;
+            let bindings = self.inner.runtime.trail_bindings.read().await;
+            self.with_helper_capacity(&ledger, &bindings, (id, own), automatic, pending, Some)
+        };
+        let mut pending = crate::session_approval::input::PendingPrompts::default();
+        let capacity = check((automatic && own.is_none()).then_some(&mut pending)).await;
+        if capacity.is_some() {
+            return capacity;
+        }
+        pending.ready().await?;
+        check(None).await
+    }
+
+    fn with_helper_capacity<T>(
+        &self,
+        ledger: &PoolLedger,
+        bindings: &HashMap<AccountId, crate::trail::Binding>,
+        (id, own): (&AccountId, Option<LeaseToken>),
+        automatic: bool,
+        mut pending: Option<&mut crate::session_approval::input::PendingPrompts>,
+        use_capacity: impl FnOnce(crate::trail::Capacity) -> Option<T>,
+    ) -> Option<T> {
         let account = ledger.get_account(id)?;
-        let bindings = self.inner.runtime.trail_bindings.read().await;
         let now = Self::now_secs();
         if let Some(token) = own {
             let lease = ledger.get_lease(token)?;
@@ -5500,17 +5542,113 @@ impl DaemonState {
                 .current(account, now)
         };
         let bound = current(account)?;
+        let mut shared = Vec::new();
         for lease in ledger.leases().filter(|lease| {
             lease.expires_at_secs > now
                 && Some(lease.token) != own
                 && lease.provider == account.provider
         }) {
-            let other = ledger.get_account(&lease.account_id)?;
-            if lease.account_id == *id || current(other)?.key == bound.key {
+            if lease.account_id == *id {
+                if !automatic || account.provider != ProviderKind::Claude {
+                    return None;
+                }
+                shared.push(lease);
+            } else if current(ledger.get_account(&lease.account_id)?)?.key == bound.key {
                 return None;
             }
         }
-        Some(bound.capacity())
+        let mut capacity = bound.capacity();
+        // spec[impl summary.turn.automatic] spec[impl helper.headroom]
+        // A wrapper keeps its lease between turns. Only automatic summaries
+        // can share that login, and only while every holder is verifiably idle.
+        // Include the holders in the evidence rechecked after each forecast.
+        let holders_needed = shared.len();
+        let tasks;
+        if !shared.is_empty() {
+            tasks = self.inner.tasks.read().ok()?;
+            for lease in shared {
+                if !self.local_leases().same_summary_owner(lease, bound)
+                    || ledger.leases().any(|other| {
+                        other.expires_at_secs > now
+                            && other.token != lease.token
+                            && other.session_id == lease.session_id
+                    })
+                {
+                    return None;
+                }
+                let mut holders = tasks.records().filter(|t| {
+                    t.session_id.as_ref() == Some(&lease.session_id)
+                        && !matches!(t.state, TaskState::Exited | TaskState::Failed)
+                });
+                let task = holders.next()?;
+                if holders.next().is_some()
+                    || task.provider != lease.provider
+                    || task.account_id.as_ref() != Some(id)
+                    || task.updated_at_secs < lease.acquired_at_secs
+                {
+                    return None;
+                }
+                if let Some(prompt) = self.approval_controls().idle_prompt(
+                    self,
+                    task,
+                    lease.token,
+                    pending.as_deref_mut(),
+                ) {
+                    capacity.idle.push(prompt);
+                } else if pending.is_none() {
+                    return None;
+                }
+            }
+        }
+        if capacity.idle.len() != holders_needed {
+            return None;
+        }
+        use_capacity(capacity)
+    }
+
+    pub(crate) async fn reserve_automatic_summary<T: Send + 'static, C: Send + 'static>(
+        &self,
+        id: &AccountId,
+        token: LeaseToken,
+        meter: crate::trail::Capacity,
+        confirm: impl std::future::Future<Output = Result<C, &'static str>>,
+        reserve: impl FnOnce(C, u64) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, &'static str> {
+        self.approval_controls()
+            .refresh_prompts(&meter.idle)
+            .await
+            .ok_or("capacity")?;
+        // The login or history may change during the prompt wait.
+        let confirmed = confirm.await?;
+        let state = self.clone();
+        let id = id.clone();
+        // spec[impl summary.turn.automatic] spec[impl helper.headroom]
+        // No await or queue between the final holder check and reservation.
+        // A competing writer defers this attempt. Never hold these locks
+        // during Trail, native status, an input poll, or the model call.
+        crate::blocking::run(move || {
+            let ledger = state.inner.ledger.try_read().ok()?;
+            let bindings = state.inner.runtime.trail_bindings.try_read().ok()?;
+            state.with_helper_capacity(
+                &ledger,
+                &bindings,
+                (&id, Some(token)),
+                true,
+                None,
+                |latest| {
+                    if latest != meter {
+                        return None;
+                    }
+                    state
+                        .approval_controls()
+                        .while_idle(&latest.idle, || reserve(confirmed, Self::now_secs()))
+                },
+            )
+        })
+        .await
+        .map_err(|_| "budget")?
+        .ok_or("capacity")?
+        .map_err(|_| "budget")
     }
 
     pub(crate) async fn trail_lease_binding(
@@ -6109,6 +6247,7 @@ impl DaemonState {
                 && binding.current(account, now).is_some()
                 && let Some(key) = &binding.profile_key
             {
+                self.local_leases().bind_summary_owner(lease, binding);
                 self.inner
                     .runtime
                     .trail_leases

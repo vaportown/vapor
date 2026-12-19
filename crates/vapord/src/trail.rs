@@ -193,6 +193,7 @@ pub(crate) struct Capacity {
     pub at: u64,
     pub revision: u64,
     pub windows: Option<SummaryWindows>,
+    pub idle: Vec<crate::session_approval::input::IdlePrompt>,
 }
 
 #[derive(Clone)]
@@ -220,6 +221,7 @@ impl Binding {
             at: self.at,
             revision: self.revision,
             windows: self.summary_windows,
+            idle: Vec::new(),
         }
     }
 
@@ -283,7 +285,7 @@ pub(crate) fn local_ready(account: &AccountRecord, host: &vapor_proto::HostId, n
 
 pub(crate) async fn advise(
     accounts: &[AccountRecord],
-    bindings: &std::collections::BTreeMap<vapor_proto::AccountId, Binding>,
+    bindings: &std::collections::HashMap<vapor_proto::AccountId, Binding>,
     host: &vapor_proto::HostId,
     kind: ProviderKind,
     now: u64,

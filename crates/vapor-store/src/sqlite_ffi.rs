@@ -657,10 +657,27 @@ impl SqliteConn {
         let mut stmt = self.0.prepare(sql).map_err(text)?;
         rows_of(&mut stmt, params)
     }
+    fn immediate(&self) -> Result<rusqlite::Transaction<'_>, String> {
+        rusqlite::Transaction::new_unchecked(&self.0, rusqlite::TransactionBehavior::Immediate)
+            .map_err(text)
+    }
+
+    /// Reserve the writer without waiting behind another database's writer.
+    /// Restore the connection's timeout on success and on contention.
+    pub fn try_immediate(&self) -> Result<rusqlite::Transaction<'_>, String> {
+        let ms = self
+            .query_cached("PRAGMA busy_timeout", &[])?
+            .first()
+            .ok_or("Unable to read the SQLite busy timeout")?
+            .get_u64(0);
+        self.set_busy_timeout(std::time::Duration::ZERO)?;
+        let tx = self.immediate();
+        self.set_busy_timeout(std::time::Duration::from_millis(ms))?;
+        tx
+    }
+
     pub fn with_tx<T>(&self, apply: impl FnOnce(&Self) -> Result<T, String>) -> Result<T, String> {
-        let tx =
-            rusqlite::Transaction::new_unchecked(&self.0, rusqlite::TransactionBehavior::Immediate)
-                .map_err(text)?;
+        let tx = self.immediate()?;
         let result = apply(self)?;
         tx.commit().map_err(text)?;
         Ok(result)

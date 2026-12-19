@@ -4,6 +4,7 @@
 //! Compare both model routes with the login that actually receives the lease.
 
 use super::*;
+use serde_json::{Value, json};
 use vapor_proto::{EXCLUSIVE_SLOT_FACET, ModelTier, SessionId, missions::WorkClass};
 use vapor_providers::mission_routing::{load_preferences, resolve_for_admission};
 const OWNER: &str = "antigravity:work";
@@ -29,15 +30,13 @@ fn login(id: &str, home: &Path) -> AccountRecord {
         supports_images: true,
     };
     if id == OWNER {
-        a.facets.insert(
-            EXCLUSIVE_SLOT_FACET.into(),
-            serde_json::json!({"state":"active"}),
-        );
+        a.facets
+            .insert(EXCLUSIVE_SLOT_FACET.into(), json!({"state":"active"}));
     }
     a
 }
 
-async fn sample(s: &DaemonState, home: &Path, label: &str, ready: bool, exclude: bool) {
+async fn sample(s: &DaemonState, home: &Path, exclude: bool) -> Value {
     let eligible = s.ready_catalog_accounts().await;
     let prefs = load_preferences(home).unwrap();
     let routes = resolve_for_admission(home, home, WorkClass::Taste, &eligible, &prefs).unwrap();
@@ -64,27 +63,21 @@ async fn sample(s: &DaemonState, home: &Path, label: &str, ready: bool, exclude:
         ttl_secs: 60,
     };
     let obtained = s.acquire_lease(req).await.unwrap();
-    let actual = obtained.as_ref().map(|l| l.account_id.0.as_str());
-    let expected = if ready {
-        vec![OWNER.to_string()]
-    } else {
-        vec![]
-    };
-    assert_eq!(ids(&preview.routes), expected, "preview at {label}");
-    assert_eq!(ids(&routes), expected, "admission at {label}");
-    assert_eq!(
-        actual,
-        (ready && !exclude).then_some(OWNER),
-        "lease at {label}"
-    );
+    let observed = json!({
+        "preview": ids(&preview.routes),
+        "admission": ids(&routes),
+        "lease": obtained.as_ref().map(|lease| &lease.account_id.0),
+    });
     if let Some(lease) = obtained {
         assert!(s.release_lease(lease.token).await.unwrap());
     }
     s.ledger().read().await.verify_invariants().unwrap();
+    observed
 }
 
 // spec[verify harness.slot.exclusive-switching]
-// spec[ref routing.router.single]
+// spec[verify routing.router.single]
+// spec[ref harness.slot.partial-group-limit]
 #[tokio::test]
 #[ignore = "after the timed run: catalog, meter, and test binary run as children (scripts/long-tests.sh)"]
 async fn preview_admission_and_lease_agree_across_a_restart() {
@@ -126,6 +119,12 @@ printf 'gemini-9-neon-high\tNeon\n'
             "{stdout} {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        // Forward only this child's observation to the named libtest output block.
+        let mut reports = stdout
+            .lines()
+            .filter(|line| line.starts_with("observation "));
+        println!("{}", reports.next().expect("missing login observation"));
+        assert!(reports.next().is_none(), "duplicate login observation");
         return;
     }
     let root = tempfile::tempdir().unwrap();
@@ -133,16 +132,35 @@ printf 'gemini-9-neon-high\tNeon\n'
     std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
     let now = DaemonState::now_secs();
     let agy = home.join("agy");
+    let case: Value = serde_json::from_str(include_str!(
+        "../../../../specs/observations/routing.router.single.json"
+    ))
+    .unwrap();
+    let mut observed = json!({});
     for reverse in [false, true] {
-        for fail in ["third", "both", "malformed", "signed"] {
-            let gemini = if fail == "both" { 0.0 } else { 0.65 };
-            let buckets = serde_json::json!({"buckets":[
+        let order = if reverse {
+            "legacy first"
+        } else {
+            "owner first"
+        };
+        for fail in [
+            "third-party full",
+            "both full",
+            "malformed meter",
+            "signed out",
+        ] {
+            let gemini = if fail == "both full" { 0.0 } else { 0.65 };
+            let buckets = json!({"buckets":[
                 {"id":"gemini-5h","remaining_fraction":gemini,"reset_time":now+3600},
                 {"id":"gemini-weekly","remaining_fraction":0.8,"reset_time":now+4600},
                 {"id":"3p-weekly","remaining_fraction":0.0,"reset_time":now+86400}
             ]})
             .to_string();
-            let raw = if fail == "malformed" { "{" } else { &buckets };
+            let raw = if fail == "malformed meter" {
+                "{"
+            } else {
+                &buckets
+            };
             let src = format!(
                 r#"#!/bin/sh
 [ "$1" = usage ] || exit 2
@@ -162,7 +180,7 @@ printf '%s\n' '{raw}'
             ));
             let owner = AccountId(OWNER.into());
             let host = s.host_id().clone();
-            let tag = |s: &str| format!("{fail}/{reverse}/{s}");
+            let mut answers = json!({});
             for id in if reverse {
                 [ALIAS, OWNER]
             } else {
@@ -170,14 +188,14 @@ printf '%s\n' '{raw}'
             } {
                 s.upsert_account(login(id, home)).await.unwrap();
             }
-            sample(&s, home, &tag("ready"), true, false).await;
-            sample(&s, home, &tag("skipped"), true, true).await;
-            if fail == "third" {
+            answers["ready"] = sample(&s, home, false).await;
+            answers["skipped"] = sample(&s, home, true).await;
+            if fail == "third-party full" {
                 let mut misplaced = login(OWNER, home);
                 misplaced.host_id = Some(host.clone());
                 misplaced.pinned_host = Some(HostId("another-installation".into()));
                 s.upsert_account(misplaced).await.unwrap();
-                sample(&s, home, &tag("different pin"), false, false).await;
+                answers["different pin"] = sample(&s, home, false).await;
                 s.probe_local_usage_with_home_and_bins(
                     home,
                     agy.to_str().unwrap(),
@@ -206,7 +224,7 @@ printf '%s\n' '{raw}'
                 .await
                 .unwrap()
                 .unwrap();
-            sample(&s, home, &tag("held"), false, false).await;
+            answers["held"] = sample(&s, home, false).await;
             s.probe_local_usage_with_home_and_bins(
                 home,
                 agy.to_str().unwrap(),
@@ -215,22 +233,28 @@ printf '%s\n' '{raw}'
             )
             .await
             .unwrap();
-            if fail == "signed" {
+            if fail == "signed out" {
                 s.ledger()
                     .write()
                     .await
                     .observe_account_readiness(&owner, AccountReadiness::SignedOut)
                     .unwrap();
             }
-            sample(&s, home, &tag("meter"), false, false).await;
+            answers["meter"] = sample(&s, home, false).await;
             s.persist().await.unwrap();
             drop(s);
             let s = mount(
                 DaemonState::load_for_host(Default::default(), Some(path), None, host).unwrap(),
             );
-            sample(&s, home, &tag("restart"), false, false).await;
+            answers["restart"] = sample(&s, home, false).await;
             s.unhold_account(&owner).await.unwrap().unwrap();
-            sample(&s, home, &tag("released"), fail == "third", false).await;
+            answers["released"] = sample(&s, home, false).await;
+            let label = format!("{fail}, {order}");
+            assert_eq!(answers, case["expect"][&label], "{label}");
+            observed[label] = answers;
         }
     }
+    assert_eq!(observed, case["expect"]);
+    // With one test thread, libtest may prefix the child's first line with the test name.
+    println!("\nobservation {observed}");
 }

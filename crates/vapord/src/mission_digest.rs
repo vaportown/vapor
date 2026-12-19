@@ -378,10 +378,18 @@ pub(crate) async fn qualified_helper(
     .ok()
     .and_then(Result::ok)
     .ok_or(waiting)?;
+    // Partition once, retaining catalog order within each group. Try
+    // unused logins before waiting for proof from an open terminal.
+    let (free, shared): (Vec<_>, Vec<_>) = routes.into_iter().partition(|route| {
+        automatic.is_none()
+            || accounts
+                .iter()
+                .any(|a| a.id == route.account_id && a.active_sessions == 0)
+    });
     let default = Choice::default();
     let choice = automatic.unwrap_or(&default);
     let mut eligible = false;
-    for mut route in routes {
+    for mut route in free.into_iter().chain(shared) {
         // spec[impl helper.no-step-up]
         if family == ModelFamily::Sonnet {
             if !choice.accepts(&route.model) || !route.summary_efforts().any(|e| e == choice.effort)
@@ -472,7 +480,9 @@ async fn headroom(
     automatic: bool,
     token: Option<vapor_proto::LeaseToken>,
 ) -> Option<Headroom> {
-    let meter = state.helper_capacity_binding(&account.id, token).await?;
+    let meter = state
+        .helper_capacity_binding(&account.id, token, automatic)
+        .await?;
     let observed = meter.at;
     let summary = if automatic {
         if !route.matches_meter(&meter.identity.key, meter.identity.plan.as_deref()) {
@@ -507,7 +517,7 @@ async fn headroom(
     .await?;
     let fits = helper_fits(&fit, quote, DaemonState::now_secs(), summary)
         && state
-            .helper_capacity_binding(&account.id, token)
+            .helper_capacity_binding(&account.id, token, automatic)
             .await
             .as_ref()
             == Some(&meter);
@@ -1299,51 +1309,66 @@ impl Job<'_> {
         previous: u64,
         Headroom { meter, quote }: Headroom,
     ) -> Result<Reserved, &'static str> {
-        // spec[impl helper.headroom]
-        // A sign-in can change while Trail forecasts. Check the native seat
-        // and its plan again before reserving fuel or exposing the turn.
-        if matches!(self.authority, Authority::Automatic(_)) {
-            let profile = Path::new(account.config_dir.as_deref().ok_or("capacity")?);
-            let bin = route.program.to_str().ok_or("capacity")?;
-            let signed_in = crate::trail::claude_status(bin, profile)
-                .await
-                .and_then(|status| crate::trail::claude_identity(&status, profile));
-            if signed_in.as_ref() != Some(&meter.identity)
-                || self
-                    .state
-                    .helper_capacity_binding(&account.id, Some(token))
-                    .await
-                    .as_ref()
-                    != Some(&meter)
-            {
-                return Err("capacity");
-            }
-        }
         let db = self.db.clone();
-        let authority = self.authority.clone();
-        let grant = self.grant.clone();
         let m = route.model.clone();
-        let effort = route.effort.clone();
-        if let Authority::Automatic(a) = &authority
-            && !automatic::current(self.state, a).await
-        {
-            return Err("withdrawn");
-        }
-        crate::blocking::run(move || {
-            let at = DaemonState::now_secs();
-            match authority {
-                Authority::Manual(effect) => {
-                    db.reserve_digest(&effect, generation, previous, &m, quote, at)
-                }
-                Authority::Automatic(a) => {
-                    db.reserve_summary(&a, &grant, (generation, previous), (&m, &effort), quote, at)
-                }
+        match self.authority.clone() {
+            Authority::Manual(effect) => crate::blocking::run(move || {
+                db.reserve_digest(
+                    &effect,
+                    generation,
+                    previous,
+                    &m,
+                    quote,
+                    DaemonState::now_secs(),
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or("budget"),
+            Authority::Automatic(approval) => {
+                let grant = self.grant.clone();
+                let effort = route.effort.clone();
+                let identity = meter.identity.clone();
+                // spec[impl helper.headroom] spec[impl summary.turn.automatic]
+                // Probe the native seat after the terminal has answered. Open
+                // the index here so that no file setup runs under the pool locks.
+                let confirm = async {
+                    if !automatic::bound(self.state, &approval).await {
+                        return Err("withdrawn");
+                    }
+                    let history = history_op(&self.history, Ok).await?;
+                    let profile = Path::new(account.config_dir.as_deref().ok_or("capacity")?);
+                    let bin = route.program.to_str().ok_or("capacity")?;
+                    let signed_in = crate::trail::claude_status(bin, profile)
+                        .await
+                        .and_then(|status| crate::trail::claude_identity(&status, profile));
+                    if signed_in.as_ref() != Some(&identity) {
+                        return Err("capacity");
+                    }
+                    Ok(history)
+                };
+                self.state
+                    .reserve_automatic_summary(&account.id, token, meter, confirm, {
+                        let approval = approval.clone();
+                        move |history, at| {
+                            db.reserve_summary(
+                                (&approval, &grant),
+                                (generation, previous),
+                                (&m, &effort),
+                                quote,
+                                at,
+                                |host, session| {
+                                    history
+                                        .hold_summary_source(host, session)
+                                        .map_err(|e| e.to_string())
+                                },
+                            )
+                        }
+                    })
+                    .await
             }
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or("budget")
+        }
     }
 
     async fn infer(
