@@ -4,8 +4,8 @@ Give an editor a `duration` tool and ask, “How long is the clip?” The app re
 
 <!-- watch[agents.sdk] -->
 ```bash
-git clone --depth 1 https://github.com/vaportown/vapor.git
-cd vapor
+git clone --filter=blob:none --no-checkout https://github.com/vaportown/vapor.git &&
+cd vapor && git switch --detach 85c45cae25aea2f6619383960fd34b68faca3452 &&
 swift run agent-example demo
 ```
 
@@ -14,7 +14,7 @@ The app read the sample clip’s duration.
 The clip lasts 9 seconds.
 ```
 
-The [example](../swift/AgentExample/AgentExample.swift) uses a scripted model and a sample duration. You can try it without signing in, downloading a model, or opening a video. Run the commands in this guide from the checkout above. [Vapor 0.7.72](https://github.com/vaportown/vapor/releases/tag/v0.7.72) includes the library for setup, tools, and file review. The setup actions, the follow-up after Undo, and the new file example use [source revisions](#set-up-by-hand).
+The [example](../swift/AgentExample/AgentExample.swift) uses a scripted model and a sample duration. You can try it without signing in, downloading a model, or opening a video. Run each `agent-example` command from this checkout. To [add the library to your app](#set-up-by-hand), you can skip the clone.
 
 <!-- claim[agents.sdk] -->
 VaporAgents gives Swift apps one interface for on-device requests, Claude Code, Codex, and Antigravity. The app chooses a destination for each request. A missing model, failed sign-in, or usage limit ends the attempt. Hosted requests require approval for that provider and the normalized request, including any tool results.
@@ -32,13 +32,16 @@ For the duration example, the app can send the question, tool definition, and an
 
 ## Add the package
 
-The [manifest](../Package.swift) builds the `VaporAgents` library with Swift 6. The source in this repository targets protocol 1. The [release page](https://github.com/vaportown/vapor/releases) lists published CLI builds. A source checkout does not install the CLI, Vapor for Mac, or any model.
+<!-- claim[agents.sdk] -->
+The [Swift 6 package](../Package.swift) at [`85c45cae`](https://github.com/vaportown/vapor/commit/85c45cae25aea2f6619383960fd34b68faca3452) includes [`AgentSetup`](../swift/VaporAgents/Setup.swift), tools, and file review. It also supports [questions after Apply or Undo](agent-api.md#answer-a-question-after-apply-or-undo) and [new files](agent-api.md#propose-a-new-file). The library uses protocol 1. The [Vapor CLI](https://github.com/vaportown/vapor/releases), Vapor for Mac, and model files install separately.
 
 ### Ask your agent
 
+<!-- watch[agents.sdk] -->
 ```text
 Add VaporAgents from https://github.com/vaportown/vapor.git to my macOS app.
-Check my package settings and pin a reviewed commit with AgentSetup.
+Pin revision 85c45cae25aea2f6619383960fd34b68faca3452 in Package.swift.
+Link the VaporAgents product to my app target and verify Package.resolved.
 Start with the two-turn duration example and a synthetic clip. Use local
 inference by default. Keep the picker offline. Ask before starting the
 helper or testing a reply. Discard results if I change providers. Offer
@@ -49,26 +52,51 @@ send a prompt to a provider, or change a project without asking me.
 
 ### Set up by hand
 
-1. Add the package to the app’s `dependencies` array.
+<!-- watch[agents.sdk] -->
+If your app has a `Package.swift`, copy the `.package` entry below into its dependencies. Add the `.product` entry to your app target’s dependencies. Run `swift build` and check that `Package.resolved` lists the same revision for `vapor`.
 
-   ```swift
-   .package(url: "https://github.com/vaportown/vapor.git", exact: "0.7.72")
-   ```
-
-2. Add `.product(name: "VaporAgents", package: "vapor")` to the app target’s dependencies.
-3. Run `swift build` from the app repository. Check that `Package.resolved` pins `vapor` to [`6d6632e7a897be0adf90b5b1ad523861f3c84a71`](https://github.com/vaportown/vapor/commit/6d6632e7a897be0adf90b5b1ad523861f3c84a71).
-4. Test the signed app with its shipping entitlements. An app sandbox can restrict access to other apps’ sockets and executables.
-
-Choose the package revision for the example you want to ship.
+To try the library in a new command-line app, save this `Package.swift` in an empty folder outside the Vapor checkout.
 
 <!-- watch[agents.sdk] -->
-- For [questions after Apply or Undo](agent-api.md#review-code-in-a-selected-folder) and [new files](../swift/VaporAgents/WorkspaceCreation.swift), replace step 1 with the following source pin. Check the same revision in `Package.resolved`.
+```swift
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "ClipCheck",
+    platforms: [.macOS(.v14)],
+    dependencies: [
+        .package(
+            url: "https://github.com/vaportown/vapor.git",
+            revision: "85c45cae25aea2f6619383960fd34b68faca3452"
+        )
+    ],
+    targets: [
+        .executableTarget(
+            name: "ClipCheck",
+            dependencies: [
+                .product(name: "VaporAgents", package: "vapor")
+            ]
+        )
+    ]
+)
+```
 
-  ```swift
-  .package(url: "https://github.com/vaportown/vapor.git", revision: "bece5005f24348ef4605dbb76a76ba133e359d44")
-  ```
+From that folder, create the app’s entry point and run it.
 
-- For [`AgentSetup`](../swift/VaporAgents/Setup.swift), use the source checkout from the opening example. Review that checkout and run `git rev-parse HEAD`. Use its full hash as the `revision` above. The earlier pins cover the corresponding examples without `AgentSetup`.
+<!-- watch[agents.sdk] -->
+```bash
+mkdir Sources && cat > Sources/main.swift <<'SWIFT'
+import VaporAgents
+let setup: AgentSetup = AgentClient().installation()
+print(setup.guidance)
+SWIFT
+swift run ClipCheck
+```
+
+<!-- claim[agents.sdk] -->
+If `ClipCheck` finds Vapor for Mac, it suggests starting the helper. Otherwise, it suggests installing Vapor for Mac. The check looks for files without starting the helper or sending a prompt. [Test a reply](#get-ready-before-losing-connectivity) before relying on the model offline.
+
+Test your signed app with its shipping entitlements. An app sandbox can restrict access to other apps’ sockets and executables.
 
 ## Get ready before losing connectivity
 

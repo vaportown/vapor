@@ -2,8 +2,8 @@
   "agents.sdk": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "On 5cddeb07 with active login selection in command/agent.rs and the two-login replay, swift run agent-example demo read nine seconds. The use-agent-sdk walk passed 59 Swift tests and two turns per provider with scripted replies. Setup and cancellation tests checked that opening the picker sends no status request and discards a late status after a switch. Protocol and approval tests withheld prompts on a mismatch or changed preview. The held Antigravity login stayed unavailable through its old name. Workspace tests checked file identity, follow-up bytes, exclusive creation, and confirmation before removal. This run used temporary files and a disposable daemon without a signed app or model weights.",
-    "fingerprint": "688e492b19a813e12331164a77036bdf8f7c10a24bc0da137a8173a3988b2254"
+    "evidence": "A standalone Swift 6 package resolved vaportown/vapor at 85c45cae25aea2f6619383960fd34b68faca3452 and compiled the seven Swift snippets in both guides. ClipCheck suggested installation when Vapor was missing and startup with a synthetic app folder. The pinned demo returned nine seconds. At b06f77ba the nine-step use-agent-sdk replay passed 59 Swift tests. Opening the picker made no status request. A provider switch discarded late results. Only a visible answer without tool calls confirmed readiness. Protocol mismatches and changed approvals blocked prompts. The held Antigravity login stayed unavailable under its old name. Each scripted provider completed two turns. Workspace tests verified file identity, restored bytes for follow-ups, exclusive creation, and approval before removal. The replay used a disposable daemon without a signed app or model weights.",
+    "fingerprint": "07a1da24189df2a2688674ec540999f109ae889b01b1a9848f262cfb348906e5"
   },
   "apps.terminal": {
     "assessment": "supported",
