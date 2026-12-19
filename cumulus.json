@@ -57,7 +57,7 @@
     },
     "agents.sdk": {
       "maxAgeDays": 90,
-      "statement": "VaporAgents separates installation checks from sample replies, keeps each request on the selected provider, requires a matching approval for hosted requests, and confines local code proposals to files in a selected folder.",
+      "statement": "VaporAgents separates installation checks from sample replies. Apps can check a tool-free reply without installing Vapor. The SDK keeps requests on the selected provider, requires matching approval for hosted requests, and confines local code proposals to files in a selected folder.",
       "sources": [
         {"path": "Package.swift"},
         {"path": "swift/VaporAgents/Agent.swift"},
@@ -84,9 +84,11 @@
         {"path": "crates/vapor-providers/src/judge/agent.rs"}
       ],
       "targets": [
-        {"path": "crates/vapor/src/guide.md", "quote": "Use VaporAgents in a Mac app", "context": "line"}
+        {"path": "crates/vapor/src/guide.md", "quote": "Use VaporAgents in a Mac app", "context": "line"},
+        {"path": "docs/agents-swift.md", "quote": "func describeClip(seconds: Int, client: AgentClient)"},
+        {"path": "docs/agents-swift.md", "quote": "func title("}
       ],
-      "review": "Run the Swift duration example and the use-agent-sdk replay. Check that opening the picker requests no status, only an explicit test can confirm a reply, and cancellation discards a late status. Verify no prompt crosses the socket on a protocol mismatch, a changed preview needs approval, each hosted turn stays with the chosen provider, and a local edit needs a reviewed file identity. Check that a follow-up reads the latest bytes, a new file cannot replace an existing entry, and removing it requires separate confirmation. Separate these scripted checks from tests with a signed app and installed weights."
+      "review": "Run the Swift duration example and the use-agent-sdk replay. Verify that guessing the duration without a tool call fails. Compare the embedded sample check with verifyLocal for visible answers, incomplete replies, and tool syntax. Check that opening the picker requests no status, only an explicit test can confirm a reply, and cancellation discards a late status. Verify no prompt crosses the socket on a protocol mismatch, a changed preview needs approval, each hosted turn stays with the chosen provider, and a local edit needs a reviewed file identity. Check that a follow-up reads the latest bytes, a new file cannot replace an existing entry, and removing it requires separate confirmation. Separate these scripted checks from tests with a signed app and installed weights."
     },
     "rex.recovery": {
       "maxAgeDays": 120,

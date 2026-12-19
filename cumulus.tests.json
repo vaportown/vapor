@@ -57,10 +57,16 @@
       "after": "case .ready: .useLocal",
       "expect": ["agents.sdk"]
     },
+    "agents.sample": {
+      "path": "swift/VaporAgents/Client.swift",
+      "before": "guard Self.isUsableSampleReply(reply) else { throw AgentError.invalidResponse }",
+      "after": "guard !reply.isEmpty else { throw AgentError.invalidResponse }",
+      "expect": ["agents.sdk"]
+    },
     "agents.package": {
       "kind": "document",
       "path": "docs/agents-swift.md",
-      "before": "revision: \"85c45cae25aea2f6619383960fd34b68faca3452\"",
+      "before": "revision: \"ffba75fe7df152826fd72ed3dee970355d8f922f\"",
       "after": "branch: \"main\"",
       "expect": ["agents.sdk"]
     },
@@ -69,6 +75,20 @@
       "path": "docs/agents-swift.md",
       "before": "let setup: AgentSetup = AgentClient().installation()",
       "after": "let setup: AgentSetup = try await AgentClient().check(.startLocal)",
+      "expect": ["agents.sdk"]
+    },
+    "agents.duration": {
+      "kind": "document",
+      "path": "docs/agents-swift.md",
+      "before": "guard let measured = await reading.seconds else { throw AgentError.invalidResponse }",
+      "after": "let measured = seconds",
+      "expect": ["agents.sdk"]
+    },
+    "agents.hosted-preview": {
+      "kind": "document",
+      "path": "docs/agents-swift.md",
+      "before": "guard await approve(preview.provider, preview.text) else { return nil }",
+      "after": "_ = await approve(preview.provider, preview.text)",
       "expect": ["agents.sdk"]
     },
     "agents.creation": {

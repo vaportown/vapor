@@ -192,12 +192,25 @@ private actor Model: LocalAgentBackend {
 
 @Test func verificationRequiresAVisibleToolFreeAnswer() async throws {
     let rejected = [
+        "", " \r\n", "…", "\u{FFFD}", "Ready\0", "Ready<think>unfinished", "Ready<|channel>unfinished",
         "<think>private\nreasoning</think>", "<think>unfinished", "<|channel>thought\nwait<channel|>",
+        "<think><think>hidden</think>still hidden", "<|channel>thought\n<|channel>thought\nx<channel|>still hidden",
+        "<start_of_turn>model\n<think><think>x</think>still hidden<end_of_turn>",
+        "<think><|channel>mixed</think>still hidden", "<|channel>thought\n</think><channel|>Ready.",
         "<bos>\n<eos>", "<|endoftext|>", "\u{200B}\u{2060}", "call:duration", "<tool_call>duration</tool_call>",
+        "<start_of_turn>model\n<end_of_turn>", "<start_of_turn>assistant\r\n \t<end_of_turn>",
+        "<start_of_turn>model\n<think>hidden</think><end_of_turn>",
+        "<start_of_turn>user\nSay ready.<end_of_turn><start_of_turn>model\n<end_of_turn>",
+        "<start_of_turn>user\nSay ready.<end_of_turn>", "<start_of_turn>model\nReady.", "Ready.<end_of_turn>",
+        "<start_of_turn>model\nYes<end_of_turn><start_of_turn>model\nNo<end_of_turn>",
+        "<start_of_turn>model\ncall:duration<end_of_turn>",
+        "duration()", "duration ()", "Ready.\nduration (clip)", "tool_calls: duration", "[TOOL_CALLS] duration",
+        #"["Ready"]"#, #"["Ready""#, #"{"text":"Ready""#, #""text":"Ready""#, "```json\nReady\n```",
         #"{"text":"","tool_calls":[{"name":"duration","arguments":{}}]}"#,
         #"{"text":"Done","tool_calls":[{"name":"duration","arguments":{}}]}"#,
     ]
     for raw in rejected {
+        #expect(!AgentClient.isUsableSampleReply(raw))
         let model = Model(raw)
         let client = AgentClient(local: model)
         await #expect(throws: AgentError.invalidResponse) { try await client.verifyLocal() }
@@ -205,13 +218,47 @@ private actor Model: LocalAgentBackend {
         #expect(result.action == .retry && result.issue == .invalidResponse)
         #expect(await model.preparations == 0)
     }
-    for raw in ["¡Listo!", "準備完了", "✅", "<think>first</think>Prêt.<eos>", "<|channel>thought<channel|>Sim"] {
+    let accepted = [
+        "The clip is ready (9 seconds).", "Der Clip ist bereit.", "¡El clip está listo!",
+        "Le clip est prêt.", "Il filmato è pronto.", "O clipe está pronto.",
+        "¡Listo!", "準備完了", "✅", "<bos><think>first</think>Prêt.<eos>", "<|channel>thought<channel|>Sim",
+        "<bos><start_of_turn>model\nReady.<end_of_turn><eos>",
+        "<|channel|>checking<|channel|>Ready.", "<think>2 < 3</think>Ready.",
+        "<start_of_turn>assistant\r\n<think>checking</think>¡Listo!<end_of_turn>",
+    ]
+    for raw in accepted {
+        #expect(AgentClient.isUsableSampleReply(raw))
         let client = AgentClient(local: Model(raw))
+        #expect(try await client.verifyLocal() == ready)
         #expect(try await client.check(.verifyLocal).action == .useLocal)
     }
-    let fixture = try Fixture(Model("<think>hidden</think>"))
-    defer { fixture.close() }
-    #expect(try await fixture.client.check(.verifyLocal).issue == .invalidResponse)
+    let roundTrips: [(String, AgentError?)] = [
+        ("<think>hidden</think>", .invalidResponse), ("duration ()", .invalidResponse), ("¡Listo!", nil),
+        ("<start_of_turn>model\n<end_of_turn>", .invalidResponse),
+        ("<start_of_turn>model\nPrêt.<end_of_turn>", nil),
+    ]
+    for (raw, issue) in roundTrips {
+        let fixture = try Fixture(Model(raw))
+        defer { fixture.close() }
+        let result = try await fixture.client.check(.verifyLocal)
+        #expect(result.issue == issue)
+        #expect(result.action == (issue == nil ? .useLocal : .retry))
+    }
+}
+
+@Test func ordinaryTextRepliesCanStillContainStructuredData() async throws {
+    let raw = #"["Rain", "Sun"]"#
+    let client = AgentClient(local: Model(raw))
+    let request = try client.preview(text: "Return two titles as a JSON array.")
+    #expect(try await client.complete(request).text == raw)
+    #expect(!AgentClient.isUsableSampleReply(raw))
+}
+
+@Test func sampleReplyLimitCountsUTF8BeforeRemovingMarkers() {
+    let limit = String(repeating: "é", count: 65_536)
+    #expect(AgentClient.isUsableSampleReply(limit))
+    #expect(!AgentClient.isUsableSampleReply(limit + "x"))
+    #expect(!AgentClient.isUsableSampleReply("<bos>" + limit))
 }
 
 @Test func readinessRequiresVisibleTextWithinTheModelBudget() async throws {

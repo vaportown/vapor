@@ -101,22 +101,52 @@ public struct AgentClient: Sendable {
         )
         let reply = try await local.generate(probe, onText: { _ in })
         try Task.checkCancellation()
-        guard Self.hasVisibleSample(reply) else { throw AgentError.invalidResponse }
+        guard Self.isUsableSampleReply(reply) else { throw AgentError.invalidResponse }
     }
 
-    // A tool-free probe receives plain text. A backend can return raw model
-    // markers or a tool envelope here even though we offered no tools.
-    private static func hasVisibleSample(_ raw: String) -> Bool {
+    /// Check the complete answer to a short, tool-free probe, as `verifyLocal()` does.
+    /// This needs no Vapor installation. It checks for visible text within 128 KiB
+    /// and rejects common tool syntax. A pass cannot verify facts or authorize actions.
+    public static func isUsableSampleReply(_ raw: String) -> Bool {
         guard raw.utf8.count <= 131_072 else { return false }
-        let text = raw.replacingOccurrences(
-            of: #"(?is)<think>.*?(?:</think>|$)|<\|channel\|?>.*?(?:<channel\|>|<\|channel\|>|$)"#,
-            with: "", options: .regularExpression
-        ).replacingOccurrences(
-            of: #"(?i)</?(?:eos|bos|pad|start_of_turn|end_of_turn)>|<\|(?:endoftext|eot_id|end)\|>"#,
+        var message = raw.replacingOccurrences(
+            of: #"(?i)</?(?:eos|bos|pad)>|<\|(?:endoftext|eot_id|end)\|>"#,
             with: "", options: .regularExpression
         )
-        guard text.range(of: #"(?i)[{}<>]|\[tool_calls\]|\bcall\s*:|\b[a-z_]\w*\("#,
-                         options: .regularExpression) == nil else { return false }
+        // A role header or an echoed user turn must not count as an answer.
+        // Accept plain output or exactly one complete assistant turn.
+        let turn = #"(?i)</?(?:start_of_turn|end_of_turn)>"#
+        if message.range(of: turn, options: .regularExpression) != nil {
+            let header = #"(?i)\A\s*<start_of_turn>\h*(?:model|assistant)\h*\R"#
+            let footer = #"(?i)<end_of_turn>\s*\z"#
+            guard let start = message.range(of: header, options: .regularExpression),
+                  let end = message.range(of: footer, options: .regularExpression),
+                  start.upperBound <= end.lowerBound else { return false }
+            message = String(message[start.upperBound..<end.lowerBound])
+            guard message.range(of: turn, options: .regularExpression) == nil else { return false }
+        }
+        // The next marker must close the first one. Skipping a nested opener
+        // could make the tail of an unfinished thought look like an answer.
+        let marker = #"(?i)</?think>|<\|channel\|?>|<channel\|>"#
+        let text: String
+        if let first = message.range(of: marker, options: .regularExpression) {
+            guard message[..<first.lowerBound].allSatisfy(\.isWhitespace),
+                  let next = message.range(of: marker, options: .regularExpression,
+                                           range: first.upperBound..<message.endIndex) else { return false }
+            switch (message[first].lowercased(), message[next].lowercased()) {
+            case ("<think>", "</think>"), ("<|channel>", "<channel|>"), ("<|channel|>", "<|channel|>"):
+                text = String(message[next.upperBound...])
+            default: return false
+            }
+        } else {
+            text = message
+        }
+        let malformed = #"[{}\[\]<>]|\x{FFFD}|```|[\x00-\x08\x0B\x0C\x0E-\x1F]"#
+        let fields = #"(?i)"\w+"\s*:|\b(?:tool|function)_calls?\b|\b(?:call|tool|function)\s*[:=]"#
+        let invocation = #"(?im)\b[a-z_]\w*\(|^\h*[a-z_]\w*\s+\(|\(\s*\)"#
+        guard text.range(of: malformed, options: .regularExpression) == nil,
+              text.range(of: fields, options: .regularExpression) == nil,
+              text.range(of: invocation, options: .regularExpression) == nil else { return false }
         return text.contains { character in
             (character.isLetter || character.isNumber || character.isSymbol)
                 && !character.unicodeScalars.allSatisfy(\.properties.isDefaultIgnorableCodePoint)
