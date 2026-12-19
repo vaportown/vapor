@@ -113,6 +113,7 @@ struct Presence {
     seen: Instant,
     wake: watch::Sender<()>,
     input: Option<input::Offer>,
+    prompt: watch::Sender<bool>,
 }
 
 pub(crate) fn routes(allow_enrollment: bool) -> Router<DaemonState> {
@@ -179,17 +180,6 @@ pub(crate) fn live_wrapper_pid(
         .get(&subject.session_id)?
         .matches(subject, pid, &birth)
         .then_some(pid)
-}
-
-/// Use the same local process and freshness proof as interactive controls.
-/// The caller holds the task read lock while collecting this snapshot.
-pub(crate) fn idle_wrapper(state: &DaemonState, task: &TaskRecord) -> Option<(Subject, u32)> {
-    if task.state != TaskState::Idle || task.attention.is_some() {
-        return None;
-    }
-    let (subject, _) = binding(state, task).ok()?;
-    let pid = live_wrapper_pid(state, task, &subject)?;
-    Some((subject, pid))
 }
 
 impl Presence {
@@ -375,6 +365,7 @@ fn synchronize(
                 seen: now,
                 wake: watch::channel(()).0,
                 input: None,
+                prompt: watch::channel(false).0,
             });
             if live.subject != subject
                 || live.pid != pid
@@ -467,6 +458,16 @@ async fn sync(
             Err(Error::FORBIDDEN)
         }
     }))
+}
+
+#[cfg(test)]
+pub(crate) fn test_prompt_request(
+    state: &DaemonState,
+    session: &vapor_proto::SessionId,
+) -> watch::Receiver<()> {
+    state.approval_controls().0.lock().unwrap()[&session.0]
+        .wake
+        .subscribe()
 }
 
 #[cfg(test)]

@@ -61,9 +61,9 @@
   },
   "event.forum": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Checked the startup reconciliation and supervisor loop against forum_wake.rs and the store tests. With events off the SQL trigger woke the Mission. With events on, a local or synced answer recorded its post ID and state fields without the text or author. A failed write rolled back both records. Restart filled a missing event once.",
-    "fingerprint": "33bec58628e70af39794b522c122b1701bd5c055663bf536d00947b2ee453c2f"
+    "date": "2026-12-19",
+    "evidence": "In tree 35b9b315 on 3faa13af, I compared the default SQL wake with the enabled log path in forum_events. The local and synced answer tests, atomic rollback, startup reconciliation, and two competing answers passed. The stored event identifies its subject and state without the post, answer, or names.",
+    "fingerprint": "9786e5ef9af9f3b13a7e4e9e4487e1290fea0df23f90e8cb00e6a40b0409207d"
   },
   "event.log": {
     "assessment": "supported",
@@ -79,9 +79,9 @@
   },
   "field.enrollment": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "The local person can enroll and export. A Mission pass can request an invitation. The temporary store offered none before enrollment. It accepted 14 days and refused one second more. A retry kept the seed. A mode change required a stop. The code targets one in 100 standard passes. Of two selected standard passes in separate projects on one UTC day, only the first got an offer. A selected pass got one the next day. A same-day intensive pass also got an offer. Without a stop, a different window opened only at summary expiry.",
-    "fingerprint": "7652bd701b01c458e999b6b16116b4c466a0b06e77b802b98eec782a5d88ecab"
+    "date": "2026-12-19",
+    "evidence": "In tree 8d707174 I compared the local and Mission routes in the CLI and daemon, the 32-digit lowercase hexadecimal ID check, and the page and retry checks in the store. With the same store source and synthetic records, I got no offer before enrollment. The store accepted 14 days, rejected one second more, kept the seed on retry, and required a stop before a deadline change. Standard sampling targets one in 100. The daily cap held across projects. Only active intensive enrollment exported. Zero and one profile passed, two failed, and restoring one restored the export.",
+    "fingerprint": "d014f772211b56873aab31ddb887ee51b176e1552e9eb5d932c4d29fdf4822a1"
   },
   "field.evidence": {
     "assessment": "supported",
@@ -140,8 +140,8 @@
   "files.session": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "crates/vapor/src/client/session_access.rs keeps the launch key so a release that takes over the session in the same process serves the same link (Prepared::resume); crates/vapor-os/src/local_reply.rs reclaims only this process own socket when nothing listens on it. Acquiring, renewing, and refusing a session credential are unchanged; the session_access unit test checks the carried key. cargo test --workspace passed.",
-    "fingerprint": "7d2d33e3c9a62027adf6af7c6227d31d2d3c9dd13dc4647e875d60ce7afb3a68"
+    "evidence": "On the 35b9b315 package, test-session-approval.py and the local Files replay imported a synthetic copy and tested lookup, missed delivery, filtered settings, a host restart, and a renewed wrapper. The wrong session and blank credential failed. The copied bytes matched, and the unauthorized reader received none.",
+    "fingerprint": "ddc7a82902535382690ecff89a467fe99b6608700a3315ac747f8e9796548b48"
   },
   "forum.claim": {
     "assessment": "supported",
@@ -218,26 +218,26 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Base 49af985985, staged vapord diff SHA-256 0f644a96f36c23e8. Reviewed automatic_summaries.rs, mission_digest.rs, session_approval.rs, and the lease checks. The packaged automatic and digest cases excluded earlier conversations, resumed after sign-in, and covered duplicate reports, interrupted and oversized turns, late receipts, and withdrawal. A separate CLI replay with a scripted provider kept one login open across a daemon restart and wrote two summaries into one titled chapter. A busy wrapper spent nothing until idle. A second free login took priority. The four summary capacity tests also covered changed payers, missing local evidence, and overlapping leases.",
-    "fingerprint": "cce7864bce6d8cbc7284a86a1b683ae6a1134fb6e58288e8f89416fdde5e85fb"
+    "evidence": "Base ffba75fe7d, staged vapord diff SHA-256 15698bee1c611cac. Reviewed the automatic worker, digest reservations, lease ownership, and session input. The packaged cases covered pre-consent exclusion, resumed sign-in, duplicate reports, two chapters, interrupted and oversized turns, withdrawal, and late receipts. A local scripted terminal replay wrote two summaries into one titled chapter across a restart. An unused login took priority. A lost working event kept the display idle but the busy wrapper prevented a reservation. Eight capacity tests covered delayed and missing prompts, enrollment, identity, a new turn during consent, and a new lease during the final check.",
+    "fingerprint": "cf461ba095a47ac14fb2ab262bed3e0f1a90d1cafebf78534ef3bd0939a4a900"
   },
   "history.import": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Merge of main dc95a95c into the 0.7.75 candidate. Main changed prompt_history.rs, reviewed there on merge tree 1433b34783 with Trail 0.6.14: the packaged reader returned human prompts, refused session imports, rejected a bad checksum and version, planned twice without writing, applied once and retried only the changed source. This branch changed none of the import code. It changed the Windows archive inventory check that trail.bundle covers, and Windows run 50373160679 staged the pinned reader and read an indexed reply through it. On the merged tree on a second Mac, test-prompt-history-limits.py passed and the 30 vapord tests for automatic summaries, Mission digests and prompt history passed.",
-    "fingerprint": "a815b488d75af7325aed92ecdba2a640e412bd07bcd817db7651a8791ef65faf"
+    "date": "2026-12-19",
+    "evidence": "The 0.7.77 candidate on 3faa13af returned only human prompts. Checks rejected a wrong version and checksum, a session caller, and a nondefault host. The importer counted 66 prompts in three pages and retried only the 65 IDs from the changed source without editing the live index. The history limits test covered plan and apply requests, escaped pages over 5 MiB, interruption, and retry.",
+    "fingerprint": "5b151abd85ec040a31f58db4a26f817d78743b72d4b8a2e235b9c067eaca5992"
   },
   "history.original": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Signed 0.7.73 and Trail 0.6.14 passed the packaged chapter checks for the original, three attachments, caller and selection scope, and withdrawal. The terminal kept a confirmed unchanged image. Source removal and a same-turn correction cleared both the visible text and the Kitty image in 19.794 and 15.601 seconds respectively. The replacement stayed hidden. The earlier native mixed reply check retained PDF, image, video and diagram when audio disappeared.",
-    "fingerprint": "8227fcbfeeeb0611ec0ab0cf9f60be89c994d2bbd55f8f1a90340c28c8156531"
+    "date": "2026-12-19",
+    "evidence": "In tree 35b9b315 on 3faa13af with Trail 0.6.16 I compared the selectors in test-chapter-reader.py with each reply. The synthetic long turn, compact caption, media-only reply, and three separate attachments passed. Source withdrawal and stale revisions denied expansion. The scoped reader received the selected assistant content without the prompt or attachment bytes.",
+    "fingerprint": "ed951ac49c39aee1c4b1c9ac48c3f30ebcd1e2623ad63fe2b9622c86862a175c"
   },
   "history.timeline": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Replayed test-chapter-reader.py on the signed 0.7.73 package with Trail 0.6.14. The isolated terminal switched providers, omitted hidden content, opened and collapsed the exact current reply at 120 and 40 columns, kept the expanded earlier chapter through resize and obtained the PNG only after a separate request. A stale attachment approval returned no bytes.",
-    "fingerprint": "0ad3fa51be0807461bfd803deff99434018b3f54acab8c24b63afbeb8e039d9a"
+    "date": "2026-12-19",
+    "evidence": "On the 35b9b315 package, test-chapter-reader.py followed two switches and a return to the first conversation. The reader refused a changed binding and withdrew the earlier selection when its source disappeared. On the same reader code the find-session journey replayed a 100-column overview, two earlier turns at 32 columns, withdrawal, timeout, and a stale response after retry.",
+    "fingerprint": "cfe934ce1b8d1e4466c1657c71cfeb0cab1d474b6116ff2aa032c755f4567486"
   },
   "install.directory": {
     "assessment": "supported",
@@ -313,9 +313,9 @@
   },
   "links.saved": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion left the address absent. Private note addresses required a local choice. Reviewed the combined queue and steering paths. Pending phone text stays in memory. Saving a URL requires confirmed submission and continuous opt-in through delivery and settlement. Revoked and refused drafts cannot add links. The terminal shows the a shortcut for Auto-save only while Links has focus. Cancelled and rejected pastes kept the draft during replay. The isolated host saved only accepted personal links while capture was enabled.",
-    "fingerprint": "aca282b666fbc47f51b3e4d724f592feda791e7303973a116954277737cc3cc1"
+    "date": "2026-12-19",
+    "evidence": "Base ffba75fe7d, staged vapord diff SHA-256 15698bee1c611cac. Reviewed the input offer, writing capture, reader, and link store. The shared check retains the lease, enrollment, and child process tests before an exchange. Only confirmed writing and submitted replies can contribute. Workspace tests covered a draft, interrupted delivery, duplicate submission, stale edits, disabled and reenabled capture, link preferences, the review of both texts, PDF search by page and heading, and passage fallback.",
+    "fingerprint": "54c9232b40c81e39320d60fcbab2ee04d8e233e8f89699f0ebeda979b547e66e"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -338,8 +338,8 @@
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "schema_inputs.rs b26726f1 keeps forum_answers.sql 3e3f65dd before missions.sql. The migration and upload upgrade tests compare the SQL bytes. missions.rs 2bd4d59d records the matching answer once. The workspace question and cursor tests passed. The lifecycle replay refused a different project, stayed paused on answer, and delivered the answer in one pass after resume.",
-    "fingerprint": "ad634c0769ab8599c168f40f3f6b6a642ce0e22cef9ec0e6e7e58d8634c42453"
+    "evidence": "In tree 35b9b315 on 3faa13af, I traced the direct wake and log replay through the Mission store. The wrong project, unrelated question, and replayed cursor did not cause another launch. In the packaged lifecycle I answered while paused. Resuming started one pass with the matching answer in its prompt.",
+    "fingerprint": "af0778153f44fa5d2151f3ddf4372febc78e94a1ce9e2bfa6e7af5c855a1e0a0"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -379,9 +379,9 @@
   },
   "mission.fuel": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Compared the examples against the Mission ledger and CLI on 948e0113 with the recovery changes. Spending 42 of 30 leaves a debt of 12. At 60 per day the next 30 takes 16 hours and 48 minutes. With zero refill both show and list reported waiting for fuel. Store tests cover grant retries, the savings cap, and late prices. The recovery test reserved 40 of 100, replayed the estimate once, and corrected the balance to 85 for a measured cost of 15.",
-    "fingerprint": "81c01cbc30b2687dc82dcc7802dbac31a88f65bffd387418e80c223531e237e6"
+    "date": "2026-12-19",
+    "evidence": "I ran the 35b9b315 package with Trail 0.6.16. A 500-fuel pass continued at equality and stopped one microfuel over, including a separate restart test. The host held 500 during an open turn and settled 500.15 on that pass. List and show agreed with zero daily refill. The grant retry, cap, and late-receipt replays passed. Restoring 42 fuel at 60 per day takes 60,480 seconds.",
+    "fingerprint": "9e6af441a8444c6d6cd86a1a8d4aefedad929ab2eab6250909646eeadc7879d2"
   },
   "mission.history": {
     "assessment": "supported",
@@ -398,8 +398,8 @@
   "mission.keep": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Base 49af985985, staged vapord diff SHA-256 0f644a96f36c23e8. Reviewed session_approval.rs, mission_commands/kept.rs, and Mission admission. Keep requires the live wrapper for a new request. The added idle check applies to summaries only. The packaged keep case preserved the running wrapper and exchange, queued one child after capacity returned, and recovered both receipts across restart without another launch. Stale and agent requests were refused.",
-    "fingerprint": "9c59f64b7fdd679e383ef6731bdd9ea035c4ac5c711c435bae146f8dc1617d21"
+    "evidence": "Base ffba75fe7d, staged vapord diff SHA-256 15698bee1c611cac. Reviewed session_approval.rs, mission_commands/kept.rs, and Mission admission. Keep requires the live wrapper for a new request. The added idle check applies to summaries only. The packaged keep case preserved the running wrapper and exchange, queued one child after capacity returned, and recovered both receipts across restart without another launch. Stale and agent requests were refused.",
+    "fingerprint": "2b1c9aab449052022c9843651148c5351abdb628f190f1577a7503edd5790883"
   },
   "mission.limits": {
     "assessment": "supported",
@@ -427,9 +427,9 @@
   },
   "mission.result": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Compared the pass reader and reconciliation paths on 948e0113 with the wrapper recovery change. A priced fixture that exited before its checkpoint kept the measured charge and the host exit message. The default wake was manual. An event set by an owner edit during the pass survived. After a checkpoint and a missing exit receipt, the host preserved the result and released one reservation. The tests cover a pause, an end, and replay.",
-    "fingerprint": "220c50095a2be90defb4b12521d26d321b4dafae191bc6c5328a2593db9aabea"
+    "date": "2026-12-19",
+    "evidence": "With the 35b9b315 package and Trail 0.6.16 I priced the same response three times at 160,000 microfuel. With a checkpoint the pass retained its question. Without one, history recorded the exit message and a manual wake. After an edit during the pass the brief kept the new event wake while the exit checkpoint recorded manual.",
+    "fingerprint": "b6a63db443a9285a9da8bda3e2402bdfde6c886d02d295ac0aa9cd47463f38b8"
   },
   "mission.retry": {
     "assessment": "supported",
@@ -445,15 +445,15 @@
   },
   "mission.shares": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor fae2294, missions.rs, fuel_pool.rs, and relay.rs. In a temporary host, share and pool returned both members and revision 1. Weights 2 and 1 split 90 into 60 and 30. The host rejected zero and stale revision 0. All 32 seeded allocations conserved the daily total and the last revision survived restart. Comparing v0.7.1 with v0.7.2 locates the complete relay response in 8060360. Relay evidence comes from source and tests.",
-    "fingerprint": "c991a4e02d3c421cd0d91f7a0d43dc0ad6ab7abdc70778cdbdc3c558d7af03d5"
+    "date": "2026-12-19",
+    "evidence": "I used the 35b9b315 host to split 90 into 60 and 30, compared both rates and the revision with pool, and reopened the host. Stale and zero-weight commands returned 409. All 32 allocations conserved the allowance, including a one-microfuel tie. Compared the relay readback test with the host routes at 0.7.1 and 0.7.2.",
+    "fingerprint": "c72941e22decfe1cf1697672f32397ca5550958271259fc08749f1e68960e813"
   },
   "mission.spare": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Base 49af985985, staged vapord diff SHA-256 0f644a96f36c23e8. Reviewed missions/capacity.rs, state.rs, and the allowance checks. The packaged spare case waited for a current priced forecast, the reset window, and interactive reserve, then admitted and settled a calibrated pass. The lease and enrollment tests refused an expired claim and a changed enrollment. The new idle login test allowed a summary while the same login remained unavailable to a spare pass. The disable action removes the capacity condition and preserves the allowance.",
-    "fingerprint": "ebca8eecee63ebbaf306c4063c775598d99f04e3b186c7f676bfc5905f8824fd"
+    "evidence": "Base ffba75fe7d, staged vapord diff SHA-256 15698bee1c611cac. Reviewed missions/capacity.rs, state.rs, and the allowance checks. The packaged spare case waited for a current priced forecast, the reset window, and interactive reserve, then admitted and settled a calibrated pass. The lease and enrollment tests refused an expired claim and a changed enrollment. The new idle login test allowed a summary while the same login remained unavailable to a spare pass. The disable action removes the capacity condition and preserves the allowance.",
+    "fingerprint": "dff8209a28a9e9204ed1772112a8c8db146d3977d7b37fd9221772d830065439"
   },
   "mission.start": {
     "assessment": "supported",
@@ -469,9 +469,9 @@
   },
   "mission.wakes": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Replayed the full private Mission lifecycle. The context identified its linked pass separately from the Mission. The exact review.published event arrived in the next pass, a repeated wake started no duplicate and missing fuel deferred another launch. A restart recovered pending work and the owner answer reached the next pass after resume.",
-    "fingerprint": "bc82d0e70947a0d3ad94ebeb73510daf5ad600f8bdb17330adfcf974f2d76095"
+    "date": "2026-12-19",
+    "evidence": "In tree 35b9b315 on 3faa13af, I compared create and signal arguments with the recorded brief and admission. The interval test crossed several boundaries and kept one wake through edits and pause. Event tests covered an unmatched key, two IDs, and a replay. The lifecycle provider received the exact event in its next prompt, with one launch for the signal.",
+    "fingerprint": "27b47999d3793eed2d41d1284648c578dff93cc3ea308c0002186b9fdecf3ac0"
   },
   "notes.private": {
     "assessment": "supported",
@@ -595,15 +595,15 @@
   },
   "rotation.order": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "crates/vapor/src/swap.rs on fix/limit-menu-background-grace (rebased on 97af7ddc): limit_frame_current, limit_activity_allows, and the CheckOriginalBeforeStop still_limited check. After Pace::limit_background_grace (60 s) with the Claude limit menu still on screen, a working report alone no longer withdraws the switch; a redraw away from the menu, a permission, question, auth, or scoped block, or transcript progress still cancels it, so README step 3 (cancel once progress shows on screen or in the transcript) holds. Ran cargo test -p vapor --lib claude_dialog_open_still_blocks_idle_composer_limits_and_non_dialog_blocks and claude_limit_menu_outlasts_background_work_after_the_grace_period, cargo test -p vapor --test e2e_pty_rotation (18 passed), and the PTY part of scripts/long-tests.sh (passed).",
-    "fingerprint": "eea4b066e459b56fbca018d1e88a7d3d62bc78310bc7ad05d317ebf28f812c99"
+    "date": "2026-12-19",
+    "evidence": "In tree 35b9b315 on 3faa13af, I followed swap.rs from replacement admission through the last progress check and the commit. The original-progress PTY test canceled the switch, input during admission stayed with the original, and a failed replacement released only its own unstarted transcript. The rotation properties and split-record tests passed.",
+    "fingerprint": "ef5f1bd3bf866a59f046b31f26d19274352177b2649930551b14477aac496b0e"
   },
   "rotation.pane": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On 0.7.75 with main 41d6dc6b, the three provider spawn tests passed. The PTY handoff checked the directory in both children. A repeated offer ended the walk, a new harness joined before reset, and the original kept writing while waiting for capacity. All 181 extended PTY cases passed. The range covers dispatch of the no-capacity event and its queue. Dropping the queue or exiting early reopens the claim, and deleting the arm breaks the selector.",
-    "fingerprint": "8135fd012aad4f513a743cca1f65761fe13fcbcb77a28c2b8c1874d6021de404"
+    "date": "2026-12-19",
+    "evidence": "In tree 35b9b315 on 3faa13af the Claude Code, Codex, and Antigravity spawn tests passed. Both children checked the session directory in the PTY handoff. Repeating an offer ended the walk. The waiting pane accepted a new harness before reset, moved on reset, and kept the original session when a replacement could not start.",
+    "fingerprint": "6686005e7574ba8a7b8fdd8994e020def57d9d58b6965be406ae7c6cbda05648"
   },
   "rotation.reset": {
     "assessment": "supported",
@@ -685,21 +685,21 @@
   },
   "trail.approvals": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Verified the same 0.6.14 executable pin and the daemon’s bounded record-approvals worker. With separate approval IDs, summary, client reason, folder and rationale remained opt-in. Waits distinguished missing escalation, two unknown waits, a same-second answer and seven seconds observed. Signed 0.7.73 passed 20 synthetic approvals, private restart and exact wrapper acknowledgement.",
-    "fingerprint": "9fb4293634906e514e7e2347fd216b2a0b91ab965aa61b8ecdf775b48f734d32"
+    "date": "2026-12-19",
+    "evidence": "On the 35b9b315 package, Vapor requested text. Two standalone Trail approvals omitted summary, client reason, directory, and rationale by default and retained all four on request. Repeating the IDs added no rows. I compared the capability check and error paths with the writer tests. The wait replay reported 35 observed seconds and five unknown waits.",
+    "fingerprint": "903c2386db84cdc24db6f40e4caf2ea875ca83a594f71dbb1bde3c0fcf98d2a2"
   },
   "trail.bundle": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Matched Trail 0.6.14 to the immutable release on e8c989bf, five executable digests and four wheels. A missing or mismatched digest preserved the previous file. The signed 0.7.73 Mac CLI ran its adjacent reader. Verified Windows preview run 50344274101 on 48e23454, artifact 17247633333 and all six entries, including the x64 Trail executable with SHA256 d8fdb6cfa38c43e33fcebb02f7e04b517ad879d46a07d7cd6add488682eb6b8b. The workflow checks the six names and reader pin before copying the test driver.",
-    "fingerprint": "9bf2366942d69a005e69d4009b8f15406c46e9d0142db5bf370e0ee1a0549b2f"
+    "date": "2026-12-19",
+    "evidence": "Vapor 0.7.77 from base 3faa13af bundles the immutable Trail 0.6.16 release at ac0fd8d9. I matched all five executable digests and the four wheel payloads, ran stage-trail.sh for each target, and compared the extracted Windows reader with its pin. Missing and incorrect digests left the installed copy intact. The paired Apple CLI reported 0.6.16. I upgraded six disposable indexes from 0.6.14, 0.6.15, and Vapor 0.7.76. Older readers refused sync and rebuild after revision 6.",
+    "fingerprint": "b944f5bd12163013f12220136a651af3a9c86875c8ca4552efeb1de0f0c5b345"
   },
   "trail.record": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Verified the same 0.6.14 release digest in the signed Mac package and the Windows reader pin in the extracted preview. The disposable ledger retained no prompts or replies on default sync or an on-demand read. Opted-in text survived a default rebuild. Two priced calls at 0.2 Fuel matched the 0.4 total, one call had no price and the UTC date filter changed three calls to zero. The agent guide defines one Fuel as $0.01 at standard API rates. test-trail.py checked sparse quota evidence.",
-    "fingerprint": "cfece9c1f28f8787c8a4d969062bdc136bda10d2590acd63512a73f8d7f6a626"
+    "date": "2026-12-19",
+    "evidence": "The staged 0.6.16 reader on the 0.7.77 candidate on 3faa13af counted three visible calls. Two prices summed to 800 fuel, one price was missing, and the filtered reply added nothing. Status and UTC filters agreed. One fuel is one cent at the catalog rates. On-demand text left no copy, opt-in text survived a default rebuild, and sparse quota readings gave an unknown forecast.",
+    "fingerprint": "33e3f97ade3f84038c7e9db7576babd1ee9d92c313b184088513e667025bf83b"
   },
   "trigger.output": {
     "assessment": "supported",

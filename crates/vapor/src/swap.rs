@@ -1035,6 +1035,20 @@ pub struct RunnerConfig {
 }
 
 impl RunnerConfig {
+    fn mission_fuel_stop(&self) -> bool {
+        self.mission_run_id
+            .as_deref()
+            .is_some_and(crate::trail::mission_fuel_stop)
+    }
+
+    fn fuel_stop_due(&self, next: &mut Instant) -> bool {
+        if self.mission_run_id.is_none() || Instant::now() < *next {
+            return false;
+        }
+        *next = Instant::now() + Duration::from_millis(200);
+        self.mission_fuel_stop()
+    }
+
     fn defaults_to_auto_review(&self) -> bool {
         !self.private_mailbox
             && self.native_auto_review
@@ -1330,9 +1344,10 @@ impl LivePty {
         provider: ProviderKind,
         size: TermSize,
         identity: ClientIdentity<'_>,
-        mission_run_id: Option<&str>,
+        mission: Option<(PathBuf, &str, LeaseToken)>,
         observe_native: bool,
     ) -> Result<Self, String> {
+        let mission_run_id = mission.as_ref().map(|(_, run, _)| *run);
         let TermSize { rows, cols } = size;
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -1390,10 +1405,20 @@ impl LivePty {
 
         // The first refusal can already be on disk when spawn returns.
         let started_at = SystemTime::now();
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| format!("failed to spawn `{}`: {e}", spec.program))?;
+        // Only spawn_command returning an error proves that no client
+        // started. A later failure assembling the PTY must keep its segment.
+        let spawn = || {
+            pair.slave
+                .spawn_command(cmd)
+                .map_err(|e| io::Error::other(format!("failed to spawn `{}`: {e}", spec.program)))
+        };
+        let child = match mission {
+            Some((home, run, token)) => {
+                vapor_providers::mission_receipts::spawn_segment(&home, run, token, spawn)
+            }
+            None => spawn(),
+        }
+        .map_err(|e| e.to_string())?;
 
         // Drop the slave handle in the parent so master reads receive EOF when child exits.
         drop(pair.slave);
@@ -3841,10 +3866,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // When an idle session next looks for a newer installed release.
         let handover_timing = handover::timing();
         let mut handover_at = Instant::now() + handover_timing.check_every;
+        let mut fuel_check = Instant::now();
         let mut exit_requested = false;
         // Whether the client's output reached its end after the client exited.
         let mut output_ended = true;
         let exit_code = loop {
+            // spec[impl mission.fuel.stop]
+            // Only this wrapper owns the child handles. Stop even while
+            // the client is busy, before forwarding input or a follow-up.
+            if self.config.fuel_stop_due(&mut fuel_check) {
+                active.kill_and_reap();
+                output_ended = false;
+                let _ = host_out.write_all(b"\r\n[vapor] This Mission crossed its fuel budget. Vapor stopped the session.\r\n");
+                break 1;
+            }
             let mut client_reported = false;
             if active.redraw_restore.is_some_and(|at| Instant::now() >= at) {
                 active.redraw_restore = None;
@@ -4688,6 +4723,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.trail_source.clone(),
                     active.conversation_source.clone(),
                 );
+                // A stop can arrive inside the admission or handoff loop.
+                if self.config.mission_fuel_stop() {
+                    fuel_check = Instant::now();
+                    continue;
+                }
                 if outcome == WalkOutcome::Withdrawn {
                     // The last check can consume EOF. Let the normal exit path
                     // settle the last frame before supervising another request.
@@ -6235,6 +6275,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::RequestReplacementLease { mut exclude } => {
+                    // A declined replacement has already run its normal
+                    // cleanup effect. Stop before trying another account.
+                    if self.config.mission_fuel_stop() {
+                        outcome = WalkOutcome::Withdrawn;
+                        break;
+                    }
                     timing.selecting();
                     let tried = exclude.clone();
                     for id in self.still_limited(now_secs()) {
@@ -6367,6 +6413,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 RotationEffect::StageAndSpawnReplacement { lease, handoff } => {
                     replacement_rechecks = 0;
                     staged = Some(handoff);
+                    if self.config.mission_fuel_stop() {
+                        let (cleanup, _) = rotation.step(RotationInput::ReplacementTimedOut {
+                            now_secs: now_secs(),
+                        });
+                        queue.extend(cleanup);
+                        continue;
+                    }
                     let mut rep = match self.spawn_for_lease(&lease, false) {
                         Ok(pty) => pty,
                         Err(reason) => {
@@ -6387,6 +6440,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                     let replacement_folders = allowed_folders(rep.provider, &self.config.cwd);
                     timing.admitting();
+                    let mut fuel_check = Instant::now();
                     let admission = wait_for_replacement_admission(
                         &mut rep,
                         self.config.admission_timeout,
@@ -6397,8 +6451,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             Instant::now(),
                             self.config.pace,
                         ),
+                        || self.config.fuel_stop_due(&mut fuel_check),
                     );
                     timing.admitted_or_declined();
+                    if self.config.mission_fuel_stop() {
+                        *pending_pty = Some(rep);
+                        let (cleanup, _) = rotation.step(RotationInput::ReplacementTimedOut {
+                            now_secs: now_secs(),
+                        });
+                        queue.extend(cleanup);
+                        continue;
+                    }
                     if matches!(admission, AdmissionResult::Limited(_)) {
                         self.note_limited(&rep.account);
                     }
@@ -6533,6 +6596,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 .is_some_and(|wm| !stage::watermark_unchanged(wm).unwrap_or(false)),
                         };
 
+                    let still_limited = still_limited && !self.config.mission_fuel_stop();
                     // Serialize the last input check and the target change. A key
                     // racing this transition stays on A and cancels the walk, or
                     // reaches B before automated prompt delivery. Never send it to
@@ -6718,7 +6782,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             &self.config.pace,
                             self.config.answer_status_query,
                             &mut watch,
-                            || !router.handoff_current(evidence.input_at_detection, replies_before),
+                            || {
+                                !router.handoff_current(evidence.input_at_detection, replies_before)
+                                    || self.config.mission_fuel_stop()
+                            },
                         )?;
                         let check = DeliveryCheck::after(
                             watch,
@@ -7149,7 +7216,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<LivePty, String> {
         let (mut spec, review_route) = self.build_spawn_spec_with_hook(&account, initial)?;
         mark_session_lines(&mut spec, self.inbox.is_some());
-        if let Some(run) = self.config.mission_run_id.as_deref() {
+        let mission = if let Some(run) = self.config.mission_run_id.as_deref() {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .ok_or("Missing Mission home directory")?;
@@ -7157,8 +7224,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let route = route.as_ref().ok_or("Missing Mission launch route")?;
             mission_routing::record_route(&home, run, lease.token, route)
                 .map_err(|e| e.to_string())?;
-            crate::trail::mission_segment_started(run, lease.token).map_err(|e| e.to_string())?;
-        }
+            Some((home, run, lease.token))
+        } else {
+            None
+        };
         // Only a launch that resumes a conversation is asked about copying one. The
         // profile's record of its login can be large, so it is read for those alone.
         // A fork is asked about a copy as a resume is, should the client ask.
@@ -7229,7 +7298,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             lease.provider,
             self.size.get(),
             identity,
-            self.config.mission_run_id.as_deref(),
+            mission,
             self.health.enabled(),
         )
         .inspect_err(|_| {
@@ -13453,6 +13522,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || false,
         );
         assert!(matches!(result, AdmissionResult::Limited(_)));
 
@@ -13464,6 +13534,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || false,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
     }
@@ -13515,6 +13586,33 @@ mod tests {
         }
     }
 
+    // spec[verify mission.fuel.stop]
+    #[test]
+    fn a_fuel_stop_interrupts_admission_before_the_replacement_is_ready() {
+        let (mut pty, sender, written, _) = idle_handoff_client();
+        sender.send(PtyEvent::Wake).unwrap();
+        sender
+            .send(PtyEvent::Output(
+                vapor_vt::samples::CLAUDE_IDLE.as_bytes().to_vec(),
+            ))
+            .unwrap();
+        let mut checks = 0;
+        let result = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+            || {
+                checks += 1;
+                checks == 2
+            },
+        );
+        assert!(matches!(result, AdmissionResult::TimedOut));
+        assert_eq!(checks, 2);
+        assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Output(_))));
+        assert!(written.0.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn replacement_admission_waits_for_the_clients_busy_or_blocked_report_to_clear() {
         // spec[verify session.rotation.at-limit]
@@ -13536,6 +13634,7 @@ mod tests {
                     Duration::from_secs(1),
                     &SessionApproval::new(true),
                     FolderAnswerer::finished(Instant::now()),
+                    || false,
                 );
                 assert_eq!(
                     matches!(result, AdmissionResult::Admitted),
@@ -15330,7 +15429,7 @@ fi
         account.provider = ProviderKind::Claude;
         account.host_id = Some(installation);
         account.pinned_host = Some(HostId("local".into()));
-        store.upsert_account(account).unwrap();
+        store.upsert_account(account.clone()).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, home.to_str().unwrap());
         config.mission_class = Some(WorkClass::Taste);
         let run = "mission-0123456789abcdef0123456789abcdef";
@@ -15338,7 +15437,7 @@ fi
         config.mission_run_id = Some(run.into());
         config.admission_timeout = Duration::from_secs(3);
         let launch_home = home.clone();
-        let outcome = PtySessionRunner::new(config, store)
+        let outcome = PtySessionRunner::new(config.clone(), store)
             .with_spawn_callback(move |_, _, _, _| {
                 assert!(
                     vapor_providers::mission_receipts::sources(&launch_home, run)
@@ -15366,6 +15465,55 @@ fi
                     home.to_str().unwrap()
                 ))
                 .join(format!("{}.jsonl", source.id))
+        );
+
+        // spec[verify mission.fuel.stop]
+        // A started, B could not exec, and C started. Only A and C have
+        // transcripts to price. Use the same isolated home and model offer.
+        let pool = LocalPoolStore::in_memory();
+        pool.upsert_account(account).unwrap();
+        let request = AcquireLeaseRequest {
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            provider: ProviderKind::Claude,
+            tier: config.tier,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let runner = PtySessionRunner::new(config, pool);
+        let mut replacement = runner.acquire(request, None).unwrap().unwrap();
+        replacement.token = LeaseToken(102);
+        let route = runner.mission_route.borrow().clone().unwrap();
+        // A NUL in an argument fails in spawn, after route selection.
+        runner
+            .mission_route
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .effort
+            .push('\0');
+        let Err(failed) = runner.spawn_for_lease(&replacement, false) else {
+            panic!("a NUL in a client argument must prevent spawn");
+        };
+        assert!(failed.contains("failed to spawn"), "{failed}");
+        runner.mission_route.replace(Some(route));
+        replacement.token = LeaseToken(103);
+        runner
+            .spawn_for_lease(&replacement, false)
+            .unwrap()
+            .kill_and_reap();
+        let priced = vapor_providers::mission_receipts::sources(&home, run)
+            .unwrap()
+            .expect("a failed spawn has no transcript");
+        assert_eq!(priced.len(), 2);
+        assert!(priced.contains(&sources[0]));
+        assert!(
+            priced
+                .iter()
+                .any(|(token, next)| { *token == replacement.token && next.id != source.id })
         );
     }
 

@@ -16,8 +16,6 @@ use vapor_kernel::{
 };
 use vapor_proto::{TaskOrigin, TaskRecord, TaskState};
 
-const SCHEMA: &str = include_str!("mission_shadow.sql");
-
 #[derive(Default, Debug, PartialEq, Eq, Serialize)]
 pub struct ImplicitMissionPlan {
     pub sessions: u64,
@@ -31,7 +29,9 @@ impl VaporStore {
     /// Enables just the host-local shadow on this store handle. New stores start off.
     pub fn enable_mission_shadow(&self, host: &str) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.conn.with_tx(|conn| conn.exec_batch(SCHEMA))?;
+        inner
+            .conn
+            .with_tx(|conn| conn.exec_batch(&crate::schema::optional()?.shadow))?;
         inner.mission_shadow_host = Some(host.to_owned());
         Ok(())
     }
@@ -555,7 +555,7 @@ impl ShadowWorker {
                 }
             }
             if staged {
-                conn.exec_batch(include_str!("mission_shadow_repair.sql"))?;
+                conn.exec_batch(&crate::schema::optional()?.repair)?;
             }
             for task in continuations {
                 enroll(conn, &self.host, &task, true)?;

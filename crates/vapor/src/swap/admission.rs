@@ -22,6 +22,7 @@ pub(super) fn wait_for_replacement_admission(
     timeout: Duration,
     gate: &SessionApproval,
     mut answerer: FolderAnswerer,
+    mut cancelled: impl FnMut() -> bool,
 ) -> AdmissionResult {
     let mut deadline = Instant::now() + timeout;
     let mut view = ScreenView::default();
@@ -37,7 +38,7 @@ pub(super) fn wait_for_replacement_admission(
             deadline += now.saturating_duration_since(last);
         }
         last = now;
-        if now >= deadline {
+        if now >= deadline || cancelled() {
             return AdmissionResult::TimedOut;
         }
         let remaining = deadline.saturating_duration_since(now).min(POLL_INTERVAL);

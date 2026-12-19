@@ -5,6 +5,7 @@
 use crate::{DaemonState, http::PrivateJson};
 mod capacity;
 pub(crate) mod forum_wake;
+mod live_fuel;
 use crate::scoped_settings::Snapshot;
 use axum::{
     Json, Router,
@@ -877,18 +878,23 @@ impl DaemonState {
                 Ok(n) => eprintln!("vapord: recorded {n} Forum answers the event log lacked"),
                 Err(error) => eprintln!("vapord: cannot reconcile Forum answers: {error}"),
             }
-            loop {
-                let now = DaemonState::now_secs();
-                let delay = match state.mission_tick(now).await {
-                    Ok(delay) => delay,
-                    Err(error) => {
-                        eprintln!("vapord: cannot reconcile Missions: {error}");
-                        60
-                    }
-                };
-                tokio::select! {_ = tokio::time::sleep(Duration::from_secs(delay)) => {}, _ = state.mission_wake().notified()=>{}}
-            }
+            // A slow price lookup must not hold up admissions or recovery.
+            tokio::join!(live_fuel::watch(&state), state.schedule_missions());
         })
+    }
+
+    async fn schedule_missions(&self) {
+        loop {
+            let now = DaemonState::now_secs();
+            let delay = match self.mission_tick(now).await {
+                Ok(delay) => delay,
+                Err(error) => {
+                    eprintln!("vapord: cannot reconcile Missions: {error}");
+                    60
+                }
+            };
+            tokio::select! {_ = tokio::time::sleep(Duration::from_secs(delay)) => {}, _ = self.mission_wake().notified()=>{}}
+        }
     }
 
     async fn mission_tick(&self, now: u64) -> Result<u64, String> {
@@ -968,21 +974,40 @@ async fn recover_with_backoff(
 }
 
 async fn measured(home: &FsPath, run: &MissionRun) -> Option<MeasuredFuel> {
-    use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
     let segments = mission_receipts::sources(home, &run.id).ok()??;
     let mut sources = Vec::with_capacity(segments.len());
     for (lease, source) in segments {
         let _ = vapor_providers::mission_routing::observe_route(home, &run.id, lease, &source);
         sources.push(source);
     }
+    price(run, &sources, Reading::Final).await
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Reading {
+    Live,
+    Final,
+}
+
+async fn price(
+    run: &MissionRun,
+    sources: &[mission_receipts::Source],
+    reading: Reading,
+) -> Option<MeasuredFuel> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let executable = crate::trail::executable()?;
     let bytes =
         serde_json::to_vec(&json!({"started_at_secs":run.started_at_secs,"sources":sources}))
             .ok()?;
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
-        let mut child = tokio::process::Command::new(executable)
-            .arg("mission-receipt")
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut command = tokio::process::Command::new(executable);
+        command.arg("mission-receipt");
+        if reading == Reading::Live {
+            command.arg("--live");
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -992,28 +1017,62 @@ async fn measured(home: &FsPath, run: &MissionRun) -> Option<MeasuredFuel> {
         let mut stdin = child.stdin.take()?;
         stdin.write_all(&bytes).await.ok()?;
         drop(stdin);
-        child.wait_with_output().await.ok()
+        let mut result = Vec::new();
+        child
+            .stdout
+            .take()?
+            .take(4097)
+            .read_to_end(&mut result)
+            .await
+            .ok()?;
+        if result.len() > 4096 || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        match reading {
+            Reading::Live => parse_reading(&result, Reading::Live),
+            Reading::Final => measured_receipt(&result),
+        }
     })
     .await
-    .ok()??;
-    if !result.status.success() || result.stdout.len() > 4096 {
-        return None;
-    }
-    measured_receipt(&result.stdout)
+    .ok()?
 }
 
 fn measured_receipt(bytes: &[u8]) -> Option<MeasuredFuel> {
-    let receipt: Value = serde_json::from_slice(bytes).ok()?;
-    if !receipt["reason"].is_null() {
+    parse_reading(bytes, Reading::Final)
+}
+
+fn parse_reading(bytes: &[u8], reading: Reading) -> Option<MeasuredFuel> {
+    // The two commands return disjoint objects. Decode fields directly so
+    // a duplicate amount cannot replace an earlier one before validation.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Observation {
+        observed_microfuel: i64,
+        basis: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        microfuel: i64,
+        basis: Option<String>,
+    }
+    if !bytes.trim_ascii_start().starts_with(b"{") {
         return None;
     }
-    let microfuel = receipt["microfuel"].as_i64().filter(|n| *n > 0)?;
-    let basis = match &receipt["basis"] {
-        Value::Null => None,
-        Value::String(id) => Some(id.clone()),
-        _ => return None,
+    let (amount, basis) = match reading {
+        Reading::Live => {
+            let value: Observation = serde_json::from_slice(bytes).ok()?;
+            (value.observed_microfuel, Some(value.basis))
+        }
+        Reading::Final => {
+            let value: Receipt = serde_json::from_slice(bytes).ok()?;
+            (value.microfuel, value.basis)
+        }
     };
-    MeasuredFuel::new(microfuel, basis).ok()
+    if amount <= 0 {
+        return None;
+    }
+    MeasuredFuel::new(amount, basis).ok()
 }
 
 #[cfg(test)]
@@ -1025,6 +1084,53 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
     use vapor_core::RoutingPolicy;
+
+    // spec[verify mission.fuel.stop]
+    #[test]
+    fn an_ambiguous_receipt_cannot_stop_a_pass_or_settle_it() {
+        let live = br#"{"observed_microfuel":1,"observed_microfuel":900,"basis":"live/v1"}"#;
+        let final_receipt = br#"{"microfuel":900,"microfuel":1,"basis":"final/v1"}"#;
+        assert_eq!(parse_reading(live, Reading::Live), None);
+        assert_eq!(measured_receipt(final_receipt), None);
+        for invalid in [
+            &br#"[900,"live/v1"]"#[..],
+            br#"{"microfuel":1,"basis":"one","basis":"two"}"#,
+            br#"{"observed_microfuel":1,"basis":"live/v1""#,
+        ] {
+            assert_eq!(parse_reading(invalid, Reading::Live), None);
+            assert_eq!(measured_receipt(invalid), None);
+        }
+    }
+
+    // spec[verify mission.fuel.stop]
+    #[test]
+    fn an_observation_cannot_settle_a_mission_even_with_a_second_amount() {
+        let read = |v| parse_reading(&serde_json::to_vec(&v).unwrap(), Reading::Live);
+        assert_eq!(
+            read(json!({"observed_microfuel":123,"basis":"live/v1"})),
+            MeasuredFuel::new(123, Some("live/v1".into())).ok()
+        );
+        assert_eq!(read(json!({"observed_microfuel":123})), None);
+        assert_eq!(
+            read(json!({"observed_microfuel":123,"microfuel":123,"basis":"live/v1"})),
+            None
+        );
+        assert_eq!(
+            read(json!({"observed_microfuel":123,"reason":"unpriced_call","basis":"live/v1"})),
+            None
+        );
+        assert_eq!(read(json!({"microfuel":123,"basis":"live/v1"})), None);
+        for sample in [
+            json!({"observed_microfuel":123,"basis":"live/v1"}),
+            json!({"observed_microfuel":123,"microfuel":123,"basis":"live/v1"}),
+            json!({"observed_microfuel":null,"microfuel":123,"basis":"live/v1"}),
+        ] {
+            assert_eq!(
+                measured_receipt(&serde_json::to_vec(&sample).unwrap()),
+                None
+            );
+        }
+    }
 
     #[test]
     fn only_complete_mission_receipts_name_a_charge_and_its_catalog() {

@@ -86,6 +86,153 @@ pub(super) struct Offer {
     prompt_revision: u64,
 }
 
+// spec[impl summary.turn.automatic] spec[impl helper.headroom]
+// Only the enrolled terminal can report an empty prompt. The target changes
+// with the wrapper, child, or lease. A busy frame changes the prompt revision.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct IdlePrompt {
+    lease: LeaseToken,
+    target: Target,
+    revision: u64,
+    pid: u32,
+}
+
+// The status report and the prompt travel on separate connections.
+// Only the initial forecast can wait for a prompt. For subsequent checks,
+// losing the observed prompt must immediately invalidate the forecast.
+#[derive(Default)]
+pub(crate) struct PendingPrompts(Vec<watch::Receiver<bool>>);
+
+impl PendingPrompts {
+    pub(crate) async fn ready(self) -> Option<()> {
+        if self.0.is_empty() {
+            return None;
+        }
+        // The terminal allows three seconds of quiet after the last input.
+        tokio::time::timeout(Duration::from_secs(4), async {
+            for mut prompt in self.0 {
+                prompt.wait_for(|idle| *idle).await.ok()?;
+            }
+            Some(())
+        })
+        .await
+        .ok()?
+    }
+}
+
+impl Sessions {
+    pub(crate) fn interrupt_prompt(&self, session: &str) {
+        if let Ok(sessions) = self.0.lock()
+            && let Some(live) = sessions.get(session)
+        {
+            live.prompt.send_replace(false);
+        }
+    }
+
+    // The task read lock covers the task, its registration, and the prompt.
+    pub(crate) fn idle_prompt(
+        &self,
+        state: &DaemonState,
+        task: &TaskRecord,
+        lease: LeaseToken,
+        pending: Option<&mut PendingPrompts>,
+    ) -> Option<IdlePrompt> {
+        if task.state != TaskState::Idle
+            || task.attention.is_some()
+            || task.facets.contains_key("vapor.mission")
+        {
+            return None;
+        }
+        let (subject, pid) = binding(state, task).ok()?;
+        let birth = vapor_os::peer::process_birth(pid)?;
+        let sessions = self.0.lock().ok()?;
+        let live = sessions.get(&subject.session_id)?;
+        if !live.matches(&subject, pid, &birth) {
+            return None;
+        }
+        if !*live.prompt.borrow() {
+            if let Some(pending) = pending {
+                let receiver = live.prompt.subscribe();
+                live.wake.send(()).ok()?;
+                pending.0.push(receiver);
+            }
+            return None;
+        }
+        let offer = live.input.as_ref()?;
+        offer
+            .available_for_summary(state, lease)
+            .then(|| IdlePrompt {
+                lease,
+                target: offer.target.clone(),
+                revision: offer.prompt_revision,
+                pid,
+            })
+    }
+
+    // Ask every terminal at once. An approval heartbeat can wake the poller,
+    // but only a new authenticated input poll can confirm an idle prompt.
+    pub(crate) async fn refresh_prompts(&self, prompts: &[IdlePrompt]) -> Option<()> {
+        if prompts.is_empty() {
+            return Some(());
+        }
+        let mut replies = Vec::with_capacity(prompts.len());
+        {
+            let sessions = self.0.lock().ok()?;
+            for prompt in prompts {
+                let live = sessions.get(&prompt.target.subject.session_id)?;
+                if !prompt.matches(live) {
+                    return None;
+                }
+                replies.push(live.prompt.subscribe());
+                live.wake.send_replace(());
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for mut reply in replies {
+                reply.changed().await.ok()?;
+                if !*reply.borrow() {
+                    return None;
+                }
+            }
+            Some(())
+        })
+        .await
+        .ok()?
+    }
+
+    pub(crate) fn while_idle<T>(
+        &self,
+        prompts: &[IdlePrompt],
+        reserve: impl FnOnce() -> T,
+    ) -> Option<T> {
+        if prompts.is_empty() {
+            return Some(reserve());
+        }
+        let sessions = self.0.lock().ok()?;
+        for prompt in prompts {
+            if !prompt.matches(sessions.get(&prompt.target.subject.session_id)?) {
+                return None;
+            }
+        }
+        Some(reserve())
+    }
+}
+
+impl IdlePrompt {
+    fn matches(&self, live: &Presence) -> bool {
+        live.pid == self.pid
+            && *live.prompt.borrow()
+            && live.input.as_ref().is_some_and(|offer| {
+                offer.lease == self.lease
+                    && offer.target == self.target
+                    && offer.prompt_revision == self.revision
+                    && offer.idle
+                    && !offer.waiting
+                    && offer.steering.is_none()
+            })
+    }
+}
+
 pub(super) fn routes() -> Router<DaemonState> {
     let mut router = Router::new();
     if cfg!(feature = "paired-session-input") {
@@ -367,20 +514,16 @@ fn dispatch(
                 }
             }
             let input = live.input.as_mut().ok_or(Error::NOT_FOUND)?;
-            if input.lease != lease.token
-                || !state.tokens().selection_recipient_current(
-                    &wrapper,
-                    &input.wrapper_generation,
-                    &input.receiver,
-                )
-                || vapor_os::peer::process_birth(input.receiver.binding.child_pid).as_ref()
-                    != Some(&input.child_birth)
-            {
+            if !input.current(state, lease.token) {
                 return Err(Error::CONFLICT);
             }
+            let receive = matches!(action, Action::Receive(..));
             let enqueue = matches!(action, Action::Send(_, _))
                 || matches!(&action,Action::Phone(cmd) if cmd.sending());
             let response = input.exchange(state, db, task, action, now)?;
+            if receive {
+                live.prompt.send_replace(input.idle && !input.waiting);
+            }
             if enqueue && (input.waiting || input.steering.is_some()) {
                 live.wake.send_replace(());
             }
@@ -390,6 +533,25 @@ fn dispatch(
 }
 
 impl Offer {
+    fn current(&self, state: &DaemonState, lease: LeaseToken) -> bool {
+        self.lease == lease
+            && state.tokens().selection_recipient_current(
+                &self.target.subject.session_id,
+                &self.wrapper_generation,
+                &self.receiver,
+            )
+            && vapor_os::peer::process_birth(self.receiver.binding.child_pid).as_ref()
+                == Some(&self.child_birth)
+    }
+
+    fn available_for_summary(&self, state: &DaemonState, lease: LeaseToken) -> bool {
+        self.idle
+            && !self.waiting
+            && self.steering.is_none()
+            && self.last.elapsed() < Duration::from_secs(10)
+            && self.current(state, lease)
+    }
+
     fn exchange(
         &mut self,
         state: &DaemonState,
@@ -708,6 +870,50 @@ impl Offer {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_prompt(
+    state: &DaemonState,
+    lease: &vapor_proto::Lease,
+    poll: u64,
+    idle: bool,
+) {
+    let lease = lease.clone();
+    let state = state.clone();
+    crate::blocking::run(move || {
+        let session = lease.session_id.0;
+        let pid = std::process::id();
+        let (wrapper, _) = state.tokens().issue(&session, "fixture").unwrap().unwrap();
+        let id = state.task_id_for_session(&session).unwrap();
+        let claim = ReceiveInput {
+            session_id: session.clone(),
+            instance: "c".repeat(32),
+            poll,
+            prompt_revision: 1,
+            idle,
+            steer_turn: None,
+            binding: vapor_proto::selection_effects::SelectionBinding {
+                pid,
+                child_pid: pid,
+                provider: lease.provider,
+                payer: lease.account_id.0,
+            },
+        };
+        let response = dispatch(
+            &state,
+            &state.vapor_store().unwrap(),
+            &id,
+            session,
+            Action::Receive(claim, None),
+            Some(pid),
+            &wrapper,
+        )
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(test)]

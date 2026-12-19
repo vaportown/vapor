@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use crate::session_approval::input::test_prompt;
 use vapor_proto::{SessionActivity, SessionId};
 
 async fn meter(state: &DaemonState, account: &AccountRecord, payer: &str) {
@@ -92,6 +93,7 @@ async fn automatic_summary_can_share_only_a_verified_idle_login() {
     let automatic = |own| state.helper_capacity_binding(id, own, true);
     assert!(automatic(None).await.is_none(), "no live wrapper");
     crate::session_approval::register_test_wrapper(&state, &lease.session_id);
+    test_prompt(&state, &lease, 1, true).await;
     let idle = automatic(None)
         .await
         .expect("a finished turn can use its idle login");
@@ -105,6 +107,11 @@ async fn automatic_summary_can_share_only_a_verified_idle_login() {
         "another turn began"
     );
     report(&state, &lease, SessionActivity::Idle);
+    assert!(
+        automatic(Some(helper.token)).await.is_none(),
+        "missing prompt"
+    );
+    test_prompt(&state, &lease, 2, true).await;
     assert!(automatic(Some(helper.token)).await.is_some());
     state.release_lease(helper.token).await.unwrap();
     meter(&state, &account, "another-payer").await;
@@ -123,6 +130,7 @@ async fn restart_requires_the_same_login_a_fresh_meter_and_a_live_wrapper() {
     let path = dir.path().join("pool.json");
     let host = state.host_id().clone();
     crate::session_approval::register_test_wrapper(&state, &lease.session_id);
+    test_prompt(&state, &lease, 1, true).await;
     assert!(
         state
             .helper_capacity_binding(&account.id, None, true)
@@ -148,7 +156,22 @@ async fn restart_requires_the_same_login_a_fresh_meter_and_a_live_wrapper() {
     meter(&restored, &account, "initial-payer").await;
     assert!(available().await.is_none(), "no local wrapper heartbeat");
     crate::session_approval::register_test_wrapper(&restored, &lease.session_id);
-    assert!(available().await.is_some(), "same login after a restart");
+    // The wrapper began a turn while the host was down. Its Working
+    // report was lost. A new approval sync says nothing about the PTY.
+    assert!(
+        available().await.is_none(),
+        "a heartbeat revived stale idle"
+    );
+    test_prompt(&restored, &lease, 1, false).await;
+    assert!(
+        available().await.is_none(),
+        "the reconnected wrapper is working"
+    );
+    test_prompt(&restored, &lease, 2, true).await;
+    assert!(
+        available().await.is_some(),
+        "the same wrapper confirms its empty prompt"
+    );
     assert!(restored.trail_lease_binding(lease.token).await.is_none());
     meter(&restored, &account, "different").await;
     assert!(available().await.is_none());
@@ -156,6 +179,7 @@ async fn restart_requires_the_same_login_a_fresh_meter_and_a_live_wrapper() {
     drop(restored);
     let again = reload();
     crate::session_approval::register_test_wrapper(&again, &lease.session_id);
+    test_prompt(&again, &lease, 1, true).await;
     meter(&again, &account, "different").await;
     assert!(
         again
@@ -179,16 +203,19 @@ async fn the_last_holder_to_go_idle_allows_the_summary_and_changes_the_forecast_
     let (state, account, first) = fixture(dir.path(), false).await;
     let capacity = || state.helper_capacity_binding(&account.id, None, true);
     crate::session_approval::register_test_wrapper(&state, &first.session_id);
+    test_prompt(&state, &first, 1, true).await;
     let one = capacity().await.unwrap();
     let other = acquire(&state, "second-wrapper").await;
     assert!(capacity().await.is_none());
     adopt(&state, &other).await;
     crate::session_approval::register_test_wrapper(&state, &other.session_id);
+    test_prompt(&state, &other, 1, true).await;
     let both = capacity().await.unwrap();
     assert!(both != one);
     report(&state, &first, SessionActivity::Working);
     assert!(capacity().await.is_none());
     report(&state, &first, SessionActivity::Idle);
+    test_prompt(&state, &first, 2, true).await;
     state.emit_event(PoolEvent::SessionStatus {
         session_id: other.session_id.clone(),
         activity: SessionActivity::NeedsYou,
@@ -201,6 +228,7 @@ async fn the_last_holder_to_go_idle_allows_the_summary_and_changes_the_forecast_
     });
     assert!(capacity().await.is_none());
     report(&state, &other, SessionActivity::Idle);
+    test_prompt(&state, &other, 2, true).await;
     assert!(capacity().await.as_ref() == Some(&both));
     assert!(state.release_lease(other.token).await.unwrap());
     assert!(capacity().await.as_ref() == Some(&one));
@@ -251,4 +279,139 @@ async fn missing_or_invalid_login_evidence_does_not_make_an_open_lease_available
     let local = LocalLeases::default();
     local.restore(&moved, state.host_id());
     assert!(!local.same_summary_owner(&changed, &binding));
+}
+
+// spec[verify summary.turn.automatic] spec[verify helper.headroom]
+#[tokio::test]
+async fn missing_attention_is_not_an_explicit_idle_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, account, lease) = fixture(dir.path(), false).await;
+    crate::session_approval::register_test_wrapper(&state, &lease.session_id);
+    test_prompt(&state, &lease, 1, true).await;
+    assert!(
+        state
+            .helper_capacity_binding(&account.id, None, true)
+            .await
+            .is_some()
+    );
+    report(&state, &lease, SessionActivity::NeedsYou);
+    assert!(
+        state
+            .helper_capacity_binding(&account.id, None, true)
+            .await
+            .is_none(),
+        "the task list hides a missing reason, but the summary cannot assume idle"
+    );
+}
+
+// spec[verify summary.turn.automatic] spec[verify helper.headroom]
+#[tokio::test]
+async fn a_turn_starting_during_consent_cannot_reserve_fuel() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, account, lease) = fixture(dir.path(), false).await;
+    crate::session_approval::register_test_wrapper(&state, &lease.session_id);
+    test_prompt(&state, &lease, 1, true).await;
+    let helper = acquire(&state, "summary").await;
+    let expected = state
+        .helper_capacity_binding(&account.id, Some(helper.token), true)
+        .await
+        .unwrap();
+    let (checking, started) = tokio::sync::oneshot::channel();
+    let (complete, done) = tokio::sync::oneshot::channel();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reserve = {
+        let calls = calls.clone();
+        move |_| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    };
+    let reservation = state.reserve_automatic_summary(
+        &account.id,
+        helper.token,
+        expected,
+        async {
+            checking.send(()).unwrap();
+            done.await.unwrap();
+            true
+        },
+        reserve,
+    );
+    let transition = async {
+        started.await.unwrap();
+        report(&state, &lease, SessionActivity::Working);
+        complete.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(reservation, transition);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "reserved for a busy wrapper"
+    );
+    assert_eq!(result, Err("capacity"));
+}
+
+// spec[verify summary.turn.automatic] spec[verify helper.headroom]
+#[tokio::test(start_paused = true)]
+async fn a_new_lease_during_the_final_prompt_check_defers_the_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, account, lease) = fixture(dir.path(), false).await;
+    crate::session_approval::register_test_wrapper(&state, &lease.session_id);
+    test_prompt(&state, &lease, 1, true).await;
+    let helper = acquire(&state, "summary").await;
+    let expected = state
+        .helper_capacity_binding(&account.id, Some(helper.token), true)
+        .await
+        .unwrap();
+    let mut request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
+    let reservation = || {
+        state.reserve_automatic_summary(
+            &account.id,
+            helper.token,
+            expected.clone(),
+            std::future::ready(true),
+            |_| Ok("reserved"),
+        )
+    };
+    // No poll arrives. Virtual time advances to the confirmation deadline.
+    assert_eq!(reservation().await, Err("capacity"));
+    request.mark_unchanged();
+    let respond = async {
+        request.changed().await.unwrap();
+        let late = acquire(&state, "late").await;
+        test_prompt(&state, &lease, 2, true).await;
+        late
+    };
+    let (rejected, late) = tokio::join!(reservation(), respond);
+    assert_eq!(rejected, Err("capacity"));
+    state.release_lease(late.token).await.unwrap();
+    let respond = async {
+        request.changed().await.unwrap();
+        test_prompt(&state, &lease, 3, true).await;
+    };
+    let (admitted, ()) = tokio::join!(reservation(), respond);
+    assert_eq!(admitted, Ok("reserved"));
+}
+
+// spec[verify summary.turn.automatic] spec[verify helper.headroom]
+#[tokio::test(start_paused = true)]
+async fn idle_status_can_arrive_before_the_empty_prompt_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, account, lease) = fixture(dir.path(), false).await;
+    crate::session_approval::register_test_wrapper(&state, &lease.session_id);
+    test_prompt(&state, &lease, 1, false).await;
+    let mut request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
+    let capacity = state.helper_capacity_binding(&account.id, None, true);
+    tokio::pin!(capacity);
+    tokio::select! {
+        biased;
+        _ = &mut capacity => panic!("reported capacity failure before the prompt arrived"),
+        result = request.changed() => result.unwrap(),
+    }
+    test_prompt(&state, &lease, 2, false).await;
+    test_prompt(&state, &lease, 3, true).await;
+    assert!(
+        capacity.await.is_some(),
+        "the same attempt can forecast headroom"
+    );
 }

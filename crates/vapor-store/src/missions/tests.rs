@@ -8,6 +8,202 @@ mod edit;
 
 const HOST: &str = "test-host";
 
+// spec[verify mission.fuel.stop]
+#[test]
+fn a_live_charge_includes_the_reservation_and_never_settles_the_pass() {
+    let dir = crate::TestDir::new("vapor-live-charge");
+    let path = dir.join("live.sqlite");
+    let db = VaporStore::open(&path, HOST).unwrap();
+    create(&db, MissionWake::At { at_secs: 100 });
+    let pass = db.mission_admit(HOST, 100).unwrap().unwrap();
+    let over = |db: &VaporStore, amount, now| {
+        db.mission_request_fuel_stop(
+            HOST,
+            &pass.id,
+            &MeasuredFuel::new(amount, None).unwrap(),
+            now,
+        )
+        .unwrap()
+    };
+    assert!(db.mission_live_passes(HOST).unwrap().is_empty());
+    assert!(!over(&db, 31, 100));
+    assert!(db.mission_claim_launch(HOST, &pass.id).unwrap());
+    assert_eq!(
+        db.mission_live_passes(HOST).unwrap(),
+        vec![(pass.clone(), false)]
+    );
+    let charge = MeasuredFuel::new(31, None).unwrap();
+    assert!(db.mission_live_passes("other-host").is_err());
+    assert!(
+        db.mission_request_fuel_stop("other-host", &pass.id, &charge, 100)
+            .is_err()
+    );
+    assert!(
+        !db.mission_request_fuel_stop(HOST, "unrelated", &charge, 100)
+            .unwrap()
+    );
+    let before = read_mission(&db, 100);
+    assert_eq!(before.balance_microfuel, 10);
+    let equal = over(&db, 30, 100);
+    let refilled = over(&db, 31, 101);
+    assert!(!equal);
+    assert!(!refilled, "the refill restores one unit");
+    assert_eq!(read_mission(&db, 100), before);
+    db.mission_command(
+        HOST,
+        &command(
+            "m",
+            "grant",
+            before.revision,
+            MissionAction::Grant { microfuel: 7 },
+        ),
+        100,
+    )
+    .unwrap();
+    let granted = over(&db, 37, 100);
+    let crossing = over(&db, 38, 100);
+    assert!(!granted);
+    assert!(crossing);
+    // The daemon can exit after recording the crossing but before it asks
+    // the wrapper to stop. Recovery must see it before another price lookup.
+    drop(db);
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let active = db.mission_live_passes(HOST).unwrap();
+    assert_eq!(active, vec![(pass.clone(), true)]);
+    assert!(over(&db, 38, 100));
+    let retained = over(&db, 38, 101);
+    assert!(retained, "refill cannot retract a committed crossing");
+    db.mission_checkpoint(HOST, &checkpoint(&pass.id, MissionWake::Manual), 100)
+        .unwrap();
+    let checkpointed = over(&db, 38, 100);
+    assert!(checkpointed, "a checkpoint does not prove exit");
+    let held = read_mission(&db, 100).balance_microfuel;
+    assert_eq!(held, 17);
+    db.mission_settle(HOST, &pass.id, Some(38), 100).unwrap();
+    let settled = read_mission(&db, 100).balance_microfuel;
+    assert_eq!(settled, -1);
+    let pending = over(&db, 38, 100);
+    assert!(!pending);
+    assert!(db.mission_live_passes(HOST).unwrap().is_empty());
+    println!(
+        "observation {}",
+        serde_json::json!({
+            "budget": {
+                "reserved": pass.reserved_microfuel, "available": before.balance_microfuel,
+                "stop_at_30": equal, "stop_at_31_after_refill": refilled
+            },
+            "grant": {"stop_at_37": granted, "stop_at_38": crossing},
+            "reopen": {
+                "pending": active[0].1, "after_refill": retained,
+                "after_checkpoint": checkpointed, "available": held
+            },
+            "receipt": {"pending": pending, "available": settled}
+        })
+    );
+}
+
+// spec[verify mission.fuel.stop]
+#[test]
+fn an_interrupted_turn_cannot_release_spent_fuel_to_the_next_signal() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    create(&db, MissionWake::At { at_secs: 100 });
+    let pass = db.mission_admit(HOST, 100).unwrap().unwrap();
+    assert!(db.mission_claim_launch(HOST, &pass.id).unwrap());
+    let live = MeasuredFuel::new(45, Some("live/v1".into())).unwrap();
+    assert!(
+        db.mission_request_fuel_stop(HOST, &pass.id, &live, 100)
+            .unwrap()
+    );
+    db.mission_checkpoint(HOST, &checkpoint(&pass.id, MissionWake::Manual), 100)
+        .unwrap();
+    let estimated = db.mission_settle(HOST, &pass.id, None, 100).unwrap();
+    assert_eq!(estimated.balance_microfuel, -15);
+    let run = db.mission_run(HOST, &pass.id).unwrap().unwrap();
+    assert!(run.estimated_settlement);
+    assert_eq!(run.actual_microfuel, None);
+    assert_eq!(run.price_basis, None);
+    assert_eq!(run.run.reserved_microfuel, 20);
+    assert_eq!(
+        db.mission_settle(HOST, &pass.id, None, 100).unwrap(),
+        estimated
+    );
+    let pending = db
+        .mission_command(
+            HOST,
+            &command(
+                "m",
+                "while-incomplete",
+                estimated.revision,
+                MissionAction::Wake,
+            ),
+            100,
+        )
+        .unwrap();
+    assert!(pending.pending_wake);
+    // Twenty seconds of refill after a 45-unit crossing still leaves only five.
+    assert!(db.mission_admit(HOST, 120).unwrap().is_none());
+    let actual = MeasuredFuel::new(47, Some("closed/v1".into())).unwrap();
+    let price = || {
+        db.mission_settle_receipt(HOST, &pass.id, Some(actual.clone()), 120)
+            .unwrap()
+    };
+    let settled = price();
+    assert_eq!(settled.balance_microfuel, 3);
+    assert_eq!(price(), settled);
+    let run = db.mission_run(HOST, &pass.id).unwrap().unwrap();
+    assert_eq!(run.actual_microfuel, Some(47));
+    assert_eq!(run.price_basis.as_deref(), Some("closed/v1"));
+    assert!(db.mission_admit(HOST, 136).unwrap().is_none());
+    assert!(db.mission_admit(HOST, 137).unwrap().is_some());
+}
+
+#[test]
+fn a_late_charge_keeps_another_interrupted_turn_on_hold_in_either_order() {
+    for newer_first in [false, true] {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        create(&db, MissionWake::At { at_secs: 100 });
+        let stop = |amount| {
+            let pass = db.mission_admit(HOST, 100).unwrap().unwrap();
+            assert!(db.mission_claim_launch(HOST, &pass.id).unwrap());
+            let live = MeasuredFuel::new(amount, None).unwrap();
+            assert!(
+                db.mission_request_fuel_stop(HOST, &pass.id, &live, 100)
+                    .unwrap()
+            );
+            db.mission_checkpoint(HOST, &checkpoint(&pass.id, MissionWake::Manual), 100)
+                .unwrap();
+            db.mission_settle(HOST, &pass.id, None, 100).unwrap();
+            pass.id
+        };
+        let first = stop(45);
+        for (id, action) in [
+            ("refill", MissionAction::Grant { microfuel: 50 }),
+            ("resume", MissionAction::Wake),
+        ] {
+            let revision = read_mission(&db, 100).revision;
+            db.mission_command(HOST, &command("m", id, revision, action), 100)
+                .unwrap();
+        }
+        let second = stop(40);
+        assert_eq!(read_mission(&db, 100).balance_microfuel, -5);
+        let mut charges = [(first, 46, -6), (second, 39, -4)];
+        if newer_first {
+            charges.reverse();
+        }
+        for (i, (id, price, interim)) in charges.into_iter().enumerate() {
+            let settled = db.mission_settle(HOST, &id, Some(price), 100).unwrap();
+            assert_eq!(settled.balance_microfuel, if i == 0 { interim } else { -5 });
+        }
+        let conn = db.inner.lock().unwrap();
+        assert!(
+            conn.conn
+                .query("SELECT run_id FROM mission_fuel_stops", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
 fn brief(wake: MissionWake) -> MissionBrief {
     MissionBrief {
         title: "Keep onboarding usable".into(),
@@ -290,6 +486,95 @@ fn old_measured_pass_reopens_without_inventing_a_price_basis() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get_i64(0), 12);
     assert_eq!(rows[0].get_opt_string(1), None);
+}
+
+// spec[verify trigger.overlap.no-second-session+2]
+// Exercise the event wake and launch boundary used by ordinary Missions.
+#[test]
+fn a_signal_during_a_fuel_stop_waits_for_exit_and_one_new_reservation() {
+    let dir = std::env::temp_dir().join(format!(
+        "vapor-signal-stop-{}",
+        crate::mission_shadow::mint_id(1).unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.db");
+    {
+        let db = VaporStore::open(&path, HOST).unwrap();
+        let event = MissionWake::Event {
+            key: "review.posted".into(),
+        };
+        let signal = |id: &str| {
+            let revision = read_mission(&db, 100).revision;
+            db.mission_command(
+                HOST,
+                &command(
+                    "m",
+                    id,
+                    revision,
+                    MissionAction::Signal {
+                        key: "review.posted".into(),
+                        event_id: id.into(),
+                    },
+                ),
+                100,
+            )
+            .unwrap()
+        };
+        create(&db, event.clone());
+        signal("first");
+        let run = db.mission_admit(HOST, 100).unwrap().unwrap();
+        assert!(db.mission_claim_launch(HOST, &run.id).unwrap());
+        let charge = MeasuredFuel::new(31, None).unwrap();
+        assert!(
+            db.mission_request_fuel_stop(HOST, &run.id, &charge, 100)
+                .unwrap()
+        );
+        assert!(signal("second").pending_wake);
+        assert!(db.mission_admit(HOST, 100).unwrap().is_none());
+        db.mission_checkpoint(HOST, &checkpoint(&run.id, event), 100)
+            .unwrap();
+    }
+    {
+        let db = VaporStore::open(&path, HOST).unwrap();
+        let live = db.mission_live_passes(HOST).unwrap();
+        assert_eq!(live.len(), 1);
+        let (pass, stopping) = &live[0];
+        assert!(stopping);
+        let id = &pass.id;
+        assert!(!db.mission_claim_launch(HOST, id).unwrap());
+        assert!(db.mission_admit(HOST, 100).unwrap().is_none());
+        let stopped = db.mission_settle(HOST, id, Some(31), 100).unwrap();
+        assert_eq!(stopped.balance_microfuel, -1);
+        assert!(db.mission_admit(HOST, 100).unwrap().is_none());
+        db.mission_command(
+            HOST,
+            &command(
+                "m",
+                "grant",
+                stopped.revision,
+                MissionAction::Grant { microfuel: 21 },
+            ),
+            100,
+        )
+        .unwrap();
+        let other = VaporStore::open(&path, HOST).unwrap();
+        let start = Barrier::new(2);
+        let runs = std::thread::scope(|scope| {
+            let admit = |db: &VaporStore| {
+                start.wait();
+                db.mission_admit(HOST, 100).unwrap()
+            };
+            let peer = scope.spawn(move || admit(&other));
+            [admit(&db), peer.join().unwrap()]
+        });
+        let mut admitted = runs.into_iter().flatten();
+        let next = admitted.next().unwrap();
+        assert!(admitted.next().is_none());
+        assert_ne!(next.id, *id);
+        let snapshot = db.mission_run(HOST, &next.id).unwrap().unwrap().admission;
+        assert_eq!(snapshot.pending_event.unwrap().event_id, "second");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

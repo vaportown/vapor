@@ -102,6 +102,13 @@ CREATE TABLE IF NOT EXISTS mission_capacity_holds (
 );
 CREATE INDEX IF NOT EXISTS mission_hold_run ON mission_capacity_holds(run_id);
 
+-- The stop survives a restart between measuring a crossing and notifying
+-- the wrapper. Only the final receipt can promote a price to mission_runs.
+CREATE TABLE IF NOT EXISTS mission_fuel_stops (
+    run_id TEXT PRIMARY KEY REFERENCES mission_runs(id) ON DELETE CASCADE,
+    observed INTEGER NOT NULL CHECK(observed>0)
+) WITHOUT ROWID;
+
 -- Keep a replayable allowance history only while a price is provisional.
 CREATE TABLE IF NOT EXISTS mission_fuel_anchors (
     mission TEXT PRIMARY KEY REFERENCES mission_records(id), snapshot TEXT NOT NULL

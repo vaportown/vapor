@@ -189,6 +189,7 @@ fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
                 Duration::from_secs(1),
                 &SessionApproval::new(false),
                 FolderAnswerer::finished(Instant::now()),
+                || false,
             );
             assert_eq!(
                 matches!(result, AdmissionResult::Exited),
@@ -2054,6 +2055,7 @@ fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question()
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::new(enabled, vec![allowed.into()], Instant::now(), pace),
+            || false,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
         assert!(written.0.lock().unwrap().is_empty());
@@ -2079,6 +2081,7 @@ fn a_newer_frame_can_clear_a_hidden_replacements_folder_question() {
         Duration::from_secs(1),
         &SessionApproval::new(true),
         FolderAnswerer::new(true, vec!["/other".into()], Instant::now(), pace),
+        || false,
     );
     assert!(matches!(result, AdmissionResult::Admitted));
     assert!(written.0.lock().unwrap().is_empty());
@@ -2105,6 +2108,7 @@ fn a_queued_redraw_cannot_turn_a_hidden_advisory_into_a_quota_refusal() {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || false,
         );
         assert!(written.text().is_empty());
         assert!(matches!(
@@ -2128,6 +2132,7 @@ fn codex_model_change_on_the_hidden_replacement_cannot_be_answered() {
         Duration::from_secs(1),
         &SessionApproval::new(true),
         FolderAnswerer::finished(Instant::now()),
+        || false,
     );
     assert!(written.text().is_empty());
     assert!(

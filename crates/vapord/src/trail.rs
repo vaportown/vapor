@@ -193,11 +193,7 @@ pub(crate) struct Capacity {
     pub at: u64,
     pub revision: u64,
     pub windows: Option<SummaryWindows>,
-    pub idle: Vec<(
-        vapor_proto::LeaseToken,
-        vapor_proto::session_approval::Subject,
-        u32,
-    )>,
+    pub idle: Vec<crate::session_approval::input::IdlePrompt>,
 }
 
 #[derive(Clone)]

@@ -15,7 +15,7 @@ use vapor_proto::missions::edit::{
 const REVIEW_SECONDS: u64 = 600;
 
 fn setup(db: &SqliteConn) -> Result<(), String> {
-    db.exec_batch(include_str!("../digest_calls.sql"))?;
+    db.exec_batch(&crate::schema::optional()?.calls)?;
     db.exec_batch("CREATE TABLE IF NOT EXISTS mission_edit_calls (
         request TEXT PRIMARY KEY, input_hash TEXT NOT NULL, host TEXT NOT NULL,
         mission TEXT NOT NULL, revision INTEGER NOT NULL, proposal TEXT UNIQUE,

@@ -1,8 +1,9 @@
 ---------------------------- MODULE MissionFuel ----------------------------
 (*
  * Design check for spec[ref mission.fuel.stop] and spec[ref mission.fuel.only-missions+2].
- * The implementation tests cover session admission and reservation. This
- * model proposes the turn receipt and stop protocol beyond that boundary.
+ * The runtime projects spend from complete priced turns and commits the
+ * debit on settlement. The model abstracts that as an atomic receipt and
+ * stop decision. It does not bound pricing or delivery time.
  *
  * One running session receives two metered turns. The first leaves one unit.
  * The second reaches the budget or crosses it. Only a crossing requires a

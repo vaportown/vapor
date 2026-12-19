@@ -1320,42 +1320,53 @@ impl Job<'_> {
             let signed_in = crate::trail::claude_status(bin, profile)
                 .await
                 .and_then(|status| crate::trail::claude_identity(&status, profile));
-            if signed_in.as_ref() != Some(&meter.identity)
-                || self
-                    .state
-                    .helper_capacity_binding(&account.id, Some(token), true)
-                    .await
-                    .as_ref()
-                    != Some(&meter)
-            {
+            if signed_in.as_ref() != Some(&meter.identity) {
                 return Err("capacity");
             }
         }
         let db = self.db.clone();
-        let authority = self.authority.clone();
-        let grant = self.grant.clone();
         let m = route.model.clone();
-        let effort = route.effort.clone();
-        if let Authority::Automatic(a) = &authority
-            && !automatic::current(self.state, a).await
-        {
-            return Err("withdrawn");
-        }
-        crate::blocking::run(move || {
-            let at = DaemonState::now_secs();
-            match authority {
-                Authority::Manual(effect) => {
-                    db.reserve_digest(&effect, generation, previous, &m, quote, at)
-                }
-                Authority::Automatic(a) => {
-                    db.reserve_summary(&a, &grant, (generation, previous), (&m, &effort), quote, at)
-                }
+        match self.authority.clone() {
+            Authority::Manual(effect) => crate::blocking::run(move || {
+                db.reserve_digest(
+                    &effect,
+                    generation,
+                    previous,
+                    &m,
+                    quote,
+                    DaemonState::now_secs(),
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or("budget"),
+            Authority::Automatic(approval) => {
+                let grant = self.grant.clone();
+                let effort = route.effort.clone();
+                self.state
+                    .reserve_automatic_summary(
+                        &account.id,
+                        token,
+                        meter,
+                        automatic::current(self.state, &approval),
+                        {
+                            let approval = approval.clone();
+                            move |at| {
+                                db.reserve_summary(
+                                    &approval,
+                                    &grant,
+                                    (generation, previous),
+                                    (&m, &effort),
+                                    quote,
+                                    at,
+                                )
+                            }
+                        },
+                    )
+                    .await
             }
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or("budget")
+        }
     }
 
     async fn infer(
