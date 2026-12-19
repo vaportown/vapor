@@ -4,10 +4,10 @@
 //! Deliver a single handoff while the replacement redraws its editor.
 
 use super::{
-    CodexState, LivePty, POLL_INTERVAL, PROMPT_DRAWN_STEPS, Pace, ProgramStatus, PromptDelivery,
-    ProviderKind, PtyEvent, RecoveryOutcome, ScreenClassification, SessionActivity, at_work,
-    classify, health, is_admitted_state, osc_status_for_screen, shows_draft, to_vt_provider,
-    typed_input,
+    AntigravityState, CodexState, LivePty, POLL_INTERVAL, PROMPT_DRAWN_STEPS, Pace, ProgramStatus,
+    PromptDelivery, ProviderKind, PtyEvent, RecoveryOutcome, ScreenClassification, SessionActivity,
+    at_work, classify, health, is_admitted_state, osc_status_for_screen, shows_draft,
+    to_vt_provider, typed_input,
 };
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -183,7 +183,7 @@ impl LivePty {
         };
         let drawing = |pty: &Self| {
             before_key(pty, true)
-                && (!matches!(pty.provider, ProviderKind::Codex | ProviderKind::Claude)
+                && (!matches!(pty.provider, ProviderKind::Codex | ProviderKind::Claude | ProviderKind::Antigravity)
                     || !pty.screen.frame_complete()
                     || echo_current(pty, false)
                     // A partial echo can repaint through a bare prompt mark
@@ -194,6 +194,7 @@ impl LivePty {
                         && matches!(
                             classify(provider, &pty.screen),
                             ScreenClassification::Codex(CodexState::Unknown)
+                                | ScreenClassification::Antigravity(AntigravityState::Unknown)
                         )))
         };
         // Wait for the text to be drawn: some output since typing, then a quiet moment.
@@ -222,8 +223,10 @@ impl LivePty {
                 // Both clients can redraw their welcome banner after taking
                 // the paste. Wait for the draft within the same deadline,
                 // without pasting twice or submitting a blank editor.
-                !matches!(pty.provider, ProviderKind::Codex | ProviderKind::Claude)
-                    || echo_current(pty, true)
+                !matches!(
+                    pty.provider,
+                    ProviderKind::Codex | ProviderKind::Claude | ProviderKind::Antigravity
+                ) || echo_current(pty, true)
             },
             drawing,
         )?;

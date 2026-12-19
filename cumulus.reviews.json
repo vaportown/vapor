@@ -205,9 +205,9 @@
   },
   "health.recovery": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Merge of main 4df66bdf into the 0.7.75 candidate. For this claim main changed the Codex turn readers in vapor-providers and the continuity tests, reviewed there on dc95a95c with 180 extended PTY tests and 488 provider tests. This branch changed private_file.rs and swap.rs: the Unix reader still opens relative to the checked directory, Windows checks each ancestor and the opened file, and the wrapper applies its own variables over the PTY builder base, which on Unix are the same values. The two sides touch different files. On the merged tree on a second Mac, strict workspace Clippy passed, all 489 provider tests passed, and 248 wrapper tests for switching, rotation and health passed. 173 of the 180 extended PTY tests and 16 of the 18 default ones passed in a run on a machine at a load average above 20. The nine that failed each passed three of three runs alone, including the cleared editor without work and the late receipt without duplicate input.",
-    "fingerprint": "b06775ce3949c1543108d66e5604e175844457f61a51a959c70c989a76c55083"
+    "date": "2026-12-19",
+    "evidence": "crates/vapor/src/swap/prompt.rs on fix/agy-handoff-banner: Antigravity joins Codex and Claude Code in waiting for the full pasted handoff before Enter, and an Antigravity frame with no recognizable editor between draft frames keeps the wait open. Handoff delivery outcomes, health counters, denominators, and the submitted/unconfirmed/started states in docs/health.md are unchanged. Ran cargo test -p vapor --test e2e_pty_rotation -- --include-ignored (200 passed, including the new real_pty_antigravity_banner_redraw_waits_for_the_pasted_handoff, which reproduced \"the editor changed after the handoff was typed\" without the change) and cargo test --workspace.",
+    "fingerprint": "c38da846916d5e1746678ad750d660fdd6bc999e5b10a018db24b2e680df2836"
   },
   "health.screen-labels": {
     "assessment": "supported",

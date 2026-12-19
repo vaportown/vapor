@@ -3423,6 +3423,51 @@ perl -e '
         assert!(captured.contains("HANDOFF_ACCEPTED"), "{captured}");
     }
 
+    // Regression: Antigravity drew a startup banner and echoed a long pasted handoff over
+    // several frames. Vapor took the first quiet moment as the finished echo, found the
+    // draft incomplete, and left the handoff typed but unsent.
+    fn real_pty_antigravity_banner_redraw_waits_for_the_pasted_handoff() {
+        let dir = unique_temp_dir("agy-banner");
+        let idle = frame_file(&dir, "idle", samples::ANTIGRAVITY_IDLE);
+        let working = frame_file(&dir, "working", samples::ANTIGRAVITY_WORKING);
+        // Each frame goes out in one write, as the client draws it: the banner above an
+        // editor that shows the first words of the paste, then the whole paste.
+        let draw = frame_file(
+            &dir,
+            "draw.pl",
+            r#"
+  binmode STDOUT, ":utf8"; $| = 1;
+  my ($part, $h) = @ARGV;
+  if ($part eq "partial") { $h = substr($h, 0, 30) } else { $h =~ s/(.{56})/$1\r\n  /g }
+  my $rule = "\x{2500}" x 60;
+  print "\e[2J\e[H \x{2503} Introducing Gemini Helium\r\n \x{2503} esc to dismiss\r\n"
+    . "$rule\r\n> $h\r\n$rule\r\n? for shortcuts       auto \x{b7} Gemini Neon \x{b7} high";"#,
+        );
+        let script = dir.join("mock_claude_b.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 20\ncat '{idle}'\n\
+                 {READ_HANDOFF}\nperl '{draw}' partial \"$handoff\"\n\
+                 stty raw -echo min 0 time 3\n\
+                 dd bs=1 count=1 of=early 2>/dev/null\n\
+                 test ! -s early || exit 9\n\
+                 stty raw -echo min 0 time 20\nperl '{draw}' full \"$handoff\"\n\
+                 {READ_ENTER}\ncat '{working}'\nprintf '\\r\\nHANDOFF_ACCEPTED'\n"
+            ),
+        );
+        let (_, sink) = event_log();
+        let captured = run_blocked_handoff_to(
+            &dir,
+            ProviderKind::Claude,
+            ProviderKind::Antigravity,
+            ANSWER_STEP,
+            None,
+            sink,
+        );
+        assert!(captured.contains("HANDOFF_ACCEPTED"), "{captured}");
+    }
+
     fn real_pty_rotation_reports_a_limit_after_enter_without_another_redraw() {
         check_handoff_response(
             ProviderKind::Claude,
@@ -3633,6 +3678,18 @@ perl -e '
         input: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
         sink: impl Fn(PoolEvent) + Send + Sync + 'static,
     ) -> String {
+        run_blocked_handoff_to(dir, provider, provider, step, input, sink)
+    }
+
+    /// [`run_blocked_handoff`] from a harness of `provider` to one of `target`.
+    fn run_blocked_handoff_to(
+        dir: &Path,
+        provider: ProviderKind,
+        target: ProviderKind,
+        step: Duration,
+        input: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+        sink: impl Fn(PoolEvent) + Send + Sync + 'static,
+    ) -> String {
         let cfg_a = dir.join("cfg-a");
         let cfg_b = dir.join("cfg-b");
         fs::create_dir_all(&cfg_a).unwrap();
@@ -3651,10 +3708,12 @@ perl -e '
         write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
         let script_b = dir.join("mock_claude_b.sh");
         let store = LocalPoolStore::in_memory();
-        for (key, label, path) in [("a", "Account A", &cfg_a), ("b", "Account B", &cfg_b)] {
-            let mut account =
-                make_claude_account(&format!("{}:{key}", provider.as_str()), label, path);
-            account.provider = provider;
+        for (key, label, path, kind) in [
+            ("a", "Account A", &cfg_a, provider),
+            ("b", "Account B", &cfg_b, target),
+        ] {
+            let mut account = make_claude_account(&format!("{}:{key}", kind.as_str()), label, path);
+            account.provider = kind;
             store.upsert_account(account).unwrap();
         }
         let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
@@ -9135,6 +9194,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_claude_startup_redraw_waits_for_the_pasted_handoff,
+        real_pty_antigravity_banner_redraw_waits_for_the_pasted_handoff,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
         real_pty_waits_at_the_limit_and_moves_when_a_harness_resets,
         real_pty_codex_warning_after_a_submitted_turn_without_a_spinner,
