@@ -116,33 +116,52 @@ impl Host {
             .snapshot
             .accounts
             .iter()
-            .any(|a| host.eligible(a, host.snapshot.generated_at_secs))
+            .any(host.eligible(&host.snapshot))
         {
             return Err(NO_PROVIDER);
         }
         Ok(host)
     }
 
-    fn eligible(&self, account: &AccountRecord, now: u64) -> bool {
-        account.provider == self.provider
-            && local_enrollment(account, Some(&self.installation), &local_hostname())
-            && is_account_eligible(
-                account,
-                account.pinned_host.as_ref().unwrap_or(&self.installation),
-                &[],
-                false,
-                now,
-            )
+    // spec[impl harness.slot.exclusive-switching]
+    fn eligible<'a>(&'a self, pool: &'a PoolSnapshot) -> impl Fn(&AccountRecord) -> bool + 'a {
+        let hostname = local_hostname();
+        let installation = Some(&self.installation);
+        let owner = vapor_providers::antigravity::local_owner(
+            pool.accounts.iter(),
+            installation,
+            &hostname,
+        )
+        .map(|row| &row.id);
+        move |account| {
+            let local = if account.provider == ProviderKind::Antigravity {
+                Some(&account.id) == owner
+            } else {
+                local_enrollment(account, installation, &hostname)
+            };
+            account.provider == self.provider
+                && local
+                && is_account_eligible(
+                    account,
+                    account.pinned_host.as_ref().unwrap_or(&self.installation),
+                    &[],
+                    false,
+                    pool.generated_at_secs,
+                )
+        }
     }
 
     fn lease_request(&self) -> Result<AcquireLeaseRequest, &'static str> {
         let mut id = [0; 16];
         SystemRandom::new().fill(&mut id).map_err(|_| NO_HOST)?;
-        let now = self.snapshot.generated_at_secs;
-        let first = vapor_core::ranking::rank_accounts(&self.snapshot.accounts, now)
-            .into_iter()
-            .find(|a| self.eligible(a, now))
-            .ok_or(NO_PROVIDER)?;
+        let eligible = self.eligible(&self.snapshot);
+        let first = vapor_core::ranking::rank_accounts(
+            &self.snapshot.accounts,
+            self.snapshot.generated_at_secs,
+        )
+        .into_iter()
+        .find(|a| eligible(a))
+        .ok_or(NO_PROVIDER)?;
         Ok(AcquireLeaseRequest {
             session_id: SessionId(format!("app-{:032x}", u128::from_be_bytes(id))),
             host_id: first
@@ -155,7 +174,7 @@ impl Host {
                 .snapshot
                 .accounts
                 .iter()
-                .filter(|a| !self.eligible(a, now))
+                .filter(|a| !eligible(a))
                 .map(|a| a.id.clone())
                 .collect(),
             allow_model_fallback: false,
@@ -188,16 +207,18 @@ impl Host {
                 .await
                 .map_err(|_| TIMEOUT)?
                 .map_err(|_| NO_HOST)?;
+            let eligible = self.eligible(&current);
             let account = current
                 .accounts
-                .into_iter()
+                .iter()
                 .find(|a| {
                     a.id == lease.account_id
-                        && self.eligible(a, current.generated_at_secs)
+                        && eligible(a)
                         && a.pinned_host
                             .as_ref()
                             .is_none_or(|pinned| pinned == &lease.host_id)
                 })
+                .cloned()
                 .ok_or(NO_PROVIDER)?;
             tokio::task::spawn_blocking(move || {
                 vapor_providers::agent::complete(&account, &prompt.system, &prompt.user, &|| {
@@ -305,13 +326,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_the_requested_local_provider_can_get_the_lease() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = LocalPoolStore::open(temp.path().join("pool.json")).unwrap();
-        let mut account = AccountRecord {
-            id: AccountId("codex:a".into()),
-            provider: ProviderKind::Codex,
+    fn account(provider: ProviderKind, id: &str) -> AccountRecord {
+        AccountRecord {
+            id: AccountId(id.into()),
+            provider,
             label: "Local".into(),
             host_id: None,
             pinned_host: None,
@@ -322,7 +340,14 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: false,
             facets: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn only_the_requested_local_provider_can_get_the_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = LocalPoolStore::open(temp.path().join("pool.json")).unwrap();
+        let mut account = account(ProviderKind::Codex, "codex:a");
         store.upsert_account(account.clone()).unwrap();
         account.id = AccountId("codex:b".into());
         account.host_id = Some(HostId("different-installation".into()));
@@ -339,6 +364,48 @@ mod tests {
         assert!(!request.allow_cross_provider && !request.allow_model_fallback);
         assert_eq!(request.exclude_accounts, vec![account.id]);
         assert_eq!(request.host_id, host.installation);
+    }
+
+    // spec[verify harness.slot.exclusive-switching]
+    #[test]
+    fn app_requests_use_the_active_pin_and_never_offer_a_held_login() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = LocalPoolStore::open(temp.path().join("pool.json")).unwrap();
+        let installation = HostId("app-install".into());
+        let mut alias = account(ProviderKind::Antigravity, "agy:local");
+        alias.pinned_host = Some(HostId(local_hostname()));
+        let mut owner = account(ProviderKind::Antigravity, "agy:work");
+        owner.host_id = Some(installation.clone());
+        owner.pinned_host = Some(installation.clone());
+        owner.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            json!({"state":"active"}),
+        );
+        let mut host = Host {
+            snapshot: store.snapshot().unwrap(),
+            client: VaporClient::standalone(store),
+            installation,
+            provider: ProviderKind::Antigravity,
+        };
+        for reverse in [false, true] {
+            host.snapshot.accounts = vec![alias.clone(), owner.clone()];
+            if reverse {
+                host.snapshot.accounts.reverse();
+            }
+            let request = host.lease_request().unwrap();
+            assert_eq!(request.host_id, host.installation);
+            assert_eq!(request.exclude_accounts, vec![alias.id.clone()]);
+            let active = host
+                .snapshot
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == owner.id)
+                .unwrap();
+            active.readiness = AccountReadiness::Held {
+                reason: "pause".into(),
+            };
+            assert!(matches!(host.lease_request(), Err(NO_PROVIDER)));
+        }
     }
 
     #[test]

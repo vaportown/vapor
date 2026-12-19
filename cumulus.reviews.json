@@ -1,9 +1,9 @@
 {
   "agents.sdk": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Protocol 1, VaporAgents tree 4cb6205d. The use-agent-sdk replay compiled the Swift 6 guide and passed 59 tests with the CLI and disposable daemon from bc95a491. Passive checks made no model or CLI requests. A sleeping helper offered Start. Model files alone, hidden reasoning, and tool envelopes failed to confirm a sample. Cancellation dropped a late status. The private socket and scripted clients covered separate approval, provider and protocol mismatches, slot release, and two-turn tool calls. A follow-up read the restored file. Competing creations saved one file and removal needed approval. Earlier isolated model evidence on fd0155b9 used Gemma 4 E2B with networking blocked. This replay used no installed weights, signed app connection, or live subscriptions.",
-    "fingerprint": "6fa2aba25ea7df8f65791a656803177b2056fab38bed854d18581a41c9fcbe26"
+    "date": "2026-12-19",
+    "evidence": "On 5cddeb07 with active login selection in command/agent.rs and the two-login replay, swift run agent-example demo read nine seconds. The use-agent-sdk walk passed 59 Swift tests and two turns per provider with scripted replies. Setup and cancellation tests checked that opening the picker sends no status request and discards a late status after a switch. Protocol and approval tests withheld prompts on a mismatch or changed preview. The held Antigravity login stayed unavailable through its old name. Workspace tests checked file identity, follow-up bytes, exclusive creation, and confirmation before removal. This run used temporary files and a disposable daemon without a signed app or model weights.",
+    "fingerprint": "688e492b19a813e12331164a77036bdf8f7c10a24bc0da137a8173a3988b2254"
   },
   "apps.terminal": {
     "assessment": "supported",

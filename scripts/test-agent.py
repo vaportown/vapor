@@ -212,7 +212,23 @@ def replay(vapor, home, env, account, _frame, request, _running, _person):
         shim.chmod(0o700)
         provider = "antigravity" if name == "agy" else name
         fixture = dict(account, id=f"{provider}:fixture", provider=provider)
+        if name == "agy":
+            fixture["pinned_host"] = "local"
         assert request("/v1/accounts", fixture)[0] // 100 == 2
+
+    # spec[verify harness.slot.exclusive-switching]
+    # Two local names point to one login. The legacy name sorts first and
+    # uses a different spelling of the local host than the active slot.
+    installation = request("/v2/meta")[1]["host"]
+    active = dict(account, id="antigravity:work", provider="antigravity",
+                  host_id=installation, pinned_host=installation,
+                  facets={"vapor-exclusive-slot": {"state": "active"}})
+    assert request("/v1/accounts", active)[0] // 100 == 2
+    assert request("/v1/accounts/antigravity:work/hold", {"reason": "pause"})[0] // 100 == 2
+    with start("agy") as child:
+        hello = read(child.stdout)
+        assert not hello["ready"] and hello["issue"] == "providerUnavailable", hello
+    assert request("/v1/accounts/antigravity:work/unhold", {})[0] // 100 == 2
 
     with start("codex", VAPOR_SESSION_ID="session") as child:
         assert read(child.stdout)["ready"] is False
