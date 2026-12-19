@@ -46,8 +46,9 @@ impl crate::TuiState {
     }
 
     // spec[impl session.live.freshness]
-    pub(crate) fn poll_input(
+    pub(super) fn poll_input(
         &self,
+        guard: &crate::TerminalGuard,
         timeout: Duration,
         feed_ready: &impl Fn() -> Option<bool>,
     ) -> std::io::Result<bool> {
@@ -55,7 +56,7 @@ impl crate::TuiState {
             timeout,
             self.watch_feed(feed_ready().is_some()),
             || feed_ready() == Some(true),
-            crossterm::event::poll,
+            |wait| guard.poll(wait),
         )
     }
 }

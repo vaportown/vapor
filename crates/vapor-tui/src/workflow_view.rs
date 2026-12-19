@@ -9,14 +9,13 @@ use crate::{
 };
 use crossterm::event::{self, Event, KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
-    Frame, Terminal,
-    backend::CrosstermBackend,
+    Frame,
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::Line,
     widgets::{Paragraph, Wrap},
 };
-use std::{cell::Cell, io};
+use std::{cell::Cell, io, time::Duration};
 pub use vapor_app_core::workflow_preview::catalog;
 use vapor_app_core::workflow_preview::{Example, Selection, Workflow};
 use vapor_proto::surface;
@@ -236,14 +235,16 @@ impl WorkflowPanel {
 }
 
 pub fn run(mut panel: WorkflowPanel) -> io::Result<()> {
-    let _guard = TerminalGuard::enter()?;
+    let guard = TerminalGuard::enter()?;
     let no_color = crate::graphics::no_color();
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut screen = crate::Screen::open()?;
+    let terminal = &mut screen.0;
     loop {
         terminal.draw(|frame| {
             panel.draw(frame);
             crate::ui::finish_frame(frame, no_color);
         })?;
+        while !guard.poll(Duration::from_millis(250))? {}
         match event::read()? {
             Event::Key(event) if crate::scroll::navigable_event(event) && panel.key(event.code) => {
                 return Ok(());
@@ -416,6 +417,7 @@ impl LinkedWorkflows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {

@@ -1432,7 +1432,9 @@ pub async fn run_from_env() -> ExitCode {
             ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            use std::io::Write;
+            // The terminal that closed during the command can also own stderr.
+            let _ = writeln!(std::io::stderr(), "error: {err}");
             telemetry.finish(crate::telemetry::Outcome::Failed);
             ExitCode::from(1)
         }
