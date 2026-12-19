@@ -181,6 +181,17 @@ pub(crate) fn live_wrapper_pid(
         .then_some(pid)
 }
 
+/// Use the same local process and freshness proof as interactive controls.
+/// The caller holds the task read lock while collecting this snapshot.
+pub(crate) fn idle_wrapper(state: &DaemonState, task: &TaskRecord) -> Option<(Subject, u32)> {
+    if task.state != TaskState::Idle || task.attention.is_some() {
+        return None;
+    }
+    let (subject, _) = binding(state, task).ok()?;
+    let pid = live_wrapper_pid(state, task, &subject)?;
+    Some((subject, pid))
+}
+
 impl Presence {
     fn matches(&self, subject: &Subject, pid: u32, birth: &str) -> bool {
         self.subject == *subject
@@ -456,6 +467,28 @@ async fn sync(
             Err(Error::FORBIDDEN)
         }
     }))
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_wrapper(state: &DaemonState, session: &vapor_proto::SessionId) {
+    let request = Synchronize {
+        sequence: 1,
+        session_id: session.0.clone(),
+        instance: "c".repeat(32),
+        limits: Limits {
+            permissions: vapor_proto::session_approval::PermissionMode::Review,
+            launch_questions: false,
+            transient_retries: true,
+        },
+        applied_revision: None,
+    };
+    synchronize(
+        state,
+        Some(Peer::Process(std::process::id())),
+        &request,
+        true,
+    )
+    .unwrap();
 }
 
 #[cfg(test)]

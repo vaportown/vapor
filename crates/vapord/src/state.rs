@@ -18,6 +18,8 @@ mod rex_recovery;
 mod rotation_probe;
 #[cfg(test)]
 mod slot_owner;
+#[cfg(test)]
+mod summary_capacity_tests;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -5462,7 +5464,7 @@ impl DaemonState {
         id: &AccountId,
         own: Option<LeaseToken>,
     ) -> Option<(String, u64)> {
-        self.helper_capacity_binding(id, own)
+        self.helper_capacity_binding(id, own, false)
             .await
             .map(|capacity| (capacity.identity.key, capacity.at))
     }
@@ -5471,6 +5473,7 @@ impl DaemonState {
         &self,
         id: &AccountId,
         own: Option<LeaseToken>,
+        automatic: bool,
     ) -> Option<crate::trail::Capacity> {
         let ledger = self.inner.ledger.read().await;
         let account = ledger.get_account(id)?;
@@ -5492,17 +5495,55 @@ impl DaemonState {
                 .current(account, now)
         };
         let bound = current(account)?;
+        let mut shared = Vec::new();
         for lease in ledger.leases().filter(|lease| {
             lease.expires_at_secs > now
                 && Some(lease.token) != own
                 && lease.provider == account.provider
         }) {
-            let other = ledger.get_account(&lease.account_id)?;
-            if lease.account_id == *id || current(other)?.key == bound.key {
+            if lease.account_id == *id {
+                if !automatic || account.provider != ProviderKind::Claude {
+                    return None;
+                }
+                shared.push(lease);
+            } else if current(ledger.get_account(&lease.account_id)?)?.key == bound.key {
                 return None;
             }
         }
-        Some(bound.capacity())
+        let mut capacity = bound.capacity();
+        // spec[impl summary.turn.automatic] spec[impl helper.headroom]
+        // A wrapper keeps its lease between turns. Only automatic summaries
+        // can share that login, and only while every holder is verifiably idle.
+        // Include the holders in the evidence rechecked after each forecast.
+        if !shared.is_empty() {
+            let tasks = self.inner.tasks.read().ok()?;
+            for lease in shared {
+                if !self.local_leases().same_summary_owner(lease, bound)
+                    || ledger.leases().any(|other| {
+                        other.expires_at_secs > now
+                            && other.token != lease.token
+                            && other.session_id == lease.session_id
+                    })
+                {
+                    return None;
+                }
+                let mut holders = tasks.records().filter(|t| {
+                    t.session_id.as_ref() == Some(&lease.session_id)
+                        && !matches!(t.state, TaskState::Exited | TaskState::Failed)
+                });
+                let task = holders.next()?;
+                if holders.next().is_some()
+                    || task.provider != lease.provider
+                    || task.account_id.as_ref() != Some(id)
+                    || task.updated_at_secs < lease.acquired_at_secs
+                {
+                    return None;
+                }
+                let (subject, pid) = crate::session_approval::idle_wrapper(self, task)?;
+                capacity.idle.push((lease.token, subject, pid));
+            }
+        }
+        Some(capacity)
     }
 
     pub(crate) async fn trail_lease_binding(
@@ -6101,6 +6142,7 @@ impl DaemonState {
                 && binding.current(account, now).is_some()
                 && let Some(key) = &binding.profile_key
             {
+                self.local_leases().bind_summary_owner(lease, binding);
                 self.inner
                     .runtime
                     .trail_leases

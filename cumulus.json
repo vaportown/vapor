@@ -450,6 +450,9 @@
         {"path": "crates/vapord/src/automatic_summaries.rs"},
         {"path": "crates/vapor-store/src/mission_effects/automatic.rs"},
         {"path": "crates/vapord/src/mission_digest.rs"},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "pub(crate) async fn helper_capacity_binding(", "end": "Some(capacity)"}},
+        {"path": "crates/vapord/src/state/lease_origins.rs"},
+        {"path": "crates/vapord/src/session_approval.rs", "range": {"start": "pub(crate) fn live_wrapper_pid(", "end": "&& self.seen.elapsed() < FRESH"}},
         {"path": "crates/vapor-providers/src/digest.rs"},
         {"path": "crates/vapor/src/history_cli.rs", "contains": "[\"auto-summaries\", options @ ..] => automatic(&client, &home, options).await?"},
         {"path": "crates/vapor/src/history_cli.rs", "range": {"start": "fn summary_change(args: &[&str]) -> Option<serde_json::Value> {", "end": "pub(crate) async fn automatic("}},
@@ -468,7 +471,7 @@
         {"path": "docs/prompt-history.md", "quote": "Observation grants stay separate"},
         {"path": "crates/vapor/src/guide.md", "quote": "The person can check `vapor history auto-summaries status`"}
       ],
-      "review": "Run the synthetic automatic and digest cases. Verify that pre-consent conversations stay excluded, that two chapters appear without a per-turn grant, and that late costs settle without publishing after revocation. Confirm interrupted and oversized turns stay local and the next completed turn reaches the helper exactly once. Replay unchanged settings while two sessions wait for sign-in."
+      "review": "Run the synthetic automatic and digest cases. Verify that pre-consent conversations stay excluded, that two chapters appear without a per-turn grant, and that late costs settle without publishing after revocation. Confirm interrupted and oversized turns stay local and the next completed turn reaches the helper exactly once. Replay unchanged settings while two sessions wait for sign-in. Compare a single idle wrapper with a busy one. Restart the host and check that the same login requires a fresh meter and wrapper heartbeat."
     },
     "links.saved": {
       "maxAgeDays": 120,
@@ -3345,7 +3348,7 @@
         {"path": "crates/vapor/src/mission.rs", "range": {"start": "(Some(interactive_reserve_microfuel), Some(within_secs))", "end": "\"Specify both --spare-reserve and --within-reset (1 to 604800 seconds).\".into(),"}},
         {"path": "crates/vapor/src/mission.rs", "line": "(\"spare\", [setting]) if setting == \"off\" => MissionAction::DisableSpareCapacity,"},
         {"path": "crates/vapord/src/missions/capacity.rs", "range": {"start": "fn fits(report: &Value, policy: &SpareCapacity, observed: u64, now: u64) -> bool {", "end": ".mission_hold_capacity(&state.host_id().0, &run.run.id, &key, observed)"}},
-        {"path": "crates/vapord/src/state.rs", "range": {"start": "pub(crate) async fn mission_capacity_binding(", "end": "Some(bound.capacity())"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "pub(crate) async fn mission_capacity_binding(", "end": "Some(capacity)"}},
         {"path": "crates/vapor-store/src/missions/fuel_pool.rs", "range": {"start": "pub fn mission_hold_capacity(", "end": "ON CONFLICT(host,account) DO UPDATE SET run_id=excluded.run_id,finished_at=NULL\",&[host.into(),account.into(),run.into()])?;"}},
         {"path": "crates/vapor-store/src/missions.rs", "line": "MissionAction::DisableSpareCapacity => mission.brief.spare_capacity.is_some(),"},
         {"path": "crates/vapor-store/src/missions.rs", "line": "MissionAction::DisableSpareCapacity => mission.brief.spare_capacity = None,"},

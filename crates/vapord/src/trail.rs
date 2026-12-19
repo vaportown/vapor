@@ -193,6 +193,11 @@ pub(crate) struct Capacity {
     pub at: u64,
     pub revision: u64,
     pub windows: Option<SummaryWindows>,
+    pub idle: Vec<(
+        vapor_proto::LeaseToken,
+        vapor_proto::session_approval::Subject,
+        u32,
+    )>,
 }
 
 #[derive(Clone)]
@@ -220,6 +225,7 @@ impl Binding {
             at: self.at,
             revision: self.revision,
             windows: self.summary_windows,
+            idle: Vec::new(),
         }
     }
 

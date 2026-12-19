@@ -6,10 +6,38 @@
 //! scoped to this installation and to the exact live fencing tokens.
 
 use super::*;
+use sha2::{Digest, Sha256};
+
 const KEY: &str = "local_lease_tokens";
+const SUMMARY_OWNERS: &str = "local_summary_owners";
+
+struct LocalLease {
+    lease: Lease,
+    owner: Option<[u8; 32]>,
+}
+
+// spec[impl summary.turn.automatic] spec[impl helper.headroom]
+// Keep only a per-lease comparison with the original profile and payer.
+// A renewal changes expiry. The other fields must survive a restart intact.
+fn owner(lease: &Lease, binding: &crate::trail::Binding) -> Option<[u8; 32]> {
+    if lease.provider != ProviderKind::Claude {
+        return None;
+    }
+    let input = serde_json::to_vec(&(
+        lease.token,
+        &lease.session_id,
+        &lease.host_id,
+        &lease.account_id,
+        lease.acquired_at_secs,
+        binding.profile_key.as_ref()?,
+        &binding.key,
+    ))
+    .ok()?;
+    Some(Sha256::digest(input).into())
+}
 
 #[derive(Default)]
-pub(crate) struct LocalLeases(StdMutex<BTreeMap<LeaseToken, Lease>>);
+pub(crate) struct LocalLeases(StdMutex<BTreeMap<LeaseToken, LocalLease>>);
 
 impl LocalLeases {
     pub(crate) fn restore(&self, snapshot: &PoolSnapshot, host: &HostId) {
@@ -19,10 +47,21 @@ impl LocalLeases {
             return;
         };
         if origin == *host {
+            let owners: BTreeMap<LeaseToken, [u8; 32]> = snapshot
+                .metadata
+                .get(SUMMARY_OWNERS)
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
             let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
             for lease in &snapshot.leases {
                 if tokens.contains(&lease.token) {
-                    entries.insert(lease.token, lease.clone());
+                    entries.insert(
+                        lease.token,
+                        LocalLease {
+                            lease: lease.clone(),
+                            owner: owners.get(&lease.token).copied(),
+                        },
+                    );
                 }
             }
         }
@@ -33,9 +72,22 @@ impl LocalLeases {
         let local: Vec<_> = snapshot
             .leases
             .iter()
-            .filter(|lease| entries.get(&lease.token) == Some(*lease))
+            .filter(|lease| {
+                entries
+                    .get(&lease.token)
+                    .is_some_and(|e| &e.lease == *lease)
+            })
             .map(|lease| lease.token)
             .collect();
+        let owners: BTreeMap<_, _> = local
+            .iter()
+            .filter_map(|token| Some((*token, entries.get(token)?.owner?)))
+            .collect();
+        if !owners.is_empty() {
+            snapshot
+                .metadata
+                .insert(SUMMARY_OWNERS.into(), serde_json::to_string(&owners)?);
+        }
         if !local.is_empty() {
             snapshot
                 .metadata
@@ -50,8 +102,35 @@ impl LocalLeases {
         // expiry reclaims a token outside the normal release path.
         entries.retain(|token, _| ledger.get_lease(*token).is_some());
         if local {
-            entries.insert(lease.token, lease.clone());
+            entries.insert(
+                lease.token,
+                LocalLease {
+                    lease: lease.clone(),
+                    owner: None,
+                },
+            );
         }
+    }
+
+    pub(super) fn bind_summary_owner(&self, lease: &Lease, binding: &crate::trail::Binding) {
+        if let Ok(mut entries) = self.0.lock()
+            && let Some(entry) = entries.get_mut(&lease.token)
+            && entry.lease == *lease
+        {
+            entry.owner = owner(lease, binding);
+        }
+    }
+
+    pub(super) fn same_summary_owner(
+        &self,
+        lease: &Lease,
+        binding: &crate::trail::Binding,
+    ) -> bool {
+        self.0.lock().is_ok_and(|entries| {
+            entries.get(&lease.token).is_some_and(|e| {
+                e.lease == *lease && e.owner.is_some() && e.owner == owner(lease, binding)
+            })
+        })
     }
 
     pub(super) fn renewed(&self, lease: &Lease) {
@@ -61,7 +140,7 @@ impl LocalLeases {
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(&lease.token)
         {
-            known.expires_at_secs = lease.expires_at_secs;
+            known.lease.expires_at_secs = lease.expires_at_secs;
         }
     }
 
@@ -75,6 +154,6 @@ impl LocalLeases {
     pub(crate) fn includes(&self, lease: &Lease) -> bool {
         self.0
             .lock()
-            .is_ok_and(|entries| entries.get(&lease.token) == Some(lease))
+            .is_ok_and(|entries| entries.get(&lease.token).is_some_and(|e| e.lease == *lease))
     }
 }

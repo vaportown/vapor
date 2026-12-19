@@ -12000,7 +12000,35 @@
       "path": "crates/vapord/src/state.rs",
       "before": "(ledger.account_revision(&account.id) == Some(binding.revision))",
       "after": "true",
+      "expect": ["history.automatic", "mission.spare"],
+      "expectBroken": []
+    },
+    "history.automatic-capacity": {
+      "path": "crates/vapord/src/state.rs",
+      "before": "Some(capacity)",
+      "after": "Some(bound.capacity())",
+      "expect": ["history.automatic", "mission.spare"],
+      "expectBroken": ["history.automatic", "mission.spare"]
+    },
+    "mission.spare-quiet": {
+      "path": "crates/vapord/src/state.rs",
+      "before": "self.helper_capacity_binding(id, own, false)",
+      "after": "self.helper_capacity_binding(id, own, true)",
       "expect": ["mission.spare"],
+      "expectBroken": []
+    },
+    "history.automatic-live": {
+      "path": "crates/vapord/src/session_approval.rs",
+      "before": "if task.state != TaskState::Idle || task.attention.is_some()",
+      "after": "if task.attention.is_some()",
+      "expect": ["history.automatic", "mission.keep"],
+      "expectBroken": []
+    },
+    "history.automatic-owner": {
+      "path": "crates/vapord/src/state/lease_origins.rs",
+      "before": "e.owner == owner(lease, binding)",
+      "after": "true",
+      "expect": ["history.automatic", "sync.live-relay"],
       "expectBroken": []
     },
     "mission.event-type-meta": {

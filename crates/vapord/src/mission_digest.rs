@@ -357,7 +357,7 @@ pub(crate) async fn qualified_helper(
         "unqualified"
     };
     let home = state.effective_home_dir();
-    let routes = crate::blocking::run(move || {
+    let mut routes = crate::blocking::run(move || {
         if family == ModelFamily::Sonnet {
             return mission_routing::summary_routes(
                 &home,
@@ -378,6 +378,16 @@ pub(crate) async fn qualified_helper(
     .ok()
     .and_then(Result::ok)
     .ok_or(waiting)?;
+    if automatic.is_some() {
+        // Keep the catalog order within each group. Try a free login before
+        // sharing a subscription with any open terminal.
+        routes.sort_by_key(|route| {
+            accounts
+                .iter()
+                .find(|a| a.id == route.account_id)
+                .is_none_or(|a| a.active_sessions != 0)
+        });
+    }
     let default = Choice::default();
     let choice = automatic.unwrap_or(&default);
     let mut eligible = false;
@@ -472,7 +482,9 @@ async fn headroom(
     automatic: bool,
     token: Option<vapor_proto::LeaseToken>,
 ) -> Option<Headroom> {
-    let meter = state.helper_capacity_binding(&account.id, token).await?;
+    let meter = state
+        .helper_capacity_binding(&account.id, token, automatic)
+        .await?;
     let observed = meter.at;
     let summary = if automatic {
         if !route.matches_meter(&meter.identity.key, meter.identity.plan.as_deref()) {
@@ -507,7 +519,7 @@ async fn headroom(
     .await?;
     let fits = helper_fits(&fit, quote, DaemonState::now_secs(), summary)
         && state
-            .helper_capacity_binding(&account.id, token)
+            .helper_capacity_binding(&account.id, token, automatic)
             .await
             .as_ref()
             == Some(&meter);
@@ -1311,7 +1323,7 @@ impl Job<'_> {
             if signed_in.as_ref() != Some(&meter.identity)
                 || self
                     .state
-                    .helper_capacity_binding(&account.id, Some(token))
+                    .helper_capacity_binding(&account.id, Some(token), true)
                     .await
                     .as_ref()
                     != Some(&meter)

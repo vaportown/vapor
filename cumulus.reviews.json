@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Reviewed automatic_summaries.rs, mission_digest.rs, and the packaged Mission tests at 1579fd37 with a2befc9b merged. With pinned Trail and a scripted provider, scripts/test-mission-lifecycle.py --case automatic excluded earlier conversations and waited for sign-in. Changing the seat, organization, or plan before or after discovery reserved nothing. Restoring matching readings produced three turn summaries and chapter titles. Withdrawal stopped publication and retained measured usage. The digest and 33- and 2048-prompt cases passed. Native probe tests and 36 dated and undated cache comparisons preserved each active limit until a reset or an explicit native reading.",
-    "fingerprint": "9a29115a42ebeb6146865c9967ffeaaec9600f46e885d97519f58104ea8f5117"
+    "evidence": "Base 49af985985, staged vapord diff SHA-256 0f644a96f36c23e8. Reviewed automatic_summaries.rs, mission_digest.rs, session_approval.rs, and the lease checks. The packaged automatic and digest cases excluded earlier conversations, resumed after sign-in, and covered duplicate reports, interrupted and oversized turns, late receipts, and withdrawal. A separate CLI replay with a scripted provider kept one login open across a daemon restart and wrote two summaries into one titled chapter. A busy wrapper spent nothing until idle. A second free login took priority. The four summary capacity tests also covered changed payers, missing local evidence, and overlapping leases.",
+    "fingerprint": "cce7864bce6d8cbc7284a86a1b683ae6a1134fb6e58288e8f89416fdde5e85fb"
   },
   "history.import": {
     "assessment": "supported",
@@ -397,9 +397,9 @@
   },
   "mission.keep": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On tree d645db13244c, test-mission-lifecycle.py --case keep preserved the wrapper, native session, Mission, Trail exchange and journal. The fixture rejected stale and wrapped requests. Only one named child started when capacity returned. Both admissions replayed after restart without another launch.",
-    "fingerprint": "2b1c9aab449052022c9843651148c5351abdb628f190f1577a7503edd5790883"
+    "date": "2026-12-19",
+    "evidence": "Base 49af985985, staged vapord diff SHA-256 0f644a96f36c23e8. Reviewed session_approval.rs, mission_commands/kept.rs, and Mission admission. Keep requires the live wrapper for a new request. The added idle check applies to summaries only. The packaged keep case preserved the running wrapper and exchange, queued one child after capacity returned, and recovered both receipts across restart without another launch. Stale and agent requests were refused.",
+    "fingerprint": "9c59f64b7fdd679e383ef6731bdd9ea035c4ac5c711c435bae146f8dc1617d21"
   },
   "mission.limits": {
     "assessment": "supported",
@@ -452,8 +452,8 @@
   "mission.spare": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Compared mission_capacity_binding and helper_capacity_binding in state.rs, missions/capacity.rs, and mission_hold_capacity at 1579fd37 with the merged a2befc9b state and quota readers. Spare Missions read the enrolled key and observation time and require a calibrated forecast. The packaged --case spare fixture ran with sufficient capacity and measured usage. Stale readings, distant resets, missing prices, and insufficient reserve deferred work. The workspace tests cover re-enrollment, competing leases on the same seat, and removing the spare condition before launch. A partial reading that carries over an earlier limit cannot authorize work or spend a reset credit. An older cached weekly reading could not clear a longer restriction at a session reset.",
-    "fingerprint": "4d1682c3669e20de5297d77eb85c69452d92ff797afb0743ca200b3802be388e"
+    "evidence": "Base 49af985985, staged vapord diff SHA-256 0f644a96f36c23e8. Reviewed missions/capacity.rs, state.rs, and the allowance checks. The packaged spare case waited for a current priced forecast, the reset window, and interactive reserve, then admitted and settled a calibrated pass. The lease and enrollment tests refused an expired claim and a changed enrollment. The new idle login test allowed a summary while the same login remained unavailable to a spare pass. The disable action removes the capacity condition and preserves the allowance.",
+    "fingerprint": "ebca8eecee63ebbaf306c4063c775598d99f04e3b186c7f676bfc5905f8824fd"
   },
   "mission.start": {
     "assessment": "supported",
@@ -637,9 +637,9 @@
   },
   "sync.live-relay": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Reviewed host_identity.rs 2638d4e0 and the saved sign-in reader. Windows checks ownership and the open entry before loading the choice. Unix still opens the same source. Five identity and 45 relay tests passed, including private discovery, events and RPCs, repair and status-only delivery. The service checks retained approval on reinstall only for the same sign-in. The signed cutoff and withdrawal logic is unchanged.",
-    "fingerprint": "d5a3fcc3f4ec4cd501d7b2f93f671a9777473eb2fba45b03e8bde80eaa7a2921"
+    "date": "2026-12-19",
+    "evidence": "Base 49af985985, staged vapord diff SHA-256 0f644a96f36c23e8. Reviewed lease_origins.rs, relay/privacy.rs, relay.rs, and the service installation checks. The summary fingerprint stays in the private pool file. Relay lease filtering compares the complete local lease. Workspace tests passed for local receipts, hostname replacement, status-only discovery and event filtering, content RPC refusal, opt-in, binding a reinstall to the same sign-in, and signed withdrawal during a reply.",
+    "fingerprint": "d25244ed2b6cc792af58e3a7ee2418df965710e1d0ae5acb66c3e0c086277022"
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",
