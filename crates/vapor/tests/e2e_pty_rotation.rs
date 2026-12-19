@@ -2203,33 +2203,75 @@ perl -MTime::HiRes=sleep -e '
             ),
             _ => (":".to_owned(), ":".to_owned()),
         };
-        let finally = match case {
+        // A short-lived cat or dd can exit during the writer scan after the
+        // model lookup. Load every frame before showing the refusal and keep
+        // one process for the draft, Enter, and any unexpected input.
+        let after_echo = match case {
             Available | Narrow | SameRepaint => {
-                format!("cat '{redraw}'\nsleep 0.12\ncat '{working}'")
+                r#"take("retry", 1); print $redraw; sleep 0.12; print $working;"#
             }
-            Refused => format!("cat '{next}'\ncat > more"),
-            _ => String::new(),
+            Refused => r#"take("retry", 1); print $next; take("more", 1);"#,
+            _ => r#"take("extra", 1, 1.2);"#,
         };
-        let read = match case {
-            Available | Narrow | Refused | SameRepaint => format!(
-                "dd bs=1 count={} > retry 2>/dev/null\ncat '{echo}'\n\
-                 dd bs=1 count=1 >> retry 2>/dev/null\n{finally}",expected.len()),
-            ChangedDraft | EchoChangedID | EchoNewRefusal(_) | EchoRepaint | EchoApproval | EchoFull => format!(
-                "dd bs=1 count={} > retry 2>/dev/null\ncat '{echo}'\n\
-                 stty raw -echo min 0 time 12\ndd bs=1 count=1 > extra 2>/dev/null",expected.len()),
-            LookupRepaint => format!(
-                "while [ ! -s probes ]; do sleep 0.01; done\ncat '{working}' '{refusal}'\nprintf . > redrawn\n\
-                 stty raw -echo min 0 time 12\ndd bs=1 count=1 > retry 2>/dev/null"),
-            LookupProfile | Resumed => "stty raw -echo min 0 time 12\ndd bs=1 count=1 > retry 2>/dev/null".to_owned(),
-            PersonTyped => "dd bs=1 count=5 > person 2>/dev/null\nstty raw -echo min 0 time 10\ndd bs=1 count=1 > extra 2>/dev/null".to_owned(),
-            _ => "cat > retry".to_owned(),
+        let input = match case {
+            Available | Narrow | Refused | SameRepaint | ChangedDraft | EchoChangedID
+            | EchoNewRefusal(_) | EchoRepaint | EchoApproval | EchoFull => format!(
+                r#"take("retry", {}); print $echo; {after_echo}"#,
+                expected.len()
+            ),
+            LookupRepaint => r#"sleep 0.01 until -s "probes";
+  print $working, $refusal;
+  syswrite($out{"redrawn"}, ".") == 1 or die;
+  take("retry", 1, 1.2);"#
+                .to_owned(),
+            LookupProfile | Resumed => r#"take("retry", 1, 1.2);"#.to_owned(),
+            PersonTyped => r#"take("person", 5); take("extra", 1, 1);"#.to_owned(),
+            _ => r#"take("retry", 1);"#.to_owned(),
         };
         write_executable_script(
             &first,
             &format!(
-                "#!/bin/sh\ncase \"$1\" in\n\
-             models) printf . >> probes\n{gate}\nprintf 'claude-sonnet-5-5-high\\tClaude Sonnet 5.5 (High)\\n{models}'\nexit 0;;\n\
-             esac\n{WATCHDOG}\nstty raw -echo\n{init}\nprintf . >> starts\ncat '{refusal}'\n{read}\n"
+                r#"#!/bin/sh
+case "$1" in
+models)
+  printf . >> probes
+  {gate}
+  printf 'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n{models}'
+  exit 0;;
+esac
+{init}
+printf . >> starts
+exec perl -MIO::Select -MTime::HiRes=sleep -e '
+  use strict;
+  $| = 1;
+  alarm 20;
+  system("stty", "raw", "-echo") == 0 or die;
+  my %out;
+  for my $path (qw(retry person extra more redrawn)) {{
+    open $out{{$path}}, ">", $path or die;
+  }}
+  sub take {{
+    my ($path, $left, $wait) = @_;
+    if (defined $wait) {{
+      my $input = IO::Select->new(\*STDIN);
+      $! = 0;
+      unless ($input->can_read($wait)) {{ die if $!; return }}
+    }}
+    while ($left) {{
+      my $n = sysread(STDIN, my $bytes, $left);
+      next if !defined($n) && $!{{EINTR}};
+      $n or die;
+      syswrite($out{{$path}}, $bytes) == $n or die;
+      $left -= $n;
+    }}
+  }}
+  my ($refusal, $echo, $working, $next, $redraw) = map {{
+    open my $f, "<", $_ or die; local $/; scalar <$f>
+  }} @ARGV;
+  print $refusal;
+  {input}
+' '{refusal}' '{echo}' '{working}' '{next}' '{redraw}'
+"#
             ),
         );
         write_executable_script(
@@ -2322,7 +2364,9 @@ perl -MTime::HiRes=sleep -e '
                     | SameRepaint
             ))
         );
-        let typed = fs::read_to_string(dir.join("retry")).unwrap_or_default();
+        // One unexpected byte can be the start of a multibyte key.
+        // Every case opens this capture, including those expecting no input.
+        let typed = fs::read(dir.join("retry")).unwrap();
         if matches!(
             case,
             PersonTyped
@@ -2333,20 +2377,21 @@ perl -MTime::HiRes=sleep -e '
                 | EchoApproval
                 | EchoFull
         ) {
-            // Keep a timed zero-byte read separate from the exact first read.
-            // Some dd implementations truncate an append target on EOF.
             assert!(fs::read(dir.join("extra")).unwrap().is_empty());
+        }
+        if case == Refused {
+            assert!(fs::read(dir.join("more")).unwrap().is_empty());
         }
         match case {
             Available | Narrow | Refused | SameRepaint => {
-                assert_eq!(typed, format!("{expected}\r"))
+                assert_eq!(typed, format!("{expected}\r").as_bytes())
             }
             ChangedDraft | EchoChangedID | EchoNewRefusal(_) | EchoRepaint | EchoApproval
             | EchoFull => {
-                assert_eq!(typed, expected)
+                assert_eq!(typed, expected.as_bytes())
             }
             PersonTyped => assert_eq!(fs::read(dir.join("person")).unwrap(), b"draft"),
-            _ => assert!(typed.is_empty(), "{typed}"),
+            _ => assert!(typed.is_empty()),
         }
         assert_eq!(dir.join("moved").exists(), rotating);
         if case == ChangedDraft {
