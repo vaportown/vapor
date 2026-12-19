@@ -5,7 +5,7 @@ Give an editor a `duration` tool and ask, “How long is the clip?” The app re
 <!-- watch[agents.sdk] -->
 ```bash
 git clone --filter=blob:none --no-checkout https://github.com/vaportown/vapor.git &&
-cd vapor && git switch --detach 85c45cae25aea2f6619383960fd34b68faca3452 &&
+cd vapor && git switch --detach ffba75fe7df152826fd72ed3dee970355d8f922f &&
 swift run agent-example demo
 ```
 
@@ -15,6 +15,9 @@ The clip lasts 9 seconds.
 ```
 
 The [example](../swift/AgentExample/AgentExample.swift) uses a scripted model and a sample duration. You can try it without signing in, downloading a model, or opening a video. Run each `agent-example` command from this checkout. To [add the library to your app](#set-up-by-hand), you can skip the clone.
+
+<!-- watch[agents.sdk] -->
+Once you have the checkout, you can repeat the scripted examples offline. Run `printf 'prepare\n' | swift run agent-example verify demo` to test a simulated model. To preview a hosted request without sending it, run `swift run agent-example clip codex </dev/null`. Expect “Canceled.” after the preview.
 
 <!-- claim[agents.sdk] -->
 VaporAgents gives Swift apps one interface for on-device requests, Claude Code, Codex, and Antigravity. The app chooses a destination for each request. A missing model, failed sign-in, or usage limit ends the attempt. Hosted requests require approval for that provider and the normalized request, including any tool results.
@@ -33,14 +36,14 @@ For the duration example, the app can send the question, tool definition, and an
 ## Add the package
 
 <!-- claim[agents.sdk] -->
-The [Swift 6 package](../Package.swift) at [`85c45cae`](https://github.com/vaportown/vapor/commit/85c45cae25aea2f6619383960fd34b68faca3452) includes [`AgentSetup`](../swift/VaporAgents/Setup.swift), tools, and file review. It also supports [questions after Apply or Undo](agent-api.md#answer-a-question-after-apply-or-undo) and [new files](agent-api.md#propose-a-new-file). The library uses protocol 1. The [Vapor CLI](https://github.com/vaportown/vapor/releases), Vapor for Mac, and model files install separately.
+The [Swift 6 package](../Package.swift) at [`v0.7.77`](https://github.com/vaportown/vapor/commit/ffba75fe7df152826fd72ed3dee970355d8f922f) includes [`AgentSetup`](../swift/VaporAgents/Setup.swift), tools, and file review. It also supports [questions after Apply or Undo](agent-api.md#answer-a-question-after-apply-or-undo) and [new files](agent-api.md#propose-a-new-file). The library uses protocol 1. The [Vapor CLI](https://github.com/vaportown/vapor/releases), Vapor for Mac, and model files install separately.
 
 ### Ask your agent
 
 <!-- watch[agents.sdk] -->
 ```text
 Add VaporAgents from https://github.com/vaportown/vapor.git to my macOS app.
-Pin revision 85c45cae25aea2f6619383960fd34b68faca3452 in Package.swift.
+Pin revision ffba75fe7df152826fd72ed3dee970355d8f922f in Package.swift.
 Link the VaporAgents product to my app target and verify Package.resolved.
 Start with the two-turn duration example and a synthetic clip. Use local
 inference by default. Keep the picker offline. Ask before starting the
@@ -67,7 +70,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/vaportown/vapor.git",
-            revision: "85c45cae25aea2f6619383960fd34b68faca3452"
+            revision: "ffba75fe7df152826fd72ed3dee970355d8f922f"
         )
     ],
     targets: [
@@ -96,7 +99,8 @@ swift run ClipCheck
 <!-- claim[agents.sdk] -->
 If `ClipCheck` finds Vapor for Mac, it suggests starting the helper. Otherwise, it suggests installing Vapor for Mac. The check looks for files without starting the helper or sending a prompt. [Test a reply](#get-ready-before-losing-connectivity) before relying on the model offline.
 
-Test your signed app with its shipping entitlements. An app sandbox can restrict access to other apps’ sockets and executables.
+<!-- watch[agents.sdk] -->
+For an offline build with a checkout at `../vapor`, replace the URL and revision entry with `.package(path: "../vapor")`. Test your signed app with its shipping entitlements. An app sandbox can restrict access to other apps’ sockets and executables.
 
 ## Get ready before losing connectivity
 
@@ -137,27 +141,56 @@ swift run agent-example clip local
 
 `verify` reports the model size and checks a short reply. `ask local` requests a title for a description of rain on a lake. `clip local` asks the model to use the duration tool. The example rejects a guessed answer if the app never read the duration. If a step fails, keep the local selection, show **Retry**, and keep manual editing available. [Readiness and recovery](agent-api.md#readiness-and-recovery) lists the states.
 
+### Check an embedded model’s answer
+
+<!-- watch[agents.sdk] -->
+The `v0.7.77` pin above predates this helper. Use a local checkout containing the [new method](../swift/VaporAgents/Client.swift). Once a release includes it, pin that release’s commit in your package.
+
+<!-- claim[agents.sdk] -->
+If your app loads its own weights, for example from a GGUF file, ask for a short answer without offering tools. Pass the complete reply to `AgentClient.isUsableSampleReply(text)`. This runs the same text check as `verifyLocal()` without starting a service or requiring a Vapor installation.
+
+<!-- claim[agents.sdk] -->
+The check looks for visible content after known reasoning and turn markers. It rejects empty answers, common tool syntax, JSON objects and arrays, and replies over 128 KiB. A pass cannot establish accuracy or authorize an action. Keep the reply untrusted.
+
 ## Give the model one app action
 
 <!-- watch[agents.sdk] -->
 ```swift
 import VaporAgents
 
+private actor DurationRead {
+    private(set) var seconds: Int?
+
+    func read(_ value: Int) -> String {
+        seconds = value
+        return String(value)
+    }
+}
+
 func describeClip(seconds: Int, client: AgentClient) async throws -> String {
+    let reading = DurationRead()
     let duration = try AgentTool(
         name: "duration", description: "Read the selected clip duration in seconds."
     )
-    let reply = try await client.run("How long is the clip?", tools: [duration]) { calls in
+    _ = try await client.run(
+        "How long is the clip?",
+        instructions: "Call duration once. Then answer in seconds without another call.",
+        tools: [duration], localToolFormat: .structuredText, maxTurns: 2
+    ) { calls in
         guard calls.count == 1, calls.first?.name == "duration" else {
             throw AgentError.invalidResponse
         }
-        return [String(seconds)]
+        return [await reading.read(seconds)]
     }
-    return reply.text
+    guard let measured = await reading.seconds else { throw AgentError.invalidResponse }
+    return "The clip lasts \(measured) seconds."
 }
 ```
 
-The app captures a value from its selection. It controls the tool implementation, checks the call count, and returns one result for each call. For a change such as trimming a clip, validate the range against the current selection, display a preview, and wait for approval before writing. Keep undo information. Treat tool results, transcript text, and model output as untrusted data.
+<!-- claim[agents.sdk] -->
+The app captures a value from its selection. It allows one tool call and one follow-up answer. A guess without a call fails, even if the model guesses correctly. The app formats the duration it actually read, so the model cannot change the displayed value.
+
+For a change such as trimming a clip, validate the range against the current selection, display a preview, and wait for approval before writing. Keep undo information. Treat tool results, transcript text, and model output as untrusted data.
 
 ## Offer a hosted request
 
