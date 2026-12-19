@@ -119,6 +119,8 @@ Run `vapor trigger ls` to see the delivery rules. On startup the daemon creates 
 
 These triggers act on declared records. Each delivery row identifies a record, surface, device, and round. The opening starts a round, as does each reminder, end of a snooze, or rise in urgency. A delivery attempted during a snooze or against a passive or resolved record is marked suppressed with a reason.
 
+A `present` delivery follows the person's [presence](events.md) on the host. While the person is away, the row names surface `ios`, for a paired phone to pick up. On a call, while sharing the screen, or while another program holds the person's [turn](#take-turns-interrupting-the-person), the row stays on `present` with reason `quiet`, so a surface shows it without sound or focus. Presence never leaves the host: a read from another host sees the surface and no reason.
+
 For an active or time-sensitive `needs_you` request, expect the first reminder five minutes after opening. The interval doubles to a maximum of one hour. Acknowledgement leaves reminders on. A delivery row tells you the host recorded the attempt. Look for `notification.acknowledged` to see whether someone marked the record seen.
 
 ## Commands
@@ -152,6 +154,37 @@ Use `--wait` to bound the command's wait. To set a deadline on the question itse
 | 5 | The person dismissed it |
 
 Use `vapor ask --forum` to ask the Mission's Forum. `vapor mission ask-question --text` uses Forum during a Mission pass and `vapor ask` elsewhere.
+
+## Take turns interrupting the person
+
+`vapor ask` takes a turn before it puts a question in front of the person, and any program can do the same with `vapor attention`, so only one agent interrupts at a time. The host keeps one line of requests. The holder shows its question or window, then releases the turn, and the next request in line gets it.
+
+```text
+vapor attention take --for <window | question | approval> [--urgent] [--now]
+                     [--hold <seconds>] [--timeout <seconds>] [--pid <pid>] [--json]
+vapor attention release <id> [--json]
+vapor attention status [--json]
+```
+
+`take` waits for the turn and prints its id and how to show: `front`, `no_focus`, or `behind`. While the person is away, a request waits. On a call or while sharing the screen, the holder shows `behind` without taking focus. While the person watches video, it shows `no_focus`. While the person types, it waits for a pause of 1.5 seconds, at most 8 seconds. `--urgent` moves a request ahead of ordinary ones. Both `--urgent` and `--now` ignore presence and show `front` once the current holder finishes. A turn lasts 120 seconds by default and at most 600. It also ends when the holder's process or session exits, or when a waiting request goes 15 seconds past its last wait without anyone asking about it again. A session can renew or release only its own requests. Outside a session, pass `--pid` for the program that shows the window, or the turn lasts until `--hold` ends.
+
+| Exit | Meaning |
+| ---: | --- |
+| 0 | The turn is yours |
+| 2 | The wait ended first, and the request was withdrawn |
+| 4 | The request ended without the turn |
+
+`vapor ask` routes by presence. While the person is away, on a call, or sharing the screen, it opens the question without taking a turn and the delivery follows the rules in [Delivery](#delivery). Otherwise it takes a `question` turn first, keeps it while it waits for the answer, for at most 600 seconds, and releases it at the end. With `--no-wait` it releases the turn as soon as the question is open. If another program keeps the turn for 60 seconds, for the whole `--wait` when that is shorter, or holds it when you pass `--no-wait`, the question opens anyway and is delivered quietly. A reminder delivers it again later. `vapor ask --permission` takes an `approval` turn the same way, waits for it at most half of its time, and keeps the request's deadline.
+
+The routes share the `/v2` prefix and the rules in [Routes](#routes). A wrapper token is refused. With the person's token, a request may name `session` the way a notification does.
+
+| Route | Body or reply |
+| --- | --- |
+| `GET /attention` | The person's presence, the holder, and the requests waiting |
+| `POST /attention` | `{"purpose":"question","urgent":false,"now":false,"hold_secs":120,"wait_secs":30,"pid":123}`, or `{"id":"att_..."}` to ask again about a request, renew its hold, or keep its place |
+| `POST /attention/<id>/release` | Ends the request, waiting or held |
+
+`POST /attention` waits up to `wait_secs`, at most 60, and answers with `id`, `purpose`, `state` (`waiting`, `held`, or `ended`), `presentation`, `ahead`, `presence`, `expires_at`, and `ended`.
 
 ## Retention
 

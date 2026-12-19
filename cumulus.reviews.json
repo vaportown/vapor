@@ -410,8 +410,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence #681: guide.md's vapor presence bullet in Reach the person says wait exits 2 at the timeout and 3 when the host cannot tell; the vapor ask lines and private Mission reply text are unchanged.",
-    "fingerprint": "0d8bf762a2af677055ce7f35bd8d63deb283b1222d23f2633d4bb236e9d8c1bc"
+    "evidence": "feat/presence-phase2 after merging main 55ae87f9: vapor ask --no-wait opens the question and prints the record JSON; any turn released at once; quiet while another program holds a window or approval turn (busy_for test). Live on hra2 ask --no-wait returned the open record, exit 0. Selector end is the record-id guard.",
+    "fingerprint": "0f8e072cc00f1f2051d66d2453ab01e249576c27e6d2162c26a43dc97426d832"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -481,9 +481,9 @@
   },
   "notification.permission": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "In test-session-approval.py the 0.7.56 CLI, isolated host and synthetic wrapper verified expiry, Allow once, interruption and Reject once with distinct host and session bound records. An altered version failed with 409, the interrupted call left no typed input, and a later verdict did not create a second request. The compatibility run against 0.7.54 accepted the same form. Only Allow once returns 0.",
-    "fingerprint": "310488ffaedaaae657362baa61e33939c7c3253679d0047ad06b78cf920fadab"
+    "date": "2026-12-19",
+    "evidence": "feat/presence-phase2 after merging main 55ae87f9: vapor ask --permission takes an approval turn for at most half its time with the deadline fixed first, opens one request, renews while waiting until 600 s (person.ask.hold-limit), releases after; quiet delivery while another program holds the turn. Guide line 78 and notifications.md 177 match. scripts/test-session-approval.py passed on a private host on hra2; turn_tests 3 passed.",
+    "fingerprint": "18d9d5a8711fcecde637a45c647fb01f6b50df8e57af4178c7d5ebdd881c652c"
   },
   "opencode.supervised": {
     "assessment": "supported",
@@ -668,8 +668,8 @@
   "telemetry.events": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "feat/presence #681: crates/vapor/src/telemetry.rs AGENT_COMMANDS adds presence and command_name maps presence; README telemetry paragraph lists presence among the agent commands that omit command_run; passive list unchanged; telemetry tests assert name(presence wait ...) == presence.",
-    "fingerprint": "7a5081987619bfdff8e4eb2b17e1e210797e37a04f5e6d937cd28ce1e25535a5"
+    "evidence": "feat/presence-phase2 after merging main 55ae87f9: AGENT_COMMANDS includes attention and command_name maps it; README 561 lists attention among agent commands without command_run. Event table, envelope, crash filter unchanged. cargo test -p vapor lib 873 passed on hra2; cumulus test passes.",
+    "fingerprint": "f340ff00f382ae5b9e89ca965f034275a1228bad28a6a89fe3de0fb2fb4e02f5"
   },
   "telemetry.identity": {
     "assessment": "supported",
