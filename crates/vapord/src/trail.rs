@@ -9,7 +9,8 @@ use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
 use vapor_proto::{AccountRecord, ProviderKind, QuotaWindow};
-use vapor_providers::trail::{account_key, executable_path, provider};
+use vapor_providers::claude_usage::SummaryWindows;
+use vapor_providers::trail::{account_key, claude_plan, executable_path, provider};
 
 /// Only for excerpts from a verified exchange. Preserve the original reply
 /// and the summary helper input, even when a terminal cannot show the media.
@@ -73,14 +74,6 @@ pub(crate) async fn claude_status(bin: &str, profile: &Path) -> Option<Value> {
 pub(crate) fn claude_identity(status: &Value, profile: &Path) -> Option<Identity> {
     let seat = vapor_providers::trail::claude_subject(status, profile)?;
     Identity::new(ProviderKind::Claude, &seat, claude_plan(status))
-}
-
-fn claude_plan(status: &Value) -> Option<&str> {
-    let family = status.get("subscriptionType")?.as_str()?;
-    match (family, status.get("planTier").and_then(Value::as_str)) {
-        ("max", Some(tier @ ("max_5x" | "max_20x"))) => Some(tier),
-        _ => Some(family),
-    }
 }
 
 #[cfg(test)]
@@ -193,8 +186,19 @@ pub(crate) fn executable() -> Option<std::path::PathBuf> {
     executable_path().ok()
 }
 
+/// Evidence to compare before and after a capacity forecast.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Capacity {
+    pub identity: Identity,
+    pub at: u64,
+    pub revision: u64,
+    pub windows: Option<SummaryWindows>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Binding {
+    pub plan: Option<String>,
+    pub summary_windows: Option<SummaryWindows>,
     pub originating_host: Option<vapor_proto::HostId>,
     pub runway: Option<Value>,
     pub key: String,
@@ -207,9 +211,23 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
+    pub fn capacity(&self) -> Capacity {
+        Capacity {
+            identity: Identity {
+                key: self.key.clone(),
+                plan: self.plan.clone(),
+            },
+            at: self.at,
+            revision: self.revision,
+            windows: self.summary_windows,
+        }
+    }
+
     pub fn from_meter(account: &AccountRecord, key: String, revision: u64) -> Option<Self> {
         Some(Self {
             key,
+            plan: None,
+            summary_windows: None,
             at: account.usage.as_ref()?.observed_at_secs,
             revision,
             runway: None,
@@ -328,6 +346,16 @@ pub(crate) async fn forecast(
     fuel: Option<f64>,
     model: Option<&str>,
 ) -> Option<Value> {
+    forecast_with_timeout(path, key, fuel, model, Duration::from_secs(3)).await
+}
+
+pub(crate) async fn forecast_with_timeout(
+    path: &Path,
+    key: &str,
+    fuel: Option<f64>,
+    model: Option<&str>,
+    timeout: Duration,
+) -> Option<Value> {
     let mut command = Command::new(path);
     command.args(["forecast", "--account", key]);
     if let Some(fuel) = fuel {
@@ -337,7 +365,7 @@ pub(crate) async fn forecast(
         command.args(["--model", model]);
     }
     let output = tokio::time::timeout(
-        Duration::from_secs(3),
+        timeout,
         command
             .stdin(Stdio::null())
             .stderr(Stdio::null())

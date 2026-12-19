@@ -217,9 +217,9 @@
   },
   "history.automatic": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On 0.7.75 with main 41d6dc6b and the pinned Trail 0.6.14 reader, the isolated automatic and digest replays passed. Prior conversations stayed excluded. A sign-in wait survived repeated settings. Completed turns produced chapters without per-turn grants. Duplicate, interrupted, and oversized turns did not trigger extra calls. Withdrawing consent kept the late cost and suppressed publication. The private restart replay also verified ownership and original reply withdrawal.",
-    "fingerprint": "561f58e72adaafaf964fce3c75eed3f6dba9f9367df9948ad03df9174618db4d"
+    "date": "2026-12-19",
+    "evidence": "Reviewed automatic_summaries.rs, mission_digest.rs, and the packaged Mission tests at 1579fd37 with a2befc9b merged. With pinned Trail and a scripted provider, scripts/test-mission-lifecycle.py --case automatic excluded earlier conversations and waited for sign-in. Changing the seat, organization, or plan before or after discovery reserved nothing. Restoring matching readings produced three turn summaries and chapter titles. Withdrawal stopped publication and retained measured usage. The digest and 33- and 2048-prompt cases passed. Native probe tests and 36 dated and undated cache comparisons preserved each active limit until a reset or an explicit native reading.",
+    "fingerprint": "9a29115a42ebeb6146865c9967ffeaaec9600f46e885d97519f58104ea8f5117"
   },
   "history.import": {
     "assessment": "supported",
@@ -337,9 +337,9 @@
   },
   "mission.answers": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "With missions.rs 645add3e the question, checkpoint, and context requests keep the same pass and capability checks. The lifecycle replay delivered the Forum answer after a pause. The Forum event and cursor tests covered competing answers, a missed event, and restart without a duplicate wake. The private mailbox replay kept a paused reply through restart for one successor.",
-    "fingerprint": "6666797622c53971bfe2bfc7552d8e3013042bd1e2cbd6c43e5be06f3ac6d8f8"
+    "date": "2026-12-19",
+    "evidence": "schema_inputs.rs b26726f1 keeps forum_answers.sql 3e3f65dd before missions.sql. The migration and upload upgrade tests compare the SQL bytes. missions.rs 2bd4d59d records the matching answer once. The workspace question and cursor tests passed. The lifecycle replay refused a different project, stayed paused on answer, and delivered the answer in one pass after resume.",
+    "fingerprint": "ad634c0769ab8599c168f40f3f6b6a642ce0e22cef9ec0e6e7e58d8634c42453"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -451,9 +451,9 @@
   },
   "mission.spare": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor fae2294, missions.rs, capacity.rs, and scripts/test-mission-lifecycle.py --case spare with Trail 0.6.7. A calibrated fixture launched and settled once. Stale usage, a distant reset, insufficient reserve, and an unpriced model all deferred the pass. The CLI stored a reserve of 100 for 3600 seconds and removed the condition on request. Daemon tests require the current enrollment.",
-    "fingerprint": "563a904cdc63c846284efec31e0e920622263f4c5078d605d80204743bbea268"
+    "date": "2026-12-19",
+    "evidence": "Compared mission_capacity_binding and helper_capacity_binding in state.rs, missions/capacity.rs, and mission_hold_capacity at 1579fd37 with the merged a2befc9b state and quota readers. Spare Missions read the enrolled key and observation time and require a calibrated forecast. The packaged --case spare fixture ran with sufficient capacity and measured usage. Stale readings, distant resets, missing prices, and insufficient reserve deferred work. The workspace tests cover re-enrollment, competing leases on the same seat, and removing the spare condition before launch. A partial reading that carries over an earlier limit cannot authorize work or spend a reset credit. An older cached weekly reading could not clear a longer restriction at a session reset.",
+    "fingerprint": "4d1682c3669e20de5297d77eb85c69452d92ff797afb0743ca200b3802be388e"
   },
   "mission.start": {
     "assessment": "supported",
@@ -488,8 +488,8 @@
   "opencode.supervised": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "OpenCode 2.6.4, macOS arm64, 2026-12-19 UTC, Vapor #695 based on fa4db3e1. Loopback checks covered PKCE, session identity, changed revisions and prices, a larger hold, two competing reservations, recovery, direct provider billing, and retries after payment refusal. At 60 and 120 columns a synthetic checkout returned zero, Enter refreshed it, then a second checkout showed $9. The grouped Auto preview showed the hold and both billers before approval. Auto counted $0.003 under the same $1 allowance. Replayed Ollama, conflicting rules, denied tools, interruption, and a length stop. A 1.5B fixture saw four read-only tools. Six Auto revisions matched the public catalog. Verified signed Vapor Browser 0.13.20 detection, private fallback arguments, and owner-only profile cleanup at umask 022 and 000. Ollama 0.40.24 with Qwen3 0.6B (7df6b6e09427) answered once with those four tools in OpenCode through a loopback recorder. External connections blocked. No live checkout, sign-in, or paid inference.",
-    "fingerprint": "840566f3651998d0d11d6a52a03cef24cea4e47d504842978d998d07b9461da8"
+    "evidence": "Vapor #695 on 55ae87f9, macOS arm64, OpenCode 2.6.4, 2026-12-19 UTC. Loopback tests covered PKCE, disconnects, rate, hold, and revision changes, direct provider charges, payment refusal, and interrupted receipts. Eight processes competed for $1 before and after the generation was recorded. In both runs only one reserved, and an abrupt exit preserved the hold for a single recovery. At 60 and 120 columns, Enter refreshed a zero balance. A second checkout showed $9 with the $1 allowance unchanged. Qwen, DeepSeek, then Qwen cost $0.985. The fourth prompt stopped before dispatch. Two public catalog snapshots yielded six Auto revisions each. Three stayed within the first approval after prices and holds changed. Verified signed Browser 0.13.20 discovery, fallback options, and profile cleanup. Replayed conflicting rules, tool denial, interruption, and length stop. Qwen3 0.6B on Ollama 0.40.24 answered once with four read-only tools and external traffic blocked. Sign-in, checkout, and paid receipts used fixtures.",
+    "fingerprint": "12731f150efb63f977190e083f40895b0c007cfa1ddb5b66d17a9f722a2a1e19"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -542,13 +542,13 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "CI 50437855310 recorded all four release targets for the OpenCode integration. At 6fafad03 plus the review changes, budgets.json 1ba1f784 and runtime-sizes.py 56845a47 match the release table in mission-delivery.md. Verified the archive check in test-release-archive.py e5a0c942 and CI. Hardlinked fixtures in standard and official mode accepted the exact runtime, installed executable and separate Trail limits and rejected one byte over each (32 cases). Both release_limits tests and all 12 budget sync tests passed.",
+    "evidence": "CI 50437855310 recorded all four release targets for the OpenCode integration. At 55ae87f9 with #695, budgets.json 0c2b04b0 and runtime-sizes.py c09e095f match the release table in mission-delivery.md. Verified the archive check in test-release-archive.py e5a0c942 and CI. Hardlinked fixtures in standard and official mode accepted the exact runtime, installed executable and separate Trail limits and rejected one byte over each (32 cases). Both release_limits tests and all 13 budget sync tests passed.",
     "fingerprint": "d2a9ba8db172e6bedcf670b9719577241f26f5ae399feb7d11b1782451a61c75"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "CI 50437855310 measured 11,199,928 bytes for the CLI share. At 6fafad03 plus the review changes, check-budgets.sh 2109df41 builds both sizes and runtime-sizes.py 56845a47 applies the limits in budgets.json 1ba1f784 (10.75 and 12.75 MiB). A 111-byte CLI and 149-byte daemon with either 6 or 7 bytes saved both produced shares of 108 and 146 bytes. The release table and share tests passed.",
+    "evidence": "CI 50437855310 measured 11,199,928 bytes for the CLI share. At 55ae87f9 with #695, check-budgets.sh 2109df41 builds both sizes and runtime-sizes.py c09e095f applies the limits in budgets.json 0c2b04b0 (10.75 and 12.75 MiB). A 111-byte CLI and 149-byte daemon with either 6 or 7 bytes saved both produced shares of 108 and 146 bytes. The release table and share tests passed.",
     "fingerprint": "641062c541485e5858d5dc9886e2299a60661dceff3b8bc2b04d2c7557b5f3bb"
   },
   "reset.background": {
@@ -643,9 +643,9 @@
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "uploads.rs blob 0811c1cb0ba5, uploads.sql 336ffbcf9ec9, and push.rs apply the preview high-water and recheck the stamp, sources, and exact rows before each object and page. Store tests passed 4,000 generated histories, late classification, a split request with a retried source, pause, file replacement, and restore. CLI and daemon tests exercised choice, refusal, preview failure, and a separate live permission read in management.rs 1b67f4037bb7.",
-    "fingerprint": "0ac0f119d586a9bcaf7e3d366cbb231b42ce277abf2b291aded8d701111c118f"
+    "date": "2026-12-19",
+    "evidence": "uploads.rs 3dc4795e takes the queue, answers, and review SQL from the packed schema in the same digest order. The ready trigger requires a choice for future edits. The store checks the preview limit, file binding, and permission stamp. Each send rechecks its rows. All 48 upload recovery tests passed, including the independent model, earlier schema, file replacement, pause, and restore. The sync CLI tests passed.",
+    "fingerprint": "2c2f3a6e88ef428d437cc392c31e5f64178a535927577f9a633e547661545bfd"
   },
   "sync.session-row": {
     "assessment": "supported",

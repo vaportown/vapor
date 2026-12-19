@@ -38,6 +38,7 @@ struct Key {
 
 pub(super) struct Catalog {
     pub(super) offers: Vec<Offer>,
+    pub(super) claude_meter: Option<ClaudeMeter>,
     pub(super) program: Program,
     pub(super) profile_key: String,
 }
@@ -82,6 +83,7 @@ fn read(
         {
             return Ok(Catalog {
                 offers: offers.clone(),
+                claude_meter: None,
                 program: key.program,
                 profile_key: key.profile_key,
             });
@@ -107,11 +109,22 @@ fn read(
                 }
                 // Empty rows are watermarks only. An older, slower preview cannot
                 // put an offer back after a newer probe withdrew it or failed.
-                cache.insert(key, (stamp, result.as_ref().cloned().unwrap_or_default()));
+                cache.insert(
+                    key,
+                    (
+                        stamp,
+                        result
+                            .as_ref()
+                            .map(|(offers, _)| offers.clone())
+                            .unwrap_or_default(),
+                    ),
+                );
             }
         }
+        let (offers, claude_meter) = result?;
         return Ok(Catalog {
-            offers: result?,
+            offers,
+            claude_meter,
             program: current,
             profile_key,
         });

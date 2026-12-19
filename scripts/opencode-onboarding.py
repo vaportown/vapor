@@ -129,8 +129,9 @@ def replay(vapor, opencode, home, unit):
     for width in (60, 120):
         play([(b"choose a source", b"q\r")], width=width)
     if unit:
-        # The ignored test also validates the provider request and the settled
-        # receipt. Require both a rendered answer and a successful exit.
+        # The fixture checks each selected model, rate, and reservation.
+        # The fourth prompt has $0.015 left. Even the cheaper model
+        # needs $0.0151552, so the provider must see only three calls.
         for width in (60, 120):
             root = Path(home, f"paid-{width}")
             paid = dict(env, VAPOR_TEST_OPENCODE_ROOT=str(root))
@@ -142,17 +143,20 @@ def replay(vapor, opencode, home, unit):
                 # another checkout, even after refreshing at zero.
                 (b"refresh balance", b"\r"), (b"refresh balance", b"c\r"),
                 (b"balance \xc2\xb7 $9.00", b""), (b"match the model", b"\r"),
-                (b"all tasks", b""), (b"charges can exceed", b""),
+                (b"deepseek", b""), (b"charges can exceed", b""),
                 (b"providers can also bill", b""), (b"start in this folder", b"y\r"),
                 (b"openrouter", b"show folder"), (b"folder", b"\r"),
-                (b"fixture-result", b"\x03\x03"),
+                (b"fixture-result", b"investigate concurrency"), (b"concurrency", b"\r"),
+                (b"expert-reply", b"investigate races"), (b"races", b"\r"),
+                (b"budget-reply", b"lastcheck"), (b"lastcheck", b"\r"),
+                (b"would exceed", b"\x03\x03"),
             ], 0)
             receipt = json.loads((root / "allowance.json").read_bytes())
-            require(receipt["pending"] is None and receipt["spent"] == 3000000 and
+            require(receipt["pending"] is None and receipt["spent"] == 985000000 and
                     receipt["limit"] == 1000000000 and
                     receipt["last"]["model"] == "qwen/qwen3-coder-next",
                     "Wrong Auto route or receipt")
-        print("OpenRouter Auto and synthetic charges passed at 60 and 120 columns.", flush=True)
+        print("OpenRouter Auto, three receipts, and an allowance stop passed at 60 and 120 columns.", flush=True)
 
     # Bind the local path before starting the client. Never send a prompt to
     # a person's Ollama service or use their model catalog.

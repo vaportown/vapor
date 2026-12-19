@@ -200,7 +200,8 @@ pub const LIMIT_SEEN: &str = "Usage limit reached in a session";
 /// itself at its reset or when a fresher meter reading reports room.
 pub const METER_LIMIT: &str = "Usage limit reached";
 
-fn window_limit_until(window: &QuotaWindow, observed: u64, now: u64) -> Option<u64> {
+/// When this window stops blocking a lease, including the fallback for a missing reset.
+pub fn window_limit_until(window: &QuotaWindow, observed: u64, now: u64) -> Option<u64> {
     const FALLBACK_SECS: u64 = 15 * 60;
     window_limited(window, observed, now).then(|| {
         window

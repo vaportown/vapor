@@ -11,6 +11,7 @@ const SESSION: &str = "disposable-local-capability";
 const GRANT: &str = "synthetic-upstream-credential";
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const MODEL: &str = "qwen/qwen3-coder-next";
+const COMPLEX: &str = "deepseek/deepseek-v4-pro";
 
 fn models() -> Value {
     json!({"data":[{"id":MODEL,"canonical_slug":"qwen/qwen3-coder-next-2025-02-03","is_open_weight":true,
@@ -37,6 +38,7 @@ fn ledger(root: &std::path::Path) -> Wallet {
 #[derive(Clone, Copy)]
 enum Outcome {
     Complete,
+    Auto,
     DirectBilling,
     Interrupted,
     Declined,
@@ -98,6 +100,14 @@ impl Fixture {
                             ),
                             "/api/v1/models/user" => {
                                 let mut catalog = models();
+                                if matches!(mode, Outcome::Auto) {
+                                    let mut second = catalog["data"][0].clone();
+                                    second["id"] = json!(COMPLEX);
+                                    second["canonical_slug"] =
+                                        json!("deepseek/deepseek-v4-pro-20260423");
+                                    second["pricing"]["prompt"] = json!("0.0000075");
+                                    catalog["data"].as_array_mut().unwrap().push(second);
+                                }
                                 if matches!(mode, Outcome::Changed) {
                                     catalog["data"][0]["canonical_slug"] = json!("qwen/unreviewed");
                                 }
@@ -107,20 +117,38 @@ impl Fixture {
                                 StatusCode::OK,
                                 json!({"data":{"total_credits":balance.load(Ordering::SeqCst),"total_usage":1}}),
                             ),
-                            "/api/v1/generation?id=gen-fixture" => response(
+                            "/api/v1/generation?id=gen-fixture-0" => response(
                                 StatusCode::OK,
                                 json!({"data":{
-                                "id":"gen-fixture","model":MODEL,"total_cost":0.014,"is_byok":false,"cancelled":true}}),
+                                "id":"gen-fixture-0","model":MODEL,"total_cost":0.014,"is_byok":false,"cancelled":true}}),
                             ),
                             "/api/v1/chat/completions" => {
-                                count.fetch_add(1, Ordering::SeqCst);
+                                let step = count.fetch_add(1, Ordering::SeqCst);
                                 let held = wallet.read().unwrap().pending.unwrap();
                                 let body: Value = serde_json::from_slice(
                                     &req.into_body().collect().await.unwrap().to_bytes(),
                                 )
                                 .unwrap();
                                 assert_eq!(body["model"], held.model);
-                                assert_eq!(body["provider"]["max_price"]["prompt"], "0.100");
+                                // Routine work starts on Qwen. The next two prompts
+                                // both ask for an investigation. Only the first can
+                                // afford the DeepSeek hold. Block the fourth prompt.
+                                let (expected, price, answer, charge) = match (mode, step) {
+                                    (Outcome::Auto, 1) => (COMPLEX, "7.500", "expert-reply", 0.979),
+                                    (Outcome::Auto, 2) => (MODEL, "0.100", "budget-reply", 0.003),
+                                    (Outcome::Auto, 3..) => {
+                                        panic!("request sent without enough funds")
+                                    }
+                                    _ => (MODEL, "0.100", "fixture-result", 0.003),
+                                };
+                                assert_eq!(body["model"], expected);
+                                let maximum = if expected == COMPLEX {
+                                    "$0.985088000"
+                                } else {
+                                    "$0.015155200"
+                                };
+                                assert_eq!(held.maximum.precise(), maximum);
+                                assert_eq!(body["provider"]["max_price"]["prompt"], price);
                                 assert_eq!(body["provider"]["allow_fallbacks"], false);
                                 assert_eq!(body["max_tokens"], 4096);
                                 let private = json!({"error":{"message":GRANT}});
@@ -135,20 +163,21 @@ impl Fixture {
                                         let model = if matches!(mode, Outcome::WrongModel) {
                                             "wrong/model"
                                         } else {
-                                            MODEL
+                                            expected
                                         };
-                                        let event = json!({"id":"gen-fixture","model":model,
+                                        let generation = format!("gen-fixture-{step}");
+                                        let event = json!({"id":generation,"model":model,
                                             "object":"chat.completion.chunk","created":1,
-                                            "choices":[{"index":0,"delta":{"role":"assistant","content":"fixture-result"},"finish_reason":null}]});
+                                            "choices":[{"index":0,"delta":{"role":"assistant","content":answer},"finish_reason":null}]});
                                         let finish = if matches!(mode, Outcome::Truncated) {
                                             "length"
                                         } else {
                                             "stop"
                                         };
-                                        let mut receipt = json!({"id":"gen-fixture","model":model,
+                                        let mut receipt = json!({"id":generation,"model":model,
                                             "object":"chat.completion.chunk","created":1,
                                             "choices":[{"index":0,"delta":{},"finish_reason":finish}],
-                                            "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"cost":0.003,"is_byok":false}});
+                                            "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"cost":charge,"is_byok":false}});
                                         if matches!(mode, Outcome::DirectBilling) {
                                             receipt["usage"] = json!({"cost":0,"is_byok":true,
                                                 "cost_details":{"upstream_inference_cost":0.03}});
@@ -412,7 +441,7 @@ async fn conditional_debits_and_interrupted_stream_recovery() {
             Outcome::Interrupted => {
                 assert_eq!(
                     state.pending.unwrap().generation.as_deref(),
-                    Some("gen-fixture")
+                    Some("gen-fixture-0")
                 );
                 let account = super::super::Account {
                     wallet: wallet.clone(),
@@ -526,7 +555,7 @@ async fn standalone_openrouter() {
         .unwrap()
         .unwrap();
     let wallet = ledger(&root);
-    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Auto).await;
     fixture.credits.store(1, Ordering::SeqCst);
     let account = super::super::Account {
         wallet: wallet.clone(),
@@ -552,8 +581,8 @@ async fn standalone_openrouter() {
     .unwrap()
     .unwrap();
     assert_eq!(attempts, 2);
-    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
     let final_state = wallet.read().unwrap();
     assert!(final_state.pending.is_none());
-    assert_eq!(final_state.spent.precise(), "$0.003000000");
+    assert_eq!(final_state.spent.precise(), "$0.985000000");
 }

@@ -29,6 +29,28 @@ SPEC.loader.exec_module(MOD)
 
 
 class TestSyncBudgetsFromRun(unittest.TestCase):
+    def test_archive_rejects_second_copies_of_the_packed_upload_scripts(self):
+        source = SCRIPT.parents[1] / "crates/vapor-store/src"
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory)
+            cli = stage / "vapor"
+            host = stage / "vapor-plugin-host"
+            cli.write_bytes(b"runtime")
+            os.link(cli, stage / "vapord")
+            (stage / "vapor-trail-1.0.0").write_bytes(b"reader")
+            for path, name in ((cli, "replication/queue.sql"), (host, "forum_answers.sql"),
+                               (host, "replication/uploads.sql")):
+                cli.write_bytes(b"runtime")
+                host.write_bytes(b"host")
+                path.write_bytes(b"prefix" + (source / name).read_bytes() + b"suffix")
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", SCRIPT.with_name("runtime-sizes.py"),
+                     "--archive", "x86_64-unknown-linux-gnu", stage],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{path.name} embeds a second copy of {name}", result.stderr)
+
     def test_reports_exact_bytes_from_the_staged_archive_before_size_failure(self):
         target = "x86_64-unknown-linux-gnu"
         root = SCRIPT.parents[1]

@@ -204,9 +204,28 @@ else:
 from pathlib import Path
 args=sys.argv[1:]
 home=Path.home()
+weekly=(home/"fixture-weekly").exists()
 if args[:1]==["auth"]:
-    print(json.dumps({"loggedIn":True,"apiProvider":"firstParty","authMethod":"claude.ai",
-          "configDirectory":os.environ["CLAUDE_CONFIG_DIR"],"orgId":"fixture-org","accountId":"fixture-seat","subscriptionType":"pro"}))
+    plan={"subscriptionType":"max","planTier":"max_20x"} if weekly else {"subscriptionType":"pro"}
+    status={"loggedIn":True,"apiProvider":"firstParty","authMethod":"claude.ai",
+            "configDirectory":os.environ["CLAUDE_CONFIG_DIR"],"orgId":"fixture-org","accountId":"fixture-seat",**plan}
+    switched=home/"fixture-switch"
+    if switched.exists():
+        change=json.loads(switched.read_text())
+        if change.get("after",0):
+            change["after"]-=1
+            switched.write_text(json.dumps(change))
+        else:
+            status.update(change)
+    print(json.dumps(status))
+elif "/usage" in args and weekly:
+    reset=datetime.datetime.fromtimestamp(int((home/"fixture-reset").read_text())+86400,datetime.timezone.utc)
+    when=reset.strftime("%a at %I:%M%p (UTC)")
+    body=("You are currently using your subscription to power your Claude Code usage\\n\\n"
+          f"Current week (all models): 54% used · day 5 of 7 · resets {when}\\n\\n"
+          f"Current week (Fable): 100% used · resets {when}")
+    print(json.dumps({"type":"result","subtype":"success","is_error":False,"num_turns":0,"total_cost_usd":0,
+                      "duration_api_ms":0,"modelUsage":{},"result":body}))
 elif "/usage" in args and (home/"fixture-reset").is_file():
     reset=datetime.datetime.fromtimestamp(int((home/"fixture-reset").read_text()),datetime.timezone.utc)
     print(json.dumps({"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_ms":0,"modelUsage":{},

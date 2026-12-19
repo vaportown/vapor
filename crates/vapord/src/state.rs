@@ -5220,6 +5220,7 @@ impl DaemonState {
                     identity,
                     native,
                     login,
+                    summary_windows,
                 } in updated
                 {
                     let native_claude = native && account.provider == ProviderKind::Claude;
@@ -5275,7 +5276,12 @@ impl DaemonState {
                     // on some models alone returns the harness to routing.
                     let clear_claude_model_limit = native_claude
                         && current.readiness == before.readiness
-                        && crate::probe::claude_model_only_session_limit(current, &account, now);
+                        && crate::probe::claude_model_only_session_limit(
+                            current,
+                            &account,
+                            now,
+                            summary_windows,
+                        );
                     let clear_agy_third_party_limit = native_agy
                         && current.readiness == before.readiness
                         && crate::probe::antigravity_third_party_only_session_limit(
@@ -5331,22 +5337,24 @@ impl DaemonState {
                         if fresh && let Some(login) = login {
                             local_logins.insert(row.id.clone(), (version, login));
                         }
-                        stored.push((row, identity, fresh, version));
+                        stored.push((row, identity, fresh, version, summary_windows));
                     }
                 }
                 stored
             };
 
             self.persist().await?;
-            for (stored, identity, fresh, revision) in stored_accounts {
+            for (stored, identity, fresh, revision, summary_windows) in stored_accounts {
                 if rotation.is_some() {
                     changed.insert(stored.id.clone());
                 }
                 if let (Some(path), Some(identity)) = (&trail, identity)
                     && crate::trail::record(path, &stored, &identity).await
-                    && let Some(binding) =
+                    && let Some(mut binding) =
                         crate::trail::Binding::from_meter(&stored, identity.key, revision)
                 {
+                    binding.plan = identity.plan;
+                    binding.summary_windows = summary_windows;
                     bindings.insert(stored.id.clone(), binding);
                 }
                 let source = if fresh && rotation.is_some() {
@@ -5447,6 +5455,16 @@ impl DaemonState {
         id: &AccountId,
         own: Option<LeaseToken>,
     ) -> Option<(String, u64)> {
+        self.helper_capacity_binding(id, own)
+            .await
+            .map(|capacity| (capacity.identity.key, capacity.at))
+    }
+
+    pub(crate) async fn helper_capacity_binding(
+        &self,
+        id: &AccountId,
+        own: Option<LeaseToken>,
+    ) -> Option<crate::trail::Capacity> {
         let ledger = self.inner.ledger.read().await;
         let account = ledger.get_account(id)?;
         let bindings = self.inner.runtime.trail_bindings.read().await;
@@ -5477,7 +5495,7 @@ impl DaemonState {
                 return None;
             }
         }
-        Some((bound.key.clone(), bound.at))
+        Some(bound.capacity())
     }
 
     pub(crate) async fn trail_lease_binding(
@@ -7311,7 +7329,12 @@ mod tests {
             let mut fresh = after_limit.clone();
             fresh.usage = Some(usage(obs, fh, wk));
             assert!(
-                !crate::probe::claude_model_only_session_limit(&current, &fresh, noted_at + 1),
+                !crate::probe::claude_model_only_session_limit(
+                    &current,
+                    &fresh,
+                    noted_at + 1,
+                    None
+                ),
                 "unexpectedly lifted for obs={obs}, fh={fh}, wk={wk}"
             );
         }
@@ -7326,7 +7349,8 @@ mod tests {
             assert!(crate::probe::claude_model_only_session_limit(
                 current,
                 &fresh_post_limit,
-                noted_at + 1
+                noted_at + 1,
+                None,
             ));
             ledger.confirm_account_quota_reset(&id).unwrap();
         }
