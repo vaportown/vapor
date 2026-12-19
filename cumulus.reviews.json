@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "CI 50437855310 recorded all four release targets for the OpenCode integration. At 55ae87f9 with #695, budgets.json 0c2b04b0 and runtime-sizes.py c09e095f match the release table in mission-delivery.md. Verified the archive check in test-release-archive.py e5a0c942 and CI. Hardlinked fixtures in standard and official mode accepted the exact runtime, installed executable and separate Trail limits and rejected one byte over each (32 cases). Both release_limits tests and all 13 budget sync tests passed.",
-    "fingerprint": "d2a9ba8db172e6bedcf670b9719577241f26f5ae399feb7d11b1782451a61c75"
+    "evidence": "Vapor #695 at 08383a47 with budgets.json bb2a342e. CI 50447856918 measured the x86-64 GNU installation at 30,421,616 bytes, the Mac at 23,857,344 bytes, and the workspace at 29.043800 MiB after combining #693 and #695. The guide and executable limits agree at 29.25 MiB on GNU and 23 MiB on the Mac. Verified the archive check in test-release-archive.py e5a0c942 and runtime-sizes.py c09e095f. Hardlinked command fixtures and a distinct helper in standard and official modes passed at the exact runtime, installation, and Trail limits and failed one byte over each (32 cases). The four workspace ceilings passed exactly and failed one byte over in check-budgets.sh. Both release_limits cases, 13 budget sync tests, and three timing tests passed.",
+    "fingerprint": "9016f0224a93242140a7aa2156294b579850603a20f015fa0362182acba63ff1"
   },
   "release.shares": {
     "assessment": "supported",
