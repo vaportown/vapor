@@ -24,10 +24,17 @@ use vapor_store::{
     },
 };
 
+#[path = "session_summary_check.rs"]
+pub(crate) mod check;
+
 pub(super) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/v1/history/auto-summaries", get(status).post(update))
         .route("/v1/history/auto-summaries/models", get(models))
+        .route(
+            "/v1/history/auto-summaries/check",
+            get(check::read).layer(axum::extract::DefaultBodyLimit::max(0)),
+        )
         .route(
             "/v1/history/auto-summaries/selection",
             axum::routing::post(update),
@@ -502,10 +509,11 @@ async fn advance(
         earlier: None,
     };
     let (binding, sid) = chapters::binding(state, &q).await.ok()??;
-    if binding.wrapper.is_none()
-        || (w.policy.source != "all" && w.policy.source != binding.provider)
-        || !admitted(state, &sid).await.ok()?
-    {
+    use vapor_proto::chapters::SummaryObservation;
+    let Some(wrapper) = binding.wrapper.as_deref() else {
+        return Some(Progress::Done);
+    };
+    if !w.policy.allows_provider(&binding.provider) || !admitted(state, &sid).await.ok()? {
         return Some(Progress::Done);
     }
     if let Some(at) = earlier.check_at(&sid, w.policy.revision(), DaemonState::now_secs()) {
@@ -548,6 +556,12 @@ async fn advance(
         let started = meta["started_at_secs"].as_u64()?;
         if started <= w.policy.since {
             if r.turn == 1 && started != 0 {
+                state.summary_checks().note(
+                    w,
+                    wrapper,
+                    &sid,
+                    SummaryObservation::EarlierConversation,
+                );
                 earlier.note(sid, w.policy.revision(), DaemonState::now_secs());
             }
             return Some(Progress::Done);
@@ -567,18 +581,27 @@ async fn advance(
         &json!({"session_id":sid,"exchange_id":row.exchange_id,"source_revision":selected["source_revision"],
         "context":"session_chapter_summaries","retain":"local_summaries","vendors":["claude"],"max_microfuel":w.policy.per_turn_microfuel}),
     )?;
+    let wrapper = wrapper.to_owned();
+    let report_session = sid.clone();
     let approval = Approval {
         job: w.clone(),
         binding,
         session: sid,
     };
-    match crate::mission_shadow::generate(state, db, approval, grant, selected).await {
-        Ok(()) if n + 1 < rows.len() => Some(Progress::Next),
-        Ok(()) => Some(Progress::CaughtUp),
-        Err("budget" | "capacity" | "model") => Some(Progress::Capacity),
-        Err("source" | "predecessor") => None,
-        Err(_) => Some(Progress::Done),
-    }
+    let (progress, result) =
+        match crate::mission_shadow::generate(state, db, approval, grant, selected).await {
+            Ok(outcome) if n + 1 < rows.len() => (Progress::Next, outcome),
+            Ok(outcome) => (Progress::CaughtUp, outcome),
+            Err("budget") => (Progress::Capacity, SummaryObservation::WaitingForFuel),
+            Err("capacity") => (Progress::Capacity, SummaryObservation::WaitingForCapacity),
+            Err("model") => (Progress::Capacity, SummaryObservation::WaitingForModel),
+            Err("source" | "predecessor") => return None,
+            Err(_) => (Progress::Done, SummaryObservation::Unavailable),
+        };
+    state
+        .summary_checks()
+        .note(w, &wrapper, &report_session, result);
+    Some(progress)
 }
 
 async fn finish(db: &VaporStore, work: Work, progress: Progress) {

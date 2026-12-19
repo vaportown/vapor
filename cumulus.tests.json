@@ -1767,6 +1767,25 @@
       "after": "This step uses fuel.",
       "expect": ["history.automatic"]
     },
+    "history.automatic-session-source": {
+      "path": "crates/vapord/src/session_summary_check.rs",
+      "before": "r.revision == revision",
+      "after": "r.revision <= revision",
+      "expect": ["history.automatic"]
+    },
+    "history.automatic-session-decision": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "A check reads no messages",
+      "after": "A check reads all messages",
+      "expect": ["history.automatic"]
+    },
+    "history.automatic-session-control": {
+      "path": "crates/vapor/src/history_cli.rs",
+      "before": "Cannot read history request",
+      "after": "Cannot read the history request",
+      "expect": []
+    },
     "history.automatic-control": {
       "kind": "document",
       "path": "docs/prompt-history.md",
@@ -10179,8 +10198,8 @@
       "path": "crates/vapor/src/history_cli.rs",
       "before": "let home = crate::client::local_history_home(\"Prompt history\")?;",
       "after": "let home = PathBuf::from(\"/tmp\");",
-      "expect": ["history.import"],
-      "expectBroken": ["history.import"]
+      "expect": ["history.automatic", "history.import"],
+      "expectBroken": ["history.automatic", "history.import"]
     },
     "history.import-session-guard": {
       "path": "crates/vapor/src/client.rs",

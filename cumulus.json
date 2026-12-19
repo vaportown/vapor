@@ -453,6 +453,10 @@
       "statement": "The local person can enable Claude Sonnet for eligible future conversations with separate per-turn and daily allowances. Observation grants never authorize model calls. Revocation prevents late publication and preserves measured charges.",
       "sources": [
         {"path": "crates/vapord/src/automatic_summaries.rs"},
+        {"path": "crates/vapord/src/session_summary_check.rs"},
+        {"path": "crates/vapor/src/client/session_summary.rs"},
+        {"path": "crates/vapor-proto/src/chapters.rs", "range": {"start": "pub const SUMMARY_EFFORTS: [&str; 5] = [\"low\", \"medium\", \"high\", \"xhigh\", \"max\"];", "end": "/// Local input to a scope digest. A rename or progress update may change the"}},
+        {"path": "crates/vapor/src/history_cli.rs", "range": {"start": "pub(crate) async fn automatic(", "end": "let home = crate::client::local_history_home(\"Prompt history\")?;"}},
         {"path": "crates/vapor-store/src/mission_effects/automatic.rs"},
         {"path": "crates/vapor-search/src/history/digests.rs", "range": {"start": "pub chapter_so_far: String,", "end": "pub fn digest_tip(&self, host: &str, session: &str) -> Result<Option<u64>, SearchError> {"}},
         {"path": "crates/vapor-store/src/sqlite_ffi.rs", "range": {"start": "fn query_with(", "end": "tx.commit().map_err(text)?;"}},
@@ -481,9 +485,10 @@
         {"path": "docs/prompt-history.md", "quote": "The example reserves two fuel"},
         {"path": "docs/prompt-history.md", "quote": "Use `vapor history auto-summaries off`"},
         {"path": "docs/prompt-history.md", "quote": "Observation grants stay separate"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Run `vapor history auto-summaries check`"},
         {"path": "crates/vapor/src/guide.md", "quote": "The person can check `vapor history auto-summaries status`"}
       ],
-      "review": "Run the synthetic automatic and digest cases. Verify that pre-consent conversations stay excluded, that two chapters appear without a per-turn grant, and that late costs settle without publishing after revocation. Confirm interrupted and oversized turns stay local and the next completed turn reaches the helper exactly once. Replay unchanged settings while two sessions wait for sign-in. Compare a single idle wrapper with a busy one. Restart the host and check that the same login requires a fresh meter and an explicit empty prompt. Start another turn while consent is being read and verify that no fuel is reserved."
+      "review": "Run the synthetic automatic and digest cases. Check that a live session sees its own decision without access to messages or settings. Verify that pre-consent conversations stay excluded, that two chapters appear without a per-turn grant, and that late costs settle without publishing after revocation. Confirm interrupted and oversized turns stay local and the next completed turn reaches the helper exactly once. Replay unchanged settings while two sessions wait for sign-in. Compare a single idle wrapper with a busy one. Restart the host and check that the same login requires a fresh meter and an explicit empty prompt. Start another turn while consent is being read and verify that no fuel is reserved."
     },
     "links.saved": {
       "maxAgeDays": 120,

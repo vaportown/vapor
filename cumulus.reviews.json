@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Verified the worker and prompt guards at 0f19d719. The automatic and digest fixtures kept older conversations local, produced two chapters with no observation grant, resumed after sign-in, handled duplicate settings, interruptions and oversized turns, and settled a late receipt without publishing after revocation. Workspace tests covered a single idle login, a busy wrapper, fresh meter and explicit prompt checks on restart, and a turn starting during consent. Rex retained the public name across the two chapters and withdrawal.",
-    "fingerprint": "7389a76d7dc14791e7de67e5d8daf3390caf857c8698bda5b217ffc08f803dcd"
+    "evidence": "Reviewed the worker, prompt guards and session check together on 4b5d3f13 with the Rex update. The automatic and digest replays covered pre-consent exclusion, capacity, resumed sign-in, interrupted and oversized turns, turn-only recovery and withdrawal. Session callers can read only two status labels. Publishing and withdrawing the two chapters no longer writes to Rex. The label stays tied to the public session name. The tests retain idle login, busy wrapper, fresh meter and consent boundary checks.",
+    "fingerprint": "a12f828cbf88a05d200a4742f468edeef9f955e28b3e66c8974a7d339563aa32"
   },
   "history.import": {
     "assessment": "supported",

@@ -89,6 +89,7 @@ mod report;
 pub(crate) use report::ReportCarry;
 pub(crate) mod session_access;
 mod session_approval;
+pub(crate) mod session_summary;
 
 // Share the Tokio task implementation across the wrapper's background jobs.
 // Box once per task, outside the event and approval loops.
@@ -4552,7 +4553,7 @@ exit 1
         }
     }
 
-    async fn accept_tcp_bounded(listener: &TcpListener) -> tokio::net::TcpStream {
+    pub(super) async fn accept_tcp_bounded(listener: &TcpListener) -> tokio::net::TcpStream {
         tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
             .expect("client test TCP server timed out waiting for connection")

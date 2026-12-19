@@ -461,6 +461,144 @@ mod tests {
         }
     }
 
+    // spec[verify summary.turn.automatic] spec[verify helper.vendor-setting]
+    #[tokio::test]
+    async fn summary_check_is_confined_to_the_calling_live_session() {
+        use vapor_proto::{AccountId, AdoptSessionRequest, ProviderKind, SessionId};
+        const CHECK: &str = "/v1/history/auto-summaries/check";
+
+        let home = tempfile::tempdir().unwrap();
+        let state =
+            DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+        state.set_local_token("person-fixture".into());
+        let app = crate::http::router(state.clone());
+        let request = |path: &str, caller: &str| {
+            let req = Request::builder()
+                .uri(path)
+                .header("authorization", format!("Bearer {caller}"))
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        let (wrapper, session) = state.tokens().issue("my-session", "wake").unwrap().unwrap();
+        for token in ["person-fixture", &wrapper, &session] {
+            assert_eq!(
+                request(CHECK, token).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let mut task = state
+            .adopt_session(AdoptSessionRequest {
+                pid: 0,
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("my-session".into()),
+                account_id: AccountId("codex:fixture".into()),
+                provider: ProviderKind::Codex,
+                cwd: home.path().display().to_string(),
+                rex_session: None,
+                rex_block: None,
+                native_session_id: None,
+            })
+            .await
+            .unwrap();
+        let db = state.vapor_store().unwrap();
+        for (n, (source, expected)) in [
+            ("off", "off"),
+            ("claude", "outside_scope"),
+            ("all", "enabled"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if n > 0 {
+                db.set_auto_summary(&state.host_id().0, source, 20, 2, n as u64)
+                    .unwrap();
+            }
+            let response = request(CHECK, &session).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 256)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                json!({"gate":expected,"last_check":"unknown"})
+            );
+        }
+        for token in ["person-fixture", &wrapper] {
+            assert_eq!(
+                request(CHECK, token).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        for (name, value, status) in [
+            (
+                "vapor-acting-session",
+                "my-session",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "authorization",
+                "Bearer person-fixture",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("x-example", "ignored", StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let req = Request::builder()
+                .uri(CHECK)
+                .header("authorization", format!("Bearer {session}"))
+                .header(name, value)
+                .body(if name == "x-example" {
+                    Body::from("other")
+                } else {
+                    Body::empty()
+                })
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), status);
+        }
+        let missing = Request::builder().uri(CHECK).body(Body::empty()).unwrap();
+        assert!(
+            !app.clone()
+                .oneshot(missing)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert_eq!(
+            db.auto_summary_status(&state.host_id().0, 5)
+                .unwrap()
+                .used_microfuel,
+            0
+        );
+        assert_eq!(
+            request(
+                "/v1/history/auto-summaries/check?session_id=other",
+                &session
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        for path in [
+            "/v1/history/auto-summaries",
+            "/v1/history/auto-summaries/models",
+            "/v1/history/prompts",
+        ] {
+            assert_eq!(
+                request(path, &session).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        task.state = vapor_proto::TaskState::Exited;
+        state.hold_tasks().upsert(task);
+        assert_eq!(
+            request(CHECK, &session).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
     #[tokio::test]
     async fn planning_and_writes_use_the_same_person_boundary_and_forget_survives_reimport() {
         let dir = tempfile::tempdir().unwrap();

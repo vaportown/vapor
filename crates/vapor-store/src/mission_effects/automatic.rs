@@ -182,6 +182,28 @@ impl Policy {
         self.epoch
     }
 
+    pub fn allows_provider(&self, provider: &str) -> bool {
+        self.enabled && (self.source == "all" || self.source == provider)
+    }
+
+    fn covers_turn(&self) -> bool {
+        self.used_microfuel.saturating_add(self.per_turn_microfuel) <= self.daily_microfuel
+    }
+
+    // spec[impl summary.turn.automatic] spec[impl helper.vendor-setting]
+    pub fn gate(&self, provider: &str) -> vapor_proto::chapters::SummaryGate {
+        use vapor_proto::chapters::SummaryGate;
+        if !self.enabled {
+            SummaryGate::Off
+        } else if !self.allows_provider(provider) {
+            SummaryGate::OutsideScope
+        } else if !self.covers_turn() {
+            SummaryGate::WaitingForFuel
+        } else {
+            SummaryGate::Enabled
+        }
+    }
+
     pub fn allows_mission_summary(&self, started: u64, claude_only: bool) -> bool {
         self.enabled
             && started > self.since
@@ -203,11 +225,10 @@ impl Approval {
     fn current(&self, db: &SqliteConn, device: &str, now: u64) -> Result<bool, String> {
         let job = &self.job;
         let p = policy(db, &job.host, now)?;
-        Ok(p.enabled
+        Ok(p.allows_provider(&self.binding.provider)
             && p.epoch == job.policy.epoch
             && p.choice == job.policy.choice
             && p.since < now
-            && (p.source == "all" || p.source == self.binding.provider)
             && self.binding.wrapper.is_some()
             // Observation grants can withdraw before the history write.
             // Automatic summaries also work without the observation tables.
@@ -394,7 +415,7 @@ impl VaporStore {
             if let Some(last) = rows.last() {
                 db.execute_cached("UPDATE automatic_summaries SET cursor=?2 WHERE host=?1", &[host.into(), last.get_u64(0).into()])?;
             }
-            if p.used_microfuel.saturating_add(p.per_turn_microfuel) > p.daily_microfuel {
+            if !p.covers_turn() {
                 return Ok(None);
             }
             let rows = db.query_cached("SELECT task,seq,attempts FROM automatic_summary_queue WHERE host=?1 AND due<=?2 AND task<>?3 ORDER BY due,seq LIMIT 1", &[host.into(), now.into(), active.into()])?;
@@ -664,7 +685,20 @@ fn daily_allowance_seeks_to_midnight_and_counts_pending_calls_once() {
         (today.used_microfuel, today.reserved_microfuel),
         (1042000, 1000000)
     );
+    use vapor_proto::chapters::SummaryGate;
+    assert_eq!(today.gate("codex"), SummaryGate::Enabled);
+    // Count a held reservation once, include the cost of the next call,
+    // and test the exact limit on the same side as next_summary.
+    let tighter = db
+        .set_auto_summary("fixture", "claude", 2, 1, 86403)
+        .unwrap();
+    assert_eq!(tighter.gate("codex"), SummaryGate::OutsideScope);
+    assert_eq!(tighter.gate("claude"), SummaryGate::WaitingForFuel);
+    let mut exact = tighter.clone();
+    exact.used_microfuel = 1_000_000;
+    assert_eq!(exact.gate("claude"), SummaryGate::Enabled);
     let tomorrow = db.auto_summary_status("fixture", 172800).unwrap();
+    assert_eq!(tomorrow.gate("claude"), SummaryGate::Enabled);
     assert_eq!(
         (tomorrow.used_microfuel, tomorrow.reserved_microfuel),
         (0, 0)
