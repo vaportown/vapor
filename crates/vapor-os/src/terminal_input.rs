@@ -32,16 +32,7 @@ impl RawInput {
                     .write(true)
                     .open("/dev/tty")?
             };
-            let input = Self::from_raw_terminal(tty)?;
-            // Darwin can open /dev/tty while reporting POLLNVAL for that
-            // alias. In this case let the terminal library use select.
-            if input
-                .events(Duration::ZERO)?
-                .contains(rustix::event::PollFlags::NVAL)
-            {
-                return Ok(None);
-            }
-            Ok(Some(input))
+            Self::from_raw_terminal(tty).map(Some)
         }
         #[cfg(not(unix))]
         Ok(None)
@@ -77,16 +68,43 @@ impl RawInput {
         Ok(fds[0].revents())
     }
 
+    // Darwin reports POLLNVAL for /dev/tty while it is open. The alias
+    // stays a tty even after the master closes. In raw mode a readable
+    // descriptor with no queued bytes distinguishes EOF from idle input.
+    #[cfg(target_os = "macos")]
+    fn wait_on_alias(&self, timeout: Duration) -> io::Result<()> {
+        use rustix::event::{FdSetElement, Timespec, fd_set_insert, fd_set_num_elements, select};
+        use std::os::fd::AsRawFd;
+
+        let fd = self.tty.as_raw_fd();
+        let bound = fd.checked_add(1).ok_or(io::ErrorKind::InvalidInput)?;
+        let mut read = vec![FdSetElement::default(); fd_set_num_elements(1, bound)];
+        fd_set_insert(&mut read, fd);
+        let time = Timespec::try_from(timeout).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: The only bit set refers to self.tty, which stays open
+        // throughout the call. The set covers every descriptor below bound.
+        match unsafe { select(bound, Some(&mut read), None, None, Some(&time)) } {
+            Ok(0) | Err(rustix::io::Errno::INTR) => Ok(()),
+            Err(error) => Err(error.into()),
+            Ok(_) if rustix::io::ioctl_fionread(&self.tty)? == 0 => {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
+            Ok(_) => Ok(()),
+        }
+    }
+
     /// Leave pending bytes for the decoder. Interruptions (including a resize)
     /// return to the event loop. A closed terminal ends the wait with EOF.
     pub fn wait(&self, timeout: Duration) -> io::Result<()> {
         #[cfg(unix)]
         {
             use rustix::event::PollFlags;
-            if self
-                .events(timeout)?
-                .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
-            {
+            let events = self.events(timeout)?;
+            #[cfg(target_os = "macos")]
+            if events.contains(PollFlags::NVAL) {
+                return self.wait_on_alias(timeout);
+            }
+            if events.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             Ok(())

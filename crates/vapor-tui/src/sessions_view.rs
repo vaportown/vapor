@@ -391,6 +391,7 @@ pub fn run(
     mut update: impl FnMut() -> Option<String>,
     mut navigate: impl FnMut(SessionsNavigation) -> bool,
 ) -> io::Result<i32> {
+    let signals = crate::ExitSignals::watch()?;
     let guard = TerminalGuard::enter()?;
     let no_color = crate::graphics::no_color();
     let mut screen = crate::Screen::open()?;
@@ -401,6 +402,9 @@ pub fn run(
     };
     let mut redraw = true;
     loop {
+        if let Some(signal) = signals.received() {
+            return Ok(128 + signal);
+        }
         if let Some(frame) = update() {
             state.update(&frame);
             redraw = true;

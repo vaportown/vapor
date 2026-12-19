@@ -261,21 +261,16 @@ where
     F: FnMut(Option<TuiAction>, &mut TuiState),
     U: FnMut(&mut TuiState),
 {
-    let signals = ExitSignals::watch()?;
-    let result = run_loop(
-        config,
-        offer_opencode,
-        on_tick_or_action,
-        apply_updates,
-        &signals,
-        feed_ready,
-    );
-    // Everything the loop owned, the recorder's helper included, is gone by now.
-    if let Some(signal) = signals.received() {
-        drop(signals);
-        signal_hook::low_level::emulate_default_handler(signal)?;
-    }
-    result
+    ExitSignals::run(|signals| {
+        run_loop(
+            config,
+            offer_opencode,
+            on_tick_or_action,
+            apply_updates,
+            signals,
+            feed_ready,
+        )
+    })
 }
 
 /// SIGHUP (the terminal closed) and SIGTERM, recorded for the run loop to end on.
@@ -306,6 +301,18 @@ fn default_armed() -> &'static std::sync::Arc<std::sync::atomic::AtomicBool> {
 }
 
 impl ExitSignals {
+    /// Release the screen, terminal modes, and any recorder before
+    /// delivering the signal that ended the reader.
+    fn run<T>(reader: impl FnOnce(&Self) -> io::Result<T>) -> io::Result<T> {
+        let signals = Self::watch()?;
+        let result = reader(&signals);
+        if let Some(signal) = signals.received() {
+            drop(signals);
+            signal_hook::low_level::emulate_default_handler(signal)?;
+        }
+        result
+    }
+
     pub(crate) fn watch() -> io::Result<Self> {
         default_armed().store(false, std::sync::atomic::Ordering::SeqCst);
         let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

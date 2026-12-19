@@ -234,7 +234,11 @@ impl WorkflowPanel {
     }
 }
 
-pub fn run(mut panel: WorkflowPanel) -> io::Result<()> {
+pub fn run(panel: WorkflowPanel) -> io::Result<()> {
+    crate::ExitSignals::run(|signals| read_panel(panel, signals))
+}
+
+fn read_panel(mut panel: WorkflowPanel, signals: &crate::ExitSignals) -> io::Result<()> {
     let guard = TerminalGuard::enter()?;
     let no_color = crate::graphics::no_color();
     let mut screen = crate::Screen::open()?;
@@ -244,7 +248,14 @@ pub fn run(mut panel: WorkflowPanel) -> io::Result<()> {
             panel.draw(frame);
             crate::ui::finish_frame(frame, no_color);
         })?;
-        while !guard.poll(Duration::from_millis(250))? {}
+        loop {
+            if signals.received().is_some() {
+                return Ok(());
+            }
+            if guard.poll(Duration::from_millis(250))? {
+                break;
+            }
+        }
         match event::read()? {
             Event::Key(event) if crate::scroll::navigable_event(event) && panel.key(event.code) => {
                 return Ok(());

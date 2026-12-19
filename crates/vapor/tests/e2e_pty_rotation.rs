@@ -885,19 +885,28 @@ exec perl -e '
 
     fn real_pty_workspace_exits_when_the_terminal_disappears() {
         // Wait for a second paint so the workspace has polled for input.
-        assert_exits_on_terminal_loss(&["tui", "--no-graphics"], vapor_tui::graphics::SYNC_END);
+        assert_exits_on_terminal_loss(
+            &["tui", "--no-graphics"],
+            vapor_tui::graphics::SYNC_END,
+            false,
+        );
     }
 
     fn real_pty_workflow_reader_exits_when_the_terminal_disappears() {
         // The guard and the reader both hide the cursor. Closing stderr
         // must not turn cursor restoration into a second failure.
         let link = vapor_tui::workflow_view::catalog()[0].link(0).unwrap();
-        assert_exits_on_terminal_loss(&["workflow", "open", &link], "\x1b[?25l");
+        assert_exits_on_terminal_loss(&["workflow", "open", &link], "\x1b[?25l", false);
     }
 
-    // Lose the terminal without a controlling terminal or SIGHUP. Both
+    fn real_pty_workflow_on_dev_tty_exits_when_the_terminal_disappears() {
+        let link = vapor_tui::workflow_view::catalog()[0].link(0).unwrap();
+        assert_exits_on_terminal_loss(&["workflow", "open", &link], "\x1b[?25l", true);
+    }
+
+    // Lose the terminal without delivering a hangup signal. Both
     // indicators end in 'l', and both must be observed twice before closing.
-    fn assert_exits_on_terminal_loss(args: &[&str], indicator: &'static str) {
+    fn assert_exits_on_terminal_loss(args: &[&str], indicator: &'static str, dev_tty: bool) {
         use portable_pty::{PtySize, native_pty_system};
         use std::io::{BufRead, BufReader, Read};
         use std::os::unix::fs::OpenOptionsExt;
@@ -906,27 +915,50 @@ exec perl -e '
 
         let home = unique_temp_dir("terminal-close");
         let pair = native_pty_system().openpty(PtySize::default()).unwrap();
-        let tty = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open(pair.master.tty_name().unwrap())
-            .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vapor"))
-            .args(args)
-            .current_dir(&*home)
-            .env_clear()
-            .env("HOME", &*home)
-            .env("TERM", "xterm")
-            .env(
-                "VAPOR_DAEMON_URL",
-                format!("unix://{}/absent.sock", home.display()),
+        let url = format!("unix://{}/absent.sock", home.display());
+        let mut child: Box<dyn portable_pty::Child + Send + Sync> = if dev_tty {
+            // The alias can report POLLNVAL on Darwin even while connected.
+            // Block HUP across exec so the input reader must detect EOF itself.
+            let mut cmd = portable_pty::CommandBuilder::new("/usr/bin/perl");
+            cmd.env_clear();
+            cmd.cwd(&*home);
+            cmd.env("HOME", &*home);
+            cmd.env("TERM", "xterm");
+            cmd.env("VAPOR_DAEMON_URL", &url);
+            cmd.args([
+                "-MPOSIX",
+                "-e",
+                r#"
+                POSIX::sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIGHUP)) or die $!;
+                open(STDIN, "<", "/dev/tty") or die $!;
+                exec @ARGV or die $!;
+            "#,
+                env!("CARGO_BIN_EXE_vapor"),
+            ]);
+            cmd.args(args);
+            pair.slave.spawn_command(cmd).unwrap()
+        } else {
+            let tty = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open(pair.master.tty_name().unwrap())
+                .unwrap();
+            Box::new(
+                Command::new(env!("CARGO_BIN_EXE_vapor"))
+                    .args(args)
+                    .current_dir(&*home)
+                    .env_clear()
+                    .env("HOME", &*home)
+                    .env("TERM", "xterm")
+                    .env("VAPOR_DAEMON_URL", &url)
+                    .stdin(tty.try_clone().unwrap())
+                    .stdout(tty.try_clone().unwrap())
+                    .stderr(tty)
+                    .spawn()
+                    .unwrap(),
             )
-            .stdin(tty.try_clone().unwrap())
-            .stdout(tty.try_clone().unwrap())
-            .stderr(tty)
-            .spawn()
-            .unwrap();
+        };
         drop(pair.slave);
         let output = pair.master.try_clone_reader().unwrap();
         let (sender, frames) = mpsc::channel();
@@ -962,8 +994,8 @@ exec perl -e '
         ready.expect("two terminal indicators");
         assert!(running, "command exited before its terminal closed");
         assert_eq!(
-            status.code(),
-            Some(1),
+            status.exit_code(),
+            1,
             "lost input should report a command error"
         );
     }
@@ -9506,6 +9538,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_workspace_exits_when_the_terminal_disappears,
         real_pty_workflow_reader_exits_when_the_terminal_disappears,
+        real_pty_workflow_on_dev_tty_exits_when_the_terminal_disappears,
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
