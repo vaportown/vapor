@@ -978,7 +978,7 @@ impl VaporStore {
         firing: &str,
         id: &str,
         round: u32,
-        surfaces: &[&'static str],
+        surfaces: &[(&'static str, Option<&'static str>)],
         now: Timestamp,
     ) -> Result<usize, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -987,8 +987,8 @@ impl VaporStore {
                 return Ok(0);
             };
             let mut written = 0;
-            for &surface in surfaces {
-                let reason = if row.life.state == State::Resolved {
+            for &(surface, note) in surfaces {
+                let suppressed = if row.life.state == State::Resolved {
                     Some("resolved")
                 } else if row.content.urgency == Urgency::Passive {
                     Some("passive")
@@ -997,11 +997,13 @@ impl VaporStore {
                 } else {
                     None
                 };
-                let state = if reason.is_some() {
+                let state = if suppressed.is_some() {
                     "suppressed"
                 } else {
                     "pending"
                 };
+                // A pending delivery may carry how to show it, such as `quiet`.
+                let reason = suppressed.or(note);
                 let fresh = conn.execute(
                     "INSERT OR IGNORE INTO notification_deliveries \
                      (notification, surface, device, round, state, reason, firing, at) \
@@ -1642,7 +1644,7 @@ mod tests {
         db.open_notification(w(t(0), None), "ntf_1", "k/1", asked("s1"))
             .unwrap()
             .unwrap();
-        let surfaces = ["present", "mac"];
+        let surfaces = [("present", None), ("mac", None)];
         assert_eq!(
             db.deliver_notification("host-a", "f1", "ntf_1", 0, &surfaces, t(1))
                 .unwrap(),

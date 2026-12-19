@@ -132,7 +132,15 @@ impl Run {
 }
 
 /// Subcommands that agent sessions run on their own; `command_run` leaves them out.
-const AGENT_COMMANDS: &[&str] = &["event", "report", "notification", "presence", "ask", "land"];
+const AGENT_COMMANDS: &[&str] = &[
+    "event",
+    "report",
+    "notification",
+    "presence",
+    "attention",
+    "ask",
+    "land",
+];
 
 const HARNESS: &[(&str, &str)] = &[
     ("ls", "harness ls"),
@@ -202,6 +210,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "trigger" | "triggers" => "trigger",
         "notification" | "notifications" => "notification",
         "presence" => "presence",
+        "attention" => "attention",
         "ask" => "ask",
         "report" => "report",
         "land" => "land",

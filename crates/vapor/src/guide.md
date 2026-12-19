@@ -68,11 +68,22 @@ For a longer review, use `vapor prs track <url>`. Add `--external` for an upstre
 - Its exit code says what happened: 0 when the person answered, 2 when the wait ran out, and 3 when the question expired. It exits 4 when the question was withdrawn or replaced, and 5 when the person dismissed it.
 - A shell tool may stop a long wait. Add `--key <key>` so asking again finds the open question, or `--no-wait` to return at once.
 - `vapor presence` prints whether the person at this host is away, on a call, sharing, watching, typing, idle, available, or unknown. `vapor presence wait --until available --timeout 60` waits for that state and exits 2 when the time runs out. It exits 3 when the host cannot tell, so ask the person in the usual way.
+- `vapor attention take --for window` waits for your turn to interrupt, so only one agent at a time does. It prints an id and how to show: `front`, `no_focus`, or `behind`. Show your window that way, then run `vapor attention release <id>`. `--for question` and `--for approval` name other purposes. `vapor attention status` lists who holds the turn and who waits.
+- `vapor ask` takes the turn for you. While the person is away the question goes to the phone, and during a call or a screen share it is listed quietly with no window. If another agent keeps the turn for a minute, or holds it when you pass `--no-wait`, the question is listed quietly and a reminder brings it up later.
+- A turn ends when your session exits. Outside a session, pass `--pid` for the program that shows the window, or the turn lasts until `--hold` ends.
 - `vapor report "<title>" --body "<text>"` leaves a report the person reads later. It never interrupts. Add `--problem` when something went wrong.
 - `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
 - The person can share one offered form with a paired device. `vapor notification paired prepare --stdin` shows the recipient and form. Only the person can use `vapor notification paired approve --stdin` to grant access, `vapor notification paired grants --stdin` to find grant IDs on this host, or `vapor notification paired revoke --stdin` to withdraw access.
 
 Outside a Mission, `vapor ask --permission "Write fixture.txt?"` requires CLI 0.7.56 or later and host 0.7.54 or later. Check `vapor ask --help` for the flag. Name one action and its target. Each call expires in 300 seconds or sooner with `--wait 30`. Only **Allow once** exits 0. Require this call’s JSON receipt with the same title, host, session, and `resolution.action` of `allow_once`. Stop on missing output or any other result, including **Reject once** (exit 6). The command never acts, types, or changes settings.
+
+## Decide when to interrupt
+
+- Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Put findings, progress, and anything that can wait in `vapor report`.
+- Check `vapor presence` first. While the person is away, keep working where you can, collect your questions, and ask them together in one `vapor ask` when they return or when you can go no further.
+- During a call, a screen share, or video, ask only what cannot wait. Never put private text where others may be watching.
+- Before you show a window, take the turn with `vapor attention take` and show it the way the answer says. Release the turn as soon as the person is done.
+- Use `--urgent` only when waiting would lose work or money. It goes ahead of every other agent.
 
 ## Connect a Mac app
 

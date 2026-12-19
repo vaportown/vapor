@@ -6,6 +6,7 @@
 //! retention, and reconciliation at start. `vapor-store` keeps the rows and `vapord`
 //! serves them.
 
+pub mod attention;
 pub mod envelope;
 pub mod map;
 pub mod presence;

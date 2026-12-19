@@ -9771,8 +9771,8 @@
     },
     "telemetry.agent-command": {
       "path": "crates/vapor/src/telemetry.rs",
-      "before": "\"ask\", \"land\"]",
-      "after": "\"ask\"]",
+      "before": "    \"ask\",\n    \"land\",\n];",
+      "after": "    \"ask\",\n];",
       "expect": ["telemetry.events"],
       "expectBroken": ["telemetry.events"]
     },
