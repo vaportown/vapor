@@ -377,6 +377,7 @@
     "ui.terminal.reflow",
     "ui.terminal.responsive",
     "update.daemon.restart-when-idle",
+    "update.install.package-manager",
     "view.browser.embedded",
     "view.browser.expand",
     "view.browser.pin",

@@ -67,6 +67,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     expected_help = Path("crates/vapor/tests/golden/help.txt").read_text().replace("{VERSION}", tag[1:], 1)
     actual_help = subprocess.check_output([executables[0], "--help"], text=True, timeout=10)
     assert actual_help == expected_help, "the packaged CLI commands differ from this checkout"
+    subprocess.run([sys.executable, "scripts/test-install-managed.py", executables[0], tag[1:]],
+                   check=True, timeout=45)
     if target == "x86_64-unknown-linux-gnu":
         subprocess.run([sys.executable, "scripts/test-passive-host-health.py", str(extracted / "vapor")], check=True, timeout=20)
         subprocess.run([sys.executable, "scripts/check-linux-gnu-abi.py", *executables], check=True)

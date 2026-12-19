@@ -62,6 +62,18 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(o)
 }
 
+// spec[impl update.install.package-manager]
+fn external_update(method: InstallMethod) {
+    if method == InstallMethod::Unknown {
+        println!("Check how this copy was installed before replacing it.");
+    } else {
+        println!(
+            "When a supported version is available, update with\n  {}",
+            method.update_hint()
+        );
+    }
+}
+
 /// Runs `vapor update`.
 pub async fn run(args: &[String]) -> Result<i32, String> {
     let opts = parse(args)?;
@@ -108,7 +120,12 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             return Err(vapor_update::UpdateError::Blocked(version.to_string()).to_string());
         }
         if opts.check_only {
-            println!("Vapor {version} would replace {installed}.");
+            if self_updates {
+                println!("Vapor {version} would replace {installed}.");
+            } else {
+                println!("You requested Vapor {version}. Vapor {installed} is installed.");
+                external_update(ctx.method);
+            }
             return Ok(0);
         }
         confirm(&version, &installed, opts.yes)?;
@@ -136,14 +153,23 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         Decision::Waiting { version } => {
-            println!(
-                "Vapor {version} is rolling out in stages and reaches this machine later. Run `vapor update --version {version}` to install it now."
-            );
+            if self_updates {
+                println!(
+                    "Vapor {version} is rolling out in stages. Run `vapor update --version {version}` to install it early."
+                );
+            } else {
+                println!("Vapor {version} is rolling out in stages.");
+                external_update(ctx.method);
+            }
             Ok(0)
         }
         Decision::RollBack => {
             println!("Vapor {installed} has been withdrawn.");
-            if opts.check_only || !self_updates {
+            if !self_updates {
+                external_update(ctx.method);
+                return Ok(0);
+            }
+            if opts.check_only {
                 println!(
                     "Run `vapor update --rollback` to go back to the newest kept older release."
                 );
@@ -167,7 +193,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 if self_updates {
                     println!("Run `vapor update` to install it.");
                 } else {
-                    println!("Update with: {}", ctx.method.update_hint());
+                    external_update(ctx.method);
                 }
                 return Ok(0);
             }
