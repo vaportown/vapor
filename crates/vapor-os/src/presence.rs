@@ -90,6 +90,8 @@ pub(crate) struct Assertion {
     /// The process a helper, such as a WebKit media process, holds it for.
     pub on_behalf_of: Option<i32>,
     pub process: Option<String>,
+    /// The holder's own label for it, as `pmset -g assertions` shows after `named:`.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +116,13 @@ const KEEP_AWAKE: &[&str] = &[
     "Vapor",
 ];
 
+/// Vapor's own keep-awake assertions, by the label they carry, whichever process holds
+/// them: the Mac app's "Vapor Keep unlocked" and "Vapor Keep awake", and the
+/// "Keep awake while Vapor is open" reason in `keep_awake`.
+fn vapor_keep_awake(label: &str) -> bool {
+    label.starts_with("Vapor Keep ") || label.contains("while Vapor is open")
+}
+
 /// Assertions from these processes, or their descendants, come from agents and builds.
 const AGENTS: &[&str] = &[
     "claude",
@@ -137,7 +146,10 @@ pub(crate) fn video(
     let mut lookup =
         |pid: i32| -> Option<ProcessInfo> { memo.entry(pid).or_insert_with(|| info(pid)).clone() };
     for raw in assertions {
-        if raw.pid == own || raw.on_behalf_of == Some(own) {
+        if raw.pid == own
+            || raw.on_behalf_of == Some(own)
+            || raw.name.as_deref().is_some_and(vapor_keep_awake)
+        {
             continue;
         }
         let owner = lookup(raw.pid);
@@ -223,6 +235,7 @@ mod tests {
             pid,
             on_behalf_of: None,
             process: None,
+            name: None,
         }
     }
 
@@ -251,6 +264,30 @@ mod tests {
             ..at(60)
         };
         assert!(!video(&[named], 99, table), "named by the assertion alone");
+    }
+
+    /// The display assertions `pmset -g assertions` listed on a Mac running the Vapor
+    /// app with no video playing, plus a browser playing video in the last case.
+    #[test]
+    fn vapors_own_keep_awake_is_never_video() {
+        let held = |pid: i32, process: &str, name: &str| Assertion {
+            pid,
+            on_behalf_of: None,
+            process: Some(process.into()),
+            name: Some(name.into()),
+        };
+        let idle_mac = [
+            held(83101, "Vapor", "Vapor Keep unlocked"),
+            held(73117, "caffeinate", "caffeinate command-line tool"),
+            // The same label under another process name, such as a renamed build.
+            held(83102, "Vapor Preview", "Vapor Keep unlocked"),
+            held(83103, "vapor-helper", "Keep awake while Vapor is open"),
+        ];
+        let unknown = |_: i32| None;
+        assert!(!video(&idle_mac, 99, unknown));
+        let mut playing = idle_mac.to_vec();
+        playing.push(held(82105, "Google Chrome", "Video Wake Lock"));
+        assert!(video(&playing, 99, unknown));
     }
 
     #[test]

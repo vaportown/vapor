@@ -110,6 +110,7 @@ struct vapor_presence_assertion {
     int32_t pid;
     int32_t on_behalf_of;
     char process[64];
+    char name[128];
 };
 
 static bool keeps_display_on(id type) {
@@ -142,6 +143,9 @@ long vapor_presence_display_assertions(struct vapor_presence_assertion *out, siz
                     id name = entry[@"Process Name"];
                     const char *text = [name isKindOfClass:NSString.class] ? [name UTF8String] : NULL;
                     strlcpy(slot->process, text ? text : "", sizeof(slot->process));
+                    id label = entry[@"AssertName"];
+                    const char *labelText = [label isKindOfClass:NSString.class] ? [label UTF8String] : NULL;
+                    strlcpy(slot->name, labelText ? labelText : "", sizeof(slot->name));
                 }
                 count++;
             }

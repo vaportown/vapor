@@ -11,6 +11,7 @@ struct RawAssertion {
     pid: i32,
     on_behalf_of: i32,
     process: [c_char; 64],
+    name: [c_char; 128],
 }
 
 unsafe extern "C" {
@@ -100,6 +101,7 @@ fn video(own: i32) -> Option<bool> {
             pid: 0,
             on_behalf_of: -1,
             process: [0; 64],
+            name: [0; 128],
         })
         .collect();
     // SAFETY: `raw` holds `CAP` slots; the adapter writes at most that many.
@@ -115,6 +117,7 @@ fn video(own: i32) -> Option<bool> {
             pid: a.pid,
             on_behalf_of: (a.on_behalf_of > 0).then_some(a.on_behalf_of),
             process: text(&a.process),
+            name: text(&a.name),
         })
         .collect();
     Some(super::video(&assertions, own, process_info))
