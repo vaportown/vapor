@@ -19,6 +19,7 @@ public struct AgentClient: Sendable {
     public static let localSetupURL = URL(string: "vapor://on-device")!
     private let local: any LocalAgentBackend
     private let remote: RemoteAgent
+    var usesSharedModel: Bool { local is LocalConnection }
 
     /// Talk to Vapor for Mac. No connection, download, or CLI invocation happens during initialization.
     public init() {
@@ -37,22 +38,26 @@ public struct AgentClient: Sendable {
 
     /// Check local installation only. Use status to distinguish an outdated CLI from an unavailable harness.
     public func isInstalled(_ provider: AgentProvider) -> Bool {
-        if provider == .local { return !(local is LocalConnection) || LocalHost.installed }
+        if provider == .local { return !usesSharedModel || LocalHost.installed }
         return remote.isInstalled(provider)
     }
 
     /// Inspect the selected destination without sending a prompt or starting a model.
     public func status(_ provider: AgentProvider) async -> AgentStatus {
         do {
-            if provider == .local {
-                let state = try await localStatus()
-                return AgentStatus(provider: provider, local: state, issue: state.issue)
-            }
-            try await remote.check(provider)
-            return AgentStatus(provider: provider, local: nil, issue: nil)
+            return try await runtimeStatus(provider)
         } catch {
             return AgentStatus(provider: provider, local: nil, issue: error as? AgentError ?? .vaporUnavailable)
         }
+    }
+
+    func runtimeStatus(_ provider: AgentProvider) async throws -> AgentStatus {
+        if provider == .local {
+            let state = try await localStatus()
+            return AgentStatus(provider: provider, local: state, issue: state.issue)
+        }
+        try await remote.check(provider)
+        return AgentStatus(provider: provider, local: nil, issue: nil)
     }
 
     public func localStatus() async throws -> LocalAgentStatus {
@@ -74,9 +79,15 @@ public struct AgentClient: Sendable {
         try Task.checkCancellation()
     }
 
-    /// Exercise cold loading and a short generation before disconnecting.
+    /// Test a short reply before disconnecting. A warm model may already be loaded.
     public func verifyLocal() async throws -> LocalAgentStatus {
         let status = try await startLocal()
+        try await testReply(using: status)
+        return status
+    }
+
+    func testReply(using status: LocalAgentStatus) async throws {
+        try Task.checkCancellation()
         if let issue = status.issue { throw issue }
         // Inkling can spend the first tokens on reasoning before producing visible text.
         let probe = LocalAgentPrompt(
@@ -85,10 +96,26 @@ public struct AgentClient: Sendable {
         )
         let reply = try await local.generate(probe, onText: { _ in })
         try Task.checkCancellation()
-        guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw AgentError.invalidResponse
+        guard Self.hasVisibleSample(reply) else { throw AgentError.invalidResponse }
+    }
+
+    // A tool-free probe receives plain text. A backend can return raw model
+    // markers or a tool envelope here even though we offered no tools.
+    private static func hasVisibleSample(_ raw: String) -> Bool {
+        guard raw.utf8.count <= 131_072 else { return false }
+        let text = raw.replacingOccurrences(
+            of: #"(?is)<think>.*?(?:</think>|$)|<\|channel\|?>.*?(?:<channel\|>|<\|channel\|>|$)"#,
+            with: "", options: .regularExpression
+        ).replacingOccurrences(
+            of: #"(?i)</?(?:eos|bos|pad|start_of_turn|end_of_turn)>|<\|(?:endoftext|eot_id|end)\|>"#,
+            with: "", options: .regularExpression
+        )
+        guard text.range(of: #"(?i)[{}<>]|\[tool_calls\]|\bcall\s*:|\b[a-z_]\w*\("#,
+                         options: .regularExpression) == nil else { return false }
+        return text.contains { character in
+            (character.isLetter || character.isNumber || character.isSymbol)
+                && !character.unicodeScalars.allSatisfy(\.properties.isDefaultIgnorableCodePoint)
         }
-        return status
     }
 
     /// Prepare a text-only chat request using messages and optional function tools.

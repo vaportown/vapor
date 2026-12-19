@@ -952,6 +952,33 @@ fn sonnet_options_are_the_advertised_efforts_for_the_selected_release() {
 
 // spec[verify routing.config.conditional-write+2]
 #[test]
+fn routing_save_releases_the_lock_while_an_inherited_copy_is_open() {
+    let home = Installation::new();
+    let path = preference_path(&home.0);
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    let original = load_preferences(&home.0).unwrap();
+    let mut edited = original.clone();
+    edited.routine.reverse();
+
+    let writer = PreferenceLock::acquire(dir).unwrap();
+    // Model the shared file description between fork and exec without a timing race.
+    let inherited = writer.0.try_clone().unwrap();
+    let save = || save_reviewed_preferences(&home.0, &original, &edited);
+    assert_eq!(
+        save().unwrap_err(),
+        "Another client is saving routing settings"
+    );
+    assert!(!path.exists());
+    drop(writer);
+    assert_eq!(save(), Ok(true));
+    assert_eq!(save(), Ok(false));
+    assert_eq!(load_preferences(&home.0).unwrap(), edited);
+    drop(inherited);
+}
+
+// spec[verify routing.config.conditional-write+2]
+#[test]
 fn two_routing_editors_cannot_replace_each_others_order() {
     let home = Installation::new();
     let path = &home.0;

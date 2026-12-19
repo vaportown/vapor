@@ -17,12 +17,83 @@ The default provider is `.local`. A missing runtime throws. The client keeps no 
 
 ## Readiness and recovery
 
+<!-- claim[agents.sdk] -->
+Build a picker with [`AgentSetup`](../swift/VaporAgents/Setup.swift) from the [source checkout](agents-swift.md#set-up-by-hand). Call `client.installation(provider)` when the picker opens. It looks for software on disk without contacting a service or querying an embedded backend. An installed helper can be asleep. Offer **Start** to check it.
+
+<!-- watch[agents.sdk] -->
+| When the person chooses | Call | Result |
+| --- | --- | --- |
+| Check status | `try await client.check(.status(provider))` | Contacts the running helper, embedded backend, or selected provider’s CLI without a prompt. |
+| Start | `try await client.check(.startLocal)` | Can start the signed helper. When the model reports `.ready`, offer a test. |
+| Test a reply | `try await client.check(.verifyLocal)` | Can start the helper and run a short sample. Only a visible reply without tool calls yields `.useLocal`. |
+
+Each observation describes that check. A test can use an already loaded model. It cannot predict whether a cold load will succeed after a restart. Repeat the test on a fresh launch before a trip.
+
+Read `action` to choose a control. Use `guidance` for a suggested message or supply your own translations. The actions grant no permission to download or send data.
+
+<!-- watch[agents.sdk] -->
+| Action | Offer |
+| --- | --- |
+| `.install`, `.checkStatus`, `.startLocal` | Show installation instructions, check the selected runtime, or offer **Start**, respectively. |
+| `.setUp`, `.repair` | Display `local.displayName` and `local.bytes`. If `setupURL` is present, open it after a click. Otherwise ask before calling `prepare(progress:)` on the embedded backend. Recheck after setup. |
+| `.wait` | When available, read `local.state` to distinguish a download from a busy model. Offer **Check again**. |
+| `.freeSpace`, `.freeMemory`, `.unsupported` | Explain the storage, memory, or hardware requirement. Leave other choices available. |
+| `.verifyLocal`, `.useLocal` | Offer a test when the model is found. Report a successful sample only for `.useLocal`. |
+| `.checkSignIn`, `.reviewRequest` | Check the hosted client’s sign-in or offer a request preview. Each transfer requires approval. |
+| `.retry` | Show the failure in `issue` and keep the selected destination. |
+
+### Discard a late result
+
+Cancel the previous check when someone switches providers, closes the picker, or presses **Stop**. A second check of the same provider can also finish first. This example checks cancellation again on the main actor before updating the selection.
+
+<!-- watch[agents.sdk] -->
+```swift
+import VaporAgents
+
+@MainActor
+final class AgentPicker {
+    private let client: AgentClient
+    private var pending: Task<Void, Error>?
+    private(set) var setup: AgentSetup
+
+    init(client: AgentClient = AgentClient()) {
+        self.client = client
+        setup = client.installation(.local)
+    }
+
+    func choose(_ provider: AgentProvider) {
+        stop()
+        setup = client.installation(provider)
+    }
+
+    func check(_ request: AgentSetup.Check) {
+        guard request.provider == setup.provider else { return }
+        stop()
+        pending = Task { [weak self, client] in
+            let result = try await client.check(request)
+            try Task.checkCancellation()
+            guard let self, result.provider == self.setup.provider else { return }
+            self.setup = result
+        }
+    }
+
+    func stop() {
+        pending?.cancel()
+        pending = nil
+    }
+}
+```
+
+Call `picker.check(.startLocal)` from **Start** and `picker.check(.verifyLocal)` from **Test a reply**. A hosting app can supply `AgentClient(local: backend)` to the same picker. [Run the simulation](agents-swift.md#get-ready-before-losing-connectivity) without installing a model.
+
+### Use the individual checks
+
 | Operation | What it does |
 | --- | --- |
 | `client.isInstalled(provider)` | Looks for an app bundle or executables. Does not establish compatibility. |
 | `await client.status(provider)` | Checks the running local service or asks the local CLI whether a hosted harness is available. Returns `isReady`, `issue`, `guidance`, and optional `local` model details. Sends no prompt. |
 | `try await client.startLocal()` | Connects to the signed service. If needed, starts its background helper and checks the protocol. |
-| `try await client.verifyLocal()` | Asks for one word with a limit of 16 tokens, or 96 for Inkling 2 Mini. A nonempty response confirms generation. Try a representative request separately. |
+| `try await client.verifyLocal()` | Asks for one word with a limit of 16 tokens, or 96 for Inkling 2 Mini. A visible answer without tool calls confirms generation. Reasoning alone and control markers fail the test. Try a representative request separately. |
 | `try await client.prepare(progress:)` | Requests setup from an app-owned backend after user confirmation. The shared socket does not accept downloads. Use `AgentClient.localSetupURL` to open setup in Vapor. |
 
 Display `LocalAgentStatus.displayName` and `bytes` before a download. For `.available` and `.damaged`, offer setup or repair. For `.installing`, show progress in the app managing the download. Wait for `.busy` to clear. Ask the person to free storage or memory for `.insufficientSpace` or `.insufficientMemory`. `.unsupported` means the Mac cannot run this backend. Confirm `.ready` with a sample before leaving connectivity.

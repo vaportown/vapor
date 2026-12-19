@@ -2,8 +2,8 @@
   "agents.sdk": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Protocol 1, VaporAgents tree fd0155b9. The use-agent-sdk replay compiled the Swift guide and passed 50 tests with the signed 0.7.72 CLI and a disposable daemon. Scripted providers checked consent, cancellation, protocol and provider mismatches, and two-turn tool calls. Competing creations saved one file. A replaced parent received no file. An isolated in-process run with networking blocked used Gemma 4 E2B and VaporML from Mac 0.14.89. After Apply it returned 120. After Undo it read the restored source and returned 32 despite the earlier answer. A named creation needed separate approval for removal. No live subscriptions or signed app connection were used.",
-    "fingerprint": "8335c2cbb31bc0ea5a4e15880bd04ec29beb7fad563aaddb94a23b8dac45227c"
+    "evidence": "Protocol 1, VaporAgents tree 4cb6205d. The use-agent-sdk replay compiled the Swift 6 guide and passed 59 tests with the CLI and disposable daemon from bc95a491. Passive checks made no model or CLI requests. A sleeping helper offered Start. Model files alone, hidden reasoning, and tool envelopes failed to confirm a sample. Cancellation dropped a late status. The private socket and scripted clients covered separate approval, provider and protocol mismatches, slot release, and two-turn tool calls. A follow-up read the restored file. Competing creations saved one file and removal needed approval. Earlier isolated model evidence on fd0155b9 used Gemma 4 E2B with networking blocked. This replay used no installed weights, signed app connection, or live subscriptions.",
+    "fingerprint": "6fa2aba25ea7df8f65791a656803177b2056fab38bed854d18581a41c9fcbe26"
   },
   "apps.terminal": {
     "assessment": "supported",
@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Measured the Apple silicon and Linux ARM64 musl runtime images in run 50390326223 at 89793ae4. Compared budgets.json, the guide, the archive script, and both release test modes. Ran cargo test -p vapor --test release_limits. On all four targets, hard-linked command names, a separate plugin host, and Trail passed exactly at all three limits. Adding one byte to any one of the runtime, combined native executables, or Trail failed independently. Retained the historical release measurements.",
-    "fingerprint": "4fa1b69c88b01da4b4c251e963c75c3065a01e26c3daccb03e74689e3b756ba9"
+    "evidence": "budgets.json raises x86_64-unknown-linux-musl executablesMiB 31.0 -> 31.25 for #682 (CI run 50409236280 measured 32,510,336 installed bytes, 8,192 over #671). docs/mission-delivery.md table row updated to 31.25; jq over releaseTargets matches the table; scripts/runtime-sizes.py archive logic unchanged; cargo test -p vapor --test release_limits passed (2 tests).",
+    "fingerprint": "7b0b960b836c66e1234ace27e79752be57c476b4acbc9a9dd137610c55bab81d"
   },
   "release.shares": {
     "assessment": "supported",
@@ -596,8 +596,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Merge of main 4df66bdf into the 0.7.75 candidate. Main changed the Codex turn readers and continuity tests, reviewed there on dc95a95c: original progress during admission cancelled the switch, and the provider tests rejected foreign turns, later starts and activity after a refusal. This branch changed swap.rs only where the wrapper copies its own variables onto the client command, and private_file.rs, where the Unix reader is unchanged and Windows uses the non-following reader. Admission, original progress and the final switch are untouched by that copy. On the merged tree on a second Mac, all 489 provider tests and 248 wrapper tests for switching, rotation and health passed. The real PTY rotation tests passed, 189 of 198 in a run on a loaded machine and the other nine three of three alone.",
-    "fingerprint": "8e31ce5318e68e4806dd974c34465eb489c5648516be624c4c41eb0be7789c5e"
+    "evidence": "crates/vapor/src/swap.rs on fix/limit-menu-background-grace (rebased on 97af7ddc): limit_frame_current, limit_activity_allows, and the CheckOriginalBeforeStop still_limited check. After Pace::limit_background_grace (60 s) with the Claude limit menu still on screen, a working report alone no longer withdraws the switch; a redraw away from the menu, a permission, question, auth, or scoped block, or transcript progress still cancels it, so README step 3 (cancel once progress shows on screen or in the transcript) holds. Ran cargo test -p vapor --lib claude_dialog_open_still_blocks_idle_composer_limits_and_non_dialog_blocks and claude_limit_menu_outlasts_background_work_after_the_grace_period, cargo test -p vapor --test e2e_pty_rotation (18 passed), and the PTY part of scripts/long-tests.sh (passed).",
+    "fingerprint": "eea4b066e459b56fbca018d1e88a7d3d62bc78310bc7ad05d317ebf28f812c99"
   },
   "rotation.pane": {
     "assessment": "supported",

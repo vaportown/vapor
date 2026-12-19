@@ -84,6 +84,10 @@ pub struct Pace {
     pub rewalk_unknown: Duration,
     /// The longest a session at its limit waits before walking the pool again.
     pub rewalk_ceiling: Duration,
+    /// How long Claude's limit menu must stay on screen before background work the client
+    /// still reports as running stops holding the session at the limit. Background agents
+    /// on the same harness usually stop at the same limit.
+    pub limit_background_grace: Duration,
 }
 
 impl Default for Pace {
@@ -105,6 +109,7 @@ impl Default for Pace {
             rewalk_floor: Duration::from_secs(60),
             rewalk_unknown: Duration::from_secs(30 * 60),
             rewalk_ceiling: Duration::from_secs(6 * 3600),
+            limit_background_grace: Duration::from_secs(60),
         }
     }
 }
@@ -131,6 +136,7 @@ impl Pace {
             rewalk_floor: self.rewalk_floor / factor,
             rewalk_unknown: self.rewalk_unknown / factor,
             rewalk_ceiling: self.rewalk_ceiling / factor,
+            limit_background_grace: self.limit_background_grace / factor,
         }
     }
 }

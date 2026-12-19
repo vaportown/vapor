@@ -140,6 +140,26 @@ pub fn save_reviewed_preferences(
     write_preferences(home, Some(expected), prefs)
 }
 
+struct PreferenceLock(File);
+
+impl PreferenceLock {
+    fn acquire(dir: &Path) -> Result<Self, String> {
+        let file = private_file::open(&dir.join(".mission-routing.lock"), Create::OpenOrCreate)
+            .map_err(|e| e.to_string())?;
+        file.try_lock()
+            .map_err(|_| "Another client is saving routing settings".to_owned())?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for PreferenceLock {
+    fn drop(&mut self) {
+        // A child forked by another thread can hold a copy until exec. End the
+        // lock when the writer returns, including stale edits and failed saves.
+        let _ = self.0.unlock();
+    }
+}
+
 fn write_preferences(
     home: &Path,
     expected: Option<&MissionRoutingPreferences>,
@@ -154,10 +174,7 @@ fn write_preferences(
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // Take the same lock in both writers. The preference file itself is
     // replaced by rename, so a lock on that inode would not protect a retry.
-    let lock = private_file::open(&dir.join(".mission-routing.lock"), Create::OpenOrCreate)
-        .map_err(|e| e.to_string())?;
-    lock.try_lock()
-        .map_err(|_| "Another client is saving routing settings".to_owned())?;
+    let _lock = PreferenceLock::acquire(dir)?;
     if let Some(expected) = expected
         && load_preferences(home)? != *expected
     {
