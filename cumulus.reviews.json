@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Vapor #695 at 08383a47 with budgets.json bb2a342e. CI 50447856918 measured the x86-64 GNU installation at 30,421,616 bytes, the Mac at 23,857,344 bytes, and the workspace at 29.043800 MiB after combining #693 and #695. The guide and executable limits agree at 29.25 MiB on GNU and 23 MiB on the Mac. Verified the archive check in test-release-archive.py e5a0c942 and runtime-sizes.py c09e095f. Hardlinked command fixtures and a distinct helper in standard and official modes passed at the exact runtime, installation, and Trail limits and failed one byte over each (32 cases). The four workspace ceilings passed exactly and failed one byte over in check-budgets.sh. Both release_limits cases, 13 budget sync tests, and three timing tests passed.",
-    "fingerprint": "9016f0224a93242140a7aa2156294b579850603a20f015fa0362182acba63ff1"
+    "evidence": "Vapor #719 at 43d7dee3 with budgets.json fa6e6f1a. CI run 50489703556 measured 25,322,944 runtime bytes and 33,035,264 installed bytes on x86-64 musl, 5,120 bytes over the installation limit. The repository size tool proposed 31.75 MiB for that installation. The release table, all target ceilings, and the 6.25 MiB Trail limit agree with the two release_limits tests. Verified both package paths in release-build.yml and test-release-archive.py 88ce3c85 call runtime-sizes.py 18136c88. For all four targets in standard and official modes, hardlinked commands and a distinct helper passed at the caps and failed for one extra runtime, installed, or Trail byte, 32 cases. The 13 size sync and three budget timing tests passed.",
+    "fingerprint": "3c5f3e59889072507641fd87fa3919162e9fd9b83d7b888d6e5dd14244fe61b7"
   },
   "release.shares": {
     "assessment": "supported",
