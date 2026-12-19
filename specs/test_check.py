@@ -43,11 +43,19 @@ class Checker(unittest.TestCase):
                     echo 'Finished in 00s at (2026-12-01 00:00:00)'
                     return 12
                 }
-                mkdir() {
-                    if [[ $BROKEN == claim && $1 == */queue.*/5 ]]; then return 1; fi
-                    command mkdir "$@"
+                mktemp() {
+                    local path
+                    path=$(command mktemp "$@") || return 1
+                    if [[ $path == */queue.* ]]; then
+                        case $BROKEN in
+                            claim) mkdir "$path/5" ;;
+                            interrupted) : > "$path/5" ;;
+                            duplicate) printf 'extra run\n' > "$path/5.7" ;;
+                        esac
+                    fi
+                    printf '%s\n' "$path"
                 }
-                export -f java getconf mkdir
+                export -f java getconf mktemp
                 bash check.sh
             """
             calls = root / "calls"
@@ -73,18 +81,29 @@ class Checker(unittest.TestCase):
                 if broken:
                     self.assertIn("Sample7.cfg", result.stdout)
 
-    def test_unclaimable_case_fails_the_batch_without_hiding_other_results(self):
-        result, calls = self.batch("claim")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Missing TLC result for", result.stderr)
-        self.assertEqual(len(set(calls)), 18)
-        self.assertEqual(result.stdout.count("model-search "), 18)
+    def test_blocked_or_interrupted_claim_fails_without_repeating_other_cases(self):
+        for broken in ("claim", "interrupted"):
+            with self.subTest(broken=broken):
+                result, calls = self.batch(broken)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Missing TLC result for", result.stderr)
+                self.assertEqual(len(calls), 18, calls)
+                self.assertEqual(len(set(calls)), 18, calls)
+                self.assertEqual(result.stdout.count("model-search "), 18)
 
     def test_mission_control_with_another_error_fails_the_batch(self):
         result, calls = self.batch("mixed")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Sample4.cfg", result.stdout)
-        self.assertEqual(len(calls), 19)
+        self.assertEqual(len(calls), 19, calls)
+        self.assertEqual(len(set(calls)), 19, calls)
+
+    def test_second_worker_result_cannot_overwrite_or_hide_the_first(self):
+        result, calls = self.batch("duplicate")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Duplicate TLC results for", result.stderr)
+        self.assertEqual(len(calls), 19, calls)
+        self.assertIn("Sample18.cfg", result.stdout)
 
     def check(self, output, status=0, name="group"):
         java = """

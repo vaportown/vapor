@@ -477,13 +477,13 @@ check_case() {
     fi
 }
 
-# Take the next unclaimed case when a worker finishes. An atomic mkdir
-# assigns each index once. Keep its directory until all workers exit.
-# Print every result in list order and fail if any worker or log is missing.
+# Take the next unclaimed case when a worker finishes. Bash noclobber
+# creates an exclusive claim. Keep the worker in each result name so two
+# executions of one case cannot overwrite each other and pass unnoticed.
 run_parallel() {
     local action="$1" workers="$2" per_case="$3"
     shift 3
-    local cases=("$@") total="$#" pids=() queue w i pid failed=0
+    local cases=("$@") total="$#" pids=() logs=() queue w i pid failed=0
     if [[ "$total" -eq 0 || "$workers" -lt 1 ]]; then
         echo "No TLC cases or workers for $action" >&2
         return 1
@@ -495,14 +495,14 @@ run_parallel() {
             set +e
             rc=0
             for ((i=0; i<total; i++)); do
-                if [[ -d "$queue/$i" ]]; then continue; fi
-                if ! mkdir "$queue/$i" 2>/dev/null; then
-                    if [[ -d "$queue/$i" ]]; then continue; fi
+                if [[ -f "$queue/$i" ]]; then continue; fi
+                if ! (set -C; : >"$queue/$i") 2>/dev/null; then
+                    if [[ -f "$queue/$i" ]]; then continue; fi
                     echo "Could not claim TLC case ${cases[$i]}" >&2
                     rc=1
                     continue
                 fi
-                "$action" "${cases[$i]}" "$per_case" >"$queue/$i/result" 2>&1 || rc=1
+                "$action" "${cases[$i]}" "$per_case" >"$queue/$i.$w" 2>&1 || rc=1
             done
             exit "$rc"
         ) &
@@ -512,10 +512,14 @@ run_parallel() {
         if ! wait "$pid"; then failed=1; fi
     done
     for ((i=0; i<total; i++)); do
-        if [[ ! -s "$queue/$i/result" ]]; then
+        logs=("$queue/$i."*)
+        if [[ "${#logs[@]}" -gt 1 ]]; then
+            echo "Duplicate TLC results for ${cases[$i]}" >&2
+            failed=1
+        elif [[ ! -s "${logs[0]:-}" ]]; then
             echo "Missing TLC result for ${cases[$i]}" >&2
             failed=1
-        elif ! cat "$queue/$i/result"; then
+        elif ! cat "${logs[0]}"; then
             failed=1
         fi
     done
