@@ -6,6 +6,7 @@
 
 mod account;
 mod api;
+mod assist;
 mod broker;
 mod checkout;
 mod install;
@@ -23,19 +24,22 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vapor_os::{private_file, secrets};
+use vapor_proto::dispatch::ModelChoice;
 use vapor_providers::opencode::{
     allowance::Usd,
     request::Review,
-    routing::{AUTO, CONTEXT, OUTPUT, valid_model},
+    routing::{AUTO, CONTEXT, DEFAULTS, OUTPUT, valid_model},
 };
 use wallet::Wallet;
 
 pub(super) const CHILD: &str = "VAPOR_OPENCODE_CHILD";
-const USAGE: &str = "usage: vapor opencode [--auto | --model <organization/model> | --local [model] | install | login | logout | models | usage | credits | budget <USD|off> | resolve]";
+const USAGE: &str = "usage: vapor opencode [--auto | --choice <tier> | --model <organization/model> | --local [model] | status [--json] | setup [login|auto|credits|local] | install | login | logout | models | usage | credits | budget <USD|off> | resolve]";
 const POLICY: &str = include_str!("opencode/policy.json");
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Action {
+    Status { json: bool },
+    Setup(assist::Page),
     Install,
     Login,
     Logout,
@@ -45,7 +49,7 @@ pub(super) enum Action {
     Budget(Option<Usd>),
     Resolve,
     Start(Option<String>),
-    Auto,
+    Auto(ModelChoice),
     Local(Option<String>),
     Help,
 }
@@ -54,6 +58,8 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
     let action = match args.as_slice() {
         [] => Action::Start(None),
         [op] => match op.as_str() {
+            "status" => Action::Status { json: false },
+            "setup" => Action::Setup(assist::Page::Connect),
             "install" => Action::Install,
             "login" => Action::Login,
             "logout" => Action::Logout,
@@ -61,11 +67,26 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
             "usage" => Action::Usage,
             "credits" => Action::Credits,
             "resolve" => Action::Resolve,
-            "--auto" => Action::Auto,
+            "--auto" => Action::Auto(ModelChoice::Auto),
             "--local" => Action::Local(None),
             "--help" | "-h" => Action::Help,
             _ => return Err(USAGE.into()),
         },
+        [cmd, flag] if cmd == "status" && flag == "--json" => Action::Status { json: true },
+        [cmd, page] if cmd == "setup" => Action::Setup(match page.as_str() {
+            "login" => assist::Page::Login,
+            "auto" => assist::Page::Auto,
+            "credits" => assist::Page::Credits,
+            "local" => assist::Page::Local,
+            _ => return Err(USAGE.into()),
+        }),
+        [flag, tier] if flag == "--choice" => Action::Auto(match tier.as_str() {
+            "auto" => ModelChoice::Auto,
+            "light" => ModelChoice::Light,
+            "standard" => ModelChoice::Standard,
+            "frontier" => ModelChoice::Frontier,
+            _ => return Err(USAGE.into()),
+        }),
         [flag, id] if flag == "--model" && valid_model(id) => Action::Start(Some(id.clone())),
         [flag, id] if flag == "--local" && local::valid(id) => Action::Local(Some(id.clone())),
         [cmd, amount] if cmd == "budget" => Action::Budget(account::amount(amount)?),
@@ -219,12 +240,16 @@ impl Profile {
     }
 }
 
-fn root() -> Result<PathBuf, String> {
+fn profile_path() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or("Set HOME to an absolute path before running vapor opencode.")?;
-    let root = home.join(".local/share/vapor-opencode");
+    Ok(home.join(".local/share/vapor-opencode"))
+}
+
+fn root() -> Result<PathBuf, String> {
+    let root = profile_path()?;
     private_file::create_dir(&root, true).map_err(|e| e.to_string())?;
     if private_file::is_private(&root.metadata().map_err(|e| e.to_string())?) != Some(true) {
         return Err(
@@ -297,6 +322,10 @@ async fn start_local(root: &Path, pin: Option<String>) -> Result<i32, String> {
     eprintln!(
         "Ollama · {id}\nOpenCode sends prompts to Ollama on this computer.\nOpenRouter does not bill local requests."
     );
+    eprintln!(
+        "Folder · {:?}",
+        std::env::current_dir().map_err(|e| e.to_string())?
+    );
     describe(target.review());
     if !confirm("Start in this folder? [y/N]")? {
         return Ok(0);
@@ -308,7 +337,7 @@ async fn start_local(root: &Path, pin: Option<String>) -> Result<i32, String> {
 }
 
 enum Selection {
-    Auto,
+    Auto(ModelChoice),
     Choose,
     Pin(String),
 }
@@ -329,18 +358,14 @@ async fn start_cloud(
         router.balance(&login)
     )?;
     let funds = broker::available(&ledger, usage, balance);
-    let pin = match selection {
-        Selection::Auto => None,
-        Selection::Pin(id) => Some(id),
+    let (catalog, pin) = match selection {
+        Selection::Auto(tier) => (catalog.for_choice(tier), None),
+        Selection::Pin(id) => (catalog, Some(id)),
         Selection::Choose => {
-            let ids = catalog.offers().map(|m| m.id.clone()).collect::<Vec<_>>();
-            if ids.is_empty() {
-                return Err("No eligible open-weight models. Check access on OpenRouter.".into());
-            }
-            let Some(id) = choose(&ids, ask)? else {
+            let Some(id) = account::choose_model(&catalog, ask)? else {
                 return Ok(0);
             };
-            Some(id.into())
+            (catalog, Some(id))
         }
     };
     account::print_usage(usage, balance, &ledger);
@@ -357,7 +382,7 @@ async fn start_cloud(
                 .automatic()
                 .map(|o| o.maximum)
                 .min()
-                .ok_or("No Auto models. Run vapor opencode models to pick one.")?;
+                .ok_or("No matching Auto models. Check access on OpenRouter.")?;
             account::preview(&catalog, funds);
             (smallest, catalog.auto_pool(funds))
         }
@@ -381,6 +406,10 @@ async fn start_cloud(
     });
     eprintln!(
         "Final charges can exceed the hold.\n\nOpenRouter bills per request.\nLinked providers can also bill you directly.\nPrompts and code can reach OpenRouter and its model hosts."
+    );
+    eprintln!(
+        "Folder · {:?}",
+        std::env::current_dir().map_err(|e| e.to_string())?
     );
     describe(target.review());
     let start = if target.model() == AUTO {
@@ -456,7 +485,7 @@ async fn connected(
         };
         next = match action {
             "a" if next == Next::Auto => {
-                return start_cloud(root, account, login, Selection::Auto).await;
+                return start_cloud(root, account, login, Selection::Auto(ModelChoice::Auto)).await;
             }
             "m" if next != Next::Review => {
                 return start_cloud(root, account, login, Selection::Choose).await;
@@ -486,12 +515,31 @@ async fn connected(
 pub(super) async fn run(action: Action) -> Result<i32, String> {
     if action == Action::Help {
         println!(
-            "{USAGE}\nRun vapor opencode for guided setup.\n  --auto       Choose an open-weight model for each OpenRouter request\n  --model ID   Pin a model from vapor opencode models\n  --local      Choose installed Ollama weights on this computer\n  login        Connect OpenRouter in your browser\n  credits      Add credits in a private payment window\n  budget USD   Set a weekly allowance on this computer, or use off\n  usage        Refresh spending, credits, and pending receipts\n  resolve      Review an interrupted request or an unexpected charge\n  logout       Disconnect this computer\n  install      Install the pinned OpenCode release"
+            "{USAGE}\nRun vapor opencode for guided setup.\n  status       Show local setup and the defaults, with --json for agents\n  setup        Install and offer browser sign-in in a separate terminal\n  setup PAGE   Open login, auto, credits, or local for the person to review\n  --auto       Choose an open-weight model for each OpenRouter request\n  --choice     Limit Auto to a tier (light, standard, or frontier)\n  models       List available defaults for this OpenRouter connection\n  --model ID   Pin an eligible open-weight model by ID\n  --local      Choose installed Ollama weights on this computer\n  login        Connect OpenRouter in your browser\n  credits      Add credits in a private payment window\n  budget USD   Set a weekly allowance on this computer, or use off\n  usage        Refresh spending, credits, and pending receipts\n  resolve      Review an interrupted request or an unexpected charge\n  logout       Disconnect this computer\n  install      Install the pinned OpenCode release"
         );
         return Ok(0);
     }
-    crate::client::require_person_context("OpenCode")?;
-    if !matches!(action, Action::Install | Action::Models | Action::Usage)
+    match action {
+        Action::Status { json } => return assist::status(json),
+        Action::Setup(page) => return assist::setup(page),
+        Action::Install => {
+            profile(&root()?, true)?;
+            println!(
+                "OpenCode {} is ready. Run vapor opencode.",
+                install::VERSION
+            );
+            return Ok(0);
+        }
+        Action::Auto(tier)
+            if tier != ModelChoice::Auto && !DEFAULTS.iter().any(|m| m.tier == tier) =>
+        {
+            return Err(format!(
+                "No open-weight defaults in {tier:?}. Run vapor opencode status to see the available tiers."
+            ));
+        }
+        _ => crate::client::require_person_context("OpenCode")?,
+    }
+    if !matches!(action, Action::Models | Action::Usage)
         && !(io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal())
     {
         return Err("Run vapor opencode in an interactive terminal.".into());
@@ -503,14 +551,7 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
     };
     let _ = secrets::protect_process();
     match action {
-        Action::Help => unreachable!(),
-        Action::Install => {
-            profile(&root, true)?;
-            println!(
-                "OpenCode {} is ready. Run vapor opencode.",
-                install::VERSION
-            );
-        }
+        Action::Help | Action::Status { .. } | Action::Setup(_) | Action::Install => unreachable!(),
         Action::Local(id) => return start_local(&root, id).await,
         Action::Start(None) => return setup(&root, &account).await,
         Action::Login => {
@@ -528,7 +569,7 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
         Action::Models
         | Action::Usage
         | Action::Credits
-        | Action::Auto
+        | Action::Auto(_)
         | Action::Start(Some(_)) => {
             let login = if matches!(action, Action::Usage | Action::Models) {
                 let Some(login) = account.load()? else {
@@ -547,10 +588,10 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
             match action {
                 Action::Models => {
                     let catalog = account.router.catalog(&login).await?;
-                    for model in catalog.offers() {
+                    for model in catalog.automatic() {
                         println!("{}", model.id);
                     }
-                    if catalog.offers().next().is_none() {
+                    if catalog.automatic().next().is_none() {
                         return Err(
                             "No eligible open-weight models. Check OpenRouter access.".into()
                         );
@@ -564,7 +605,9 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
                 Action::Credits => {
                     account.credits(&login, checkout::open).await?;
                 }
-                Action::Auto => return start_cloud(&root, &account, login, Selection::Auto).await,
+                Action::Auto(tier) => {
+                    return start_cloud(&root, &account, login, Selection::Auto(tier)).await;
+                }
                 Action::Start(Some(id)) => {
                     return start_cloud(&root, &account, login, Selection::Pin(id)).await;
                 }

@@ -10,11 +10,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const SESSION: &str = "disposable-local-capability";
 const GRANT: &str = "synthetic-upstream-credential";
 const ID: &str = "0123456789abcdef0123456789abcdef";
-const MODEL: &str = "qwen/qwen3-coder-next";
-const COMPLEX: &str = "deepseek/deepseek-v4-pro";
+const MODEL: &str = "mistralai/mistral-5-flash";
+const WRITING: &str = "moonshotai/kimi-k3.1-pro";
+const COMPLEX: &str = "deepseek/deepseek-v4.1-flash-1214";
 
 fn models() -> Value {
-    json!({"data":[{"id":MODEL,"canonical_slug":"qwen/qwen3-coder-next-2025-02-03","is_open_weight":true,
+    json!({"data":[{"id":MODEL,"canonical_slug":"mistralai/mistral-5-flash-20261217","is_open_weight":true,
         "context_length":131072,"supported_parameters":["tools","max_tokens"],
         "architecture":{"input_modalities":["text"],"output_modalities":["text"]},
         "pricing":{"prompt":"0.0000001","completion":"0.0000005"}}]})
@@ -104,12 +105,28 @@ impl Fixture {
                                     let mut second = catalog["data"][0].clone();
                                     second["id"] = json!(COMPLEX);
                                     second["canonical_slug"] =
-                                        json!("deepseek/deepseek-v4-pro-20260423");
-                                    second["pricing"]["prompt"] = json!("0.0000075");
-                                    catalog["data"].as_array_mut().unwrap().push(second);
+                                        json!("deepseek/deepseek-v4.1-flash-20261214");
+                                    second["pricing"]["overrides"] = json!([{
+                                        "utc_start":100,"utc_end":400,
+                                        "prompt":"0.0000075","completion":"0.0000005"
+                                    }]);
+                                    let mut third = catalog["data"][0].clone();
+                                    third["id"] = json!(WRITING);
+                                    third["canonical_slug"] =
+                                        json!("moonshotai/kimi-k3.1-pro-20261023");
+                                    third["pricing"]["prompt"] = json!("0.000002");
+                                    let mut other = third.clone();
+                                    other["id"] = json!("lab/unlisted");
+                                    other["canonical_slug"] = json!("lab/unlisted-1");
+                                    other["pricing"]["prompt"] = json!("0");
+                                    catalog["data"]
+                                        .as_array_mut()
+                                        .unwrap()
+                                        .extend([second, third, other]);
                                 }
                                 if matches!(mode, Outcome::Changed) {
-                                    catalog["data"][0]["canonical_slug"] = json!("qwen/unreviewed");
+                                    catalog["data"][0]["canonical_slug"] =
+                                        json!("mistralai/unreviewed");
                                 }
                                 response(StatusCode::OK, catalog)
                             }
@@ -130,22 +147,25 @@ impl Fixture {
                                 )
                                 .unwrap();
                                 assert_eq!(body["model"], held.model);
-                                // Routine work starts on Qwen. The next two prompts
-                                // both ask for an investigation. Only the first can
-                                // afford the DeepSeek hold. Block the fourth prompt.
+                                // Routine work and writing precede two investigations.
+                                // Only the first investigation can afford the DeepSeek
+                                // hold. Block the fifth prompt before sending it.
                                 let (expected, price, answer, charge) = match (mode, step) {
-                                    (Outcome::Auto, 1) => (COMPLEX, "7.500", "expert-reply", 0.979),
-                                    (Outcome::Auto, 2) => (MODEL, "0.100", "budget-reply", 0.003),
-                                    (Outcome::Auto, 3..) => {
+                                    (Outcome::Auto, 1) => {
+                                        (WRITING, "2.000", "writing-reply", 0.003)
+                                    }
+                                    (Outcome::Auto, 2) => (COMPLEX, "7.500", "expert-reply", 0.976),
+                                    (Outcome::Auto, 3) => (MODEL, "0.100", "budget-reply", 0.003),
+                                    (Outcome::Auto, 4..) => {
                                         panic!("request sent without enough funds")
                                     }
                                     _ => (MODEL, "0.100", "fixture-result", 0.003),
                                 };
                                 assert_eq!(body["model"], expected);
-                                let maximum = if expected == COMPLEX {
-                                    "$0.985088000"
-                                } else {
-                                    "$0.015155200"
+                                let maximum = match expected {
+                                    COMPLEX => "$0.985088000",
+                                    WRITING => "$0.264192000",
+                                    _ => "$0.015155200",
                                 };
                                 assert_eq!(held.maximum.precise(), maximum);
                                 assert_eq!(body["provider"]["max_price"]["prompt"], price);
@@ -461,6 +481,68 @@ async fn conditional_debits_and_interrupted_stream_recovery() {
 }
 
 #[tokio::test]
+async fn the_picker_and_review_policy_require_the_same_exact_revisions() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let mut data = models();
+    for (id, slug) in [
+        ("moonshotai/kimi-k3.1-pro", "moonshotai/unreviewed"),
+        ("lab/new", "lab/new-1"),
+    ] {
+        let mut entry = data["data"][0].clone();
+        entry["id"] = json!(id);
+        entry["canonical_slug"] = json!(slug);
+        data["data"].as_array_mut().unwrap().push(entry);
+    }
+    let catalog = Catalog::parse(&data).unwrap();
+    for (answers, expected) in [
+        (vec!["0", "lab/new", "2", ""], None),
+        (vec!["1"], Some(MODEL.to_owned())),
+    ] {
+        let mut keys = answers.into_iter();
+        let selected =
+            super::super::account::choose_model(&catalog, |_| Ok(keys.next().unwrap().into()))
+                .unwrap();
+        assert_eq!(selected, expected);
+    }
+    // An empty or accidentally unfiltered selection must not inherit
+    // edit privileges from the Auto label.
+    for (selection, expected) in [
+        (Catalog::default(), Review::ReadOnly),
+        (catalog.clone(), Review::ReadOnly),
+        (catalog.clone().auto_pool(Usd::MAX), Review::Supervised),
+    ] {
+        let mut cloud = fixture.cloud(wallet.clone());
+        cloud.catalog = selection;
+        assert_eq!(Target::Cloud(cloud).review(), expected);
+    }
+    for offer in catalog.offers() {
+        let mut cloud = fixture.cloud(wallet.clone());
+        cloud.pin = Some(offer.id.clone());
+        cloud.catalog = catalog.clone();
+        let review = Target::Cloud(cloud).review();
+        assert_eq!(
+            review,
+            if offer.id == MODEL {
+                Review::Supervised
+            } else {
+                Review::ReadOnly
+            }
+        );
+        assert!(
+            review
+                .permissions()
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["effect"] != "allow")
+        );
+    }
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
     let root = tempfile::tempdir().unwrap();
     let wallet = ledger(root.path());
@@ -556,12 +638,24 @@ async fn standalone_openrouter() {
         .unwrap();
     let wallet = ledger(&root);
     let fixture = Fixture::serve(wallet.clone(), Outcome::Auto).await;
-    fixture.credits.store(1, Ordering::SeqCst);
     let account = super::super::Account {
         wallet: wallet.clone(),
         router: Router::Fixture(fixture.host),
     };
     let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+    // First inspect the manual picker and decline the pin. There is no
+    // extra charge and no session before the person accepts Auto.
+    fixture.credits.store(10, Ordering::SeqCst);
+    super::super::start_cloud(
+        &root,
+        &account,
+        Login::new(ID, GRANT.as_bytes()).unwrap(),
+        super::super::Selection::Choose,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    fixture.credits.store(1, Ordering::SeqCst);
     let mut attempts = 0;
     let open = || {
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
@@ -581,7 +675,7 @@ async fn standalone_openrouter() {
     .unwrap()
     .unwrap();
     assert_eq!(attempts, 2);
-    assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 4);
     let final_state = wallet.read().unwrap();
     assert!(final_state.pending.is_none());
     assert_eq!(final_state.spent.precise(), "$0.985000000");

@@ -69,15 +69,7 @@ impl Target {
     pub(super) fn review(&self) -> Review {
         match self {
             Self::Local(device) => device.review,
-            Self::Cloud(cloud)
-                if cloud
-                    .pin
-                    .as_deref()
-                    .is_none_or(|id| cloud.catalog.automatic().any(|o| o.id == id)) =>
-            {
-                Review::Supervised
-            }
-            Self::Cloud(_) => Review::ReadOnly,
+            Self::Cloud(cloud) => cloud.catalog.review(cloud.pin.as_deref()),
         }
     }
 

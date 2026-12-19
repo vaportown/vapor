@@ -255,11 +255,62 @@ async fn blank_session_credential_never_falls_back_to_local_token_on_trigger_or_
 }
 
 #[tokio::test]
+async fn a_setup_agent_can_inspect_readiness_but_cannot_read_the_account_or_start_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = vapor_cmd(home.path());
+        cmd.env("VAPOR_SESSION_ID", "session-codex-fixture")
+            .env("VAPOR_SESSION_CREDENTIAL", "vapor-session-codex.cred")
+            .arg("opencode")
+            .args(args);
+        cmd
+    };
+    let status = run(&["status", "--json"]).output().await.unwrap();
+    assert!(status.status.success(), "{:?}", status.stderr);
+    let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(json["openrouter"], "disconnected");
+    assert_eq!(json["installed"], false);
+    let models = json["defaults"].as_array().unwrap();
+    assert_eq!(models.len(), 3);
+    assert!(models.iter().all(|m| m["tier"] == "light"));
+    for args in [
+        &["budget", "off"][..],
+        &["usage"],
+        &["login"],
+        &["credits"],
+        &["logout"],
+        &["resolve"],
+        &["--auto"],
+        &["--model", "test/model"],
+        &["--local"],
+    ] {
+        let output = run(args).output().await.unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("person's local client"));
+    }
+    // A dispatched session can request a handoff. A disposable HOME has
+    // no personal desktop, so the CLI must return the manual command.
+    let blocked = run(&["setup", "auto"])
+        .env("VAPOR_TASK_ID", "dispatched")
+        .output()
+        .await
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("vapor opencode --auto"));
+    assert!(blocked.stdout.is_empty());
+    assert!(!home.path().join(".local/share/vapor-opencode").exists());
+}
+
+#[tokio::test]
 async fn opencode_tools_without_a_vapor_session_can_read_help_but_never_act_as_the_person() {
     let home = tempfile::tempdir().unwrap();
     for (args, allowed) in [
         (&["telemetry", "status"][..], false),
         (&["opencode", "usage"], false),
+        (&["opencode", "status", "--json"], false),
+        (&["opencode", "setup"], false),
+        (&["opencode", "install"], false),
         (&["guide"], true),
         (&["opencode", "--help"], true),
     ] {

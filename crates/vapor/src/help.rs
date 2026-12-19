@@ -50,7 +50,9 @@ USAGE:
       asks you without a judge. Under --approvals auto, Vapor can also inspect a finished
       response at an idle prompt and send a follow-up when reasonable requested work
       remains. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
-  vapor opencode [--auto | --model <id> | --local [model]]   Start OpenCode with OpenRouter or Ollama
+  vapor opencode [--auto | --choice <tier> | --model <id> | --local [model]]   Start OpenCode with OpenRouter or Ollama
+  vapor opencode status [--json]          Check local setup and open-weight defaults
+  vapor opencode setup [login|auto|credits|local]   Request setup in a separate terminal
   vapor opencode install | login | logout | models   Set up OpenCode and connect OpenRouter
   vapor opencode usage | credits | budget <USD|off> | resolve   Manage credits and weekly spending
   vapor agent <claude|codex|agy> --stdio   Answer one app request on the selected provider

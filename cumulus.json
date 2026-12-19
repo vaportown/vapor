@@ -28,6 +28,7 @@
         {"path": "crates/vapor-tui/src/lib.rs", "line": "state.opencode = OpenCodeLaunch::Offered;"},
         {"path": "crates/vapor/src/command/opencode/account.rs"},
         {"path": "crates/vapor/src/command/opencode/api.rs"},
+        {"path": "crates/vapor/src/command/opencode/assist.rs"},
         {"path": "crates/vapor/src/command/opencode/broker.rs"},
         {"path": "crates/vapor/src/command/opencode/checkout.rs"},
         {"path": "crates/vapor/src/command/opencode/local.rs"},
@@ -48,12 +49,14 @@
         {"path": "scripts/opencode-onboarding.py"}
       ],
       "targets": [
+        {"path": "crates/vapor/src/guide-supervision.md", "quote": "Run `vapor opencode status --json`", "context": "line"},
+        {"path": "crates/vapor/src/guide-supervision.md", "quote": "When the person asks for OpenRouter", "context": "line"},
         {"path": "crates/vapor/src/guide-supervision.md", "quote": "From a separate terminal, the person can run `vapor opencode`", "context": "line"},
         {"path": "crates/vapor/src/guide-supervision.md", "quote": "Use `vapor opencode login`", "context": "line"},
         {"path": "crates/vapor/src/guide-supervision.md", "quote": "Use `vapor opencode --auto`", "context": "line"},
         {"path": "crates/vapor/src/guide-supervision.md", "quote": "Use `vapor opencode credits`", "context": "line"}
       ],
-      "review": "Run the OpenCode example with the pinned binary. Check the provider, model, and one-time permission metadata with conflicting project rules. Replay scripts/opencode-onboarding.py with loopback only. Check setup, cancellation, spending, and local tool review in a disposable home. Run loopback tests for sign-in, pricing, routing, interrupted receipts, and disconnection. Verify the private checkout command and fallback."
+      "review": "Check the three revisions, tiers, price ceilings, and work classes. Test agent setup, redaction, and handoff in a disposable profile. Run the OpenCode example with the pinned binary. Check the provider, model, and one-time permission metadata with conflicting project rules. Replay scripts/opencode-onboarding.py with loopback only. Check setup, cancellation, spending, and local tool review in a disposable home. Run loopback tests for sign-in, pricing, routing, interrupted receipts, and disconnection. Verify the private checkout command and fallback."
     },
     "agents.sdk": {
       "maxAgeDays": 90,

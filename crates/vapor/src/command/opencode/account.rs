@@ -42,10 +42,51 @@ pub(super) fn choose_limit(current: Option<Usd>) -> Result<Option<Usd>, String> 
     }
 }
 
+fn label(offer: &Offer) -> String {
+    offer.recommendation().map_or_else(
+        || offer.id.clone(),
+        |model| format!("{} · {:?}", model.name, model.tier),
+    )
+}
+
+pub(super) fn choose_model(
+    catalog: &Catalog,
+    mut prompt: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Option<String>, String> {
+    let choices: Vec<_> = catalog.automatic().collect();
+    if choices.is_empty() {
+        return Err("No matching Auto models. Check access on OpenRouter.".into());
+    }
+    eprintln!("OpenRouter · maximum hold per request");
+    for (n, offer) in choices.iter().enumerate() {
+        eprintln!(
+            "  {}  {} · {}",
+            n + 1,
+            label(offer),
+            offer.maximum.compact()
+        );
+    }
+    loop {
+        let answer = prompt("Choose a number · Enter cancels")?;
+        if answer.is_empty() {
+            return Ok(None);
+        }
+        if let Some(offer) = answer
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| choices.get(n))
+        {
+            return Ok(Some(offer.id.clone()));
+        }
+        eprintln!("Choose a number from the list.");
+    }
+}
+
 pub(super) fn print_offer(offer: &Offer) {
     eprintln!(
-        "  {} · USD {}/{} per million input/output tokens · hold up to {}",
-        offer.id,
+        "  {}\n  Up to USD {}/{} per million input/output tokens\n  Hold up to {}",
+        label(offer),
         offer.input.per_million(),
         offer.output.per_million(),
         offer.maximum.compact()
@@ -67,13 +108,13 @@ pub(super) fn preview(catalog: &Catalog, funds: Usd) {
             .iter()
             .filter_map(|&(chosen, label)| (chosen == Some(offer)).then_some(label))
             .collect();
-        let label = match tasks.len() {
+        let task = match tasks.len() {
             0 if offer.maximum > funds => "Over limit".into(),
             0 => "Also eligible".into(),
             3 => "All tasks".into(),
             _ => tasks.join(" + "),
         };
-        eprintln!("  {label} · {} · {}", offer.id, offer.maximum.compact());
+        eprintln!("  {task} · {} · {}", label(offer), offer.maximum.compact());
     }
     eprintln!("Vapor rechecks the model, price, and funds each time.");
 }
