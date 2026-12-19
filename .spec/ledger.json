@@ -248,6 +248,8 @@
     "routing.config.visible",
     "routing.explain.output",
     "routing.filter.extra-billing",
+    "routing.plugin.bounded",
+    "routing.router.single",
     "routing.sets.defaults",
     "search.cli.old-form",
     "search.content.forget",

@@ -3620,23 +3620,42 @@ timeout_secs = 5
 }
 
 #[cfg(unix)]
-fn routing_hook(dir: &std::path::Path, capability: &str, output: &str) -> PluginRegistry {
-    let plugin = dir.join("router");
-    std::fs::create_dir_all(&plugin).unwrap();
-    let script = plugin.join("route.sh");
-    vapor_test_support::write_executable(
-        &script,
-        format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{output}'\n"),
-        0o755,
-    );
-    let manifest = serde_json::json!({
-        "name":"router", "mode":"hook", "command":[script],
-        "capabilities":[capability], "timeout_secs":2,
-    });
-    std::fs::write(plugin.join("plugin.json"), manifest.to_string()).unwrap();
-    PluginRegistry::load_from_dir(dir)
+mod routing_hook {
+    use super::*;
+
+    pub(super) fn load(dir: &std::path::Path, capability: &str, output: &str) -> PluginRegistry {
+        let plugin = dir.join("router");
+        std::fs::create_dir_all(&plugin).unwrap();
+        // Launch the system shell under the production deadline. Starting a freshly
+        // written executable can take longer than the routing timeout on macOS.
+        std::fs::write(plugin.join("calls"), []).unwrap();
+        let reply = r#"cat >/dev/null && printf '%s\n' "$1" && printf . >>calls"#;
+        let manifest = serde_json::json!({
+            "name":"router", "mode":"hook",
+            "command":["/bin/sh", "-c", reply, "router", output],
+            "capabilities":[capability], "timeout_secs":2,
+        });
+        std::fs::write(plugin.join("plugin.json"), manifest.to_string()).unwrap();
+        PluginRegistry::load_from_dir(dir)
+    }
+
+    // A missing or timed-out hook can select the same default as a rejected suggestion.
+    pub(super) fn assert_result(state: &DaemonState, calls: usize, error: Option<&str>) {
+        let hook = state
+            .plugins()
+            .list_info()
+            .into_iter()
+            .find(|p| p.name == "router")
+            .expect("missing routing hook");
+        assert!(hook.last_run_secs.is_some(), "routing hook did not run");
+        assert_eq!(hook.last_error.as_deref(), error);
+        // The last status alone cannot tell us whether a second request ran.
+        let log = std::path::Path::new(&hook.manifest_path).with_file_name("calls");
+        assert_eq!(std::fs::read_to_string(log).unwrap(), ".".repeat(calls));
+    }
 }
 
+// spec[verify routing.plugin.bounded]
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "after the timed run: runs plugin processes (see long_run)"]
@@ -3644,7 +3663,7 @@ async fn select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligibl
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let dir = unique_temp_dir("select-account");
-    let registry = routing_hook(&dir, "select_account", r#"{"account_id":"preferred"}"#);
+    let registry = routing_hook::load(&dir, "select_account", r#"{"account_id":"preferred"}"#);
     let state = DaemonState::new(RoutingPolicy::default(), None, None).with_plugins(registry);
     state
         .upsert_account(make_account("fallback", ProviderKind::Claude))
@@ -3675,6 +3694,7 @@ async fn select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligibl
     .await;
     assert_eq!(status, 200);
     let selected: Option<Lease> = serde_json::from_str(&body).unwrap();
+    routing_hook::assert_result(&state, 1, None);
     assert_eq!(selected.unwrap().account_id.0, "preferred");
     req.session_id = SessionId("two".into());
     req.exclude_accounts = vec![AccountId("preferred".into())];
@@ -3687,6 +3707,7 @@ async fn select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligibl
     .await;
     assert_eq!(status, 200);
     let selected: Option<Lease> = serde_json::from_str(&body).unwrap();
+    routing_hook::assert_result(&state, 2, None);
     assert_eq!(selected.unwrap().account_id.0, "fallback");
     assert_eq!(state.snapshot().await.leases.len(), 2);
     let (_, body) = http_request(addr, "GET", "/v1/routing", None).await;
@@ -3707,7 +3728,7 @@ async fn invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule
     let config = home.join(".config/vapor");
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("routing.json"), r#"{"rules":[{"set_cwd":"/this/path/must/not/exist","set_window":"ci","max_panes_per_window":1}]}"#).unwrap();
-    let registry = routing_hook(
+    let registry = routing_hook::load(
         &dir.join("plugins"),
         "route_dispatch",
         r#"{"window_label":"ci","cwd":"/this/path/must/not/exist"}"#,
@@ -3725,7 +3746,9 @@ async fn invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule
         provider: None,
     };
     let first = state.dispatch_task(req.clone()).await.unwrap();
+    routing_hook::assert_result(&state, 1, None);
     let second = state.dispatch_task(req.clone()).await.unwrap();
+    routing_hook::assert_result(&state, 2, None);
     assert_eq!(first.task.cwd, home.to_string_lossy());
     assert_eq!(second.task.cwd, home.to_string_lossy());
     assert!(
@@ -3734,9 +3757,15 @@ async fn invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule
             .iter()
             .all(|w| w.block_ids.len() == 1)
     );
-    let malformed = routing_hook(&dir.join("malformed"), "route_dispatch", "this is not JSON");
+    let malformed =
+        routing_hook::load(&dir.join("malformed"), "route_dispatch", "this is not JSON");
     let state = state.with_plugins(malformed);
     let third = state.dispatch_task(req).await.unwrap();
+    routing_hook::assert_result(
+        &state,
+        1,
+        Some("plugin 'router' returned invalid action response"),
+    );
     assert_eq!(third.task.provider, ProviderKind::Claude);
     assert_eq!(third.task.cwd, home.to_string_lossy());
     std::fs::write(config.join("routing.toml"), "invalid TOML").unwrap();
@@ -3794,7 +3823,11 @@ async fn route_plugin_composition_preserves_bucket_intent_after_source_spill() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None)
             .with_home_dir(home)
             .with_rex_client(mock.clone())
-            .with_plugins(routing_hook(&dir.join("plugins"), "route_dispatch", output));
+            .with_plugins(routing_hook::load(
+                &dir.join("plugins"),
+                "route_dispatch",
+                output,
+            ));
         let response = state
             .dispatch_task(DispatchRequest {
                 host_id: None,
@@ -3805,6 +3838,7 @@ async fn route_plugin_composition_preserves_bucket_intent_after_source_spill() {
             })
             .await
             .unwrap();
+        routing_hook::assert_result(&state, 1, None);
         let expected = if cap_override {
             "source-window"
         } else {

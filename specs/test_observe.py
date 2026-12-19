@@ -101,6 +101,33 @@ class Observations(unittest.TestCase):
             with self.subTest(lines=lines), self.assertRaises(ValueError):
                 observe.observations(lines, [name])
 
+    def test_an_extended_scenario_runs_only_by_exact_name(self):
+        rule = "routing.router.single"
+        case = self.entries[rule]
+        name = case["test"]
+        reply = [f"test {name} ... ok", f"---- {name} stdout ----",
+                 "observation " + observe.encode(case["expect"])]
+        with patch.object(observe.subprocess, "check_output", return_value="rustc test\nhost: test\n"), \
+                patch.object(observe, "collect", return_value=reply) as collect:
+            result = observe.run({rule: case}, self.source)
+        collect.assert_called_once()
+        command, = collect.call_args.args
+        args = command[command.index("--") + 1:]
+        self.assertIn("--exact", args)
+        self.assertIn("--include-ignored", args)
+        self.assertEqual(args.count(name), 1)
+        self.assertEqual(result["rules"][rule]["observed"], case["expect"])
+
+    def test_an_alias_cannot_take_a_lease_while_the_owner_is_held(self):
+        rows = self.report["rules"]["routing.router.single"]["observed"]
+        row = rows["third-party full, legacy first"]
+        row["restart"]["lease"] = "antigravity:local"
+        with self.assertRaisesRegex(ValueError, r"restart\.lease"):
+            self.verify()
+        del row["restart"]
+        with self.assertRaisesRegex(ValueError, "restart"):
+            self.verify()
+
     def test_grouped_answers_follow_their_tests_in_any_order(self):
         lines = ["test b ... ok", "test a ... ok", "---- a stdout ----", 'observation {"a":1}',
                  "---- b stdout ----", 'observation {"b":2}']
