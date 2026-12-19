@@ -14,7 +14,7 @@ The app read the sample clip’s duration.
 The clip lasts 9 seconds.
 ```
 
-The [example](../swift/AgentExample/AgentExample.swift) uses a scripted model and a sample duration. You can try it without signing in, downloading a model, or opening a video. Run the commands in this guide from the checkout above. [Vapor 0.7.72](https://github.com/vaportown/vapor/releases/tag/v0.7.72) includes the library for setup, tools, and file review. The follow-up after Undo and the new file example use newer APIs in this checkout.
+The [example](../swift/AgentExample/AgentExample.swift) uses a scripted model and a sample duration. You can try it without signing in, downloading a model, or opening a video. Run the commands in this guide from the checkout above. [Vapor 0.7.72](https://github.com/vaportown/vapor/releases/tag/v0.7.72) includes the library for setup, tools, and file review. The setup actions, the follow-up after Undo, and the new file example use [source revisions](#set-up-by-hand).
 
 <!-- claim[agents.sdk] -->
 VaporAgents gives Swift apps one interface for on-device requests, Claude Code, Codex, and Antigravity. The app chooses a destination for each request. A missing model, failed sign-in, or usage limit ends the attempt. Hosted requests require approval for that provider and the normalized request, including any tool results.
@@ -37,9 +37,11 @@ The [manifest](../Package.swift) builds the `VaporAgents` library with Swift 6. 
 ### Ask your agent
 
 ```text
-Add VaporAgents to my macOS app. Pin the Swift package to a reviewed commit.
+Add VaporAgents from https://github.com/vaportown/vapor.git to my macOS app.
+Check my package settings and pin a reviewed commit with AgentSetup.
 Start with the two-turn duration example and a synthetic clip. Use local
-inference by default. Show setup and an offline verification step. Offer
+inference by default. Keep the picker offline. Ask before starting the
+helper or testing a reply. Discard results if I change providers. Offer
 only the app's duration tool. Test cancellation, missing weights, an
 unknown tool, and an edited request after consent. Do not download weights,
 send a prompt to a provider, or change a project without asking me.
@@ -57,20 +59,45 @@ send a prompt to a provider, or change a project without asking me.
 3. Run `swift build` from the app repository. Check that `Package.resolved` pins `vapor` to [`6d6632e7a897be0adf90b5b1ad523861f3c84a71`](https://github.com/vaportown/vapor/commit/6d6632e7a897be0adf90b5b1ad523861f3c84a71).
 4. Test the signed app with its shipping entitlements. An app sandbox can restrict access to other apps’ sockets and executables.
 
-For questions after Apply or Undo and for new files, pin a reviewed revision that includes [`LocalCodingAction`](../swift/VaporAgents/LocalCoding.swift) and [`proposeNewFile`](../swift/VaporAgents/LocalCodingWorkspace.swift). Run `git rev-parse HEAD` in that Vapor checkout. In step 1, replace `exact: "0.7.72"` with `revision: "<full commit hash>"` using that result. In step 3, verify that `Package.resolved` records the same revision.
+Choose the package revision for the example you want to ship.
+
+<!-- watch[agents.sdk] -->
+- For [questions after Apply or Undo](agent-api.md#review-code-in-a-selected-folder) and [new files](../swift/VaporAgents/WorkspaceCreation.swift), replace step 1 with the following source pin. Check the same revision in `Package.resolved`.
+
+  ```swift
+  .package(url: "https://github.com/vaportown/vapor.git", revision: "bece5005f24348ef4605dbb76a76ba133e359d44")
+  ```
+
+- For [`AgentSetup`](../swift/VaporAgents/Setup.swift), use the source checkout from the opening example. Review that checkout and run `git rev-parse HEAD`. Use its full hash as the `revision` above. The earlier pins cover the corresponding examples without `AgentSetup`.
 
 ## Get ready before losing connectivity
 
 <!-- watch[agents.sdk] -->
-Try `swift run agent-example verify demo` before installing a model. Press Return to cancel. Run it again and type `prepare` to see progress and a verification reply. The sample calls `prepare(progress:)` on a scripted backend it owns. Only the app managing the model can download its files.
+Run this simulation from the source checkout. It uses an embedded model with scripted replies and downloads nothing.
+
+```sh
+swift run agent-example setup demo
+```
+
+1. Type `check`. The example shows the model name and download size.
+2. Type `prepare`. The simulation reports progress and offers to test a reply.
+3. Press Return to cancel. Expect “Canceled.” The simulated model is ready. No sample has run.
+4. Run the example again. Type `check`, `prepare`, and `test` on separate lines. Expect “The model answered a sample on this Mac.”
+
+<!-- watch[agents.sdk] -->
+Run `swift run agent-example setup` to list local installations. The picker checks files without connecting to a service. For the shared model, run `swift run agent-example setup local` in an interactive terminal. Type `start` to check the helper, then `test` when offered. If a download or repair is needed, the example prints the setup link. Open it in Vapor and approve the download there.
+
+For a hosted client, try `swift run agent-example setup claude`, replacing `claude` with `codex` or `agy` as needed. Type `check` to ask the Vapor CLI about the selected client without sending a prompt.
+
+To handle changes of selection, [cancel a pending check and discard a late result](agent-api.md#discard-a-late-result).
 
 For a real offline request, use an Apple silicon Mac and a signed [Vapor for Mac](https://github.com/vaportown/vapor-mac/releases) build that offers **On this Mac**. Open your app from Applications or run the example in a regular terminal. An app started inside a Vapor session cannot start or use the shared model service. The scripted demo uses its own in-process backend.
 
 <!-- watch[agents.sdk] -->
-1. Start with **On this Mac**. Call `await client.status(.local)` for the current state without launching a process. A closed service can look unavailable.
+1. Start with **On this Mac**. Use `client.isInstalled(.local)` to check for Vapor. A closed helper can report `vaporUnavailable` when you ask for runtime status.
 2. When the person selects the local model, call `try await client.startLocal()`. A compatible, signed Vapor for Mac can start in the background. Show the returned model name, byte count, and readiness. If the app is missing or its protocol differs, update Vapor for Mac and retry.
 3. For a missing or damaged model, offer **Set up in Vapor**. Open `AgentClient.localSetupURL` only after a click. The link carries no text or file paths. The person chooses whether to download in Vapor. Return to the app and check status again.
-4. Run `try await client.verifyLocal()`. This loads the model and checks that it returns a nonempty answer to a short sample. Then test an actual edit with networking turned off. Repeat after an app restart to catch missing files.
+4. Run `try await client.verifyLocal()`. This loads the model if needed and checks for a visible answer without tool calls. Then test an actual edit with networking turned off. Repeat after an app restart to catch missing files.
 
 Try these checks without opening your project.
 
