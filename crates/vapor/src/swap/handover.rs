@@ -1,0 +1,350 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! A running session moves to a newer installed release without restarting its client.
+//!
+//! A wrapper started before an update keeps running the code it started with. When the
+//! session sits idle at an empty prompt and a newer release is installed, the wrapper
+//! replaces itself with that release's `vapor` through `exec`. The process id, the
+//! terminal, and the client stay the same. Only the terminal's controlling side and one
+//! private message cross: the message goes through a pipe the new program reads once,
+//! and holds what the session needs to keep running (its lease, the client's terminal
+//! modes, and the roles the daemon issued to this wrapper). The new program redraws the
+//! client and carries on supervising it.
+//!
+//! The new release is asked first, in a separate process, whether it accepts this
+//! message's protocol, so an older or broken release is never given the terminal.
+
+use crate::client::ReportCarry;
+use crate::host_tty::HostCarry;
+use crate::session_approval::ReviewRoute;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use vapor_core::contracts::SpawnSpec;
+use vapor_proto::{AccountId, Lease, ProviderKind, SessionId};
+
+/// The variable naming the pipe that holds the message, in the new program.
+pub(crate) const HANDOVER_ENV: &str = "VAPOR_HANDOVER_FD";
+
+/// The hidden command a release answers with success when it accepts a protocol.
+pub(crate) const CHECK_COMMAND: &str = "__handover-check";
+
+/// The message format this build writes and reads.
+pub(crate) const PROTOCOL: u32 = 1;
+
+/// The longest message a new program reads.
+const MAX_MESSAGE: usize = 4096;
+
+/// Tests and qualification name the program to move to, in place of the installed
+/// release. Debug builds only.
+const PROGRAM_OVERRIDE_ENV: &str = "VAPOR_HANDOVER_PROGRAM";
+
+/// The waits before an idle session moves.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timing {
+    /// How often an idle session looks for a newer installed release.
+    pub check_every: Duration,
+    /// How long the person must have left the keyboard.
+    pub person_quiet: Duration,
+    /// How long the client must have drawn nothing.
+    pub output_quiet: Duration,
+}
+
+/// The waits this process uses: a fraction of a second each when a test names the
+/// program to move to.
+pub(crate) fn timing() -> Timing {
+    if program_override().is_some() {
+        Timing {
+            check_every: Duration::from_millis(500),
+            person_quiet: Duration::from_millis(500),
+            output_quiet: Duration::from_millis(300),
+        }
+    } else {
+        Timing {
+            check_every: Duration::from_secs(60),
+            person_quiet: Duration::from_secs(30),
+            output_quiet: Duration::from_secs(3),
+        }
+    }
+}
+
+fn program_override() -> Option<PathBuf> {
+    cfg!(debug_assertions)
+        .then(|| std::env::var_os(PROGRAM_OVERRIDE_ENV))
+        .flatten()
+        .map(PathBuf::from)
+}
+
+/// Whether a protocol is one this build reads: the answer to [`CHECK_COMMAND`].
+pub(crate) fn accepts(protocol: &str) -> bool {
+    protocol.trim().parse::<u32>().ok() == Some(PROTOCOL)
+}
+
+/// How a permission prompt is owned, as the message spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RouteCarry {
+    Terminal,
+    Native,
+    Person,
+}
+
+impl From<ReviewRoute> for RouteCarry {
+    fn from(route: ReviewRoute) -> Self {
+        match route {
+            ReviewRoute::Terminal => Self::Terminal,
+            ReviewRoute::Native => Self::Native,
+            ReviewRoute::Person => Self::Person,
+        }
+    }
+}
+
+impl From<RouteCarry> for ReviewRoute {
+    fn from(route: RouteCarry) -> Self {
+        match route {
+            RouteCarry::Terminal => Self::Terminal,
+            RouteCarry::Native => Self::Native,
+            RouteCarry::Person => Self::Person,
+        }
+    }
+}
+
+/// The running client, as the new program takes it over.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ClientCarry {
+    pub provider: ProviderKind,
+    pub program: String,
+    pub cwd: String,
+    pub home: Option<String>,
+    pub started_at_ms: u64,
+    pub explicit_id: Option<String>,
+    pub native_id: Option<String>,
+    pub collect: bool,
+    pub index_metadata: bool,
+    /// Bytes that set the terminal modes the client turned on.
+    pub modes: Vec<u8>,
+    pub review_route: RouteCarry,
+    pub resumed: Option<String>,
+    pub forks: bool,
+}
+
+impl ClientCarry {
+    /// The launch as far as the running client still needs it: no arguments, and only
+    /// the `HOME` it was given.
+    pub(crate) fn spec(&self) -> SpawnSpec {
+        SpawnSpec {
+            program: self.program.clone(),
+            argv: Vec::new(),
+            env: self
+                .home
+                .iter()
+                .map(|home| ("HOME".to_owned(), home.clone()))
+                .collect(),
+            cwd: self.cwd.clone(),
+            initial_prompt_via_queue: false,
+        }
+    }
+}
+
+/// Everything that crosses `exec`. `Debug` prints no token.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Handover {
+    pub protocol: u32,
+    pub from_version: String,
+    pub session_id: SessionId,
+    pub master_fd: i32,
+    pub child_pid: u32,
+    pub lease: Lease,
+    pub account_id: AccountId,
+    pub swap_epoch: u64,
+    pub client: ClientCarry,
+    pub host: HostCarry,
+    pub reports: ReportCarry,
+    /// The launch key of the client's link to its session credential.
+    pub access_key: Option<String>,
+}
+
+impl std::fmt::Debug for Handover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Handover")
+            .field("from_version", &self.from_version)
+            .field("session_id", &self.session_id)
+            .field("child_pid", &self.child_pid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Handover {
+    fn drop(&mut self) {
+        if let Some(key) = self.access_key.take() {
+            drop(vapor_os::secrets::Zeroizing::new(key));
+        }
+    }
+}
+
+/// The message this process inherited, read once. `None` when this process started
+/// normally, an error when it inherited a message it cannot use.
+pub(crate) fn inherited() -> Option<Result<Handover, String>> {
+    static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let value = std::env::var(HANDOVER_ENV).ok()?;
+    if TAKEN.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return None;
+    }
+    Some(read(&value))
+}
+
+fn read(value: &str) -> Result<Handover, String> {
+    let fd: i32 = value
+        .trim()
+        .parse()
+        .map_err(|_| "The handed session names no pipe.".to_owned())?;
+    let bytes = vapor_os::secrets::Zeroizing::new(
+        vapor_os::pty_handover::read_payload(fd, MAX_MESSAGE)
+            .map_err(|e| format!("The handed session could not be read: {e}"))?,
+    );
+    let handover: Handover = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("The handed session could not be read: {e}"))?;
+    if handover.protocol != PROTOCOL {
+        return Err(format!(
+            "The handed session uses protocol {}, and this release reads {PROTOCOL}.",
+            handover.protocol
+        ));
+    }
+    Ok(handover)
+}
+
+/// The newer release's `vapor` to move to, if one is installed and accepts this build's
+/// message. Reads local files and runs the release once to ask.
+pub(crate) fn target(running: &str) -> Option<PathBuf> {
+    if let Some(program) = program_override() {
+        // A test moves the session once: the copy it moved to is the newest.
+        let handed = std::env::var_os(HANDOVER_ENV).is_some();
+        return (!handed && confirms(&program)).then_some(program);
+    }
+    let ctx = vapor_update::Context::discover(running).ok()?;
+    if ctx.plain || ctx.settings.updates_disabled {
+        return None;
+    }
+    let release = ctx.layout.current()?;
+    if release.version <= ctx.running {
+        return None;
+    }
+    let program = ctx.layout.release_dir(&release).join("vapor");
+    confirms(&program).then_some(program)
+}
+
+/// Whether `program` runs and accepts this build's protocol.
+fn confirms(program: &Path) -> bool {
+    std::process::Command::new(program)
+        .args([CHECK_COMMAND, &PROTOCOL.to_string()])
+        .env_remove(HANDOVER_ENV)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Replaces this process with `program`, which takes over the session `handover`
+/// describes. Returns only when that fails, with the reason; the terminal is then
+/// closed again to children and the session carries on here.
+pub(crate) fn exec(program: &Path, handover: &Handover) -> String {
+    let bytes = match serde_json::to_vec(handover) {
+        Ok(bytes) => vapor_os::secrets::Zeroizing::new(bytes),
+        Err(e) => return format!("could not write the handover: {e}"),
+    };
+    let pipe = match vapor_os::pty_handover::payload_pipe(&bytes) {
+        Ok(fd) => fd,
+        Err(e) => return format!("could not hand over the session: {e}"),
+    };
+    if let Err(e) = vapor_os::pty_handover::keep_across_exec(handover.master_fd) {
+        drop(vapor_os::pty_handover::read_payload(pipe, MAX_MESSAGE));
+        return format!("could not hand over the terminal: {e}");
+    }
+    let mut command = std::process::Command::new(program);
+    command
+        .args(std::env::args_os().skip(1))
+        .env(HANDOVER_ENV, pipe.to_string());
+    let err = vapor_os::update::exec(&mut command);
+    drop(vapor_os::pty_handover::read_payload(pipe, MAX_MESSAGE));
+    let _ = vapor_os::pty_handover::close_on_exec(handover.master_fd);
+    format!("could not start {}: {err}", program.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_protocol_is_accepted() {
+        assert!(accepts("1"));
+        assert!(accepts(" 1\n"));
+        assert!(!accepts("2"));
+        assert!(!accepts(""));
+        assert!(!accepts("one"));
+    }
+
+    #[test]
+    fn a_handover_survives_its_own_round_trip_and_prints_no_secret() {
+        let handover = Handover {
+            protocol: PROTOCOL,
+            from_version: "0.7.80".into(),
+            session_id: SessionId("vapor-1-2".into()),
+            master_fd: 9,
+            child_pid: 42,
+            lease: vapor_proto::Lease {
+                token: vapor_proto::LeaseToken(3),
+                session_id: SessionId("vapor-1-2".into()),
+                host_id: vapor_proto::HostId("local".into()),
+                account_id: AccountId("codex:a".into()),
+                provider: ProviderKind::Codex,
+                tier: vapor_proto::ModelTier::Frontier,
+                acquired_at_secs: 1,
+                expires_at_secs: 2,
+            },
+            account_id: AccountId("codex:a".into()),
+            swap_epoch: 2,
+            client: ClientCarry {
+                provider: ProviderKind::Codex,
+                program: "codex".into(),
+                cwd: "/tmp".into(),
+                home: Some("/tmp/home".into()),
+                started_at_ms: 5,
+                explicit_id: None,
+                native_id: Some("abc".into()),
+                collect: true,
+                index_metadata: false,
+                modes: b"\x1b[?2004h".to_vec(),
+                review_route: RouteCarry::Native,
+                resumed: None,
+                forks: false,
+            },
+            host: HostCarry::default(),
+            reports: ReportCarry::default(),
+            access_key: Some("secret-key".into()),
+        };
+        let bytes = serde_json::to_vec(&handover).unwrap();
+        assert!(bytes.len() < MAX_MESSAGE);
+        let back: Handover = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back.swap_epoch, 2);
+        assert_eq!(
+            back.client.spec().env,
+            [("HOME".into(), "/tmp/home".into())]
+        );
+        assert_eq!(
+            ReviewRoute::from(back.client.review_route),
+            ReviewRoute::Native
+        );
+        assert!(!format!("{back:?}").contains("secret-key"));
+    }
+
+    #[test]
+    fn a_message_of_another_protocol_or_no_pipe_is_refused() {
+        assert!(read("not-a-number").is_err());
+        // A platform without pipes across exec refuses to make one.
+        if let Ok(fd) = vapor_os::pty_handover::payload_pipe(br#"{"protocol":99}"#) {
+            assert!(read(&fd.to_string()).is_err());
+        }
+    }
+}

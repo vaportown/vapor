@@ -86,6 +86,7 @@ pub const CLOUD_TOKEN_ENV: &str = "VAPOR_CLOUD_TOKEN";
 
 mod input;
 mod report;
+pub(crate) use report::ReportCarry;
 pub(crate) mod session_access;
 mod session_approval;
 
@@ -885,6 +886,18 @@ impl VaporClient {
     }
 
     /// Returns the configured daemon endpoint, if any.
+    /// The report roles this wrapper holds, for the copy of Vapor it hands its session
+    /// to. Call from a thread outside the async runtime.
+    pub(crate) fn report_carry(&self) -> report::ReportCarry {
+        self.reports.carry()
+    }
+
+    /// Takes over report roles an earlier copy of Vapor in this process held. Call
+    /// before the first report.
+    pub(crate) fn adopt_report_carry(&self, carry: report::ReportCarry) {
+        self.reports.adopt(carry, self.endpoint());
+    }
+
     pub fn endpoint(&self) -> Option<&DaemonEndpoint> {
         self.endpoint.as_ref()
     }

@@ -5971,8 +5971,8 @@
     },
     "continue.opt-out": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "Continuation::new(self.config.auto_continue, unix_ms(active.started_at))",
-      "after": "Continuation::new(true, unix_ms(active.started_at))",
+      "before": "Continuation::new(self.config.auto_continue, history_ms)",
+      "after": "Continuation::new(true, history_ms)",
       "expect": ["session.continuation"]
     },
     "continue.pause": {

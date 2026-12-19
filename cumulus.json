@@ -1804,7 +1804,7 @@
         {"path": "crates/vapor/src/autopilot.rs", "range": {"start": "if let Some((due, typed_ms, expected)) = &self.pending_enter {", "end": "return ContinueAction::Type(b\"\\r\".to_vec());"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "let draft_shown = |text: &str| {", "end": "continuation.tick_in_editor("}},
         {"path": "crates/vapor/src/command.rs", "line": "config.auto_continue = autopilot.continue_turns;"},
-        {"path": "crates/vapor/src/swap.rs", "line": "Continuation::new(self.config.auto_continue, unix_ms(active.started_at))"},
+        {"path": "crates/vapor/src/swap.rs", "line": "let mut continuation = Continuation::new(self.config.auto_continue, history_ms)"},
         {"path": "crates/vapor-providers/src/interrupted.rs", "line": "pub const CONTINUE_PROMPT: &str = \"Continue the interrupted turn from the last confirmed result. Check completed work before repeating any action.\";"},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "first_wait_ms: FIRST_WAIT_MS,", "end": "most_failures: MOST_FAILURES,"}},
         {"path": "crates/vapor/src/autopilot.rs", "range": {"start": "if !at_empty_prompt || !clear_to_submit || working || !self.turn_seen {", "end": "Some((now + self.pace.enter_delay, now_ms, failure.id));"}},

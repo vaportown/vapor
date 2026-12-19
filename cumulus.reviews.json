@@ -139,9 +139,9 @@
   },
   "files.session": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On signed 0.7.73, test-session-approval.py passed Files, exact wrapper acknowledgement and private restart. The import fixture compared the original Markdown copy with its metadata and bytes, rejected a missing grant, blank credential and another session, and filtered launch credentials. The four-step renew-terminal-session replay with this signed Mac package and the 0.7.75 fixture renewed one link, denied the wrong session, removed a withdrawn original and rejected old credentials after restart. Windows checks run separately in native CI.",
-    "fingerprint": "8cf4ae07acbd95ca18484e1d0fe3168b3f0f58145f160b555ebeb9ef4202780f"
+    "date": "2026-12-19",
+    "evidence": "crates/vapor/src/client/session_access.rs keeps the launch key so a release that takes over the session in the same process serves the same link (Prepared::resume); crates/vapor-os/src/local_reply.rs reclaims only this process own socket when nothing listens on it. Acquiring, renewing, and refusing a session credential are unchanged; the session_access unit test checks the carried key. cargo test --workspace passed.",
+    "fingerprint": "7d2d33e3c9a62027adf6af7c6227d31d2d3c9dd13dc4647e875d60ce7afb3a68"
   },
   "forum.claim": {
     "assessment": "supported",
@@ -319,9 +319,9 @@
   },
   "messaging.fallback": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On 3a0ecd37 with autopilot.rs blob 5acb327b, the Enter retry guard is specific to Mission effect IDs. I compared the eight passages with vapor msg send --help, the inbox and delivery policy, and the recipient checks. The workspace tests passed for the first free frame during redraws, expired Enter, human activity in every mode, idle main fallback, and the original deadline after fallback. The wrapper caps live claims from older hosts at two minutes.",
-    "fingerprint": "594235a6d788b9eb6b925fd4b55b639d6a8b2667ebe43c84871b394bfc57c26b"
+    "date": "2026-12-19",
+    "evidence": "docs/session-messaging-and-pr-shepherd.md: a running wrapper keeps its launch version until it moves to a newer release at an idle prompt (swap/handover.rs, README Update). Delivery modes, the two-minute expiry, and the older-host case are unchanged; the move waits for an empty inbox (Inbox::is_quiet).",
+    "fingerprint": "42706dc52afa195975bbba0bdedffdc9d58206b2fb37dbf6329ccc3a960f320d"
   },
   "messaging.reset": {
     "assessment": "supported",
@@ -619,9 +619,9 @@
   },
   "session.continuation": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "In tree 0525e1fa on 7f76facb, the interrupted policy, autopilot, and client flag tests passed. The wait grows from 15 seconds to 30 minutes. The thirteenth failure in six hours and a usage limit leave the prompt alone. An edit before Enter prevents submission. The guide and trigger settings match the flag and environment opt-outs.",
-    "fingerprint": "c534bb465d6f75772424800edec42ba0e1f6c699467111eb4de8caa0b5358aa0"
+    "date": "2026-12-19",
+    "evidence": "crates/vapor/src/swap.rs: Continuation::new takes history_ms, the launch time for a new client and the handover time for a client a newer release took over, so a failure from before a handover is not retried twice. Waits, caps, and the prompt are unchanged. Ran cargo test --workspace and cargo test -p vapor --test e2e_pty_rotation -- --include-ignored (201 passed).",
+    "fingerprint": "7db4923126dad3b9a79ce51adb2433319f42212535a42e40adfec3df73d1f446"
   },
   "spaces.terminal": {
     "assessment": "supported",

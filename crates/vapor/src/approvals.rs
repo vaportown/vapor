@@ -482,6 +482,11 @@ impl Approver {
         }
     }
 
+    /// Whether no permission request is being judged or answered.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.current.is_none() && self.menu.frame.is_none()
+    }
+
     /// Wake once to reread a settled menu or choice. The wake carries no key or verdict.
     pub(crate) fn poll_timeout(&mut self, now: Instant, normal: Duration) -> Duration {
         let reread_at = match &mut self.menu.frame {

@@ -1525,7 +1525,20 @@ pub async fn run_from_env() -> ExitCode {
     if args == ["model-wrapper", "--probe"] {
         return ExitCode::SUCCESS;
     }
+    // A running session asks a newer release whether it reads its handover.
+    if let [check, protocol] = args.as_slice()
+        && check == crate::swap::handover::CHECK_COMMAND
+    {
+        return if crate::swap::handover::accepts(protocol) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
+    // A handed-over session draws only what its client draws.
+    let handed = env::var_os(crate::swap::handover::HANDOVER_ENV).is_some();
     if let Some(hint) = crate::compat::aliases::hint(&args)
+        && !handed
         && std::io::IsTerminal::is_terminal(&std::io::stderr())
     {
         eprintln!("{hint}");
@@ -1541,6 +1554,7 @@ pub async fn run_from_env() -> ExitCode {
     };
 
     if !telemetry.is_trail_wait_report()
+        && !handed
         && !matches!(
             cmd,
             Command::Agent(_)
@@ -2695,6 +2709,12 @@ async fn run_provider(
 ) -> Result<i32, String> {
     let handle = tokio::runtime::Handle::current();
     let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())?;
+    let mut handover = match crate::swap::handover::inherited() {
+        Some(Ok(handed)) if task_id.is_none() && launch == SessionLaunch::Provider => Some(handed),
+        Some(Ok(_)) => return Err("A dispatched session cannot be handed over.".into()),
+        Some(Err(err)) => return Err(err),
+        None => None,
+    };
 
     let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
     let rex_env = RexEnv::detect();
@@ -2824,6 +2844,10 @@ async fn run_provider(
         native_resume = true;
     }
     config.extra_args = extra_args;
+    if let Some(handed) = &mut handover {
+        config.session_id = handed.session_id.clone();
+        client.adopt_report_carry(std::mem::take(&mut handed.reports));
+    }
     // Rex answers the provider's status-protocol query itself; elsewhere vapor does,
     // so the provider still reports working / blocked / idle.
     config.answer_status_query = !rex_env.is_inside_rex();
@@ -3184,7 +3208,12 @@ async fn run_provider(
         };
         let first = register.clone();
         let reopening = restore.as_ref().map(|item| item.conversation.clone());
+        // Only a session a person started here by hand moves to a newer release.
+        let moves =
+            attach_task_id.is_none() && restore.is_none() && config.mission_run_id.is_none();
+        let carry_client = client.clone();
         let mut runner = PtySessionRunner::new(config, client)
+            .with_handover(handover)
             .with_rex_recovery(local_host && recoverable, restore, continuation)
             .with_development_health(attach_task_id.as_deref())
             .with_session_approval(approval_control)
@@ -3268,6 +3297,9 @@ async fn run_provider(
                     supports_btw,
                 )
                 .with_inbox_recipient(inbox_recipient);
+        }
+        if moves {
+            runner = runner.with_release_handover(Box::new(move || carry_client.report_carry()));
         }
         runner = runner.with_active_spawn_callback(
             move |pid, session_id, account_id, provider, native| {

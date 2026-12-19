@@ -622,6 +622,118 @@ mod unix_e2e {
         }
     }
 
+    // An idle session moves to a newer release in place: the same wrapper process and
+    // client, the client redrawn once, keys still reaching it, and the shell's terminal
+    // restored when it ends. The test names the release, so it moves exactly once.
+    fn real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client() {
+        use portable_pty::{PtySize, native_pty_system};
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::process::Command;
+
+        let home = unique_temp_dir("release-handover");
+        let store = LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
+        let mut account = make_claude_account("codex:work", "Work", &home);
+        account.provider = ProviderKind::Codex;
+        store.upsert_account(account).unwrap();
+        let idle = frame_file(&home, "idle", samples::CODEX_IDLE);
+        write_executable_script(
+            &home.join("codex"),
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\n\
+                 trap 'printf \"REDRAW\\r\\n\"; cat \"{idle}\"' WINCH\n\
+                 printf '\\033[?2004hpid=%s\\r\\n' $$\ncat '{idle}'\n\
+                 while true; do\n\
+                   IFS= read -r line || continue\n\
+                   printf 'GOT:%s pid=%s\\r\\n' \"$line\" $$\n\
+                   [ \"$line\" = quit ] && exit 3\n\
+                   cat '{idle}'\n\
+                 done\n"
+            ),
+        );
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let terminal = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open(pair.master.tty_name().unwrap())
+                .unwrap()
+        };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
+        cmd.stdin(terminal()).stdout(terminal()).stderr(terminal());
+        cmd.current_dir(&*home);
+        cmd.env_clear();
+        cmd.env("HOME", &*home);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", home.display()));
+        cmd.env(
+            "VAPOR_DAEMON_URL",
+            format!("unix://{}/absent.sock", home.display()),
+        );
+        cmd.env("VAPOR_HANDOVER_PROGRAM", env!("CARGO_BIN_EXE_vapor"));
+        cmd.args(["codex", "--no-primer", "--approvals", "off"]);
+        let input_flags = || {
+            pair.master.get_termios().unwrap().local_flags.bits()
+                & (libc::ECHO | libc::ICANON | libc::ISIG)
+        };
+        let original = input_flags();
+        assert_ne!(original, 0);
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let sink = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        let shown = || String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        let wait_for = |what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !shown().contains(what) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no {what:?} in {:?}",
+                    shown()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let mut wrapper = cmd.spawn().unwrap();
+        drop(cmd);
+        drop(pair.slave);
+        let shell = terminal();
+        wait_for("pid=");
+        let first = shown();
+        let pid = first
+            .split("pid=")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .unwrap()
+            .to_owned();
+        // The new copy makes the client draw everything once it holds the terminal.
+        wait_for("REDRAW");
+        let mut keys = pair.master.take_writer().unwrap();
+        keys.write_all(b"hello\r").unwrap();
+        wait_for(&format!("GOT:hello pid={pid}"));
+        keys.write_all(b"quit\r").unwrap();
+        let status = wrapper.wait().unwrap();
+        assert_eq!(status.code(), Some(3), "{}", shown());
+        assert_eq!(input_flags(), original);
+        // Bracketed paste was the client's; the new copy turned it off on exit.
+        assert!(shown().contains("\x1b[?2004l"), "{:?}", shown());
+        // The new copy printed nothing of its own startup.
+        assert_eq!(
+            shown().matches("\nvapor: ").count() + usize::from(shown().starts_with("vapor: ")),
+            1,
+            "{:?}",
+            shown()
+        );
+        drop(shell);
+    }
+
     enum TerminalExit {
         FailedClient,
         TerminatedWrapper,
@@ -9124,6 +9236,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
         real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu,
