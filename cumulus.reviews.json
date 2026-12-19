@@ -218,7 +218,7 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Compared automatic_summaries.rs, mission_digest.rs, and the packaged Mission tests at e047cb92 with dbf50318 and the overlapping window check. scripts/test-mission-lifecycle.py --case automatic with pinned Trail and a scripted provider excluded earlier conversations, waited for sign-in, and charged nothing across seat, organization, and plan changes and a change after discovery. Matching readings admitted three turns and their chapter titles. Withdrawal prevented publication and retained measured usage. The digest, 33-prompt, and 2048-prompt fixtures passed. Regressions for conflicting reports, repeated partial readings, and an overlapping weekly limit passed. Both native and cached readings retained active limits until a reset.",
+    "evidence": "Compared automatic_summaries.rs, mission_digest.rs, and the packaged Mission tests at 129d326f with the cache fix. With pinned Trail and a scripted provider, scripts/test-mission-lifecycle.py --case automatic excluded earlier conversations and waited for sign-in. Changing the seat, organization, or plan before or after discovery reserved nothing. Restoring matching readings produced three turn summaries and chapter titles. Withdrawal stopped publication and retained measured usage. The digest and 33- and 2048-prompt cases passed. Native probe tests and 36 dated and undated cache comparisons preserved each active limit until a reset or an explicit native reading.",
     "fingerprint": "9a29115a42ebeb6146865c9967ffeaaec9600f46e885d97519f58104ea8f5117"
   },
   "history.import": {
@@ -452,7 +452,7 @@
   "mission.spare": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Compared mission_capacity_binding and helper_capacity_binding in state.rs, missions/capacity.rs, and mission_hold_capacity at e047cb92 with dbf50318 and the revised probe. Spare Missions read the enrolled key and observation time and require a calibrated forecast. The packaged --case spare fixture ran with sufficient capacity and measured usage. Stale readings, distant resets, missing prices, and insufficient reserve deferred work. The workspace tests cover re-enrollment, competing leases on the same seat, and removing the spare condition before launch. A partial reading that carries over an earlier limit cannot authorize work or spend a reset credit.",
+    "evidence": "Compared mission_capacity_binding and helper_capacity_binding in state.rs, missions/capacity.rs, and mission_hold_capacity at 129d326f with the updated probe. Spare Missions read the enrolled key and observation time and require a calibrated forecast. The packaged --case spare fixture ran with sufficient capacity and measured usage. Stale readings, distant resets, missing prices, and insufficient reserve deferred work. The workspace tests cover re-enrollment, competing leases on the same seat, and removing the spare condition before launch. A partial reading that carries over an earlier limit cannot authorize work or spend a reset credit. An older cached weekly reading could not clear a longer restriction at a session reset.",
     "fingerprint": "4d1682c3669e20de5297d77eb85c69452d92ff797afb0743ca200b3802be388e"
   },
   "mission.start": {
@@ -541,9 +541,9 @@
   },
   "release.archive": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "budgets.json raises x86_64-unknown-linux-musl executablesMiB 31.0 -> 31.25 for #682 (CI run 50409236280 measured 32,510,336 installed bytes, 8,192 over #671). docs/mission-delivery.md table row updated to 31.25; jq over releaseTargets matches the table; scripts/runtime-sizes.py archive logic unchanged; cargo test -p vapor --test release_limits passed (2 tests).",
-    "fingerprint": "7b0b960b836c66e1234ace27e79752be57c476b4acbc9a9dd137610c55bab81d"
+    "date": "2026-12-19",
+    "evidence": "Compared scripts/runtime-sizes.py, scripts/test-release-archive.py, and release-build.yml at 129d326f against budgets.json and the archive table. The CLI and daemon share one image. The combined count includes the plugin host once. ARM64 Linux musl measured 20,021,592 and 26,803,120 bytes in run 50429373443. The size tool set the combined ceiling to 25.75 MiB. Other ceilings, including Trail at 6.25 MiB, stayed fixed. Checked all four targets with files at both limits and with each file one byte over, including Trail. Only the exact limits passed. The release_limits integration tests passed.",
+    "fingerprint": "2d38a95565853e27794e0ea0cd7d05b547a993b38ac1ec68641f622623d495db"
   },
   "release.shares": {
     "assessment": "supported",

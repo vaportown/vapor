@@ -141,7 +141,7 @@ The second column limits the runtime alone. The third limits the runtime plus th
 | --- | ---: | ---: |
 | Linux x86-64 (GNU) | 22.5 | 28.75 |
 | Linux x86-64 (musl) | 23.75 | 31.25 |
-| Linux ARM64 (musl) | 19.25 | 25.5 |
+| Linux ARM64 (musl) | 19.25 | 25.75 |
 | Apple silicon Mac | 17.25 | 22.5 |
 
 <!-- claim[release.shares] -->

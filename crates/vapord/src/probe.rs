@@ -386,13 +386,16 @@ pub(crate) async fn probe_observations(
                     &account,
                     (!local_claude).then_some(now_secs),
                 )?;
+                if account.provider == ProviderKind::Claude && cached.observed_at_secs > now_secs {
+                    return None;
+                }
                 // A local cache has no payer proof. It cannot refill a cleared slot or
                 // replace a meter with one that predates the new login's first reading.
                 (!local_claude
-                    || account.usage.as_ref().is_some_and(|last| {
-                        cached.observed_at_secs > last.observed_at_secs
-                            && cached.observed_at_secs <= now_secs
-                    }))
+                    || account
+                        .usage
+                        .as_ref()
+                        .is_some_and(|last| cached.observed_at_secs > last.observed_at_secs))
                 .then_some((cached, None))
             });
             let Some((mut usage, identity)) = result else {
@@ -402,10 +405,9 @@ pub(crate) async fn probe_observations(
             // Only a single native reading can authorize spending. A mix of
             // readings can keep a limit in effect, but cannot certify a reset.
             let carried = account.provider == ProviderKind::Claude
-                && account
-                    .usage
-                    .as_ref()
-                    .is_some_and(|previous| retain_claude_limits(previous, &mut usage, now_secs));
+                && account.usage.as_ref().is_some_and(|previous| {
+                    retain_claude_limits(previous, &mut usage, now_secs, native)
+                });
             if carried {
                 summary_windows = None;
                 usage.earned_reset_available = false;
@@ -485,29 +487,45 @@ fn all_usage_windows(usage: &UsageSnapshot) -> impl Iterator<Item = &QuotaWindow
 // spec[impl session.rotation.at-limit] spec[impl helper.headroom]
 // A partial probe can report a new limit lasting beyond the one it
 // omitted. Keep both, including when the partial reading came from disk.
-fn retain_claude_limits(previous: &UsageSnapshot, next: &mut UsageSnapshot, now: u64) -> bool {
-    let undated_full = next
-        .five_hour
-        .iter()
-        .chain(&next.weekly)
-        .any(|w| w.used == BasisPoints::FULL && w.resets_at_secs.is_none());
+fn retain_claude_limits(
+    previous: &UsageSnapshot,
+    next: &mut UsageSnapshot,
+    now: u64,
+    native: bool,
+) -> bool {
+    use vapor_core::ranking::window_limit_until;
+
     let mut carried = false;
+    let mut undated_at = None;
     for (old, new) in [
         (&previous.five_hour, &mut next.five_hour),
         (&previous.weekly, &mut next.weekly),
     ] {
-        if new.is_none()
-            && let Some(window) = old
-            && vapor_core::ranking::window_limited(window, previous.observed_at_secs, now)
+        // Only an explicit native bar can shorten a limit. A cache can
+        // reveal a longer one even when it omits the other window.
+        let mut at = next.observed_at_secs;
+        if let Some(window) = old
+            && let Some(until) = window_limit_until(window, previous.observed_at_secs, now)
+            && new
+                .as_ref()
+                .is_none_or(|bar| !native && window_limit_until(bar, at, now) < Some(until))
         {
             *new = Some(window.clone());
+            at = previous.observed_at_secs;
             carried = true;
         }
+        if let Some(bar) = new
+            && bar.used == BasisPoints::FULL
+            && bar.resets_at_secs.is_none()
+        {
+            undated_at = undated_at.max(Some(at));
+        }
     }
-    // Preserve the original age, including the fallback expiry of an
-    // undated limit. A newly full, undated bar has its own later expiry.
-    if carried && !undated_full {
-        next.observed_at_secs = previous.observed_at_secs.min(next.observed_at_secs);
+    if carried {
+        // The snapshot has one clock. Preserve the later fallback expiry
+        // of undated limits. Dated limits have their own deadlines.
+        next.observed_at_secs =
+            undated_at.unwrap_or_else(|| previous.observed_at_secs.min(next.observed_at_secs));
     }
     carried
 }
@@ -2906,16 +2924,16 @@ done
             ..weekly.clone()
         };
         let session = next.clone();
-        assert!(retain_claude_limits(&weekly, &mut next, 950));
+        assert!(retain_claude_limits(&weekly, &mut next, 950, true));
         assert_eq!(next.observed_at_secs, weekly.observed_at_secs);
         assert_eq!(next.weekly, weekly.weekly);
         let mut expired = session.clone();
-        assert!(!retain_claude_limits(&next, &mut expired, 1001));
+        assert!(!retain_claude_limits(&next, &mut expired, 1001, true));
         assert_eq!(expired, session);
         let mut current = weekly.clone();
         current.weekly.as_mut().unwrap().used = BasisPoints(2500);
-        assert!(!retain_claude_limits(&weekly, &mut current, 950));
-        assert!(!retain_claude_limits(&current, &mut expired, 950));
+        assert!(!retain_claude_limits(&weekly, &mut current, 950, true));
+        assert!(!retain_claude_limits(&current, &mut expired, 950, true));
 
         // An older, dated week must not shorten a new undated session limit.
         current.weekly = Some(QuotaWindow {
@@ -2927,9 +2945,51 @@ done
         let bar = full.five_hour.as_mut().unwrap();
         bar.used = BasisPoints::FULL;
         bar.resets_at_secs = None;
-        assert!(retain_claude_limits(&current, &mut full, 2000));
+        assert!(retain_claude_limits(&current, &mut full, 2000, true));
         assert_eq!(full.observed_at_secs, 2000);
         assert_eq!(full.weekly, current.weekly);
+    }
+
+    // spec[verify session.rotation.at-limit] spec[verify helper.headroom]
+    #[test]
+    fn a_cache_cannot_shorten_either_limit_in_a_mixed_reading() {
+        use vapor_core::ranking::window_limit_until;
+
+        let now = 2_000;
+        let sample = |at, kind| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(5_000),
+                window_secs: FIVE_HOUR_WINDOW_SECS,
+            }),
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: kind,
+                window_secs: WEEKLY_WINDOW_SECS,
+            }),
+            groups: vec![],
+            earned_reset_available: false,
+        };
+        let deadline = |reading: &UsageSnapshot| {
+            reading
+                .weekly
+                .as_ref()
+                .and_then(|bar| window_limit_until(bar, reading.observed_at_secs, now))
+        };
+        for at in [now - 800, now - 1, now] {
+            for prior in [None, Some(now + 1), Some(4_000)] {
+                let previous = sample(now - 20, prior);
+                for candidate in [None, Some(now), Some(now + 10), Some(6_000)] {
+                    let mut cached = sample(at, candidate);
+                    cached.five_hour = None;
+                    let expected = deadline(&previous).max(deadline(&cached));
+                    assert!(retain_claude_limits(&previous, &mut cached, now, false));
+                    assert_eq!(deadline(&cached), expected);
+                    assert_eq!(cached.five_hour, previous.five_hour);
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3205,11 +3265,28 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
         let explicit = reprobe().await.unwrap();
         assert_eq!(explicit.accounts[0].readiness, AccountReadiness::Ready);
 
-        // A longer, newly full week must block the next lease after the
-        // session reset even if there are no more successful probes.
-        {
+        // A cache written between the two probes must not replace the
+        // newly full week when the next native check fails.
+        let first_full = by_id(&longer.0);
+        let after = crate::state::DaemonState::new(Default::default(), None, None);
+        after.upsert_account(first_full.clone()).await.unwrap();
+        fs::write(cache.join("usage.json"), serde_json::json!({
+            "observed_at_secs": now - 1,
+            "providers":{"claude":{"accounts":[{"id":"longer-week","weekly":{"usedPercent": 37}}]}}
+        }).to_string()).unwrap();
+        fs::write(home.join("longer-week/usage.json"), "{}").unwrap();
+        let fallback = after
+            .probe_local_usage_with_home_and_bins(
+                &home,
+                "missing-agy",
+                claude_bin.to_str().unwrap(),
+                "missing-codex",
+            )
+            .await
+            .unwrap();
+        for observed in [first_full, &fallback.accounts[0]] {
             let mut ledger = vapor_core::lease::PoolLedger::new();
-            ledger.upsert_account(by_id(&longer.0).clone());
+            ledger.upsert_account(observed.clone());
             let at = now + 3_600;
             ledger.expire_limits(at);
             let row = ledger.get_account(&longer).unwrap();
