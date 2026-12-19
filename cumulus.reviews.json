@@ -337,9 +337,9 @@
   },
   "mission.answers": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "With missions.rs 645add3e the question, checkpoint, and context requests keep the same pass and capability checks. The lifecycle replay delivered the Forum answer after a pause. The Forum event and cursor tests covered competing answers, a missed event, and restart without a duplicate wake. The private mailbox replay kept a paused reply through restart for one successor.",
-    "fingerprint": "6666797622c53971bfe2bfc7552d8e3013042bd1e2cbd6c43e5be06f3ac6d8f8"
+    "date": "2026-12-19",
+    "evidence": "schema_inputs.rs b26726f1 keeps forum_answers.sql 3e3f65dd before missions.sql. The migration and upload upgrade tests compare the SQL bytes. missions.rs 2bd4d59d records the matching answer once. The workspace question and cursor tests passed. The lifecycle replay refused a different project, stayed paused on answer, and delivered the answer in one pass after resume.",
+    "fingerprint": "ad634c0769ab8599c168f40f3f6b6a642ce0e22cef9ec0e6e7e58d8634c42453"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -643,9 +643,9 @@
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "uploads.rs blob 0811c1cb0ba5, uploads.sql 336ffbcf9ec9, and push.rs apply the preview high-water and recheck the stamp, sources, and exact rows before each object and page. Store tests passed 4,000 generated histories, late classification, a split request with a retried source, pause, file replacement, and restore. CLI and daemon tests exercised choice, refusal, preview failure, and a separate live permission read in management.rs 1b67f4037bb7.",
-    "fingerprint": "0ac0f119d586a9bcaf7e3d366cbb231b42ce277abf2b291aded8d701111c118f"
+    "date": "2026-12-19",
+    "evidence": "uploads.rs 3dc4795e takes the queue, answers, and review SQL from the packed schema in the same digest order. The ready trigger requires a choice for future edits. The store checks the preview limit, file binding, and permission stamp. Each send rechecks its rows. All 48 upload recovery tests passed, including the independent model, earlier schema, file replacement, pause, and restore. The sync CLI tests passed.",
+    "fingerprint": "2c2f3a6e88ef428d437cc392c31e5f64178a535927577f9a633e547661545bfd"
   },
   "sync.session-row": {
     "assessment": "supported",

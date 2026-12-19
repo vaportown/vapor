@@ -2,14 +2,17 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 // Shared by the build script and the byte-for-byte migration test.
-pub const STAGES: [&[&str]; 5] = [
+pub const STAGES: [&[&str]; 9] = [
     &[include_str!("schema.sql")],
     &[include_str!("forum_clocks.sql")],
     &[
         include_str!("forum_quotes.sql"),
         include_str!("forum_claims/receipts.sql"),
-        include_str!("replication/queue.sql"),
-        include_str!("forum_answers.sql"),
+    ],
+    // Both the initial migration and an upload schema upgrade use these.
+    &[include_str!("replication/queue.sql")],
+    &[include_str!("forum_answers.sql")],
+    &[
         include_str!("session_views.sql"),
         include_str!("missions.sql"),
     ],
@@ -27,4 +30,6 @@ pub const STAGES: [&[&str]; 5] = [
         include_str!("harness_health.sql"),
         include_str!("shepherd.sql"),
     ],
+    // Only a store that adopts upload review installs these rules.
+    &[include_str!("replication/uploads.sql")],
 ];

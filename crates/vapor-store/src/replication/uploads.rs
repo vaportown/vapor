@@ -345,7 +345,8 @@ fn initialize(conn: &SqliteConn) -> Result<(), String> {
         &[],
     )? != 0
     {
-        conn.exec_batch(REVIEW)?;
+        let [_, _, review] = crate::schema::upload_scripts()?;
+        conn.exec_batch(review)?;
         remember_file(conn)?;
         conn.exec_batch(
             "INSERT OR IGNORE INTO view_witness.sync_denials_v1(key)
@@ -357,7 +358,6 @@ fn initialize(conn: &SqliteConn) -> Result<(), String> {
 
 // SQLite compiles an outbox trigger for every writer, even when its WHEN
 // clause is false. Install the upload rules when this store adopts review.
-const REVIEW: &str = include_str!("uploads.sql");
 const READY: &str = "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT ON _vapor_outbox
      WHEN EXISTS(SELECT 1 FROM _vapor_upload_grant WHERE NEW.local_seq>through AND future<>0)
      BEGIN
@@ -372,16 +372,10 @@ const READY: &str = "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT 
 ///
 /// `fresh` marks a database this open created: its bodies are this build's.
 pub(crate) fn migrate(conn: &SqliteConn, fresh: bool) -> Result<(), String> {
-    let scripts = [
-        include_str!("queue.sql"),
-        include_str!("../forum_answers.sql"),
-    ];
+    let [queue, answers, review] = crate::schema::upload_scripts()?;
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let version = VERSION.get_or_init(|| {
-        hex_encode(&Sha256::digest(
-            [scripts[0], scripts[1], REVIEW, READY].concat(),
-        ))
-    });
+    let version = VERSION
+        .get_or_init(|| hex_encode(&Sha256::digest([queue, answers, review, READY].concat())));
     let record = |conn: &SqliteConn| {
         conn.execute_cached(
             "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('upload_schema',?1)",
@@ -401,9 +395,8 @@ pub(crate) fn migrate(conn: &SqliteConn, fresh: bool) -> Result<(), String> {
     }
     // Every view and trigger the scripts define, so none keeps an earlier body.
     let mut drops = String::new();
-    for line in scripts
-        .iter()
-        .chain([&REVIEW, &READY])
+    for line in [queue, answers, review, READY]
+        .into_iter()
         .flat_map(|sql| sql.lines())
     {
         let mut words = line.split_whitespace();
@@ -426,14 +419,14 @@ pub(crate) fn migrate(conn: &SqliteConn, fresh: bool) -> Result<(), String> {
              UPDATE _vapor_upload_grant SET seen=max(through,{HIGH});"
         ))?;
     }
-    for sql in scripts {
+    for sql in [queue, answers] {
         conn.exec_batch(sql)?;
     }
     if let Some(grant) = conn
         .query("SELECT future FROM _vapor_upload_grant", &[])?
         .first()
     {
-        conn.exec_batch(REVIEW)?;
+        conn.exec_batch(review)?;
         if grant.get_i64(0) != 0 {
             conn.exec_batch(READY)?;
         }
