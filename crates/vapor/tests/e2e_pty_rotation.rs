@@ -993,6 +993,8 @@ exec perl -e '
         let status = child.wait().unwrap();
         ready.expect("two terminal indicators");
         assert!(running, "command exited before its terminal closed");
+        // portable-pty also maps a signal death to exit code 1.
+        assert_eq!(status.signal(), None, "lost input should be handled");
         assert_eq!(
             status.exit_code(),
             1,
