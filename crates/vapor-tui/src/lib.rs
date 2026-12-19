@@ -193,9 +193,33 @@ where
     F: FnMut(Option<TuiAction>, &mut TuiState),
     U: FnMut(&mut TuiState),
 {
+    run_tui_with_launch(config, false, on_tick_or_action, apply_updates, feed_ready).map(|_| ())
+}
+
+/// Hand the terminal back to the caller before any new client takes over.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TuiExit {
+    Quit,
+    OpenCode,
+}
+
+/// The personal CLI can offer a separate OpenCode launch during setup.
+/// It closes the workspace feed before passing the terminal to OpenCode.
+pub fn run_tui_with_launch<F, U>(
+    config: TuiConfig,
+    offer_opencode: bool,
+    on_tick_or_action: F,
+    apply_updates: U,
+    feed_ready: impl Fn() -> Option<bool>,
+) -> io::Result<TuiExit>
+where
+    F: FnMut(Option<TuiAction>, &mut TuiState),
+    U: FnMut(&mut TuiState),
+{
     let signals = ExitSignals::watch()?;
     let result = run_loop(
         config,
+        offer_opencode,
         on_tick_or_action,
         apply_updates,
         &signals,
@@ -279,11 +303,12 @@ impl Drop for ExitSignals {
 
 fn run_loop<F, U>(
     config: TuiConfig,
+    offer_opencode: bool,
     mut on_tick_or_action: F,
     mut apply_updates: U,
     signals: &ExitSignals,
     feed_ready: impl Fn() -> Option<bool>,
-) -> io::Result<()>
+) -> io::Result<TuiExit>
 where
     F: FnMut(Option<TuiAction>, &mut TuiState),
     U: FnMut(&mut TuiState),
@@ -293,9 +318,9 @@ where
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
     if let Some(request) = config.first_run
-        && !onboarding::run(&mut terminal, signals, request)?
+        && let Some(exit) = onboarding::run(&mut terminal, signals, request, offer_opencode)?
     {
-        return Ok(());
+        return Ok(exit);
     }
 
     let receiver = graphics::detect_terminal(config.override_graphics);
@@ -442,7 +467,7 @@ where
 
     // A quit or a signal: the helper's last words go into the draft, never out.
     recorder.close(&mut state, Instant::now());
-    Ok(())
+    Ok(TuiExit::Quit)
 }
 
 /// One terminal event, voice first in the composer. Returns the actions for the caller.

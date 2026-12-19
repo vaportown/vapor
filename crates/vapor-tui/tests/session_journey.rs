@@ -59,9 +59,14 @@ fn first_run_needs_consent_for_service_and_import_and_can_recover() {
     use vapor_proto::ProviderKind;
     use vapor_tui::onboarding::{Action, Panel, Step, SummarySetup};
 
-    let mut panel = Panel::new(Step::Install);
+    let mut panel = Panel::new(Step::Install).with_opencode(true);
     let first = support::surface(100, "first-run-service.svg", |f| panel.draw(f));
-    for hint in ["i Install", "Esc Skip", "q Quit"] {
+    for hint in [
+        "i Install",
+        "o OpenCode with OpenRouter",
+        "Esc Skip",
+        "q Quit",
+    ] {
         assert!(first.contains(hint), "{first}");
     }
     assert_eq!(panel.key(KeyCode::Enter), None);
@@ -80,6 +85,7 @@ fn first_run_needs_consent_for_service_and_import_and_can_recover() {
         "Codex",
         "Antigravity",
         "f Find and import",
+        "o OpenCode with OpenRouter",
         "Esc Skip",
     ] {
         assert!(add.contains(phrase), "{add}");
