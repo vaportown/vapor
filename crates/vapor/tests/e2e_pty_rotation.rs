@@ -8552,8 +8552,6 @@ cat '{warning}'
 if {partial_record}; then
     sleep 0.85
     printf '\n' >&3
-    sleep 2.5
-    exit 8
 fi
 if {repaint}; then
     for i in $(seq 1 16); do
@@ -8565,7 +8563,9 @@ if {repaint}; then
     done
     [ -e admitted ] || exit 8
 fi
-if ! {chain} && ! {disputed}; then
+# After the partial record, leave the screen untouched and wait at the
+# bounded input read below. A slow reader must find the original alive.
+if ! {partial_record} && ! {chain} && ! {disputed}; then
     # Only the picker has a title. Keep the inline refusal intact.
     for i in $(seq 1 99); do
         printf '\033[1;18H%02d' "$i"
@@ -8893,6 +8893,12 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             "{output}"
         );
         assert_eq!(outcome.exit_code, 0, "{output}");
+        if partial_record {
+            assert!(
+                fs::read(&rollout).unwrap().ends_with(b"\n"),
+                "the original exited before finishing its last record"
+            );
+        }
         let limits: Vec<_> = events
             .lock()
             .unwrap()
