@@ -810,16 +810,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.fast.result == 'success'
         with:
           name: observations-fast
           path: ${{ runner.temp }}/observations-fast
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.formal-tla.result == 'success'
         with:
           name: observations-formal-tla
           path: ${{ runner.temp }}/observations-formal-tla
+          digest-mismatch: error
       - name: Verify the selected observation reports
         if: needs.fast.result == 'success' || needs.formal-tla.result == 'success'
         env:

@@ -505,6 +505,18 @@ class RequiredResults(unittest.TestCase):
             cls.scopes[job] = match[1]
         cls.script = run_block("      - name: Check every result")
 
+    def test_required_downloads_each_selected_report_and_rejects_digest_mismatches(self):
+        required = WORKFLOW.read_text().split("\n  required:\n", 1)[1]
+        downloads = [step.splitlines() for step in required.split("\n      - ")
+                     if step.startswith("uses: actions/download-artifact@")]
+        self.assertEqual(len(downloads), 2)
+        for job in ("fast", "formal-tla"):
+            name = f"          name: observations-{job}"
+            step, = [lines for lines in downloads if name in lines]
+            self.assertIn(f"        if: needs.{job}.result == 'success'", step)
+            self.assertIn("          path: ${{ runner.temp }}/observations-" + job, step)
+            self.assertIn("          digest-mismatch: error", step)
+
     def sample(self, selected):
         jobs = {"changes": {"result": "success", "outputs": {}}}
         for job, scope in self.scopes.items():
