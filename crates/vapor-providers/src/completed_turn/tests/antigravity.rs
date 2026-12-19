@@ -106,11 +106,16 @@ fn both_antigravity_files_must_stay_current_through_admission() {
     assert!(first.answer_ms.is_some());
     let mut changed = answer.clone();
     changed["content"] = json!("Stop.");
-    fs::write(&full, lines(&[user.clone(), changed])).unwrap();
+    fs::write(&full, lines(&[user.clone(), changed.clone()])).unwrap();
     assert!(!first.unchanged());
     let second = snapshot().unwrap();
     fs::write(&path, lines(&[user.clone(), answer.clone()])).unwrap();
     assert!(!second.unchanged());
+    fs::write(&full, lines(&[user.clone(), answer.clone()])).unwrap();
+    let third = snapshot().unwrap();
+    assert!(third.unchanged());
+    fs::write(&path, lines(&[user.clone(), changed])).unwrap();
+    assert!(!third.unchanged());
     let mut next = user.clone();
     next["step_index"] = json!(3);
     next["created_at"] = json!("2026-12-13T01:00:03Z");
