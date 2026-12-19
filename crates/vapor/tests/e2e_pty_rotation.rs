@@ -1489,9 +1489,12 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             let count = self.host.write(bytes)?;
             if let Some((notice, signal)) = &mut self.signal
-                && bytes == notice.as_bytes()
+                && !notice.is_empty()
+                && self.host.as_string().contains(notice.as_str())
             {
                 signal.write_all(b"observed\n")?;
+                // Keep the FIFO open after the first complete status.
+                notice.clear();
             }
             if let Some(&(cue, keys)) = self.cues.front()
                 && !keys.is_empty()
@@ -1582,10 +1585,8 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         } else {
             "dd bs=1 count=1 >> unexpected 2>/dev/null"
         };
-        let late_preview = matches!(
-            turn,
-            AgyTurn::LatePreview | AgyTurn::ClosedFull | AgyTurn::PreviewProgress
-        );
+        let wait_for_preview = matches!(turn, AgyTurn::LatePreview | AgyTurn::ClosedFull);
+        let late_preview = wait_for_preview || matches!(turn, AgyTurn::PreviewProgress);
         let full_writer =
             late_preview || matches!(turn, AgyTurn::FullWriter | AgyTurn::PartialProgress);
         let writer = if late
@@ -1687,23 +1688,8 @@ cp "$full" "${{full%/*}}/transcript.jsonl""#
                 ),
                 "",
             )
-        } else if late_preview {
-            // The closed-writer case needs a verified writer before it
-            // closes. Wait outside the PTY so a timer process exiting cannot
-            // invalidate the process tree during the writer scan.
-            let preview = if matches!(turn, AgyTurn::ClosedFull) {
-                r#"IFS= read -r _ < observed.fifo || exit 13
-exec 3>&-
-printf '%s\n' "$request" > "${full%/*}/transcript.jsonl"
-: > preview-ready"#
-            } else {
-                r#"sleep 1.5
-printf '%s' "$request" > "${full%/*}/transcript.jsonl"
-sleep 0.3
-printf '\n' >> "${full%/*}/transcript.jsonl"
-: > preview-ready"#
-            };
-            ("", preview.to_owned(), "test -f preview-ready || exit 12")
+        } else if wait_for_preview {
+            ("", String::new(), "test -f preview-ready || exit 12")
         } else if matches!(turn, AgyTurn::PreviewCatchesUp) {
             (
                 "",
@@ -1747,15 +1733,60 @@ printf x >> attempts"#,
         } else {
             ("", String::new(), "")
         };
-        write_executable_script(
-            &first,
-            &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n{log}\n{prepare}\n: > unexpected\nnotice=$(cat '{}')\nprintf '%s' \"$notice\"\n\
+        let display = if wait_for_preview {
+            // Keep the process tree stable from the refusal through the final
+            // input read. A cat, sleep or dd can inherit the writer and exit
+            // during a scan. Only this reader owns it when the frame appears.
+            assert!(keys.is_empty());
+            let update = if matches!(turn, AgyTurn::ClosedFull) {
+                "close $writer or exit 14;"
+            } else {
+                // Leave the line unfinished through the one-second recheck.
+                r#"open my $partial, ">", $preview or exit 14;
+  print $partial $request or exit 14;
+  close $partial or exit 14;
+  sleep 1.5;
+  $ending = "\n";"#
+            };
+            format!(
+                r#"exec 3>&-
+dd bs=1 count=0 > typed 2>/dev/null || exit 15
+perl -MTime::HiRes=sleep -e '
+  $| = 1;
+  alarm 20;
+  my ($full, $preview, $request, $frame) = @ARGV;
+  open my $writer, ">>", $full or exit 14;
+  open my $ack, "<", "observed.fifo" or exit 13;
+  print $frame or exit 14;
+  <$ack> eq "observed\n" or exit 13;
+  my $ending = "$request\n";
+  {update}
+  open my $out, ">>", $preview or exit 14;
+  print $out $ending or exit 14;
+  close $out or exit 14;
+  open my $ready, ">", "preview-ready" or exit 14;
+  close $ready or exit 14;
+  open my $unexpected, ">>", "unexpected" or exit 15;
+  my $n = sysread(STDIN, my $key, 1);
+  defined $n or exit 15;
+  if ($n) {{ syswrite($unexpected, $key) == 1 or exit 15 }}
+' "$full" "${{full%/*}}/transcript.jsonl" "$request" "$(cat '{}')" || exit $?"#,
+                frame_file(&dir, "notice", &refusal)
+            )
+        } else {
+            format!(
+                "notice=$(cat '{}')\nprintf '%s' \"$notice\"\n\
                  dd bs=1 count={} > typed 2>/dev/null\neditor=$(cat '{}')\n\
-                 printf '%s' \"$editor\"\n{redraw}\n{wait}\ntest ! -s unexpected\n",
+                 printf '%s' \"$editor\"\n{redraw}\n{wait}",
                 frame_file(&dir, "notice", notice),
                 keys.len(),
                 frame_file(&dir, "editor-agy", editor)
+            )
+        };
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n{log}\n{prepare}\n: > unexpected\n{display}\ntest ! -s unexpected\n"
             ),
         );
         write_executable_script(
@@ -1782,7 +1813,7 @@ printf x >> attempts"#,
             host: output.clone(),
             cues: [(cue, keys)].into(),
             tx,
-            signal: matches!(turn, AgyTurn::ClosedFull).then(|| {
+            signal: wait_for_preview.then(|| {
                 (
                     vapor_vt::encode_osc_7501(
                         vapor_vt::ProgramStatus::Blocked,
