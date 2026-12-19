@@ -541,9 +541,9 @@
   },
   "release.archive": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "budgets.json raises x86_64-unknown-linux-musl executablesMiB 31.0 -> 31.25 for #682 (CI run 50409236280 measured 32,510,336 installed bytes, 8,192 over #671). docs/mission-delivery.md table row updated to 31.25; jq over releaseTargets matches the table; scripts/runtime-sizes.py archive logic unchanged; cargo test -p vapor --test release_limits passed (2 tests).",
-    "fingerprint": "7b0b960b836c66e1234ace27e79752be57c476b4acbc9a9dd137610c55bab81d"
+    "date": "2026-12-19",
+    "evidence": "budgets.json raises aarch64-apple-darwin executablesMiB 22.5 -> 22.75 and aarch64-unknown-linux-musl 25.5 -> 25.75 for #689 (CI run 50429227565 measured 23,606,128 and 26,803,120 installed bytes). docs/mission-delivery.md rows match jq over releaseTargets; scripts/runtime-sizes.py unchanged; cargo test -p vapor --test release_limits passes.",
+    "fingerprint": "aba8d53386604aaf804c011d4e28278710d0abf8cb128085d577fd2d47249d56"
   },
   "release.shares": {
     "assessment": "supported",
