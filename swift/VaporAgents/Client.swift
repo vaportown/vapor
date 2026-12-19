@@ -19,6 +19,7 @@ public struct AgentClient: Sendable {
     public static let localSetupURL = URL(string: "vapor://on-device")!
     private let local: any LocalAgentBackend
     private let remote: RemoteAgent
+    private let pauseBeforeRecheck: @Sendable (Duration) async throws -> Void
     var usesSharedModel: Bool { local is LocalConnection }
 
     /// Talk to Vapor for Mac. No connection, download, or CLI invocation happens during initialization.
@@ -31,9 +32,13 @@ public struct AgentClient: Sendable {
         self.init(local: local, remote: RemoteAgent())
     }
 
-    init(local: any LocalAgentBackend, remote: RemoteAgent) {
+    init(
+        local: any LocalAgentBackend, remote: RemoteAgent,
+        pauseBeforeRecheck: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) {
         self.local = local
         self.remote = remote
+        self.pauseBeforeRecheck = pauseBeforeRecheck
     }
 
     /// Check local installation only. Use status to distinguish an outdated CLI from an unavailable harness.
@@ -146,6 +151,8 @@ public struct AgentClient: Sendable {
 
     /// Cancel the caller’s request to stop generation. Text deltas arrive off the main actor.
     /// With tools, text and proposals are released only after checking the complete reply.
+    /// A busy shared model gets up to four status rechecks before the prompt leaves the app.
+    /// The delays total 500 ms, excluding socket I/O. The client never resends a prompt.
     public func complete(
         _ preview: AgentPreview, consentID: String? = nil,
         onText: @escaping @Sendable (String) -> Void = { _ in }
@@ -156,7 +163,16 @@ public struct AgentClient: Sendable {
         let raw: String
         switch preview.provider {
         case .local:
-            let status = try await startLocal()
+            var status = try await startLocal()
+            // A cancelled client can disconnect before the shared model finishes stopping.
+            // Only repeat status reads. An installation also maps to AgentError.busy.
+            if status.state == .busy, usesSharedModel {
+                for delay in [50, 100, 150, 200] {
+                    try await pauseBeforeRecheck(.milliseconds(delay))
+                    status = try await localStatus()
+                    if status.state != .busy { break }
+                }
+            }
             if let issue = status.issue { throw issue }
             try Task.checkCancellation()
             raw = try await local.generate(request.prompt) { delta in
