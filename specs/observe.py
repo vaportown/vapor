@@ -228,8 +228,10 @@ def run(entries, source):
                     print(line, file=sys.stderr)
         else:
             # Reuse the job's Cargo features and start each test binary once.
+            # Extended scenarios stay outside the timed suite. Run only the exact
+            # names in this nonempty group, including its ignored tests.
             lines = collect(["cargo", "test", "--locked", *LIBS[job], "--lib", "--",
-                             "--exact", "--show-output", "--color", "never", *tests])
+                             "--exact", "--include-ignored", "--show-output", "--color", "never", *tests])
         answers = observations(lines, tests)
         for rule, case in group.items():
             report["rules"][rule] = {**case, "observed": answers[case["test"]]}
