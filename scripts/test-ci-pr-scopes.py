@@ -25,6 +25,36 @@ def run_block(marker):
 
 
 class MacSmokeProfile(unittest.TestCase):
+    def test_only_extended_daemon_tests_limit_workers_on_larger_macs(self):
+        script = """
+        getconf() { test "$1" = _NPROCESSORS_ONLN && echo "$cores"; }
+        python3() { echo 0; }  # long-tests.sh reads the clock between steps.
+        cargo() { printf 'workers %s\\n' "$(printenv RUST_TEST_THREADS || echo default)"; }
+        export -f cargo getconf python3
+        bash scripts/long-tests.sh daemon_api vapord_lib pty
+        """
+        for system, cores, chosen, expected in [
+            ("darwin", 16, None, "8"),
+            ("darwin24", 9, None, "8"),
+            ("darwin24", 8, None, "default"),
+            ("darwin24", 4, None, "default"),
+            ("darwin24", 16, "2", "2"),
+            ("darwin24", 16, "16", "16"),
+            ("linux-gnu", 16, None, "default"),
+        ]:
+            with self.subTest(system=system, cores=cores, chosen=chosen):
+                env = dict(os.environ, OSTYPE=system, cores=str(cores))
+                env.pop("RUST_TEST_THREADS", None)
+                if chosen:
+                    env["RUST_TEST_THREADS"] = chosen
+                result = subprocess.run(["bash", "-eu", "-c", script], env=env,
+                                        cwd=WORKFLOW.parents[2], timeout=10,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                other = chosen or "default"
+                self.assertEqual(re.findall(r"^workers (.*)$", result.stdout, re.M),
+                                 [other, expected, other])
+
     def test_same_test_profile_for_all_native_passes(self):
         workflow = WORKFLOW.read_text()
         job = workflow.split("\n  macos-smoke:\n", 1)[1].split("\n  view-macos:\n", 1)[0]

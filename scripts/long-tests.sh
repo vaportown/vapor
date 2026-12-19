@@ -115,6 +115,12 @@ run_step() {
       fi
       ;;
     vapord_lib)
+      # On larger Macs, launching 16 process fixtures together can exhaust
+      # the native status deadline. Keep that deadline and the caller's choice.
+      if [[ "$OSTYPE" == darwin* && -z "${RUST_TEST_THREADS+x}" ]] &&
+          [ "$(getconf _NPROCESSORS_ONLN)" -gt 8 ]; then
+        local -x RUST_TEST_THREADS=8
+      fi
       # Without names, --ignored would run every ignored unit test in the workspace,
       # including ones that write tracked files or need the network.
       if [[ "${#VAPORD_LONG_RUN[@]}" -eq 0 ]]; then
