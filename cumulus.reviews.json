@@ -19,9 +19,9 @@
   },
   "development.checks": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "I ran scripts/test-cumulus-field.sh and both pinned specification checks. The field example verified evidence invalidation, citation lookup and reusable keys. The guide and justfile both pin vlint 0.10.0. I compared the justfile filter with the replay log and verified that it ran all 27 terminal journeys, covering 679 steps across four commands. All ran, including 272 session cases and 45 rendering cases. I checked that both specification verifiers reject an index inconsistent with the pinned revision. Locked metadata resolves 28 workspace packages at the host release version and the two standalone 0.1.0 packages.",
-    "fingerprint": "ba957a8d676f7a35ce123cced92c731f035492e2292ba7355f51e832f89e3fcc"
+    "date": "2026-12-19",
+    "evidence": "On 85c45cae with the strict spec action and observation reader, Cumulus 0.18 found field.evidence at docs/field-memory.md:118 and valid_body accepts one through eight items. The native trail lookup matched the accepted statement at d0690836. In a disposable copy, assigning that index to 5dcc97e8 passed the checksum alone, but both --verify-pin and ci-check.sh refused it. Both guides and the justfile pin vlint 0.10.0. All 27 mapped vapor-tui journeys passed. The named find-session replay showed the approval at 110 and 54 columns, empty search, and recovery. An unknown goal failed.",
+    "fingerprint": "f0a551cd8f34a21e9123e4d8b8cef4646375739dc993d523130a50d9a0011599"
   },
   "development.diagram": {
     "assessment": "supported",

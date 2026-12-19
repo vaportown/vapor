@@ -289,6 +289,42 @@ Bounds: one dependent pair and one child. `MissionLateBatch.cfg` has one forced 
 
 ## Running locally
 
+### Compare observations for a rule
+
+Count how many times a receiver applies a Mission prompt after a restart. Both a single application and a duplicate can end with a successful receipt.
+
+```bash
+python3 -IB specs/observe.py plan --base origin/main
+python3 -IB specs/observe.py plan --base origin/main --preserve
+python3 -IB specs/observe.py run journal.unknown-no-repeat
+```
+
+Expect one application in `recovery` and two in `forced_requeue`. The second database deliberately permits a retry. Each result includes the states before and after expiry and the late receipt. The receiver counts applications by effect key without copying the prompt or key into the report.
+
+Each file in [observations](observations/) names one statement by its filename. Keep the rule text in vapor-spec. Choose an applicable component, name the test, and record the observable answers, including a case that catches a wrong implementation. List the test and any independent models or comparators in `sources`. Describe what the comparison covers and leaves open. Keep commands in [observe.py](observe.py). A missing test, duplicate record, or different answer fails the run.
+
+`plan` shows which statements, answers, and observer sources changed. Use `--preserve` to run the comparison that CI requires across all jobs. Each rule keeps its job and its prior answers for the same statement version. You can add cases and fields. To change an answer, show the smallest input that separates the two results and update the rule version in vapor-spec first. CI reads the comparison code from the pull request base when that revision contains the reader.
+
+Set `max_cost` for repeatable counts, such as calls to an interpreter. The checker compares answers before costs. A count above the limit fails. A lower count asks you to record the improvement in the case file. The base comparison rejects a raised or missing limit, even across rule versions.
+
+For `plugin.region.compose-data`, the test compares 100 session icons with individual TypeScript calls. The batch uses seven calls. Editing the renderer under the same plugin ID must change the size and use the interpreter. Record elapsed time separately with the hardware, build, and sample count.
+
+For a saved result, use a clean checkout and write outside the tree. Use the same selection for both commands.
+
+```bash
+report="$(mktemp)"
+python3 -IB specs/observe.py run --job fast --json > "$report"
+python3 -IB specs/observe.py check --job fast < "$report"
+```
+
+CI saves one `observations-<job>` artifact per participating job for seven days. Each report covers that job on its integration commit. A skipped job supplies no result. To compare a downloaded report with a trusted checkout, fetch the integration commit into that repository without switching to it. Set `INTEGRATION_SHA` to its full ID from the CI run and `report` to the extracted JSON path.
+
+```bash
+python3 -IB specs/observe.py check --job fast --host x86_64-unknown-linux-gnu --commit "$INTEGRATION_SHA" < "$report"
+```
+
+This comparison reads candidate files as data. It rejects changed expectations, source digests, and rule meanings. A pin update that leaves these inputs unchanged can pass. The report must match the candidate commit, tree, and spec pin. Verify the run and artifact origin separately. A matching JSON file alone cannot establish who executed a test. For verifier changes, inspect `plan --base`, review the change, and replay the cases. Cumulus checks citations and the spec pin separately.
+
 ### Trace validator
 Run the built-in self-test suite (zero external dependencies, Python 3 only):
 ```bash
@@ -309,7 +345,15 @@ export TLA2TOOLS_JAR="$(python3 specs/tla2tools.py)"
 python3 -B specs/rotation-replay.py
 ```
 
-The Python validator checks effects, exclusions, lease identity, typing and queue order. TLC then checks each observed prefix against both the named action and `Next`. One reducer input can include a separate staging or finalization step. A corrupted target, disposition or retry result must stop at the expected cursor. Missing and duplicate effects fail the observation check before a normal history reaches the model.
+The recorder also takes plans on standard input. Each line starts a new synthetic session. The three digits mean the original is limited, its transcript advanced, and its quota renewed, in that order.
+
+```bash
+printf '%s\n' 'limit grant timeout cross admit 010' | cargo run --locked -q -p vapor-core --example rotation_traces -- --plans
+```
+
+In this case the first replacement times out and the second comes from another provider. The original has recovered and made progress. The last effects retire the untouched replacement and keep the original active. Change `010` to `100` to commit the switch.
+
+The Python validator checks effects, exclusions, lease identity, typing, and queue order across the generated histories. For the fixed histories, TLC checks each observed prefix against both the named action and `Next`. One reducer input can include a separate staging or finalization step. A corrupted target, disposition or retry result must stop at the expected cursor. Missing and duplicate effects fail the observation check before a normal history reaches the model.
 
 ### Combined check script (trace validator and TLC)
 ```bash
