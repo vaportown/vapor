@@ -43,6 +43,20 @@
       "after": "case .ready: .useLocal",
       "expect": ["agents.sdk"]
     },
+    "agents.package": {
+      "kind": "document",
+      "path": "docs/agents-swift.md",
+      "before": "revision: \"85c45cae25aea2f6619383960fd34b68faca3452\"",
+      "after": "branch: \"main\"",
+      "expect": ["agents.sdk"]
+    },
+    "agents.installation": {
+      "kind": "document",
+      "path": "docs/agents-swift.md",
+      "before": "let setup: AgentSetup = AgentClient().installation()",
+      "after": "let setup: AgentSetup = try await AgentClient().check(.startLocal)",
+      "expect": ["agents.sdk"]
+    },
     "agents.creation": {
       "path": "swift/VaporAgents/WorkspaceCreation.swift",
       "before": "guard renameatx_np(parent, temporary, parent, name, flags) == 0 else {",
