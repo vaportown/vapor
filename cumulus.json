@@ -3060,7 +3060,7 @@
         {"path": "crates/vapord/src/missions.rs", "line": ".route(\"/v1/missions/runs/{id}/question\", post(ask))"},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "async fn ask(", "end": "Ok(Json(question))"}},
         {"path": "crates/vapor-store/src/missions/question.rs"},
-        {"path": "crates/vapor-store/src/schema_inputs.rs", "line": "include_str!(\"forum_answers.sql\"),"},
+        {"path": "crates/vapor-store/src/schema_inputs.rs", "line": "&[include_str!(\"forum_answers.sql\")],"},
         {"path": "crates/vapor-store/src/schema_inputs.rs", "line": "include_str!(\"missions.sql\"),"}
       ],
       "targets": [

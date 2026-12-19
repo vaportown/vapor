@@ -235,17 +235,23 @@ fn migrate_schema(conn: &SqliteConn) -> Result<(), String> {
     let [
         initial,
         _,
+        quotes,
+        queue,
+        answers,
         before_price_basis,
         before_landings,
         after_triggers,
+        _,
     ] = schema::scripts()?;
     let fresh = conn
         .query("SELECT 1 FROM sqlite_schema WHERE name='_vapor_meta'", &[])?
         .is_empty();
     conn.exec_batch(initial)?;
     migrate_forum_clocks(conn)?;
-    for sql in before_price_basis.split('\0') {
-        conn.exec_batch(sql)?;
+    for stage in [quotes, queue, answers, before_price_basis] {
+        for sql in stage.split('\0') {
+            conn.exec_batch(sql)?;
+        }
     }
     replication::uploads::migrate(conn, fresh)?;
     missions::migrate_price_basis(conn)?;
