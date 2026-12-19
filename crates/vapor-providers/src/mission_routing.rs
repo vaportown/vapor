@@ -810,13 +810,17 @@ pub fn local_catalogs<'a>(
     install: Option<&vapor_proto::HostId>,
     hostname: &str,
 ) -> Vec<&'a AccountRecord> {
-    let mut local: Vec<_> = accounts
+    let owner = antigravity::local_owner(accounts.iter(), install, hostname).map(|row| &row.id);
+    accounts
         .iter()
-        .filter(|a| crate::host_identity::local_enrollment(a, install, hostname))
-        .collect();
-    let owner = antigravity::native_owner(local.iter().copied()).map(|row| &row.id);
-    local.retain(|a| a.provider != ProviderKind::Antigravity || Some(&a.id) == owner);
-    local
+        .filter(|a| {
+            if a.provider == ProviderKind::Antigravity {
+                Some(&a.id) == owner
+            } else {
+                crate::host_identity::local_enrollment(a, install, hostname)
+            }
+        })
+        .collect()
 }
 
 /// An operator hold, a login check, or a stale refusal is not a quota window.

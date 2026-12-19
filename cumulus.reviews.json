@@ -1,9 +1,9 @@
 {
   "agents.sdk": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Protocol 1, VaporAgents tree 4cb6205d. The use-agent-sdk replay compiled the Swift 6 guide and passed 59 tests with the CLI and disposable daemon from bc95a491. Passive checks made no model or CLI requests. A sleeping helper offered Start. Model files alone, hidden reasoning, and tool envelopes failed to confirm a sample. Cancellation dropped a late status. The private socket and scripted clients covered separate approval, provider and protocol mismatches, slot release, and two-turn tool calls. A follow-up read the restored file. Competing creations saved one file and removal needed approval. Earlier isolated model evidence on fd0155b9 used Gemma 4 E2B with networking blocked. This replay used no installed weights, signed app connection, or live subscriptions.",
-    "fingerprint": "6fa2aba25ea7df8f65791a656803177b2056fab38bed854d18581a41c9fcbe26"
+    "date": "2026-12-19",
+    "evidence": "A standalone Swift 6 package resolved vaportown/vapor at 85c45cae25aea2f6619383960fd34b68faca3452 and compiled the seven Swift snippets in both guides. ClipCheck suggested installation when Vapor was missing and startup with a synthetic app folder. The pinned demo returned nine seconds. At b06f77ba the nine-step use-agent-sdk replay passed 59 Swift tests. Opening the picker made no status request. A provider switch discarded late results. Only a visible answer without tool calls confirmed readiness. Protocol mismatches and changed approvals blocked prompts. The held Antigravity login stayed unavailable under its old name. Each scripted provider completed two turns. Workspace tests verified file identity, restored bytes for follow-ups, exclusive creation, and approval before removal. The replay used a disposable daemon without a signed app or model weights.",
+    "fingerprint": "07a1da24189df2a2688674ec540999f109ae889b01b1a9848f262cfb348906e5"
   },
   "apps.terminal": {
     "assessment": "supported",
@@ -139,9 +139,9 @@
   },
   "files.session": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On signed 0.7.73, test-session-approval.py passed Files, exact wrapper acknowledgement and private restart. The import fixture compared the original Markdown copy with its metadata and bytes, rejected a missing grant, blank credential and another session, and filtered launch credentials. The four-step renew-terminal-session replay with this signed Mac package and the 0.7.75 fixture renewed one link, denied the wrong session, removed a withdrawn original and rejected old credentials after restart. Windows checks run separately in native CI.",
-    "fingerprint": "8cf4ae07acbd95ca18484e1d0fe3168b3f0f58145f160b555ebeb9ef4202780f"
+    "date": "2026-12-19",
+    "evidence": "crates/vapor/src/client/session_access.rs keeps the launch key so a release that takes over the session in the same process serves the same link (Prepared::resume); crates/vapor-os/src/local_reply.rs reclaims only this process own socket when nothing listens on it. Acquiring, renewing, and refusing a session credential are unchanged; the session_access unit test checks the carried key. cargo test --workspace passed.",
+    "fingerprint": "7d2d33e3c9a62027adf6af7c6227d31d2d3c9dd13dc4647e875d60ce7afb3a68"
   },
   "forum.claim": {
     "assessment": "supported",
@@ -218,7 +218,7 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Compared automatic_summaries.rs, mission_digest.rs, and the packaged Mission tests at 129d326f with the cache fix. With pinned Trail and a scripted provider, scripts/test-mission-lifecycle.py --case automatic excluded earlier conversations and waited for sign-in. Changing the seat, organization, or plan before or after discovery reserved nothing. Restoring matching readings produced three turn summaries and chapter titles. Withdrawal stopped publication and retained measured usage. The digest and 33- and 2048-prompt cases passed. Native probe tests and 36 dated and undated cache comparisons preserved each active limit until a reset or an explicit native reading.",
+    "evidence": "Reviewed automatic_summaries.rs, mission_digest.rs, and the packaged Mission tests at 1579fd37 with a2befc9b merged. With pinned Trail and a scripted provider, scripts/test-mission-lifecycle.py --case automatic excluded earlier conversations and waited for sign-in. Changing the seat, organization, or plan before or after discovery reserved nothing. Restoring matching readings produced three turn summaries and chapter titles. Withdrawal stopped publication and retained measured usage. The digest and 33- and 2048-prompt cases passed. Native probe tests and 36 dated and undated cache comparisons preserved each active limit until a reset or an explicit native reading.",
     "fingerprint": "9a29115a42ebeb6146865c9967ffeaaec9600f46e885d97519f58104ea8f5117"
   },
   "history.import": {
@@ -319,9 +319,9 @@
   },
   "messaging.fallback": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On 3a0ecd37 with autopilot.rs blob 5acb327b, the Enter retry guard is specific to Mission effect IDs. I compared the eight passages with vapor msg send --help, the inbox and delivery policy, and the recipient checks. The workspace tests passed for the first free frame during redraws, expired Enter, human activity in every mode, idle main fallback, and the original deadline after fallback. The wrapper caps live claims from older hosts at two minutes.",
-    "fingerprint": "594235a6d788b9eb6b925fd4b55b639d6a8b2667ebe43c84871b394bfc57c26b"
+    "date": "2026-12-19",
+    "evidence": "docs/session-messaging-and-pr-shepherd.md: a running wrapper keeps its launch version until it moves to a newer release at an idle prompt (swap/handover.rs, README Update). Delivery modes, the two-minute expiry, and the older-host case are unchanged; the move waits for an empty inbox (Inbox::is_quiet).",
+    "fingerprint": "42706dc52afa195975bbba0bdedffdc9d58206b2fb37dbf6329ccc3a960f320d"
   },
   "messaging.reset": {
     "assessment": "supported",
@@ -373,9 +373,9 @@
   },
   "mission.families": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Compared the three orders in docs/missions.md with MissionRoutingPreferences on 1f306d78 and the summary picker changes. The core and provider routing tests passed, including numeric releases, quota and model limits, manual holds, and a switching login. Reversing the returned order in a Cumulus probe flagged both routing claims.",
-    "fingerprint": "5430f0a919a9da37e459abe0e86e8e815843b4354945976ac519249cb12cdd5d"
+    "date": "2026-12-19",
+    "evidence": "On dfbf733e with local_owner used by the catalog and the meter, the default orders in vapor-core/src/mission_routing.rs match all three guide rows. The catalog, numeric release, group limit, manual hold, and preview tests passed. Reversing the returned routes in a Cumulus probe broke both mission.families and mission.effort. With an active enrollment pinned away from its origin, neither the preview nor a lease selected its local alias.",
+    "fingerprint": "e9ca58da263e2dd8ce4f4e70d08ac26e916cb1ba4260afbf467b6eec535e2250"
   },
   "mission.fuel": {
     "assessment": "supported",
@@ -452,7 +452,7 @@
   "mission.spare": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Compared mission_capacity_binding and helper_capacity_binding in state.rs, missions/capacity.rs, and mission_hold_capacity at 129d326f with the updated probe. Spare Missions read the enrolled key and observation time and require a calibrated forecast. The packaged --case spare fixture ran with sufficient capacity and measured usage. Stale readings, distant resets, missing prices, and insufficient reserve deferred work. The workspace tests cover re-enrollment, competing leases on the same seat, and removing the spare condition before launch. A partial reading that carries over an earlier limit cannot authorize work or spend a reset credit. An older cached weekly reading could not clear a longer restriction at a session reset.",
+    "evidence": "Compared mission_capacity_binding and helper_capacity_binding in state.rs, missions/capacity.rs, and mission_hold_capacity at 1579fd37 with the merged a2befc9b state and quota readers. Spare Missions read the enrolled key and observation time and require a calibrated forecast. The packaged --case spare fixture ran with sufficient capacity and measured usage. Stale readings, distant resets, missing prices, and insufficient reserve deferred work. The workspace tests cover re-enrollment, competing leases on the same seat, and removing the spare condition before launch. A partial reading that carries over an earlier limit cannot authorize work or spend a reset credit. An older cached weekly reading could not clear a longer restriction at a session reset.",
     "fingerprint": "4d1682c3669e20de5297d77eb85c69452d92ff797afb0743ca200b3802be388e"
   },
   "mission.start": {
@@ -505,15 +505,15 @@
   },
   "pool.local": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "The client.rs a4aecd4c fixtures saved two equally eligible Claude logins in reverse order. The first lease chose a and the next chose b with a active. A loopback HTTP 204 yielded no lease. A disconnected host allowed a local lease and renewal. A legacy Unix pool at 0644 under a 0755 folder remained readable. Saving again wrote a private 0600 file without changing the folder.",
-    "fingerprint": "61c4395160a295cac4067392d8ceaf8dece53214491dda0820bc4a1110021e6a"
+    "date": "2026-12-19",
+    "evidence": "On dfbf733e with the host selection amendment, the CLI transport test distinguished disconnection from HTTP 204. The temporary pool selected A then B after registering B then A. The standalone pause and release test passed. The provider tests rejected the alias on local and remote placements when the active row's origin and pin differed.",
+    "fingerprint": "d77cd0913ce1c126d0a4a3ec6e677d94f20790c1d9608ed4bf70607fec01d706"
   },
   "pool.ranking": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On 455d1da5 with rotation_probe.rs blob 043f0b0f, command.rs and swap.rs pin the initial provider. The daemon waits for a pending Codex seat comparison before ledger selection. Reviewed ranking.rs, health.rs, lease.rs, slot_switch.rs, and the 1,000 ms hook limit in state.rs. In both orders the default favored the started Claude harness at 35% and 89% and the reserve at 90% and 91%. Spread favored the reserve throughout. Missing usage preserved eligibility and a manual hold blocked it. Eight rotation tests, all 344 core tests, and the daemon selection hook passed.",
-    "fingerprint": "7e3be4a16de5e8d7523adfd7676b2384c361f4d3035736c7d0a4ca4e5d4d5e48"
+    "date": "2026-12-19",
+    "evidence": "On dfbf733e with origin selection before affinity, the ranking, sequential drain, hook, and active session tests passed. The 89% and 90% five-hour examples switch the preferred login at the documented threshold. Tests for a requested tier, fallback tier, and provider preference kept the same Antigravity owner. Reversing insertion order, changing the pin, or pausing the owner never made the alias eligible.",
+    "fingerprint": "51b4f05fc3589449e93913691f5429b89cb9b481c1417a41882d1f8fd79db1bb"
   },
   "pro.monthly": {
     "assessment": "supported",
@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Compared scripts/runtime-sizes.py, scripts/test-release-archive.py, and release-build.yml at 129d326f against budgets.json and the archive table. The CLI and daemon share one image. The combined count includes the plugin host once. ARM64 Linux musl measured 20,021,592 and 26,803,120 bytes in run 50429373443. The size tool set the combined ceiling to 25.75 MiB. Other ceilings, including Trail at 6.25 MiB, stayed fixed. Checked all four targets with files at both limits and with each file one byte over, including Trail. Only the exact limits passed. The release_limits integration tests passed.",
-    "fingerprint": "2d38a95565853e27794e0ea0cd7d05b547a993b38ac1ec68641f622623d495db"
+    "evidence": "budgets.json raises aarch64-apple-darwin executablesMiB 22.5 -> 22.75 and aarch64-unknown-linux-musl 25.5 -> 25.75 for #689 (CI run 50429227565 measured 23,606,128 and 26,803,120 installed bytes). docs/mission-delivery.md rows match jq over releaseTargets; scripts/runtime-sizes.py unchanged; cargo test -p vapor --test release_limits passes.",
+    "fingerprint": "aba8d53386604aaf804c011d4e28278710d0abf8cb128085d577fd2d47249d56"
   },
   "release.shares": {
     "assessment": "supported",
@@ -619,15 +619,15 @@
   },
   "routing.threshold": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On 0.7.71 I ran readme_claude_launch and the ranking and lease tests. For both routing strategies, the five-hour change from 89% to 90% moved the lease from A to B. With a 10-fuel reserve B received Frontier at 79% weekly use and A at 80%. With the default reserve the 80% case gave B Standard. The counter update follows the choice.",
-    "fingerprint": "1a5cc8345c322836cefcf553482b03d4b90539cb8a6455343b1b7280b4436955"
+    "date": "2026-12-19",
+    "evidence": "At 0ee74900 with the revised lease selection, readme_claude_launch passed for both routing strategies. Changing five-hour use from 89% to 90% moved the lease from A to B. With a 10-fuel reserve B received Frontier at 79% weekly use and A at 80%. The default reserve selected B at Standard at 80%. The ranking, lease, and differential tests passed.",
+    "fingerprint": "6fd1ca4c1eec96f8c3593f5b2e4c5b4c4628c031d90a59f514bf4edb8860787c"
   },
   "session.continuation": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Verified against command.rs, interrupted.rs, swap.rs, and autopilot.rs. The VAPOR_AUTO_CONTINUE opt-out reaches the wrapper, which checks the idle prompt and matching draft before Enter. The interruption and autopilot tests cover the 15-second wait, doubling to 30 minutes, the thirteenth failure in six hours, quota, typing, and changed text. The assembled guide matches the original opt-out wording byte for byte after moving it to guide-supervision.md.",
-    "fingerprint": "1ef2fdb1d40939859cbe6108bf7e73b05fc56d90dcbe7bba888fde68865dd732"
+    "date": "2026-12-19",
+    "evidence": "crates/vapor/src/swap.rs: Continuation::new takes history_ms, the launch time for a new client and the handover time for a client a newer release took over, so a failure from before a handover is not retried twice. Waits, caps, and the prompt are unchanged. Ran cargo test --workspace and cargo test -p vapor --test e2e_pty_rotation -- --include-ignored (202 passed).",
+    "fingerprint": "6c335196ded0ae51079091f6f51f1bfa513d517ad0897f86b0b9c22c1bb2bb5c"
   },
   "spaces.terminal": {
     "assessment": "supported",

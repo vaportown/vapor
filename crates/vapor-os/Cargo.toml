@@ -26,6 +26,8 @@ sqlite = ["dep:rusqlite"]
 sqlite-backup = ["sqlite", "rusqlite/backup"]
 # The connection store: SecretBytes, the store trait, and reading a value without echo.
 secrets = ["dep:base64", "dep:rand", "dep:sha2", "dep:zeroize"]
+# Handing a wrapped client's terminal to a newer copy of the wrapper across exec.
+pty-handover = ["dep:portable-pty", "dep:anyhow"]
 # Test builds only: the connection store is the in-memory one, and opening a platform
 # store panics. The daemon's dev-dependencies turn it on for every workspace test build.
 test-store = ["secrets"]
@@ -40,6 +42,8 @@ base64 = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
+portable-pty = { workspace = true, optional = true }
+anyhow = { version = "1.0.105", optional = true }
 
 # Apple supports macOS 14 and iOS 17, whose platform SQLite lacks APIs used
 # by the current binding. Android NDK and native Windows builds use the bundled

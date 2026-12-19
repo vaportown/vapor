@@ -67,7 +67,6 @@ fn unlink_owned(path: &Path, dev: u64, ino: u64) {
 // the kernel confirms there is no listener. Bound work on a crowded folder.
 #[cfg(unix)]
 fn remove_abandoned(parent: &Path, uid: u32) {
-    use socket2::{Domain, SockAddr, Socket, Type};
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
@@ -78,25 +77,33 @@ fn remove_abandoned(parent: &Path, uid: u32) {
         if crate::process::is_alive(pid) != Some(false) {
             continue;
         }
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_socket() || meta.uid() != uid {
-            continue;
-        }
-        let Ok(addr) = SockAddr::unix(&path) else {
-            continue;
-        };
-        let Ok(probe) = Socket::new(Domain::UNIX, Type::STREAM, None) else {
+        if reclaim(&entry.path(), uid).is_none() {
             break;
-        };
-        if probe.set_nonblocking(true).is_ok()
-            && matches!(probe.connect(&addr), Err(e) if e.kind() == io::ErrorKind::ConnectionRefused)
-        {
-            unlink_owned(&path, meta.dev(), meta.ino());
         }
     }
+}
+
+/// Removes the socket at `path` when it belongs to `uid` and nothing listens on it.
+/// `None` when no probe socket could be made.
+#[cfg(unix)]
+fn reclaim(path: &Path, uid: u32) -> Option<()> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Some(());
+    };
+    if !meta.file_type().is_socket() || meta.uid() != uid {
+        return Some(());
+    }
+    let Ok(addr) = SockAddr::unix(path) else {
+        return Some(());
+    };
+    let probe = Socket::new(Domain::UNIX, Type::STREAM, None).ok()?;
+    if probe.set_nonblocking(true).is_ok()
+        && matches!(probe.connect(&addr), Err(e) if e.kind() == io::ErrorKind::ConnectionRefused)
+    {
+        unlink_owned(path, meta.dev(), meta.ino());
+    }
+    Some(())
 }
 
 /// One local endpoint. A dropped listener never removes a replacement.
@@ -130,6 +137,9 @@ impl Listener {
                 == Some(std::process::id())
             {
                 remove_abandoned(parent, dir.uid());
+                // An earlier program in this process, replaced by `exec`, left its
+                // socket behind with no listener.
+                let _ = reclaim(path, dir.uid());
             }
             let socket = tokio::net::UnixListener::bind(path)?;
             let meta = std::fs::symlink_metadata(path)?;

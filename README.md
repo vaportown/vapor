@@ -149,6 +149,8 @@ The daemon checks for updates every 12 to 24 hours after the initial check when 
 <!-- claim[update.restart] -->
 When a release is pending, the daemon waits for a minute of idle checks before restarting. If a check finds a live session, a running trigger, or a landing that Vapor is advancing or cancelling, the wait starts over. Use `vapor daemon status` to see which version is running.
 
+A session you started with `vapor claude`, `vapor codex`, or `vapor agy` moves to a newer installed release by itself. After it sits at an empty prompt for 30 seconds with no draft, menu, or pending message, the wrapper asks the new release whether it can take over, then replaces itself with that release in the same process. The client keeps running and redraws once. Dispatched sessions, Mission passes, and restored panes keep the release they started with. Moving needs a script installation with version folders on macOS or Linux, and a wrapper whose release can hand over a session.
+
 In `~/.config/vapor/config.toml`, choose one mode under `[update]`. Add that section once if the file lacks it.
 
 <!-- watch[update.interval] -->

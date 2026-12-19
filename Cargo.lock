@@ -4528,10 +4528,12 @@ dependencies = [
 name = "vapor-os"
 version = "0.7.76"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "cc",
  "landlock",
  "libc",
+ "portable-pty",
  "rand 0.9.5",
  "rusqlite",
  "rustix 1.1.6",

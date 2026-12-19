@@ -211,6 +211,76 @@ mod imp {
             .map_err(io::Error::from)
     }
 
+    /// The line discipline saved when raw mode began, as bytes a later copy of this
+    /// program in the same process can restore on exit.
+    pub fn saved_attrs() -> Option<Vec<u8>> {
+        let saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, attrs) = saved.as_ref()?;
+        // SAFETY: `termios` is plain data; the slice covers exactly one value and lives
+        // only while the lock is held.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (attrs as *const libc::termios).cast::<u8>(),
+                std::mem::size_of::<libc::termios>(),
+            )
+        };
+        Some(bytes.to_vec())
+    }
+
+    /// Restores `bytes` from [`saved_attrs`] on exit instead of the raw settings this
+    /// copy found. `false` when raw mode is off or the bytes are not one `termios`.
+    pub fn adopt_saved(bytes: &[u8]) -> bool {
+        if bytes.len() != std::mem::size_of::<libc::termios>() {
+            return false;
+        }
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, attrs)) = saved.as_mut() else {
+            return false;
+        };
+        // SAFETY: the source holds exactly one `termios` written by `saved_attrs` in an
+        // earlier copy of this program, and `termios` accepts any bit pattern.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                (attrs as *mut libc::termios).cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        true
+    }
+
+    /// Gives the terminal on stdin and stdout ordinary line editing and echo, and turns
+    /// off every mode a client may have set, when what to restore is unknown.
+    pub fn reset_unknown() {
+        if let Ok(mut attrs) = get_attrs(STDIN_FD) {
+            attrs.c_lflag |= libc::ICANON | libc::ECHO | libc::ECHOE | libc::ISIG | libc::IEXTEN;
+            attrs.c_iflag |= libc::ICRNL;
+            attrs.c_oflag |= libc::OPOST | libc::ONLCR;
+            let _ = set_attrs(STDIN_FD, &attrs);
+        }
+        if is_tty(STDOUT_FD) {
+            let mut modes = TermModes::default();
+            modes.feed(b"\x1b[?1049h\x1b[?1015h\x1b[?2031h");
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(&modes.reset_bytes());
+            let _ = out.flush();
+        }
+    }
+
+    /// The modes the terminal holds from this session's output, as bytes that set them.
+    pub fn host_modes() -> Option<Vec<u8>> {
+        let modes = MODES.lock().unwrap_or_else(|e| e.into_inner());
+        modes.as_ref().map(TermModes::restore_bytes)
+    }
+
+    /// Records modes an earlier copy of this program already set on the terminal, so
+    /// they are reset on exit. Writes nothing.
+    pub fn adopt_host_modes(bytes: &[u8]) {
+        if let Some(modes) = MODES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            modes.feed(bytes);
+        }
+    }
+
     pub const STDIN_FD: RawFd = libc::STDIN_FILENO;
     pub const STDOUT_FD: RawFd = libc::STDOUT_FILENO;
 }
@@ -224,6 +294,18 @@ mod imp {
 
     pub const STDIN_FD: i32 = 0;
     pub const STDOUT_FD: i32 = 1;
+
+    pub fn saved_attrs() -> Option<Vec<u8>> {
+        None
+    }
+    pub fn reset_unknown() {}
+    pub fn adopt_saved(_: &[u8]) -> bool {
+        false
+    }
+    pub fn host_modes() -> Option<Vec<u8>> {
+        None
+    }
+    pub fn adopt_host_modes(_: &[u8]) {}
 
     pub fn is_tty(fd: i32) -> bool {
         console::is_tty(fd)
@@ -302,6 +384,59 @@ pub fn stdio_is_interactive() -> bool {
 #[must_use]
 pub fn current_size() -> Option<TermSize> {
     imp::size(imp::STDOUT_FD).or_else(|| imp::size(imp::STDIN_FD))
+}
+
+/// The host terminal's state a later copy of this program takes over across `exec`.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HostCarry {
+    /// The line discipline to restore on exit, as one platform `termios`.
+    pub attrs: Option<Vec<u8>>,
+    /// Bytes that set the modes this session's output turned on.
+    pub modes: Option<Vec<u8>>,
+}
+
+/// What [`adopt_host`] needs in the next copy of this program.
+pub(crate) fn host_carry() -> HostCarry {
+    HostCarry {
+        attrs: imp::saved_attrs(),
+        modes: imp::host_modes(),
+    }
+}
+
+/// Takes over the host terminal state `carry` an earlier copy of this program held. Call
+/// after raw mode and output tracking began.
+pub(crate) fn adopt_host(carry: &HostCarry) {
+    if let Some(attrs) = &carry.attrs {
+        imp::adopt_saved(attrs);
+    }
+    if let Some(modes) = &carry.modes {
+        imp::adopt_host_modes(modes);
+    }
+}
+
+/// The person's terminal as a handed-over session found it, held from the new
+/// program's first step: raw, in the client's modes, and restored to what the first copy
+/// found when dropped, even if the session fails before its runner starts.
+pub(crate) struct HandedTerminal {
+    _raw: Option<RawModeGuard>,
+    _output: Option<imp::Output>,
+}
+
+/// Gives the person a usable terminal after a handed session whose terminal state could
+/// not be read: line editing and echo on, and every client mode off.
+pub(crate) fn reset_lost_handover() {
+    imp::reset_unknown();
+}
+
+/// Takes over the terminal a session was handed with. See [`HandedTerminal`].
+pub(crate) fn hold_handed(carry: &HostCarry) -> HandedTerminal {
+    let output = imp::output().ok();
+    let raw = RawModeGuard::enter().ok().flatten();
+    adopt_host(carry);
+    HandedTerminal {
+        _raw: raw,
+        _output: output,
+    }
 }
 
 /// Puts the terminal on stdin into raw mode and restores it when dropped.

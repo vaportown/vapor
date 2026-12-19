@@ -237,6 +237,33 @@ impl State {
     }
 }
 
+/// The roles a wrapper hands to the next copy of itself across `exec`: the wrapper and
+/// session tokens with the session each was issued for, and the enrollment report ids.
+/// `Debug` prints no token.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReportCarry {
+    wrapper: Option<(String, String)>,
+    session_token: Option<(String, String)>,
+    enrollment: Option<(String, String, u64, u64)>,
+}
+
+impl Drop for ReportCarry {
+    fn drop(&mut self) {
+        for (token, _) in [self.wrapper.take(), self.session_token.take()]
+            .into_iter()
+            .flatten()
+        {
+            drop(vapor_os::secrets::Zeroizing::new(token));
+        }
+    }
+}
+
+impl std::fmt::Debug for ReportCarry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReportCarry")
+    }
+}
+
 /// Where a report goes when the route is not served: through v1, unless the daemon was
 /// already known not to list its type and only asked again in case it was upgraded. Such a
 /// report is dropped, as before the asking.
@@ -415,6 +442,55 @@ impl Reports {
         if self.wrapper_generation() == observed {
             let _ = tokio::time::timeout(delay, changed).await;
         }
+    }
+
+    /// The roles this wrapper holds, for the copy of this program it hands its session
+    /// to across `exec`. The copy is the same process, so the tokens stay in its memory.
+    pub(super) fn carry(&self) -> ReportCarry {
+        let state = self.state.blocking_lock();
+        ReportCarry {
+            wrapper: state.wrapper.clone(),
+            session_token: self
+                .session_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            enrollment: state.enrollment.as_ref().map(|attempt| {
+                (
+                    attempt.session.clone(),
+                    attempt.report_id.clone(),
+                    attempt.offered,
+                    attempt.candidate,
+                )
+            }),
+        }
+    }
+
+    /// Takes over the roles an earlier copy of this program in this process held. Call
+    /// before the first report.
+    pub(super) fn adopt(&self, mut carry: ReportCarry, ep: Option<&DaemonEndpoint>) {
+        // Nothing else holds the state before this copy's first report.
+        let Ok(mut state) = self.state.try_lock() else {
+            return;
+        };
+        state.wrapper = carry.wrapper.take();
+        state.enrollment = carry
+            .enrollment
+            .take()
+            .zip(ep.filter(|ep| self.can_enroll(ep)))
+            .map(
+                |((session, report_id, offered, candidate), ep)| Enrollment {
+                    endpoint: ep.clone(),
+                    session,
+                    report_id,
+                    offered,
+                    candidate,
+                    last_attempt: None,
+                },
+            );
+        *self.session_token.lock().unwrap_or_else(|e| e.into_inner()) = carry.session_token.take();
+        drop(state);
+        self.advance_wrapper_generation();
     }
 
     pub(super) async fn session_approval_token(&self, session: &str) -> Option<String> {

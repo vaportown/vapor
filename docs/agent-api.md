@@ -18,7 +18,7 @@ The default provider is `.local`. A missing runtime throws. The client keeps no 
 ## Readiness and recovery
 
 <!-- claim[agents.sdk] -->
-Build a picker with [`AgentSetup`](../swift/VaporAgents/Setup.swift) from the [source checkout](agents-swift.md#set-up-by-hand). Call `client.installation(provider)` when the picker opens. It looks for software on disk without contacting a service or querying an embedded backend. An installed helper can be asleep. Offer **Start** to check it.
+The [package revision in the Swift guide](agents-swift.md#set-up-by-hand) includes [`AgentSetup`](../swift/VaporAgents/Setup.swift). Call `client.installation(provider)` when the picker opens. It looks for software on disk without contacting a service or querying an embedded backend. An installed helper can be asleep. Offer **Start** to check it.
 
 <!-- watch[agents.sdk] -->
 | When the person chooses | Call | Result |
@@ -197,7 +197,7 @@ If you receive `LocalCodingError.recoveryNeeded`, the final state is uncertain. 
 ### Answer a question after Apply or Undo
 
 <!-- watch[agents.sdk] -->
-Use a [reviewed revision](agents-swift.md#set-up-by-hand) that includes `LocalCodingAction`. After a successful Apply or Undo, show `workspace.lastAction` with its `path` and `isUndo` state. Offer a follow-up about that file. Pass the displayed action only when the person chooses that follow-up.
+After saving or restoring a file, read the `LocalCodingAction` in `workspace.lastAction`. Show its `path` and `isUndo` state. Offer a follow-up about that file. Pass the displayed action only when the person chooses that follow-up.
 
 ```swift
 import VaporAgents
@@ -220,7 +220,7 @@ The next turn consumes the action, even if the person cancels. An explicit file 
 ### Propose a new file
 
 <!-- watch[agents.sdk] -->
-Use a [reviewed revision](agents-swift.md#set-up-by-hand) with `proposeNewFile`. Keep **New file** separate from suggesting edits. Ask the person to choose a relative path in an existing folder and describe the contents. The model receives only the instruction and file type. It cannot choose the destination or inspect the project during this request.
+Keep **New file** separate from suggesting edits. Before calling `proposeNewFile`, ask the person to choose a relative path in an existing folder and describe the contents. The model receives only the instruction and file type. It cannot choose the destination or inspect the project during this request.
 
 ```swift
 import VaporAgents
