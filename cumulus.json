@@ -13,6 +13,25 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "opencode.supervised": {
+      "maxAgeDays": 90,
+      "statement": "The person launches OpenCode with an OpenRouter model, a separate profile, and one-time tool review outside Vapor pool routing.",
+      "sources": [
+        {"path": "crates/vapor/src/command.rs", "line": "Command::OpenCode(action) => opencode::run(action),"},
+        {"path": "crates/vapor/src/command.rs", "line": "TuiExit::OpenCode => opencode::run(opencode::Action::Start(None)),"},
+        {"path": "crates/vapor-tui/src/onboarding.rs", "range": {"start": "fn can_start_opencode(&self) -> bool {", "end": "pub fn key(&mut self, key: KeyCode) -> Option<Action> {"}},
+        {"path": "crates/vapor-tui/src/onboarding.rs", "line": "(_, Char('o')) if self.can_start_opencode() => return self.finish(Step::OpenCode),"},
+        {"path": "crates/vapor/src/command/opencode.rs"},
+        {"path": "crates/vapor/src/command/opencode/install.rs"},
+        {"path": "crates/vapor/src/command/opencode/policy.json"},
+        {"path": "scripts/opencode-protocol.py"},
+        {"path": "scripts/opencode-onboarding.py"}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide-supervision.md", "quote": "From a separate terminal, the person can run `vapor opencode`", "context": "line"}
+      ],
+      "review": "Run the OpenCode example with the pinned binary. Check the provider, model, and one-time permission metadata with conflicting project rules. Replay scripts/opencode-onboarding.py with loopback only. Check setup, cancellation, the model list, usage, launch, and logout in a disposable home."
+    },
     "agents.sdk": {
       "maxAgeDays": 90,
       "statement": "VaporAgents separates installation checks from sample replies, keeps each request on the selected provider, requires a matching approval for hosted requests, and confines local code proposals to files in a selected folder.",
@@ -1817,7 +1836,7 @@
         {"path": "docs/triggers.md", "quote": "Set the review mode in", "context": "line"},
         {"path": "README.md", "quote": "**Transient API failures.**", "context": "line"},
         {"path": "crates/vapor/src/guide.md", "quote": "**After a transient API error.**", "context": "line"},
-        {"path": "crates/vapor/src/guide.md", "quote": "`VAPOR_AUTO_CONTINUE=0`", "context": "line"},
+        {"path": "crates/vapor/src/guide-supervision.md", "quote": "`VAPOR_AUTO_CONTINUE=0`", "context": "line"},
         {"path": "crates/vapor/src/guide.md", "quote": "Vapor pauses its permission answers", "context": "line"},
         {"path": "README.md", "quote": "Use [launch options]", "context": "line"},
         {"path": "README.md", "quote": "At an idle, empty prompt", "context": "line"}

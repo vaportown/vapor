@@ -60,6 +60,71 @@ pub fn release_target() -> Option<&'static str> {
     }
 }
 
+/// CPU features used when choosing between baseline and optimized binaries.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Cpu {
+    Arm64,
+    X64 {
+        sse42: bool,
+        popcnt: bool,
+        avx: bool,
+        avx2: bool,
+    },
+    Other,
+}
+
+impl Cpu {
+    pub fn current() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self::X64 {
+                sse42: std::is_x86_feature_detected!("sse4.2"),
+                popcnt: std::is_x86_feature_detected!("popcnt"),
+                avx: std::is_x86_feature_detected!("avx"),
+                avx2: std::is_x86_feature_detected!("avx2"),
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        if cfg!(target_arch = "aarch64") {
+            Self::Arm64
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Loader required by a dynamically linked Linux program.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum LinuxLibc {
+    Gnu,
+    Musl,
+}
+
+/// A static Vapor binary can run on either kind of host. Check the dynamic
+/// loader itself before installing another program that depends on it.
+pub fn linux_libc() -> Option<LinuxLibc> {
+    if crate::paths::Platform::current() != crate::paths::Platform::Linux {
+        return None;
+    }
+    linux_loader(std::env::consts::ARCH, |path| Path::new(path).is_file())
+}
+
+fn linux_loader(arch: &str, exists: impl Fn(&str) -> bool) -> Option<LinuxLibc> {
+    let (gnu, musl) = match arch {
+        "x86_64" => ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-musl-x86_64.so.1"),
+        "aarch64" => ("/lib/ld-linux-aarch64.so.1", "/lib/ld-musl-aarch64.so.1"),
+        _ => return None,
+    };
+    // Alpine may provide a glibc compatibility loader as well as musl.
+    if exists("/etc/alpine-release") && exists(musl) {
+        Some(LinuxLibc::Musl)
+    } else if exists(gnu) {
+        Some(LinuxLibc::Gnu)
+    } else {
+        exists(musl).then_some(LinuxLibc::Musl)
+    }
+}
+
 /// Creates a symbolic link at `link` that points to `target`.
 pub fn symlink(target: &Path, link: &Path) -> io::Result<()> {
     #[cfg(unix)]
@@ -146,6 +211,31 @@ pub fn exec(command: &mut Command) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_matches_the_current_architecture() {
+        match Cpu::current() {
+            Cpu::Arm64 => assert_eq!(std::env::consts::ARCH, "aarch64"),
+            Cpu::X64 { .. } => assert_eq!(std::env::consts::ARCH, "x86_64"),
+            Cpu::Other => assert!(!matches!(std::env::consts::ARCH, "aarch64" | "x86_64")),
+        }
+    }
+
+    #[test]
+    fn select_the_runtime_loader_independently_of_vapors_build() {
+        for arch in ["aarch64", "x86_64"] {
+            assert_eq!(
+                linux_loader(arch, |p| p.contains("musl")),
+                Some(LinuxLibc::Musl)
+            );
+            assert_eq!(
+                linux_loader(arch, |p| p.contains("ld-linux")),
+                Some(LinuxLibc::Gnu)
+            );
+            assert_eq!(linux_loader(arch, |_| true), Some(LinuxLibc::Musl));
+            assert_eq!(linux_loader(arch, |_| false), None);
+        }
+    }
 
     #[test]
     fn this_build_names_a_release_target_on_the_released_platforms() {

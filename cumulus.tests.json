@@ -1,6 +1,29 @@
 {
   "version": 1,
   "cases": {
+    "opencode.manual": {
+      "path": "crates/vapor/src/command/opencode/policy.json",
+      "before": "\"action\": \"experimental.tool.auto\", \"resource\": \"*\", \"effect\": \"deny\"",
+      "after": "\"action\": \"experimental.tool.auto\", \"resource\": \"*\", \"effect\": \"allow\"",
+      "expect": [
+        "opencode.supervised"
+      ]
+    },
+    "opencode.control": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "    OpenCode(opencode::Action),",
+      "after": "    OpenCode(opencode::Action), // controller",
+      "expect": []
+    },
+    "opencode.guide": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide-supervision.md",
+      "before": "without rotation or automatic follow-ups",
+      "after": "with rotation and automatic follow-ups",
+      "expect": [
+        "opencode.supervised"
+      ]
+    },
     "agents.approval": {
       "path": "swift/VaporAgents/Client.swift",
       "before": "guard !preview.requiresConsent || consentID == preview.id else { throw AgentError.consentRequired }",
@@ -8068,7 +8091,7 @@
     },
     "docs.continue-opt-out": {
       "kind": "document",
-      "path": "crates/vapor/src/guide.md",
+      "path": "crates/vapor/src/guide-supervision.md",
       "before": "`VAPOR_AUTO_CONTINUE=0` stops",
       "after": "`VAPOR_AUTO_CONTINUE=0` starts",
       "expect": ["session.continuation"]
