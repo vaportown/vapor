@@ -206,8 +206,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "crates/vapor/src/swap/prompt.rs on fix/agy-handoff-banner: Antigravity joins Codex and Claude Code in waiting for the full pasted handoff before Enter, and an Antigravity frame with no recognizable editor between draft frames keeps the wait open. Handoff delivery outcomes, health counters, denominators, and the submitted/unconfirmed/started states in docs/health.md are unchanged. Ran cargo test -p vapor --test e2e_pty_rotation -- --include-ignored (200 passed, including the new real_pty_antigravity_banner_redraw_waits_for_the_pasted_handoff, which reproduced \"the editor changed after the handoff was typed\" without the change) and cargo test --workspace.",
-    "fingerprint": "c38da846916d5e1746678ad750d660fdd6bc999e5b10a018db24b2e680df2836"
+    "evidence": "Read all sixteen health.recovery passages and replayed the Antigravity, retry, handoff, unanswered panel and local comparison fixtures. On Ubuntu the two bounded transcript tails rejected all 84 equal-length rewrites on tmpfs and disk. The 44 provider checks, 21 focused Health and handoff checks, 203 terminal cases including opt-in tests, and the store comparison passed. The synthetic report kept one outcome per attempt, counted 27 reviews with 21 retries, reported 21 problems in 21 comparable attempts on the new build and 21 prior recoveries after retry with a 125 ms p95. Neither transcript text nor private logs enter the handoff. The original request window, retry and reporting rules still match the guide.",
+    "fingerprint": "67a53bd71162e7300e691f13c80f4864c442ca4e638cb4722d111f4ca0d3fbf9"
   },
   "health.screen-labels": {
     "assessment": "supported",
