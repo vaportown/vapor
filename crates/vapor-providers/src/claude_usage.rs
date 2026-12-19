@@ -81,6 +81,10 @@ pub struct ClaudeUsageReport {
     pub snapshot: UsageSnapshot,
     pub fable_weekly: Option<QuotaWindow>,
     pub five_hour_limit_reset_offered: bool,
+    /// Native weekly report. A cached snapshot or an absent five-hour meter
+    /// alone cannot identify the scope of a session restriction.
+    #[serde(skip)]
+    pub weekly_only_reset: Option<u64>,
 }
 
 use vapor_core::ranking::window_limited;
@@ -241,6 +245,7 @@ pub fn parse_claude_usage_json(
     // `vapord` verifies reset eligibility via `vapor-browser` only when
     // `is_weekly_reset_candidate` is true.
     Ok(ClaudeUsageReport {
+        weekly_only_reset: weekly_only_reset(&root, &windows, observed_at_secs),
         fable_weekly: windows
             .groups
             .iter()
@@ -855,6 +860,73 @@ fn parse_usage_text(text: &str, observed_at_secs: u64) -> ParsedUsageWindows {
     }
 }
 
+// spec[impl session.rotation.at-limit]
+// A weekly-only subscription report must be complete on its own. The general
+// parser also accepts partial, multi-event, and wrapped readings for display.
+// Never promote those to evidence that a session meter does not apply.
+fn weekly_only_reset(root: &Value, windows: &ParsedUsageWindows, observed: u64) -> Option<u64> {
+    if windows.five_hour.is_some()
+        || root["type"] != "result"
+        || root["subtype"] != "success"
+        || root["is_error"] != false
+        || root["num_turns"].as_u64()? != 0
+        || root["duration_api_ms"].as_u64()? != 0
+        || root["total_cost_usd"].as_f64()? != 0.0
+    {
+        return None;
+    }
+    let [group] = windows.groups.as_slice() else {
+        return None;
+    };
+    let shared = windows.weekly.as_ref()?;
+    let fable = group.weekly.as_ref()?;
+    let reset = fable.resets_at_secs?;
+    if group.name != "fable"
+        || shared.used >= BasisPoints::FULL
+        || shared.resets_at_secs != Some(reset)
+        || reset <= observed
+    {
+        return None;
+    }
+
+    let text = strip_ansi(root["result"].as_str()?);
+    let mut lines = text.lines().map(str::trim).filter(|s| !s.is_empty());
+    if lines.next()? != "You are currently using your subscription to power your Claude Code usage"
+    {
+        return None;
+    }
+    for (section, window) in [
+        (UsageSection::WeeklyAll, shared),
+        (UsageSection::WeeklyModel("fable"), fable),
+    ] {
+        let (header, body) = classify_section_header(lines.next()?);
+        let (percent, rest) = body.split_once("% used · ")?;
+        let label = if section == UsageSection::WeeklyAll
+            && let Some(day) = rest.strip_prefix("day ")
+        {
+            let (day, label) = day.split_once(" of 7 · ")?;
+            (1..=7)
+                .contains(&day.parse::<u8>().ok()?)
+                .then_some(label)?
+        } else {
+            rest
+        };
+        if header != Some(section)
+            || !percent.bytes().all(|c| c.is_ascii_digit())
+            || parse_percent_to_bps(percent)? != window.used
+            || parse_utc_reset_label(label.strip_prefix("resets ")?, observed, WEEKLY_WINDOW_SECS)?
+                != reset
+        {
+            return None;
+        }
+    }
+    (!lines.any(|s| {
+        let lower = s.to_ascii_lowercase();
+        lower.starts_with("current ") || lower.starts_with("session ") || lower.contains("% used")
+    }))
+    .then_some(reset)
+}
+
 fn classify_section_header(line: &str) -> (Option<UsageSection>, &str) {
     let lower = line.to_ascii_lowercase();
 
@@ -1281,6 +1353,87 @@ mod tests {
         let days = days_from_civil(year, month, day);
         assert!(days >= 0);
         (days as u64) * 86_400 + hour * 3_600 + minute * 60 + sec
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_weekly_only_report_requires_complete_dated_native_meters() {
+        let now = utc_ts(2026, 11, 24, 12, 0, 0);
+        let intro = "You are currently using your subscription to power your Claude Code usage";
+        let shared = "Current week (all models): 54% used · resets Wed at 3pm (UTC)";
+        let fable = "Current week (Fable): 100% used · resets Wed at 3pm (UTC)";
+        let text = format!("{intro}\n\n{shared}\n\n{fable}");
+        let response = |body: &str| {
+            json!({
+                "type":"result","subtype":"success","is_error":false,
+                "num_turns":0,"total_cost_usd":0,"duration_api_ms":0,"result":body
+            })
+        };
+        let parse = |v: &Value| parse_claude_usage_json(&v.to_string(), now).unwrap();
+        let good = response(&text);
+        let report = parse(&good);
+        assert_eq!(
+            report.weekly_only_reset,
+            Some(utc_ts(2026, 11, 25, 15, 0, 0))
+        );
+        assert_eq!(report.snapshot.five_hour, None);
+        let day = text.replacen(" · resets ", " · day 5 of 7 · resets ", 1);
+        assert_eq!(
+            parse(&response(&day)).weekly_only_reset,
+            report.weekly_only_reset
+        );
+        let open = parse(&response(&day.replace("100% used", "92% used")));
+        assert_eq!(open.weekly_only_reset, report.weekly_only_reset);
+        let saved = serde_json::to_value(&report).unwrap();
+        assert!(saved.get("weekly_only_reset").is_none());
+        assert!(
+            serde_json::from_value::<ClaudeUsageReport>(saved)
+                .unwrap()
+                .weekly_only_reset
+                .is_none()
+        );
+        for body in [
+            text.replace(intro, ""),
+            day.replace("day 5", "day 9"),
+            text.replace("54%", "unknown 54%"),
+            format!("{text}\nCurrent session: unavailable"),
+            format!("<local-command-stdout>{text}</local-command-stdout>"),
+            text.replace(shared, &format!("Current session: unavailable\n{shared}")),
+            text.replace(shared, &format!("Session quota: unavailable\n{shared}")),
+            text.replace(shared, &format!("{shared}\n{shared}")),
+            text.replace("54% used", "100% used"),
+            text.replace("Fable", "Sonnet"),
+            text.replace(" · resets Wed at 3pm (UTC)", ""),
+            text.replacen("3pm", "4pm", 1),
+            format!("{text}\nCurrent session: 100% used"),
+            format!("{text}\nCurrent week (sonnet): 100% used"),
+        ] {
+            assert_eq!(parse(&response(&body)).weekly_only_reset, None, "{body}");
+        }
+        for field in [
+            "num_turns",
+            "duration_api_ms",
+            "total_cost_usd",
+            "type",
+            "subtype",
+            "is_error",
+        ] {
+            let mut incomplete = good.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert_eq!(parse(&incomplete).weekly_only_reset, None, "{field}");
+        }
+        let mut failed = good.clone();
+        failed["is_error"] = json!(true);
+        assert!(
+            parse_claude_usage_json(&failed.to_string(), now)
+                .ok()
+                .and_then(|r| r.weekly_only_reset)
+                .is_none()
+        );
+        assert_eq!(
+            parse(&json!([good, response("Current session: 100% used")])).weekly_only_reset,
+            None
+        );
     }
 
     #[test]
@@ -1913,6 +2066,12 @@ printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_m
             obs in any::<u64>(),
         ) {
             if let Ok(report) = parse_claude_usage_json(&raw, obs) {
+                if let Some(reset) = report.weekly_only_reset {
+                    prop_assert!(reset > obs);
+                    prop_assert!(report.snapshot.five_hour.is_none());
+                    prop_assert_eq!(report.snapshot.weekly.as_ref().and_then(|w| w.resets_at_secs), Some(reset));
+                    prop_assert_eq!(report.fable_weekly.as_ref().and_then(|w| w.resets_at_secs), Some(reset));
+                }
                 if let Some(w) = report.snapshot.five_hour {
                     prop_assert!(w.used.0 <= 10_000);
                 }

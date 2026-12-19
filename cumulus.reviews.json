@@ -217,9 +217,9 @@
   },
   "history.automatic": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On 0.7.75 with main 41d6dc6b and the pinned Trail 0.6.14 reader, the isolated automatic and digest replays passed. Prior conversations stayed excluded. A sign-in wait survived repeated settings. Completed turns produced chapters without per-turn grants. Duplicate, interrupted, and oversized turns did not trigger extra calls. Withdrawing consent kept the late cost and suppressed publication. The private restart replay also verified ownership and original reply withdrawal.",
-    "fingerprint": "561f58e72adaafaf964fce3c75eed3f6dba9f9367df9948ad03df9174618db4d"
+    "date": "2026-12-19",
+    "evidence": "Reviewed the host changes on 85c45cae in automatic_summaries.rs, mission_digest.rs, and the packaged Mission tests. scripts/test-mission-lifecycle.py --case automatic with a fresh weekly-only meter and no fuel history excluded earlier turns, waited for sign-in, and made three calls for three turns and their chapter titles. Withdrawal kept the late result private and retained its usage. The 33- and 2048-prompt cases bounded the grouped input and summarized the following turn. The digest fixture and tests for missing prices, reset times, conflicts, and usage limits passed.",
+    "fingerprint": "088b130c7e3fcd4b034416c2c29d74a8f2ab7cb01dc6a73ae88057568c991c77"
   },
   "history.import": {
     "assessment": "supported",
@@ -451,9 +451,9 @@
   },
   "mission.spare": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor fae2294, missions.rs, capacity.rs, and scripts/test-mission-lifecycle.py --case spare with Trail 0.6.7. A calibrated fixture launched and settled once. Stale usage, a distant reset, insufficient reserve, and an unpriced model all deferred the pass. The CLI stored a reserve of 100 for 3600 seconds and removed the condition on request. Daemon tests require the current enrollment.",
-    "fingerprint": "563a904cdc63c846284efec31e0e920622263f4c5078d605d80204743bbea268"
+    "date": "2026-12-19",
+    "evidence": "Compared mission_capacity_binding in state.rs, missions/capacity.rs, and mission_hold_capacity on 85c45cae with the new automatic summary path. A spare Mission needs calibrated headroom. The packaged --case spare fixture deferred stale, distant-reset, unpriced, and insufficient readings and ran with capacity. The current enrollment, active lease, competing payer, and removal of a spare gate before launch tests passed in the workspace.",
+    "fingerprint": "5d762025ab8904f7b4bdabe61a1385eb184557cde929fc5a3c220495460cfc47"
   },
   "mission.start": {
     "assessment": "supported",

@@ -3298,7 +3298,7 @@
         {"path": "crates/vapor/src/mission.rs", "range": {"start": "(Some(interactive_reserve_microfuel), Some(within_secs))", "end": "\"Specify both --spare-reserve and --within-reset (1 to 604800 seconds).\".into(),"}},
         {"path": "crates/vapor/src/mission.rs", "line": "(\"spare\", [setting]) if setting == \"off\" => MissionAction::DisableSpareCapacity,"},
         {"path": "crates/vapord/src/missions/capacity.rs", "range": {"start": "fn fits(report: &Value, policy: &SpareCapacity, observed: u64, now: u64) -> bool {", "end": ".mission_hold_capacity(&state.host_id().0, &run.run.id, &key, observed)"}},
-        {"path": "crates/vapord/src/state.rs", "range": {"start": "pub(crate) async fn mission_capacity_binding(", "end": "Some((bound.key.clone(), bound.at))"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "pub(crate) async fn mission_capacity_binding(", "end": "Some((bound.key.clone(), bound.at, bound.weekly_only))"}},
         {"path": "crates/vapor-store/src/missions/fuel_pool.rs", "range": {"start": "pub fn mission_hold_capacity(", "end": "ON CONFLICT(host,account) DO UPDATE SET run_id=excluded.run_id,finished_at=NULL\",&[host.into(),account.into(),run.into()])?;"}},
         {"path": "crates/vapor-store/src/missions.rs", "line": "MissionAction::DisableSpareCapacity => mission.brief.spare_capacity.is_some(),"},
         {"path": "crates/vapor-store/src/missions.rs", "line": "MissionAction::DisableSpareCapacity => mission.brief.spare_capacity = None,"},

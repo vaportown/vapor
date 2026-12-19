@@ -169,6 +169,68 @@ impl Catalog {
     }
 }
 
+// spec[verify summary.turn.automatic]
+#[tokio::test]
+async fn summary_picker_distinguishes_a_session_limit_from_an_operator_hold() {
+    use vapor_core::ranking::{LIMIT_SEEN, METER_LIMIT, hold_readiness};
+    use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
+    let reset = DaemonState::now_secs() + 3600;
+    for (readiness, expected) in [
+        (
+            AccountReadiness::Limited {
+                resets_at_secs: Some(reset),
+                reason: LIMIT_SEEN.into(),
+            },
+            "limited",
+        ),
+        (
+            AccountReadiness::Limited {
+                resets_at_secs: Some(reset),
+                reason: METER_LIMIT.into(),
+            },
+            "limited",
+        ),
+        (hold_readiness("pause".into(), None), "unavailable"),
+        (hold_readiness("pause".into(), Some(reset)), "unavailable"),
+        (AccountReadiness::SignedOut, "sign_in"),
+    ] {
+        let state = DaemonState::new(Default::default(), None, None);
+        let usage =
+            matches!(&readiness, AccountReadiness::Limited { reason, .. } if reason == METER_LIMIT)
+                .then_some(vapor_proto::UsageSnapshot {
+                    observed_at_secs: reset - 3600,
+                    five_hour: None,
+                    weekly: Some(vapor_proto::QuotaWindow {
+                        used: vapor_proto::BasisPoints::FULL,
+                        resets_at_secs: Some(reset),
+                        window_secs: 604_800,
+                    }),
+                    groups: vec![],
+                    earned_reset_available: false,
+                });
+        state
+            .upsert_account(AccountRecord {
+                id: AccountId("claude:local".into()),
+                provider: ProviderKind::Claude,
+                readiness,
+                label: "Local".into(),
+                config_dir: None,
+                pinned_host: None,
+                host_id: None,
+                usage,
+                active_sessions: 0,
+                active_frontier_sessions: 0,
+                supports_images: true,
+                facets: Default::default(),
+            })
+            .await
+            .unwrap();
+        let result = catalog(&state, SummaryCheck::Preview).await;
+        assert!(result.models.is_empty());
+        assert_eq!(result.availability, expected);
+    }
+}
+
 async fn catalog(state: &DaemonState, check: SummaryCheck) -> Catalog {
     use vapor_proto::{AccountReadiness, ProviderKind};
     let accounts: Vec<_> = state
@@ -198,8 +260,12 @@ async fn catalog(state: &DaemonState, check: SummaryCheck) -> Catalog {
             && !vapor_providers::claude_usage::model_limit(a, Some("sonnet"), now)
     }) {
         if accounts.iter().any(|a| {
-            vapor_core::ranking::account_limit(a, now)
-                || vapor_providers::claude_usage::model_limit(a, Some("sonnet"), now)
+            use vapor_core::ranking::{LIMIT_SEEN, METER_LIMIT};
+            !vapor_core::ranking::operator_hold(&a.readiness)
+                && (matches!(&a.readiness, AccountReadiness::Limited { reason, .. }
+                    if matches!(reason.as_str(), LIMIT_SEEN | METER_LIMIT))
+                    || vapor_core::ranking::account_limit(a, now)
+                    || vapor_providers::claude_usage::model_limit(a, Some("sonnet"), now))
         }) {
             result.availability = "limited";
         }

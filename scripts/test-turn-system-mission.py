@@ -100,12 +100,22 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
         "pinned_host":None,"config_dir":str(profile),"readiness":"ready","usage":None,
         "active_sessions":0,"active_frontier_sessions":0,"supports_images":True}
     alias=hashlib.sha256(b'anthropic:["fixture-org","fixture-seat"]').hexdigest()
-    seed(home,trail,alias,now,reset,"fresh")
+    # spec[verify helper.headroom] spec[verify summary.turn.automatic]
+    # Start with a new subscription, before Trail can learn fuel per percentage
+    # point. Grouped prompts and explicit grants exercise a calibrated session.
+    weekly = automatic and grouped_prompts is None
+    if weekly:
+        (home / "fixture-weekly").touch()
+    else:
+        seed(home,trail,alias,now,reset,"fresh")
     def sign_in():
         api("POST", "/v1/accounts", account)
         api("POST", "/v1/probe")
         report = trail(["forecast","--account",alias,"--model","claude-sonnet-4-6","--fuel","2"])
-        assert report["has_reference_price"] and report["fit"]=="yes",report
+        assert report["has_reference_price"] and report["fit"] == ("unknown" if weekly else "yes"), report
+        if weekly:
+            assert {b["bucket"]:b["model_scope"] for b in report["buckets"]} == {
+                "weekly":"shared", "group-fable-weekly":"inapplicable"}, report
     if automatic:
         # The enrollment may use the local alias instead of the installation ID.
         account["pinned_host"] = "local"
@@ -623,6 +633,9 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     assert len(rows) == 2 and rows[0]["summary"].startswith("Excerpt · Checked the sample."), rows
     assert calls.read_text().splitlines() == ["1", "2", "3", "1", "2"]
     (home / "missing-title").unlink()
+
+    if not grouped_prompts:
+        api("POST", "/v1/probe")
 
     # Stop the provider after dispatch and revoke. Usage is still measured,
     # but the late answer must never become the title or a generated summary.

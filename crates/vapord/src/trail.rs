@@ -195,6 +195,8 @@ pub(crate) fn executable() -> Option<std::path::PathBuf> {
 
 #[derive(Clone)]
 pub(crate) struct Binding {
+    /// True only for the complete native weekly report on this subscription.
+    pub weekly_only: bool,
     pub originating_host: Option<vapor_proto::HostId>,
     pub runway: Option<Value>,
     pub key: String,
@@ -210,6 +212,7 @@ impl Binding {
     pub fn from_meter(account: &AccountRecord, key: String, revision: u64) -> Option<Self> {
         Some(Self {
             key,
+            weekly_only: false,
             at: account.usage.as_ref()?.observed_at_secs,
             revision,
             runway: None,
@@ -328,6 +331,16 @@ pub(crate) async fn forecast(
     fuel: Option<f64>,
     model: Option<&str>,
 ) -> Option<Value> {
+    forecast_with_timeout(path, key, fuel, model, Duration::from_secs(3)).await
+}
+
+pub(crate) async fn forecast_with_timeout(
+    path: &Path,
+    key: &str,
+    fuel: Option<f64>,
+    model: Option<&str>,
+    timeout: Duration,
+) -> Option<Value> {
     let mut command = Command::new(path);
     command.args(["forecast", "--account", key]);
     if let Some(fuel) = fuel {
@@ -337,7 +350,7 @@ pub(crate) async fn forecast(
         command.args(["--model", model]);
     }
     let output = tokio::time::timeout(
-        Duration::from_secs(3),
+        timeout,
         command
             .stdin(Stdio::null())
             .stderr(Stdio::null())
