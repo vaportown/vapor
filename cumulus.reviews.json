@@ -218,14 +218,14 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Source da8e6de6 with the automatic worker, queue, and packaged regression diff 6253c0e255a8. Reviewed history_cli, policy, helper, and all 11 passages. Packaged automatic and digest runs verified two chapters, pre-consent exclusion, repeated settings, local interruption and oversize handling, and settlement after withdrawal. Eight more turns from an older conversation triggered no extra Trail processes during 32 events and one final check after the deadline. Five terminal replays covered idle, busy, sign-in, and restart cases. Seat, plan, and withdrawal changes during confirmation all stopped before reservation.",
-    "fingerprint": "1f1ba581848bbab1c775eb1a7aa1e5731653d718a1e78ac5df6a4019249fa049"
+    "evidence": "Verified the worker and prompt guards at 0f19d719. The automatic and digest fixtures kept older conversations local, produced two chapters with no observation grant, resumed after sign-in, handled duplicate settings, interruptions and oversized turns, and settled a late receipt without publishing after revocation. Workspace tests covered a single idle login, a busy wrapper, fresh meter and explicit prompt checks on restart, and a turn starting during consent. Rex retained the public name across the two chapters and withdrawal.",
+    "fingerprint": "7389a76d7dc14791e7de67e5d8daf3390caf857c8698bda5b217ffc08f803dcd"
   },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "The 0.7.77 candidate on 3faa13af returned only human prompts. Checks rejected a wrong version and checksum, a session caller, and a nondefault host. The importer counted 66 prompts in three pages and retried only the 65 IDs from the changed source without editing the live index. The history limits test covered plan and apply requests, escaped pages over 5 MiB, interruption, and retry.",
-    "fingerprint": "5b151abd85ec040a31f58db4a26f817d78743b72d4b8a2e235b9c067eaca5992"
+    "evidence": "Checked 0f19d719 with the pinned Trail 0.6.16 reader. The packaged test refused a session caller and returned only the human prompt. The importer rejected a mismatched checksum and version. A synthetic client received 65 prompts in two pages in plan mode. After an append the refresh retried the original 65 IDs only, left the index unchanged, and a repeated apply reported zero changes. The limits test covered escaped requests over 5 MiB, interruption, ordered splitting and retry.",
+    "fingerprint": "164cc06eef1ec72911d9623752ed7c28b373d73ad96630541e5335a5f3b9a454"
   },
   "history.original": {
     "assessment": "supported",

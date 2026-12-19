@@ -25,7 +25,6 @@ use vapor_search::{
 pub(crate) mod chapter_reads;
 #[path = "chapter_history.rs"]
 mod chapters;
-pub(crate) use chapters::titles::PaneTitles;
 pub(crate) use chapters::{MissionCompletion, mission_completion};
 #[path = "summary_policy.rs"]
 pub(crate) mod summary_policy;
@@ -280,7 +279,6 @@ async fn process(state: &DaemonState, mut batch: history::Batch, persist: bool) 
     } else {
         None
     };
-    let withdrawing = withdrawal.is_some();
     let result = crate::blocking::run(move || {
         if persist {
             let path = path.ok_or_else(|| {
@@ -306,9 +304,6 @@ async fn process(state: &DaemonState, mut batch: history::Batch, persist: bool) 
         }
     })
     .await;
-    if withdrawing {
-        state.pane_titles_changed();
-    }
     match result {
         Ok(Ok(changed)) => Json(json!({"changed":changed})).into_response(),
         Ok(Err(vapor_search::SearchError::Invalid(_))) => StatusCode::BAD_REQUEST.into_response(),
@@ -349,7 +344,6 @@ async fn forget(
         SearchIndex::open_history(&path, true)?.history_forget(&host, &req.session_id)
     })
     .await;
-    state.pane_titles_changed();
     match result {
         Ok(Ok(removed)) => Json(json!({"removed":removed})).into_response(),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),

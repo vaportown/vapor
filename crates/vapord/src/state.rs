@@ -1752,7 +1752,8 @@ impl DaemonState {
             .clone()
     }
 
-    /// Records the window title a session's client set and renames its task to follow it.
+    /// Keep reporting the live window title to extensions. The built-in
+    /// namer can replace the launch placeholder only once.
     fn observe_terminal_title(&self, session_id: &vapor_proto::SessionId, title: &str) {
         let Some(task) = self.newest_wrapper_task(&session_id.0, |_| true) else {
             return;
@@ -2007,7 +2008,9 @@ impl DaemonState {
         });
     }
 
-    /// Apply the newest automatic name once per [`AUTO_RENAME_INTERVAL`].
+    /// A task starts with the launch slug or the adopted terminal's folder.
+    /// Once named, the task itself records the choice across restarts. A
+    /// person-installed naming hook still receives its documented events.
     async fn auto_name_task(
         &self,
         task_id: &str,
@@ -2049,7 +2052,27 @@ impl DaemonState {
             note.auto_generation = note.auto_generation.wrapping_add(1);
             note.auto_generation
         };
-        let answer = match self.propose_task_name(&task, reason).await {
+        let established = !task.title.trim().is_empty()
+            && task.title != base_title(&task)
+            && self
+                .inner
+                .plugins
+                .active_capability_plugin("name_task")
+                .is_none()
+            && {
+                let state = self.clone();
+                !crate::blocking::run(move || {
+                    state
+                        .vapor_store()
+                        .is_ok_and(|db| crate::plugin_host::has_name_extension(&db))
+                })
+                .await
+                .unwrap_or(false)
+            };
+        if established && task.facets.contains_key("session-art") {
+            return;
+        }
+        let mut answer = match self.propose_task_name(&task, reason).await {
             Ok(answer) => answer,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let delay = retry.map_or(Duration::from_secs(1), |(_, delay)| delay);
@@ -2058,6 +2081,11 @@ impl DaemonState {
             }
             Err(_) => return,
         };
+        // Older rows may still need an avatar. Never take a new title
+        // as a side effect of repairing their art.
+        if established {
+            answer.title = None;
+        }
         let renamed = {
             let Ok(mut store) = self.inner.tasks.write() else {
                 return;

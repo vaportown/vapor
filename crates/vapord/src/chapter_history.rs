@@ -11,8 +11,6 @@ mod excerpt;
 pub(super) mod media;
 #[path = "chapter_timeline.rs"]
 mod timeline;
-#[path = "chapter_titles.rs"]
-pub(super) mod titles;
 
 use super::{Origin, refusal};
 use crate::trail::revisions::{SourceRevision, pipe, verify};

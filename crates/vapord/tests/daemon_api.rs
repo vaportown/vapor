@@ -4971,11 +4971,10 @@ async fn sessions_never_accept_manual_titles() {
 }
 
 #[tokio::test]
-#[ignore = "after the timed run: waits on real rename pauses (see long_run)"]
-async fn automatic_titles_follow_the_newest_terminal_topic() {
+#[ignore = "after the timed run: waits for pane synchronization (see long_run)"]
+async fn the_first_terminal_topic_names_the_session_and_its_pane() {
     let mock = Arc::new(MockRexClient::new());
     let (_dir, state) = state_with_project("rename", &mock);
-    state.set_auto_rename_interval_for_test(Duration::from_millis(80));
 
     // The launch slug and request fallback agree before the first terminal topic.
     let task = state
@@ -5014,17 +5013,6 @@ async fn automatic_titles_follow_the_newest_terminal_topic() {
         Some("ci"),
         "window labels are what routing matches on, and stay"
     );
-
-    // Titles that change faster than the pause allows: only the newest lands, after it.
-    report_title(&state, "sess-rename", "Router lint: step 1");
-    report_title(&state, "sess-rename", "Router lint: step 2");
-    tokio::time::sleep(Duration::from_millis(15)).await;
-    assert_eq!(
-        state.get_task(&task.id).unwrap().title,
-        "Router lint cleanup",
-        "a second automatic rename waits for the pause"
-    );
-    wait_for_title(&state, &task.id, "Router lint: step 2").await;
 }
 
 /// Writes a plugin folder: a manifest and an executable `run.sh` with `body`.
