@@ -402,6 +402,8 @@ ClockJump(d) ==
     /\ UNCHANGED <<ch, T, pos, acc, stopped, rrep, seen, prevs, rw, acted,
                    lastPrev, prevRefused, sight0, accAt, allRows, barred, late, ahead, out, handed>>
 
+\* OfferL requires Room. Test it before enumerating signatures, too.
+\* A refused re-founding on an honest relay can still act at the bound.
 Room == Len1 < MaxV
 
 \* The relay receives version x: a rule-following relay appends it at time T
@@ -443,6 +445,7 @@ EverCurrent(a) == \E i \in Ids : St(i).rk = a
 \* appends only what is valid; a lying relay appends anything, and devices
 \* check.
 ThiefSign ==
+    /\ Room
     /\ \/ \E s \in Thief :
          LET st == Hd.st IN
          /\ s \in st.mem
@@ -466,7 +469,7 @@ ThiefSign ==
           \* thief's devices that were ever members, with or without P.
           LET ever == {t \in Thief : \E i \in Ids : t \in St(i).mem} IN
           \E a \in {"KT", "KT2"}, n \in {None, "KT2"}, keep \in {ever, ever \cup (Honest \ out)} :
-              /\ EverCurrent(a) /\ "thief_changes_only" \notin Mutant
+              /\ "thief_changes_only" \notin Mutant /\ EverCurrent(a)
               /\ OfferL([Mk("refound", keep, a) EXCEPT !.nk = n], TRUE)
     /\ UNCHANGED <<T, pos, acc, stopped, off, rrep, seen, prevs, rw, acted,
                    prevRefused, sight0, accAt, allRows, barred, late, ahead, out, handed>>
@@ -496,6 +499,7 @@ Open == {p \in Ids : ch[p].kind = "propose" /\ OpenRec(p)}
 
 \* The person cancels from P, which shows the pending change.
 PersonCancel(d) ==
+    /\ Room
     /\ "order_only" \notin Mutant
     /\ d \notin out
     /\ ~stopped[d]
@@ -507,6 +511,7 @@ PersonCancel(d) ==
 
 \* The person replaces the recovery key at once, co-signing with it on P.
 PersonRsetNow(d) ==
+    /\ Room
     /\ "order_only" \notin Mutant
     /\ d \notin out
     /\ ~stopped[d]
@@ -522,6 +527,7 @@ PersonRsetNow(d) ==
 \* previous-key re-founding ends the proposer's power), and the cascade to
 \* R's puppets is GroupChain's.
 PersonRemove(d) ==
+    /\ Room
     /\ "order_only" \notin Mutant
     /\ d \notin out
     /\ ~stopped[d]
@@ -546,10 +552,11 @@ PersonStated(keep, a) ==
 \* The person names the devices that stay (carried in the version's `sg`
 \* field): P alone, or P and R when it does not know R is stolen.
 PersonRefound ==
+    (IF Liar THEN Room ELSE TRUE) /\
     \E a \in PersonHolds, keep \in {Honest \ out, (Honest \ out) \cup {"R"}} :
         \* A refused attempt needs no room on the chain; the lying relay
         \* refuses nothing, so it needs room.
-        /\ Room \/ (~Liar /\ ~RelayKeyOK(Hd.st, a))
+        /\ IF Room THEN TRUE ELSE ~Liar /\ ~RelayKeyOK(Hd.st, a)
         /\ acted' = acted \cup Open
         /\ LET x == Mk("refound", keep, a)
                ok == RelayKeyOK(Hd.st, a)
@@ -590,8 +597,8 @@ Accepts(d, x, i, a) ==
         recOK == IF "stated_prev" \in Mutant
                  THEN <<x.st.rk, x.st.rp>> = <<eff.rk, eff.rp>>
                  ELSE <<x.st.rk, x.st.rp, x.st.rprev>> = <<eff.rk, eff.rp, eff.rprev>>
-    IN /\ recOK
-       /\ TimeOK(d, a)
+    IN /\ TimeOK(d, a)
+       /\ recOK
        /\ IF x.kind = "refound" THEN x.st.cnt > st.cnt /\ DevKeyOK(d, x.arg)
           ELSE Valid(st, x, a, IF x.kind \in {"confirm", "final"}
                                THEN accAt[d][x.arg] ELSE 0)
@@ -604,9 +611,19 @@ Accepts(d, x, i, a) ==
 \* every run in which the relay fixed it at append is a run here (P, the one
 \* uncompromised device, is served one time per acceptance), so this is a
 \* sound over-approximation, and the chain need not carry the time.
+\* Pick eligible versions before enumerating report and served times.
+\* Fetch checks that d still has at least one version ahead.
+Fetchable(d) ==
+    IF stopped[d] THEN {i \in (pos[d] + 1)..Len1 : ch[i].kind = "refound"}
+    ELSE {pos[d] + 1}
+
+\* TLC enumerates the branches of a disjunction in an action. Each
+\* permission below is one Boolean guard, even if both reasons hold.
+CanServe(d) == IF Liar THEN TRUE ELSE d \in Hd.st.mem
+
 Fetch(d) ==
-    d \notin out /\
-    \E i \in Ids, r \in (IF Liar THEN ReportTimes ELSE {T}) :
+    d \notin out /\ CanServe(d) /\ pos[d] < Len1 /\
+    \E i \in Fetchable(d), r \in (IF Liar THEN ReportTimes ELSE {T}) :
     \E a \in (IF Liar THEN LieTimesFor(ch[i].kind) ELSE {ch[i].at}) :
         LET x == ch[i]
             st == DevSt(d)
@@ -619,12 +636,10 @@ Fetch(d) ==
                   ELSE IF x.kind = "confirm" /\ st.rp.prop # 0 THEN st.rp.pmem ELSE {}
             first == p # 0 /\ d \in pm /\ (seen[d].p = 0 \/ seen[d].p # p)
         IN
-        /\ Liar \/ d \in Hd.st.mem
-        /\ IF stopped[d] THEN isRef /\ i > pos[d] ELSE i = pos[d] + 1
         \* A restriction for round five's counterexamples (traces A and B):
         \* the relay serves a device only versions it accepts, so no device
         \* stops.
-        /\ ("accepted_only" \notin Mutant \/ ok)
+        /\ IF "accepted_only" \in Mutant THEN ok ELSE TRUE
         /\ Due(d, a)
         /\ rrep' = [rrep EXCEPT ![d] = r]
         /\ IF ok
@@ -688,7 +703,7 @@ Fetch(d) ==
 Report(d) ==
     /\ d \notin out
     \* A rule-following relay takes heads from members only.
-    /\ Liar \/ d \in Hd.st.mem
+    /\ CanServe(d)
     /\ seen[d].p # 0
     /\ DevSt(d).rprev.conf # 0
     /\ d \in DevSt(d).rprev.mem
@@ -696,7 +711,7 @@ Report(d) ==
        ELSE \E q \in prevs[d] : q.conf = DevSt(d).rprev.conf /\ ElapsedOf(d, q) >= W
     \* Setting rw waits for d's clock to reach the confirmation's served
     \* time less the bound (ruling 83 a).
-    /\ (NoTimeRule \/ T + off[d] >= accAt[d][DevSt(d).rprev.conf] - Skew)
+    /\ IF NoTimeRule THEN TRUE ELSE T + off[d] >= accAt[d][DevSt(d).rprev.conf] - Skew
     /\ rw[d] # DevSt(d).rprev.conf
     /\ rw' = [rw EXCEPT ![d] = DevSt(d).rprev.conf]
     /\ UNCHANGED <<ch, T, pos, acc, stopped, off, rrep, seen, prevs, acted,
@@ -795,7 +810,7 @@ PersonAccepted(d, a) ==
 \* immediate changes, and re-foundings with the thief's key included).
 PreviousKeyHonoured ==
     \A d \in Honest :
-        (/\ FirstP # 0 /\ sight0[d] >= 0 /\ T - sight0[d] < W
+        (/\ sight0[d] >= 0 /\ T - sight0[d] < W /\ FirstP # 0
          /\ d \in St(FirstP).rp.pmem
          /\ ~\E j \in acc[d] : PersonVer(j))
             => /\ DevKeyOK(d, pk0)
