@@ -24,7 +24,7 @@ pub(super) fn amount(raw: &str) -> Result<Option<Usd>, String> {
 
 pub(super) fn choose_limit(current: Option<Usd>) -> Result<Option<Usd>, String> {
     eprintln!(
-        "\nChoose a weekly allowance in USD for this computer.\nIt resets Monday at 00:00 UTC. OpenRouter sets the final price.\nOther apps and devices can spend separately."
+        "\nChoose a weekly allowance in USD for this computer.\nIt resets Monday at 00:00 UTC. Vapor counts OpenRouter\ncharges and any direct provider costs it reports.\nOther apps and devices can spend separately."
     );
     if let Some(limit) = current {
         eprintln!("Press Enter to keep {limit} per week.");
@@ -54,33 +54,43 @@ pub(super) fn print_offer(offer: &Offer) {
 
 pub(super) fn preview(catalog: &Catalog, funds: Usd) {
     use vapor_proto::missions::WorkClass;
-    let mut shown = std::collections::BTreeSet::new();
-    eprintln!("Auto · choices at this balance · maximum hold");
-    for (kind, label) in [
+    let choices = [
         (WorkClass::Routine, "Routine"),
         (WorkClass::Complex, "Complex"),
-        (WorkClass::Taste, "Writing and design"),
-    ] {
-        if let Some(offer) = catalog.for_class(kind, funds) {
-            shown.insert(&offer.id);
-            eprintln!("  {label} · {} · {}", offer.id, offer.maximum.compact());
-        }
-    }
-    for offer in catalog.automatic().filter(|o| !shown.contains(&o.id)) {
-        let label = if offer.maximum > funds {
-            "Over limit"
-        } else {
-            "Also eligible"
+        (WorkClass::Taste, "Writing"),
+    ]
+    .map(|(kind, label)| (catalog.for_class(kind, funds), label));
+
+    eprintln!("\nAuto · maximum hold per request");
+    for offer in catalog.automatic() {
+        let tasks: Vec<_> = choices
+            .iter()
+            .filter_map(|&(chosen, label)| (chosen == Some(offer)).then_some(label))
+            .collect();
+        let label = match tasks.len() {
+            0 if offer.maximum > funds => "Over limit".into(),
+            0 => "Also eligible".into(),
+            3 => "All tasks".into(),
+            _ => tasks.join(" + "),
         };
         eprintln!("  {label} · {} · {}", offer.id, offer.maximum.compact());
     }
-    eprintln!("Vapor rechecks funds before each request. Final prices can exceed the hold.");
+    eprintln!("Vapor rechecks the model, price, and funds each time.");
+}
+
+fn previous_week_pending(ledger: &Ledger) -> bool {
+    super::wallet::now().is_ok_and(|now| ledger.prior_week_pending(now))
 }
 
 pub(super) fn print_ledger(ledger: &Ledger) {
+    let period = if previous_week_pending(ledger) {
+        "prior week"
+    } else {
+        "this week"
+    };
     let limit = ledger.limit.map_or_else(|| "off".into(), |v| v.to_string());
     eprintln!(
-        "Vapor this week · {} counted · weekly limit {limit}",
+        "Vapor {period} · {} counted · weekly limit {limit}",
         ledger.spent.compact()
     );
     if let Some(last) = &ledger.last {
@@ -93,14 +103,14 @@ pub(super) fn print_ledger(ledger: &Ledger) {
     }
     if let Some(h) = &ledger.pending {
         eprintln!(
-            "{} · {} held. Run vapor opencode usage when the request finishes.",
+            "{} · {} held\nRun vapor opencode usage when the request finishes.",
             h.model,
             h.maximum.compact()
         );
     }
     if ledger.paused {
         eprintln!(
-            "A charge exceeded its hold. Review https://openrouter.ai/activity and run vapor opencode resolve."
+            "A charge exceeded its hold. Check OpenRouter activity.\nhttps://openrouter.ai/activity\nThen run vapor opencode resolve."
         );
     }
 }
@@ -114,17 +124,32 @@ pub(super) fn print_usage(stats: Usage, balance: Option<Balance>, ledger: &Ledge
     } else {
         eprintln!("OpenRouter balance unavailable to this connection.");
     }
-    eprintln!(
-        "OpenRouter connection this week · {}",
-        stats.weekly.compact()
-    );
+    // Show the separate meter when the connection and this computer
+    // disagree, or when some of the spend went to a linked provider.
+    if stats.weekly != ledger.spent
+        || stats.external_weekly != Usd::ZERO
+        || previous_week_pending(ledger)
+    {
+        eprintln!(
+            "OpenRouter connection this week · {}",
+            stats.weekly.compact()
+        );
+    }
+    if stats.external_weekly != Usd::ZERO {
+        eprintln!(
+            "  Includes {} billed directly by providers.",
+            stats.external_weekly.compact()
+        );
+    }
     if let Some(cap) = stats.remaining {
         eprintln!("OpenRouter spending limits · {cap} left");
     }
     print_ledger(ledger);
-    if let Some(left) = ledger.remaining(stats.weekly) {
+    if !previous_week_pending(ledger)
+        && let Some(left) = ledger.remaining(stats.weekly)
+    {
         eprintln!(
-            "Vapor allowance left · {} · resets Monday 00:00 UTC",
+            "Allowance left · {} · resets Monday 00:00 UTC",
             left.compact()
         );
     }
@@ -268,12 +293,12 @@ impl Account {
         print_usage(stats, balance.as_ref().ok().copied().flatten(), &ledger);
         if ledger.pending.is_some() {
             eprintln!(
-                "An interrupted request stays reserved. Run vapor opencode resolve to review it."
+                "An interrupted request stays reserved.\nRun vapor opencode resolve to review it."
             );
         }
-        eprintln!(
-            "Add credits with vapor opencode credits. Review charges at https://openrouter.ai/activity."
-        );
+        if !ledger.paused {
+            eprintln!("Review charges at https://openrouter.ai/activity");
+        }
         Ok(Next::suggest(&ledger, stats, balance?))
     }
 
@@ -289,7 +314,7 @@ impl Account {
             eprintln!("OpenRouter balance before checkout · {}", balance.purchased);
         }
         open()?;
-        eprintln!("Refreshing the balance. A charge can take time to appear.");
+        eprintln!("Refreshing balance. Payments can take time to appear.");
         self.status(login).await
     }
 
@@ -302,7 +327,7 @@ impl Account {
                 "Try vapor opencode usage first to look for a receipt.\nCheck https://openrouter.ai/activity before continuing."
             );
             if confirm(&format!(
-                "Count the full hold of {} toward this week? This will not make a payment. [y/N]",
+                "Count the full hold of {} toward the request’s week? This will not make a payment. [y/N]",
                 h.maximum.compact()
             ))? {
                 self.wallet
@@ -334,6 +359,7 @@ mod tests {
         });
         let mut usage = Usage {
             weekly: Usd::ZERO,
+            external_weekly: Usd::ZERO,
             remaining: None,
         };
         assert_eq!(Next::suggest(&ledger, usage, None), Next::Auto);

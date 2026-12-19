@@ -31,7 +31,9 @@ impl Balance {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
+    /// OpenRouter credit spend plus charges on provider keys in this connection.
     pub weekly: Usd,
+    pub external_weekly: Usd,
     pub remaining: Option<Usd>,
 }
 
@@ -63,8 +65,12 @@ impl Usage {
                 constrain(budget)?;
             }
         }
+        // OpenRouter can exclude external spend from its own cap. The
+        // person's allowance in Vapor always includes both billing sources.
+        let external_weekly = Usd::charge(&data["byok_usage_weekly"])?;
         Some(Self {
-            weekly: Usd::charge(&data["usage_weekly"])?,
+            weekly: Usd::charge(&data["usage_weekly"])?.plus(external_weekly)?,
+            external_weekly,
             remaining,
         })
     }
@@ -86,6 +92,18 @@ fn finished(reason: &Value) -> bool {
     )
 }
 
+// The prompt and completion detail lines are audit data, including on
+// ordinary OpenRouter requests. Only BYOK adds a separate provider bill.
+// An unknown billing source or missing BYOK total keeps the hold in place.
+fn combined_charge(credits: &Value, byok: &Value, external: &Value) -> Option<Usd> {
+    let credits = Usd::charge(credits)?;
+    if byok.as_bool()? {
+        credits.plus(Usd::charge(external)?)
+    } else {
+        Some(credits)
+    }
+}
+
 pub fn recovery_charge(response: &Value, id: &str, model: &str, canonical: &str) -> Option<Usd> {
     let data = &response["data"];
     if !valid_generation(id)
@@ -95,7 +113,11 @@ pub fn recovery_charge(response: &Value, id: &str, model: &str, canonical: &str)
     {
         return None;
     }
-    Usd::charge(&data["total_cost"])
+    combined_charge(
+        &data["total_cost"],
+        &data["is_byok"],
+        &data["upstream_inference_cost"],
+    )
 }
 
 pub const INVALID: &str =
@@ -185,7 +207,13 @@ impl Stream {
                     if self.finished
                         && let Some(value) = event["usage"].get("cost")
                     {
-                        let cost = Usd::charge(value).ok_or(INVALID)?;
+                        let usage = &event["usage"];
+                        let cost = combined_charge(
+                            value,
+                            &usage["is_byok"],
+                            &usage["cost_details"]["upstream_inference_cost"],
+                        )
+                        .ok_or(INVALID)?;
                         if self.cost.is_some_and(|previous| previous != cost) {
                             return Err(INVALID);
                         }
@@ -230,7 +258,7 @@ mod tests {
 
     #[test]
     fn account_credit_is_separate_from_connection_limits() {
-        let mut key = json!({"data":{"usage_weekly":0.125,"limit_remaining":20,"is_management_key":false,
+        let mut key = json!({"data":{"usage_weekly":0.125,"byok_usage_weekly":0,"limit_remaining":20,"is_management_key":false,
            "budgets":[{"remaining_usd":15}],"effective_budget":{"remaining_usd":12}}});
         let stats = Usage::parse(&key).unwrap();
         assert_eq!(stats.remaining, Usd::budget("12"));
@@ -251,7 +279,54 @@ mod tests {
         );
     }
 
-    const SSE:&[u8]=b": comment\r\n\r\ndata: {\"id\":\"gen-7\",\"model\":\"a/model\",\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata:{\"id\":\"gen-7\",\"model\":\"a/model-1\",\"choices\":[],\"usage\":{\"cost\":0.003}}\r\n\r\ndata: [DONE]\n\n";
+    const SSE:&[u8]=b": comment\r\n\r\ndata: {\"id\":\"gen-7\",\"model\":\"a/model\",\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata:{\"id\":\"gen-7\",\"model\":\"a/model-1\",\"choices\":[],\"usage\":{\"cost\":0.003,\"is_byok\":false}}\r\n\r\ndata: [DONE]\n\n";
+
+    #[test]
+    fn weekly_spend_includes_direct_provider_billing_even_when_the_key_limit_does_not() {
+        let mut key = json!({"data":{"usage_weekly":0.125,"byok_usage_weekly":0.375,
+            "include_byok_in_limit":false,"limit_remaining":1,"is_management_key":false}});
+        let stats = Usage::parse(&key).unwrap();
+        assert_eq!(stats.weekly, Usd::budget("0.50").unwrap());
+        assert_eq!(stats.remaining, Usd::budget("1"));
+        for invalid in [json!(-1), Value::Null, json!("9999999999999999")] {
+            key["data"]["byok_usage_weekly"] = invalid;
+            assert_eq!(Usage::parse(&key), None);
+        }
+    }
+
+    #[test]
+    fn stream_and_recovery_count_each_biller_once_and_require_both_totals() {
+        let charge = Usd::budget("0.02").unwrap();
+        for (byok, amount, expected) in [
+            (json!(true), json!(0.017), Some(charge)),
+            (json!(true), Value::Null, None),
+            (json!(true), json!(-0.1), None),
+            (Value::Null, Value::Null, None),
+            (
+                json!(false),
+                json!(0.017),
+                Some(Usd::charge(&json!(0.003)).unwrap()),
+            ),
+        ] {
+            let usage = json!({"is_byok":byok,"cost":0.003,
+                "cost_details":{"upstream_inference_cost":amount,
+                    "upstream_inference_prompt_cost":1,"upstream_inference_completions_cost":1}});
+            let data = json!({"id":"gen-7","model":"a/model","choices":[{"finish_reason":"stop"}],"usage":usage});
+            let mut stream = Stream::default();
+            let wire = format!("data: {data}\n\ndata: [DONE]\n\n");
+            let receipt = stream
+                .push(wire.as_bytes(), &offer())
+                .ok()
+                .and_then(|_| stream.receipt());
+            assert_eq!(receipt, expected);
+            let response = json!({"data":{"id":"gen-7","model":"a/model","finish_reason":"stop",
+                "is_byok":byok,"total_cost":0.003,"upstream_inference_cost":amount}});
+            assert_eq!(
+                recovery_charge(&response, "gen-7", "a/model", "a/model-1"),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn byte_boundaries_and_truncation() {
@@ -272,14 +347,14 @@ mod tests {
 
     #[test]
     fn initial_cost_without_a_finish_signal_does_not_settle_a_hold() {
-        let response = json!({"data":{"id":"gen-7","model":"a/model","total_cost":0,
+        let response = json!({"data":{"id":"gen-7","model":"a/model","total_cost":0,"is_byok":false,
             "cancelled":false,"finish_reason":null}});
         assert_eq!(
             recovery_charge(&response, "gen-7", "a/model", "a/model-1"),
             None
         );
         let mut stream = Stream::default();
-        let early=b"data: {\"id\":\"gen-7\",\"model\":\"a/model\",\"choices\":[],\"usage\":{\"cost\":0}}\n\ndata: [DONE]\n\n";
+        let early=b"data: {\"id\":\"gen-7\",\"model\":\"a/model\",\"choices\":[],\"usage\":{\"cost\":0,\"is_byok\":false}}\n\ndata: [DONE]\n\n";
         stream.push(early, &offer()).unwrap();
         assert!(stream.receipt().is_none());
     }
@@ -301,8 +376,7 @@ mod tests {
                 .push(&vec![0; LINE_LIMIT + 1], &offer)
                 .is_err()
         );
-        let response =
-            json!({"data":{"id":"gen-7","model":"a/model","total_cost":1,"finish_reason":"stop"}});
+        let response = json!({"data":{"id":"gen-7","model":"a/model","total_cost":1,"is_byok":false,"finish_reason":"stop"}});
         assert_eq!(
             recovery_charge(&response, "gen-7", "a/model", "a/model-1"),
             Usd::budget("1")

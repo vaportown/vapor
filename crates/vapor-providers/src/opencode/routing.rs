@@ -197,6 +197,21 @@ impl Catalog {
         self
     }
 
+    /// A listing can change behind a stable alias. A refresh can lower the
+    /// rate or remove a choice. Even with unchanged unit prices a larger
+    /// context window must not increase the hold shown at launch.
+    pub fn within_selection(mut self, selected: &Self) -> Self {
+        self.0.retain(|id, current| {
+            selected.get(id).is_some_and(|approved| {
+                current.canonical == approved.canonical
+                    && current.input <= approved.input
+                    && current.output <= approved.output
+                    && current.maximum <= approved.maximum
+            })
+        });
+        self
+    }
+
     /// Select for each request. Never read the assistant or tool output as
     /// instructions for the router. An explicit pin cannot silently fall back.
     // spec[impl routing.filter.extra-billing]
@@ -237,6 +252,34 @@ pub(crate) fn fixture(id: &str, price: &str) -> Value {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn refresh_preserves_revision_unit_prices_and_the_confirmed_hold_ceiling() {
+        let approved = Catalog::parse(&json!({"data":[
+            fixture(PRO.id,"2e-7"),fixture(OSS.id,"2e-7"),fixture(GLM.id,"2e-7"),
+            fixture(CODER.id,"2e-7"), fixture(CODER_NEXT.id,"1e-7")
+        ]}))
+        .unwrap();
+        let mut changed = fixture(GLM.id, "1e-7");
+        changed["canonical_slug"] = json!("z-ai/new-revision");
+        let mut dearer_output = fixture(CODER.id, "1e-7");
+        dearer_output["pricing"]["completion"] = json!("0.000002");
+        let mut longer_context = fixture(CODER_NEXT.id, "1e-7");
+        longer_context["context_length"] = json!(262144);
+        let current = Catalog::parse(&json!({"data":[
+            fixture(PRO.id,"3e-7"),fixture(OSS.id,"1e-7"),changed,dearer_output,
+            fixture(FLASH.id,"1e-7"),longer_context
+        ]}))
+        .unwrap()
+        .within_selection(&approved);
+        assert_eq!(current.offers().count(), 1);
+        assert!(current.choose(Some(PRO.id), "test", Usd::MAX).is_none());
+        let offer = current
+            .choose(None, "investigate concurrency", Usd::MAX)
+            .unwrap();
+        assert_eq!(offer.id, OSS.id);
+        assert!(offer.input < approved.get(OSS.id).unwrap().input);
+    }
 
     #[test]
     fn preview_and_routing_share_the_eligible_subset() {

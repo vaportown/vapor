@@ -4004,15 +4004,12 @@ async fn send_prepared_http(
         .map_err(Into::into)
 }
 
-pub(crate) trait DaemonStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<S: AsyncRead + AsyncWrite + Unpin + Send> DaemonStream for S {}
-
 async fn plain_stream(
     endpoint: &DaemonEndpoint,
     limit: Duration,
     local_only: bool,
     managed_pid: Option<u32>,
-) -> Result<Box<dyn DaemonStream>, RequestFailure> {
+) -> Result<Box<dyn crate::http1::Stream>, RequestFailure> {
     match endpoint {
         DaemonEndpoint::Tcp {
             host, port, tls, ..
@@ -4117,7 +4114,7 @@ pub(crate) async fn managed_service_get(
 
 pub(crate) async fn local_stream(
     endpoint: &DaemonEndpoint,
-) -> Result<Box<dyn DaemonStream>, String> {
+) -> Result<Box<dyn crate::http1::Stream>, String> {
     if !endpoint.is_local() {
         return Err("File commands require the local daemon.".into());
     }

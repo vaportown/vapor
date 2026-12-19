@@ -11,6 +11,7 @@ mod checkout;
 mod install;
 mod local;
 mod login;
+mod loopback;
 mod wallet;
 
 use account::{Account, print_ledger};
@@ -266,14 +267,14 @@ fn profile(root: &Path, installing: bool) -> Result<Option<Profile>, String> {
 
 fn describe(review: Review) {
     match review {
-        Review::Supervised => eprintln!("Review file changes and shell requests in OpenCode."),
+        Review::Supervised => eprintln!("Review edits, commands, and web access in OpenCode."),
         Review::ReadOnly => eprintln!("Read-only tools. Review each file request in OpenCode."),
     }
     eprintln!(
-        "OpenCode can take up to {} model steps per prompt, including a reply after tool use.",
+        "Up to {} model steps per prompt, including tool replies.",
         review.steps()
     );
-    eprintln!("Vapor never approves tools or sends follow-up prompts for you.");
+    eprintln!("You approve tools. Vapor sends no follow-up prompts.");
 }
 
 async fn start_local(root: &Path, pin: Option<String>) -> Result<i32, String> {
@@ -294,7 +295,7 @@ async fn start_local(root: &Path, pin: Option<String>) -> Result<i32, String> {
         .ok_or("That model is unavailable. Run vapor opencode --local.")?;
     let target = Target::Local(model.verify().await?);
     eprintln!(
-        "Ollama · {id}\nOpenCode sends prompts to the local Ollama server. No OpenRouter billing."
+        "Ollama · {id}\nOpenCode sends prompts to Ollama on this computer.\nOpenRouter does not bill local requests."
     );
     describe(target.review());
     if !confirm("Start in this folder? [y/N]")? {
@@ -362,13 +363,14 @@ async fn start_cloud(
         }
     };
     if minimum > funds {
-        return Err(if ledger.remaining(usage.weekly).is_some_and(|v|v<minimum) {
+        let reason = if ledger.remaining(usage.weekly).is_some_and(|v| v < minimum) {
             "The hold exceeds this week’s allowance. Choose a lower-cost model or wait for the reset."
-        } else if usage.remaining.is_some_and(|v|v<minimum) {
+        } else if usage.remaining.is_some_and(|v| v < minimum) {
             "The hold exceeds an OpenRouter spending limit. Review the limit on OpenRouter."
         } else {
             "The hold exceeds the OpenRouter balance. Run vapor opencode credits or choose a lower-cost model."
-        }.into());
+        };
+        return Err(reason.into());
     }
     let target = Target::Cloud(Cloud {
         router,
@@ -378,11 +380,11 @@ async fn start_cloud(
         pin,
     });
     eprintln!(
-        "OpenRouter bills each request. Prompts and code can reach OpenRouter and its model hosts."
+        "Final charges can exceed the hold.\n\nOpenRouter bills per request.\nLinked providers can also bill you directly.\nPrompts and code can reach OpenRouter and its model hosts."
     );
     describe(target.review());
     let start = if target.model() == AUTO {
-        "Start in this folder? Allow Auto to use any eligible model above. [y/N]"
+        "Start in this folder with any eligible Auto model? [y/N]"
     } else {
         "Start in this folder? [y/N]"
     };
@@ -421,8 +423,12 @@ async fn connected(
 ) -> Result<i32, String> {
     use account::Next;
     let mut next = account.status(&login).await?;
+    let mut opened_checkout = false;
     loop {
         let (primary, default) = match next {
+            // A payment may still be processing. Enter must not suggest
+            // buying more credits until the person has checked the balance.
+            Next::Fund if opened_checkout => ("Refresh balance · check before paying again", "u"),
             Next::Fund => ("Add credits · private checkout", "c"),
             Next::Review => ("Review pending charges", "r"),
             Next::Refresh => ("Refresh usage · spending limit reached", "u"),
@@ -433,11 +439,11 @@ async fn connected(
             eprintln!("  u      Refresh usage");
         } else {
             eprintln!("  m      Choose a model");
-            if next != Next::Fund {
+            if default != "c" {
                 eprintln!("  c      Add credits");
             }
             eprintln!("  b      Set weekly allowance");
-            if next != Next::Refresh {
+            if default != "u" {
                 eprintln!("  u      Refresh usage");
             }
         }
@@ -455,7 +461,10 @@ async fn connected(
             "m" if next != Next::Review => {
                 return start_cloud(root, account, login, Selection::Choose).await;
             }
-            "c" if next != Next::Review => account.credits(&login, &mut open).await?,
+            "c" if next != Next::Review => {
+                opened_checkout = true;
+                account.credits(&login, &mut open).await?
+            }
             "b" if next != Next::Review => {
                 account.set_budget(account::choose_limit(account.wallet.read()?.limit)?)?;
                 account.status(&login).await?
@@ -548,7 +557,9 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
                     }
                 }
                 Action::Usage => {
-                    account.status(&login).await?;
+                    if account.status(&login).await? == account::Next::Fund {
+                        eprintln!("Add credits with vapor opencode credits.");
+                    }
                 }
                 Action::Credits => {
                     account.credits(&login, checkout::open).await?;

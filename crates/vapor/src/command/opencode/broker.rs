@@ -10,17 +10,17 @@ use super::{
     api::{self, Router},
     local::Device,
     login,
+    loopback::{self, Answer},
     wallet::{Wallet, now},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
+use futures_util::FutureExt;
+use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Bytes, Frame, Incoming},
     header,
-    service::service_fn,
 };
-use hyper_util::rt::{TokioIo, TokioTimer};
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use std::{
@@ -38,9 +38,6 @@ use vapor_providers::opencode::{
     routing::{AUTO, Catalog, Offer},
     usage::{Balance, Stream, Usage},
 };
-
-type Body = UnsyncBoxBody<Bytes, Infallible>;
-type Answer = Response<Body>;
 
 const REFUSED: &str = "Only the OpenCode process started by Vapor can use this session.";
 const DUPLICATE: &str =
@@ -136,15 +133,24 @@ impl Cloud {
     async fn reserve(&self, prompt: &str) -> Result<Debit, &'static str> {
         let exclusive = self.wallet.exclusive()?;
         ready(&self.wallet.read()?, self.login.id())?;
-        let (usage, balance) = tokio::try_join!(
+        let (usage, balance, current) = tokio::try_join!(
             self.router.usage(&self.login),
-            self.router.balance(&self.login)
+            self.router.balance(&self.login),
+            self.router.catalog(&self.login)
         )?;
+        let eligible = current.within_selection(&self.catalog);
+        if eligible
+            .choose(self.pin.as_deref(), prompt, Usd::MAX)
+            .is_none()
+        {
+            return Err(
+                "The model selection or prices changed. Start OpenCode again to review them.",
+            );
+        }
         self.wallet.update(|ledger| {
             ready(ledger, self.login.id())?;
             let funds = available(ledger, usage, balance);
-            let offer = self
-                .catalog
+            let offer = eligible
                 .choose(self.pin.as_deref(), prompt, funds)
                 .ok_or(EXHAUSTED)?;
             let number = ledger.reserve(
@@ -179,16 +185,6 @@ impl Debit {
             hold.generation = Some(id.into());
             Ok(())
         })
-    }
-
-    fn reject(&self, status: StatusCode) -> Result<(), &'static str> {
-        if matches!(
-            status.as_u16(),
-            400 | 401 | 402 | 403 | 404 | 413 | 422 | 429
-        ) {
-            self.wallet.update(|ledger| ledger.reject(self.number))?;
-        }
-        Err(api::problem(status))
     }
 
     fn settle(&self, stream: &Stream) -> Result<(), &'static str> {
@@ -270,11 +266,12 @@ fn stream(source: Incoming, model: String, review: Review, debit: Option<Debit>)
     let (tx, rx) = mpsc::channel::<Bytes>(8);
     tokio::spawn(async move {
         tokio::select! {
-            _=tx.closed()=>(),
-            result=relay(source,&tx,&model,review,debit.as_ref())=>{
-                if let Err(reason)=result {
-                    let error=json!({"error":{"message":reason,"code":400}});
-                    let _=tx.send(Bytes::from(format!("data: {error}\n\ndata: [DONE]\n\n"))).await;
+            _ = tx.closed() => (),
+            result = relay(source, &tx, &model, review, debit.as_ref()) => {
+                if let Err(reason) = result {
+                    let error = json!({"error":{"message":reason,"code":400}});
+                    let event = format!("data: {error}\n\ndata: [DONE]\n\n");
+                    let _ = tx.send(Bytes::from(event)).await;
                 }
             }
         }
@@ -395,24 +392,32 @@ impl Session {
                     &serde_json::to_vec(&body["messages"]).map_err(|_| REFUSED)?,
                 );
                 let key: [u8; 32] = hash.as_ref().try_into().expect("SHA256 length");
-                {
+                let data = serde_json::to_vec(&body.take()).map_err(|_| REFUSED)?;
+                if !self.client.owns(source) {
+                    d.wallet.update(|l| l.reject(d.number))?;
+                    return Err(REFUSED);
+                }
+                // The debit owns the single-flight lock until the response
+                // settles. Keep ambiguous sends protected from client retries.
+                let previous = {
                     let mut last = self.last_paid.lock().map_err(|_| REFUSED)?;
                     if last.as_ref() == Some(&key) {
                         d.wallet.update(|l| l.reject(d.number))?;
                         return Err(DUPLICATE);
                     }
-                    *last = Some(key);
-                }
-                // A client gone before send has spent nothing. Once handoff
-                // starts, every ambiguous failure keeps the reservation.
-                if !self.client.owns(source) {
-                    d.wallet.update(|l| l.reject(d.number))?;
-                    return Err(REFUSED);
-                }
-                let data = serde_json::to_vec(&body.take()).map_err(|_| REFUSED)?;
+                    last.replace(key)
+                };
                 let result = cloud.router.chat(&cloud.login, data.into()).await?;
-                if result.status() != StatusCode::OK {
-                    d.reject(result.status())?;
+                let status = result.status();
+                if status != StatusCode::OK {
+                    if matches!(
+                        status.as_u16(),
+                        400 | 401 | 402 | 403 | 404 | 413 | 422 | 429
+                    ) {
+                        d.wallet.update(|l| l.reject(d.number))?;
+                        *self.last_paid.lock().map_err(|_| REFUSED)? = previous;
+                    }
+                    return Err(api::problem(status));
                 }
                 (result, Some(d))
             }
@@ -442,25 +447,22 @@ impl Session {
     }
 
     async fn serve(&self, socket: tokio::net::TcpStream, source: SocketAddr) {
-        let handler = service_fn(|request| async move {
-            let result = self
-                .request(request, source)
-                .await
-                .unwrap_or_else(|reason| {
-                    response(
-                        StatusCode::BAD_REQUEST,
-                        json!({"error":{"message":reason,"code":400}}),
-                    )
-                });
-            Ok::<_, Infallible>(result)
-        });
-        let _ = hyper::server::conn::http1::Builder::new()
-            .keep_alive(false)
-            .timer(TokioTimer::new())
-            .header_read_timeout(Duration::from_secs(5))
-            .max_buf_size(32 * 1024)
-            .serve_connection(TokioIo::new(socket), handler)
-            .await;
+        loopback::serve(socket, 32 * 1024, &|request| {
+            async move {
+                let result = self
+                    .request(request, source)
+                    .await
+                    .unwrap_or_else(|reason| {
+                        response(
+                            StatusCode::BAD_REQUEST,
+                            json!({"error":{"message":reason,"code":400}}),
+                        )
+                    });
+                Ok::<_, Infallible>(result)
+            }
+            .boxed()
+        })
+        .await;
     }
 }
 
@@ -483,20 +485,20 @@ pub(super) async fn run(profile: Profile, target: Target) -> Result<i32, String>
     let mut handlers = JoinSet::new();
     loop {
         tokio::select! {
-            result=child.wait()=>{
-                let status=result.map_err(|_|"OpenCode stopped unexpectedly.")?;
+            result = child.wait() => {
+                let status = result.map_err(|_| "OpenCode stopped unexpectedly.")?;
                 handlers.shutdown().await;
-                if let Target::Cloud(cloud)=&session.target{
+                if let Target::Cloud(cloud) = &session.target {
                     super::print_ledger(&cloud.wallet.read()?);
                 }
                 return Ok(status.code().unwrap_or(1));
             }
-            socket=listener.accept(), if handlers.len()<16=>{
-                let (socket,source)=socket.map_err(|_|START)?;
-                let session=session.clone();
-                handlers.spawn(async move{session.serve(socket,source).await;});
+            socket = listener.accept(), if handlers.len() < 16 => {
+                let (socket, source) = socket.map_err(|_| START)?;
+                let session = session.clone();
+                handlers.spawn(async move { session.serve(socket, source).await; });
             }
-            _=handlers.join_next(),if !handlers.is_empty()=>(),
+            _ = handlers.join_next(), if !handlers.is_empty() => (),
         }
     }
 }

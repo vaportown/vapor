@@ -6,19 +6,17 @@ use std::path::Path;
 use std::time::Duration;
 
 use futures_util::stream;
-use http_body_util::{BodyExt, Empty, Limited, StreamBody, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt, Empty, Limited, StreamBody};
 use hyper::body::{Bytes, Frame, Incoming};
-use hyper::client::conn::http1;
 use hyper::{Method, Request};
-use hyper_util::rt::TokioIo;
 use serde::de::DeserializeOwned;
 use vapor_os::secrets::Zeroizing;
 
 use crate::client::{self, DaemonEndpoint};
+use crate::http1::{self, Body};
 
 const NO_PROGRESS: Duration = Duration::from_secs(60);
 const JSON_CAP: usize = 8 << 20;
-type Body = UnsyncBoxBody<Bytes, io::Error>;
 
 pub(super) struct Client {
     endpoint: DaemonEndpoint,
@@ -81,9 +79,9 @@ impl Client {
         path: &str,
         upload: Option<Upload>,
     ) -> Result<Incoming, String> {
-        let io = TokioIo::new(client::local_stream(&self.endpoint).await?);
-        let (mut send, connection) = http1::handshake(io).await.map_err(|e| e.to_string())?;
-        tokio::spawn(connection);
+        let mut send = http1::sender(client::local_stream(&self.endpoint).await?)
+            .await
+            .map_err(|e| e.to_string())?;
         let mut auth =
             hyper::header::HeaderValue::from_str(&format!("Bearer {}", self.token.as_str()))
                 .map_err(|_| "Invalid local credential.")?;

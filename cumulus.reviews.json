@@ -488,8 +488,8 @@
   "opencode.supervised": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "OpenCode 2.6.4 on macOS arm64, 2026-12-19 UTC, Vapor based on fa4db3e1. Replayed conflicting rules, two denied tool requests, usage, and interruption for both providers over loopback. The 60- and 120-column setup replays covered cancellation, a synthetic checkout with unchanged and increased funds, a $1 allowance, Auto, a single $0.003 receipt, and supervised Ollama. A 1.5B fixture saw four read-only tools. A shell call and a length stop each ended after one request. Workspace tests covered PKCE, host identity, simultaneous reservations, receipts, and disconnection. The public catalog supplied six Auto revisions. Verified detection of the signed Vapor Browser 0.13.20 release and private fallback arguments. No live checkout, sign-in, or inference.",
-    "fingerprint": "9a140a13963629249bec190cf90e14ccd653faaad1ca950c4b7b7c11ba55edd4"
+    "evidence": "OpenCode 2.6.4, macOS arm64, 2026-12-19 UTC, Vapor #695 based on fa4db3e1. Loopback checks covered PKCE, session identity, changed revisions and prices, a larger hold, two competing reservations, recovery, direct provider billing, and retries after payment refusal. At 60 and 120 columns a synthetic checkout returned zero, Enter refreshed it, then a second checkout showed $9. The grouped Auto preview showed the hold and both billers before approval. Auto counted $0.003 under the same $1 allowance. Replayed Ollama, conflicting rules, denied tools, interruption, and a length stop. A 1.5B fixture saw four read-only tools. Six Auto revisions matched the public catalog. Verified signed Vapor Browser 0.13.20 detection, private fallback arguments, and owner-only profile cleanup at umask 022 and 000. Ollama 0.40.24 with Qwen3 0.6B (7df6b6e09427) answered once with those four tools in OpenCode through a loopback recorder. External connections blocked. No live checkout, sign-in, or paid inference.",
+    "fingerprint": "840566f3651998d0d11d6a52a03cef24cea4e47d504842978d998d07b9461da8"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -542,14 +542,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "budgets.json raises aarch64-apple-darwin executablesMiB 22.5 -> 22.75 and aarch64-unknown-linux-musl 25.5 -> 25.75 for #689 (CI run 50429227565 measured 23,606,128 and 26,803,120 installed bytes). docs/mission-delivery.md rows match jq over releaseTargets; scripts/runtime-sizes.py unchanged; cargo test -p vapor --test release_limits passes.",
-    "fingerprint": "aba8d53386604aaf804c011d4e28278710d0abf8cb128085d577fd2d47249d56"
+    "evidence": "CI 50437855310 recorded all four release targets for the OpenCode integration. At 6fafad03 plus the review changes, budgets.json 1ba1f784 and runtime-sizes.py 56845a47 match the release table in mission-delivery.md. Verified the archive check in test-release-archive.py e5a0c942 and CI. Hardlinked fixtures in standard and official mode accepted the exact runtime, installed executable and separate Trail limits and rejected one byte over each (32 cases). Both release_limits tests and all 12 budget sync tests passed.",
+    "fingerprint": "d2a9ba8db172e6bedcf670b9719577241f26f5ae399feb7d11b1782451a61c75"
   },
   "release.shares": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Linux Fast at 125aff4 measured 12,427,648 CLI bytes, 15,265,696 daemon bytes, and a 23,389,600-byte runtime. Replaying runtime-sizes.py gave shares of 10,275,776 and 13,113,824 bytes. Adding one daemon byte kept the CLI share and raised the daemon share one byte. The guide and budgets agree on 10 and 12.75 MiB.",
-    "fingerprint": "d61501dde57b01182a0492e9aabc0e6173d7529521b1d581bc76c2f0bab3e683"
+    "date": "2026-12-19",
+    "evidence": "CI 50437855310 measured 11,199,928 bytes for the CLI share. At 6fafad03 plus the review changes, check-budgets.sh 2109df41 builds both sizes and runtime-sizes.py 56845a47 applies the limits in budgets.json 1ba1f784 (10.75 and 12.75 MiB). A 111-byte CLI and 149-byte daemon with either 6 or 7 bytes saved both produced shares of 108 and 146 bytes. The release table and share tests passed.",
+    "fingerprint": "641062c541485e5858d5dc9886e2299a60661dceff3b8bc2b04d2c7557b5f3bb"
   },
   "reset.background": {
     "assessment": "supported",

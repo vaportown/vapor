@@ -142,6 +142,13 @@ fn private_window(name: &str, path: &Path, profile: &Path) -> Command {
     cmd
 }
 
+fn private_profile() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("vapor-checkout-")
+        .permissions(vapor_os::private_file::directory_permissions()?)
+        .tempdir()
+}
+
 fn fallback() -> Result<(), String> {
     let options = match Platform::current() {
         Platform::MacOs => MAC,
@@ -158,10 +165,7 @@ fn fallback() -> Result<(), String> {
     ))? {
         return Ok(());
     }
-    let profile = tempfile::Builder::new()
-        .prefix("vapor-checkout-")
-        .tempdir()
-        .map_err(|_| "Could not create a temporary browser profile.")?;
+    let profile = private_profile().map_err(|_| "Could not create a temporary browser profile.")?;
     eprintln!("Close the private window when you finish to refresh credits.");
     if !private_window(name, Path::new(path), profile.path())
         .status()
@@ -176,7 +180,7 @@ fn fallback() -> Result<(), String> {
 
 pub(super) fn open() -> Result<(), String> {
     eprintln!(
-        "OpenRouter sells the credits. Sign in to the same OpenRouter account in the private window.\nVapor receives no card details. Adding credits does not raise your Vapor allowance."
+        "OpenRouter sells the credits. Use the same OpenRouter\naccount in the private window. Vapor receives no card\ndetails. Adding credits leaves your allowance unchanged."
     );
     if let Some(bundle) = vapor_browser() {
         if !confirm("Open private checkout in Vapor Browser? [y/N]")? {
@@ -212,6 +216,21 @@ mod tests {
         assert!(!supported(Path::new(APP)));
         let home = tempfile::tempdir().unwrap();
         assert!(!supported(&home.path().join(APP)));
+    }
+
+    #[test]
+    fn private_checkout_profiles_are_owner_only_and_discarded() {
+        let a = private_profile().unwrap();
+        let b = private_profile().unwrap();
+        let path = a.path().to_owned();
+        assert_ne!(path, b.path());
+        assert_eq!(
+            vapor_os::private_file::is_private(&path.metadata().unwrap()),
+            Some(true)
+        );
+        drop(a);
+        assert!(!path.exists());
+        assert!(b.path().exists());
     }
 
     #[test]

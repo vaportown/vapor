@@ -137,9 +137,13 @@ def replay(vapor, opencode, home, unit):
             args = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
                     "command::opencode::broker::tests::standalone_openrouter"]
             interact(args, paid, home, width, [
-                (b"private checkout", b"\r"), (b"private checkout", b"\r"),
+                (b"private checkout", b"\r"),
+                # An unchanged balance offers a refresh. Enter cannot start
+                # another checkout, even after refreshing at zero.
+                (b"refresh balance", b"\r"), (b"refresh balance", b"c\r"),
                 (b"balance \xc2\xb7 $9.00", b""), (b"match the model", b"\r"),
-                (b"start in this folder", b"y\r"),
+                (b"all tasks", b""), (b"charges can exceed", b""),
+                (b"providers can also bill", b""), (b"start in this folder", b"y\r"),
                 (b"openrouter", b"show folder"), (b"folder", b"\r"),
                 (b"fixture-result", b"\x03\x03"),
             ], 0)

@@ -8,10 +8,8 @@
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request, Response, StatusCode, header};
-use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
@@ -38,19 +36,14 @@ pub(super) enum Router {
     Fixture(std::net::SocketAddr),
 }
 
-async fn send<S>(
-    stream: S,
+async fn send(
+    stream: impl crate::http1::Stream + 'static,
     request: Request<Full<Bytes>>,
-) -> Result<Response<Incoming>, &'static str>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut tx, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+) -> Result<Response<Incoming>, &'static str> {
+    let mut tx = crate::http1::sender(Box::new(stream))
         .await
         .map_err(|_| UNAVAILABLE)?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    let request = request.map(|body| body.map_err(|never| match never {}).boxed_unsync());
     tx.send_request(request).await.map_err(|_| UNAVAILABLE)
 }
 

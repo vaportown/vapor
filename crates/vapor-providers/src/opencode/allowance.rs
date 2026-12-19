@@ -221,6 +221,10 @@ impl Ledger {
         Ok(())
     }
 
+    pub fn prior_week_pending(&self, now: u64) -> bool {
+        self.pending.is_some() && week(now) > self.week
+    }
+
     pub fn remaining(&self, provider_weekly: Usd) -> Option<Usd> {
         self.limit.map(|limit| {
             limit
@@ -344,6 +348,8 @@ mod tests {
         l.hold(id).unwrap().generation = Some("gen-test".into());
         let mut recovered: Ledger =
             serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        assert!(!recovered.prior_week_pending(345599));
+        assert!(recovered.prior_week_pending(345600));
         assert!(recovered.reject(id).is_err());
         assert_eq!(
             recovered.reserve("a", "y", Usd(2), Usd(10), Usd(0), 604800),
@@ -354,6 +360,7 @@ mod tests {
         assert!(recovered.settle(id, Usd(7), false).is_err());
         assert_eq!(recovered.spent, Usd(7));
         recovered.advance(604800).unwrap();
+        assert!(!recovered.prior_week_pending(604800));
         assert_eq!(recovered.spent, Usd::ZERO);
         assert!(recovered.paused);
         assert!(recovered.advance(0).is_err());

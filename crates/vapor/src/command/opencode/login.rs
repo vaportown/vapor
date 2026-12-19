@@ -4,11 +4,11 @@
 //! Browser authorization with a one-use PKCE verifier. The loopback listener
 //! exists for one login only. No browser session or password enters the CLI.
 
-use super::api::Router;
+use super::{api::Router, loopback};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use http_body_util::Full;
-use hyper::{Method, Request, Response, StatusCode, body::Bytes, header, service::service_fn};
-use hyper_util::rt::TokioIo;
+use futures_util::FutureExt;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, Response, StatusCode, body::Bytes, header};
 use ring::{
     digest::{SHA256, digest},
     rand::{SecureRandom, SystemRandom},
@@ -117,30 +117,39 @@ impl Attempt {
             if !peer.ip().is_loopback() {
                 continue;
             }
-            let serve = service_fn(|request| {
-                let mut slot = answer.lock().expect("authorization result");
-                let accepted = slot.is_none()
-                    && self.response(&request).is_some_and(|result| {
-                        *slot = Some(result);
-                        true
-                    });
-                let response=Response::builder()
-                    .status(if accepted{StatusCode::OK}else{StatusCode::BAD_REQUEST})
-                    .header(header::CONTENT_TYPE,"text/html; charset=utf-8")
-                    .header(header::CACHE_CONTROL,"no-store")
-                    .header("referrer-policy","no-referrer")
-                    .header("content-security-policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
-                    .header(header::CONNECTION,"close")
-                    .body(Full::new(Bytes::from_static(if accepted{RECEIVED.as_bytes()}else{b"Return to the original sign-in page."})))
+            let serve =
+                |request| {
+                    let mut slot = answer.lock().expect("authorization result");
+                    let accepted = slot.is_none()
+                        && self.response(&request).is_some_and(|result| {
+                            *slot = Some(result);
+                            true
+                        });
+                    let (status, message) = if accepted {
+                        (StatusCode::OK, RECEIVED)
+                    } else {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            "Return to the original sign-in page.",
+                        )
+                    };
+                    let response = Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("referrer-policy", "no-referrer")
+                    .header("content-security-policy", concat!(
+                        "default-src 'none'; style-src 'unsafe-inline'; ",
+                        "script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+                    ))
+                    .header(header::CONNECTION, "close")
+                    .body(Full::new(Bytes::from_static(message.as_bytes())).boxed_unsync())
                     .expect("constant browser response");
-                std::future::ready(Ok::<_, Infallible>(response))
-            });
+                    std::future::ready(Ok::<_, Infallible>(response)).boxed()
+                };
             let _ = timeout(
                 Duration::from_secs(2),
-                hyper::server::conn::http1::Builder::new()
-                    .keep_alive(false)
-                    .max_buf_size(16384)
-                    .serve_connection(TokioIo::new(stream), serve),
+                loopback::serve(stream, 16 * 1024, &serve),
             )
             .await;
             if let Some(result) = answer.lock().expect("authorization result").take() {
@@ -178,9 +187,11 @@ pub(super) async fn connect(router: Router) -> Result<Login, &'static str> {
     let receive = flow.receive(listener);
     tokio::pin!(receive);
     let code = tokio::select! {
-        result=&mut receive=>result?,
-        status=browser.wait()=>{
-            if !status.is_ok_and(|s|s.success()){return Err(FAILED);}
+        result = &mut receive => result?,
+        status = browser.wait() => {
+            if !status.is_ok_and(|s| s.success()) {
+                return Err(FAILED);
+            }
             receive.await?
         }
     };

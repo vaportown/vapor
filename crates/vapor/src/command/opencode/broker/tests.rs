@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -35,8 +37,10 @@ fn ledger(root: &std::path::Path) -> Wallet {
 #[derive(Clone, Copy)]
 enum Outcome {
     Complete,
+    DirectBilling,
     Interrupted,
     Declined,
+    Changed,
     Unavailable,
     WrongModel,
     Truncated,
@@ -89,10 +93,16 @@ impl Fixture {
                         let result = match path.as_str() {
                             "/api/v1/key" => response(
                                 StatusCode::OK,
-                                json!({"data":{"usage_weekly":0,
+                                json!({"data":{"usage_weekly":0,"byok_usage_weekly":0,
                                 "limit_remaining":null,"is_management_key":false,"budgets":[]}}),
                             ),
-                            "/api/v1/models/user" => response(StatusCode::OK, models()),
+                            "/api/v1/models/user" => {
+                                let mut catalog = models();
+                                if matches!(mode, Outcome::Changed) {
+                                    catalog["data"][0]["canonical_slug"] = json!("qwen/unreviewed");
+                                }
+                                response(StatusCode::OK, catalog)
+                            }
                             "/api/v1/credits" => response(
                                 StatusCode::OK,
                                 json!({"data":{"total_credits":balance.load(Ordering::SeqCst),"total_usage":1}}),
@@ -100,7 +110,7 @@ impl Fixture {
                             "/api/v1/generation?id=gen-fixture" => response(
                                 StatusCode::OK,
                                 json!({"data":{
-                                "id":"gen-fixture","model":MODEL,"total_cost":0.014,"cancelled":true}}),
+                                "id":"gen-fixture","model":MODEL,"total_cost":0.014,"is_byok":false,"cancelled":true}}),
                             ),
                             "/api/v1/chat/completions" => {
                                 count.fetch_add(1, Ordering::SeqCst);
@@ -115,7 +125,7 @@ impl Fixture {
                                 assert_eq!(body["max_tokens"], 4096);
                                 let private = json!({"error":{"message":GRANT}});
                                 match mode {
-                                    Outcome::Declined => {
+                                    Outcome::Declined if count.load(Ordering::SeqCst) == 1 => {
                                         response(StatusCode::PAYMENT_REQUIRED, private)
                                     }
                                     Outcome::Unavailable => {
@@ -135,10 +145,14 @@ impl Fixture {
                                         } else {
                                             "stop"
                                         };
-                                        let receipt = json!({"id":"gen-fixture","model":model,
+                                        let mut receipt = json!({"id":"gen-fixture","model":model,
                                             "object":"chat.completion.chunk","created":1,
                                             "choices":[{"index":0,"delta":{},"finish_reason":finish}],
-                                            "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"cost":0.003}});
+                                            "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"cost":0.003,"is_byok":false}});
+                                        if matches!(mode, Outcome::DirectBilling) {
+                                            receipt["usage"] = json!({"cost":0,"is_byok":true,
+                                                "cost_details":{"upstream_inference_cost":0.03}});
+                                        }
                                         let mut wire = format!("data: {event}\n\n");
                                         if !matches!(mode, Outcome::Interrupted) {
                                             wire.push_str(&format!(
@@ -184,7 +198,7 @@ impl Fixture {
 
 async fn request(session: &Session, listener: &TcpListener, token: &str, extra: &str) -> String {
     let addr = listener.local_addr().unwrap();
-    let query=json!({"model":AUTO,"stream":true,"messages":[{"role":"user","content":"private synthetic prompt"}]}).to_string();
+    let query=json!({"model":session.target.model(),"stream":true,"messages":[{"role":"user","content":"private synthetic prompt"}]}).to_string();
     let ((), reply) = tokio::join!(
         async {
             let (socket, peer) = timeout(Duration::from_secs(10), listener.accept())
@@ -279,6 +293,22 @@ async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credenti
 }
 
 #[tokio::test]
+async fn a_zero_credit_charge_can_exceed_the_hold_and_pause_routing() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::DirectBilling).await;
+    let cloud = fixture.cloud(wallet.clone());
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    let _ = request(&s, &l, SESSION, "").await;
+    let state = wallet.read().unwrap();
+    assert!(state.pending.is_none());
+    assert_eq!(state.spent, Usd::budget("0.03").unwrap());
+    assert!(state.paused);
+    assert!(matches!(cloud.reserve("next").await, Err(PAUSED)));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn two_terminals_cannot_both_reserve_the_final_cents() {
     let root = tempfile::tempdir().unwrap();
     let wallet = ledger(root.path());
@@ -321,6 +351,44 @@ async fn truncated_answer_accounts_for_the_receipt_without_requesting_more_token
     assert!(paid.pending.is_none());
     assert_eq!(paid.spent.precise(), "$0.003000000");
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn reject_a_changed_model_before_sending_either_auto_or_a_pin() {
+    for pin in [None, Some(MODEL.to_owned())] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = ledger(root.path());
+        let fixture = Fixture::serve(wallet.clone(), Outcome::Changed).await;
+        let mut cloud = fixture.cloud(wallet.clone());
+        cloud.pin = pin;
+        let (s, l) = session(Target::Cloud(cloud)).await;
+        let reply = request(&s, &l, SESSION, "").await;
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        assert!(wallet.read().unwrap().pending.is_none());
+        assert!(reply.contains("Start OpenCode again"), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn a_payment_refusal_permits_a_retry_but_a_paid_response_does_not() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Declined).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    assert!(
+        !request(&s, &l, SESSION, "")
+            .await
+            .contains("fixture-result")
+    );
+    assert!(wallet.read().unwrap().pending.is_none());
+    assert!(
+        request(&s, &l, SESSION, "")
+            .await
+            .contains("fixture-result")
+    );
+    assert!(request(&s, &l, SESSION, "").await.contains(DUPLICATE));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(wallet.read().unwrap().spent.precise(), "$0.003000000");
 }
 
 #[tokio::test]
