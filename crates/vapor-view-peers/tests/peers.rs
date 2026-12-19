@@ -265,21 +265,36 @@ fn first_video_climb(seed: u64) {
     }
 }
 
-// Independent two-peer handshakes run on the normal Rust test workers.
-macro_rules! video_climbs {
-    ($($test:ident: $seed:literal),+ $(,)?) => {$(
-        #[test]
-        fn $test() { first_video_climb($seed); }
-    )+};
+// Both scenarios use the same seeds. A failure reports the scenario and seed
+// and leaves the other handshakes on the normal Rust test workers.
+macro_rules! relay_trials {
+    ($($seed:literal => $climb:ident, $channel:ident);+ $(;)?) => {
+        $(
+            #[test]
+            fn $climb() { first_video_climb($seed); }
+        )+
+        mod a_channel_opens_under_loss_and_reordering_and_then_carries_bytes_intact {
+            $(
+                #[test]
+                fn $channel() { super::lossy_channel($seed); }
+            )+
+        }
+    };
 }
 
-video_climbs!(
-    video_climbs_from_tcp_41: 41, video_climbs_from_tcp_42: 42,
-    video_climbs_from_tcp_43: 43, video_climbs_from_tcp_44: 44,
-    video_climbs_from_tcp_45: 45, video_climbs_from_tcp_46: 46,
-    video_climbs_from_tcp_47: 47, video_climbs_from_tcp_48: 48,
-    video_climbs_from_tcp_122: 122, video_climbs_from_tcp_239: 239,
-    video_climbs_from_tcp_275: 275, video_climbs_from_tcp_373: 373,
+relay_trials!(
+    41 => video_climbs_from_tcp_41, seed_41;
+    42 => video_climbs_from_tcp_42, seed_42;
+    43 => video_climbs_from_tcp_43, seed_43;
+    44 => video_climbs_from_tcp_44, seed_44;
+    45 => video_climbs_from_tcp_45, seed_45;
+    46 => video_climbs_from_tcp_46, seed_46;
+    47 => video_climbs_from_tcp_47, seed_47;
+    48 => video_climbs_from_tcp_48, seed_48;
+    122 => video_climbs_from_tcp_122, seed_122;
+    239 => video_climbs_from_tcp_239, seed_239;
+    275 => video_climbs_from_tcp_275, seed_275;
+    373 => video_climbs_from_tcp_373, seed_373;
 );
 
 #[test]
@@ -426,18 +441,15 @@ fn data_channel_bytes_survive_loss_and_reordering_and_stay_encrypted_through_tur
     }
 }
 
-#[test]
-fn a_channel_opens_under_loss_and_reordering_and_then_carries_bytes_intact() {
+fn lossy_channel(seed: u64) {
     // Over 200 runs of each of these seeds, every one opened relayed over UDP, in
     // 1.2 s to 22.4 s of virtual time (most within 10 s). The window is five times
     // the longest; virtual time costs nothing while it waits. The run is not
     // repeatable: the stack's own unseeded timers shift which packets are lost.
-    for seed in (41u64..=48).chain([122, 239, 275, 373]) {
-        let mut pair = relayed_pair(seed, lossy());
-        let open = open_relayed_over_udp(&mut pair, Duration::from_secs(120));
-        assert!(open, "seed {seed}: no channel; rungs {:?}", pair.rungs);
-        bytes_cross_intact_and_encrypted(&mut pair, seed);
-    }
+    let mut pair = relayed_pair(seed, lossy());
+    let open = open_relayed_over_udp(&mut pair, Duration::from_secs(120));
+    assert!(open, "seed {seed}: no channel; rungs {:?}", pair.rungs);
+    bytes_cross_intact_and_encrypted(&mut pair, seed);
 }
 
 /// Read whole view messages off the front of a byte stream.
