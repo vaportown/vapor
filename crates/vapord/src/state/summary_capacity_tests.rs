@@ -123,7 +123,7 @@ async fn automatic_summary_can_share_only_a_verified_idle_login() {
 }
 
 // spec[verify summary.turn.automatic] spec[verify helper.headroom]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn restart_requires_the_same_login_a_fresh_meter_and_a_live_wrapper() {
     let dir = tempfile::tempdir().unwrap();
     let (state, account, lease) = fixture(dir.path(), true).await;
@@ -257,12 +257,13 @@ async fn missing_or_invalid_login_evidence_does_not_make_an_open_lease_available
     state.persist().await.unwrap();
     let snapshot = load_snapshot(&path).unwrap();
     let binding = state.inner.runtime.trail_bindings.read().await[&account.id].clone();
-    for replacement in [None, Some("invalid"), Some("{}")] {
+    let key = lease_origins::summary_key(lease.token);
+    assert!(!state.snapshot().await.metadata.contains_key(&key));
+    for replacement in [None, Some("invalid"), Some(&"0".repeat(64))] {
         let mut old = snapshot.clone();
-        assert!(old.metadata.remove("local_summary_owners").is_some());
+        assert!(old.metadata.remove(&key).is_some());
         if let Some(value) = replacement {
-            old.metadata
-                .insert("local_summary_owners".into(), value.into());
+            old.metadata.insert(key.clone(), value.into());
         }
         let local = LocalLeases::default();
         local.restore(&old, state.host_id());
@@ -282,7 +283,7 @@ async fn missing_or_invalid_login_evidence_does_not_make_an_open_lease_available
 }
 
 // spec[verify summary.turn.automatic] spec[verify helper.headroom]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn missing_attention_is_not_an_explicit_idle_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let (state, account, lease) = fixture(dir.path(), false).await;
@@ -414,4 +415,21 @@ async fn idle_status_can_arrive_before_the_empty_prompt_report() {
         capacity.await.is_some(),
         "the same attempt can forecast headroom"
     );
+}
+
+// spec[verify summary.turn.automatic] spec[verify helper.headroom]
+#[tokio::test(start_paused = true)]
+async fn a_prompt_in_flight_between_approval_polls_can_complete_the_forecast() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, account, lease) = fixture(dir.path(), false).await;
+    crate::session_approval::register_test_wrapper(&state, &lease.session_id);
+    test_prompt(&state, &lease, 1, false).await;
+    // The wrapper has left the approval wait to submit its input report.
+    // Start the forecast before that report reaches the host.
+    let (capacity, ()) = tokio::join!(
+        biased;
+        state.helper_capacity_binding(&account.id, None, true),
+        test_prompt(&state, &lease, 2, true),
+    );
+    assert!(capacity.is_some(), "missed the in-flight empty prompt");
 }

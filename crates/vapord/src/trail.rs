@@ -285,7 +285,7 @@ pub(crate) fn local_ready(account: &AccountRecord, host: &vapor_proto::HostId, n
 
 pub(crate) async fn advise(
     accounts: &[AccountRecord],
-    bindings: &std::collections::BTreeMap<vapor_proto::AccountId, Binding>,
+    bindings: &std::collections::HashMap<vapor_proto::AccountId, Binding>,
     host: &vapor_proto::HostId,
     kind: ProviderKind,
     now: u64,

@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Base ffba75fe7d, staged vapord diff SHA-256 15698bee1c611cac. Reviewed the automatic worker, digest reservations, lease ownership, and session input. The packaged cases covered pre-consent exclusion, resumed sign-in, duplicate reports, two chapters, interrupted and oversized turns, withdrawal, and late receipts. A local scripted terminal replay wrote two summaries into one titled chapter across a restart. An unused login took priority. A lost working event kept the display idle but the busy wrapper prevented a reservation. Eight capacity tests covered delayed and missing prompts, enrollment, identity, a new turn during consent, and a new lease during the final check.",
-    "fingerprint": "cf461ba095a47ac14fb2ab262bed3e0f1a90d1cafebf78534ef3bd0939a4a900"
+    "evidence": "Base 951a44259d, staged vapord diff SHA-256 16d380a9c5934c42. Reviewed the automatic worker, digest reservations, lease ownership, and session input. The packaged cases covered pre-consent exclusion, resumed sign-in, duplicate reports, two chapters, interrupted and oversized turns, withdrawal, and late receipts. A local scripted terminal replay wrote two summaries into one titled chapter across a restart. An unused login took priority. A lost working event kept the display idle but the busy wrapper prevented a reservation. Nine capacity tests covered an in-flight prompt between approval polls, delayed and missing prompts, enrollment, identity, a new turn during consent, and a new lease during the final check. Lease and meter lookups use the original profile and payer. Forecasts follow ledger order and the picker tries unused logins first.",
+    "fingerprint": "f28b69bc903d1c8caab86a540566119f62acb8cfe207a48aa15f7dd0a1847278"
   },
   "history.import": {
     "assessment": "supported",
@@ -314,8 +314,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Base ffba75fe7d, staged vapord diff SHA-256 15698bee1c611cac. Reviewed the input offer, writing capture, reader, and link store. The shared check retains the lease, enrollment, and child process tests before an exchange. Only confirmed writing and submitted replies can contribute. Workspace tests covered a draft, interrupted delivery, duplicate submission, stale edits, disabled and reenabled capture, link preferences, the review of both texts, PDF search by page and heading, and passage fallback.",
-    "fingerprint": "54c9232b40c81e39320d60fcbab2ee04d8e233e8f89699f0ebeda979b547e66e"
+    "evidence": "Base 951a44259d, staged vapord diff SHA-256 16d380a9c5934c42. Reviewed the input offer, writing capture, reader, and link store. The shared check retains the lease, enrollment, and child process tests before an exchange. Only confirmed writing and submitted replies can contribute. Workspace tests covered a draft, interrupted delivery, duplicate submission, stale edits, disabled and reenabled capture, link preferences, the review of both texts, PDF search by page and heading, and passage fallback.",
+    "fingerprint": "78794921e1508516754eb1045af37a852a0d795eb0bd331273a34553fbfdc4cf"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -452,8 +452,8 @@
   "mission.spare": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Base ffba75fe7d, staged vapord diff SHA-256 15698bee1c611cac. Reviewed missions/capacity.rs, state.rs, and the allowance checks. The packaged spare case waited for a current priced forecast, the reset window, and interactive reserve, then admitted and settled a calibrated pass. The lease and enrollment tests refused an expired claim and a changed enrollment. The new idle login test allowed a summary while the same login remained unavailable to a spare pass. The disable action removes the capacity condition and preserves the allowance.",
-    "fingerprint": "dff8209a28a9e9204ed1772112a8c8db146d3977d7b37fd9221772d830065439"
+    "evidence": "Base 951a44259d, staged vapord diff SHA-256 16d380a9c5934c42. Reviewed missions/capacity.rs, state.rs, and the allowance checks. The packaged spare case waited for a current priced forecast, the reset window, and interactive reserve, then admitted and settled a calibrated pass. The lease and enrollment tests refused an expired claim and a changed enrollment. The idle login test allowed a summary while the same login remained unavailable to a spare pass. The disable action removes the capacity condition and preserves the allowance.",
+    "fingerprint": "788a883ea5bf8e88a4738f8c5b700061cb8fac6396eedb3f04bc5f9caeb2c8fb"
   },
   "mission.start": {
     "assessment": "supported",
@@ -571,9 +571,9 @@
   },
   "review.passages": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Checked Cumulus 0.16.0 on 6cf28453 and the verification branch. Editing the withdrawal warning alone reopened update.rollback and left the source filter empty. An unmarked heading produced a candidate and preserved the strict export. Field replay and five staged move controls distinguished lost markers, exact exclusions and edited moves. Missing and expired unrelated reviews each blocked the required check. Source edits to scope detection and the required result check reopened this claim.",
-    "fingerprint": "5f69debf6a45c7d29390a9acfcad632456fd7f166e2f6a3f1f8860fee139c089"
+    "date": "2026-12-19",
+    "evidence": "With Cumulus 0.16.0 from the pinned release I replayed the Field guide and all 46 edits for this claim on ffba75fe with the version selector. The withdrawal edit and the CLI heading reopened their passages outside the source filter. Expired and missing pricing reviews each blocked the check. Moving a paragraph lost coverage until I moved its marker. An exact move outside Markdown failed. An edited move appeared as unregistered.",
+    "fingerprint": "7096c5f6013db39e7ceeaa2217587da231d6706a87aedd544288857a7816ffb5"
   },
   "rex.recovery": {
     "assessment": "supported",
@@ -638,8 +638,8 @@
   "sync.live-relay": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "Base 49af985985, staged vapord diff SHA-256 0f644a96f36c23e8. Reviewed lease_origins.rs, relay/privacy.rs, relay.rs, and the service installation checks. The summary fingerprint stays in the private pool file. Relay lease filtering compares the complete local lease. Workspace tests passed for local receipts, hostname replacement, status-only discovery and event filtering, content RPC refusal, opt-in, binding a reinstall to the same sign-in, and signed withdrawal during a reply.",
-    "fingerprint": "d25244ed2b6cc792af58e3a7ee2418df965710e1d0ae5acb66c3e0c086277022"
+    "evidence": "Base 951a44259d, staged vapord diff SHA-256 16d380a9c5934c42. Reviewed lease_origins.rs, relay/privacy.rs, relay.rs, and the installation checks. A private pool save writes one comparison per verified lease. The public snapshot test excludes that metadata. Relay filtering checks the complete lease against the listener receipt. Fifteen relay privacy tests covered discovery, hostname replacement, private edits, status events, restart, and content requests.",
+    "fingerprint": "637c5fb054ae1bf0e50939ae73fc8f52cb6359be470d218844b9d33c8938f5ae"
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",

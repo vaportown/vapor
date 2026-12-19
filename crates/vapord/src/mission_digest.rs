@@ -357,7 +357,7 @@ pub(crate) async fn qualified_helper(
         "unqualified"
     };
     let home = state.effective_home_dir();
-    let mut routes = crate::blocking::run(move || {
+    let routes = crate::blocking::run(move || {
         if family == ModelFamily::Sonnet {
             return mission_routing::summary_routes(
                 &home,
@@ -378,20 +378,18 @@ pub(crate) async fn qualified_helper(
     .ok()
     .and_then(Result::ok)
     .ok_or(waiting)?;
-    if automatic.is_some() {
-        // Keep the catalog order within each group. Try a free login before
-        // sharing a subscription with any open terminal.
-        routes.sort_by_key(|route| {
-            accounts
+    // Partition once, retaining catalog order within each group. Try
+    // unused logins before waiting for proof from an open terminal.
+    let (free, shared): (Vec<_>, Vec<_>) = routes.into_iter().partition(|route| {
+        automatic.is_none()
+            || accounts
                 .iter()
-                .find(|a| a.id == route.account_id)
-                .is_none_or(|a| a.active_sessions != 0)
-        });
-    }
+                .any(|a| a.id == route.account_id && a.active_sessions == 0)
+    });
     let default = Choice::default();
     let choice = automatic.unwrap_or(&default);
     let mut eligible = false;
-    for mut route in routes {
+    for mut route in free.into_iter().chain(shared) {
         // spec[impl helper.no-step-up]
         if family == ModelFamily::Sonnet {
             if !choice.accepts(&route.model) || !route.summary_efforts().any(|e| e == choice.effort)

@@ -9,17 +9,20 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 const KEY: &str = "local_lease_tokens";
-const SUMMARY_OWNERS: &str = "local_summary_owners";
+
+pub(super) fn summary_key(token: LeaseToken) -> String {
+    format!("local_summary_owner.{}", token.0)
+}
 
 struct LocalLease {
     lease: Lease,
-    owner: Option<[u8; 32]>,
+    owner: Option<String>,
 }
 
 // spec[impl summary.turn.automatic] spec[impl helper.headroom]
 // Keep only a per-lease comparison with the original profile and payer.
 // A renewal changes expiry. The other fields must survive a restart intact.
-fn owner(lease: &Lease, binding: &crate::trail::Binding) -> Option<[u8; 32]> {
+fn owner(lease: &Lease, binding: &crate::trail::Binding) -> Option<String> {
     if lease.provider != ProviderKind::Claude {
         return None;
     }
@@ -33,11 +36,11 @@ fn owner(lease: &Lease, binding: &crate::trail::Binding) -> Option<[u8; 32]> {
         &binding.key,
     ))
     .ok()?;
-    Some(Sha256::digest(input).into())
+    Some(format!("{:x}", Sha256::digest(input)))
 }
 
 #[derive(Default)]
-pub(crate) struct LocalLeases(StdMutex<BTreeMap<LeaseToken, LocalLease>>);
+pub(crate) struct LocalLeases(StdMutex<HashMap<LeaseToken, LocalLease>>);
 
 impl LocalLeases {
     pub(crate) fn restore(&self, snapshot: &PoolSnapshot, host: &HostId) {
@@ -47,11 +50,6 @@ impl LocalLeases {
             return;
         };
         if origin == *host {
-            let owners: BTreeMap<LeaseToken, [u8; 32]> = snapshot
-                .metadata
-                .get(SUMMARY_OWNERS)
-                .and_then(|raw| serde_json::from_str(raw).ok())
-                .unwrap_or_default();
             let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
             for lease in &snapshot.leases {
                 if tokens.contains(&lease.token) {
@@ -59,7 +57,14 @@ impl LocalLeases {
                         lease.token,
                         LocalLease {
                             lease: lease.clone(),
-                            owner: owners.get(&lease.token).copied(),
+                            owner: snapshot
+                                .metadata
+                                .get(&summary_key(lease.token))
+                                .filter(|value| {
+                                    value.len() == 64
+                                        && value.bytes().all(|b| b.is_ascii_hexdigit())
+                                })
+                                .cloned(),
                         },
                     );
                 }
@@ -69,24 +74,18 @@ impl LocalLeases {
 
     pub(super) fn save(&self, snapshot: &mut PoolSnapshot, host: &HostId) -> io::Result<()> {
         let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let local: Vec<_> = snapshot
-            .leases
-            .iter()
-            .filter(|lease| {
-                entries
-                    .get(&lease.token)
-                    .is_some_and(|e| &e.lease == *lease)
-            })
-            .map(|lease| lease.token)
-            .collect();
-        let owners: BTreeMap<_, _> = local
-            .iter()
-            .filter_map(|token| Some((*token, entries.get(token)?.owner?)))
-            .collect();
-        if !owners.is_empty() {
-            snapshot
-                .metadata
-                .insert(SUMMARY_OWNERS.into(), serde_json::to_string(&owners)?);
+        let mut local = Vec::new();
+        for lease in &snapshot.leases {
+            if let Some(entry) = entries.get(&lease.token)
+                && entry.lease == *lease
+            {
+                local.push(lease.token);
+                if let Some(owner) = &entry.owner {
+                    snapshot
+                        .metadata
+                        .insert(summary_key(lease.token), owner.clone());
+                }
+            }
         }
         if !local.is_empty() {
             snapshot

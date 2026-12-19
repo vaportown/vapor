@@ -152,9 +152,10 @@ impl Sessions {
         }
         if !*live.prompt.borrow() {
             if let Some(pending) = pending {
-                let receiver = live.prompt.subscribe();
-                live.wake.send(()).ok()?;
-                pending.0.push(receiver);
+                // The wrapper can be between approval polls because it
+                // is already sending the prompt. Keep listening either way.
+                pending.0.push(live.prompt.subscribe());
+                live.wake.send_replace(());
             }
             return None;
         }

@@ -471,8 +471,8 @@ struct RuntimeNotes {
     /// Host-exclusive login slot switch state (e.g., Antigravity).
     slot_switches: crate::slot_switch::SlotSwitchNotes,
     local_leases: LocalLeases,
-    trail_leases: RwLock<BTreeMap<LeaseToken, (String, String)>>,
-    trail_bindings: RwLock<BTreeMap<AccountId, crate::trail::Binding>>,
+    trail_leases: RwLock<HashMap<LeaseToken, (String, String)>>,
+    trail_bindings: RwLock<HashMap<AccountId, crate::trail::Binding>>,
     sync_wake: tokio::sync::Notify,
     sync_activity: StdMutex<crate::sync::Activity>,
     mission_wake: tokio::sync::Notify,
@@ -5237,7 +5237,7 @@ impl DaemonState {
             .0
         };
         let mut native_codex = Vec::new();
-        let mut bindings = BTreeMap::new();
+        let mut bindings = HashMap::new();
         let mut changed = BTreeSet::new();
         let mut local_logins = BTreeMap::new();
         let mut needs_seat_comparison = false;
@@ -5437,9 +5437,14 @@ impl DaemonState {
             drop(current);
             return Ok(self.snapshot().await);
         }
-        let pending: Vec<_> = bindings
+        // The ledger orders the accounts. Follow it, independent of the
+        // order in which the probes completed or the meter index was built.
+        let pending: Vec<_> = accounts
             .iter()
-            .map(|(id, b)| (id.clone(), b.key.clone(), b.at))
+            .filter_map(|account| {
+                let b = bindings.get(&account.id)?;
+                Some((account.id.clone(), b.key.clone(), b.at))
+            })
             .collect();
         *self.inner.runtime.trail_bindings.write().await = bindings;
         if let Some(path) = trail
@@ -5513,7 +5518,7 @@ impl DaemonState {
     fn with_helper_capacity<T>(
         &self,
         ledger: &PoolLedger,
-        bindings: &BTreeMap<AccountId, crate::trail::Binding>,
+        bindings: &HashMap<AccountId, crate::trail::Binding>,
         (id, own): (&AccountId, Option<LeaseToken>),
         automatic: bool,
         mut pending: Option<&mut crate::session_approval::input::PendingPrompts>,
