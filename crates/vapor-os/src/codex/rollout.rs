@@ -169,10 +169,30 @@ mod tests {
             let alias = profile.join("alias");
             symlink(&profile, &alias).unwrap();
             assert!(open(&alias, thread, 512).is_none());
+            // Creation and both chmods can share one filesystem tick. Wait
+            // for a later ctime on a scratch inode without touching the rollout.
+            let ctime = |meta: &fs::Metadata| crate::private_file::file_change_time(meta).unwrap();
+            let before = fs::metadata(&path).unwrap();
+            let clock = tempfile::tempfile_in(&profile).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut probe = clock.metadata().unwrap();
+            while ctime(&probe) <= ctime(&before) {
+                assert!(Instant::now() < deadline, "ctime did not advance");
+                clock.set_len(1 - probe.len()).unwrap();
+                std::thread::yield_now();
+                probe = clock.metadata().unwrap();
+            }
+            drop(clock);
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
             assert!(observe().is_none());
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-            assert!(observe().unwrap().0 != original);
+            let changed = observe().unwrap().0;
+            let after = fs::metadata(&path).unwrap();
+            assert!(changed.writer == original.writer);
+            assert_eq!(before.len(), after.len());
+            assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+            assert_ne!(ctime(&before), ctime(&after));
+            assert!(changed != original);
             let other = directory.join("other");
             fs::hard_link(&path, &other).unwrap();
             assert!(observe().is_none());
