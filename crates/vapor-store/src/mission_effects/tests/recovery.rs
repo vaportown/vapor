@@ -136,6 +136,7 @@ fn interrupted(
 // spec[verify journal.unknown-no-repeat]
 #[test]
 fn lost_ack_never_repeats_and_a_late_receipt_reconciles_the_same_effect() {
+    let mut cases = serde_json::Map::new();
     for allow_requeue in [false, true] {
         let file = Fixture::new();
         let mut receiver = Receiver::default();
@@ -186,7 +187,8 @@ fn lost_ack_never_repeats_and_a_late_receipt_reconciles_the_same_effect() {
         );
         assert_eq!(receiver.applied, receiver.attempts);
         assert_eq!(store.observe_mission_prompts(false, EXPIRY).unwrap(), 0);
-        assert_eq!(receipt(&store, mission, FIRST), unknown);
+        let after_expiry = receipt(&store, mission, FIRST);
+        assert_eq!(after_expiry, unknown);
 
         // Reliable delivery resumes. Give the observer its next turn.
         assert!(
@@ -201,7 +203,27 @@ fn lost_ack_never_repeats_and_a_late_receipt_reconciles_the_same_effect() {
         assert_eq!(result["result"]["delivered"], true);
         assert_eq!(store.observe_mission_prompts(false, EXPIRY + 3).unwrap(), 0);
         assert!(receiver.take(&store, EXPIRY * 2, true).is_none());
+
+        // A late receipt looks identical after a second application. Join the
+        // independent receiver to the journal without exporting keys or text.
+        let key = result["key"].as_str().unwrap();
+        let target = format!("mission/{mission}#{key}");
+        let applications = receiver.applied.iter().filter(|id| **id == target).count();
+        let case = if allow_requeue {
+            "forced_requeue"
+        } else {
+            "recovery"
+        };
+        cases.insert(
+            case.into(),
+            json!({
+                "receipts": [unknown["state"], after_expiry["state"], result["state"]],
+                "delivered": result["result"]["delivered"],
+                "applications": applications,
+            }),
+        );
     }
+    println!("observation {}", Value::Object(cases));
 }
 
 // spec[verify journal.failed-fenced]

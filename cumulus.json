@@ -363,7 +363,8 @@
       "maxAgeDays": 120,
       "statement": "Cumulus traces a Field limit to the guide, reads the pinned trail rule, and compares the index with the locked commit in a trusted spec clone. Both agent guides and the justfile pin the same vlint release. By default, the recipe runs every journey whose command names vapor-tui.",
       "sources": [
-        {"path": ".github/workflows/ci.yml", "range": {"start": "uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08", "end": "- name: Check claim prose and diagram labels apart from wire names"}},
+        {"path": ".github/workflows/ci.yml", "line": "require-ledger: 'true'"},
+        {"path": ".github/workflows/ci.yml", "range": {"start": "uses: vaportown/vapor-spec@5dcc97e812393c90ec67b0453aada4634b792734 # main 2026-12-19", "end": "- name: Check claim prose and diagram labels apart from wire names"}},
         {"path": ".github/workflows/ci.yml", "line": "run: bash scripts/test-cumulus-field.sh"},
         {"path": ".spec/index.json", "pointer": "/statements/trail.identity.one-per-session/text"},
         {"path": ".spec/index.json", "pointer": "/statements/trail.identity.one-per-session/status"},

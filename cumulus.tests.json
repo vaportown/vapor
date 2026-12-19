@@ -1554,6 +1554,13 @@
       "after": "cumulus spec check",
       "expect": ["development.checks"]
     },
+    "spec.ledger-floor": {
+      "path": ".github/workflows/ci.yml",
+      "before": "require-ledger: 'true'",
+      "after": "require-ledger: 'false'",
+      "expect": ["development.checks"],
+      "expectBroken": ["development.checks"]
+    },
     "development.spec-gate": {
       "kind": "document",
       "path": "AGENTS.md",

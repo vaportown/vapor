@@ -6498,18 +6498,31 @@ perl -e '
         );
     }
 
+    // spec[verify session.rotation.at-limit] spec[verify session.switch.no-stale-stop]
+    fn real_pty_codex_progress_after_approval_and_one_timeout_keeps_the_original() {
+        immediate_limit(
+            ProviderKind::Codex,
+            samples::CODEX_IDLE,
+            samples::CODEX_USAGE_LIMIT,
+            BeforeLimit::ApproveThenRecover,
+        );
+    }
+
     #[derive(Clone, Copy)]
     enum BeforeLimit {
         Submit,
         Dismiss,
         Approve,
+        ApproveThenRecover,
     }
 
     fn immediate_limit(provider: ProviderKind, prompt: &str, refusal: &str, action: BeforeLimit) {
+        let recover = matches!(action, BeforeLimit::ApproveThenRecover);
+        let approve = recover || matches!(action, BeforeLimit::Approve);
         let dismiss = matches!(action, BeforeLimit::Dismiss);
         let dir = unique_temp_dir("immediate-limit");
         let store = LocalPoolStore::in_memory();
-        for id in ["a", "b"] {
+        for id in ["a", "b"].into_iter().chain(recover.then_some("c")) {
             let mut harness = make_claude_account(id, id, &dir.join(id));
             harness.provider = provider;
             store.upsert_account(harness).unwrap();
@@ -6546,7 +6559,7 @@ perl -e '
              n=0\nwhile [ ! -f 'start.ok' ]; do n=$((n+1)); [ $n -lt 500 ] || exit 2; sleep 0.01; done\n".to_string()
         };
         let request = if dismiss { "2" } else { "Check both builds" };
-        let approval = if matches!(action, BeforeLimit::Approve) {
+        let approval = if approve {
             let menu = frame_file(
                 &dir,
                 "approval",
@@ -6561,25 +6574,59 @@ perl -e '
         } else {
             String::new()
         };
+        // B never reaches an editor. When B's lease is released, A resumes
+        // work and signals C to show its editor. Keep both pipes open until
+        // the runner has disposed of C, without typing into any client.
+        let release = recover.then(|| signal_fifo(&dir.join("release")));
+        let _resumed = recover.then(|| signal_fifo(&dir.join("resumed")));
+        let c = dir.join("third");
+        let after_limit = if recover {
+            let working = frame_file(&dir, "resumed", samples::CODEX_WORKING);
+            write_executable_script(
+                &c,
+                &format!(
+                    "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n\
+                     IFS= read -r ack < resumed || exit 12\n: > third-input\ncat '{idle}'\n\
+                     dd bs=1 count=1 of=third-input 2>/dev/null\nexit 13\n"
+                ),
+            );
+            format!(
+                "exec 3<release\nIFS= read -r first <&3 || exit 14\n\
+                 cat '{working}'\n\
+                 printf 'ready\\n' > resumed\nIFS= read -r second <&3 || exit 16\nexit 0"
+            )
+        } else {
+            "sleep 12\nexit 5".to_owned()
+        };
         write_executable_script(
             &a,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty -echo\n{entry}cat '{idle}'\n\
              printf '\\033]0;ENTER_PROMPT\\007'\nIFS= read -r line || exit 3\n\
-             [ \"$line\" = '{request}' ] || exit 4\n{approval}cat '{limit}'\nsleep 12\nexit 5\n"
+             [ \"$line\" = '{request}' ] || exit 4\n{approval}cat '{limit}'\n{after_limit}\n"
             ),
         );
         write_executable_script(
             &b,
-            &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\nIFS= read -r line || exit 3\n\
-             printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\n"
-            ),
+            &if recover {
+                format!(
+                    "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n: > second-input\ndd bs=1 count=1 of=second-input 2>/dev/null\nexit 17\n"
+                )
+            } else {
+                format!(
+                    "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\nIFS= read -r line || exit 3\n\
+                 printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\n"
+                )
+            },
         );
         let start = dir.join("start.ok");
         let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
-        if matches!(action, BeforeLimit::Approve) {
+        if approve {
             config.approvals.mode = ApprovalMode::Off;
+        }
+        if recover {
+            // The same deadline must admit C under load after B times out.
+            config.admission_timeout = Duration::from_secs(6);
         }
         config.handoff_dir = dir.join("handoffs");
         config.pace = fast_pace();
@@ -6605,14 +6652,21 @@ perl -e '
             }
             wait("ENTER_PROMPT");
             tx.send(format!("{request}\r").into_bytes()).unwrap();
-            if matches!(action, BeforeLimit::Approve) {
+            if approve {
                 wait("what to do differently (esc)");
                 tx.send(b"y".to_vec()).unwrap();
             }
         });
-        let outcome = PtySessionRunner::new(config, store)
+        let pool = ObservedPool::new(store, release);
+        let exclusions = Arc::clone(&pool.exclusions);
+        let outcome = PtySessionRunner::new(config, pool)
             .with_spawn_customizer(move |harness, mut spec| {
-                let path = if harness.id.0 == "a" { &a } else { &b };
+                let path = match harness.id.0.as_str() {
+                    "a" => &a,
+                    "b" => &b,
+                    "c" if recover => &c,
+                    id => panic!("unexpected harness {id}"),
+                };
                 spec.program = path.to_string_lossy().into_owned();
                 spec
             })
@@ -6620,6 +6674,27 @@ perl -e '
             .unwrap();
         input.join().unwrap();
         assert_eq!(outcome.exit_code, 0, "{}", host.as_string());
+        if recover {
+            let a = AccountId("a".into());
+            let captured = host.as_string();
+            assert!(
+                captured.contains("Original session recovered"),
+                "{captured}"
+            );
+            assert!(!captured.contains("No harness has capacity"), "{captured}");
+            assert_eq!(outcome.active_account_id, a);
+            assert_eq!(outcome.swap_epoch, SwapEpoch(0));
+            assert!(outcome.handoff_receipts.is_empty());
+            assert_eq!(
+                *exclusions.lock().unwrap(),
+                [vec![], vec![a.clone()], vec![a, AccountId("b".into())]]
+            );
+            for path in ["second-input", "third-input"] {
+                let received = fs::read(dir.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+                assert!(received.is_empty(), "replacement received input in {path}");
+            }
+            return;
+        }
         assert_eq!(outcome.active_account_id, AccountId("b".into()));
         assert_eq!(outcome.handoff_receipts.len(), 1);
         assert_eq!(host.as_string().matches("RECEIVED_HANDOFF").count(), 1);
@@ -9337,6 +9412,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_after_a_submitted_turn_without_a_spinner,
         real_pty_codex_refusal_above_the_weekly_meter_switches_once,
         real_pty_codex_refusal_after_an_approval_shortcut_switches_once,
+        real_pty_codex_progress_after_approval_and_one_timeout_keeps_the_original,
         real_pty_claude_menu_after_a_submitted_turn_without_a_spinner,
         real_pty_claude_menu_allows_a_fresh_submission_after_dismissal,
         real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,
