@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-19",
-    "evidence": "budgets.json raises aarch64-apple-darwin executablesMiB 22.5 -> 22.75 and aarch64-unknown-linux-musl 25.5 -> 25.75 for #689 (CI run 50429227565 measured 23,606,128 and 26,803,120 installed bytes). docs/mission-delivery.md rows match jq over releaseTargets; scripts/runtime-sizes.py unchanged; cargo test -p vapor --test release_limits passes.",
-    "fingerprint": "aba8d53386604aaf804c011d4e28278710d0abf8cb128085d577fd2d47249d56"
+    "evidence": "feat/presence-phase2 a81478a8: CI run 50439437070 measured x86_64-unknown-linux-gnu 23,693,400 runtime bytes (job 155632185681) and x86_64-unknown-linux-musl 25,003,072 (job 155632185702), about 100 KB over 22.5 and 23.75 MiB for the attention line and vapor ask turns; aarch64 musl and Apple passed in the same run. Image limits raised one step to 22.75 and 24.0 MiB with notes in budgets.json; docs/mission-delivery.md table matches; installed limits unchanged and met (30,140,528 and 32,727,424 bytes).",
+    "fingerprint": "2046aa870b8bf2e45759e65ed82a422583afe34aee3b164f6b12cdf67d08a6e4"
   },
   "release.shares": {
     "assessment": "supported",
