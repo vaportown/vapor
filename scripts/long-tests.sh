@@ -74,6 +74,7 @@ VAPORD_LONG_RUN=(
   rex_client::tests::missing_replies::refusal_or_lost_reply_then_restart_does_not_fall_back_to_another_launch
   rex_client::tests::missing_replies::retry_failure_does_not_turn_a_missing_launch_receipt_into_a_rejection
   scoped_settings::tests::mission_selection_uses_the_release_available_after_preview
+  state::slot_owner::preview_admission_and_lease_agree_across_a_restart
   state::tests::usage_probes_sync_meter_readiness_across_exhaustion_and_recovery
 )
 

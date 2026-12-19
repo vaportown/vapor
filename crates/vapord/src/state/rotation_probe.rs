@@ -5,9 +5,7 @@
 
 use super::*;
 use vapor_core::lease::provider_readiness;
-use vapor_core::ranking::{
-    account_limit, can_use_frontier, is_account_eligible, lifts_at, operator_hold,
-};
+use vapor_core::ranking::{account_limit, can_use_frontier, lifts_at, operator_hold};
 use vapor_providers::onboarding::{is_retired_managed_codex, rechecking_seat};
 
 // Leave two seconds in the wrapper's five-second request for the selection
@@ -38,8 +36,19 @@ impl DaemonState {
         // The same provider and tier passes apply regardless of health or
         // plugin preference. Never reserve a fallback in the live pool.
         let policy = &self.inner.policy;
+        let slot = vapor_providers::antigravity::slot_admission(&preview, req, true, || {
+            Some(self.host_id().clone())
+        });
         if preview
-            .acquire(req, now, policy)
+            .acquire_with_selection(
+                req,
+                now,
+                policy,
+                vapor_core::lease::LeaseSelection {
+                    slot: &slot,
+                    ..Default::default()
+                },
+            )
             .is_none_or(|next| next.provider == req.provider)
         {
             return Candidates::new();
@@ -67,15 +76,10 @@ impl DaemonState {
                 let mut candidate = (*row).clone();
                 candidate.readiness = AccountReadiness::Ready;
                 candidate.usage = None;
-                is_account_eligible(
-                    &candidate,
-                    &req.host_id,
-                    &req.exclude_accounts,
-                    req.has_queued_images,
-                    now,
-                ) && (req.tier != vapor_proto::ModelTier::Frontier
-                    || (req.allow_model_fallback && policy.allow_model_fallback)
-                    || can_use_frontier(&candidate, policy))
+                slot.eligible(&candidate, req, now)
+                    && (req.tier != vapor_proto::ModelTier::Frontier
+                        || (req.allow_model_fallback && policy.allow_model_fallback)
+                        || can_use_frontier(&candidate, policy))
             })
             .filter_map(|row| Some((row.id.clone(), preview.account_revision(&row.id)?)))
             .collect()
@@ -163,6 +167,23 @@ mod tests {
     use super::*;
     use vapor_proto::{ModelTier, SessionId};
 
+    fn row(id: &str, provider: ProviderKind) -> AccountRecord {
+        AccountRecord {
+            facets: Default::default(),
+            id: AccountId(id.into()),
+            label: id.into(),
+            provider,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        }
+    }
+
     async fn fixture() -> (DaemonState, AcquireLeaseRequest, AccountId) {
         let state = DaemonState::new(Default::default(), None, None)
             .with_plugins(PluginRegistry::from_manifests(Vec::new()));
@@ -177,20 +198,6 @@ mod tests {
             has_queued_images: false,
             ttl_secs: 300,
         };
-        let row = |id: &str, provider| AccountRecord {
-            facets: Default::default(),
-            id: AccountId(id.into()),
-            label: id.into(),
-            provider,
-            host_id: None,
-            pinned_host: None,
-            config_dir: None,
-            readiness: AccountReadiness::Ready,
-            usage: None,
-            active_sessions: 0,
-            active_frontier_sessions: 0,
-            supports_images: true,
-        };
         let now = DaemonState::now_secs();
         let mut ledger = state.ledger().write().await;
         ledger.upsert_account(row("codex:source", req.provider));
@@ -204,6 +211,158 @@ mod tests {
         ledger.upsert_account(row("claude:other", ProviderKind::Claude));
         drop(ledger);
         (state, req, id)
+    }
+
+    // spec[verify harness.slot.exclusive-switching]
+    #[tokio::test]
+    async fn a_legacy_alias_cannot_reopen_an_exclusive_login() {
+        use vapor_core::ranking::hold_readiness;
+        use vapor_proto::{EXCLUSIVE_SLOT_FACET, ProviderKind::Antigravity};
+
+        let (state, mut fallback, peer) = fixture().await;
+        fallback
+            .exclude_accounts
+            .push(AccountId("claude:other".into()));
+        let direct = AcquireLeaseRequest {
+            provider: Antigravity,
+            session_id: SessionId("direct".into()),
+            exclude_accounts: vec![],
+            allow_cross_provider: false,
+            ..fallback.clone()
+        };
+        let legacy = row("antigravity:local", Antigravity);
+        // A foreign enrollment can have an origin without a pin. It must
+        // neither own this slot nor be a way to launch it.
+        let mut remote = row("antigravity:remote", Antigravity);
+        remote.host_id = Some(vapor_proto::HostId("test-other-host".into()));
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger.upsert_account(remote.clone());
+            ledger.upsert_account(legacy.clone());
+        }
+        // A nonlocal listener can place work on the explicit foreign host.
+        let away = AcquireLeaseRequest {
+            host_id: remote.host_id.clone().unwrap(),
+            ..direct.clone()
+        };
+        let other = state
+            .acquire_from(away.clone(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.account_id, remote.id);
+        state.release_lease(other.token).await.unwrap();
+        let first = state.acquire_lease(direct.clone()).await.unwrap().unwrap();
+        assert_eq!(first.account_id, legacy.id);
+        state.release_lease(first.token).await.unwrap();
+
+        let mut owner = row("antigravity:work", Antigravity);
+        state.ledger().write().await.upsert_account(owner.clone());
+        // Two legacy names alone do not establish a unique owner.
+        assert!(state.acquire_lease(direct.clone()).await.unwrap().is_none());
+        for (slot, readiness) in [
+            ("active", hold_readiness("pause".into(), Some(u64::MAX))),
+            ("active", hold_readiness("pause".into(), None)),
+            ("switching", AccountReadiness::Ready),
+            ("parked", AccountReadiness::Ready),
+            ("invalid", AccountReadiness::Ready),
+        ] {
+            owner.facets.insert(
+                EXCLUSIVE_SLOT_FACET.into(),
+                serde_json::json!({"state": slot}),
+            );
+            owner.readiness = readiness;
+            state.ledger().write().await.upsert_account(owner.clone());
+            assert!(
+                state
+                    .ready_catalog_accounts()
+                    .await
+                    .iter()
+                    .all(|a| a.provider != Antigravity)
+            );
+            assert!(state.acquire_lease(direct.clone()).await.unwrap().is_none());
+            assert!(state.acquire_lease(away.clone()).await.unwrap().is_none());
+            assert!(state.rotation_candidates(&fallback).await.is_empty());
+            assert!(
+                state
+                    .acquire_from(fallback.clone(), false)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        owner.readiness = AccountReadiness::Ready;
+        owner.facets.insert(
+            EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state": "active"}),
+        );
+        state.ledger().write().await.upsert_account(owner.clone());
+        assert!(
+            state
+                .rotation_candidates(&fallback)
+                .await
+                .contains_key(&peer)
+        );
+        fallback.exclude_accounts.push(owner.id.clone());
+        assert!(state.acquire_from(fallback, false).await.unwrap().is_none());
+        let lease = state.acquire_lease(direct).await.unwrap().unwrap();
+        assert_eq!(lease.account_id, owner.id);
+        state.ledger().read().await.verify_invariants().unwrap();
+    }
+
+    // spec[verify harness.slot.exclusive-switching]
+    #[tokio::test]
+    async fn slot_placement_keeps_the_wrappers_host_and_other_providers_pins() {
+        use vapor_proto::{EXCLUSIVE_SLOT_FACET, HostId, ProviderKind::Antigravity};
+
+        let (state, mut req, _) = fixture().await;
+        let state = state.with_host_id(HostId("test-installation".into()));
+        req.provider = Antigravity;
+        req.host_id = HostId("local".into());
+        req.allow_cross_provider = false;
+        let mut owner = row("antigravity:work", Antigravity);
+        owner.pinned_host = Some(state.host_id().clone());
+        owner.facets.insert(
+            EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"active"}),
+        );
+        let mut other = row("claude:other", ProviderKind::Claude);
+        other.pinned_host = owner.pinned_host.clone();
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger.upsert_account(owner.clone());
+            ledger.upsert_account(row("antigravity:legacy", Antigravity));
+            ledger.upsert_account(other);
+        }
+        // A remote request cannot turn the literal "local" into an alias
+        // for this installation's pin.
+        assert!(
+            state
+                .acquire_from(req.clone(), false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let lease = state.acquire_lease(req.clone()).await.unwrap().unwrap();
+        assert_eq!(lease.account_id, owner.id);
+        assert_eq!(lease.host_id, req.host_id);
+        state.release_lease(lease.token).await.unwrap();
+        req.provider = ProviderKind::Claude;
+        assert!(state.acquire_lease(req.clone()).await.unwrap().is_none());
+        req.allow_cross_provider = true;
+        let lease = state.acquire_lease(req.clone()).await.unwrap().unwrap();
+        assert_eq!(lease.account_id, owner.id);
+        assert_eq!(lease.host_id, req.host_id);
+        assert_eq!(
+            state
+                .ledger()
+                .read()
+                .await
+                .get_account(&owner.id)
+                .unwrap()
+                .pinned_host,
+            owner.pinned_host
+        );
     }
 
     // spec[verify session.rotation.at-limit]

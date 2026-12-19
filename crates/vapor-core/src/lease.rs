@@ -126,6 +126,60 @@ pub enum RemoveAccountError {
     ActiveSessions(u32),
 }
 
+/// Resolve an exclusive login from all enrollments before ranking. A host
+/// that checked the physical slot can accept its owner's local pin aliases.
+pub enum SlotAdmission {
+    /// Callers without an installation identity keep ordinary host pin checks.
+    ByPin,
+    Unavailable,
+    Owner(AccountId),
+}
+
+impl SlotAdmission {
+    /// A meter refresh can lift a limit, but cannot grant a different host's login.
+    pub fn eligible(&self, acc: &AccountRecord, req: &AcquireLeaseRequest, now_secs: u64) -> bool {
+        let host = match (self, acc.provider) {
+            (SlotAdmission::Unavailable, vapor_proto::ProviderKind::Antigravity) => return false,
+            (SlotAdmission::Owner(owner), vapor_proto::ProviderKind::Antigravity) => {
+                if owner != &acc.id {
+                    return false;
+                }
+                acc.pinned_host.as_ref().unwrap_or(&req.host_id)
+            }
+            _ => &req.host_id,
+        };
+        is_account_eligible(
+            acc,
+            host,
+            &req.exclude_accounts,
+            req.has_queued_images,
+            now_secs,
+        )
+    }
+}
+
+/// Optional inputs to the same selection passes used by the standalone pool.
+pub struct LeaseSelection<'a> {
+    pub slot: &'a SlotAdmission,
+    pub preferred_account: Option<&'a AccountId>,
+    pub health: &'a BTreeMap<AccountId, vapor_proto::HarnessHealthSummary>,
+    pub strategy: vapor_proto::DrainStrategy,
+    pub pressure: vapor_proto::FuelPressureBand,
+}
+
+impl Default for LeaseSelection<'_> {
+    fn default() -> Self {
+        static EMPTY: BTreeMap<AccountId, vapor_proto::HarnessHealthSummary> = BTreeMap::new();
+        Self {
+            slot: &SlotAdmission::ByPin,
+            preferred_account: None,
+            health: &EMPTY,
+            strategy: vapor_proto::DrainStrategy::Spread,
+            pressure: vapor_proto::FuelPressureBand::Abundant,
+        }
+    }
+}
+
 /// Pure in-memory ledger of pooled accounts and active leases with monotonic `LeaseToken` fencing.
 #[derive(Debug, Clone)]
 pub struct PoolLedger {
@@ -579,14 +633,14 @@ impl PoolLedger {
         policy: &RoutingPolicy,
         preferred_account: Option<&AccountId>,
     ) -> Option<Lease> {
-        self.acquire_with_governor(
+        self.acquire_with_selection(
             req,
             now_secs,
             policy,
-            preferred_account,
-            &BTreeMap::new(),
-            vapor_proto::DrainStrategy::Spread,
-            vapor_proto::FuelPressureBand::Abundant,
+            LeaseSelection {
+                preferred_account,
+                ..Default::default()
+            },
         )
     }
 
@@ -602,6 +656,36 @@ impl PoolLedger {
         strategy: vapor_proto::DrainStrategy,
         pressure: vapor_proto::FuelPressureBand,
     ) -> Option<Lease> {
+        self.acquire_with_selection(
+            req,
+            now_secs,
+            policy,
+            LeaseSelection {
+                preferred_account,
+                health,
+                strategy,
+                pressure,
+                slot: &SlotAdmission::ByPin,
+            },
+        )
+    }
+
+    /// Apply the slot decision to each pass, including a plugin preference.
+    /// Keep the request and stored records unchanged for renewal and recovery.
+    pub fn acquire_with_selection(
+        &mut self,
+        req: &AcquireLeaseRequest,
+        now_secs: u64,
+        policy: &RoutingPolicy,
+        selection: LeaseSelection<'_>,
+    ) -> Option<Lease> {
+        let LeaseSelection {
+            preferred_account,
+            health,
+            strategy,
+            pressure,
+            slot,
+        } = selection;
         let effective_policy = RoutingPolicy {
             allow_model_fallback: policy.allow_model_fallback && req.allow_model_fallback,
             allow_cross_provider: policy.allow_cross_provider && req.allow_cross_provider,
@@ -621,6 +705,9 @@ impl PoolLedger {
         } else {
             crate::health::rank_accounts_with_health(&all_accounts, health, strategy, now_secs)
         };
+        // Resolve eligibility once for all three passes. Preference, a lower
+        // tier, and cross-provider fallback cannot promote a second name.
+        ranked.retain(|acc| slot.eligible(acc, req, now_secs));
         // Stable preference among otherwise eligible candidates. Keep the existing
         // provider/tier fallback ordering and the same admission checks below.
         if let Some(preferred) = preferred_account {
@@ -633,13 +720,6 @@ impl PoolLedger {
             .copied()
             .find(|acc| {
                 acc.provider == req.provider
-                    && is_account_eligible(
-                        acc,
-                        &req.host_id,
-                        &req.exclude_accounts,
-                        req.has_queued_images,
-                        now_secs,
-                    )
                     && (effective_tier != ModelTier::Frontier
                         || can_use_frontier(acc, &effective_policy))
             })
@@ -650,16 +730,7 @@ impl PoolLedger {
                     ranked
                         .iter()
                         .copied()
-                        .find(|acc| {
-                            acc.provider == req.provider
-                                && is_account_eligible(
-                                    acc,
-                                    &req.host_id,
-                                    &req.exclude_accounts,
-                                    req.has_queued_images,
-                                    now_secs,
-                                )
-                        })
+                        .find(|acc| acc.provider == req.provider)
                         .map(|acc| (acc.id.clone(), acc.provider, ModelTier::Standard))
                 } else {
                     None
@@ -671,16 +742,7 @@ impl PoolLedger {
                     ranked
                         .iter()
                         .copied()
-                        .find(|acc| {
-                            acc.provider != req.provider
-                                && is_account_eligible(
-                                    acc,
-                                    &req.host_id,
-                                    &req.exclude_accounts,
-                                    req.has_queued_images,
-                                    now_secs,
-                                )
-                        })
+                        .find(|acc| acc.provider != req.provider)
                         .map(|acc| {
                             let tier = if effective_policy.allow_model_fallback {
                                 crate::fuel_governor::modulate_model_tier(
@@ -1205,6 +1267,67 @@ mod tests {
                 .readiness,
             AccountReadiness::Ready
         );
+    }
+
+    #[test]
+    fn governor_keeps_exact_host_pins_when_reducing_the_tier() {
+        let mut ledger = PoolLedger::new();
+        let mut other = make_account("a", ProviderKind::Claude);
+        other.pinned_host = Some(HostId("elsewhere".into()));
+        ledger.upsert_account(other.clone());
+        ledger.upsert_account(make_account("b", ProviderKind::Claude));
+        let lease = ledger
+            .acquire_with_governor(
+                &make_req("s", ProviderKind::Claude, ModelTier::Frontier),
+                100,
+                &RoutingPolicy::default(),
+                Some(&other.id),
+                &BTreeMap::new(),
+                vapor_proto::DrainStrategy::SequentialDrain,
+                vapor_proto::FuelPressureBand::Conserving,
+            )
+            .unwrap();
+        assert_eq!(lease.tier, ModelTier::Standard);
+        assert_eq!(lease.account_id.0, "b");
+    }
+
+    // spec[verify harness.slot.exclusive-switching]
+    #[test]
+    fn a_preference_and_a_tier_fallback_cannot_change_the_host_login() {
+        use ProviderKind::Antigravity;
+        let mut ledger = PoolLedger::new();
+        let legacy = make_account("a", Antigravity);
+        let mut owner = make_account("b", Antigravity);
+        owner.pinned_host = Some(HostId("installation".into()));
+        ledger.upsert_account(legacy.clone());
+        ledger.upsert_account(owner.clone());
+
+        let mut req = make_req("s", Antigravity, ModelTier::Frontier);
+        let policy = RoutingPolicy {
+            frontier_sessions_per_account: 0,
+            ..Default::default()
+        };
+        let acquire = |ledger: &mut PoolLedger, req: &AcquireLeaseRequest, slot: &SlotAdmission| {
+            ledger.acquire_with_selection(
+                req,
+                100,
+                &policy,
+                LeaseSelection {
+                    slot,
+                    preferred_account: Some(&legacy.id),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(acquire(&mut ledger, &req, &SlotAdmission::Unavailable).is_none());
+        let local = SlotAdmission::Owner(owner.id.clone());
+        let lease = acquire(&mut ledger, &req, &local).unwrap();
+        assert_eq!(lease.account_id, owner.id);
+        assert_eq!(lease.host_id, req.host_id);
+        assert_eq!(lease.tier, ModelTier::Standard);
+        req.exclude_accounts.push(owner.id);
+        assert!(acquire(&mut ledger, &req, &local).is_none());
+        assert!(ledger.verify_invariants().is_ok());
     }
 
     #[test]

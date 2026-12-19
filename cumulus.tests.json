@@ -7762,15 +7762,29 @@
     },
     "pool.local-choice": {
       "path": "crates/vapor/src/client.rs",
-      "before": "Ok(guard.ledger.acquire(&req, now, &policy))",
-      "after": "Ok(None)",
+      "before": ".acquire_with_selection(&req, now, &policy, selection))",
+      "after": ".acquire(&req, now, &policy))",
       "expect": ["pool.local"],
       "expectBroken": ["pool.local"]
     },
+    "pool.slot-owner": {
+      "path": "crates/vapor-providers/src/antigravity.rs",
+      "before": "if local || placement_here {",
+      "after": "if local && placement_here {",
+      "expect": ["pool.local", "pool.ranking"],
+      "expectBroken": []
+    },
+    "pool.slot-alias": {
+      "path": "crates/vapor-core/src/lease.rs",
+      "before": "if owner != &acc.id {",
+      "after": "if owner == &acc.id {",
+      "expect": ["pool.local", "pool.ranking"],
+      "expectBroken": []
+    },
     "pool.local-strategy": {
       "path": "crates/vapor-core/src/lease.rs",
-      "before": "vapor_proto::DrainStrategy::Spread,\n            vapor_proto::FuelPressureBand::Abundant,",
-      "after": "vapor_proto::DrainStrategy::SequentialDrain,\n            vapor_proto::FuelPressureBand::Abundant,",
+      "before": "strategy: vapor_proto::DrainStrategy::Spread,",
+      "after": "strategy: vapor_proto::DrainStrategy::SequentialDrain,",
       "expect": ["pool.local"],
       "expectBroken": []
     },
@@ -13267,9 +13281,16 @@
     },
     "mission.preview-owner": {
       "path": "crates/vapor-providers/src/mission_routing.rs",
-      "before": "let owner = antigravity::native_owner(local.iter().copied()).map(|row| &row.id);",
+      "before": "let owner = antigravity::local_owner(accounts.iter(), install, hostname).map(|row| &row.id);",
       "after": "let owner = None;",
       "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.origin-before-pin": {
+      "path": "crates/vapor-providers/src/antigravity.rs",
+      "before": "Some(origin) => Some(origin) == installation || origin.0 == hostname,",
+      "after": "Some(_) => local(row),",
+      "expect": ["mission.families", "pool.local", "pool.ranking"],
       "expectBroken": []
     },
     "mission.preview-priority": {
