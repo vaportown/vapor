@@ -723,7 +723,11 @@ mod turn_tests {
         let log = seen.clone();
         tokio::spawn(async move {
             for reply in replies {
-                let (mut stream, _) = listener.accept().await.unwrap();
+                let (mut stream, _) =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                        .await
+                        .expect("the client connects within 10 s")
+                        .unwrap();
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
                 let (head, body) = loop {
