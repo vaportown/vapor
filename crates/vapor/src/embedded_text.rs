@@ -1,7 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Text the CLI reads only when a person requests the guide or a history import.
+//! Text the CLI decompresses only on request.
+
+use crate::completions::Shell;
 
 fn decode(bytes: &[u8], size: usize) -> Result<String, String> {
     miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, size)
@@ -9,6 +11,27 @@ fn decode(bytes: &[u8], size: usize) -> Result<String, String> {
         .filter(|text| text.len() == size)
         .and_then(|text| String::from_utf8(text).ok())
         .ok_or_else(|| "Cannot read an embedded Vapor resource. Reinstall Vapor.".into())
+}
+
+macro_rules! generated_text {
+    ($name:literal) => {
+        decode(
+            include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".z")),
+            include!(concat!(env!("OUT_DIR"), "/", $name, ".len")),
+        )
+    };
+}
+
+pub(crate) fn help() -> Result<String, String> {
+    generated_text!("help")
+}
+
+pub(crate) fn completion(shell: Shell) -> Result<String, String> {
+    match shell {
+        Shell::Bash => generated_text!("bash"),
+        Shell::Zsh => generated_text!("zsh"),
+        Shell::Fish => generated_text!("fish"),
+    }
 }
 
 pub(crate) fn guide() -> Result<String, String> {
@@ -25,6 +48,16 @@ pub(crate) fn importer() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_completions_match_the_generator_byte_for_byte() {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            assert_eq!(
+                completion(shell).unwrap(),
+                crate::completions::generate(shell)
+            );
+        }
+    }
 
     #[test]
     fn embedded_text_matches_both_sources_byte_for_byte() {
