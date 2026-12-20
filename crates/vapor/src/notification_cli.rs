@@ -31,8 +31,9 @@ const HELP: &str = "Read and act on what needs you on this host.
 ls lists open records, newest first; --all adds resolved ones. status prints the
 needs-you count every surface shows. ack marks a record seen; it stays open, still
 counts, and is reminded until it resolves. snooze hides it until the time given,
-then it returns. answer applies once: a second answer is refused and names the
-first. --seen refuses the answer if the record changed after the version you read.
+then it returns. The first answer wins. If another client answers first, look for
+already_resolved_elsewhere and the recorded answer in resolution. --seen refuses
+an answer if the open record changed after the version you read.
 A session's own token cannot answer. Answers print as JSON.";
 
 const ASK_HELP: &str = "Ask the person a question and wait for the answer.
@@ -419,8 +420,42 @@ async fn send(client: &VaporClient, path: &str, body: &Value) -> Result<Value, S
             Duration::from_secs(10),
         )
         .await?;
-    let text = answer(status, &reply)?;
+    write_result(path, status, &reply)
+}
+
+fn write_result(path: &str, status: u16, reply: &[u8]) -> Result<Value, String> {
+    if status == 409
+        && let Some(result) = answered_elsewhere(path, reply)
+    {
+        return Ok(result);
+    }
+    let text = answer(status, reply)?;
     serde_json::from_str(&text).map_err(|e| format!("The daemon's answer was not JSON: {e}."))
+}
+
+// A changed question and an expired one also return 409. Only report a winner
+// when the host supplied the same answer on the exact record we tried to answer.
+// spec[impl notification.answer.first-wins]
+fn answered_elsewhere(path: &str, reply: &[u8]) -> Option<Value> {
+    let id = path
+        .strip_prefix("/v2/notifications/")?
+        .strip_suffix("/answer")?;
+    let response: Value = serde_json::from_slice(reply).ok()?;
+    let record = &response["notification"];
+    if record["id"] != id
+        || record["state"] != "resolved"
+        || record["resolution"] != response["resolution"]
+    {
+        return None;
+    }
+    let resolution: vapor_notify::Resolution =
+        serde_json::from_value(response["resolution"].clone()).ok()?;
+    if resolution.reason != vapor_notify::Reason::Answered
+        || resolution.action.as_deref().is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    Some(json!({"id": id, "disposition": "already_resolved_elsewhere", "resolution": resolution}))
 }
 
 /// Waits for the answer to record `id`, a minute at a time, up to `limit` seconds
@@ -900,6 +935,61 @@ mod tests {
             assert_eq!(body["request"]["answer"]["kind"], kind);
         }
         assert!(ask(&args("Ready? --expires-at 2026-02-31T00:00:00.000Z")).is_err());
+    }
+
+    // spec[verify notification.answer.first-wins]
+    #[test]
+    fn losing_an_answer_race_reports_the_recorded_answer() {
+        let (path, _) = write(notification(&args("answer ntf_1 --choose Postgres")).unwrap());
+        let first = json!({"reason":"answered","action":"choose","value":"SQLite",
+                           "at":"2026-12-20T02:03:04.000Z"});
+        let record =
+            json!({"id":"ntf_1","state":"resolved","resolution":first,"body":"private context"});
+        let won = json!({"notification":record});
+        let conflict = json!({"error":"already resolved","resolution":first,"notification":record});
+        let parse = |path: &str, code, value: &Value| {
+            write_result(path, code, &serde_json::to_vec(value).unwrap())
+        };
+        assert_eq!(parse(&path, 200, &won).unwrap(), won);
+        let expected =
+            json!({"disposition":"already_resolved_elsewhere","id":"ntf_1","resolution":first});
+        assert_eq!(parse(&path, 409, &conflict).unwrap(), expected);
+
+        for route in [
+            "/v2/notifications/ntf_2/answer",
+            "/v2/notifications/ntf_1/acknowledge",
+            "/v2/notifications/ntf_1/resolve",
+            "/v2/notifications",
+        ] {
+            assert!(parse(route, 409, &conflict).is_err());
+        }
+        assert!(parse(&path, 403, &conflict).is_err());
+        assert!(
+            parse(
+                &path,
+                409,
+                &json!({"error":"changed","notification":record})
+            )
+            .is_err()
+        );
+        let mut open = conflict.clone();
+        open["notification"]["state"] = json!("open");
+        assert!(parse(&path, 409, &open).is_err());
+        let mut inconsistent = conflict.clone();
+        inconsistent["notification"]["resolution"]["value"] = json!("Postgres");
+        assert!(parse(&path, 409, &inconsistent).is_err());
+        for invalid in [
+            json!(null),
+            json!({"reason":"answered"}),
+            json!({"reason":"answered","at":"2026-12-20T02:03:04.000Z"}),
+            json!({"reason":"answered","action":"","at":"2026-12-20T02:03:04.000Z"}),
+            json!({"reason":"expired","at":"2026-12-20T02:03:04.000Z"}),
+        ] {
+            let mut other = conflict.clone();
+            other["notification"]["resolution"] = invalid.clone();
+            other["resolution"] = invalid;
+            assert!(parse(&path, 409, &other).is_err());
+        }
     }
 
     #[test]
