@@ -5728,11 +5728,11 @@ impl DaemonState {
         // of sign-in under the lease still fails the comparison below, and a restored
         // Claude lease anchors only to the profile and payer saved with the pool.
         let mut leases = self.inner.runtime.trail_leases.write().await;
-        if !leases.contains_key(&token) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = leases.entry(token) {
             if self.local_leases().saved_owner_differs(lease, bound) {
                 return None;
             }
-            leases.insert(token, (key.clone(), bound.key.clone()));
+            slot.insert((key.clone(), bound.key.clone()));
         }
         let (initial_profile, initial_account) = leases.get(&token)?;
         if initial_profile != key || initial_account != &bound.key {
