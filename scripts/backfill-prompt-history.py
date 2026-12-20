@@ -171,9 +171,9 @@ def main():
         p.error("Invalid time interval")
     if (
         subprocess.check_output([args.trail, "--version"]).strip()
-        != b"vapor-trail 0.6.16"
+        != b"vapor-trail 0.6.17"
     ):
-        p.error("Trail 0.6.16 is required")
+        p.error("Trail 0.6.17 is required")
     if not args.source_counts_only:
         # Verify this exact host can authenticate the caller before replaying source
         # text. An empty plan is in-memory and cannot create a retained index.

@@ -2780,8 +2780,8 @@
       "statement": "Vapor stages a versioned Trail reader beside the CLI. The staging script and history importer use the release checksums for the selected target.",
       "sources": [
         {"path": "scripts/stage-trail.sh", "range": {"start": "x86_64-pc-windows-msvc) suffix=.exe ;;", "end": "mv -f \"$stage\" \"$dest/$name\""}},
-        {"path": "scripts/test-release-archive.py", "line": "assert subprocess.check_output([str(extracted / \"vapor\"), \"trail\", \"--version\"], text=True, timeout=10).strip() == \"vapor-trail 0.6.16\""},
-        {"path": "scripts/stage-trail.sh", "line": "version=0.6.16"},
+        {"path": "scripts/test-release-archive.py", "line": "assert subprocess.check_output([str(extracted / \"vapor\"), \"trail\", \"--version\"], text=True, timeout=10).strip() == \"vapor-trail 0.6.17\""},
+        {"path": "scripts/stage-trail.sh", "line": "version=0.6.17"},
         {"path": "scripts/stage-trail.sh", "line": "name=vapor-trail-$version$suffix"},
         {"path": ".github/workflows/windows-host-qualification.yml", "line": "run: sh scripts/stage-trail.sh target/windows-trail x86_64-pc-windows-msvc"},
         {"path": ".github/workflows/windows-host-qualification.yml", "range": {"start": "$files += $reader[0].FullName", "end": "throw \"The extracted Windows Trail reader differs from the release pin.\""}},

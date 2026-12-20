@@ -218,26 +218,26 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "PR 726 adds LocalLeases::saved_owner_differs in crates/vapord/src/state/lease_origins.rs, a read-only check of the saved lease owner called only from trail_lease_binding (state.rs). It does not touch automatic summaries, consent, allowances, revocation, or fuel reservation; git diff origin/main on the file shows only that addition. Passages unchanged.",
-    "fingerprint": "58c0f853d5ae964440c2eb18c37a1b6379e284917058361af91a5ab5f334f3c5"
+    "evidence": "Reopened only by the trail.bundle pin. Trail v0.6.17 (tag on e21a4074, published 2026-12-20T13:04Z) differs from v0.6.16 only by the read-only quota-windows command (src/quota_windows.rs, src/cli.rs, src/lib.rs, tests, README) and the version bump; git diff v0.6.16 v0.6.17 touches no sync, index, pricing, text, or approval code.",
+    "fingerprint": "f449fdbdfb3faf14fc8850b80afe12273728375e23183970d5dec46d1d6d6909"
   },
   "history.import": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "Checked 0f19d719 with the pinned Trail 0.6.16 reader. The packaged test refused a session caller and returned only the human prompt. The importer rejected a mismatched checksum and version. A synthetic client received 65 prompts in two pages in plan mode. After an append the refresh retried the original 65 IDs only, left the index unchanged, and a repeated apply reported zero changes. The limits test covered escaped requests over 5 MiB, interruption, ordered splitting and retry.",
-    "fingerprint": "164cc06eef1ec72911d9623752ed7c28b373d73ad96630541e5335a5f3b9a454"
+    "date": "2026-12-20",
+    "evidence": "scripts/backfill-prompt-history.py now requires vapor-trail 0.6.17, matching the pinned reader; only the version string changed. Trail v0.6.17 (tag on e21a4074, published 2026-12-20T13:04Z) differs from v0.6.16 only by the read-only quota-windows command (src/quota_windows.rs, src/cli.rs, src/lib.rs, tests, README) and the version bump; git diff v0.6.16 v0.6.17 touches no sync, index, pricing, text, or approval code.",
+    "fingerprint": "4ea3e9b517aba86d14b757226bb0b00bc4f8683427cfb6a56e8eba2c2c70c295"
   },
   "history.original": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "In tree 35b9b315 on 3faa13af with Trail 0.6.16 I compared the selectors in test-chapter-reader.py with each reply. The synthetic long turn, compact caption, media-only reply, and three separate attachments passed. Source withdrawal and stale revisions denied expansion. The scoped reader received the selected assistant content without the prompt or attachment bytes.",
-    "fingerprint": "ed951ac49c39aee1c4b1c9ac48c3f30ebcd1e2623ad63fe2b9622c86862a175c"
+    "date": "2026-12-20",
+    "evidence": "Reopened only by the trail.bundle pin. Trail v0.6.17 (tag on e21a4074, published 2026-12-20T13:04Z) differs from v0.6.16 only by the read-only quota-windows command (src/quota_windows.rs, src/cli.rs, src/lib.rs, tests, README) and the version bump; git diff v0.6.16 v0.6.17 touches no sync, index, pricing, text, or approval code.",
+    "fingerprint": "2070defb9e51d82f65feb9f42214b0190a83dcf2454748ba0a4dd45f26de74a6"
   },
   "history.timeline": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "On the 35b9b315 package, test-chapter-reader.py followed two switches and a return to the first conversation. The reader refused a changed binding and withdrew the earlier selection when its source disappeared. On the same reader code the find-session journey replayed a 100-column overview, two earlier turns at 32 columns, withdrawal, timeout, and a stale response after retry.",
-    "fingerprint": "cfe934ce1b8d1e4466c1657c71cfeb0cab1d474b6116ff2aa032c755f4567486"
+    "date": "2026-12-20",
+    "evidence": "Reopened only by the trail.bundle pin. Trail v0.6.17 (tag on e21a4074, published 2026-12-20T13:04Z) differs from v0.6.16 only by the read-only quota-windows command (src/quota_windows.rs, src/cli.rs, src/lib.rs, tests, README) and the version bump; git diff v0.6.16 v0.6.17 touches no sync, index, pricing, text, or approval code.",
+    "fingerprint": "cf59a48fe4a29e5becef0da50c9e8479868a2ee54fc34984823a3d4d2472cdea"
   },
   "install.directory": {
     "assessment": "supported",
@@ -685,21 +685,21 @@
   },
   "trail.approvals": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "On the 35b9b315 package, Vapor requested text. Two standalone Trail approvals omitted summary, client reason, directory, and rationale by default and retained all four on request. Repeating the IDs added no rows. I compared the capability check and error paths with the writer tests. The wait replay reported 35 observed seconds and five unknown waits.",
-    "fingerprint": "903c2386db84cdc24db6f40e4caf2ea875ca83a594f71dbb1bde3c0fcf98d2a2"
+    "date": "2026-12-20",
+    "evidence": "Trail v0.6.17 (tag on e21a4074, published 2026-12-20T13:04Z) differs from v0.6.16 only by the read-only quota-windows command (src/quota_windows.rs, src/cli.rs, src/lib.rs, tests, README) and the version bump; git diff v0.6.16 v0.6.17 touches no sync, index, pricing, text, or approval code. Vapor's approval writer is unchanged in this PR.",
+    "fingerprint": "b7ad3901a972ee9dcfb79d09745023abcf9c1bb3692108229a7f8014ed513224"
   },
   "trail.bundle": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "Vapor 0.7.77 from base 3faa13af bundles the immutable Trail 0.6.16 release at ac0fd8d9. I matched all five executable digests and the four wheel payloads, ran stage-trail.sh for each target, and compared the extracted Windows reader with its pin. Missing and incorrect digests left the installed copy intact. The paired Apple CLI reported 0.6.16. I upgraded six disposable indexes from 0.6.14, 0.6.15, and Vapor 0.7.76. Older readers refused sync and rebuild after revision 6.",
-    "fingerprint": "b944f5bd12163013f12220136a651af3a9c86875c8ca4552efeb1de0f0c5b345"
+    "date": "2026-12-20",
+    "evidence": "All five digests in scripts/trail-release.sha256 equal the release SHA256SUMS and shasum of the downloaded immutable assets. scripts/stage-trail.sh staged vapor-trail-0.6.17 for aarch64-apple-darwin into an empty directory, and it prints vapor-trail 0.6.17. The provider EXECUTABLE, test-install.py, test-release-archive.py, and backfill-prompt-history.py all name 0.6.17. Trail v0.6.17 (tag on e21a4074, published 2026-12-20T13:04Z) differs from v0.6.16 only by the read-only quota-windows command (src/quota_windows.rs, src/cli.rs, src/lib.rs, tests, README) and the version bump; git diff v0.6.16 v0.6.17 touches no sync, index, pricing, text, or approval code.",
+    "fingerprint": "bb4769946f9bf42b2220f4f539c652eb85be0edc68b83f2887eb22655d2e2107"
   },
   "trail.record": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "The staged 0.6.16 reader on the 0.7.77 candidate on 3faa13af counted three visible calls. Two prices summed to 800 fuel, one price was missing, and the filtered reply added nothing. Status and UTC filters agreed. One fuel is one cent at the catalog rates. On-demand text left no copy, opt-in text survived a default rebuild, and sparse quota readings gave an unknown forecast.",
-    "fingerprint": "33e3f97ade3f84038c7e9db7576babd1ee9d92c313b184088513e667025bf83b"
+    "date": "2026-12-20",
+    "evidence": "Trail v0.6.17 (tag on e21a4074, published 2026-12-20T13:04Z) differs from v0.6.16 only by the read-only quota-windows command (src/quota_windows.rs, src/cli.rs, src/lib.rs, tests, README) and the version bump; git diff v0.6.16 v0.6.17 touches no sync, index, pricing, text, or approval code. The staged 0.6.17 reader synced an empty disposable home with exit 0, status reported 0 priced calls, and quota-windows returned an empty list with the same rate basis.",
+    "fingerprint": "52c01d8b3e6d018eb2ad00787db89cb8c8bea40a89a4af8964251b1363a1acc5"
   },
   "trigger.output": {
     "assessment": "supported",
