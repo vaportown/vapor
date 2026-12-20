@@ -212,9 +212,31 @@ fn request(
     }
 }
 
+const PROJECT_ID: &str = "VAPOR_OPENCODE_PROJECT_ID";
+
+// Read "." for the CLI. The process still holds the
+// directory even if someone replaces that path while a terminal starts.
+fn project_id(path: &Path) -> io::Result<(u64, u64)> {
+    private_file::directory_identity(&fs::metadata(path)?)
+        .ok_or_else(|| io::ErrorKind::Unsupported.into())
+}
+
 pub(super) fn handoff(source: Source) -> Result<i32, String> {
     crate::client::require_person_context("OpenCode")?;
-    let response = request(source, paid_gate, present);
+    let response = match project_id(Path::new(".")) {
+        Ok((device, inode))
+            if std::env::var_os(PROJECT_ID).is_none_or(|value| {
+                value == std::ffi::OsStr::new(&format!("{device}:{inode}"))
+            }) =>
+        {
+            request(source, paid_gate, |page| present(page, (device, inode)))
+        }
+        _ => Handoff {
+            version: 1,
+            source,
+            status: Status::Blocked,
+        },
+    };
     println!(
         "{}",
         serde_json::to_string(&response).map_err(|_| "Could not report the terminal request.")?
@@ -243,7 +265,8 @@ pub(super) fn setup(page: Page) -> Result<i32, String> {
             Gate::Ready { .. } => (),
         }
     }
-    if !matches!(present(page), Ok(Status::Requested)) {
+    let result = project_id(Path::new(".")).and_then(|id| present(page, id));
+    if !matches!(result, Ok(Status::Requested)) {
         return Err(format!(
             "Could not confirm a separate terminal. Check for an open window. If needed, run vapor opencode {} in a personal terminal.",
             page.argument()
@@ -261,9 +284,15 @@ const SCRIPT: &str = "OpenCode.command";
 
 // A fixed file name is the only argument the desktop sees. The executable
 // and project are links in a private directory, never interpolated into shell
-// input. An optional score is rendered from the parsed integer. Acknowledge
-// only after resolving both links, so the caller can remove the directory.
-fn prepare(dir: &Path, exe: &Path, project: &Path, page: Page) -> io::Result<PathBuf> {
+// input. Only parsed numbers enter the script. Check the directory we actually
+// entered before acknowledging it, while the CLI still holds the original.
+fn prepare(
+    dir: &Path,
+    exe: &Path,
+    project: &Path,
+    page: Page,
+    (device, inode): (u64, u64),
+) -> io::Result<PathBuf> {
     if !exe.is_absolute()
         || !project.is_absolute()
         || exe
@@ -274,6 +303,12 @@ fn prepare(dir: &Path, exe: &Path, project: &Path, page: Page) -> io::Result<Pat
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let stat = match Platform::current() {
+        Platform::MacOs => "/usr/bin/stat -f '%Ud:%Ui' .",
+        Platform::Linux if Path::new("/usr/bin/stat").is_file() => "/usr/bin/stat -c '%d:%i' .",
+        Platform::Linux => "/bin/stat -c '%d:%i' .",
+        _ => return Err(io::ErrorKind::Unsupported.into()),
+    };
     update::symlink(exe, &dir.join("client"))?;
     update::symlink(project, &dir.join("project"))?;
     let path = dir.join(SCRIPT);
@@ -282,7 +317,11 @@ fn prepare(dir: &Path, exe: &Path, project: &Path, page: Page) -> io::Result<Pat
 set -eu
 dir=${{0%/*}}
 client=$(/usr/bin/readlink "$dir/client")
+unset {PROJECT_ID}
 cd -P "$dir/project"
+actual=$({stat})
+[ "$actual" = "{device}:{inode}" ]
+[ . -ef "$dir/project" ]
 /bin/mkdir "$dir/ready"
 exec "$client" opencode {}
 "#,
@@ -311,7 +350,7 @@ fn terminal(platform: Platform, path: &Path) -> io::Result<Command> {
 }
 
 // Only failures before a successful spawn can rule out an open terminal.
-fn present(page: Page) -> io::Result<Status> {
+fn present(page: Page, project: (u64, u64)) -> io::Result<Status> {
     // Do not open a personal window for an alternate home or relay user.
     let home = paths::account_home().ok_or(io::ErrorKind::NotFound)?;
     if std::env::var_os("HOME").as_deref() != Some(home.as_os_str()) {
@@ -332,6 +371,7 @@ fn present(page: Page) -> io::Result<Status> {
         &update::running_program()?.canonicalize()?,
         &std::env::current_dir()?,
         page,
+        project,
     )?;
     let child = terminal(platform, &script)?.spawn()?;
     Ok(acknowledge(
@@ -515,6 +555,34 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_project_cannot_acknowledge_or_start_a_terminal() {
+        if !matches!(Platform::current(), Platform::MacOs | Platform::Linux) {
+            return;
+        }
+        for (page, link) in [(Page::Local, false), (Page::Auto, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().join("chosen");
+            fs::create_dir(&folder).unwrap();
+            let id = project_id(&folder).unwrap();
+            let script = prepare(root.path(), Path::new("/bin/echo"), &folder, page, id).unwrap();
+            fs::rename(&folder, root.path().join("original")).unwrap();
+            if link {
+                update::symlink(root.path(), &folder).unwrap();
+            } else {
+                fs::create_dir(&folder).unwrap();
+            }
+            let result = Command::new("/bin/sh")
+                .arg(script)
+                .env_clear()
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(!root.path().join("ready").exists());
+            assert!(result.stdout.is_empty());
+        }
+    }
+
+    #[test]
     fn desktop_receives_only_a_fixed_action_and_handles_project_names_as_data() {
         if !matches!(Platform::current(), Platform::MacOs | Platform::Linux) {
             return;
@@ -523,7 +591,7 @@ mod tests {
         let project = root.path().join("repo $(printf other) ' & $HOME");
         fs::create_dir(&project).unwrap();
         let exe = root.path().join("client $(printf unexpected) '");
-        fs::write(&exe, "#!/bin/sh\npwd -P\nprintf '%s\\n' \"$@\"\n").unwrap();
+        fs::write(&exe, "#!/bin/sh\n[ -z \"$VAPOR_OPENCODE_PROJECT_ID\" ] || exit 17\npwd -P\nprintf '%s\\n' \"$@\"\n").unwrap();
         fs::set_permissions(&exe, private_file::directory_permissions().unwrap()).unwrap();
         for (page, action) in [
             (Page::Connect, "login"),
@@ -534,7 +602,14 @@ mod tests {
             (Page::Credits, "credits"),
         ] {
             let directory = tempfile::tempdir_in(root.path()).unwrap();
-            let script = prepare(directory.path(), &exe, &project, page).unwrap();
+            let script = prepare(
+                directory.path(),
+                &exe,
+                &project,
+                page,
+                project_id(&project).unwrap(),
+            )
+            .unwrap();
             assert!(private_file::is_private(&script.metadata().unwrap()).unwrap());
             for platform in [Platform::Linux, Platform::MacOs] {
                 let cmd = terminal(platform, &script).unwrap();
@@ -547,6 +622,7 @@ mod tests {
             let result = Command::new("/bin/sh")
                 .arg(&script)
                 .env_clear()
+                .env(PROJECT_ID, "untrusted")
                 .output()
                 .unwrap();
             assert!(result.status.success());
@@ -561,7 +637,14 @@ mod tests {
         }
         let directory = tempfile::tempdir_in(root.path()).unwrap();
         let vanished = root.path().join("missing");
-        let script = prepare(directory.path(), &exe, &vanished, Page::Auto).unwrap();
+        let script = prepare(
+            directory.path(),
+            &exe,
+            &vanished,
+            Page::Auto,
+            project_id(&project).unwrap(),
+        )
+        .unwrap();
         let result = Command::new("/bin/sh")
             .arg(&script)
             .env_clear()

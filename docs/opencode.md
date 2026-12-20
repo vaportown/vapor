@@ -55,6 +55,9 @@ On macOS or Linux, read `vapor opencode --help` first. If it lists the exact com
 Choose `vapor opencode setup local --json` for Ollama or `vapor opencode setup auto --json` for paid OpenRouter Auto. Only a local app or personal terminal can request this reply. An agent can use the setup commands above.
 
 <!-- claim[opencode.supervised] -->
+An app can pass `VAPOR_OPENCODE_PROJECT_ID` to that command alone. Use the chosen folder’s device and inode as unsigned decimal numbers in the form `device:inode`, without leading zeros. An invalid or mismatched value returns `blocked` before any request. The value grants no access. The terminal checks the folder again before acknowledging it.
+
+<!-- claim[opencode.supervised] -->
 Exit 0 means Vapor returned one line of JSON. Check version 1, the chosen source (`ollama` or `openrouter`), and the status. For example, during OpenRouter sign-in on this computer, Auto returns `{"version":1,"source":"openrouter","status":"busy"}`.
 
 <!-- claim[opencode.supervised] -->

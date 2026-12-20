@@ -141,8 +141,9 @@ def replay(vapor, opencode, home, unit):
                TERM="xterm-256color", LANG="en_US.UTF-8",
                OPENROUTER_API_KEY="ignored", OPENCODE_CONFIG_CONTENT="invalid")
 
-    def check(*args, status=0):
-        result = subprocess.run(command + list(args), env=env, cwd=home, timeout=90,
+    def check(*args, status=0, project=None):
+        caller = env if project is None else dict(env, VAPOR_OPENCODE_PROJECT_ID=project)
+        result = subprocess.run(command + list(args), env=caller, cwd=home, timeout=90,
                                 stdin=subprocess.DEVNULL, capture_output=True)
         require(result.returncode == status, f"Unexpected exit for {args}")
         return result
@@ -162,8 +163,8 @@ def replay(vapor, opencode, home, unit):
     require(b"setup auto --min-terminal-score <percent>" in help_text
             and b"OpenRouter bills per request" in help_text
             and b"outside the subscription pool" in help_text, "Missing launch or billing guidance")
-    def app_handoff(page, status):
-        result = check("setup", page, "--json")
+    def app_handoff(page, status, project=None):
+        result = check("setup", page, "--json", project=project)
         source = {"local": "ollama", "auto": "openrouter"}[page]
         line = json.dumps(dict(version=1, source=source, status=status), separators=(",", ":"))
         require(result.stdout == (line + "\n").encode() and not result.stderr,
@@ -282,6 +283,18 @@ def replay(vapor, opencode, home, unit):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         app_handoff("auto", "busy")
         app_handoff("local", "blocked")
+        # Use the paid lock to distinguish a valid folder expectation from
+        # one that must stop before probing the paid profile or the desktop.
+        stat = os.stat(home)
+        device = stat.st_dev & 0xffffffff if sys.platform == "darwin" else stat.st_dev
+        identity = f"{device}:{stat.st_ino}"
+        app_handoff("auto", "busy", identity)
+        for wrong in ("", "0" + identity, "+" + identity, identity + " ", identity + ":0",
+                      f"{device}:{stat.st_ino + 1}", f"{device + 1}:{stat.st_ino}", os.fsdecode(b"\xff")):
+            app_handoff("auto", "blocked", wrong)
+            app_handoff("local", "blocked", wrong)
+        require(b"in progress" in check("setup", "auto", project="invalid").stdout,
+                "A local app precondition changed the plain setup command")
         busy = agent("status").stdout
         both_sources(busy)
         require(b"in progress" in busy and b"vapor opencode resolve" not in busy,
