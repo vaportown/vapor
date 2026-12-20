@@ -437,6 +437,8 @@
       "maxAgeDays": 120,
       "statement": "Cumulus reports edits to a passage even when its sources match. The source filter omits these edits. On pull requests, the coverage step compares tracked Markdown with the base revision and flags matching text that lost its last claim. It catches a tracked file that leaves the registry at the same path or in an unambiguous staged move with identical contents. A candidate points to an unmarked use of a search term on either side of an edit. It leaves the exit code unchanged. The required check also catches unrelated expired or missing reviews.",
       "sources": [
+        {"path": "scripts/check-journey-claims.py"},
+        {"path": "scripts/fixtures/terminal-journey-mutations.json"},
         {"path": ".github/workflows/ci.yml", "range": {"start": "required:", "end": "raise SystemExit(f\"Unexpected selection or result: {', '.join(failed)}\")"}},
         {"path": ".github/workflows/ci.yml", "line": "pull_request:"},
         {"path": ".github/workflows/ci.yml", "range": {"start": "pull_request:", "end": "workflow_dispatch:"}},
