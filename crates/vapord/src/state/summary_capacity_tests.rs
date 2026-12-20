@@ -172,9 +172,12 @@ async fn restart_requires_the_same_login_a_fresh_meter_and_a_live_wrapper() {
         available().await.is_some(),
         "the same wrapper confirms its empty prompt"
     );
-    assert!(restored.trail_lease_binding(lease.token).await.is_none());
+    // A fresh reading verifies the lease's payer again, so Trail keeps attributing
+    // the wrapped session's calls after the restart.
+    assert!(restored.trail_lease_binding(lease.token).await.is_some());
     meter(&restored, &account, "different").await;
     assert!(available().await.is_none());
+    assert!(restored.trail_lease_binding(lease.token).await.is_none());
     restored.persist().await.unwrap();
     drop(restored);
     let again = reload();

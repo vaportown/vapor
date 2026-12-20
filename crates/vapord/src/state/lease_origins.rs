@@ -132,6 +132,20 @@ impl LocalLeases {
         })
     }
 
+    /// Whether the saved profile and payer of `lease` name someone other than `binding`.
+    /// False when nothing was saved, as for a lease acquired between meter refreshes.
+    pub(super) fn saved_owner_differs(
+        &self,
+        lease: &Lease,
+        binding: &crate::trail::Binding,
+    ) -> bool {
+        self.0.lock().is_ok_and(|entries| {
+            entries.get(&lease.token).is_some_and(|e| {
+                e.lease == *lease && e.owner.is_some() && e.owner != owner(lease, binding)
+            })
+        })
+    }
+
     pub(super) fn renewed(&self, lease: &Lease) {
         if let Some(known) = self
             .0

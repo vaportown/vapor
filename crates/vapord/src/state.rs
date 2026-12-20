@@ -20,6 +20,8 @@ mod rotation_probe;
 mod slot_owner;
 #[cfg(test)]
 mod summary_capacity_tests;
+#[cfg(test)]
+mod trail_lease_tests;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -5719,7 +5721,19 @@ impl DaemonState {
             .filter(|b| ledger.account_revision(&account.id) == Some(b.revision))?
             .current(account, now)?;
         let key = bound.profile_key.as_ref()?;
-        let leases = self.inner.runtime.trail_leases.read().await;
+        // Anchor a lease to the first profile and payer verified while it is held. A
+        // lease acquired between meter refreshes has none yet, and a restarted daemon
+        // keeps leases but not payers, which never reach the pool file. Without this,
+        // either lease stays unattributed for the rest of its session. A later change
+        // of sign-in under the lease still fails the comparison below, and a restored
+        // Claude lease anchors only to the profile and payer saved with the pool.
+        let mut leases = self.inner.runtime.trail_leases.write().await;
+        if let std::collections::hash_map::Entry::Vacant(slot) = leases.entry(token) {
+            if self.local_leases().saved_owner_differs(lease, bound) {
+                return None;
+            }
+            slot.insert((key.clone(), bound.key.clone()));
+        }
         let (initial_profile, initial_account) = leases.get(&token)?;
         if initial_profile != key || initial_account != &bound.key {
             return None;

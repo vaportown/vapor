@@ -575,6 +575,8 @@ impl Tracker {
         };
         probe.sample(transport, token, session, source);
         self.timing = probe.timing;
+        // Keep a payer change this sample saw, so the periodic sample honours it too.
+        self.first_payer = probe.first_payer;
     }
 
     /// Observe both ends. Nothing before the first sample, after a swap, or on a
@@ -1310,6 +1312,126 @@ mod tests {
         drop(writer_scope);
         assert_eq!(writable_files(source.pid), Some(Vec::new()));
         assert_eq!(transport.1.load(Ordering::Relaxed), 4);
+    }
+
+    /// A lease's payer is fixed at its first verified sample. A different payer under the
+    /// same lease, seen by a periodic sample or by a completed turn, stops attribution for
+    /// that lease, even if the first payer returns.
+    #[test]
+    fn a_payer_change_under_one_lease_stops_attribution_for_that_lease() {
+        use std::io::Write;
+        use std::sync::Mutex;
+        use vapor_proto::{
+            AccountRecord, AcquireLeaseRequest, Lease, LeaseToken, SessionId, TrailLeaseBinding,
+        };
+
+        struct Probe(Mutex<TrailLeaseBinding>);
+        impl vapor_core::PoolTransport for Probe {
+            fn acquire_lease(&self, _: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+                unreachable!()
+            }
+            fn renew_lease(&self, _: LeaseToken, _: u64) -> Result<bool, String> {
+                unreachable!()
+            }
+            fn release_lease(&self, _: LeaseToken) -> Result<(), String> {
+                unreachable!()
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+                unreachable!()
+            }
+            fn trail_binding(&self, _: LeaseToken) -> Option<TrailLeaseBinding> {
+                Some(self.0.lock().unwrap().clone())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().canonicalize().unwrap();
+        let health = vapor_store::local_health::Development::in_state(&profile);
+        health.configure(true).unwrap();
+        let timing = crate::health::NativeTiming::new(health.permit().unwrap(), None);
+        let mut tracker = Tracker {
+            native_conversation: None,
+            previous: None,
+            first_payer: None,
+            executable: None,
+            timing: Some(timing),
+        };
+        let id = vapor_providers::trail::new_claude_id(&[]).unwrap();
+        std::fs::create_dir(profile.join("sessions")).unwrap();
+        let path = profile.join(format!("sessions/rollout-example-{id}.jsonl"));
+        let mut writer = std::fs::File::create(&path).unwrap();
+        let _writer_scope = writer_for(0, Some(path.clone()));
+        writeln!(writer, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai","cwd":"/"}})).unwrap();
+        let source = NativeSource {
+            harness: "test".into(),
+            mission_run_id: None,
+            kind: ProviderKind::Codex,
+            bin: "mock".into(),
+            cwd: "/".into(),
+            explicit_id: None,
+            pid: 0,
+            profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
+            profile,
+        };
+        let session = SessionId("test".into());
+        let binding = |account: char| TrailLeaseBinding {
+            provider: source.kind,
+            session_id: session.clone(),
+            profile_key: source.profile_key.clone(),
+            daemon_host: vapor_proto::HostId("example".into()),
+            account: account.to_string().repeat(64),
+            acquired_at: 10,
+            observed_at: 11,
+        };
+        let transport = Probe(Mutex::new(binding('a')));
+        let turn = |writer: &mut std::fs::File, name: &str| {
+            for (kind, extra) in [
+                ("task_started", serde_json::json!({})),
+                (
+                    "task_complete",
+                    serde_json::json!({"completed_at":13,"duration_ms":1000,"time_to_first_token_ms":110}),
+                ),
+            ] {
+                let mut payload = serde_json::json!({"type":kind,"turn_id":name,"started_at":12});
+                payload
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                writeln!(
+                    writer,
+                    "{}",
+                    serde_json::json!({"type":"event_msg","payload":payload})
+                )
+                .unwrap();
+            }
+        };
+        let count = || {
+            health
+                .report(Default::default())
+                .unwrap()
+                .current
+                .output
+                .first_token_ms
+                .count
+        };
+        tracker.sample(&transport, LeaseToken(1), &session, &source);
+        turn(&mut writer, "first");
+        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
+        assert_eq!(count(), 1, "the first payer's turn is measured");
+
+        // Another sign-in is seen only by the completed-turn sample.
+        *transport.0.lock().unwrap() = binding('b');
+        turn(&mut writer, "second");
+        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
+        *transport.0.lock().unwrap() = binding('a');
+        turn(&mut writer, "third");
+        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
+        tracker.sample(&transport, LeaseToken(1), &session, &source);
+        assert_eq!(
+            count(),
+            1,
+            "nothing after the payer changed under the lease"
+        );
     }
 
     #[test]

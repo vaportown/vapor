@@ -217,9 +217,9 @@
   },
   "history.automatic": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "Reviewed the worker, prompt guards and session check together on 4b5d3f13 with the Rex update. The automatic and digest replays covered pre-consent exclusion, capacity, resumed sign-in, interrupted and oversized turns, turn-only recovery and withdrawal. Session callers can read only two status labels. Publishing and withdrawing the two chapters no longer writes to Rex. The label stays tied to the public session name. The tests retain idle login, busy wrapper, fresh meter and consent boundary checks.",
-    "fingerprint": "a12f828cbf88a05d200a4742f468edeef9f955e28b3e66c8974a7d339563aa32"
+    "date": "2026-12-20",
+    "evidence": "PR 726 adds LocalLeases::saved_owner_differs in crates/vapord/src/state/lease_origins.rs, a read-only check of the saved lease owner called only from trail_lease_binding (state.rs). It does not touch automatic summaries, consent, allowances, revocation, or fuel reservation; git diff origin/main on the file shows only that addition. Passages unchanged.",
+    "fingerprint": "58c0f853d5ae964440c2eb18c37a1b6379e284917058361af91a5ab5f334f3c5"
   },
   "history.import": {
     "assessment": "supported",
@@ -637,9 +637,9 @@
   },
   "sync.live-relay": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "Base 951a44259d, staged vapord diff SHA-256 16d380a9c5934c42. Reviewed lease_origins.rs, relay/privacy.rs, relay.rs, and the installation checks. A private pool save writes one comparison per verified lease. The public snapshot test excludes that metadata. Relay filtering checks the complete lease against the listener receipt. Fifteen relay privacy tests covered discovery, hostname replacement, private edits, status events, restart, and content requests.",
-    "fingerprint": "637c5fb054ae1bf0e50939ae73fc8f52cb6359be470d218844b9d33c8938f5ae"
+    "date": "2026-12-20",
+    "evidence": "PR 726 adds LocalLeases::saved_owner_differs in crates/vapord/src/state/lease_origins.rs, a read-only check of the saved lease owner called only from trail_lease_binding (state.rs). No relay, live access, content choice, or cutover path calls it; git diff origin/main on the file shows only that addition. Passages unchanged.",
+    "fingerprint": "74ac967147e218b64c4bf7ca298d3fd513ebfeed43bd3074cac69b3f10ea869d"
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",
