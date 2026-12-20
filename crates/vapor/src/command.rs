@@ -236,6 +236,9 @@ enum Command {
     Doctor {
         json: bool,
     },
+    CodexDoctor {
+        json: bool,
+    },
     Telemetry(Vec<String>),
     Completions(crate::completions::Action),
     Update(Vec<String>),
@@ -473,6 +476,15 @@ fn parse_doctor_args<I>(iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
 {
+    let mut iter = iter.peekable();
+    if iter.next_if(|word| word == "codex").is_some() {
+        return match (iter.next().as_deref(), iter.next()) {
+            (None, None) => Ok(Command::CodexDoctor { json: false }),
+            (Some("--json"), None) => Ok(Command::CodexDoctor { json: true }),
+            (Some("-h" | "--help"), None) => Ok(Command::Help),
+            _ => Err("usage: vapor doctor codex [--json]".into()),
+        };
+    }
     let mut json = false;
     for flag in iter {
         match flag.as_str() {
@@ -1412,6 +1424,7 @@ pub async fn run_from_env() -> ExitCode {
                 | Command::Completions(_)
                 | Command::DescribeFact
                 | Command::LocalFacts
+                | Command::CodexDoctor { .. }
                 | Command::SessionsView(_)
                 | Command::SessionApproval(_)
                 | Command::SessionInput(_)
@@ -2476,6 +2489,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Health(request) => request.run(),
         Command::HostHealth => crate::host_health::run(),
         Command::HostHealthRecord(recording) => recording.run(),
+        Command::CodexDoctor { json } => Ok(crate::doctor::codex::run(json)),
         Command::Doctor { json } => {
             let report = collect_doctor_report().await;
             if json {
@@ -4936,6 +4950,21 @@ mod tests {
             parse_args(vec_s(&["doctor", "--help"])).unwrap(),
             Command::Help
         );
+    }
+
+    #[test]
+    fn doctor_codex_is_opt_in_and_accepts_no_program_or_repair_flags() {
+        for args in [vec!["doctor", "codex"], vec!["doctor", "codex", "--json"]] {
+            assert!(parse_args(vec_s(&args)).is_ok(), "{args:?}");
+        }
+        for args in [
+            vec!["doctor", "codex", "--repair"],
+            vec!["doctor", "codex", "--json", "other"],
+            vec!["doctor", "codex", "./codex"],
+            vec!["doctor", "--json", "codex"],
+        ] {
+            assert!(parse_args(vec_s(&args)).is_err(), "{args:?}");
+        }
     }
 
     #[test]

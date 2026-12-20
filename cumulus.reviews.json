@@ -13,9 +13,9 @@
   },
   "cli.doctor": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Exercised vapor doctor --json with a disposable database, four harnesses and a loopback daemon. Browser offline left the daemon and harness totals readable. Mission diagnostics counted one unlinked session and one older pass with shadow or on, and omitted the count with off. Stopping the daemon reported an error. The store digest and directory stayed unchanged. The Mission storage tests also cover damaged rows, restarts and tombstones.",
-    "fingerprint": "45ead4f4e2e319c811548078360fe866c239111e3da13e414ba58acfeae5e5cb"
+    "date": "2026-12-20",
+    "evidence": "Eight signed 0.7.82 reports matched the unchanged general doctor path with four synthetic harnesses. An offline browser kept the snapshot readable, an offline daemon produced error status with exit zero, and Mission gaps appeared only in shadow and on modes. On the new Linux build, the private PATH replay distinguished no command, an external wrapper and a package before and after helper recovery. A later helper could not rescue an incomplete first package. Nothing ran the wrapper, printed the private path or changed the home. All 26 focused tests and 54 checks on the generated Bash, Zsh and Fish scripts passed.",
+    "fingerprint": "c8bc6e6cb5b75d5246f57dfdddce4c002d0e3b368450df4a42201750687fefee"
   },
   "development.checks": {
     "assessment": "supported",
@@ -572,8 +572,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "In temporary edits on 65bc173d, I falsely claimed the reply confirmed a completed session or approved a charge. Each edit reopened only opencode.supervised. Cumulus 0.16.0 and 0.18.0 passed 1,990 shared cases and 26 journey probes. The Field replay verified citations, reusable keys, moved text, and evidence invalidation. Coverage found no lost passages across 60 documents. All 74 CI scope tests passed on the initial handoff branch. The command selectors and required approval logic are unchanged.",
-    "fingerprint": "58c6c7574c0e5ed1449040b7ff406b2e5c0518d87ad0d4c656fad9338559bdac"
+    "evidence": "On b94a9399, changing the terminal replay to accept any helper farther down PATH reopened only cli.doctor. The shared edit tests caught a misleading wrapper recommendation. Cumulus 0.16.0 and 0.18.0 passed 1,994 shared cases and 27 journey probes. Both reported zero coverage gaps in 60 documents. The Field replay verified citations, moved text, reusable keys, and evidence invalidation. All 74 CI selection tests passed.",
+    "fingerprint": "05ccca90c7c2deed72b3cda42a9ea18d4bd456bfbb68409481bf403c9abf9e57"
   },
   "rex.recovery": {
     "assessment": "supported",
@@ -668,8 +668,8 @@
   "telemetry.events": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "The benchmark reader is an explicitly passive command in telemetry.rs 60fa07ce. It returns before recorder initialization and the passive check also skips completion events. The README lists the new exception. The enumerated command-name test passed, including the passive assertion. All 55 vapor-telemetry tests passed, including the event envelope and synthetic crash/path filters. The same benchmark JSON returned from wrapped and OpenCode contexts with network, writes, and Keychain access blocked and with an empty temporary profile. No event schema changed.",
-    "fingerprint": "d41bd80fcbdb8de525253509151260dca949f1b387cdcc87dea71e2fbee02455"
+    "evidence": "Checked the CLI disclosure, command classification and panic hook. Both doctor codex and opencode benchmarks skip initialization and completion recording. The isolated Linux package replay ran with default telemetry settings and a blocked pairing file, leaving the home unchanged. All 55 telemetry tests passed, including synthetic paths, addresses, credentials and message length limits. A separate offline debug process emitted three contained exceptions, kept only the relative source filenames and line numbers, withheld the dynamic message and recorded doctor once on the first main thread failure. The worker left the command open.",
+    "fingerprint": "57bf0b2dba5407025307702be5bfe28f618728edd892268a0d7e02502b0b33ea"
   },
   "telemetry.identity": {
     "assessment": "supported",

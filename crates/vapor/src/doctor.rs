@@ -7,6 +7,8 @@
 //! produces a structured [`DoctorReport`] that can be rendered as a crisp status
 //! table or pretty JSON.
 
+pub(crate) mod codex;
+
 use crate::client::{
     DAEMON_URL_ENV, DEFAULT_DAEMON_URL, DaemonEndpoint, http_request_async_with_timeout,
 };

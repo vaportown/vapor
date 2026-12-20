@@ -5641,6 +5641,19 @@
       "expect": ["cli.doctor"],
       "expectBroken": []
     },
+    "doctor.codex-missing-helper": {
+      "path": "crates/vapor/src/doctor/codex.rs",
+      "before": "Ok(Status::HelperMissing)",
+      "after": "Ok(Status::HelperFound)",
+      "expect": ["cli.doctor"]
+    },
+    "doctor.codex-wrapper": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "An `external` command may be a working wrapper.",
+      "after": "An `external` command must be replaced.",
+      "expect": ["cli.doctor"]
+    },
     "doctor.json-flag": {
       "path": "crates/vapor/src/command.rs",
       "before": "Ok(Command::Doctor { json })",
@@ -9871,6 +9884,20 @@
       "before": "if self.signed_in_before && !signed_in_now",
       "after": "if !signed_in_now",
       "expect": ["telemetry.identity"],
+      "expectBroken": []
+    },
+    "telemetry.passive-codex": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "| CODEX_DOCTOR\n",
+      "after": "| \"doctor recovery\"\n",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.passive-opencode": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "| OPENCODE_BENCHMARKS\n",
+      "after": "| \"opencode setup\"\n",
+      "expect": ["telemetry.events"],
       "expectBroken": []
     },
     "telemetry.passive-health": {
