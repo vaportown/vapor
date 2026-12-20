@@ -9,7 +9,7 @@ use hyper::{Request, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{net::Ipv4Addr, time::Duration};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use vapor_providers::{
     digest::{self, Attempt, Input, Usage},
     opencode::local::{Device, Installed},
@@ -99,8 +99,16 @@ async fn check(port: u16, item: &Installed) -> Option<LocalModel> {
     })
 }
 
-async fn available(port: u16, expected: Option<&LocalModel>, prompt: &str) -> Option<LocalModel> {
-    let tags = request(port, "/api/tags", None, 2 * 1024 * 1024).await?;
+async fn available(
+    port: u16,
+    expected: Option<&LocalModel>,
+    prompt: &str,
+    shorter: Option<&str>,
+) -> Option<LocalModel> {
+    let deadline = Instant::now() + CHECK;
+    let tags = timeout_at(deadline, request(port, "/api/tags", None, 2 * 1024 * 1024))
+        .await
+        .ok()??;
     let entries = tags["models"].as_array()?;
     // Reject a second tag with the same name even if that entry is a
     // cloud alias that the installed-only parser would otherwise skip.
@@ -118,27 +126,54 @@ async fn available(port: u16, expected: Option<&LocalModel>, prompt: &str) -> Op
         let weights = candidates
             .iter()
             .find(|item| **item == selected.device.weights)?;
-        return check(port, weights).await.filter(|model| model == selected);
+        return timeout_at(deadline, check(port, weights))
+            .await
+            .ok()?
+            .filter(|model| model == selected);
     }
-    // A small, installed model may fit the device but not this turn.
-    // Keep looking inside the same bounded metadata probe. Once selected,
-    // the launch path above rechecks only those exact weights.
+    // Prefer the full excerpt anywhere in the bounded search. Remember
+    // the first shorter fit without requesting another list or sending text.
+    let mut backup = None;
     for weights in candidates.iter().take(4) {
-        if let Some(model) = check(port, weights).await
-            && model.context(prompt).is_some()
-        {
+        // A slow later model cannot invalidate an earlier verified fit.
+        // No candidate gets a separate time budget.
+        let Ok(checked) = timeout_at(deadline, check(port, weights)).await else {
+            break;
+        };
+        let Some(model) = checked else {
+            continue;
+        };
+        if model.context(prompt).is_some() {
             return Some(model);
         }
+        if backup.is_none() && shorter.and_then(|part| model.context(part)).is_some() {
+            backup = Some(model);
+        }
     }
-    None
+    backup
 }
 
-pub(crate) async fn probe(input: &Input<'_>) -> Option<LocalModel> {
+pub(crate) async fn probe<'i>(
+    input: &'i Input<'i>,
+    abbreviated: Option<&'i Input<'i>>,
+) -> Option<(LocalModel, &'i Input<'i>)> {
+    probe_at(PORT, input, abbreviated).await
+}
+
+async fn probe_at<'i>(
+    port: u16,
+    input: &'i Input<'i>,
+    abbreviated: Option<&'i Input<'i>>,
+) -> Option<(LocalModel, &'i Input<'i>)> {
     let prompt = digest::prompt(input).ok()?;
-    timeout(CHECK, available(PORT, None, &prompt))
-        .await
-        .ok()
-        .flatten()
+    let shorter = abbreviated.and_then(|part| digest::prompt(part).ok());
+    let model = available(port, None, &prompt, shorter.as_deref()).await?;
+    let chosen = if model.context(&prompt).is_some() {
+        input
+    } else {
+        abbreviated?
+    };
+    Some((model, chosen))
 }
 
 fn answer_format() -> Value {
@@ -224,10 +259,8 @@ async fn run_at(
     }
     let prompt = digest::prompt(input)?;
     let context = model.context(&prompt).ok_or(UNAVAILABLE)?;
-    timeout(CHECK, available(port, Some(model), &prompt))
+    available(port, Some(model), &prompt, None)
         .await
-        .ok()
-        .flatten()
         .ok_or(UNAVAILABLE)?;
     let payload = json!({"model":model.id,"stream":false,"think":false,"format":answer_format(),
         "options":{"num_ctx": context, "num_predict":OUTPUT,"temperature":0},

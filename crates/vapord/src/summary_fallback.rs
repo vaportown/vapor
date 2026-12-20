@@ -72,7 +72,7 @@ impl Job<'_> {
             }
             let family = match destination {
                 Fallback::Opencode => {
-                    if let Some(model) = opencode::probe(input).await {
+                    if let Some((model, input)) = opencode::probe(input, abbreviated).await {
                         return Ok(Selection {
                             helper: Helper::Local(model),
                             input,
@@ -653,6 +653,24 @@ mod tests {
         }
         let preview = local_preview("claude:sample", response.clone(), captions.clone());
         assert!(preview.contains(&response) && preview.contains(&captions));
+    }
+
+    #[test]
+    fn local_backup_alone_can_fit_a_structured_response_without_losing_the_question() {
+        let request = "Explain the data";
+        let response = format!("{}Continue?", "[\"a\",\"b\",\"c\"],\n".repeat(900));
+        let (prompt, answer) = model_text(request, &response, "", 2_000_000);
+        let bytes = prompt.len() + answer.len();
+        let backup =
+            |helpers: &[Fallback], bytes| backup_excerpt(helpers, bytes, request, &response, "");
+        assert!(backup(&[], bytes).is_none());
+        assert!(backup(&[Fallback::Opencode], SHORT_INPUT_BYTES).is_none());
+        let shorter = backup(&[Fallback::Opencode], bytes).expect("missing local excerpt");
+        assert_eq!(shorter, model_text(request, &response, "", 1_000_000));
+        assert_eq!(shorter.0, request);
+        assert!(shorter.1.starts_with("[\"a\",\"b\",\"c\"]"));
+        assert!(shorter.1.contains("[… middle omitted …]"));
+        assert!(shorter.1.ends_with("Continue?"));
     }
 
     #[tokio::test]

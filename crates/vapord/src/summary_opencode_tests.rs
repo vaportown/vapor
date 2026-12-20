@@ -74,6 +74,123 @@ fn local_usage_never_authenticates_another_model_or_a_tool_call() {
     }
 }
 
+#[tokio::test]
+async fn full_context_wins_then_one_shorter_turn_can_reach_the_same_checked_weights() {
+    let tags = Arc::new(Mutex::new(json!({"models":[weights()]})));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get({
+                let tags = tags.clone();
+                move || async move { Json(tags.lock().unwrap().clone()) }
+            }),
+        )
+        .route(
+            "/api/show",
+            post(|Json(body): Json<Value>| async move {
+                let mut details = show();
+                if body == json!({"model":"zinc:slow"}) {
+                    // The first metadata check already completed. Advance
+                    // only the timer for the stalled second one.
+                    tokio::time::pause();
+                    tokio::time::sleep(CHECK * 3).await;
+                } else if body == json!({"model":"zinc:roomy"}) {
+                    details["model_info"]["llama.context_length"] = json!(32768);
+                } else {
+                    assert_eq!(body, json!({"model":"copper:small"}));
+                }
+                Json(details)
+            }),
+        )
+        .route(
+            "/api/chat",
+            post({
+                let calls = calls.clone();
+                move |Json(body): Json<Value>| async move {
+                    calls.lock().unwrap().push(body);
+                    let mut result = reply();
+                    let text = result["message"]["content"].as_str().unwrap();
+                    let mut answer: Value = serde_json::from_str(text).unwrap();
+                    answer["starts_chapter"] = json!(false);
+                    result["message"]["content"] = json!(answer.to_string());
+                    Json(result)
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let exercise = async {
+        let response = format!("{}Continue?", "[\"a\",\"b\",\"c\"],\n".repeat(535));
+        let full = Input {
+            turn: 4,
+            request: "Explain the data",
+            response: &response,
+            previous_chapter: "Earlier work",
+            current_chapter: "資料を確認",
+        };
+        let short = Input {
+            response: "[\"a\",\"b\",\"c\"],\n[… middle omitted …]\nContinue?",
+            ..full
+        };
+        // A complete fit later in the list must win over an earlier short one.
+        let roomy = json!({"name":"zinc:roomy","size":2048,"digest":"b".repeat(64)});
+        *tags.lock().unwrap() = json!({"models":[roomy, weights()]});
+        let (model, chosen) = probe_at(port, &full, Some(&short)).await.unwrap();
+        assert_eq!(model.id, "zinc:roomy");
+        assert!(std::ptr::eq(chosen, &full));
+        *tags.lock().unwrap() = json!({"models":[weights()]});
+        assert!(probe_at(port, &full, None).await.is_none());
+        let chapter = "界".repeat(2000);
+        let wide = Input {
+            previous_chapter: &chapter,
+            current_chapter: &chapter,
+            ..full
+        };
+        let still_wide = Input {
+            response: short.response,
+            ..wide
+        };
+        assert!(probe_at(port, &wide, Some(&still_wide)).await.is_none());
+        let (model, chosen) = probe_at(port, &full, Some(&short))
+            .await
+            .expect("short turn fits");
+        assert_eq!(model.id, "copper:small");
+        assert!(std::ptr::eq(chosen, &short));
+        let slow = json!({"name":"zinc:slow","size":2048,"digest":"e".repeat(64)});
+        *tags.lock().unwrap() = json!({"models":[slow, weights()]});
+        let delayed = probe_at(port, &full, Some(&short)).await;
+        tokio::time::resume();
+        let (retained, excerpt) = delayed.expect("later timeout discarded a verified fit");
+        assert_eq!(retained, model);
+        assert!(std::ptr::eq(excerpt, &short));
+        let mut changed = weights();
+        changed["digest"] = json!("c".repeat(64));
+        *tags.lock().unwrap() = json!({"models":[changed]});
+        assert!(run_at(port, &model, 1, chosen).await.is_err());
+        assert!(calls.lock().unwrap().is_empty());
+        *tags.lock().unwrap() = json!({"models":[weights()]});
+        let result = run_at(port, &model, 1, chosen).await.unwrap();
+        assert!(result.digest.is_some());
+        let sent = calls.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["model"], model.id);
+        assert_eq!(
+            sent[0]["messages"],
+            json!([{"role":"user","content":digest::prompt(&short).unwrap()}])
+        );
+        assert!(sent[0].get("tools").is_none());
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = exercise => {},
+            result = async { axum::serve(listener, app).await } => panic!("fixture stopped: {result:?}"),
+        }
+    }).await.unwrap();
+}
+
 // spec[verify helper.small-tier+2] spec[verify helper.no-tools+3]
 #[tokio::test]
 async fn only_the_checked_local_weights_receive_one_tool_free_request() {
@@ -123,7 +240,7 @@ async fn only_the_checked_local_weights_receive_one_tool_free_request() {
     let exercise = async {
         let original = input();
         let prompt = digest::prompt(&original).unwrap();
-        let model = available(port, None, &prompt).await.unwrap();
+        let model = available(port, None, &prompt, None).await.unwrap();
         assert!(run_at(port, &model, 0, &original).await.is_err());
         let huge = "x".repeat(18000);
         let long = Input {
@@ -134,11 +251,14 @@ async fn only_the_checked_local_weights_receive_one_tool_free_request() {
         let roomy =
             json!({"name":"zinc:roomy","model":"zinc:roomy","size":2048,"digest":"c".repeat(64)});
         *tags.lock().unwrap() = json!({"models":[roomy, weights()]});
-        let selected = available(port, None, &long_prompt).await.unwrap();
+        let selected = available(port, None, &long_prompt, None).await.unwrap();
         assert_eq!(selected.id, "zinc:roomy");
-        assert_eq!(available(port, None, &prompt).await.unwrap().id, model.id);
+        assert_eq!(
+            available(port, None, &prompt, None).await.unwrap().id,
+            model.id
+        );
         *tags.lock().unwrap() = json!({"models":[weights()]});
-        assert!(available(port, None, &long_prompt).await.is_none());
+        assert!(available(port, None, &long_prompt, None).await.is_none());
         assert!(run_at(port, &selected, 1, &long).await.is_err());
         assert!(model.context(&prompt).is_some());
         assert!(model.context(&long_prompt).is_none());
@@ -176,7 +296,7 @@ async fn only_the_checked_local_weights_receive_one_tool_free_request() {
         short["model_info"]["llama.context_length"] = json!(4096);
         for changed in [cloud, large, unknown, short] {
             *details.lock().unwrap() = changed;
-            assert!(available(port, None, &prompt).await.is_none());
+            assert!(available(port, None, &prompt, None).await.is_none());
             assert!(run_at(port, &model, 1, &original).await.is_err());
         }
         assert!(calls.lock().unwrap().is_empty());

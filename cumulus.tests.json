@@ -1821,6 +1821,19 @@
       "after": "and can spend OpenRouter credit.",
       "expect": ["history.automatic"]
     },
+    "history.fallback-local-context": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "If neither fits, Vapor sends no conversation text to Ollama.",
+      "after": "If neither fits, Vapor drops an earlier chapter.",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-local-selection": {
+      "path": "crates/vapord/src/summary_fallback.rs",
+      "before": "opencode::probe(input, abbreviated).await",
+      "after": "opencode::probe(input, None).await",
+      "expect": ["history.automatic"]
+    },
     "history.fallback-dispatch": {
       "path": "crates/vapord/src/summary_fallback.rs",
       "before": "for &destination in self.fallbacks() {",

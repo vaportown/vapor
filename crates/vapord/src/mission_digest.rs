@@ -147,6 +147,17 @@ fn model_text(
     excerpt_text(request, response, captions, available)
 }
 
+fn backup_excerpt(
+    fallbacks: &[Fallback],
+    selected_bytes: usize,
+    request: &str,
+    response: &str,
+    captions: &str,
+) -> Option<(String, String)> {
+    (selected_bytes > SHORT_INPUT_BYTES && !fallbacks.is_empty())
+        .then(|| excerpt_text(request, response, captions, SHORT_INPUT_BYTES))
+}
+
 fn excerpt_text(
     request: &str,
     response: &str,
@@ -1045,11 +1056,15 @@ impl Job<'_> {
         let (prompt, answer, labels) = self.selection(selected).await?;
         let (model_request, model_answer) =
             model_text(&prompt, &answer, &labels, self.grant.max_microfuel);
-        // Quote a second size only for eligible subscriptions. Build both
-        // from the same verified source so every caption gets its share.
-        let smaller = (model_request.len() + model_answer.len() > SHORT_INPUT_BYTES
-            && self.fallbacks().iter().any(Fallback::subscription))
-        .then(|| excerpt_text(&prompt, &answer, &labels, SHORT_INPUT_BYTES));
+        // Build both sizes from the same verified source so every
+        // caption gets its share. Neither replaces the local preview.
+        let smaller = backup_excerpt(
+            self.fallbacks(),
+            model_request.len() + model_answer.len(),
+            &prompt,
+            &answer,
+            &labels,
+        );
         // Keep the local preview independent of helper truncation.
         let preview = local_preview(&self.grant.session_id, answer, labels);
         let missing_chapter = current == limit::NO_CHAPTER;
