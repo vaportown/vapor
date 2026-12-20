@@ -57,6 +57,12 @@ impl Job<'_> {
                 }
                 Err(reason) => reason,
             };
+        // An absent subscription can be skipped. An enrolled account that is
+        // temporarily busy can still qualify when its capacity returns.
+        let mut deferred = Vec::new();
+        if matches!(blocked, "capacity" | "model") {
+            deferred.push(ProviderKind::Claude);
+        }
         for &destination in self.fallbacks() {
             let Authority::Automatic(approval) = &self.authority else {
                 return Err("withdrawn");
@@ -93,8 +99,9 @@ impl Job<'_> {
                 Ok(seat) => seat,
                 // A later missing subscription cannot make an earlier
                 // rejected price look like a wait for a free login.
-                Err("capacity") if blocked != automatic::QUOTE_UNAVAILABLE => {
-                    blocked = "capacity";
+                Err(reason @ ("capacity" | "model")) => {
+                    deferred.push(family.provider());
+                    blocked = deferral(blocked, reason);
                     continue;
                 }
                 Err(_) => continue,
@@ -110,9 +117,20 @@ impl Job<'_> {
                         input,
                     });
                 }
-                Err(reason) => blocked = reason,
+                Err(reason) => blocked = deferral(blocked, reason),
             }
             let _ = self.state.release_lease(seat.2.token).await;
+        }
+        if blocked == automatic::QUOTE_EXCEEDED
+            && self
+                .state
+                .accounts()
+                .await
+                .iter()
+                .any(|account| capacity_may_return(account, self.state.host_id(), &deferred))
+        {
+            // No signed price for the temporarily unavailable destination.
+            return Err(automatic::QUOTE_UNAVAILABLE);
         }
         Err(blocked)
     }
@@ -241,6 +259,32 @@ fn estimated_usage(input: &Input<'_>) -> Option<Usage> {
     })
 }
 
+// Every attempted estimate must be conclusive before publishing a limit
+// notice. A missed quote is still unknown after a different helper quotes.
+fn deferral(previous: &'static str, next: &'static str) -> &'static str {
+    use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
+    match (previous, next) {
+        (QUOTE_UNAVAILABLE, _) | (_, QUOTE_UNAVAILABLE) => QUOTE_UNAVAILABLE,
+        (QUOTE_EXCEEDED, _) | (_, QUOTE_EXCEEDED) => QUOTE_EXCEEDED,
+        (_, "capacity") => "capacity",
+        _ => previous,
+    }
+}
+
+fn capacity_may_return(
+    account: &AccountRecord,
+    host: &vapor_proto::HostId,
+    waiting: &[ProviderKind],
+) -> bool {
+    waiting.contains(&account.provider)
+        && matches!(
+            account.readiness,
+            AccountReadiness::Ready | AccountReadiness::Limited { .. }
+        )
+        && !vapor_core::ranking::operator_hold(&account.readiness)
+        && crate::trail::local_enrollment(account, host)
+}
+
 // Missing pricing never qualifies. Only an actual above-limit quote can
 // trigger a second, local price lookup. Neither lookup sends any text.
 async fn affordable<'i, F: std::future::Future<Output = Option<u64>>>(
@@ -254,11 +298,12 @@ async fn affordable<'i, F: std::future::Future<Output = Option<u64>>>(
     if full <= cap {
         return (full > 0).then_some(input).ok_or(QUOTE_UNAVAILABLE);
     }
-    let smaller = abbreviated.ok_or(QUOTE_UNAVAILABLE)?;
-    (1..=cap)
-        .contains(&quote(smaller).await.ok_or(QUOTE_UNAVAILABLE)?)
-        .then_some(smaller)
-        .ok_or(QUOTE_UNAVAILABLE)
+    let smaller = abbreviated.ok_or(automatic::QUOTE_EXCEEDED)?;
+    match quote(smaller).await {
+        Some(0) | None => Err(QUOTE_UNAVAILABLE),
+        Some(cost) if cost > cap => Err(automatic::QUOTE_EXCEEDED),
+        Some(_) => Ok(smaller),
+    }
 }
 
 async fn estimate(path: &Path, route: &ModelRoute, input: &Input<'_>) -> Option<u64> {
@@ -643,7 +688,12 @@ mod tests {
                     summary_failure(reason),
                     Some(SummaryResult::Unavailable)
                 ));
-                assert_eq!(reason, automatic::QUOTE_UNAVAILABLE);
+                let expected = if second == Some(3) {
+                    automatic::QUOTE_EXCEEDED
+                } else {
+                    automatic::QUOTE_UNAVAILABLE
+                };
+                assert_eq!(reason, expected);
             }
             assert_eq!(
                 selected.ok().map(|p| p.request),
@@ -659,9 +709,48 @@ mod tests {
             affordable(&original, None, 2, |_| std::future::ready(Some(3)))
                 .await
                 .err(),
-            Some(automatic::QUOTE_UNAVAILABLE)
+            Some(automatic::QUOTE_EXCEEDED)
         );
         assert!(summary_failure("budget").is_none());
+    }
+
+    // spec[verify summary.turn.automatic]
+    #[test]
+    fn one_missing_price_keeps_both_helper_orders_retryable() {
+        use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
+
+        for other in [QUOTE_EXCEEDED, "capacity", "model"] {
+            for attempts in [[QUOTE_UNAVAILABLE, other], [other, QUOTE_UNAVAILABLE]] {
+                let result = attempts.into_iter().fold("capacity", deferral);
+                assert_eq!(result, QUOTE_UNAVAILABLE);
+            }
+        }
+        for prior in ["unqualified", "capacity", "model", QUOTE_EXCEEDED] {
+            assert_eq!(deferral(prior, QUOTE_EXCEEDED), QUOTE_EXCEEDED);
+        }
+    }
+
+    // spec[verify summary.turn.automatic]
+    #[test]
+    fn a_busy_authorized_helper_defers_the_status_while_a_signed_out_profile_does_not() {
+        let host = vapor_proto::HostId("local-host".into());
+        let waiting = [ProviderKind::Claude];
+        let retry = |a: &AccountRecord| capacity_may_return(a, &host, &waiting);
+        let mut busy = account(AccountReadiness::Ready);
+        busy.active_sessions = 1;
+        assert!(retry(&busy));
+        assert!(retry(&account(AccountReadiness::Limited {
+            resets_at_secs: Some(10),
+            reason: "quota".into()
+        })));
+        assert!(!retry(&account(AccountReadiness::SignedOut)));
+        assert!(!retry(&account(vapor_core::ranking::hold_readiness(
+            "Paused".into(),
+            None
+        ))));
+        assert!(!capacity_may_return(&busy, &host, &[ProviderKind::Codex]));
+        busy.pinned_host = Some(vapor_proto::HostId("another-host".into()));
+        assert!(!retry(&busy));
     }
 
     const NOW: u64 = 1_800_000_000;

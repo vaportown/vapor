@@ -358,8 +358,22 @@ mod tests {
             )
             .unwrap()
         };
+        // A status-only advance takes the exact grant under the same
+        // transaction. It never creates a call or consumes a reservation.
+        let can_advance = |g: &digest::Request, at| {
+            db.with_unreserved_summary(&approval, g, (1, 0), at, || true)
+                .unwrap()
+                .unwrap_or(false)
+        };
         let mut changed = grant.clone();
         changed.vendors.pop();
+        assert!(can_advance(&grant, 14));
+        assert!(!can_advance(&changed, 14));
+        assert!(!db.attempted_summary(host, &grant, 1, 0).unwrap());
+        assert_eq!(
+            db.auto_summary_status(host, 14).unwrap().reserved_microfuel,
+            0
+        );
         assert!(matches!(
             reserve(&changed, "gpt-6.1-terra"),
             Reserved::Refused("withdrawn")
@@ -372,6 +386,7 @@ mod tests {
             reserve(&grant, "gpt-6.1-terra"),
             Reserved::Granted
         ));
+        assert!(!can_advance(&grant, 15));
         for model in ["claude-sonnet-4-6", "gemini-4-hydrogen-low", "ollama:other"] {
             assert!(matches!(
                 reserve(&grant, model),
@@ -407,7 +422,13 @@ mod tests {
             db.auto_summary_status(host, 86400).unwrap().gate("claude"),
             SummaryGate::Enabled
         );
+        changed = grant.clone();
+        changed.source_revision = "b".repeat(64);
+        assert!(!can_advance(&changed, 17));
+        assert!(can_advance(&changed, 86400));
+        assert!(!can_advance(&grant, 86400));
         db.set_auto_summary(host, "off", 0, 0, 21).unwrap();
+        assert!(!can_advance(&changed, 86400));
         assert!(
             db.with_summary_approval(&approval, 22, || ())
                 .unwrap()
