@@ -572,8 +572,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "On b94a9399, changing the terminal replay to accept any helper farther down PATH reopened only cli.doctor. The shared edit tests caught a misleading wrapper recommendation. Cumulus 0.16.0 and 0.18.0 passed 1,994 shared cases and 27 journey probes. Both reported zero coverage gaps in 60 documents. The Field replay verified citations, moved text, reusable keys, and evidence invalidation. All 74 CI selection tests passed.",
-    "fingerprint": "05ccca90c7c2deed72b3cda42a9ea18d4bd456bfbb68409481bf403c9abf9e57"
+    "evidence": "Compared all 1,998 original case names and values with 1,880 shared cases and 118 README cases. The pinned CLI and 0.18 also passed 27 journey probes. Both matched direct Cumulus on a staged regression and the unstaged correction. A false quiet expectation, shadowed name, missing suite and symlink all stopped. The rollback edit reopened only update.rollback. The heading control left it current. The source filter omitted both edits and the required check caught expired or missing pro.monthly evidence. The Field replay kept citations current. All 78 CI scope checks passed.",
+    "fingerprint": "1818887886d1dae8aee3f501ca8c612da2fde5b0a415777fabb5401c8a575a0b"
   },
   "rex.recovery": {
     "assessment": "supported",

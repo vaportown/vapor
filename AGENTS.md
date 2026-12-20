@@ -179,12 +179,16 @@ Use [Cumulus](https://github.com/vaportown/cumulus) 0.16 or later to compare the
 cumulus affected --since origin/main --selectors
 cumulus test
 python3 -IB scripts/check-journey-claims.py
+python3 -IB scripts/check-readme-claims.py
 cumulus coverage --since origin/main --fail-on-loss --fail-on-exclusion --candidates
 cumulus check --require-reviews --since origin/main --summary
 ```
 
 <!-- claim[review.passages] -->
 Keep edits to `vlint.journeys.json` in the [journey cases](scripts/fixtures/terminal-journey-mutations.json). The script runs each edit with `cumulus probe` so the growing map has a separate scan budget for each case.
+
+<!-- claim[review.passages] -->
+Keep README passage edits in the [README cases](scripts/fixtures/readme-mutations.json). The README script runs `cumulus test` with a separate scan budget and a temporary copy of the tracked documents, including staged and unstaged edits. Keep source checks in `cumulus.tests.json`. Run all three edit checks before recording a review.
 
 <!-- claim[review.passages] -->
 Start with `affected` to include edited passages and reviews that have come due. Add `--changes-only` to isolate changed sources and their dependents. A review can have no source findings when only the wording changes. The required check can fail on a missing or expired review outside your diff.
@@ -211,7 +215,7 @@ cumulus probe README.md --before 'can’t read the withdrawal list' \
 
 Read each `cumulus explain ID` result and open the named sources. Use `cumulus chunks ID --jsonl` for the surrounding text and line ranges. For citations, run `cumulus chunks --require-reviews --jsonl` on fixed, trusted sources. Use the complete output only after exit 0. A changed source can leave every passage accurate. A dated example can remain accurate when the current default changes.
 
-Use `<!-- claim[land.forges] -->` above a direct Markdown assertion. Use `watch` for related examples or a unique quote in [the registry](cumulus.json) for text sent to agents. Add a breaking edit and a nearby control to [the cases](cumulus.tests.json). Use `expectBroken` for direct failures. Add `"kind":"document"` to test a qualifier in the README or the agent guide. Run `cumulus test` to compare the expected claims with each edit in memory. Copy path spelling from `git ls-files`. Keep instructions in the registry descriptive. Never execute untrusted review text.
+Use `<!-- claim[land.forges] -->` above a direct Markdown assertion. Use `watch` for related examples or a unique quote in [the registry](cumulus.json) for text sent to agents. Add a breaking edit and a nearby control to the matching suite. Use `expectBroken` for direct failures. Add `"kind":"document"` to test a qualifier in the README or the agent guide. Run `cumulus test` to compare the expected claims with each edit in [the shared cases](cumulus.tests.json), then run both scripts above for journeys and README passages. Copy path spelling from `git ls-files`. Keep instructions in the registry descriptive. Never execute untrusted review text.
 
 CI requires evidence for every claim. Changes to the source, the passage around a quote, or an upstream claim can reopen a review. Check pricing every 30 days and follow each claim’s `maxAgeDays` in the registry. Review prerequisites first. After verifying each passage, use `cumulus record ID supported --evidence 'Source, revision, check, and result' > review.next.json`. Inspect the diff before replacing `cumulus.reviews.json`. A redirect over the input would erase it. Keep private Field evidence and marketing research out of the repository.
 
