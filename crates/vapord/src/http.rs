@@ -544,6 +544,8 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
+/// Also anchors the lease to its first verified payer. Only a current, verified binding
+/// for a live local lease can be anchored, and the relay does not serve this route.
 async fn trail_lease_binding(
     State(state): State<DaemonState>,
     Path(token): Path<u64>,

@@ -5725,11 +5725,16 @@ impl DaemonState {
         // lease acquired between meter refreshes has none yet, and a restarted daemon
         // keeps leases but not payers, which never reach the pool file. Without this,
         // either lease stays unattributed for the rest of its session. A later change
-        // of sign-in under the lease still fails the comparison below.
+        // of sign-in under the lease still fails the comparison below, and a restored
+        // Claude lease anchors only to the profile and payer saved with the pool.
         let mut leases = self.inner.runtime.trail_leases.write().await;
-        let (initial_profile, initial_account) = leases
-            .entry(token)
-            .or_insert_with(|| (key.clone(), bound.key.clone()));
+        if !leases.contains_key(&token) {
+            if self.local_leases().saved_owner_differs(lease, bound) {
+                return None;
+            }
+            leases.insert(token, (key.clone(), bound.key.clone()));
+        }
+        let (initial_profile, initial_account) = leases.get(&token)?;
         if initial_profile != key || initial_account != &bound.key {
             return None;
         }
