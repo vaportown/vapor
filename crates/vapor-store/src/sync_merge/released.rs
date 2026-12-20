@@ -60,9 +60,11 @@ fn run(changes: &[SyncChange]) -> (Option<Value>, String, i64, bool) {
 }
 
 fn cloud(name: &str) -> Value {
-    let fixture = Json::parse(std::str::from_utf8(FIXTURE).unwrap()).unwrap();
+    // The expected answers are immutable. Each test still gets a fresh store.
+    static EXPECTED: std::sync::LazyLock<Json> =
+        std::sync::LazyLock::new(|| Json::parse(std::str::from_utf8(FIXTURE).unwrap()).unwrap());
     let key = |k: &str| Utf16::new(k);
-    let Some(Json::Array(cases)) = fixture.as_object().unwrap().get(&key("cases")) else {
+    let Some(Json::Array(cases)) = EXPECTED.as_object().unwrap().get(&key("cases")) else {
         panic!("cases")
     };
     let case = cases
