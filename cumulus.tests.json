@@ -11367,6 +11367,13 @@
       "expect": ["mission.answers"],
       "expectBroken": ["mission.answers"]
     },
+    "mission.question-read-project": {
+      "path": "crates/vapor-store/src/missions.rs",
+      "before": "AND q.project=m.project AND q.answer IS NOT NULL) END,",
+      "after": "AND q.answer IS NOT NULL) END,",
+      "expect": ["mission.answers"],
+      "expectBroken": ["mission.answers"]
+    },
     "mission.question-project": {
       "path": "crates/vapor-store/src/missions.rs",
       "before": "SELECT answer FROM _vapor_mission_answers WHERE project=?1 AND id=?2",

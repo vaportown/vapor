@@ -337,9 +337,9 @@
   },
   "mission.answers": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "In tree 35b9b315 on 3faa13af, I traced the direct wake and log replay through the Mission store. The wrong project, unrelated question, and replayed cursor did not cause another launch. In the packaged lifecycle I answered while paused. Resuming started one pass with the matching answer in its prompt.",
-    "fingerprint": "af0778153f44fa5d2151f3ddf4372febc78e94a1ce9e2bfa6e7af5c855a1e0a0"
+    "date": "2026-12-20",
+    "evidence": "Reviewed the eleven passages against both answer paths. On Linux ARM64, both read regressions failed before the change. The prior query walked 103 rows. All 624 store tests then passed, including wrong projects, unrelated questions, replayed cursors and a damaged selected answer. In the isolated 0.7.82 lifecycle with Trail 0.6.17, the other project could neither read nor answer the question. The right answer stayed paused until resume. Exactly one next pass received it and settled. Event wake, restart and grant recovery also passed. Compared the lifecycle source after #760 and confirmed the answer assertions are unchanged.",
+    "fingerprint": "7fd7664cf4147c8d278d9c6a2af435eae6e346d2413e2fd30db7145888a3963f"
   },
   "mission.checkpoint": {
     "assessment": "supported",

@@ -19,15 +19,20 @@ const MAX_CLOCK: u64 = i64::MAX as u64;
 const MAX_PAGE: usize = 256;
 const DUE: &str = "SELECT data FROM mission_records WHERE host=?1 AND due IS NOT NULL AND due<=?2 ORDER BY due,id LIMIT 1";
 // save() sets waiting_question only for an eligible, unconsumed question.
-// Join its exact project even when zero refill leaves the scheduling deadline NULL.
+// Look up only that question in the guarded answer view. A left join can
+// materialize the whole Forum even when reading a single Mission.
+// spec[ref field.forum.discussions]
 const MISSION_READ: &str = "SELECT m.data,
     CASE WHEN json_extract(m.data,'$.mission.brief.wake.kind')='event' THEN EXISTS(
         SELECT 1 FROM _vapor_mission_mailboxes b WHERE b.key=json_extract(m.data,'$.mission.brief.wake.key') AND b.host=m.host
         AND b.mission=m.id AND b.generation=json_extract(m.data,'$.brief_generation')
-        AND b.reason IN ('answered','expired')) ELSE q.answer IS NOT NULL END,
+        AND b.reason IN ('answered','expired'))
+    WHEN m.waiting_question IS NULL THEN 0
+    ELSE EXISTS(
+        SELECT 1 FROM _vapor_mission_answers q WHERE q.id=m.waiting_question
+        AND q.project=m.project AND q.answer IS NOT NULL) END,
     (SELECT summary FROM _vapor_mission_summaries WHERE mission=m.id AND host=m.host)
-    FROM mission_records AS m
-    LEFT JOIN _vapor_mission_answers AS q ON q.id=m.waiting_question AND q.project=m.project";
+    FROM mission_records AS m";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredMissionRun {
@@ -786,7 +791,7 @@ impl VaporStore {
         let sql = format!("{MISSION_READ} WHERE m.host=?1 AND m.id=?2");
         guard
             .conn
-            .query(&sql, &[host.into(), id.into()])?
+            .query_cached(&sql, &[host.into(), id.into()])?
             .first()
             .map(|row| project_mission(row, now))
             .transpose()
@@ -806,7 +811,7 @@ impl VaporStore {
         let sql = format!("{MISSION_READ} WHERE m.host=?1 AND m.id>?2 ORDER BY m.id LIMIT ?3");
         guard
             .conn
-            .query(
+            .query_cached(
                 &sql,
                 &[host.into(), after.unwrap_or("").into(), page_limit(limit)?],
             )?
