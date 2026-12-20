@@ -796,6 +796,7 @@ fn an_earlier_conversation_can_only_delay_its_own_repeated_checks() {
     assert_eq!(previous.check_at("codex:63", 1, 13), Some(32));
 }
 
+// spec[verify summary.final.harness-model+2]
 // spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
 #[test]
 fn explicit_fallback_updates_require_the_current_host_default_preference_and_order() {

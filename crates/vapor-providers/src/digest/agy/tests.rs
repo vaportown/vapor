@@ -150,7 +150,7 @@ printf '%s' '{output}'
     helper
 }
 
-// spec[verify helper.one-per-turn] spec[verify summary.final.harness-model]
+// spec[verify helper.one-per-turn] spec[verify summary.final.harness-model+2]
 #[test]
 fn trial_and_real_process_check_independent_workspaces_before_input() {
     let dir = PrivateTempDir::create().unwrap();
@@ -275,7 +275,7 @@ fn account(profile: &Path) -> AccountRecord {
     }
 }
 
-// spec[verify helper.headroom] spec[verify helper.small-tier] spec[verify helper.no-step-up]
+// spec[verify helper.headroom] spec[verify helper.small-tier+2] spec[verify helper.no-step-up]
 #[test]
 fn only_the_bound_low_hydrogen_route_and_live_gemini_headroom_can_qualify() {
     let dir = PrivateTempDir::create().unwrap();

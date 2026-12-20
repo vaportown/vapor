@@ -226,7 +226,7 @@ fn helper_argv(model: &str, effort: &str, reserved_microfuel: u64, system: &str)
 
 /// The caller must admit a concrete release, the source's vendor, and its cap.
 /// Failure after dispatch leaves the host's reservation open for reconciliation.
-/// spec[impl summary.final.harness-model]
+/// spec[impl summary.final.harness-model+2]
 pub fn run(
     account: &AccountRecord,
     route: &crate::mission_routing::ModelRoute,
@@ -423,7 +423,7 @@ mod tests {
         assert!(read(&answer, 2, model).turn_only.is_none());
     }
 
-    // spec[verify summary.final.harness-model]
+    // spec[verify summary.final.harness-model+2]
     #[test]
     fn unverified_answers_never_supply_a_digest_but_keep_the_usage_receipt() {
         let model = "claude-sonnet-4-6";

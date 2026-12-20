@@ -23,6 +23,7 @@ impl Fallback {
         matches!(self, Self::Codex | Self::Agy)
     }
 
+    // spec[impl summary.final.harness-model+2]
     pub fn valid(destinations: &[Self], source: &str, choice: &Choice) -> bool {
         destinations.is_empty()
             || (source == "all"
@@ -123,6 +124,7 @@ mod tests {
         }
     }
 
+    // spec[verify summary.final.harness-model+2]
     // spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
     #[test]
     fn destination_consent_requires_a_guard_and_survives_restart_without_backfill() {
@@ -241,11 +243,7 @@ mod tests {
         assert!(!db.set_auto_summary(host, "off", 0, 0, 21).unwrap().enabled);
     }
 
-    // spec[verify helper.one-per-turn] spec[verify helper.metered] spec[verify summary.turn.automatic]
-    #[test]
-    fn a_reservation_stays_unique_across_providers_and_overage_pauses_the_utc_day() {
-        use digest::{Measured, Reserved};
-        let host = "local-host";
+    fn pending_turn(host: &str) -> (VaporStore, Approval, digest::Request) {
         let db = VaporStore::open_in_memory(host).unwrap();
         db.enable_mission_shadow(host).unwrap();
         db.enable_mission_effects().unwrap();
@@ -272,6 +270,72 @@ mod tests {
             binding: db.task_chapter_binding(host, &task.id).unwrap().unwrap(),
             session: grant.session_id.clone(),
         };
+        (db, approval, grant)
+    }
+
+    // Removing the local model changes no subscription vendor. A copy
+    // of the old grant must not buy one last read of the conversation.
+    // spec[verify summary.final.harness-model+2] spec[verify helper.leased+2]
+    #[test]
+    fn the_local_backup_requires_current_permission_and_consumes_the_same_turn() {
+        use digest::Reserved;
+        let host = "local-host";
+        for revoke in [true, false] {
+            let (db, approval, grant) = pending_turn(host);
+            let quote = db.summary_capacity(host, 12).unwrap();
+            if revoke {
+                let remaining = db
+                    .configure_summary_destinations(
+                        host,
+                        settings(1),
+                        Some(&[Fallback::Codex, Fallback::Agy]),
+                        13,
+                    )
+                    .unwrap();
+                assert_eq!(remaining.vendors(), grant.vendors);
+            }
+            let outcome = db
+                .reserve_summary(
+                    (&approval, &grant),
+                    (1, 0),
+                    ("ollama:copper:small", "low"),
+                    quote,
+                    15,
+                    |_, _| {
+                        assert!(!revoke);
+                        Ok(Some(()))
+                    },
+                )
+                .unwrap();
+            let reserved = db.auto_summary_status(host, 15).unwrap().reserved_microfuel;
+            if revoke {
+                assert!(matches!(outcome, Reserved::Refused("withdrawn")));
+                assert_eq!(reserved, 0);
+                continue;
+            }
+            assert!(matches!(outcome, Reserved::Granted));
+            assert_eq!(reserved, grant.max_microfuel);
+            let second = db
+                .reserve_summary(
+                    (&approval, &grant),
+                    (1, 0),
+                    ("claude-sonnet-4-6", "low"),
+                    db.summary_capacity(host, 16).unwrap(),
+                    16,
+                    |_, _| -> Result<Option<()>, String> { panic!("turn already reserved") },
+                )
+                .unwrap();
+            assert!(matches!(second, Reserved::Refused("duplicate")));
+        }
+    }
+
+    // spec[verify summary.final.harness-model+2]
+    // spec[verify helper.one-per-turn] spec[verify helper.metered] spec[verify summary.turn.automatic]
+    #[test]
+    fn a_reservation_stays_unique_across_providers_and_overage_pauses_the_utc_day() {
+        use digest::{Measured, Reserved};
+        let host = "local-host";
+        let (db, approval, grant) = pending_turn(host);
         // A refused estimate replaces an earlier capacity notice without
         // spending fuel or consuming the one-call slot for this turn.
         db.note_summary(&approval.job, SummaryResult::Capacity, 12)

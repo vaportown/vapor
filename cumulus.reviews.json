@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "An isolated daemon and signed Trail 0.6.17 verified consent, pre-consent exclusion, two chapters, duplicate events, interruptions, oversized replies and settlement after withdrawal. An unavailable primary reached the chosen helper once. A temporary limit or lone expensive turn kept work pending. Only a terminal successor could advance past a confirmed high estimate. No skipped text reached the helper. The prior chapter remained intact. A missing price stayed retryable in both orders. Tests denied stale original lookups. The earlier synthetic replay on c36bf5ba verified zero-cost local recovery, a single shortened Terra call, one measured malformed reply and no call with credits or unknown personal eligibility. Every provider used a fixture.",
-    "fingerprint": "d54728963f570769915833c377bbcb193baed23390944e9c323ecaf875660122"
+    "evidence": "After #761 the queue and helper code matches 071ac2af apart from rule references. An isolated daemon and Trail 0.6.17 verified consent, pre-consent exclusion, two chapters, duplicates, interruptions, oversized replies and settlement after withdrawal. Temporary limits, missing prices and a lone expensive turn stayed retryable. A confirmed high estimate with a finished successor advanced without sending skipped text or replacing the prior chapter. Stale original reads failed. The earlier synthetic run on c36bf5ba verified zero-cost local recovery, one shortened Terra call, measured failure and no call with credits or an unverified plan. On 32359a3a a separate test denied a withdrawn local grant even when the subscription list stayed the same. No real provider was used.",
+    "fingerprint": "f4d82eaeead31056298e17e501322b3dec69a942d757a5a0db6dcd427f425400"
   },
   "history.import": {
     "assessment": "supported",
@@ -373,9 +373,9 @@
   },
   "mission.families": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "On dfbf733e with local_owner used by the catalog and the meter, the default orders in vapor-core/src/mission_routing.rs match all three guide rows. The catalog, numeric release, group limit, manual hold, and preview tests passed. Reversing the returned routes in a Cumulus probe broke both mission.families and mission.effort. With an active enrollment pinned away from its origin, neither the preview nor a lease selected its local alias.",
-    "fingerprint": "e9ca58da263e2dd8ce4f4e70d08ac26e916cb1ba4260afbf467b6eec535e2250"
+    "date": "2026-12-20",
+    "evidence": "The two edits in the provider only update references to the helper rules. Compared every default family in the three guide rows with the fixed orders. The unchanged 0.7.82 code passed all 10 core and 27 provider routing cases on Linux, covering numeric releases, limited models and held logins. Reversing the result list in a probe broke both mission.families and mission.effort.",
+    "fingerprint": "a272b72753922cc688f75e54973c2697e326770dbc1ef608c395181b4a5b0d32"
   },
   "mission.fuel": {
     "assessment": "supported",
