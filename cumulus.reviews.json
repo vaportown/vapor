@@ -487,9 +487,9 @@
   },
   "opencode.supervised": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "macOS arm64, 2026-12-19, OpenCode 2.6.4. Routing source 42a677f1, desktop setup 9abb9572, broker 0825b831. Compared 479 public listings and the Artificial Analysis v5.1 open-weight top three with hosted families on AI Charts. Confirmed all three exact revisions in Light, peak UTC rates, tier refusal, and read-only handling for mixed or unknown choices. Session tests covered redacted status and fixed desktop actions. The loopback terminal replay at 60 and 120 columns checked setup, cancellation, a saved login, picker, four receipts, the fifth request blocked, and Ollama review. The protocol replay blocked two shell tools per provider. No live inference or checkout charge.",
-    "fingerprint": "f7df22da1ab193e8a371178b802723f5aa5e37dd3c4202b92cb168fc9a161411"
+    "date": "2026-12-20",
+    "evidence": "Vapor OpenCode benchmark view and score filter in the topic for 0.7.79. Compared the bundled Terminal-Bench 4.1 measurements with Harbor submissions at bcbb24f5, checked model revisions against the public OpenRouter catalog, and compared Sol and Neon with the Vapor and AI Charts exports. Opus has a separate 4.1 leaderboard reference. The isolated CLI returned identical JSON under person, session, and OpenCode access, including with file writes, network, and Keychain service access blocked. The loopback broker retained the confirmed 57 percent selection across refresh and stopped at the remaining allowance. The handoff test passed for a folder with shell characters. OpenCode 2.6.4 protocol replays passed with both simulated providers. The onboarding replay opened benchmark details, declined a benchmark-filtered preview, and verified unfiltered routing and the allowance stop at 60 and 120 columns. The picker shows the benchmark client and redraws the numbered choices after comparison. Checkout cancel and refresh also passed. No personal connection or inference was used.",
+    "fingerprint": "ed8a2932d73ef0897520a053220677ea17557e2ceaa48e683c111c61c9980bd3"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -547,9 +547,9 @@
   },
   "release.shares": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "CI 50437855310 measured 11,199,928 bytes for the CLI share. At 55ae87f9 with #695, check-budgets.sh 2109df41 builds both sizes and runtime-sizes.py c09e095f applies the limits in budgets.json 0c2b04b0 (10.75 and 12.75 MiB). A 111-byte CLI and 149-byte daemon with either 6 or 7 bytes saved both produced shares of 108 and 146 bytes. The release table and share tests passed.",
-    "fingerprint": "641062c541485e5858d5dc9886e2299a60661dceff3b8bc2b04d2c7557b5f3bb"
+    "date": "2026-12-20",
+    "evidence": "Linux fast release CI run 50563676360 job 156020037957 measured the benchmark change at 13,913,824 CLI bytes, 15,401,632 daemon bytes, and a 24,085,104-byte runtime, saving 5,230,352 bytes by linking. The size gate reported 11,298,648 bytes for the CLI share and 12,786,456 bytes for the daemon share. Replayed the reported measurements through check-budgets.sh against the documented 11 and 12.75 MiB limits. Synthetic packages with 1024 and 1025 bytes of link savings produced the expected rounded shares. In both cases the budget check accepted the CLI cap and rejected one byte over. The package limits and other workspace metrics were preserved.",
+    "fingerprint": "dc5024ab3acf9f6af64403c87e2b83d029a540ac1f9f2b8233e6736dbc5d0a77"
   },
   "reset.background": {
     "assessment": "supported",
@@ -667,9 +667,9 @@
   },
   "telemetry.events": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "feat/presence-phase2 after merging main 55ae87f9: AGENT_COMMANDS includes attention and command_name maps it; README 561 lists attention among agent commands without command_run. Event table, envelope, crash filter unchanged. cargo test -p vapor lib 873 passed on hra2; cumulus test passes.",
-    "fingerprint": "f340ff00f382ae5b9e89ca965f034275a1228bad28a6a89fe3de0fb2fb4e02f5"
+    "date": "2026-12-20",
+    "evidence": "The benchmark reader is an explicitly passive command in telemetry.rs 60fa07ce. It returns before recorder initialization and the passive check also skips completion events. The README lists the new exception. The enumerated command-name test passed, including the passive assertion. All 55 vapor-telemetry tests passed, including the event envelope and synthetic crash/path filters. The same benchmark JSON returned from wrapped and OpenCode contexts with network, writes, and Keychain access blocked and with an empty temporary profile. No event schema changed.",
+    "fingerprint": "d41bd80fcbdb8de525253509151260dca949f1b387cdcc87dea71e2fbee02455"
   },
   "telemetry.identity": {
     "assessment": "supported",

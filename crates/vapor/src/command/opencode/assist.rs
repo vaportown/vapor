@@ -4,9 +4,10 @@
 //! A coding agent can prepare the client and request a view. Only the
 //! separate desktop terminal runs personal commands and receives replies.
 
-use super::{DEFAULTS, Wallet, checkout, install, profile, profile_path, root};
+use super::{AutoSelection, DEFAULTS, Wallet, checkout, install, profile, profile_path, root};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -22,18 +23,23 @@ pub(in crate::command) enum Page {
     Connect,
     Login,
     Auto,
+    BenchmarkedAuto(u8),
     Credits,
     Local,
 }
 
 impl Page {
-    fn argument(self) -> &'static str {
-        match self {
+    fn argument(self) -> Cow<'static, str> {
+        let arg = match self {
             Self::Connect | Self::Login => "login",
             Self::Auto => "--auto",
+            Self::BenchmarkedAuto(percent) => {
+                return format!("--min-terminal-score {percent}").into();
+            }
             Self::Credits => "credits",
             Self::Local => "--local",
-        }
+        };
+        arg.into()
     }
 }
 
@@ -113,6 +119,9 @@ pub(super) fn status(json: bool) -> Result<i32, String> {
 }
 
 pub(super) fn setup(page: Page) -> Result<i32, String> {
+    if let Page::BenchmarkedAuto(percent) = page {
+        AutoSelection::TerminalScore(percent).check()?;
+    }
     if page == Page::Connect {
         let root = root()?;
         profile(&root, true)?;
@@ -141,7 +150,8 @@ const SCRIPT: &str = "OpenCode.command";
 
 // A fixed file name is the only argument the desktop sees. The executable
 // and project are links in a private directory, never interpolated into shell
-// input. Acknowledge only after resolving both, so the caller can remove it.
+// input. An optional score is rendered from the parsed integer. Acknowledge
+// only after resolving both links, so the caller can remove the directory.
 fn prepare(dir: &Path, exe: &Path, project: &Path, page: Page) -> io::Result<PathBuf> {
     if !exe.is_absolute()
         || !project.is_absolute()
@@ -298,6 +308,7 @@ mod tests {
             (Page::Connect, "login"),
             (Page::Login, "login"),
             (Page::Auto, "--auto"),
+            (Page::BenchmarkedAuto(55), "--min-terminal-score\n55"),
             (Page::Local, "--local"),
             (Page::Credits, "credits"),
         ] {

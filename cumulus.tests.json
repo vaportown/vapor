@@ -30,6 +30,13 @@
       "after": "All three are in Standard.",
       "expect": ["opencode.supervised"]
     },
+    "opencode.benchmark-limit": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide-supervision.md",
+      "before": "Only measured revisions that meet the minimum and fit the available funds can enter the session.",
+      "after": "Unmeasured revisions and over-budget offers can enter the session.",
+      "expect": ["opencode.supervised"]
+    },
     "opencode.local": {
       "kind": "document",
       "path": "crates/vapor/src/guide-supervision.md",
@@ -10022,8 +10029,8 @@
     "telemetry.passive-copy": {
       "kind": "document",
       "path": "README.md",
-      "before": "`host health`, and `trail session-waits`",
-      "after": "`host health`, and `trail status`",
+      "before": "`trail session-waits`, and `opencode benchmarks`",
+      "after": "`trail status`, and `opencode status`",
       "expect": ["telemetry.events"]
     },
     "telemetry.command-copy": {

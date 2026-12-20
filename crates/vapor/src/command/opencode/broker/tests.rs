@@ -341,6 +341,40 @@ async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credenti
     }
 }
 
+// spec[verify routing.filter.extra-billing]
+#[tokio::test]
+async fn benchmark_minimum_survives_refresh_and_cannot_spend_past_the_allowance() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Auto).await;
+    let mut cloud = fixture.cloud(wallet.clone());
+    cloud.catalog = cloud
+        .router
+        .catalog(&cloud.login)
+        .await
+        .unwrap()
+        .for_terminal_score(57)
+        .auto_pool(Usd::budget("1").unwrap());
+    let debit = cloud.reserve("fix spelling").await.unwrap();
+    assert_eq!(debit.offer.id, WRITING);
+    let number = debit.number;
+    drop(debit);
+    wallet
+        .update(|l| {
+            l.settle(number, Usd::ZERO, false)?;
+            l.limit = Usd::budget("0.02");
+            Ok(())
+        })
+        .unwrap();
+    // The refreshed list still has a cheaper Mistral, outside the confirmed set.
+    assert!(matches!(
+        cloud.reserve("fix spelling").await,
+        Err(EXHAUSTED)
+    ));
+    assert!(wallet.read().unwrap().pending.is_none());
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn a_zero_credit_charge_can_exceed_the_hold_and_pause_routing() {
     let root = tempfile::tempdir().unwrap();
@@ -651,6 +685,15 @@ async fn standalone_openrouter() {
         &account,
         Login::new(ID, GRANT.as_bytes()).unwrap(),
         super::super::Selection::Choose,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    super::super::start_cloud(
+        &root,
+        &account,
+        Login::new(ID, GRANT.as_bytes()).unwrap(),
+        super::super::Selection::Auto(super::super::AutoSelection::TerminalScore(57)),
     )
     .await
     .unwrap();

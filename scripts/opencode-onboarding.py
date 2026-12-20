@@ -118,6 +118,11 @@ def replay(vapor, opencode, home, unit):
         require(result.returncode == status, f"Unexpected agent exit for {args}")
         return result
 
+    benchmarks = json.loads(agent("benchmarks", "--json").stdout)
+    require(benchmarks["defaults"][0]["run"]["accuracy"] == 59.7
+            and benchmarks["defaults"][1]["run"]["accuracy"] == 56.97
+            and benchmarks["defaults"][2]["run"] is None,
+            "Expected dated benchmark results independent of the account")
     before = json.loads(agent("status", "--json").stdout)
     require(not before["installed"] and before["openrouter"] == "disconnected",
             "Unexpected state in a fresh profile")
@@ -132,6 +137,10 @@ def replay(vapor, opencode, home, unit):
     agent("usage", status=1)
     agent("login", status=1)
     agent("--auto", status=1)
+    require(b"No bundled Terminal-Bench result" in
+            check("--min-terminal-score", "60", status=1).stderr,
+            "Unmet benchmark minimum requested a sign-in")
+    check("--min-terminal-score", "57.5", status=2)
     for tier in ("standard", "frontier"):
         require(b"No open-weight defaults" in check("--choice", tier, status=1).stderr,
                 "Unavailable tier requested a sign-in")
@@ -174,9 +183,15 @@ def replay(vapor, opencode, home, unit):
                     "command::opencode::broker::tests::standalone_openrouter"]
             interact(args, paid, home, width, [
                 (b"kimi k3.1 pro", b""), (b"deepseek v4.1 flash 1214", b""),
-                (b"mistral 5 flash", b""), (b"choose a number", b"4\r"),
-                (b"from the list", b"2\r"), (b"deepseek v4.1 flash 1214", b""),
+                (b"mistral 5 flash", b""), (b"choose a number", b"v\r"),
+                (f"snapshot {benchmarks['benchmark']['snapshot_date']}".encode(), b""),
+                (b"hosted reference runs", b""),
+                (b"1  kimi k3.1 pro", b""), (b"59.7% \xc2\xb7 claude code", b""),
+                (b"2  deepseek v4.1 flash 1214", b""),
+                (b"choose a number", b"4\r"), (b"from the list", b"2\r"), (b"deepseek v4.1 flash 1214", b""),
                 (b"start in this folder", b"\r"),
+                (b"at least 57%", b""), (b"all tasks", b""),
+                (b"59.7%", b""), (b"start in this folder", b"\r"),
                 (b"private checkout", b"\r"),
                 # An unchanged balance offers a refresh. Enter cannot start
                 # another checkout, even after refreshing at zero.
