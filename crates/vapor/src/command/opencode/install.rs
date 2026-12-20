@@ -14,6 +14,13 @@ use vapor_os::{
 
 pub(super) const VERSION: &str = "2.6.4";
 
+pub(super) fn require_host(platform: Platform) -> Result<(), String> {
+    match platform {
+        Platform::MacOs | Platform::Linux => Ok(()),
+        _ => Err("Vapor runs OpenCode sessions on macOS and Linux. Open a terminal in your project folder on one of those hosts and run vapor opencode.".into()),
+    }
+}
+
 pub(super) struct Release {
     archive: &'static str,
     sha256: &'static str,
@@ -27,6 +34,7 @@ pub(super) fn release() -> Result<Release, String> {
 }
 
 fn select(platform: Platform, cpu: Cpu, libc: Option<LinuxLibc>) -> Result<Release, String> {
+    require_host(platform)?;
     // Match the CPU requirements in OpenCode's installer for this release.
     let (archive, sha256, executable) = match (platform, cpu, libc) {
         (Platform::Linux, Cpu::X64 { sse42: false, .. } | Cpu::X64 { popcnt: false, .. }, _) => {
@@ -256,6 +264,10 @@ mod tests {
             "opencode-darwin-arm64.zip"
         );
         for cpu in [Cpu::Arm64, intel(false, false)] {
+            for platform in [Platform::Windows, Platform::Other] {
+                assert!(require_host(platform).is_err());
+                assert!(select(platform, cpu, None).is_err());
+            }
             assert!(select(Platform::Linux, cpu, None).is_err());
             for libc in [LinuxLibc::Musl, LinuxLibc::Gnu] {
                 let file = select(Platform::Linux, cpu, Some(libc)).unwrap();

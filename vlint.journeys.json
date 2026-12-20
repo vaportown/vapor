@@ -83,13 +83,14 @@
       "title": "Keep a session panel across a private host restart",
       "start": "An isolated machine has port 7845 free, a staged CLI and host, the pinned Trail reader and a synthetic client.",
       "steps": [
+        {"action":"On Windows, try OpenCode setup, then read the bundled benchmarks.","expect":"Vapor directs setup to a Mac or Linux host. Benchmarks work without an OpenCode profile."},
         {"action":"Launch the private host and open a session.","expect":"The wrapper can save its own panel. A different session and a stale process identity are refused."},
         {"action":"Read a reply and remove its source.","expect":"The host withholds the original text and attachments."},
         {"action":"Restart the host with the same profile.","expect":"The host identity and panel survive. Old credentials stop working."},
         {"action":"Launch the client from the terminal, resize to 48 columns and press k.","expect":"The new session link opens only its own panel. The reply includes Chinese text and an emoji. The resized client receives the key."}
       ],
       "run":["python3","scripts/test-terminal-profile.py","--journey"],
-      "sources":["scripts/test-terminal-profile.py","crates/vapord/tests/fixtures/wrapped_reply.rs","crates/vapord/tests/fixtures/qualify_session_reader.rs","crates/vapor-os/src/private_file/profile.rs","crates/vapor-os/src/local_reply/windows.rs",".github/workflows/windows-host-qualification.yml"]
+      "sources":["scripts/test-terminal-profile.py","crates/vapord/tests/fixtures/wrapped_reply.rs","crates/vapord/tests/fixtures/qualify_session_reader.rs","crates/vapor-os/src/private_file/profile.rs","crates/vapor-os/src/local_reply/windows.rs","crates/vapor/src/command/opencode.rs","crates/vapor/src/command/opencode/install.rs",".github/workflows/windows-host-qualification.yml"]
     },
     "preview-paired-file": {
       "title": "Read a session image on one approved paired device",

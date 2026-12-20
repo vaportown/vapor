@@ -488,8 +488,8 @@
   "opencode.supervised": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "Checked signed 0.7.79 against its pinned OpenCode 2.6.4, checkout 47fd1ebb, the README options and the local and paid guide. Verified the 60- and 120-column terminal flows including launch, cancellation, local model pinning, tool limits, three Auto routes, receipts and the weekly allowance stop. The same Qwen3.5 0.8B weights reported 262144 tokens. A 2475-token input succeeded at 65536 loaded and was rejected at 2048, matching the advice to check ollama ps. Compared all recovery steps with the broker and wallet. No live payment. Also replayed the terminal journey after the local context rejection fix in #736. The revised guide covers copying a draft before opening the chooser on 0.7.79.",
-    "fingerprint": "ee8898f4ee1e29d50b09e9a371abaace0b3dda8a989f922de974c1a75737143c"
+    "evidence": "Verified signed macOS and Linux ARM64 0.7.79 archives and inspected the source release selector. Windows and unknown platforms fail before setup, sign-in or profile access. Compared both help views, README and agent guidance. The Windows preview fixture checks eight refusals plus bundled help and benchmark access. On macOS, the OpenCode 2.6.4 terminal replay at 60 and 120 columns passed draft recovery, local launch, all three Auto routes, four synthetic receipts and the allowance stop. Separate loopback tests checked the context error, the 4 KiB boundary, a stalled response, and preservation of a pending paid receipt. The CLI restored terminal input in 31 direct checks. No personal credentials, checkout or remote inference.",
+    "fingerprint": "f39be2f53b27a86a980205cebe69d83b9c0f8e809c5dd7e5d74d2786a03da747"
   },
   "panel.tabs": {
     "assessment": "supported",

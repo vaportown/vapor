@@ -8,6 +8,8 @@
 
 ## OpenCode with open models
 
+Use a Mac or Linux host for OpenCode sessions. The Windows terminal preview can read `vapor opencode --help` and bundled benchmarks.
+
 Run `vapor opencode status --json` to check setup before opening a window. It reports the verified installation, saved sign-in, and three default models. A saved sign-in can expire. This check leaves the password store closed and omits balances, identifiers, and allowance amounts. If `busy` is true, wait for the sign-in, checkout, or request to finish. If `review_required` remains true, leave OpenRouter setup to the person until they review the charge. Local Ollama models remain available.
 
 When the person asks for OpenRouter, run `vapor opencode setup`. Vapor prepares OpenCode and requests a separate terminal for sign-in if needed. The person chooses a weekly limit in the terminal and approves sign-in in their browser. Check status again. An open window does not confirm sign-in. Use `vapor opencode setup login` to reconnect on request. From the project folder, `vapor opencode setup auto` opens the preview and `vapor opencode setup local` opens the Ollama picker. Use `vapor opencode setup credits` only when the person asks to add funds. Leave payment and session starts to them. Without a desktop, give them the command Vapor prints.
