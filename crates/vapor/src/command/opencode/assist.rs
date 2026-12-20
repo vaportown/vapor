@@ -71,7 +71,7 @@ struct Snapshot {
     review: Option<&'static str>,
 }
 
-fn inspect_wallet(root: &Path) -> Result<Wallet, String> {
+pub(super) fn inspect_wallet(root: &Path) -> Result<Wallet, String> {
     match fs::symlink_metadata(root) {
         Ok(m) if m.is_dir() && private_file::is_private(&m) == Some(true) => (),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
