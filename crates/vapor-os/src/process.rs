@@ -85,6 +85,38 @@ pub fn terminal_hangup_signal() -> Option<i32> {
     }
 }
 
+/// Run once in a short-lived command that normally exits on SIGTERM. Poll the
+/// flag while waiting and return promptly so local guards can clean up. Never
+/// use this in the daemon or a process that owns another termination handler.
+#[cfg(feature = "termination-cleanup")]
+pub fn with_termination_cleanup<T>(
+    run: impl FnOnce(&std::sync::atomic::AtomicBool) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::sync::atomic::AtomicBool;
+
+    #[cfg(not(unix))]
+    return run(&AtomicBool::new(false));
+
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::Ordering;
+
+        let requested = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = signal_hook::flag::register(libc::SIGTERM, requested.clone())?;
+        signal_hook::flag::register_conditional_default(libc::SIGTERM, finished.clone())?;
+        let result = run(&requested);
+        // Unregistering alone would leave SIGTERM ignored until the process exits.
+        finished.store(true, Ordering::SeqCst);
+        signal_hook::low_level::unregister(flag);
+        if requested.load(Ordering::SeqCst) {
+            let _ = signal_hook::low_level::emulate_default_handler(libc::SIGTERM);
+            std::process::exit(128 + libc::SIGTERM);
+        }
+        result
+    }
+}
+
 /// Whether a process with this pid exists. A process this one may not signal exists. A pid
 /// that cannot name a process (0, or past the platform's range) is `Some(false)`.
 pub fn is_alive(pid: u32) -> Option<bool> {

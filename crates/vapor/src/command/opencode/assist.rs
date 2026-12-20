@@ -15,6 +15,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use vapor_os::{
@@ -362,30 +363,57 @@ fn present(page: Page, project: (u64, u64)) -> io::Result<Status> {
     } else {
         "/tmp"
     };
-    let stage = tempfile::Builder::new()
-        .prefix("vapor-")
-        .permissions(private_file::directory_permissions()?)
-        .tempdir_in(base)?;
-    let script = prepare(
-        stage.path(),
-        &update::running_program()?.canonicalize()?,
-        &std::env::current_dir()?,
-        page,
-        project,
-    )?;
-    let child = terminal(platform, &script)?.spawn()?;
-    Ok(acknowledge(
-        child,
-        &stage.path().join("ready"),
-        Duration::from_secs(10),
-    ))
+    present_in(Path::new(base), page, project, |script| {
+        terminal(platform, script)?.spawn()
+    })
+}
+
+fn present_in(
+    base: &Path,
+    page: Page,
+    project: (u64, u64),
+    launch: impl FnOnce(&Path) -> io::Result<std::process::Child>,
+) -> io::Result<Status> {
+    // Settings terminates this command when the project view goes away.
+    // Remove the temporary links before honoring that request.
+    vapor_os::process::with_termination_cleanup(|cancelled| {
+        let stage = tempfile::Builder::new()
+            .prefix("vapor-")
+            .permissions(private_file::directory_permissions()?)
+            .tempdir_in(base)?;
+        let script = prepare(
+            stage.path(),
+            &update::running_program()?.canonicalize()?,
+            &std::env::current_dir()?,
+            page,
+            project,
+        )?;
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let child = launch(&script)?;
+        Ok(acknowledge(
+            child,
+            &stage.path().join("ready"),
+            Duration::from_secs(10),
+            cancelled,
+        ))
+    })
 }
 
 // The script acknowledges the resolved project immediately before exec.
 // It cannot confirm that OpenCode started or the person approved anything.
-fn acknowledge(mut child: std::process::Child, ready: &Path, limit: Duration) -> Status {
+fn acknowledge(
+    mut child: std::process::Child,
+    ready: &Path,
+    limit: Duration,
+    cancelled: &AtomicBool,
+) -> Status {
     let start = Instant::now();
     while !ready.is_dir() {
+        if cancelled.load(Ordering::SeqCst) {
+            return Status::Unconfirmed;
+        }
         match child.try_wait() {
             Ok(None) => (),
             Ok(Some(status)) if status.success() => (),
@@ -398,6 +426,9 @@ fn acknowledge(mut child: std::process::Child, ready: &Path, limit: Duration) ->
     }
     Status::Requested
 }
+
+#[cfg(test)]
+mod lifetime;
 
 #[cfg(test)]
 mod tests {
@@ -468,7 +499,7 @@ mod tests {
                 .unwrap();
             child.wait().unwrap();
             assert_eq!(
-                acknowledge(child, &ready, Duration::ZERO),
+                acknowledge(child, &ready, Duration::ZERO, &AtomicBool::new(false)),
                 Status::Unconfirmed
             );
         }
@@ -480,7 +511,7 @@ mod tests {
             .unwrap();
         child.wait().unwrap();
         assert_eq!(
-            acknowledge(child, &ready, Duration::ZERO),
+            acknowledge(child, &ready, Duration::ZERO, &AtomicBool::new(false)),
             Status::Requested
         );
     }
