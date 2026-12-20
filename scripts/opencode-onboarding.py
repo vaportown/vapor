@@ -77,6 +77,9 @@ def interact(command, env, home, width, steps, status, *, restore=False):
                 os.write(main, b"\x1b[?1;2c")
             frame = (frame + block)[-131072:]
             visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", frame).lower()
+            if steps and steps[0][0] == b"ollama ps":
+                require(b"private fixture detail" not in visible, "Displayed a raw Ollama error")
+                require(b"ollama did not complete" not in visible, "Missing context recovery")
             while steps and steps[0][0] in visible:
                 expected, answer = steps.pop(0)
                 if answer is None:
@@ -340,11 +343,12 @@ def replay(vapor, opencode, home, unit):
             require(local.models == ["fixture/one", "fixture/one"], "Local model did not stay pinned")
             require(local.paths.count("/api/show") >= 4, "Missing local metadata recheck")
 
-            # A blocked tool, an output limit and an incomplete stream must
-            # all stop in OpenCode without an automatic second request.
+            # The active Ollama window can be smaller than the installed model.
+            # Input and output limits require different recovery, with no retry.
             local.parameters = 1_500_000_000
             for finish, message in [("tool_calls", b"vapor blocked"), ("length", b"output limit"),
-                                    (None, b"ollama did not complete")]:
+                                    (None, b"ollama did not complete"),
+                                    ("small_context", b"ollama ps")]:
                 local.finish = finish
                 local.models.clear()
                 play([(b"read-only tools", b""), (b"start in this folder", b"y\r"),
@@ -449,6 +453,20 @@ class Local(runpy.run_path(str(Path(__file__).with_name("opencode-protocol.py"))
             }})
         else:
             require("Authorization" not in self.headers, "Local request carried a credential")
+            if self.server.finish == "small_context" and self.path == "/v1/chat/completions":
+                self.server.paths.append(self.path)
+                size = int(self.headers.get("Content-Length", 0))
+                require(0 < size <= 2**20, "Expected one local prompt")
+                self.server.models.append(json.loads(self.rfile.read(size))["model"])
+                data = json.dumps({"error": {"type": "invalid_request_error", "code": None,
+                                   "message": "the prompt is longer than the context length currently "
+                                              "available to the model; private fixture detail"}}).encode()
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             super().do_POST()
 
 

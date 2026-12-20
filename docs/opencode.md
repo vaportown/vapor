@@ -4,7 +4,7 @@
 Use [Vapor 0.7.79](https://github.com/vaportown/vapor/releases/tag/v0.7.79) or later on macOS or Linux. In a separate terminal, open your project and run `vapor opencode`. You approve tools in OpenCode. Vapor leaves these sessions out of automatic follow-ups and subscription rotation.
 
 <!-- claim[opencode.supervised] -->
-In Vapor’s terminal, press `o` when you see **OpenCode** during setup or on the Pool screen. Starting OpenCode closes that workspace. In 0.7.79, opening the chooser already closes the workspace, so save any draft first.
+In Vapor’s terminal, press `o` when you see **OpenCode** during setup or on the Pool screen. Starting OpenCode closes that workspace. In 0.7.79, opening the chooser already closes the workspace, so copy any draft elsewhere first.
 
 ## Choose a model source
 

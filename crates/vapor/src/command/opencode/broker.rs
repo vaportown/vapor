@@ -425,7 +425,7 @@ impl Session {
                 let data = serde_json::to_vec(&prompt.body(model, None)).map_err(|_| REFUSED)?;
                 let result = api::ollama("/v1/chat/completions", Some(data.into())).await?;
                 if result.status() != StatusCode::OK {
-                    return Err(LOCAL);
+                    return Err(super::local::rejection(result).await);
                 }
                 (result, None)
             }
