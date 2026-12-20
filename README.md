@@ -361,6 +361,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor health` | See host pressure, interruptions, and switch outcomes. [Capture and compare builds](docs/health.md) |
 | `vapor host health --json` | Read local CPU, memory, disk, interface traffic, power and available sensors. [Measurements and units](docs/host-health.md) |
 | `vapor doctor [--json]` | Check whether `vapord`, Rex, and Vapor Browser respond. Harness counts come from the daemon’s snapshot. Read the status in the report even when the command exits with code 0. |
+| `vapor doctor codex [--json]` | Check this terminal’s Codex package for `codex-code-mode-host` without launching Codex. If you copied only the command, install the [full Codex CLI package](https://developers.openai.com/codex/cli/). |
 | `vapor telemetry status` · `enable` · `disable` · `reset` | Check which setting controls usage data or change consent for the CLI and any `vapord` that reads the same file. See [telemetry](#telemetry). |
 
 `vapor` talks to `vapord` at `http://127.0.0.1:7845` by default. Override the address with `VAPOR_DAEMON_URL` (HTTP, HTTPS, or a Unix domain socket).
@@ -569,7 +570,7 @@ Events use a random installation ID or your opaque vapor.town user ID. Signing o
 When `vapord` recognizes a rejected device credential for the current user, it tries to clear the queue and rotate the installation ID. A rejection for a superseded credential leaves the queue alone.
 
 <!-- claim[telemetry.events] -->
-The CLI skips usage recording for `telemetry`, `agent`, `backup`, `sync`, `workflow`, `facts`, `describe`, `health`, `host health`, `trail session-waits`, and `opencode benchmarks`. When `event`, `report`, `notification`, `presence`, `attention`, `ask`, or `land` finishes, the CLI omits the normal `command_run` event.
+The CLI skips usage recording for `telemetry`, `agent`, `backup`, `sync`, `workflow`, `facts`, `describe`, `health`, `host health`, `doctor codex`, `trail session-waits`, and `opencode benchmarks`. When `event`, `report`, `notification`, `presence`, `attention`, `ask`, or `land` finishes, the CLI omits the normal `command_run` event.
 
 | Event | Recorded when | Properties |
 | --- | --- | --- |

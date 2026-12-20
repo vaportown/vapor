@@ -70,6 +70,29 @@ def main():
         assert all(sample[k] is None for k in ("cpu_temperature_millicelsius", "thermal_pressure", "input_idle_seconds"))
         print("Verified the Windows CLI against physical RAM, Windows and Vapor volumes, AC line, processor group and a live default interface.")
 
+        folder = home / "bin"
+        folder.mkdir()
+        def inspect(expected):
+            proc = subprocess.run(
+                [str(binary), "doctor", "codex", "--json"], cwd=home, env=dict(env, PATH=str(folder)),
+                capture_output=True, stdin=subprocess.DEVNULL, timeout=5, check=True,
+            )
+            assert not proc.stderr and str(home).encode() not in proc.stdout
+            assert json.loads(proc.stdout)["status"] == expected
+        inspect("not_found_in_search")
+        for suffix in (".cmd", ".bat"):
+            wrapper = folder / ("codex" + suffix)
+            wrapper.write_text("@echo executed > ran\n")
+            inspect("external")
+            assert not (home / "ran").exists()
+            wrapper.unlink()
+        (folder / "codex.exe").touch()
+        (home / "codex-package.json").write_text("{}")
+        inspect("helper_missing")
+        (folder / "codex-code-mode-host.exe").touch()
+        inspect("helper_found")
+        print("Verified Codex package and wrapper suffixes without running the client.")
+
 
 if __name__ == "__main__":
     main()

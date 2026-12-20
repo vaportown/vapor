@@ -591,8 +591,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "doctor",
-        description: "Check daemon, Rex, and Vapor Browser reachability",
-        subcommands: &[],
+        description: "Check Vapor services or a local Codex package",
+        subcommands: &["codex"],
         flags: &["--json", "-h", "--help"],
     },
     CommandSpec {
@@ -659,6 +659,17 @@ fn generate_bash() -> String {
             continue;
         }
         let _ = writeln!(out, "        {})", spec.name);
+        if spec.name == "doctor" {
+            out.push_str("            if (( COMP_CWORD >= 3 )); then\n");
+            out.push_str("                COMPREPLY=()\n");
+            out.push_str("                if (( COMP_CWORD == 3 )) && [[ ${COMP_WORDS[2]} == codex ]]; then\n");
+            let _ = writeln!(
+                out,
+                "                    COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") )",
+                spec.flags.join(" ")
+            );
+            out.push_str("                fi\n                return 0\n            fi\n");
+        }
         if spec.name == "opencode" {
             out.push_str("            if (( COMP_CWORD >= 3 )); then\n");
             out.push_str("                case \"${COMP_WORDS[2]}\" in\n");
@@ -733,6 +744,18 @@ fn generate_zsh() -> String {
             .map(|w| format!("'{}'", escape_single_quotes(w)))
             .collect();
         let _ = writeln!(out, "        {})", spec.name);
+        if spec.name == "doctor" {
+            out.push_str("            if (( CURRENT >= 4 )); then\n");
+            out.push_str(
+                "                if (( CURRENT == 4 )) && [[ ${words[3]} == codex ]]; then\n",
+            );
+            let _ = writeln!(
+                out,
+                "                    _values 'doctor options' {}",
+                quoted[spec.subcommands.len()..].join(" ")
+            );
+            out.push_str("                fi\n                return 0\n            fi\n");
+        }
         if spec.name == "opencode" {
             out.push_str("            if (( CURRENT >= 4 )); then\n");
             out.push_str("                case \"${words[3]}\" in\n");
@@ -792,6 +815,17 @@ fn generate_fish() -> String {
     out.push_str("\n# Subcommand options and flags\n");
     for spec in COMMANDS {
         let mut condition = format!("__fish_seen_subcommand_from {}", spec.name);
+        // The Codex package check has none of the session launch flags.
+        if spec.name == "codex" {
+            condition =
+                "test (count (commandline -opc)) -gt 1; and test (commandline -opc)[2] = codex"
+                    .to_owned();
+        }
+        if spec.name == "doctor" {
+            condition =
+                "test (count (commandline -opc)) -eq 2; and test (commandline -opc)[2] = doctor"
+                    .to_owned();
+        }
         if spec.name == "opencode" {
             let mut names = Vec::new();
             for &(name, flag) in OPENCODE_OUTPUT_FLAGS {
@@ -813,6 +847,11 @@ fn generate_fish() -> String {
                 "complete -c vapor -n '{condition}' -a '{}'",
                 spec.subcommands.join(" ")
             );
+        }
+        if spec.name == "doctor" {
+            condition =
+                r#"contains -- (string join -- " " (commandline -opc)[2..]) doctor "doctor codex""#
+                    .to_owned();
         }
         for flag in spec.flags {
             if let Some(long) = flag.strip_prefix("--") {
@@ -944,6 +983,21 @@ mod tests {
                 "fish completion missing subcommand `{cmd}`"
             );
         }
+    }
+
+    #[test]
+    fn doctor_codex_keeps_launch_flags_out_of_the_package_check() {
+        let bash = generate(Shell::Bash);
+        let zsh = generate(Shell::Zsh);
+        let fish = generate(Shell::Fish);
+        assert!(bash.contains("COMP_CWORD == 3 )) && [[ ${COMP_WORDS[2]} == codex ]]"));
+        assert!(bash.contains("compgen -W \"codex --json -h --help\""));
+        assert!(zsh.contains("CURRENT == 4 )) && [[ ${words[3]} == codex ]]"));
+        assert!(zsh.contains("_values 'doctor options' '--json' '-h' '--help'"));
+        assert!(fish.contains("(commandline -opc)[2] = doctor' -a 'codex'"));
+        assert!(fish.contains("doctor \"doctor codex\"' -l json"));
+        assert!(fish.contains("(commandline -opc)[2] = codex' -l session"));
+        assert!(!fish.contains("__fish_seen_subcommand_from codex' -l"));
     }
 
     #[test]

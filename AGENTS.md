@@ -224,6 +224,8 @@ bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vapo
 bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vaportown-vlint-0.10.0.tgz vlint walk find-session
 ```
 
+On macOS or Linux, run `cargo build --locked -p vapor` and `vlint walk check-codex`. The CLI reads file metadata on a private PATH. The replay covers a missing command, an external wrapper, and a package before and after restoring its helper. You can run it offline without signing in.
+
 <!-- claim[opencode.supervised] -->
 Run [`vlint walk opencode-session`](scripts/opencode-onboarding.py) on macOS or Linux with only loopback access and port 11434 free. Build the CLI with `cargo build --locked -p vapor --bin vapor`. Set `VAPOR_TEST_OPENCODE` to the pinned OpenCode 2.6.4 executable and `VAPOR_TEST_OPENCODE_UNIT` to the test binary printed by `cargo test --locked -p vapor --lib --no-run`. The temporary home blocks desktop launches. Check that a local app gets separate results for a busy OpenRouter request, a pending charge, and a blocked terminal. The CLI tests exercise the acknowledgement with a temporary script. On Windows, `vlint walk renew-terminal-session` checks that attempts to start OpenCode name the supported hosts and leave the profile absent. The bundled benchmarks remain available.
 

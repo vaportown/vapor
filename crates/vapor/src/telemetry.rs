@@ -37,6 +37,7 @@ pub(crate) struct Run {
 // These commands run without opening the telemetry or account state.
 const TRAIL_WAIT_REPORT: &str = "trail session-waits";
 const OPENCODE_BENCHMARKS: &str = "opencode benchmarks";
+const CODEX_DOCTOR: &str = "doctor codex";
 
 fn passive(command: &str) -> bool {
     matches!(
@@ -52,6 +53,7 @@ fn passive(command: &str) -> bool {
             | "host health"
             | TRAIL_WAIT_REPORT
             | OPENCODE_BENCHMARKS
+            | CODEX_DOCTOR
     )
 }
 
@@ -230,6 +232,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "sessions" | "session" => sub(second, SESSIONS, "sessions"),
         "search" => "search",
         "index-media" => "index-media",
+        "doctor" if second == Some("codex") => CODEX_DOCTOR,
         "doctor" => "doctor",
         "login" => "login",
         "logout" => "logout",
@@ -373,6 +376,8 @@ mod tests {
 
     #[test]
     fn command_names_are_enumerated_and_never_carry_argument_values() {
+        assert!(passive(name(&["doctor", "codex", "--invalid"])));
+        assert_eq!(name(&["doctor", "--json"]), "doctor");
         for command in ["sync", "backup", "agent"] {
             let action = name(&[command, "export", "private filename"]);
             assert_eq!(action, command);

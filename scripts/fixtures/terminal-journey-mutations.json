@@ -1,4 +1,11 @@
 {
+    "doctor.codex-helper": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/check-codex/steps/2/expect",
+      "value": "Any helper on PATH repairs a package.",
+      "expect": ["cli.doctor"],
+      "expectBroken": []
+    },
     "opencode.app-handoff": {
       "path": "vlint.journeys.json",
       "pointer": "/journeys/opencode-session/steps/4/expect",

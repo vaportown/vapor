@@ -22,13 +22,17 @@ pub(crate) fn catalog() -> Value {
     })
 }
 
-fn scan(path: Option<&OsStr>) -> [&'static str; COMMANDS.len()] {
-    let Some(path) = path.filter(|p| !p.is_empty() && p.len() <= 32768) else {
-        return ["unknown"; COMMANDS.len()];
-    };
+pub(crate) fn search_directories(path: Option<&OsStr>) -> Option<(Vec<std::path::PathBuf>, bool)> {
+    let path = path.filter(|p| !p.is_empty() && p.len() <= 32768)?;
     let mut directories = std::env::split_paths(path);
     let searched: Vec<_> = directories.by_ref().take(MAX_DIRECTORIES).collect();
-    let complete = directories.next().is_none();
+    Some((searched, directories.next().is_none()))
+}
+
+fn scan(path: Option<&OsStr>) -> [&'static str; COMMANDS.len()] {
+    let Some((searched, complete)) = search_directories(path) else {
+        return ["unknown"; COMMANDS.len()];
+    };
     COMMANDS.map(|name| {
         let mut known = complete;
         for dir in &searched {
@@ -55,6 +59,10 @@ pub(crate) fn observe() -> Value {
 }
 
 fn scan_commands() -> [&'static str; COMMANDS.len()] {
+    bounded_scan(scan).unwrap_or(["unknown"; COMMANDS.len()])
+}
+
+pub(crate) fn bounded_scan<T: Send + 'static>(scan: fn(Option<&OsStr>) -> T) -> Option<T> {
     // A mounted directory can stall in metadata(). This worker belongs to the one-shot CLI.
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::Builder::new()
@@ -65,7 +73,6 @@ fn scan_commands() -> [&'static str; COMMANDS.len()] {
     worker
         .ok()
         .and_then(|_| rx.recv_timeout(Duration::from_millis(250)).ok())
-        .unwrap_or(["unknown"; COMMANDS.len()])
 }
 
 fn snapshot(

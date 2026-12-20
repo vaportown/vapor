@@ -1,6 +1,18 @@
 {
   "version": 1,
   "journeys": {
+    "check-codex": {
+      "title": "Find the Codex helper without running the client",
+      "start": "A private terminal search path is empty. The pairing file blocks a reader.",
+      "steps": [
+        {"action":"Run vapor doctor codex --json before adding a command.","expect":"The local report finds no command and creates no files."},
+        {"action":"Add a wrapper on PATH and repeat the check.","expect":"The report leaves the wrapper unverified and never runs it."},
+        {"action":"Put a link to a package first on PATH. Leave the helper beside the later wrapper.","expect":"Both JSON and text report the missing package helper. Neither reveals the private path."},
+        {"action":"Restore codex-code-mode-host beside the package command and repeat the check.","expect":"The report finds the helper. No client runs and no pairing state changes."}
+      ],
+      "run":["python3","scripts/test-passive-host-health.py","target/debug/vapor"],
+      "sources":["scripts/test-passive-host-health.py","crates/vapor/src/doctor/codex.rs","crates/vapor/src/host_facts.rs","crates/vapor/src/command.rs","crates/vapor/src/telemetry.rs"]
+    },
     "use-agent-sdk": {
       "title": "Set up a Swift agent and review its work",
       "start": "The public example and a private daemon use scripted models and a temporary Swift file.",

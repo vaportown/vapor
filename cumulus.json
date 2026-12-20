@@ -1814,14 +1814,19 @@
     },
     "cli.doctor": {
       "maxAgeDays": 365,
-      "statement": "Vapor doctor reports service status and harness counts from the daemon snapshot. Its exit code alone cannot establish availability. With Mission bookkeeping enabled, it also reports gaps in local session membership.",
+      "statement": "Vapor doctor reports service status and harness counts from the daemon snapshot. Its exit code alone cannot establish availability. With Mission bookkeeping enabled, it also reports gaps in local session membership. The separate Codex check inspects local command and helper files without launching Codex. An external command can be a working wrapper.",
       "sources": [
         {"path": "crates/vapor/src/doctor.rs", "range": {"start": "pub fn format_doctor_report(report: &DoctorReport) -> String {", "end": "let vapord_detail = if report.vapord.ok {"}},
         {"path": "crates/vapor/src/mission.rs", "range": {"start": "pub(crate) fn implicit_plan(", "end": "vapor_store::mission_shadow::migration_plan(&path, &host.0)"}},
         {"path": "crates/vapor-store/src/mission_shadow.rs", "range": {"start": "impl KernelLevel {", "end": "KernelLevel::configured(home) != KernelLevel::Off"}},
         {"path": "crates/vapor-store/src/mission_shadow.rs", "range": {"start": "fn plan(conn: &SqliteConn, host: &str) -> Result<ImplicitMissionPlan, String> {", "end": "AND substr(json_extract(t.field_hlcs_json,'$.id'),-16)=?2))\";"}},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "fn parse_doctor_args<I>(iter: I) -> Result<Command, String>", "end": "Ok(Command::Doctor { json })"}},
-        {"path": "crates/vapor/src/command.rs", "range": {"start": "Command::Doctor { json } => {", "end": "mut extra_args,"}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "Command::CodexDoctor { json } => Ok(crate::doctor::codex::run(json)),", "end": "mut extra_args,"}},
+        {"path": "vlint.journeys.json", "pointer": "/journeys/check-codex/steps"},
+        {"path": "scripts/test-passive-host-health.py"},
+        {"path": "scripts/test-windows-host-health.py"},
+        {"path": "crates/vapor/src/doctor/codex.rs", "range": {"start": "enum Status {", "end": "#[cfg(test)]"}},
+        {"path": "crates/vapor/src/host_facts.rs", "range": {"start": "pub(crate) fn search_directories(path: Option<&OsStr>) -> Option<(Vec<std::path::PathBuf>, bool)> {", "end": "fn snapshot("}},
         {"path": "crates/vapor/src/doctor.rs", "range": {"start": "pub overall: CheckStatus,", "end": "pub vapor_mac: VaporMacReport,"}},
         {"path": "crates/vapor/src/doctor.rs", "range": {"start": "let (vapord, rex, vapor_browser, vapor_mac) = tokio::join!(", "end": "pub fn compute_overall_status("}},
         {"path": "crates/vapor/src/doctor.rs", "range": {"start": "pub fn compute_overall_status(", "end": "async fn probe_vapor_mac(home: &Path) -> VaporMacReport {"}},
@@ -1831,11 +1836,15 @@
         {"path": "docs/missions.md", "quote": "vapor doctor", "context": "line"},
         {"path": "docs/mission-actor.md", "quote": "| `shadow` |", "context": "line"},
         {"path": "README.md", "quote": "`vapor doctor [--json]`", "context": "line"},
+        {"path": "vlint.journeys.json", "pointer": "/journeys/check-codex/steps/0/action", "quote": "vapor doctor codex --json"},
+        {"path": "AGENTS.md", "quote": "`vlint walk check-codex`", "context": "line"},
+        {"path": "README.md", "quote": "`vapor doctor codex [--json]`", "context": "line"},
         {"path": "crates/vapor/src/guide.md", "quote": "`vapor doctor` reports", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "`vapor doctor codex --json` checks", "context": "line"},
         {"path": "README.md", "quote": "Read the service status and harness counts", "context": "line"}
       ],
       "terms": ["vapor doctor", "verify sign-ins"],
-      "review": "Run the CLI against a temporary daemon and mock services. Compare the JSON status, exit code, and snapshot counts with one service offline, then with the daemon offline. Check the membership report with bookkeeping off and in shadow mode."
+      "review": "Run the CLI against a temporary daemon and mock services. Compare the JSON status, exit code, and snapshot counts with one service offline, then with the daemon offline. Check the membership report with bookkeeping off and in shadow mode. Check a Codex package, a missing helper, and a wrapper on a private PATH. Verify that the package check runs no client and reports no private path."
     },
     "rotation.signals": {
       "maxAgeDays": 365,
@@ -2696,8 +2705,7 @@
       "maxAgeDays": 365,
       "statement": "The CLI skips usage recording for passive commands and omits the normal completion event for agent commands. A crash report can include a relative source path or file name and a line number.",
       "sources": [
-        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "const TRAIL_WAIT_REPORT: &str = \"trail session-waits\";", "end": "| TRAIL_WAIT_REPORT"}},
-        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "pub(crate) fn begin(args: &[String]) -> Run {", "end": "run.signed_in_before = recorder.paths().cloud.exists();"}},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "const TRAIL_WAIT_REPORT: &str = \"trail session-waits\";", "end": "run.signed_in_before = recorder.paths().cloud.exists();"}},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "if passive(self.command) {", "end": "recorder.daily_active();"}},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "const AGENT_COMMANDS: &[&str] = &[", "end": "\"land\","}},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "pub(crate) fn command_name(args: &[String]) -> &'static str {", "end": "_ => \"unknown\","}},
