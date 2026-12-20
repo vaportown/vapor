@@ -26,6 +26,66 @@ def run_block(marker):
     return textwrap.dedent("\n".join(lines[:end]))
 
 
+class PreflightLedger(unittest.TestCase):
+    def run_preflight(self, *, findings=(), spec="", checker=0):
+        """Only exercise the spec check, with the other fast preflight tools stubbed."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ("crates/vapor/src/help.rs", "crates/vapor/tests/golden/help.txt",
+                         "specs/test_observe.py", "specs/observe.py", "scripts/verify-repo.sh",
+                         "scripts/check-journey-claims.py"):
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.touch()
+            for source in (WORKFLOW.parents[2] / "scripts").glob("preflight*"):
+                shutil.copyfile(source, root / "scripts" / source.name)
+            for name in ("git", "cargo", "cumulus"):
+                script = root / name
+                body = 'if [ "$1 $2" = "spec check" ]; then echo "$REPORT"; fi' if name == "cumulus" else ":"
+                script.write_text("#!/bin/sh\n" + body + "\n")
+                script.chmod(0o700)
+            source = root / "trusted spec" / "tool"
+            source.mkdir(parents=True)
+            (source / "require-ledger.py").touch()
+            (source / "ci-check.sh").write_text(
+                'echo "ledger=$VAPOR_SPEC_REQUIRE_LEDGER base=$1"\nexit "$RESULT"\n')
+            report = {"mode": "product", "exit": 0, "ok": True, "errors": [], "report": findings}
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", PLATFORM_LEDGER_BASE="integration",
+                       VAPOR_SPEC_DIR=spec, VAPOR_SPEC_REQUIRE_LEDGER="false",
+                       REPORT=json.dumps(report), RESULT=str(checker))
+            proc = subprocess.run(["bash", "scripts/preflight.sh"], cwd=root, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+            return proc.returncode, proc.stdout
+
+    def test_question_needs_a_ledger_entry_even_when_the_local_scan_succeeds(self):
+        # The session.live.question test in #745 added a verify marker with no ledger update.
+        for kind in ("newly-verified", "below-ledger", "review"):
+            code, output = self.run_preflight(findings=[{
+                "kind": kind, "what": "verified", "message": "session.live.question needs review",
+            }])
+            self.assertNotEqual(code, 0, output)
+            self.assertIn("session.live.question", output)
+            self.assertNotIn("Preflight OK", output)
+        code, output = self.run_preflight(findings=[{"kind": "no-verify", "message": "advisory"}])
+        self.assertEqual(code, 0, output)
+        self.assertIn("Spec pin unverified.", output)
+        self.assertIn("VAPOR_SPEC_DIR=/path/to/vapor-spec bash scripts/preflight.sh\n", output)
+        self.assertNotIn("ledger=true", output)
+
+    def test_unavailable_trusted_checkout_cannot_fall_back_to_local_advisories(self):
+        code, output = self.run_preflight(spec="missing")
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("trusted vapor-spec checkout", output)
+        self.assertNotIn("Preflight OK", output)
+
+    def test_trusted_check_requires_the_ledger_and_propagates_failure(self):
+        for result in (0, 1):
+            code, output = self.run_preflight(spec="trusted spec", checker=result)
+            self.assertEqual(code, result, output)
+            self.assertIn("ledger=true base=integration", output)
+            self.assertEqual("Preflight OK" in output, result == 0)
+
+
 class JourneyClaims(unittest.TestCase):
     def test_ci_and_preflight_keep_the_map_probes_after_all_shared_cases(self):
         root = WORKFLOW.parents[2]
