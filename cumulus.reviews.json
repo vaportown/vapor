@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "On c36bf5ba an isolated host and signed Trail 0.6.17 verified three local turns in two chapters, zero-cost receipts, duplicate events and late settlement without publication after withdrawal. A personal Terra fixture sent the shorter excerpt once. A malformed reply kept one measured receipt. A positive balance or a refused estimate prevented dispatch. Two short Hydrogen turns succeeded and a missing personal plan blocked both. Tests checked a bound revision, legacy omission, removal, empty tools, model changes and interruption. All providers were synthetic.",
-    "fingerprint": "f1ef191915de38927b8b638776a30d039fdb73a3cc2fcdf18730f1bb18a4506a"
+    "evidence": "Compared every affected production path with b94a9399 after stripping rule markers. Signed 0.7.82 checks covered consent, exclusion of earlier turns, restart, repeated settings, interruption, withdrawal, late settlement and oversized input. Rechecked all 18 provider digest cases on Linux. On the identical summary sources at c36bf5ba, the tests verified the ordered choices, local weights, tool rejection, busy leases, idle state after restart and no reservation during an incoming turn. Local Ollama requires explicit selection even when the subscription list stays the same.",
+    "fingerprint": "8e778bd6edb1ea26a7d54d1a6d2fe117c5a60ee0c9717912713ffdc3d91aa5a9"
   },
   "history.import": {
     "assessment": "supported",
@@ -373,9 +373,9 @@
   },
   "mission.families": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "On dfbf733e with local_owner used by the catalog and the meter, the default orders in vapor-core/src/mission_routing.rs match all three guide rows. The catalog, numeric release, group limit, manual hold, and preview tests passed. Reversing the returned routes in a Cumulus probe broke both mission.families and mission.effort. With an active enrollment pinned away from its origin, neither the preview nor a lease selected its local alias.",
-    "fingerprint": "e9ca58da263e2dd8ce4f4e70d08ac26e916cb1ba4260afbf467b6eec535e2250"
+    "date": "2026-12-20",
+    "evidence": "The two edits in the provider only update references to the helper rules. Compared every default family in the three guide rows with the fixed orders. The unchanged 0.7.82 code passed all 10 core and 27 provider routing cases on Linux, covering numeric releases, limited models and held logins. Reversing the result list in a probe broke both mission.families and mission.effort.",
+    "fingerprint": "a272b72753922cc688f75e54973c2697e326770dbc1ef608c395181b4a5b0d32"
   },
   "mission.fuel": {
     "assessment": "supported",
