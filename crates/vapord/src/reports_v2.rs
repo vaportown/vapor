@@ -85,7 +85,14 @@ async fn report(
         let applying = state.clone();
         let (answer, limit) = crate::blocking::run(move || {
             let mut limit = None;
-            let response = accept_once(&applying, &writer, &body, &mut limit);
+            let response = accept_once(
+                &applying,
+                &writer,
+                &body,
+                &mut limit,
+                #[cfg(test)]
+                None,
+            );
             (response, limit)
         })
         .await
@@ -238,6 +245,7 @@ fn accept_once(
     writer: &Writer,
     body: &[u8],
     new_limit: &mut Option<PoolEvent>,
+    #[cfg(test)] wrapper_append: Option<&mut Option<u64>>,
 ) -> Result<Value, Refusal> {
     let report = parse(body)?;
     match writer {
@@ -325,7 +333,16 @@ fn accept_once(
                     {
                         new_limit.replace(event.clone());
                     }
-                    match state.emit_report(report.event, &id) {
+                    let applied = state.emit_report(report.event, &id);
+                    // Observe only a new authenticated append, while holding the
+                    // report lock. A retry above may finish another writer's event.
+                    #[cfg(test)]
+                    if let (Some(out), Writer::Wrapper { .. }, Ok((Some(seq), _))) =
+                        (wrapper_append, writer, &applied)
+                    {
+                        *out = Some(*seq);
+                    }
+                    match applied {
                         Err(crate::state::ApprovalReplay) | Ok((Some(_), _)) => Ok(0),
                         Ok((None, record)) => {
                             state
@@ -356,6 +373,8 @@ fn accept_once(
 
 #[cfg(test)]
 mod tests {
+    mod wrapper_receipts;
+
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -790,6 +809,15 @@ mod tests {
             answer.get("wrapper_token")?.as_str()?.to_owned(),
             answer.get("session_token")?.as_str()?.to_owned(),
         ))
+    }
+
+    fn accept_once(
+        state: &DaemonState,
+        writer: &Writer,
+        report: &[u8],
+        new_limit: &mut Option<PoolEvent>,
+    ) -> Result<Value, Refusal> {
+        super::accept_once(state, writer, report, new_limit, None)
     }
 
     fn accept(state: &DaemonState, writer: &Writer, report: &[u8]) -> Result<Value, Refusal> {
