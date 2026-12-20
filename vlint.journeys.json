@@ -1131,6 +1131,19 @@
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
       "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/passes.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/scroll.rs","crates/vapor-tui/tests/documents/scrolling.rs","crates/vapor-tui/tests/documents/keyboard.rs","crates/vapor-tui/tests/documents/mission_passes.rs","crates/vapor/src/mission_panel.rs","crates/vapor/src/terminal_reads.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/panel/files.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/src/app/panel/reader/view.rs","crates/vapor-tui/tests/documents/reader_pages.rs","crates/vapor-tui/src/app/panel/thread.rs","crates/vapor-tui/src/app/panel/find.rs","crates/vapor/src/command/conversation.rs"]
+    },
+    "opencode-session": {
+      "title": "Choose an OpenCode model and recover interrupted requests",
+      "start": "OpenCode 2.6.4 in a temporary home with simulated OpenRouter and Ollama services at 60 and 120 columns.",
+      "steps": [
+        {"action":"Install, cancel sign-in, then retry setup with a saved connection.","expect":"Cancellation leaves the profile disconnected. Setup reuses a saved sign-in."},
+        {"action":"Ask for Auto or credits during review. Disconnect and decline the estimate before accepting it.","expect":"The agent sees recovery steps without receipt details. Only confirmation counts the hold."},
+        {"action":"Decline a score-filtered preview, then approve Auto.","expect":"Declining sends nothing. Four requests return receipts. The allowance stops the fifth."},
+        {"action":"Retry after an incomplete Ollama model list or description.","expect":"Vapor reports a local error. On retry, the selected model asks before a shell command."},
+        {"action":"Try a forbidden tool, a length limit, and an incomplete answer on a small model.","expect":"Each stops after one local request. The OpenRouter hold stays intact."}
+      ],
+      "run":["python3","-I","scripts/opencode-onboarding.py"],
+      "sources":["scripts/opencode-onboarding.py","scripts/opencode-protocol.py","crates/vapor/src/command/opencode.rs","crates/vapor/src/command/opencode/assist.rs","crates/vapor/src/command/opencode/broker.rs","crates/vapor/src/command/opencode/broker/tests.rs","crates/vapor-providers/src/opencode/usage.rs"]
     }
   }
 }

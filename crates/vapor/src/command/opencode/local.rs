@@ -10,6 +10,7 @@ use vapor_providers::opencode::{request::Review, routing::CONTEXT};
 
 const MISSING: &str =
     "No local Ollama model found. Start Ollama and install a model with tool support.";
+const UNREADABLE: &str = "Could not read model details from Ollama. Check Ollama and try again.";
 const CHANGED: &str =
     "The selected Ollama model changed. Run vapor opencode --local to select it again.";
 const UNSUPPORTED: &str =
@@ -100,8 +101,10 @@ impl Installed {
         if !response.status().is_success() {
             return Err(UNSUPPORTED);
         }
-        let data = api::bounded(response.into_body(), 8 * 1024 * 1024).await?;
-        self.checked(&serde_json::from_slice(&data).map_err(|_| UNSUPPORTED)?)
+        let data = api::bounded(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .map_err(|_| UNREADABLE)?;
+        self.checked(&serde_json::from_slice(&data).map_err(|_| UNREADABLE)?)
     }
 }
 
@@ -138,8 +141,10 @@ pub(super) async fn list() -> Result<Vec<Installed>, &'static str> {
     if !response.status().is_success() {
         return Err(MISSING);
     }
-    let data = api::bounded(response.into_body(), 2 * 1024 * 1024).await?;
-    let value: Value = serde_json::from_slice(&data).map_err(|_| MISSING)?;
+    let data = api::bounded(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .map_err(|_| UNREADABLE)?;
+    let value: Value = serde_json::from_slice(&data).map_err(|_| UNREADABLE)?;
     let mut models: Vec<_> = value["models"]
         .as_array()
         .ok_or(MISSING)?
