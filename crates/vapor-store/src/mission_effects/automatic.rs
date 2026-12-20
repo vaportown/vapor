@@ -539,6 +539,39 @@ impl VaporStore {
                 .then(action))
         })
     }
+    /// Publish a non-content status only while an enabled grant could still
+    /// reserve this specific input. Keep the reservation and publication locks
+    /// in the same order as reserve_summary. A concurrent call wins.
+    pub fn with_unreserved_summary<T>(
+        &self,
+        approval: &Approval,
+        grant: &Request,
+        lineage: (u64, u64),
+        now: u64,
+        action: impl FnOnce() -> T,
+    ) -> Result<Option<T>, String> {
+        let host = &approval.job.host;
+        let key = digest::identity(host, grant, lineage.0, lineage.1)?;
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.conn.with_tx(|db| {
+            if !approval.current(db, inner.clock.device_hex16(), now)?
+                || grant.session_id != approval.session
+                || grant.max_microfuel != approval.job.policy.per_turn_microfuel
+                || grant.vendors != approval.job.policy.vendors()
+                || !policy(db, host, now)?.covers_turn()
+                || !db
+                    .query_cached(
+                        "SELECT 1 FROM mission_digest_calls WHERE identity=?1",
+                        &[key.into()],
+                    )?
+                    .is_empty()
+            {
+                return Ok(None);
+            }
+            Ok(Some(action()))
+        })
+    }
+
     /// Only an automatic reservation for this exact source and predecessor can
     /// recover via an excerpt. Manual and observation grants are separate.
     pub fn attempted_summary(
@@ -556,6 +589,7 @@ impl VaporStore {
             .is_empty())
     }
 
+    // spec[impl helper.leased+2]
     // spec[impl summary.turn.automatic] spec[impl search.content.forget]
     pub fn reserve_summary<G>(
         &self,

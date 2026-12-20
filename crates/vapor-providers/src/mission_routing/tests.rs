@@ -861,7 +861,7 @@ fn codex_astra_defaults_to_persistent_while_effort_order_keeps_max_and_ultra_abo
     assert_eq!(without_persistent[0].effort, "ultra");
 }
 
-// spec[verify helper.no-tools+2] spec[verify harness.slot.exclusive-switching]
+// spec[verify helper.no-tools+3] spec[verify harness.slot.exclusive-switching]
 #[test]
 fn summary_probes_skip_a_held_or_switching_slot_even_with_a_ready_account() {
     let env = Installation::new();
@@ -946,7 +946,7 @@ esac
     assert_eq!(fs::read(profile.join("checks")).unwrap(), b"xxx");
 }
 
-// spec[verify helper.small-tier] spec[verify helper.no-step-up]
+// spec[verify helper.small-tier+2] spec[verify helper.no-step-up]
 #[test]
 fn sonnet_options_are_the_advertised_efforts_for_the_selected_release() {
     let catalog = serde_json::json!({"response":{"response":{"models":[

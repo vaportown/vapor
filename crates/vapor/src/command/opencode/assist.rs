@@ -8,6 +8,7 @@ use super::{
     AutoSelection, DEFAULTS, Wallet, account, checkout, install, profile, profile_path, root,
     wallet::BUSY,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -145,32 +146,132 @@ pub(super) fn status(json: bool) -> Result<i32, String> {
     Ok(0)
 }
 
+enum Gate {
+    Ready { connected: bool },
+    Busy,
+    Review(&'static str),
+}
+
+// Check for a live request first. A hold in that request must not invite recovery.
+fn paid_gate() -> Result<Gate, String> {
+    let wallet = inspect_wallet(&profile_path()?)?;
+    if wallet.busy()? {
+        return Ok(Gate::Busy);
+    }
+    let state = wallet.snapshot()?;
+    Ok(match account::review(&state) {
+        Some(message) => Gate::Review(message),
+        None => Gate::Ready {
+            connected: state.connection.is_some(),
+        },
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(in crate::command) enum Source {
+    Ollama,
+    OpenRouter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Requested,
+    Busy,
+    ReviewRequired,
+    Blocked,
+    Unconfirmed,
+}
+
+#[derive(Serialize)]
+struct Handoff {
+    version: u8,
+    source: Source,
+    status: Status,
+}
+
+fn request(
+    source: Source,
+    gate: impl FnOnce() -> Result<Gate, String>,
+    launch: impl FnOnce(Page) -> io::Result<Status>,
+) -> Handoff {
+    let status = match source {
+        Source::Ollama => launch(Page::Local).unwrap_or(Status::Blocked),
+        Source::OpenRouter => match gate() {
+            Ok(Gate::Ready { .. }) => launch(Page::Auto).unwrap_or(Status::Blocked),
+            Ok(Gate::Busy) => Status::Busy,
+            Ok(Gate::Review(_)) => Status::ReviewRequired,
+            Err(_) => Status::Blocked,
+        },
+    };
+    Handoff {
+        version: 1,
+        source,
+        status,
+    }
+}
+
+const PROJECT_ID: &str = "VAPOR_OPENCODE_PROJECT_ID";
+
+// Read "." for the CLI. The process still holds the
+// directory even if someone replaces that path while a terminal starts.
+fn project_id(path: &Path) -> io::Result<(u64, u64)> {
+    private_file::directory_identity(&fs::metadata(path)?)
+        .ok_or_else(|| io::ErrorKind::Unsupported.into())
+}
+
+pub(super) fn handoff(source: Source) -> Result<i32, String> {
+    crate::client::require_person_context("OpenCode")?;
+    let response = match project_id(Path::new(".")) {
+        Ok((device, inode))
+            if std::env::var_os(PROJECT_ID).is_none_or(|value| {
+                value == std::ffi::OsStr::new(&format!("{device}:{inode}"))
+            }) =>
+        {
+            request(source, paid_gate, |page| present(page, (device, inode)))
+        }
+        _ => Handoff {
+            version: 1,
+            source,
+            status: Status::Blocked,
+        },
+    };
+    println!(
+        "{}",
+        serde_json::to_string(&response).map_err(|_| "Could not report the terminal request.")?
+    );
+    Ok(0)
+}
+
 pub(super) fn setup(page: Page) -> Result<i32, String> {
     if let Page::BenchmarkedAuto(percent) = page {
         AutoSelection::TerminalScore(percent).check()?;
     }
     if page != Page::Local {
-        let wallet = inspect_wallet(&profile_path()?)?;
-        if wallet.busy()? {
-            println!("{BUSY} Check vapor opencode status.");
-            return Ok(0);
-        }
-        let state = wallet.snapshot()?;
-        if let Some(message) = account::review(&state) {
-            return Err(message.into());
-        }
-        if page == Page::Connect {
-            profile(&root()?, true)?;
-            if state.connection.is_some() {
-                println!("OpenCode installed. OpenRouter sign-in saved.");
+        match paid_gate()? {
+            Gate::Busy => {
+                println!("{BUSY} Check vapor opencode status.");
                 return Ok(0);
             }
+            Gate::Review(message) => return Err(message.into()),
+            Gate::Ready { connected } if page == Page::Connect => {
+                profile(&root()?, true)?;
+                if connected {
+                    println!("OpenCode installed. OpenRouter sign-in saved.");
+                    return Ok(0);
+                }
+            }
+            Gate::Ready { .. } => (),
         }
     }
-    present(page).map_err(|_| format!(
-        "Could not confirm a separate terminal. Check for an open window. If needed, run vapor opencode {} in a personal terminal.",
-        page.argument()
-    ))?;
+    let result = project_id(Path::new(".")).and_then(|id| present(page, id));
+    if !matches!(result, Ok(Status::Requested)) {
+        return Err(format!(
+            "Could not confirm a separate terminal. Check for an open window. If needed, run vapor opencode {} in a personal terminal.",
+            page.argument()
+        ));
+    }
     println!(
         "Requested a separate terminal for vapor opencode {}.\n{}",
         page.argument(),
@@ -183,9 +284,15 @@ const SCRIPT: &str = "OpenCode.command";
 
 // A fixed file name is the only argument the desktop sees. The executable
 // and project are links in a private directory, never interpolated into shell
-// input. An optional score is rendered from the parsed integer. Acknowledge
-// only after resolving both links, so the caller can remove the directory.
-fn prepare(dir: &Path, exe: &Path, project: &Path, page: Page) -> io::Result<PathBuf> {
+// input. Only parsed numbers enter the script. Check the directory we actually
+// entered before acknowledging it, while the CLI still holds the original.
+fn prepare(
+    dir: &Path,
+    exe: &Path,
+    project: &Path,
+    page: Page,
+    (device, inode): (u64, u64),
+) -> io::Result<PathBuf> {
     if !exe.is_absolute()
         || !project.is_absolute()
         || exe
@@ -196,6 +303,12 @@ fn prepare(dir: &Path, exe: &Path, project: &Path, page: Page) -> io::Result<Pat
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let stat = match Platform::current() {
+        Platform::MacOs => "/usr/bin/stat -f '%Ud:%Ui' .",
+        Platform::Linux if Path::new("/usr/bin/stat").is_file() => "/usr/bin/stat -c '%d:%i' .",
+        Platform::Linux => "/bin/stat -c '%d:%i' .",
+        _ => return Err(io::ErrorKind::Unsupported.into()),
+    };
     update::symlink(exe, &dir.join("client"))?;
     update::symlink(project, &dir.join("project"))?;
     let path = dir.join(SCRIPT);
@@ -204,7 +317,11 @@ fn prepare(dir: &Path, exe: &Path, project: &Path, page: Page) -> io::Result<Pat
 set -eu
 dir=${{0%/*}}
 client=$(/usr/bin/readlink "$dir/client")
+unset {PROJECT_ID}
 cd -P "$dir/project"
+actual=$({stat})
+[ "$actual" = "{device}:{inode}" ]
+[ . -ef "$dir/project" ]
 /bin/mkdir "$dir/ready"
 exec "$client" opencode {}
 "#,
@@ -232,7 +349,8 @@ fn terminal(platform: Platform, path: &Path) -> io::Result<Command> {
     Ok(cmd)
 }
 
-fn present(page: Page) -> io::Result<()> {
+// Only failures before a successful spawn can rule out an open terminal.
+fn present(page: Page, project: (u64, u64)) -> io::Result<Status> {
     // Do not open a personal window for an alternate home or relay user.
     let home = paths::account_home().ok_or(io::ErrorKind::NotFound)?;
     if std::env::var_os("HOME").as_deref() != Some(home.as_os_str()) {
@@ -253,25 +371,119 @@ fn present(page: Page) -> io::Result<()> {
         &update::running_program()?.canonicalize()?,
         &std::env::current_dir()?,
         page,
+        project,
     )?;
-    let mut child = terminal(platform, &script)?.spawn()?;
-    let ready = stage.path().join("ready");
+    let child = terminal(platform, &script)?.spawn()?;
+    Ok(acknowledge(
+        child,
+        &stage.path().join("ready"),
+        Duration::from_secs(10),
+    ))
+}
+
+// The script acknowledges the resolved project immediately before exec.
+// It cannot confirm that OpenCode started or the person approved anything.
+fn acknowledge(mut child: std::process::Child, ready: &Path, limit: Duration) -> Status {
     let start = Instant::now();
     while !ready.is_dir() {
-        if child.try_wait()?.is_some_and(|status| !status.success())
-            || start.elapsed() > Duration::from_secs(10)
-        {
-            return Err(io::ErrorKind::TimedOut.into());
+        match child.try_wait() {
+            Ok(None) => (),
+            Ok(Some(status)) if status.success() => (),
+            _ => return Status::Unconfirmed,
+        }
+        if start.elapsed() > limit {
+            return Status::Unconfirmed;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
+    Status::Requested
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use vapor_providers::opencode::allowance::{Receipt, Usd};
+
+    #[test]
+    fn local_requests_skip_paid_state_and_report_only_the_terminal_handoff() {
+        let local = request(
+            Source::Ollama,
+            || panic!("queried an OpenRouter profile"),
+            |page| {
+                assert_eq!(page, Page::Local);
+                Ok(Status::Requested)
+            },
+        );
+        assert_eq!(
+            serde_json::to_string(&local).unwrap(),
+            r#"{"version":1,"source":"ollama","status":"requested"}"#
+        );
+        let paid = request(
+            Source::OpenRouter,
+            || Ok(Gate::Ready { connected: false }),
+            |page| {
+                assert_eq!(page, Page::Auto);
+                Ok(Status::Unconfirmed)
+            },
+        );
+        assert_eq!(
+            serde_json::to_string(&paid).unwrap(),
+            r#"{"version":1,"source":"openrouter","status":"unconfirmed"}"#
+        );
+        let blocked = request(
+            Source::Ollama,
+            || panic!("queried an OpenRouter profile"),
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+        );
+        assert_eq!(blocked.status, Status::Blocked);
+    }
+
+    #[test]
+    fn paid_refusals_never_spawn_or_disclose_the_reason_text() {
+        for (gate, reason) in [
+            (Ok(Gate::Busy), "busy"),
+            (Ok(Gate::Review("private details")), "review_required"),
+            (Err("private path".into()), "blocked"),
+        ] {
+            let response = request(Source::OpenRouter, || gate, |_| panic!("opened a terminal"));
+            assert_eq!(
+                json!(response),
+                json!({"version":1,"source":"openrouter","status":reason})
+            );
+        }
+    }
+
+    #[test]
+    fn a_desktop_exit_cannot_confirm_the_project_or_a_completed_launch() {
+        if !matches!(Platform::current(), Platform::MacOs | Platform::Linux) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        for code in ["0", "1"] {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", &format!("exit {code}")])
+                .env_clear()
+                .spawn()
+                .unwrap();
+            child.wait().unwrap();
+            assert_eq!(
+                acknowledge(child, &ready, Duration::ZERO),
+                Status::Unconfirmed
+            );
+        }
+        fs::create_dir(&ready).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 1"])
+            .env_clear()
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            acknowledge(child, &ready, Duration::ZERO),
+            Status::Requested
+        );
+    }
 
     #[test]
     fn only_login_handoffs_refer_to_saved_setup() {
@@ -343,6 +555,34 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_project_cannot_acknowledge_or_start_a_terminal() {
+        if !matches!(Platform::current(), Platform::MacOs | Platform::Linux) {
+            return;
+        }
+        for (page, link) in [(Page::Local, false), (Page::Auto, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().join("chosen");
+            fs::create_dir(&folder).unwrap();
+            let id = project_id(&folder).unwrap();
+            let script = prepare(root.path(), Path::new("/bin/echo"), &folder, page, id).unwrap();
+            fs::rename(&folder, root.path().join("original")).unwrap();
+            if link {
+                update::symlink(root.path(), &folder).unwrap();
+            } else {
+                fs::create_dir(&folder).unwrap();
+            }
+            let result = Command::new("/bin/sh")
+                .arg(script)
+                .env_clear()
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(!root.path().join("ready").exists());
+            assert!(result.stdout.is_empty());
+        }
+    }
+
+    #[test]
     fn desktop_receives_only_a_fixed_action_and_handles_project_names_as_data() {
         if !matches!(Platform::current(), Platform::MacOs | Platform::Linux) {
             return;
@@ -351,7 +591,7 @@ mod tests {
         let project = root.path().join("repo $(printf other) ' & $HOME");
         fs::create_dir(&project).unwrap();
         let exe = root.path().join("client $(printf unexpected) '");
-        fs::write(&exe, "#!/bin/sh\npwd -P\nprintf '%s\\n' \"$@\"\n").unwrap();
+        fs::write(&exe, "#!/bin/sh\n[ -z \"$VAPOR_OPENCODE_PROJECT_ID\" ] || exit 17\npwd -P\nprintf '%s\\n' \"$@\"\n").unwrap();
         fs::set_permissions(&exe, private_file::directory_permissions().unwrap()).unwrap();
         for (page, action) in [
             (Page::Connect, "login"),
@@ -362,7 +602,14 @@ mod tests {
             (Page::Credits, "credits"),
         ] {
             let directory = tempfile::tempdir_in(root.path()).unwrap();
-            let script = prepare(directory.path(), &exe, &project, page).unwrap();
+            let script = prepare(
+                directory.path(),
+                &exe,
+                &project,
+                page,
+                project_id(&project).unwrap(),
+            )
+            .unwrap();
             assert!(private_file::is_private(&script.metadata().unwrap()).unwrap());
             for platform in [Platform::Linux, Platform::MacOs] {
                 let cmd = terminal(platform, &script).unwrap();
@@ -375,6 +622,7 @@ mod tests {
             let result = Command::new("/bin/sh")
                 .arg(&script)
                 .env_clear()
+                .env(PROJECT_ID, "untrusted")
                 .output()
                 .unwrap();
             assert!(result.status.success());
@@ -389,7 +637,14 @@ mod tests {
         }
         let directory = tempfile::tempdir_in(root.path()).unwrap();
         let vanished = root.path().join("missing");
-        let script = prepare(directory.path(), &exe, &vanished, Page::Auto).unwrap();
+        let script = prepare(
+            directory.path(),
+            &exe,
+            &vanished,
+            Page::Auto,
+            project_id(&project).unwrap(),
+        )
+        .unwrap();
         let result = Command::new("/bin/sh")
             .arg(&script)
             .env_clear()

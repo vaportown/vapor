@@ -316,6 +316,7 @@
     "shared-space.reader",
     "shared-space.separate",
     "summary.chapter.boundary-commit",
+    "summary.chapter.context",
     "summary.chapter.latest",
     "summary.chapter.same-call",
     "summary.chapter.title-pair",

@@ -41,7 +41,7 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
-def interact(command, env, home, width, steps, status, *, restore=False):
+def interact(command, env, home, width, steps, status, *, restore=False, read_after_exit=False):
     """Drive the visible prompts only. Never copy terminal output into a log."""
     main, slave = pty.openpty()
     try:
@@ -53,14 +53,19 @@ def interact(command, env, home, width, steps, status, *, restore=False):
         os.close(slave)
         os.close(main)
         raise
-    if not restore:
-        os.close(slave)
+    # Darwin may discard unread output when the last slave closes.
+    # Keep this copy until the final frame has been checked.
     try:
         deadline = time.monotonic() + 120
+        if read_after_exit:
+            child.wait(timeout=120)
         frame = b""
         while time.monotonic() < deadline:
-            if not select.select([main], [], [], 0.2)[0]:
-                if child.poll() is not None:
+            # A process can print and exit just after select times out.
+            # Observe the exit first, then drain any output still waiting.
+            exited = child.poll() is not None
+            if not select.select([main], [], [], 0 if exited else 0.2)[0]:
+                if exited:
                     break
                 continue
             try:
@@ -116,8 +121,7 @@ def interact(command, env, home, width, steps, status, *, restore=False):
                     "Setup left input for the next prompt")
             require(termios.tcgetattr(slave) == original, "Setup left raw mode active")
     finally:
-        if restore:
-            os.close(slave)
+        os.close(slave)
         os.close(main)
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGTERM)
@@ -137,14 +141,16 @@ def replay(vapor, opencode, home, unit):
                TERM="xterm-256color", LANG="en_US.UTF-8",
                OPENROUTER_API_KEY="ignored", OPENCODE_CONFIG_CONTENT="invalid")
 
-    def check(*args, status=0):
-        result = subprocess.run(command + list(args), env=env, cwd=home, timeout=90,
+    def check(*args, status=0, project=None):
+        caller = env if project is None else dict(env, VAPOR_OPENCODE_PROJECT_ID=project)
+        result = subprocess.run(command + list(args), env=caller, cwd=home, timeout=90,
                                 stdin=subprocess.DEVNULL, capture_output=True)
         require(result.returncode == status, f"Unexpected exit for {args}")
         return result
 
-    def play(steps, *args, width=60, status=0, restore=False):
-        interact(command + list(args), env, home, width, steps, status, restore=restore)
+    def play(steps, *args, width=60, status=0, restore=False, read_after_exit=False):
+        interact(command + list(args), env, home, width, steps, status,
+                 restore=restore, read_after_exit=read_after_exit)
 
     def agent(*args, status=0):
         child_env = dict(env, VAPOR_SESSION_ID="session-fixture", VAPOR_ACCOUNT_ID="fixture")
@@ -157,6 +163,30 @@ def replay(vapor, opencode, home, unit):
     require(b"setup auto --min-terminal-score <percent>" in help_text
             and b"OpenRouter bills per request" in help_text
             and b"outside the subscription pool" in help_text, "Missing launch or billing guidance")
+    def app_handoff(page, status, project=None):
+        result = check("setup", page, "--json", project=project)
+        source = {"local": "ollama", "auto": "openrouter"}[page]
+        line = json.dumps(dict(version=1, source=source, status=status), separators=(",", ":"))
+        require(result.stdout == (line + "\n").encode() and not result.stderr,
+                f"Unexpected {page} terminal receipt")
+
+    # The alternate home blocks desktop access. No successful process exit
+    # can stand in for a script acknowledging the requested project.
+    for page in ("local", "auto"):
+        flags = ("setup", page, "--json")
+        require(any(line.strip().startswith(f"setup {page} --json ".encode())
+                    for line in help_text.splitlines()), "Missing app handoff in help")
+        app_handoff(page, "blocked")
+        rejected = agent(*flags, status=1)
+        require(b"person's local client" in rejected.stderr and not rejected.stdout,
+                "A session could request an app receipt")
+        tool = subprocess.run(command + list(flags), env=dict(env, VAPOR_OPENCODE_CHILD="1"),
+                              cwd=home, timeout=90, stdin=subprocess.DEVNULL, capture_output=True)
+        require(tool.returncode == 1 and b"no Vapor session access" in tool.stderr and not tool.stdout,
+                "An OpenCode tool could request an app receipt")
+    for args in ((), ("credits",), ("login",), ("auto", "--min-terminal-score", "57"),
+                 ("local", "--model", "example/model"), ("auto", "--json"), ("--auto",)):
+        require(not check("setup", *args, "--json", status=2).stdout, "Ambiguous terminal request")
     benchmarks = json.loads(agent("benchmarks", "--json").stdout)
     require(benchmarks["defaults"][0]["run"]["accuracy"] == 59.7
             and benchmarks["defaults"][1]["run"]["accuracy"] == 56.97
@@ -251,6 +281,20 @@ def replay(vapor, opencode, home, unit):
     path.write_text(json.dumps(pending))
     with path.with_name("request.lock").open("r+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        app_handoff("auto", "busy")
+        app_handoff("local", "blocked")
+        # Use the paid lock to distinguish a valid folder expectation from
+        # one that must stop before probing the paid profile or the desktop.
+        stat = os.stat(home)
+        device = stat.st_dev & 0xffffffff if sys.platform == "darwin" else stat.st_dev
+        identity = f"{device}:{stat.st_ino}"
+        app_handoff("auto", "busy", identity)
+        for wrong in ("", "0" + identity, "+" + identity, identity + " ", identity + ":0",
+                      f"{device}:{stat.st_ino + 1}", f"{device + 1}:{stat.st_ino}", os.fsdecode(b"\xff")):
+            app_handoff("auto", "blocked", wrong)
+            app_handoff("local", "blocked", wrong)
+        require(b"in progress" in check("setup", "auto", project="invalid").stdout,
+                "A local app precondition changed the plain setup command")
         busy = agent("status").stdout
         both_sources(busy)
         require(b"in progress" in busy and b"vapor opencode resolve" not in busy,
@@ -263,6 +307,8 @@ def replay(vapor, opencode, home, unit):
         snapshot = path.read_bytes()
         require(json.loads(agent("status", "--json").stdout)["review_required"],
                 "Missing review flag")
+        app_handoff("auto", "review_required")
+        app_handoff("local", "blocked")
         guidance = agent("status").stdout
         both_sources(guidance)
         require(b"vapor opencode resolve" in guidance and b"private" not in guidance
@@ -282,6 +328,8 @@ def replay(vapor, opencode, home, unit):
     # A damaged paid ledger blocks paid setup. The alternate home keeps
     # the local handoff on its manual fallback without opening a window.
     path.write_bytes(b"{")
+    app_handoff("auto", "blocked")
+    app_handoff("local", "blocked")
     require(b"unreadable" in agent("setup", status=1).stderr,
             "Setup ignored a damaged OpenRouter ledger")
     require(b"vapor opencode --local" in agent("setup", "local", status=1).stderr
@@ -430,8 +478,10 @@ def local_picker(play, local):
             play(rejected + [(retry, cancel)], "--local", width=width, restore=True)
             require(local.paths == lookup, "Cancelled selection refreshed or probed another model")
         local.paths.clear()
+        # A pinned rejection is short and needs no input. At one width
+        # let the client exit before the first read, as on a busy machine.
         play([(b"does not support tools", b"")], "--local", "fixture/alternative",
-             status=1, width=width)
+             status=1, width=width, read_after_exit=width == 120)
         require(local.paths == lookup, "A pin selected a different local model")
         local.paths.clear()
         play([(b"choose a source", b"l\r")] + rejected + [(retry, b"y\r"),

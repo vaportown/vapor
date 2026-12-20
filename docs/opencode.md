@@ -46,6 +46,26 @@ An agent can run `vapor opencode status --json` offline to check Vapor’s copy 
 <!-- claim[opencode.supervised] -->
 To prepare OpenRouter, ask your agent to run `vapor opencode setup`. Choose the allowance in the terminal and approve sign-in in your browser. Keep API keys out of the chat. If a separate terminal can’t open, run the suggested command yourself.
 
+## Check a terminal request from a local app
+
+<!-- claim[opencode.supervised] -->
+On macOS or Linux, read `vapor opencode --help` first. If it lists the exact command below, run that command once from the project folder. Vapor 0.7.81 lacks these options. A person can use `vapor opencode` directly instead.
+
+<!-- claim[opencode.supervised] -->
+Choose `vapor opencode setup local --json` for Ollama or `vapor opencode setup auto --json` for paid OpenRouter Auto. Only a local app or personal terminal can request this reply. An agent can use the setup commands above.
+
+<!-- claim[opencode.supervised] -->
+An app can pass `VAPOR_OPENCODE_PROJECT_ID` to that command alone. Use the chosen folder’s device and inode as unsigned decimal numbers in the form `device:inode`, without leading zeros. An invalid or mismatched value returns `blocked` before any request. The value grants no access. The terminal checks the folder again before acknowledging it.
+
+<!-- claim[opencode.supervised] -->
+Exit 0 means Vapor returned one line of JSON. Check version 1, the chosen source (`ollama` or `openrouter`), and the status. For example, during OpenRouter sign-in on this computer, Auto returns `{"version":1,"source":"openrouter","status":"busy"}`.
+
+<!-- claim[opencode.supervised] -->
+`busy` means wait for sign-in, checkout, or the current request to finish. `review_required` means check the pending charge. Both apply only to OpenRouter. `blocked` means Vapor could not send the terminal request.
+
+<!-- claim[opencode.supervised] -->
+`requested` means the terminal reached the project folder. The person must continue there. It leaves the model choice, tool approvals, charges, and session start unconfirmed. With `unconfirmed`, a terminal may have opened. Check for it before trying again. Do the same for missing or unexpected output. Never retry automatically.
+
 ## Disconnect OpenRouter or revoke a key
 
 <!-- claim[opencode.supervised] -->

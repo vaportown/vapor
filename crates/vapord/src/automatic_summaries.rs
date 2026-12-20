@@ -646,26 +646,36 @@ async fn advance(
         binding,
         session: sid,
     };
-    let (progress, result) =
-        match crate::mission_shadow::generate(state, db, approval, grant, selected).await {
-            Ok(outcome) if n + 1 < rows.len() => (Progress::Next, outcome),
-            Ok(outcome) => (Progress::CaughtUp, outcome),
-            Err("budget") => (Progress::Capacity, SummaryObservation::WaitingForFuel),
-            Err(QUOTE_UNAVAILABLE) => (Progress::Capacity, SummaryObservation::Unavailable),
-            Err("capacity") => (Progress::Capacity, SummaryObservation::WaitingForCapacity),
-            Err("model") => (Progress::Capacity, SummaryObservation::WaitingForModel),
-            Err("source" | "predecessor") => return None,
-            Err(_) => (Progress::Done, SummaryObservation::Unavailable),
-        };
+    let successor = rows
+        .get(n + 1)
+        .filter(|r| r.turn == row.turn + 1)
+        .map(|r| r.exchange_id.as_str());
+    let (progress, result) = match crate::mission_shadow::generate(
+        state, db, approval, grant, selected, successor,
+    )
+    .await
+    {
+        Ok(outcome) if n + 1 < rows.len() => (Progress::Next, outcome),
+        Ok(outcome) => (Progress::CaughtUp, outcome),
+        Err("budget") => (Progress::Capacity, SummaryObservation::WaitingForFuel),
+        Err(QUOTE_UNAVAILABLE | QUOTE_EXCEEDED) => {
+            (Progress::Capacity, SummaryObservation::Unavailable)
+        }
+        Err("capacity") => (Progress::Capacity, SummaryObservation::WaitingForCapacity),
+        Err("model") => (Progress::Capacity, SummaryObservation::WaitingForModel),
+        Err("source" | "predecessor") => return None,
+        Err(_) => (Progress::Done, SummaryObservation::Unavailable),
+    };
     state
         .summary_checks()
         .note(w, &wrapper, &report_session, result);
     Some(progress)
 }
 
-// Missing or excessive subscription estimates leave the daily balance
-// untouched. Keep the usual capacity recheck in case another route frees up.
+// A failed price lookup must stay retryable. Only a definite above-cap
+// quote for every available size can allow progress to a later turn.
 pub(crate) const QUOTE_UNAVAILABLE: &str = "estimate";
+pub(crate) const QUOTE_EXCEEDED: &str = "overestimate";
 
 async fn finish(db: &VaporStore, work: Work, progress: Progress) {
     let now = DaemonState::now_secs();
@@ -786,6 +796,7 @@ fn an_earlier_conversation_can_only_delay_its_own_repeated_checks() {
     assert_eq!(previous.check_at("codex:63", 1, 13), Some(32));
 }
 
+// spec[verify summary.final.harness-model+2]
 // spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
 #[test]
 fn explicit_fallback_updates_require_the_current_host_default_preference_and_order() {
