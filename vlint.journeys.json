@@ -1137,6 +1137,7 @@
       "title": "Start OpenCode and recover a draft",
       "start": "OpenCode 2.6.4, mock services, a fresh home, 60 and 120 columns.",
       "steps": [
+        {"action":"Check status before installing and again during an OpenRouter review.","expect":"Ollama models are checked at launch. The local command remains visible. Only the paid path asks for a charge review."},
         {"action":"Cancel the source, weekly limit and sign-in prompts with q, Escape, EOF or Ctrl-C.","expect":"The draft and saved allowance survive. First setup writes no allowance."},
         {"action":"Send an arrow, a split multiline paste and a truncated paste. Reopen setup.","expect":"No trailing text chooses a source or submits an amount. The draft is unchanged."},
         {"action":"Cancel login, then retry with a saved profile.","expect":"Cancel leaves you signed out. Setup reuses a saved sign-in."},

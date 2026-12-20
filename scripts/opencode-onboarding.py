@@ -162,7 +162,22 @@ def replay(vapor, opencode, home, unit):
             and benchmarks["defaults"][1]["run"]["accuracy"] == 56.97
             and benchmarks["defaults"][2]["run"] is None,
             "Expected dated benchmark results independent of the account")
+    # A person can choose Ollama without signing in. This offline
+    # snapshot knows about the managed client, not running local models.
+    def both_sources(text):
+        require(b"Ollama" in text and b"vapor opencode --local" in text
+                and b"OpenRouter" in text and b"billed per request" in text,
+                "Status must separate Ollama selection from a paid request")
+        require(b"checked at launch" in text and b"No OpenRouter sign-in needed" in text,
+                "Status claimed to verify a local model or required a login")
+        require(b"personal terminal" in text and b"vapor opencode setup local" in text,
+                "Status confused the agent handoff with the person's launch")
+
+    both_sources(check("status").stdout)
     before = json.loads(agent("status", "--json").stdout)
+    require(set(before) == {"version", "opencode", "installed", "openrouter", "weekly_limit_set",
+                            "busy", "review_required", "defaults"} and before["version"] == 1,
+            "Changed the offline agent snapshot")
     require(not before["installed"] and before["openrouter"] == "disconnected",
             "Unexpected state in a fresh profile")
     require(not Path(home, ".local/share/vapor-opencode").exists(),
@@ -176,9 +191,12 @@ def replay(vapor, opencode, home, unit):
     state = json.loads(agent("status", "--json").stdout)
     require(state["installed"] and len(state["defaults"]) == 3 and
             {m["tier"] for m in state["defaults"]} == {"light"}, "Wrong defaults")
+    both_sources(agent("status").stdout)
     agent("usage", status=1)
     agent("login", status=1)
     agent("--auto", status=1)
+    require(b"person's local client" in agent("--local", status=1).stderr,
+            "An agent could start the local session")
     require(b"No bundled Terminal-Bench result" in
             check("--min-terminal-score", "60", status=1).stderr,
             "Unmet benchmark minimum requested a sign-in")
@@ -223,6 +241,10 @@ def replay(vapor, opencode, home, unit):
     path.write_text(json.dumps(pending))
     with path.with_name("request.lock").open("r+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy = agent("status").stdout
+        both_sources(busy)
+        require(b"in progress" in busy and b"vapor opencode resolve" not in busy,
+                "Status offered to settle a busy request")
         for page in ([], ["auto"], ["credits"]):
             require(b"in progress" in agent("setup", *page).stdout,
                     "Setup offered recovery during an active request")
@@ -232,6 +254,7 @@ def replay(vapor, opencode, home, unit):
         require(json.loads(agent("status", "--json").stdout)["review_required"],
                 "Missing review flag")
         guidance = agent("status").stdout
+        both_sources(guidance)
         require(b"vapor opencode resolve" in guidance and b"private" not in guidance
                 and b"$" not in guidance, "Status omitted recovery or exposed the ledger")
         for page in ([], ["login"], ["auto"], ["auto", "--min-terminal-score", "57"], ["credits"]):
@@ -241,6 +264,14 @@ def replay(vapor, opencode, home, unit):
         require(path.read_bytes() == snapshot, "Setup changed a pending review")
     require(b"vapor opencode --local" in agent("setup", "local", status=1).stderr,
             "A pending OpenRouter charge blocked the local setup handoff")
+    # A damaged paid ledger blocks paid setup. The alternate home keeps
+    # the local handoff on its manual fallback without opening a window.
+    path.write_bytes(b"{")
+    require(b"unreadable" in agent("setup", status=1).stderr,
+            "Setup ignored a damaged OpenRouter ledger")
+    require(b"vapor opencode --local" in agent("setup", "local", status=1).stderr
+            and path.read_bytes() == b"{", "Local setup depended on the OpenRouter ledger")
+    path.write_bytes(snapshot)
     # Logout leaves the hold intact. Login cannot recover this generation.
     disconnected = check("usage", status=1).stderr
     require(b"vapor opencode resolve" in disconnected and b"vapor opencode login" not in disconnected,

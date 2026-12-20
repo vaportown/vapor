@@ -44,6 +44,21 @@ impl Page {
         };
         arg.into()
     }
+
+    // The launcher acknowledges the terminal before it runs the command.
+    // No saved state can confirm which Ollama model the person will choose.
+    fn next_step(self) -> &'static str {
+        match self {
+            Self::Local => "Choose an Ollama model and review the folder in that terminal.",
+            Self::Connect | Self::Login => {
+                "Check vapor opencode status for a saved OpenRouter sign-in."
+            }
+            Self::Auto | Self::BenchmarkedAuto(_) => {
+                "Review the OpenRouter models and maximum holds before starting."
+            }
+            Self::Credits => "Check the OpenRouter account before approving a purchase.",
+        }
+    }
 }
 
 /// This is a local snapshot, never a claim that a saved sign-in is valid.
@@ -107,7 +122,12 @@ pub(super) fn status(json: bool) -> Result<i32, String> {
             "disconnected"
         };
         println!(
-            "OpenCode {} · {installed}\nOpenRouter · {sign_in}",
+            "OpenCode {} · Vapor copy {installed}\n\
+             Ollama · local models checked at launch\n\
+             No OpenRouter sign-in needed. Run one from your project.\n\
+             In a personal terminal  vapor opencode --local\n\
+             Through an agent        vapor opencode setup local\n\n\
+             OpenRouter · {sign_in} · billed per request",
             install::VERSION
         );
         if state.busy {
@@ -152,8 +172,9 @@ pub(super) fn setup(page: Page) -> Result<i32, String> {
         page.argument()
     ))?;
     println!(
-        "Requested a separate terminal for vapor opencode {}. Check vapor opencode status for saved setup.",
-        page.argument()
+        "Requested a separate terminal for vapor opencode {}.\n{}",
+        page.argument(),
+        page.next_step()
     );
     Ok(0)
 }
@@ -251,6 +272,22 @@ fn present(page: Page) -> io::Result<()> {
 mod tests {
     use super::*;
     use vapor_providers::opencode::allowance::{Receipt, Usd};
+
+    #[test]
+    fn only_login_handoffs_refer_to_saved_setup() {
+        assert!(Page::Local.next_step().contains("Ollama"));
+        for page in [
+            Page::Local,
+            Page::Credits,
+            Page::Auto,
+            Page::BenchmarkedAuto(57),
+        ] {
+            assert!(!page.next_step().contains("opencode status"));
+        }
+        for page in [Page::Connect, Page::Login] {
+            assert!(page.next_step().contains("opencode status"));
+        }
+    }
 
     #[test]
     fn a_probe_leaves_an_in_progress_connection_and_its_private_ledger_alone() {

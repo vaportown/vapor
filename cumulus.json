@@ -52,7 +52,8 @@
         {"path": "crates/vapor/src/command/opencode/install.rs"},
         {"path": "crates/vapor/src/command/opencode/policy.json"},
         {"path": "scripts/opencode-protocol.py"},
-        {"path": "scripts/opencode-onboarding.py"}
+        {"path": "scripts/opencode-onboarding.py"},
+        {"path": "vlint.journeys.json", "pointer": "/journeys/opencode-session/steps"}
       ],
       "targets": [
         {"path": "README.md", "quote": "| `vapor opencode` |", "context": "line"},
