@@ -6244,17 +6244,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // spec[impl session.rotation.at-limit]
         // A limit on one Claude model stays with the session: a harness whose meter for
         // that model is full would stop it again at once.
-        let limited_models = if active.provider == ProviderKind::Claude {
-            let named = match claude_limited_model(&active.screen) {
-                Some(LimitedModel::Named(name)) => Some(name),
-                _ => None,
-            };
-            let source = self
-                .find_account(&active.account.id)
-                .unwrap_or_else(|_| active.account.clone());
-            vapor_providers::claude_usage::limited_models(&source, named.as_deref(), now_secs())
-        } else {
-            Vec::new()
+        // Only a model limit restricts the replacement. Claude's all-model menu names no
+        // model, and the source's meters may lag, so they never stand in for one.
+        let limited_models = match (active.provider, claude_limited_model(&active.screen)) {
+            (ProviderKind::Claude, Some(limit)) => {
+                let named = match limit {
+                    LimitedModel::Named(name) => Some(name),
+                    LimitedModel::Unnamed => None,
+                };
+                let source = self
+                    .find_account(&active.account.id)
+                    .unwrap_or_else(|_| active.account.clone());
+                vapor_providers::claude_usage::limited_models(&source, named.as_deref(), now_secs())
+            }
+            _ => Vec::new(),
         };
 
         while let Some(effect) = queue.pop_front() {

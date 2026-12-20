@@ -3259,6 +3259,111 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         );
     }
 
+    /// Runs a Claude session on `a` that shows `menu`, with `b`'s Fable meter at `b_fable`
+    /// basis points, and returns the harnesses that were started.
+    fn claude_limit_walk(name: &str, menu: &str, b_fable: u16) -> Vec<String> {
+        let dir = unique_temp_dir(name);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let window = |used: u16| vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints(used),
+            resets_at_secs: Some(now + 86_400),
+            window_secs: 604_800,
+        };
+        let store = LocalPoolStore::in_memory();
+        for (id, label, all, fable) in [
+            ("a", "Account A", 3_600, 10_000),
+            ("b", "Account B", 6_400, b_fable),
+        ] {
+            let cfg = dir.join(format!("cfg-{id}"));
+            fs::create_dir_all(&cfg).unwrap();
+            let mut account = make_claude_account(&format!("claude:{id}"), label, &cfg);
+            account.usage = Some(vapor_proto::UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(window(1_000)),
+                weekly: Some(window(all)),
+                groups: vec![vapor_proto::QuotaGroup {
+                    name: "fable".into(),
+                    models: vec!["fable".into()],
+                    five_hour: None,
+                    weekly: Some(window(fable)),
+                }],
+                earned_reset_available: false,
+            });
+            store.upsert_account(account).unwrap();
+        }
+        let menu = frame_file(&dir, "limit", menu);
+        let fifo = dir.join("needs-you.fifo");
+        let ack = signal_fifo(&fifo);
+        let original = dir.join("mock_claude_a.sh");
+        write_executable_script(
+            &original,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\ncat '{menu}'\nIFS= read -r ack < '{}' || exit 2\nexit 0\n",
+                fifo.display()
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId(format!("e2e-{name}-1"));
+        // A pinned model keeps launch from weighing model meters, so the session starts on
+        // `a`, the harness with the most all-model room.
+        config.model = Some("opus".to_string());
+        config.pace = fast_pace();
+        config.pace.needs_you_hold = Duration::from_millis(50);
+        config.handoff_dir = dir.join("handoffs");
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let spawned = Arc::clone(&started);
+        let script = original.to_string_lossy().into_owned();
+        PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spawned.lock().unwrap().push(account.id.0.clone());
+                spec.program = if account.id.0 == "claude:a" {
+                    script.clone()
+                } else {
+                    "/usr/bin/true".into()
+                };
+                spec
+            })
+            .with_event_callback(move |event| {
+                if let PoolEvent::SessionStatus {
+                    attention: Some(attention),
+                    ..
+                } = &event
+                    && attention.kind == AttentionKind::Limit
+                {
+                    let _ = (&ack).write_all(b"needs you\n");
+                }
+            })
+            .run_with_writer(SharedBuf::default(), None)
+            .expect("session should run");
+        let started = started.lock().unwrap().clone();
+        started
+    }
+
+    fn real_pty_an_all_model_limit_still_moves_to_a_harness_with_a_full_model_meter() {
+        // spec[verify session.rotation.at-limit]
+        // Claude's all-model menu names no model, so full model meters on the source
+        // never restrict the replacement.
+        let menu = samples::CLAUDE_LIMIT_MENU.replace(
+            "You've hit your limit for this model.",
+            "You've hit your limit · resets 10pm",
+        );
+        assert_eq!(
+            claude_limit_walk("all-model-limit", &menu, 10_000),
+            ["claude:a", "claude:b"]
+        );
+    }
+
+    fn real_pty_a_model_limit_moves_to_a_harness_with_room_on_that_model() {
+        // spec[verify session.rotation.at-limit]
+        assert_eq!(
+            claude_limit_walk("model-limit-room", samples::CLAUDE_LIMIT_MENU, 2_000),
+            ["claude:a", "claude:b"]
+        );
+    }
+
     /// Acknowledgements outside the PTY leave the input history untouched.
     fn signal_fifo(path: &Path) -> fs::File {
         assert!(
@@ -9646,6 +9751,8 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
     /// When adding a case, compare `--report-time` across several runs to place it.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
         real_pty_a_model_limit_never_moves_to_a_harness_whose_meter_for_that_model_is_full,
+        real_pty_an_all_model_limit_still_moves_to_a_harness_with_a_full_model_meter,
+        real_pty_a_model_limit_moves_to_a_harness_with_room_on_that_model,
         real_pty_types_nothing_when_auto_continue_is_off,
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
         real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
