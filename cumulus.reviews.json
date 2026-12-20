@@ -488,8 +488,8 @@
   "opencode.supervised": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "Verified the signed macOS and Linux ARM64 0.7.79 packages and their original setup journeys. Compared the chooser, help, model policy and agent instructions with the running candidate. With OpenCode 2.6.4, two private terminals at 60 and 120 columns and a blocked Keychain, canceling from first run restored setup. Canceling source, weekly allowance or browser sign-in with q, Escape, Ctrl-C or EOF kept the draft and any saved allowance unchanged. Canceling the model list and interrupting a typed confirmation also preserved the draft. A failed paid start kept the Pool draft, declining Ollama reopened Pool, and starting it prompted for a shell tool. Exactly one local call per width preserved the signed-out OpenRouter hold. Replayed setup, receipt recovery, the three Auto routes, declined score preview, four receipts, and the allowance stop on loopback. Agent context and checkout guards passed. Twenty-two controlling-terminal trials kept the draft through arrows, split CR/LF at 5, 10 and 15ms, queued newlines, slow and truncated paste. Eleven direct terminal probes restored bracketed paste and all terminal attributes, including termination. A single line pasted into the amount field waited for separate confirmation. No login, payment or real inference.",
-    "fingerprint": "8a7851f87fba73a5d2056a6674cc806bc67cf92d059fd812da27326ec4d8e3bb"
+    "evidence": "Checked signed 0.7.79 against its pinned OpenCode 2.6.4, checkout 47fd1ebb, the README options and the local and paid guide. Verified the 60- and 120-column terminal flows including launch, cancellation, local model pinning, tool limits, three Auto routes, receipts and the weekly allowance stop. The same Qwen3.5 0.8B weights reported 262144 tokens. A 2475-token input succeeded at 65536 loaded and was rejected at 2048, matching the advice to check ollama ps. Compared all recovery steps with the broker and wallet. No live payment.",
+    "fingerprint": "13f45514612601b31e84898b867ba0914cec53e097deaf0866bafcb464b860fa"
   },
   "panel.tabs": {
     "assessment": "supported",
