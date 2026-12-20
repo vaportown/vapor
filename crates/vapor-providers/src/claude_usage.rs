@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_proto::{
-    AccountRecord, BasisPoints, ProviderKind, QuotaGroup, QuotaWindow, UsageSnapshot,
+    AccountId, AccountRecord, BasisPoints, ProviderKind, QuotaGroup, QuotaWindow, UsageSnapshot,
 };
 
 /// Isolation and safety flags for the zero-turn Claude `/usage` probe.
@@ -185,6 +185,54 @@ pub fn only_model_limit(account: &AccountRecord, now_secs: u64) -> bool {
         }
     }
     any_limited && !limited_families.into_iter().all(|full| full)
+}
+
+/// The Claude models a limit on `source` stopped: the model Claude's limit menu named
+/// (`named`, such as `Fable`), else the models whose weekly meters are full while the
+/// harness's all-model meters leave room ([`only_model_limit`]). Empty when neither says
+/// the limit was on particular models.
+pub fn limited_models(source: &AccountRecord, named: Option<&str>, now_secs: u64) -> Vec<String> {
+    if let Some(family) = named.and_then(|name| name.split_whitespace().next()) {
+        return vec![family.to_ascii_lowercase()];
+    }
+    if !only_model_limit(source, now_secs) {
+        return Vec::new();
+    }
+    let Some(usage) = source.usage.as_ref() else {
+        return Vec::new();
+    };
+    let mut models: Vec<String> = usage
+        .groups
+        .iter()
+        .filter(|group| {
+            group
+                .weekly
+                .as_ref()
+                .is_some_and(|window| window_limited(window, usage.observed_at_secs, now_secs))
+        })
+        .flat_map(|group| group.models.iter().cloned())
+        .collect();
+    models.sort();
+    models.dedup();
+    models
+}
+
+/// The Claude harnesses whose meter for one of `models` is full. A session stopped at a
+/// limit on those models would stop again on them at once, so a switch passes them over.
+pub fn model_capped(
+    accounts: &[AccountRecord],
+    models: &[String],
+    now_secs: u64,
+) -> Vec<AccountId> {
+    accounts
+        .iter()
+        .filter(|account| {
+            models
+                .iter()
+                .any(|model| model_limit(account, Some(model.as_str()), now_secs))
+        })
+        .map(|account| account.id.clone())
+        .collect()
 }
 
 /// Parses Claude CLI's `--output-format json` payload from a zero-turn `/usage`
@@ -1870,6 +1918,65 @@ mod tests {
 
         account.usage.as_mut().unwrap().groups[2].weekly = Some(window(10_000, now));
         assert!(only_model_limit(&account, now));
+    }
+
+    #[test]
+    fn a_model_limit_passes_over_harnesses_whose_meter_for_that_model_is_full() {
+        // Regression: a session stopped at its Fable limit moved to another Claude login
+        // whose Fable meter was also full, and sat there with its handoff unsent.
+        use vapor_proto::{AccountReadiness, QuotaGroup};
+        let now = 1_000_000;
+        let window = |used| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(now + 86_400),
+            window_secs: 604_800,
+        };
+        let harness = |id: &str, all: u16, fable: u16| AccountRecord {
+            facets: Default::default(),
+            id: AccountId(id.into()),
+            label: id.into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: Some(UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(window(1_000)),
+                weekly: Some(window(all)),
+                groups: vec![QuotaGroup {
+                    name: "fable".into(),
+                    models: vec!["fable".into()],
+                    five_hour: None,
+                    weekly: Some(window(fable)),
+                }],
+                earned_reset_available: false,
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        let source = harness("claude:source", 5_300, 10_000);
+        let full = harness("claude:full", 6_400, 10_000);
+        let room = harness("claude:room", 9_000, 4_000);
+
+        // The menu's name wins; without it, the source's full model meter says which model.
+        assert_eq!(limited_models(&source, Some("Fable"), now), ["fable"]);
+        assert_eq!(limited_models(&source, Some("Opus 5.5"), now), ["opus"]);
+        assert_eq!(limited_models(&source, None, now), ["fable"]);
+        // A limit on every model is not a model limit.
+        let spent = harness("claude:spent", 10_000, 10_000);
+        assert!(limited_models(&spent, None, now).is_empty());
+        assert!(limited_models(&room, None, now).is_empty());
+
+        let pool = [source.clone(), full.clone(), room.clone()];
+        let fable = limited_models(&source, None, now);
+        assert_eq!(
+            model_capped(&pool, &fable, now),
+            [source.id.clone(), full.id.clone()]
+        );
+        assert!(model_capped(&pool, &["opus".to_string()], now).is_empty());
+        assert!(model_capped(&pool, &[], now).is_empty());
     }
 
     #[test]

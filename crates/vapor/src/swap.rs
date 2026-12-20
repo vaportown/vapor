@@ -6241,6 +6241,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let agy_id = (active.provider == ProviderKind::Antigravity)
             .then(|| vapor_vt::antigravity_limit_id(&active.screen))
             .flatten();
+        // spec[impl session.rotation.at-limit]
+        // A limit on one Claude model stays with the session: a harness whose meter for
+        // that model is full would stop it again at once.
+        let limited_models = if active.provider == ProviderKind::Claude {
+            let named = match claude_limited_model(&active.screen) {
+                Some(LimitedModel::Named(name)) => Some(name),
+                _ => None,
+            };
+            let source = self
+                .find_account(&active.account.id)
+                .unwrap_or_else(|_| active.account.clone());
+            vapor_providers::claude_usage::limited_models(&source, named.as_deref(), now_secs())
+        } else {
+            Vec::new()
+        };
 
         while let Some(effect) = queue.pop_front() {
             match effect {
@@ -6291,6 +6306,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     for id in &walk_signed_out {
                         if !exclude.contains(id) {
                             exclude.push(id.clone());
+                        }
+                    }
+                    if !limited_models.is_empty() {
+                        let accounts = self.transport.list_accounts().unwrap_or_default();
+                        let capped = vapor_providers::claude_usage::model_capped(
+                            &accounts,
+                            &limited_models,
+                            now_secs(),
+                        );
+                        let mut misses = self.switch_misses.borrow_mut();
+                        for account in accounts.iter().filter(|a| capped.contains(&a.id)) {
+                            if exclude.contains(&account.id) {
+                                continue;
+                            }
+                            exclude.push(account.id.clone());
+                            if account.id != active.account.id
+                                && !misses.iter().any(|(label, _)| *label == account.label)
+                            {
+                                misses.push((account.label.clone(), SwitchMiss::Limited));
+                            }
                         }
                     }
                     let req = AcquireLeaseRequest {
