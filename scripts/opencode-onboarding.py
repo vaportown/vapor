@@ -183,10 +183,20 @@ def replay(vapor, opencode, home, unit):
     require(not Path(home, ".local/share/vapor-opencode").exists(),
             "Status created a profile")
     path = Path(home, ".local/share/vapor-opencode/allowance.json")
+    for flags in ((), ("--all",)):
+        result = check("models", *flags, status=1)
+        require(b"disconnected" in result.stderr and not result.stdout,
+                "Fresh setup used an ambient credential or listed models")
+        blocked = agent("models", *flags, status=1)
+        require(b"person's local client" in blocked.stderr and not blocked.stdout,
+                "An agent could read the account catalog")
+        tool = subprocess.run(command + ["models", *flags], env=dict(env, VAPOR_OPENCODE_CHILD="1"),
+                              cwd=home, timeout=90, stdin=subprocess.DEVNULL, capture_output=True)
+        require(tool.returncode == 1 and b"no Vapor session access" in tool.stderr and not tool.stdout,
+                "An OpenCode tool could read the account catalog")
+    require(not path.parent.exists(), "Listing models created a profile")
     play([(b"choose a source", b"\r"), (b"weekly usd", b"q\r")])
     require(not path.exists(), "Cancelling first setup wrote an allowance")
-    require(b"disconnected" in check("models", status=1).stderr,
-            "Fresh setup used an ambient credential")
     agent("install")
     state = json.loads(agent("status", "--json").stdout)
     require(state["installed"] and len(state["defaults"]) == 3 and
@@ -262,6 +272,11 @@ def replay(vapor, opencode, home, unit):
             require(b"vapor opencode resolve" in blocked.stderr and b"private" not in blocked.stderr
                     and not blocked.stdout, "Setup ignored a charge or exposed receipt details")
         require(path.read_bytes() == snapshot, "Setup changed a pending review")
+    for flags in ((), ("--all",)):
+        blocked = check("models", *flags, status=1)
+        require(b"vapor opencode resolve" in blocked.stderr and b"private" not in blocked.stderr
+                and not blocked.stdout and path.read_bytes() == snapshot,
+                "Listing models changed or exposed a disconnected hold")
     require(b"vapor opencode --local" in agent("setup", "local", status=1).stderr,
             "A pending OpenRouter charge blocked the local setup handoff")
     # A damaged paid ledger blocks paid setup. The alternate home keeps
@@ -304,8 +319,14 @@ def replay(vapor, opencode, home, unit):
             args = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
                     "command::opencode::broker::tests::standalone_openrouter"]
             interact(args, paid, home, width, [
+                (b"vapor opencode --model", b""), (b"lab/unlisted", b""),
+                (b"pin only", b""), (b"read-only tools", b""), (b"2 steps", b""),
+                (b"auto or pin", b""), (b"8 steps", b""),
+                (b"review each file request", b""), (b"up to 2 model steps", b""),
+                (b"start in this folder", b"\r"),
                 (b"kimi k3.1 pro", b""), (b"deepseek v4.1 flash 1214", b""),
-                (b"mistral 5 flash", b""), (b"choose a number", b"v\r"),
+                (b"mistral 5 flash", b""), (b"vapor opencode models --all", b""),
+                (b"choose a number", b"v\r"),
                 (f"snapshot {benchmarks['benchmark']['snapshot_date']}".encode(), b""),
                 (b"hosted reference runs", b""),
                 (b"1  kimi k3.1 pro", b""), (b"59.7% \xc2\xb7 claude code", b""),

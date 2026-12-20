@@ -1,6 +1,13 @@
 {
   "version": 1,
   "cases": {
+    "opencode.guide-pins": {
+      "kind": "document",
+      "path": "docs/opencode.md",
+      "before": "Listing models sends no prompt and reserves no funds.",
+      "after": "Listing models starts a request and reserves funds.",
+      "expect": ["opencode.supervised"]
+    },
     "opencode.guide-local": {
       "kind": "document",
       "path": "docs/opencode.md",

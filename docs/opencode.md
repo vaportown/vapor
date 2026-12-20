@@ -16,6 +16,9 @@ In Vapor’s terminal, press `o` when you see **OpenCode** during setup or on th
 | One OpenRouter model | `vapor opencode --model <organization/model>` | Replace `<organization/model>` with an eligible ID. After sign-in, `vapor opencode models` lists available Auto defaults. |
 
 <!-- claim[opencode.supervised] -->
+For other IDs, check `vapor opencode --help`. If it shows `models --all`, run `vapor opencode models --all` in a personal terminal after sign-in. The list shows tool permissions, step limits, and the maximum hold per request. Listing models sends no prompt and reserves no funds. Vapor checks your funds before you start.
+
+<!-- claim[opencode.supervised] -->
 Local inference uses the Ollama server on this computer. Vapor never switches a local session to OpenRouter. Commands and web tools you approve can use the network. If your model changes on disk, run `vapor opencode --local` again and select the installed weights.
 
 <!-- claim[opencode.supervised] -->

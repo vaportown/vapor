@@ -619,6 +619,66 @@ async fn conditional_debits_and_interrupted_stream_recovery() {
     }
 }
 
+fn listed(catalog: &Catalog, all: bool) -> Result<String, &'static str> {
+    let mut output = Vec::new();
+    let result = super::super::account::print_models(catalog, all, &mut output);
+    assert!(result.is_ok() || output.is_empty());
+    result.map(|()| String::from_utf8(output).unwrap())
+}
+
+#[test]
+fn no_auto_defaults_can_still_leave_a_read_only_pin() {
+    let mut data = models();
+    data["data"][0]["canonical_slug"] = json!("mistralai/unreviewed");
+    let catalog = Catalog::parse(&data).unwrap();
+    assert!(catalog.automatic().next().is_none());
+    assert!(catalog.choose(None, "test", Usd::MAX).is_none());
+    assert!(catalog.choose(Some(MODEL), "test", Usd::MAX).is_some());
+    assert_eq!(catalog.review(Some(MODEL)), Review::ReadOnly);
+
+    let error = super::super::account::choose_model(&catalog, |_| panic!("Empty Auto chooser"))
+        .unwrap_err();
+    assert!(error.contains("vapor opencode models --all"), "{error}");
+    assert_eq!(listed(&catalog, false).unwrap_err(), error);
+    let pins = listed(&catalog, true).unwrap();
+    assert!(pins.contains(&format!(
+        "\n{MODEL}\n  Pin only · read-only tools · 2 steps · $0.0151552"
+    )));
+    assert!(!pins.contains("unreviewed"));
+    for all in [false, true] {
+        let empty = listed(&Catalog::default(), all).unwrap_err();
+        assert!(empty.contains("No eligible open-weight models"));
+        assert!(!empty.contains("--all"));
+    }
+}
+
+#[test]
+fn pin_list_excludes_invalid_duplicate_and_ineligible_entries() {
+    let mut data = models();
+    for id in [
+        "lab/duplicate",
+        "lab/duplicate",
+        "lab/private\n",
+        "lab/closed",
+        "lab/new",
+    ] {
+        let mut entry = data["data"][0].clone();
+        entry["id"] = json!(id);
+        entry["canonical_slug"] = json!("lab/revision");
+        entry["is_open_weight"] = json!(id != "lab/closed");
+        data["data"].as_array_mut().unwrap().push(entry);
+    }
+    let catalog = Catalog::parse(&data).unwrap();
+    assert_eq!(listed(&catalog, false).unwrap(), format!("{MODEL}\n"));
+    let all = listed(&catalog, true).unwrap();
+    assert!(all.contains("lab/new\n  Pin only · read-only tools · 2 steps · $0.0151552"));
+    assert!(all.contains(&format!(
+        "\n{MODEL}\n  Auto or pin · edits by approval · 8 steps · $0.0151552"
+    )));
+    assert_eq!(all.matches("lab/").count(), 1);
+    assert!(!all.contains("revision"));
+}
+
 #[tokio::test]
 async fn the_picker_and_review_policy_require_the_same_exact_revisions() {
     let root = tempfile::tempdir().unwrap();
@@ -812,8 +872,29 @@ async fn standalone_openrouter() {
         router: Router::Fixture(fixture.host),
     };
     let login = Login::new(ID, GRANT.as_bytes()).unwrap();
-    // First inspect the manual picker and decline the pin. There is no
-    // extra charge and no session before the person accepts Auto.
+    // List the account's exact IDs, then decline a read-only pin. Neither
+    // inspecting the catalog nor previewing a model reserves a request.
+    let original = wallet.read().unwrap();
+    let catalog = account.router.catalog(&login).await.unwrap();
+    assert_eq!(
+        listed(&catalog, false).unwrap(),
+        format!("{WRITING}\n{COMPLEX}\n{MODEL}\n")
+    );
+    super::super::account::print_models(&catalog, true, &mut std::io::stdout().lock()).unwrap();
+    assert!(
+        super::super::start_cloud(
+            &root,
+            &account,
+            Login::new(ID, GRANT.as_bytes()).unwrap(),
+            super::super::Selection::Pin("lab/unlisted".into()),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(wallet.read().unwrap(), original);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    // The numbered picker still contains only the reviewed Auto choices.
     fixture.credits.store(10, Ordering::SeqCst);
     assert!(
         super::super::start_cloud(

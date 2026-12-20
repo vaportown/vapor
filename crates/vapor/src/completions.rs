@@ -135,6 +135,7 @@ const COMMANDS: &[CommandSpec] = &[
             "--min-terminal-score",
             "--model",
             "--local",
+            "--all",
             "--json",
             "-h",
             "--help",

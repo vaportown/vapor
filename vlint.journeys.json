@@ -1142,7 +1142,7 @@
         {"action":"Send an arrow, a split multiline paste and a truncated paste. Reopen setup.","expect":"No trailing text chooses a source or submits an amount. The draft is unchanged."},
         {"action":"Cancel login, then retry with a saved profile.","expect":"Cancel leaves you signed out. Setup reuses a saved sign-in."},
         {"action":"Request Auto or credits during review. Sign out and resolve.","expect":"Only the person sees details and confirms the hold."},
-        {"action":"Decline a filtered preview, then approve Auto.","expect":"The allowance stops request five after four receipts."},
+        {"action":"List OpenRouter models, decline a pin and a filtered preview, then approve Auto.","expect":"The full list marks a read-only pin. The picker keeps three Auto defaults. The allowance stops request five after four receipts."},
         {"action":"Cancel from setup. Try OpenRouter from Pool, then Ollama.","expect":"A held charge preserves the draft. Local launch waits for consent."},
         {"action":"Choose an Ollama model without tool support, cancel, then retry. Try a removed model and an explicit pin.","expect":"Cancel keeps the draft. Choosing again refreshes the local list. A pin stops without switching models. The paid hold stays unchanged."},
         {"action":"Retry incomplete Ollama metadata.","expect":"The local model asks before a shell command."},
@@ -1150,7 +1150,7 @@
         {"action":"Send a prompt larger than Ollama’s active context.","expect":"OpenCode explains how to check the active size with ollama ps. No retry or OpenRouter charge follows."}
       ],
       "run":["python3","-I","scripts/opencode-onboarding.py"],
-      "sources":["scripts/opencode-onboarding.py","scripts/opencode-protocol.py","crates/vapor-tui/src/onboarding.rs","crates/vapor-tui/src/lib.rs","crates/vapor/src/command.rs","crates/vapor/src/command/opencode.rs","crates/vapor/src/command/opencode/assist.rs","crates/vapor/src/command/opencode/broker.rs","crates/vapor/src/command/opencode/broker/tests.rs","crates/vapor/src/command/opencode/local.rs","crates/vapor/src/command/opencode/prompt.rs","crates/vapor-providers/src/opencode/usage.rs"]
+      "sources":["scripts/opencode-onboarding.py","scripts/opencode-protocol.py","crates/vapor-tui/src/onboarding.rs","crates/vapor-tui/src/lib.rs","crates/vapor/src/command.rs","crates/vapor/src/command/opencode.rs","crates/vapor/src/command/opencode/assist.rs","crates/vapor/src/command/opencode/broker.rs","crates/vapor/src/command/opencode/broker/tests.rs","crates/vapor/src/command/opencode/local.rs","crates/vapor/src/command/opencode/prompt.rs","crates/vapor-providers/src/opencode/request.rs","crates/vapor-providers/src/opencode/routing.rs","crates/vapor-providers/src/opencode/usage.rs"]
     }
   }
 }

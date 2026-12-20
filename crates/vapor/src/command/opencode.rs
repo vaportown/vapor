@@ -36,7 +36,7 @@ use vapor_providers::opencode::{
 use wallet::Wallet;
 
 pub(super) const CHILD: &str = "VAPOR_OPENCODE_CHILD";
-const USAGE: &str = "usage: vapor opencode [--auto | --choice <tier> | --min-terminal-score <percent> | --model <organization/model> | --local [model] | status [--json] | benchmarks [--json] | setup [login|auto|credits|local] | install | login | logout | models | usage | credits | budget <USD|off> | resolve]";
+const USAGE: &str = "usage: vapor opencode [--auto | --choice <tier> | --min-terminal-score <percent> | --model <organization/model> | --local [model] | status [--json] | benchmarks [--json] | setup [login|auto|credits|local] | install | login | logout | models [--all] | usage | credits | budget <USD|off> | resolve]";
 const POLICY: &str = include_str!("opencode/policy.json");
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,7 +47,7 @@ pub(super) enum Action {
     Install,
     Login,
     Logout,
-    Models,
+    Models { all: bool },
     Usage,
     Credits,
     Budget(Option<Usd>),
@@ -122,7 +122,7 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
             "install" => Action::Install,
             "login" => Action::Login,
             "logout" => Action::Logout,
-            "models" => Action::Models,
+            "models" => Action::Models { all: false },
             "usage" => Action::Usage,
             "credits" => Action::Credits,
             "resolve" => Action::Resolve,
@@ -133,6 +133,7 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
         },
         [cmd, flag] if cmd == "status" && flag == "--json" => Action::Status { json: true },
         [cmd, flag] if cmd == "benchmarks" && flag == "--json" => Action::Benchmarks { json: true },
+        [cmd, flag] if cmd == "models" && flag == "--all" => Action::Models { all: true },
         [flag, percent] if flag == "--min-terminal-score" => {
             Action::Auto(AutoSelection::TerminalScore(terminal_score(percent)?))
         }
@@ -426,9 +427,9 @@ async fn start_cloud(
     account::print_usage(usage, balance, &ledger);
     let (minimum, catalog) = match pin.as_deref() {
         Some(id) => {
-            let offer = catalog
-                .get(id)
-                .ok_or("That model is unavailable. Run vapor opencode models.")?;
+            let offer = catalog.get(id).ok_or(
+                "That model is unavailable. Run vapor opencode models --all for eligible IDs.",
+            )?;
             account::print_offer(offer);
             (offer.maximum, catalog)
         }
@@ -437,7 +438,7 @@ async fn start_cloud(
                 .automatic()
                 .map(|o| o.maximum)
                 .min()
-                .ok_or("No matching Auto models. Check access on OpenRouter.")?;
+                .ok_or(account::NO_AUTO)?;
             account::preview(&catalog, funds);
             (smallest, catalog.auto_pool(funds))
         }
@@ -525,7 +526,7 @@ async fn connected(
         if next == Next::Review {
             eprintln!("  u      Refresh usage");
         } else {
-            eprintln!("  m      Choose a model\n  v      Compare benchmarks");
+            eprintln!("  m      Pin an Auto default\n  v      Compare benchmarks");
             if default != "c" {
                 eprintln!("  c      Add credits");
             }
@@ -626,7 +627,8 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
   --auto       Choose an open-weight model for each OpenRouter request
   --choice TIER   Limit Auto to light, standard, or frontier
   --min-terminal-score <percent>   Set a minimum published Terminal-Bench score for Auto
-  models       List available defaults for this OpenRouter connection
+  models       List available OpenRouter Auto IDs, one per line
+  models --all Show eligible IDs, tool limits, and holds for this connection
   --model ID   Pin an eligible open-weight model by ID
   --local [ID] Choose installed Ollama weights or pin one by ID
   login        Connect OpenRouter in your browser
@@ -659,16 +661,19 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
 
 async fn personal(action: Action) -> Result<Option<Running>, String> {
     crate::client::require_person_context("OpenCode")?;
-    if !matches!(action, Action::Models | Action::Usage)
+    if !matches!(action, Action::Models { .. } | Action::Usage)
         && !(io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal())
     {
         return Err("Run vapor opencode in an interactive terminal.".into());
     }
-    let root = root()?;
     let account = Account {
-        wallet: Wallet(root.clone()),
+        wallet: match action {
+            Action::Models { .. } => assist::inspect_wallet(&profile_path()?)?,
+            _ => Wallet(root()?),
+        },
         router: Router::OpenRouter,
     };
+    let root = account.wallet.0.as_path();
     let _ = secrets::protect_process();
     match action {
         Action::Help
@@ -676,8 +681,8 @@ async fn personal(action: Action) -> Result<Option<Running>, String> {
         | Action::Benchmarks { .. }
         | Action::Setup(_)
         | Action::Install => unreachable!(),
-        Action::Local(id) => return start_local(&root, id).await,
-        Action::Start(None) => return setup(&root, &account).await,
+        Action::Local(id) => return start_local(root, id).await,
+        Action::Start(None) => return setup(root, &account).await,
         Action::Login => {
             if let Some(login) = account.connect().await? {
                 account.status(&login).await?;
@@ -690,14 +695,18 @@ async fn personal(action: Action) -> Result<Option<Running>, String> {
             }
         }
         Action::Resolve => account.resolve()?,
-        Action::Models
+        Action::Models { .. }
         | Action::Usage
         | Action::Credits
         | Action::Auto(_)
         | Action::Start(Some(_)) => {
-            let login = if matches!(action, Action::Usage | Action::Models) {
+            let login = if matches!(action, Action::Usage | Action::Models { .. }) {
                 let Some(login) = account.load()? else {
-                    let state = account.wallet.read()?;
+                    let state = if action == Action::Usage {
+                        account.wallet.read()?
+                    } else {
+                        account.wallet.snapshot()?
+                    };
                     if action == Action::Usage {
                         print_ledger(&state);
                     }
@@ -719,16 +728,9 @@ async fn personal(action: Action) -> Result<Option<Running>, String> {
                 login
             };
             match action {
-                Action::Models => {
+                Action::Models { all } => {
                     let catalog = account.router.catalog(&login).await?;
-                    for model in catalog.automatic() {
-                        println!("{}", model.id);
-                    }
-                    if catalog.automatic().next().is_none() {
-                        return Err(
-                            "No eligible open-weight models. Check OpenRouter access.".into()
-                        );
-                    }
+                    account::print_models(&catalog, all, &mut io::stdout().lock())?;
                 }
                 Action::Usage => {
                     if account.status(&login).await? == account::Next::Fund {
@@ -739,10 +741,10 @@ async fn personal(action: Action) -> Result<Option<Running>, String> {
                     account.credits(&login, checkout::open).await?;
                 }
                 Action::Auto(choice) => {
-                    return start_cloud(&root, &account, login, Selection::Auto(choice)).await;
+                    return start_cloud(root, &account, login, Selection::Auto(choice)).await;
                 }
                 Action::Start(Some(id)) => {
-                    return start_cloud(&root, &account, login, Selection::Pin(id)).await;
+                    return start_cloud(root, &account, login, Selection::Pin(id)).await;
                 }
                 _ => unreachable!(),
             }

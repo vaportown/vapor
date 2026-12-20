@@ -6,6 +6,13 @@
       "expect": ["opencode.supervised"],
       "expectBroken": []
     },
+    "opencode.model-list": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/opencode-session/steps/5/expect",
+      "value": "Every pin joins Auto and can edit files.",
+      "expect": ["opencode.supervised"],
+      "expectBroken": []
+    },
     "opencode.local-chooser": {
       "path": "vlint.journeys.json",
       "pointer": "/journeys/opencode-session/steps/7/expect",

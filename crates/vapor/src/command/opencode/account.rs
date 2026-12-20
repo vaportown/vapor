@@ -8,14 +8,19 @@ use super::{
     ask, benchmark_view, confirm, login,
     wallet::Wallet,
 };
+use std::io;
 use vapor_os::secrets::openrouter::Login;
 use vapor_providers::opencode::{
     allowance::{Ledger, Usd},
+    request::Review,
     routing::{Catalog, Offer},
     usage::{self, Balance, Usage},
 };
 
 const CONNECT: &str = "Connect OpenRouter with vapor opencode login.";
+pub(super) const NO_AUTO: &str =
+    "No matching Auto models. Run vapor opencode models --all to check which IDs you can pin.";
+const NO_MODELS: &str = "No eligible open-weight models. Check OpenRouter access.";
 const STORE: &str = "Could not open the system password store. Unlock Keychain or install secret-tool and unlock Secret Service on Linux.";
 const BUDGET: &str = "Enter a positive USD amount with up to two decimal places, or type off.";
 const BALANCE_ERROR: &str = "Could not refresh the OpenRouter balance. Check your connection and review https://openrouter.ai/activity before paying.";
@@ -79,13 +84,74 @@ fn label(offer: &Offer) -> String {
     )
 }
 
+/// Keep the default ID stream in Auto order. An explicit listing can show
+/// other pins without widening the picker or changing Auto's permissions.
+pub(super) fn print_models(
+    catalog: &Catalog,
+    all: bool,
+    output: &mut impl io::Write,
+) -> Result<(), &'static str> {
+    if catalog.offers().next().is_none() {
+        return Err(NO_MODELS);
+    }
+    if !all && catalog.automatic().next().is_none() {
+        return Err(NO_AUTO);
+    }
+    match write_models(catalog, all, output) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(_) => Err("Could not print the OpenRouter model list."),
+    }
+}
+
+fn write_models(catalog: &Catalog, all: bool, output: &mut impl io::Write) -> io::Result<()> {
+    if !all {
+        for offer in catalog.automatic() {
+            writeln!(output, "{}", offer.id)?;
+        }
+        return Ok(());
+    }
+    writeln!(
+        output,
+        "OpenRouter · maximum steps per prompt and hold per request\n\
+         Each step can cost money. Charges can exceed the hold.\n\
+         You review tool requests in OpenCode.\n\
+         Run vapor opencode --model ID to pin one model.\n"
+    )?;
+    for offer in catalog.offers() {
+        let selection = if offer.recommendation().is_some() {
+            "Auto or pin"
+        } else {
+            "Pin only"
+        };
+        let review = catalog.review(Some(&offer.id));
+        let tools = match review {
+            Review::Supervised => "edits by approval",
+            Review::ReadOnly => "read-only tools",
+        };
+        writeln!(
+            output,
+            "{}\n  {selection} · {tools} · {} steps · {}",
+            offer.id,
+            review.steps(),
+            offer.maximum.compact()
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn choose_model(
     catalog: &Catalog,
     mut prompt: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Option<String>, String> {
     let choices: Vec<_> = catalog.automatic().collect();
     if choices.is_empty() {
-        return Err("No matching Auto models. Check access on OpenRouter.".into());
+        return Err(if catalog.offers().next().is_none() {
+            NO_MODELS
+        } else {
+            NO_AUTO
+        }
+        .into());
     }
     loop {
         eprintln!("OpenRouter · maximum hold per request");
@@ -97,6 +163,9 @@ pub(super) fn choose_model(
                 offer.maximum.compact()
             );
             describe_benchmark(offer);
+        }
+        if catalog.offers().nth(choices.len()).is_some() {
+            eprintln!("For other IDs, cancel and run vapor opencode models --all.");
         }
         let answer = prompt("Choose a number · v compares benchmarks · Enter cancels")?;
         if answer == "v" {
