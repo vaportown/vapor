@@ -488,8 +488,8 @@
   "opencode.supervised": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "On c36bf5ba the terminal and local summary helper share the checked Ollama inventory parser. The pinned OpenCode 2.6.4 journey passed at 60 and 120 columns with a fresh home and loopback-only services. It covered cancellation, draft recovery, changed model pins, tool review, the context limit, all three Auto routes, four simulated receipts and the allowance stop. Subscription helpers and an OpenRouter key were absent from local summary requests. No provider was charged.",
-    "fingerprint": "f0efcd2fadbe06374602e55c21725392d7fe1bd6a162fa774b2f6fd07f0a18f3"
+    "evidence": "The signed 0.7.81 client rejected both new flags with no stdout. On ffdce477 over 7bb4d61b, the same synthetic lock returned a successful text exit and an explicit busy reply to an app. Only OpenRouter checks busy state and charge review. Ollama bypassed even an invalid allowance. The private script acknowledged the selected project without proving a launch. A failed spawn blocked the request and an unacknowledged spawn stayed uncertain. Neither response exposed identifiers or retried. The session and child refusals produced no reply. Pinned OpenCode 2.6.4 passed setup at 60 and 120 columns on loopback including cancellation, draft recovery, local model pins, tool review, three Auto routes, four simulated receipts and the allowance stop. A pinned invalid model produced the exact rejection even after the client exited before the first read. Both sources passed four protocol calls and the late receipt check. No provider was charged.",
+    "fingerprint": "e68dfb7a77a062e3e59b90a1585f6b33fc6f80784d33e4d393f3958beee4790c"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -572,8 +572,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "Verified the CI commands and all 46 review.passages edits on Cumulus 0.16.0. The Field guide passage lost coverage on move and regained it after moving the selector. Exact and edited Markdown exclusions failed. The rollback and CLI heading edits reopened reviews outside the source filter, and expired or missing pro.monthly evidence blocked approval. With 150 extra journeys, the combined run hit its scan limit but both split runs passed. All 71 CI scope tests passed. On 3fdde035 with this change, falsely allowing every pin to edit files and join Auto reopened only opencode.supervised. Cumulus 0.16.0 and 0.18.0 passed all 1,976 shared cases and 25 journey probes.",
-    "fingerprint": "670afbee082a9dfaa894e9cc7bf7b2bafd70b40c0b595cd577935aa43c0f3f7b"
+    "evidence": "In temporary edits on 7bb4d61b with the handoff, I falsely claimed the reply confirmed a completed session or approved a charge. Each edit reopened only opencode.supervised. Cumulus 0.16.0 and 0.18.0 passed 1,990 shared cases and 26 journey probes. The Field replay verified citations, reusable keys, moved text, and evidence invalidation. Coverage found no lost passages across 60 documents. All 74 CI scope tests passed on the initial handoff branch. The command selectors and required approval logic are unchanged.",
+    "fingerprint": "58c6c7574c0e5ed1449040b7ff406b2e5c0518d87ad0d4c656fad9338559bdac"
   },
   "rex.recovery": {
     "assessment": "supported",
