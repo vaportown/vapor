@@ -407,6 +407,30 @@ pub fn file_change_time(metadata: &Metadata) -> Option<(i64, i64)> {
     }
 }
 
+/// The unsigned device and inode of a directory, as reported by stat(1).
+/// Keep regular files and links out of directory comparisons.
+pub fn directory_identity(metadata: &Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.is_dir().then(|| {
+            // Darwin dev_t is signed. Use its 32-bit representation even if
+            // MetadataExt has widened a negative device number.
+            let device = if cfg!(target_os = "macos") {
+                metadata.dev() & u64::from(u32::MAX)
+            } else {
+                metadata.dev()
+            };
+            (device, metadata.ino())
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 /// The device and inode of a regular file, where the platform exposes both.
 /// Writes to that file keep its identity. Copying the bytes creates another file.
 pub fn file_identity(metadata: &Metadata) -> Option<(u64, u64)> {
@@ -451,6 +475,32 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    #[test]
+    fn a_replacement_folder_cannot_reuse_an_open_directory_identity() {
+        let root = temp("directory-identity");
+        let path = root.0.join("chosen");
+        std::fs::create_dir(&path).unwrap();
+        let identity = || directory_identity(&std::fs::symlink_metadata(&path).unwrap());
+        let original = File::open(&path).unwrap();
+        let first = identity().unwrap();
+        std::fs::rename(&path, root.0.join("renamed")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_ne!(identity().unwrap(), first);
+        assert_eq!(
+            directory_identity(&original.metadata().unwrap()),
+            Some(first)
+        );
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(
+            directory_identity(&std::fs::symlink_metadata(&link).unwrap()),
+            None
+        );
+        let file = root.0.join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(directory_identity(&std::fs::metadata(&file).unwrap()), None);
     }
 
     #[test]

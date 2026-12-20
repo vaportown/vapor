@@ -80,6 +80,7 @@ def windows_opencode(cli, home, env):
     profile = home / ".local/share/vapor-opencode"
     assert not profile.exists()
     for args in ((), ("status", "--json"), ("install",), ("setup", "local"),
+                 ("setup", "auto", "--json"), ("setup", "local", "--json"),
                  ("--local",), ("--auto",), ("login",), ("credits",)):
         error = command(cli, home, env, "opencode", *args, reject=True)
         assert all(part in error for part in (b"macOS", b"Linux", b"vapor opencode")), args

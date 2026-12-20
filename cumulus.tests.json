@@ -1,6 +1,13 @@
 {
   "version": 1,
   "cases": {
+    "opencode.guide-handoff": {
+      "kind": "document",
+      "path": "docs/opencode.md",
+      "before": "`requested` means the terminal reached the project folder.",
+      "after": "`requested` means a session started and the person approved charges.",
+      "expect": ["opencode.supervised"]
+    },
     "opencode.guide-pins": {
       "kind": "document",
       "path": "docs/opencode.md",

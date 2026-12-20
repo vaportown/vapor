@@ -1,4 +1,11 @@
 {
+    "opencode.app-handoff": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/opencode-session/steps/4/expect",
+      "value": "An agent can obtain a receipt that confirms a completed session.",
+      "expect": ["opencode.supervised"],
+      "expectBroken": []
+    },
     "opencode.local-status": {
       "path": "vlint.journeys.json",
       "pointer": "/journeys/opencode-session/steps/0/expect",
@@ -8,14 +15,14 @@
     },
     "opencode.model-list": {
       "path": "vlint.journeys.json",
-      "pointer": "/journeys/opencode-session/steps/5/expect",
+      "pointer": "/journeys/opencode-session/steps/6/expect",
       "value": "Every pin joins Auto and can edit files.",
       "expect": ["opencode.supervised"],
       "expectBroken": []
     },
     "opencode.local-chooser": {
       "path": "vlint.journeys.json",
-      "pointer": "/journeys/opencode-session/steps/7/expect",
+      "pointer": "/journeys/opencode-session/steps/8/expect",
       "value": "A failed Ollama selection sends the draft to OpenRouter.",
       "expect": ["opencode.supervised"],
       "expectBroken": []

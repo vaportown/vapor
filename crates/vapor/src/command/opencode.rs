@@ -44,6 +44,7 @@ pub(super) enum Action {
     Status { json: bool },
     Benchmarks { json: bool },
     Setup(assist::Page),
+    Handoff(assist::Source),
     Install,
     Login,
     Logout,
@@ -136,6 +137,13 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
         [cmd, flag] if cmd == "models" && flag == "--all" => Action::Models { all: true },
         [flag, percent] if flag == "--min-terminal-score" => {
             Action::Auto(AutoSelection::TerminalScore(terminal_score(percent)?))
+        }
+        [cmd, page, flag] if cmd == "setup" && flag == "--json" => {
+            Action::Handoff(match page.as_str() {
+                "local" => assist::Source::Ollama,
+                "auto" => assist::Source::OpenRouter,
+                _ => return Err(USAGE.into()),
+            })
         }
         [cmd, page, flag, percent]
             if cmd == "setup" && page == "auto" && flag == "--min-terminal-score" =>
@@ -623,6 +631,8 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
   setup        Install OpenCode and offer OpenRouter sign-in
   setup PAGE   Open login, auto, or credits for the person to review
   setup auto --min-terminal-score <percent>   Preview Auto with a minimum score
+  setup local --json   Request the Ollama terminal from a local app
+  setup auto --json    Request the paid OpenRouter terminal from a local app
   benchmarks   Compare published scores, with --json for agents
   --auto       Choose an open-weight model for each OpenRouter request
   --choice TIER   Limit Auto to light, standard, or frontier
@@ -645,6 +655,7 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
         Action::Status { json } => return assist::status(json),
         Action::Benchmarks { json } => return Ok(benchmark_view::show(json)),
         Action::Setup(page) => return assist::setup(page),
+        Action::Handoff(source) => return assist::handoff(source),
         Action::Install => {
             profile(&root()?, true)?;
             println!(
@@ -680,6 +691,7 @@ async fn personal(action: Action) -> Result<Option<Running>, String> {
         | Action::Status { .. }
         | Action::Benchmarks { .. }
         | Action::Setup(_)
+        | Action::Handoff(_)
         | Action::Install => unreachable!(),
         Action::Local(id) => return start_local(root, id).await,
         Action::Start(None) => return setup(root, &account).await,
