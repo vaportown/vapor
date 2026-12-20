@@ -55,6 +55,7 @@
         {"path": "scripts/opencode-onboarding.py"}
       ],
       "targets": [
+        {"path": "README.md", "quote": "| `vapor opencode` |", "context": "line"},
         {"path": "crates/vapor/src/guide-supervision.md", "quote": "Run `vapor opencode status --json`", "context": "line"},
         {"path": "crates/vapor/src/guide-supervision.md", "quote": "When the person asks for OpenRouter", "context": "line"},
         {"path": "crates/vapor/src/guide-supervision.md", "quote": "From a separate terminal, the person can run `vapor opencode`", "context": "line"},

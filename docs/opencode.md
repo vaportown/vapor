@@ -1,0 +1,51 @@
+# Run OpenCode with Ollama or OpenRouter
+
+<!-- claim[opencode.supervised] -->
+Use [Vapor 0.7.79](https://github.com/vaportown/vapor/releases/tag/v0.7.79) or later on macOS or Linux. In a separate terminal, open your project and run `vapor opencode`. You approve tools in OpenCode. Vapor leaves these sessions out of automatic follow-ups and subscription rotation.
+
+<!-- claim[opencode.supervised] -->
+In Vapor’s terminal, press `o` when you see **OpenCode** during setup or on the Pool screen. Starting OpenCode closes that workspace. In 0.7.79, opening the chooser already closes the workspace, so copy any draft elsewhere first.
+
+## Choose a model source
+
+<!-- claim[opencode.supervised] -->
+| To use | Run | Before you start |
+| --- | --- | --- |
+| Local Ollama model | `vapor opencode --local` | Start Ollama and install a text model with tool support. Vapor checks that the weights advertise at least 16,384 context tokens. |
+| OpenRouter Auto | `vapor opencode --auto` | Choose a weekly allowance on first connection and approve the sign-in in your browser. Auto picks an eligible open-weight model for each request. |
+| One OpenRouter model | `vapor opencode --model <organization/model>` | Replace `<organization/model>` with an eligible ID. After sign-in, `vapor opencode models` lists available Auto defaults. |
+
+<!-- claim[opencode.supervised] -->
+Local inference uses the Ollama server on this computer. Vapor never switches a local session to OpenRouter. Commands and web tools you approve can use the network. If your model changes on disk, run `vapor opencode --local` again and select the installed weights.
+
+<!-- claim[opencode.supervised] -->
+With OpenRouter, prompts and code can reach OpenRouter and its model hosts. OpenRouter bills per request. Linked providers may also bill you directly.
+
+<!-- claim[opencode.supervised] -->
+Check the folder, model choices, and tool permissions before confirming. Vapor 0.7.79 offers to install its own verified copy of OpenCode 2.6.4. Local models with fewer than 32 billion parameters or an unknown count get read-only tools and up to two steps per prompt. The same limits apply to OpenRouter models outside the Auto list. Other models get up to eight steps. Each OpenRouter step can cost money.
+
+## If a local model rejects a long prompt
+
+<!-- claim[opencode.supervised] -->
+Ollama can load a model with less context than its weights support. Run `ollama ps` while the model is loaded and check **CONTEXT**. [Ollama’s OpenCode guide](https://docs.ollama.com/integrations/opencode) calls for at least 64K. Start a shorter conversation or [increase the context in Ollama](https://docs.ollama.com/context-length) if you have enough memory. Run `ollama ps` again to verify the new size.
+
+## Have an agent prepare OpenCode
+
+<!-- claim[opencode.supervised] -->
+An agent can run `vapor opencode status --json` to check installation and saved setup. A saved sign-in can expire. To prepare OpenRouter, ask the agent to run `vapor opencode setup`. Choose the allowance in the terminal and approve sign-in in your browser. Keep API keys out of the chat. If a separate terminal can’t open, run the suggested command yourself.
+
+<!-- claim[opencode.supervised] -->
+Vapor stores the OpenRouter connection in Keychain on macOS or Secret Service on Linux. Linux requires `secret-tool`. Run `vapor opencode logout` to disconnect this computer. To revoke access on OpenRouter, remove the connection under [API keys](https://openrouter.ai/settings/keys).
+
+## Check a pending charge
+
+<!-- claim[opencode.supervised] -->
+Vapor reserves an estimated cost before each paid request. The final charge can exceed that estimate. To set a weekly allowance of five US dollars on this computer, run `vapor opencode budget 5`. The week starts Monday at 00:00 UTC.
+
+<!-- claim[opencode.supervised] -->
+1. While connected, run `vapor opencode usage` to look for a receipt after an interruption.
+2. Check [OpenRouter activity](https://openrouter.ai/activity) if the charge remains pending or exceeds the estimate.
+3. Run `vapor opencode resolve` only after reviewing the request. Confirming a missing receipt counts the full reservation toward the week the request began. It makes no payment. If a charge exceeded the estimate, you can confirm that you want to resume.
+
+<!-- claim[opencode.supervised] -->
+Resolve pending requests before buying credits. If your OpenRouter balance runs low, `vapor opencode credits` opens a private checkout. Check who is signed in to OpenRouter before paying. Adding funds leaves a pending request unresolved and keeps your weekly allowance unchanged.

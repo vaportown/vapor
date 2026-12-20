@@ -1,6 +1,34 @@
 {
   "version": 1,
   "cases": {
+    "opencode.guide-local": {
+      "kind": "document",
+      "path": "docs/opencode.md",
+      "before": "Vapor never switches a local session to OpenRouter.",
+      "after": "Vapor switches a local session to OpenRouter on failure.",
+      "expect": ["opencode.supervised"]
+    },
+    "opencode.local-context": {
+      "kind": "document",
+      "path": "docs/opencode.md",
+      "before": "Ollama can load a model with less context than its weights support.",
+      "after": "Ollama always loads the entire advertised context.",
+      "expect": ["opencode.supervised"]
+    },
+    "opencode.guide-cost": {
+      "kind": "document",
+      "path": "docs/opencode.md",
+      "before": "The final charge can exceed that estimate.",
+      "after": "The final charge cannot exceed that estimate.",
+      "expect": ["opencode.supervised"]
+    },
+    "opencode.readme-review": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "You review tool requests in OpenCode.",
+      "after": "Vapor approves tool requests in OpenCode.",
+      "expect": ["opencode.supervised"]
+    },
     "opencode.manual": {
       "path": "crates/vapor/src/command/opencode/policy.json",
       "before": "\"action\": \"experimental.tool.auto\", \"resource\": \"*\", \"effect\": \"deny\"",
