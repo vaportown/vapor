@@ -43,6 +43,22 @@ python3 scripts/eval-turn-digests.py score < responses.json
 | Exit 1 | Look at `failed_cases`, `missed_asks`, and `false_asks`. Omitting the musician question in `guide.3` misses a decision. Copying the queued retry in `review.2` invents a need for action. |
 | Exit 2 | Check the case IDs, field names, summary lengths, and chapter rules. Each question must appear verbatim in the response. A paraphrase can fail validation before scoring. |
 
+## Compare how much a person would read
+
+The `reading` object counts whitespace-separated words in the latest turns
+and chapter summaries. If the two match exactly, the compact reader can
+show the text once. `visible_words` adds both counts across cases and
+subtracts one copy for each of those `identical_pairs`. A seven-word turn
+and the same seven-word chapter contribute seven words. A different
+four-word turn below that chapter contributes eleven.
+
+This estimate covers the two generated summaries together in the compact
+Mac reader. A newer reply excerpt can replace the latest summary. Check
+`turn_words` separately for someone reading just the latest result.
+Counts exclude titles, activity, question controls, expanded history and
+original replies. A spacing or punctuation difference keeps both versions
+visible. The reading estimate has no effect on the decision score.
+
 ## Check what the score misses
 
 A fluent summary can reverse a decision and pass every length check. Compare summaries with their original turns and independent evidence such as test results. Each fixture supplies a human-written predecessor summary. To see whether errors accumulate, run a second pass with the helper’s own summaries carried forward in conversation order.

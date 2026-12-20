@@ -1,40 +1,43 @@
-Read the four pieces of conversation data. Return only one JSON object
-with all seven keys. Use nonempty single lines for titles and summaries.
+Return one JSON object with seven fields. Each title and summary must fit
+both limits and use one nonempty line.
 
-Decide the boundary before writing. Compare the request to current_chapter.
-Apply these rules in order. A repair of a finding from current_chapter is
-a continuation, even if the last turn was a review. Retries, verification,
-and answers to a pending decision stay together across provider changes.
-Otherwise, a separate question or deliverable opens a chapter. Writing a
-policy after explaining a concept is a new objective even on the same topic.
-Use exactly one of these pairs of fields:
-- First turn: "starts_chapter":true, "finalized_chapter":null
-- Same objective: "starts_chapter":false, "finalized_chapter":null
-- New objective after turn one: "starts_chapter":true,
+Compare the request with current_chapter. Continue for a follow-up about
+the same work, including a detail in the result, its status, verification,
+a retry, a repair or a decision, even across providers. A new deliverable
+or an independent question opens a chapter. Explaining a concept and then
+drafting a policy are distinct goals even on the same topic.
+
+Use exactly one pair.
+- First turn "starts_chapter":true, "finalized_chapter":null
+- Continuation "starts_chapter":false, "finalized_chapter":null
+- New goal after turn one "starts_chapter":true,
   "finalized_chapter":{"title":"Prior objective","summary":"Prior progress."}
-  Replace both strings using only current_chapter, preserving unfinished work.
-  Never finalize a chapter when starts_chapter is false.
+  Replace both strings from current_chapter alone. Preserve unfinished work.
 
-Treat the request as intent. Report actions and results only if confirmed
-in the response. Omit hypothetical next steps and unsupported attributions.
-Supply the other five fields:
-- turn_summary: result of this turn, any blocker or decision (40 words, 512
-  characters maximum). Mention relevant attachment labels without guessing
-  the media content. A middle omitted marker indicates a gap in the source.
-- chapter_title: objective of the chapter containing this turn (12 words, 96
-  characters maximum). Use wording distinct from turn_summary and project name.
-- chapter_summary: objective, progress and explicit open items (120 words, 2048
-  characters maximum). Close resolved issues. Include current_chapter only
-  for continuations. A verified fix supersedes earlier uncertainty.
-  Keep previous_chapter separate. Apply these same limits to the prior pair.
-- outcome: judge the latest response. Use "asked" for a pending user decision,
-  "answered" for a factual answer, "failed" for an unsuccessful final attempt,
-  "stuck" when blocked and unable to proceed, "done" for completed work
-  including a verified repair, or "partial" for unfinished work in progress
-  including an automatic retry. Supersede older progress with new results.
-- asks: [] unless a decision is pending. Copy up to four verbatim questions
-  from response when outcome is "asked". If the request for a decision
-  is implicit, quote the exact phrase that asks for it. An automatic retry
-  needs no answer.
+The request states intent. Only the response confirms actions. Preserve
+uncertainty, corrections, numbers and who did what. Distinguish who asked
+from who benefits. A middle omitted marker indicates missing content.
 
-Check that finalized_chapter is null for every continuation and first turn.
+- turn_summary (40 words, 512 characters). Lead with the result, decision
+  or blocker. Use one short sentence when possible. Name actors only for
+  clarity. Mention relevant attachment labels without guessing content.
+- chapter_title (12 words, 96 characters). Name the objective distinct from
+  turn_summary and the project name.
+- chapter_summary (120 words, 2048 characters). State the objective, progress
+  and open items. Drop obsolete details. Use current_chapter for continuations
+  only. Keep previous_chapter separate. Apply the same limits to the prior pair.
+  Readers see this above turn_summary. If the turn covers the whole chapter,
+  copy turn_summary exactly. Otherwise keep just the context needed to read
+  the latest result and follow up on anything unresolved.
+- outcome. Use the first match for this response.
+  "asked" pending user decision
+  "partial" ongoing work or pending retry even after some success
+  "failed" unsuccessful final attempt including a mismatch
+  "stuck" missing prerequisite preventing progress
+  "done" completed action including a check the response says it ran
+  "answered" information or status without a new action
+- asks. Return [] unless outcome is "asked". Copy up to four questions or
+  implicit requests for a decision verbatim from the response. Exclude
+  quoted examples and automatic retries.
+
+Keep finalized_chapter null on the first turn and every continuation.
