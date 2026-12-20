@@ -5,8 +5,11 @@
 //! when the server answering /api/tags is on the loopback interface.
 
 use super::api;
+use hyper::{Response, StatusCode, body::Incoming};
 use serde_json::{Value, json};
-use vapor_providers::opencode::{request::Review, routing::CONTEXT};
+use std::time::Duration;
+use tokio::time::timeout;
+use vapor_providers::opencode::{request::Review, routing::CONTEXT, usage::LOCAL};
 
 const MISSING: &str =
     "No local Ollama model found. Start Ollama and install a model with tool support.";
@@ -15,6 +18,38 @@ const CHANGED: &str =
     "The selected Ollama model changed. Run vapor opencode --local to select it again.";
 const UNSUPPORTED: &str =
     "Choose installed Ollama weights with text, tools, and at least 16,384 context tokens.";
+
+// /api/show reports model capacity. The server may load a smaller window.
+// Read a short rejection only on the local error path, never on a stream.
+// Neither upstream text nor request details may reach the terminal.
+pub(super) async fn rejection(response: Response<Incoming>) -> &'static str {
+    if response.status() == StatusCode::BAD_REQUEST
+        && let Ok(Ok(data)) = timeout(
+            Duration::from_secs(1),
+            api::bounded(response.into_body(), 4096),
+        )
+        .await
+        && active_context_exceeded(&data)
+    {
+        return "This prompt exceeds Ollama's active context. Run ollama ps to check the size. Start a shorter conversation or increase the context in Ollama.";
+    }
+    LOCAL
+}
+
+fn active_context_exceeded(body: &[u8]) -> bool {
+    // Ollama 0.40.25 gives this error a null code. The type by itself
+    // also covers unsupported options and malformed requests.
+    let Ok(reply) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = &reply["error"];
+    error["type"] == "invalid_request_error"
+        && error["message"].as_str().is_some_and(|message| {
+            message.starts_with(
+                "the prompt is longer than the context length currently available to the model",
+            )
+        })
+}
 
 pub(super) fn valid(id: &str) -> bool {
     !id.is_empty()
@@ -161,6 +196,42 @@ pub(super) async fn list() -> Result<Vec<Installed>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_local_input_limit_explains_the_loaded_context() {
+        let reason =
+            "the prompt is longer than the context length currently available to the model";
+        let body = |kind, message| {
+            serde_json::to_vec(&json!({
+                "error":{"type":kind,"message":message,"code":null}
+            }))
+            .unwrap()
+        };
+        assert!(active_context_exceeded(&body(
+            "invalid_request_error",
+            format!("{reason}; extra text")
+        )));
+        assert!(!active_context_exceeded(&body("other", reason.into())));
+        for other in [
+            "output limit",
+            "model not found",
+            "context length is invalid",
+            "",
+        ] {
+            assert!(!active_context_exceeded(&body(
+                "invalid_request_error",
+                other.into()
+            )));
+        }
+        for invalid in [
+            b"{".as_slice(),
+            b"null",
+            b"[]",
+            br#"{"error":{"message":7}}"#,
+        ] {
+            assert!(!active_context_exceeded(invalid));
+        }
+    }
+
     #[test]
     fn local_selection_rejects_remote_aliases_and_constrains_unknown_sizes() {
         let mut item = json!({"name":"vendor/model:4b","digest":"a".repeat(64),"size":1024});
