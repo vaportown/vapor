@@ -183,7 +183,9 @@ async fn full_context_wins_then_one_shorter_turn_can_reach_the_same_checked_weig
         );
         assert!(sent[0].get("tools").is_none());
     };
-    timeout(Duration::from_secs(5), async {
+    // The slow metadata probe spends CHECK on the paused clock. Leave the
+    // same five seconds of real time for setup, identity checks and chat.
+    timeout(CHECK + Duration::from_secs(5), async {
         tokio::select! {
             () = exercise => {},
             result = async { axum::serve(listener, app).await } => panic!("fixture stopped: {result:?}"),
