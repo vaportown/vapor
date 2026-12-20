@@ -12,7 +12,10 @@ const HOSTED_DATA: &str = "https://vapor.town/models/terminal-bench.json";
 
 pub(super) fn summary(run: Option<&benchmarks::Run>) -> String {
     match run {
-        Some(run) => format!("Terminal-Bench {} · {}%", run.version, run.accuracy),
+        Some(run) => format!(
+            "Terminal-Bench {} · {}% · {}",
+            run.version, run.accuracy, run.agent
+        ),
         None => "No Terminal-Bench result in this snapshot".into(),
     }
 }

@@ -61,17 +61,17 @@ pub(super) fn choose_model(
     if choices.is_empty() {
         return Err("No matching Auto models. Check access on OpenRouter.".into());
     }
-    eprintln!("OpenRouter · maximum hold per request");
-    for (n, offer) in choices.iter().enumerate() {
-        eprintln!(
-            "  {}  {} · {}",
-            n + 1,
-            label(offer),
-            offer.maximum.compact()
-        );
-        describe_benchmark(offer);
-    }
     loop {
+        eprintln!("OpenRouter · maximum hold per request");
+        for (n, offer) in choices.iter().enumerate() {
+            eprintln!(
+                "  {}  {} · {}",
+                n + 1,
+                label(offer),
+                offer.maximum.compact()
+            );
+            describe_benchmark(offer);
+        }
         let answer = prompt("Choose a number · v compares benchmarks · Enter cancels")?;
         if answer == "v" {
             eprint!("{}", benchmark_view::text());

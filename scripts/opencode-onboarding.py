@@ -186,6 +186,8 @@ def replay(vapor, opencode, home, unit):
                 (b"mistral 5 flash", b""), (b"choose a number", b"v\r"),
                 (f"snapshot {benchmarks['benchmark']['snapshot_date']}".encode(), b""),
                 (b"hosted reference runs", b""),
+                (b"1  kimi k3.1 pro", b""), (b"59.7% \xc2\xb7 claude code", b""),
+                (b"2  deepseek v4.1 flash 1214", b""),
                 (b"choose a number", b"4\r"), (b"from the list", b"2\r"), (b"deepseek v4.1 flash 1214", b""),
                 (b"start in this folder", b"\r"),
                 (b"at least 57%", b""), (b"all tasks", b""),
