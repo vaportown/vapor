@@ -3338,8 +3338,7 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
             })
             .run_with_writer(SharedBuf::default(), None)
             .expect("session should run");
-        let started = started.lock().unwrap().clone();
-        started
+        started.lock().unwrap().clone()
     }
 
     fn real_pty_an_all_model_limit_still_moves_to_a_harness_with_a_full_model_meter() {
