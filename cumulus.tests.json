@@ -1847,8 +1847,27 @@
     },
     "history.fallback-quote": {
       "path": "crates/vapord/src/summary_fallback.rs",
-      "before": ".contains(&quote(smaller).await.ok_or(QUOTE_UNAVAILABLE)?)",
-      "after": ".contains(&1)",
+      "before": "Some(cost) if cost > cap => Err(automatic::QUOTE_EXCEEDED)",
+      "after": "Some(cost) if cost > cap => Ok(smaller)",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-unpriced": {
+      "path": "crates/vapord/src/summary_fallback.rs",
+      "before": "(_, QUOTE_UNAVAILABLE) => QUOTE_UNAVAILABLE",
+      "after": "(_, QUOTE_UNAVAILABLE) => QUOTE_EXCEEDED",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-next": {
+      "path": "crates/vapord/src/summary_limit.rs",
+      "before": "automatic::outcome(next).is_some()",
+      "after": "true",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-notice": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "A missing price, a busy login or a lone expensive turn stays eligible for another check.",
+      "after": "A failed quote can permanently skip the turn.",
       "expect": ["history.automatic"]
     },
     "history.fallback-local": {

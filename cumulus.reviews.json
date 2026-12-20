@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "Compared every affected production path with b94a9399 after stripping rule markers. Signed 0.7.82 checks covered consent, exclusion of earlier turns, restart, repeated settings, interruption, withdrawal, late settlement and oversized input. Rechecked all 18 provider digest cases on Linux. On the identical summary sources at c36bf5ba, the tests verified the ordered choices, local weights, tool rejection, busy leases, idle state after restart and no reservation during an incoming turn. Local Ollama requires explicit selection even when the subscription list stays the same.",
-    "fingerprint": "8e778bd6edb1ea26a7d54d1a6d2fe117c5a60ee0c9717912713ffdc3d91aa5a9"
+    "evidence": "After #761 the queue and helper code matches 071ac2af apart from rule references. An isolated daemon and Trail 0.6.17 verified consent, pre-consent exclusion, two chapters, duplicates, interruptions, oversized replies and settlement after withdrawal. Temporary limits, missing prices and a lone expensive turn stayed retryable. A confirmed high estimate with a finished successor advanced without sending skipped text or replacing the prior chapter. Stale original reads failed. The earlier synthetic run on c36bf5ba verified zero-cost local recovery, one shortened Terra call, measured failure and no call with credits or an unverified plan. On 32359a3a a separate test denied a withdrawn local grant even when the subscription list stayed the same. No real provider was used.",
+    "fingerprint": "f4d82eaeead31056298e17e501322b3dec69a942d757a5a0db6dcd427f425400"
   },
   "history.import": {
     "assessment": "supported",
