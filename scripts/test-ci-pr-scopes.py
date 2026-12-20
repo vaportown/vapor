@@ -33,7 +33,7 @@ class PreflightLedger(unittest.TestCase):
             root = Path(folder)
             for name in ("crates/vapor/src/help.rs", "crates/vapor/tests/golden/help.txt",
                          "specs/test_observe.py", "specs/observe.py", "scripts/verify-repo.sh",
-                         "scripts/check-journey-claims.py"):
+                         "scripts/check-journey-claims.py", "scripts/check-readme-claims.py"):
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.touch()
@@ -111,6 +111,66 @@ class JourneyClaims(unittest.TestCase):
             with self.subTest(name=name), patch("subprocess.run", return_value=result):
                 with self.assertRaises(ValueError):
                     runner["probe"]((name, case))
+
+
+class ReadmeClaims(unittest.TestCase):
+    root = WORKFLOW.parents[2]
+
+    def test_every_full_check_includes_the_readme_batch(self):
+        first = "python3 -IB scripts/check-journey-claims.py"
+        second = "python3 -IB scripts/check-readme-claims.py"
+        step = run_block("- name: Check which claims each source edit affects")
+        self.assertIn(first + "\n" + second, step)
+        self.assertIn(first + " && " + second, (self.root / "scripts/preflight.sh").read_text())
+        self.assertIn(first + "\n" + second, (self.root / "AGENTS.md").read_text())
+
+    def test_readme_preserves_quiet_and_multiple_claim_edits(self):
+        runner = runpy.run_path(str(self.root / "scripts/check-readme-claims.py"))
+        _, cases = runner["load_cases"](self.root)
+        self.assertGreaterEqual(sum(not c["expect"] for c in cases.values()), 8)
+        self.assertGreaterEqual(sum(len(c["expect"]) > 1 for c in cases.values()), 24)
+        with self.assertRaises(ValueError):
+            runner["decode"]('{"same": {}, "same": {}}')
+        rows = [{"id": name, "kind": "document", "path": "README.md",
+                 "passed": True, "affected": sorted(case["expect"])} for name, case in cases.items()]
+        verify = runner["verify"]
+        verify(cases, rows)
+        for bad in [rows[1:], rows[1:] + [rows[1]], [{**rows[0], "affected": ["unexpected"]}, *rows[1:]]]:
+            with self.assertRaises(ValueError):
+                verify(cases, bad)
+
+    def test_readme_fixture_rejects_missing_shadowed_or_repeated_cases(self):
+        runner = runpy.run_path(str(self.root / "scripts/check-readme-claims.py"))
+        raw, cases = runner["load_cases"](self.root)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            fixture = root / runner["SUITE"]
+            fixture.parent.mkdir(parents=True)
+            (root / "cumulus.tests.json").write_text('{"cases":{"shared":{"path":"AGENTS.md"}}}')
+            fixture.with_name("terminal-journey-mutations.json").write_text('{"map":{}}')
+            with self.assertRaises(ValueError):
+                runner["load_cases"](root)
+            key, case = next(iter(cases.items()))
+            for invalid in [{}, {**cases, "again": case},
+                            {**cases, key: {**case, "path": "AGENTS.md"}}]:
+                fixture.write_text(json.dumps({"version": 1, "cases": invalid}))
+                with self.assertRaises(ValueError):
+                    runner["load_cases"](root)
+            fixture.write_bytes(raw)
+            fixture.with_name("terminal-journey-mutations.json").write_text(json.dumps({key: {}}))
+            with self.assertRaises(ValueError):
+                runner["load_cases"](root)
+
+    def test_document_copy_reads_the_worktree_and_refuses_a_symlink(self):
+        runner = runpy.run_path(str(self.root / "scripts/check-readme-claims.py"))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            readme = root / "README.md"
+            readme.write_text("current text")
+            self.assertEqual(runner["read"](root, "README.md"), b"current text")
+            (root / "alias.md").symlink_to(readme)
+            with self.assertRaises(ValueError):
+                runner["read"](root, "alias.md")
 
 
 class MacSmokeProfile(unittest.TestCase):

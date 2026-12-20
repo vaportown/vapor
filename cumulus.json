@@ -445,6 +445,8 @@
       "sources": [
         {"path": "scripts/check-journey-claims.py"},
         {"path": "scripts/fixtures/terminal-journey-mutations.json"},
+        {"path": "scripts/check-readme-claims.py"},
+        {"path": "scripts/fixtures/readme-mutations.json"},
         {"path": ".github/workflows/ci.yml", "range": {"start": "required:", "end": "raise SystemExit(f\"Unexpected selection or result: {', '.join(failed)}\")"}},
         {"path": ".github/workflows/ci.yml", "line": "pull_request:"},
         {"path": ".github/workflows/ci.yml", "range": {"start": "pull_request:", "end": "workflow_dispatch:"}},

@@ -67,6 +67,7 @@ jobs:
         run: |
           cumulus test
           python3 -IB scripts/check-journey-claims.py
+          python3 -IB scripts/check-readme-claims.py
       - name: Check passages affected by the integration commit
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
