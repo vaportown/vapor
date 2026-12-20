@@ -52,8 +52,9 @@ USAGE:
       remains. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
   vapor opencode [--auto | --choice <tier> | --min-terminal-score <percent>
         | --model <organization/model> | --local [model]]
-      Choose local Ollama or OpenRouter. OpenRouter bills per request.
-      You review tools in OpenCode. These sessions run outside the subscription pool.
+      On macOS or Linux, choose local Ollama or OpenRouter.
+      OpenRouter bills per request. You review tools in OpenCode.
+      These sessions run outside the subscription pool.
   vapor opencode status [--json]          Check setup, pending reviews, and defaults
   vapor opencode benchmarks [--json]      Compare published benchmarks and run settings
   vapor opencode setup [login|auto|credits|local]   Request setup in a separate terminal

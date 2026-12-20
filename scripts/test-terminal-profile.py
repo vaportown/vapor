@@ -70,10 +70,25 @@ def command(cli, cwd, env, *args, body=None, reject=False):
                             input=json.dumps(body).encode() if body else b"", timeout=15)
     if reject:
         assert result.returncode != 0 and not result.stdout, args
-        return
+        return result.stderr
     assert result.returncode == 0, (args, result.returncode)
     assert len(result.stdout) <= 65536
     return json.loads(result.stdout)
+
+
+def windows_opencode(cli, home, env):
+    profile = home / ".local/share/vapor-opencode"
+    assert not profile.exists()
+    for args in ((), ("status", "--json"), ("install",), ("setup", "local"),
+                 ("--local",), ("--auto",), ("login",), ("credits",)):
+        error = command(cli, home, env, "opencode", *args, reject=True)
+        assert all(part in error for part in (b"macOS", b"Linux", b"vapor opencode")), args
+    help_text = subprocess.run([cli, "opencode", "--help"], cwd=home, env=env, input=b"",
+                               capture_output=True, timeout=15, check=True).stdout
+    assert b"macOS" in help_text and b"Linux" in help_text
+    assert command(cli, home, env, "opencode", "benchmarks", "--json")["defaults"]
+    assert not profile.exists()
+    print("Verified the Windows OpenCode host requirement and bundled benchmark access.")
 
 
 def wait_for(process, ready, deadline=30):
@@ -214,6 +229,7 @@ def exercise(cli, home, qualifier):
     else:
         env.update(PATH=str(Path(env["SystemRoot"]) / "System32"))
         assert "HOME" not in env
+        windows_opencode(cli, home, env)
     require_free_port()
     transcript = home / ".claude/projects/sample" / (NATIVE + ".jsonl")
     transcript.parent.mkdir(parents=True)

@@ -26,7 +26,7 @@ use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use vapor_os::{private_file, secrets};
+use vapor_os::{paths::Platform, private_file, secrets};
 use vapor_proto::dispatch::ModelChoice;
 use vapor_providers::opencode::{
     allowance::Usd,
@@ -618,10 +618,15 @@ pub(super) async fn finish(running: Option<Running>) -> Result<i32, String> {
 }
 
 pub(super) async fn run(action: Action) -> Result<i32, String> {
+    // Only bundled information is available without a supported host.
+    if !matches!(action, Action::Help | Action::Benchmarks { .. }) {
+        install::require_host(Platform::current())?;
+    }
     if action == Action::Help {
         println!(
             "{USAGE}
-Run vapor opencode for guided setup. OpenRouter bills per request.
+On macOS or Linux, run vapor opencode for guided setup.
+OpenRouter bills per request.
 You review tools in OpenCode. These sessions run outside the subscription pool.
   status       Check setup and pending reviews, with --json for agents
   setup        Install and offer browser sign-in in a separate terminal
