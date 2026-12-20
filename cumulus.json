@@ -3124,6 +3124,7 @@
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "let question = if let MissionWake::Question { question_id } = &m.brief.wake {", "end": "\"wake\":m.brief.wake, \"event\":m.pending_event, \"forum_answer\":question"}},
         {"path": "crates/vapor-store/src/missions.sql", "range": {"start": "CREATE TRIGGER IF NOT EXISTS mission_forum_insert AFTER INSERT ON plugin_forum__questions", "end": "CREATE TABLE IF NOT EXISTS mission_forum_wakes ("}},
         {"path": "crates/vapor-store/src/forum_answers.sql"},
+        {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "WHEN m.waiting_question IS NULL THEN 0", "end": "AND q.project=m.project AND q.answer IS NOT NULL) END,"}},
         {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "pub fn mission_question_answer(", "end": "\"SELECT answer FROM _vapor_mission_answers WHERE project=?1 AND id=?2\","}},
         {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "\"INSERT OR IGNORE INTO mission_question_receipts(mission_id,question) VALUES(?1,?2)\",", "end": "MissionWake::Question { .. } if !mission.pending_wake => {"}},
         {"path": "crates/vapord/src/missions/forum_wake.rs", "range": {"start": "pub(crate) fn forum_wakes(&self, db: &VaporStore, now_ms: u64) -> Result<usize, String> {", "end": "let pass = db.mission_forum_wakes(now_ms)?;"}},

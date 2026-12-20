@@ -662,6 +662,49 @@ fn mission_competing_connections_claim_once_reopen_and_reconcile() {
 }
 
 #[test]
+fn mission_reads_reject_a_damaged_answer_only_for_its_own_question() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let ask = |text| {
+        db.forum_ask_question("vapor", ForumQuestionAudience::Owner, "agent", text, 1)
+            .unwrap()
+            .id
+    };
+    let current = ask("Keep the labels?");
+    let other = ask("Change the colors?");
+    create(
+        &db,
+        MissionWake::Question {
+            question_id: current.clone(),
+        },
+    );
+    assert!(!read_mission(&db, 100).pending_wake);
+    for id in [&current, &other] {
+        db.forum_answer_question(id, "owner", "yes", false, 100)
+            .unwrap();
+    }
+    // Damage the stored envelope directly, without exporting a synthetic edit.
+    let damage = |id: &str| {
+        let guard = db.inner.lock().unwrap();
+        guard
+            .conn
+            .with_tx(|conn| {
+                conn.exec_batch("UPDATE _vapor_sync_suppress SET suppress=1")?;
+                conn.execute(
+                    "UPDATE plugin_forum__questions SET envelope_json='invalid' WHERE id=?1",
+                    &[id.into()],
+                )?;
+                conn.exec_batch("UPDATE _vapor_sync_suppress SET suppress=0")
+            })
+            .unwrap();
+    };
+    damage(&other);
+    assert!(read_mission(&db, 100).pending_wake);
+    damage(&current);
+    assert!(db.mission(HOST, "m", 100).is_err());
+    assert!(db.missions(HOST, None, 1, 100).is_err());
+}
+
+#[test]
 fn mission_question_wake_is_exact_and_consumed_once() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
     let q = db
@@ -755,6 +798,27 @@ fn mission_question_wake_is_exact_and_consumed_once() {
         .unwrap();
     db.mission_settle(HOST, &run.id, Some(1), 501).unwrap();
     assert!(db.mission_next_due(HOST).unwrap().is_none());
+
+    // The detail and the page should look up the question by ID even
+    // with the 102 unrelated answers above. Count SQLite's full-scan
+    // advances instead of depending on timings or the query plan's text.
+    use vapor_os::rusqlite::{StatementStatus, ToSql};
+    let inner = Arc::into_inner(db.inner).unwrap().into_inner().unwrap();
+    let conn = inner.conn.into_companion_connection();
+    let check = |suffix: &str, params: &[&dyn ToSql]| {
+        let mut statement = conn.prepare(&format!("{MISSION_READ} {suffix}")).unwrap();
+        let ready = statement
+            .query_one(params, |row| row.get::<_, bool>(1))
+            .unwrap();
+        assert!(!ready);
+        let steps = statement.get_status(StatementStatus::FullscanStep);
+        assert!(steps < 102, "{suffix} walked {steps} rows");
+    };
+    check("WHERE m.host=?1 AND m.id=?2", &[&HOST, &"z-other"]);
+    check(
+        "WHERE m.host=?1 AND m.id>?2 ORDER BY m.id LIMIT ?3",
+        &[&HOST, &"m", &1],
+    );
 }
 #[test]
 fn mission_interval_coalesces_preserves_owner_edits_and_pause() {
