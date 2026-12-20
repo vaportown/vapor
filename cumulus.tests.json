@@ -1840,7 +1840,7 @@
     },
     "history.fallback-quote": {
       "path": "crates/vapord/src/summary_fallback.rs",
-      "before": ".contains(&quote(smaller).await?)",
+      "before": ".contains(&quote(smaller).await.ok_or(QUOTE_UNAVAILABLE)?)",
       "after": ".contains(&1)",
       "expect": ["history.automatic"]
     },

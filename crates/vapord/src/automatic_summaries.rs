@@ -651,6 +651,7 @@ async fn advance(
             Ok(outcome) if n + 1 < rows.len() => (Progress::Next, outcome),
             Ok(outcome) => (Progress::CaughtUp, outcome),
             Err("budget") => (Progress::Capacity, SummaryObservation::WaitingForFuel),
+            Err(QUOTE_UNAVAILABLE) => (Progress::Capacity, SummaryObservation::Unavailable),
             Err("capacity") => (Progress::Capacity, SummaryObservation::WaitingForCapacity),
             Err("model") => (Progress::Capacity, SummaryObservation::WaitingForModel),
             Err("source" | "predecessor") => return None,
@@ -661,6 +662,10 @@ async fn advance(
         .note(w, &wrapper, &report_session, result);
     Some(progress)
 }
+
+// Missing or excessive subscription estimates leave the daily balance
+// untouched. Keep the usual capacity recheck in case another route frees up.
+pub(crate) const QUOTE_UNAVAILABLE: &str = "estimate";
 
 async fn finish(db: &VaporStore, work: Work, progress: Progress) {
     let now = DaemonState::now_secs();

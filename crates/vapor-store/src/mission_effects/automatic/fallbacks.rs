@@ -107,7 +107,7 @@ pub(super) fn write(db: &SqliteConn, host: &str, destinations: &[Fallback]) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Approval, Settings, Work, digest};
+    use super::super::{Approval, Settings, SummaryResult, Work, digest};
     use super::*;
     use crate::VaporStore;
     use serde_json::json;
@@ -272,6 +272,17 @@ mod tests {
             binding: db.task_chapter_binding(host, &task.id).unwrap().unwrap(),
             session: grant.session_id.clone(),
         };
+        // A refused estimate replaces an earlier capacity notice without
+        // spending fuel or consuming the one-call slot for this turn.
+        db.note_summary(&approval.job, SummaryResult::Capacity, 12)
+            .unwrap();
+        db.note_summary(&approval.job, SummaryResult::Unavailable, 13)
+            .unwrap();
+        let status = db.auto_summary_status(host, 14).unwrap();
+        assert_eq!(status.last_issue, "unavailable");
+        assert_eq!((status.used_microfuel, status.reserved_microfuel), (0, 0));
+        assert_eq!(status.daily_microfuel, 20_000_000);
+        assert_eq!(status.last_generated_at_secs, 0);
         let reserve = |g: &digest::Request, model: &str| {
             db.reserve_summary(
                 (&approval, g),

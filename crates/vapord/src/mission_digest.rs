@@ -1515,6 +1515,15 @@ pub(super) async fn run(
     .map_err(|e| e.to_string())?
 }
 
+fn summary_failure(reason: &str) -> Option<SummaryResult> {
+    match reason {
+        "model" => Some(SummaryResult::Model),
+        "capacity" => Some(SummaryResult::Capacity),
+        "usage" | "unqualified" | automatic::QUOTE_UNAVAILABLE => Some(SummaryResult::Unavailable),
+        _ => None,
+    }
+}
+
 pub(crate) async fn generate(
     state: &DaemonState,
     db: &VaporStore,
@@ -1541,10 +1550,8 @@ pub(crate) async fn generate(
     let result = job.produce().await;
     let observation = match result {
         Ok(Publication::Turn | Publication::Chapter(_)) => Some(SummaryResult::Published),
-        Err("model") => Some(SummaryResult::Model),
-        Err("capacity") => Some(SummaryResult::Capacity),
-        Err("usage" | "unqualified") => Some(SummaryResult::Unavailable),
-        _ => None,
+        Ok(Publication::Cached) => None,
+        Err(reason) => summary_failure(reason),
     };
     if let Some(report) = observation
         && let Authority::Automatic(current) = &job.authority

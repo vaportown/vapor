@@ -90,7 +90,9 @@ impl Job<'_> {
             .await
             {
                 Ok(seat) => seat,
-                Err("capacity") => {
+                // A later missing subscription cannot make an earlier
+                // rejected price look like a wait for a free login.
+                Err("capacity") if blocked != automatic::QUOTE_UNAVAILABLE => {
                     blocked = "capacity";
                     continue;
                 }
@@ -100,14 +102,16 @@ impl Job<'_> {
                 estimate(&self.path, &seat.0, part)
             })
             .await;
-            if let Some(input) = quoted {
-                return Ok(Selection {
-                    helper: Helper::Subscription(Box::new(seat)),
-                    input,
-                });
+            match quoted {
+                Ok(input) => {
+                    return Ok(Selection {
+                        helper: Helper::Subscription(Box::new(seat)),
+                        input,
+                    });
+                }
+                Err(reason) => blocked = reason,
             }
             let _ = self.state.release_lease(seat.2.token).await;
-            blocked = "budget";
         }
         Err(blocked)
     }
@@ -242,15 +246,17 @@ async fn affordable<'i, F: std::future::Future<Output = Option<u64>>>(
     abbreviated: Option<&'i Input<'i>>,
     cap: u64,
     mut quote: impl FnMut(&'i Input<'i>) -> F,
-) -> Option<&'i Input<'i>> {
-    let full = quote(input).await?;
+) -> Result<&'i Input<'i>, &'static str> {
+    use automatic::QUOTE_UNAVAILABLE;
+    let full = quote(input).await.ok_or(QUOTE_UNAVAILABLE)?;
     if full <= cap {
-        return (full > 0).then_some(input);
+        return (full > 0).then_some(input).ok_or(QUOTE_UNAVAILABLE);
     }
-    let smaller = abbreviated?;
+    let smaller = abbreviated.ok_or(QUOTE_UNAVAILABLE)?;
     (1..=cap)
-        .contains(&quote(smaller).await?)
+        .contains(&quote(smaller).await.ok_or(QUOTE_UNAVAILABLE)?)
         .then_some(smaller)
+        .ok_or(QUOTE_UNAVAILABLE)
 }
 
 async fn estimate(path: &Path, route: &ModelRoute, input: &Input<'_>) -> Option<u64> {
@@ -630,18 +636,30 @@ mod tests {
                 std::future::ready(if quotes.len() == 1 { first } else { second })
             })
             .await;
-            assert_eq!(selected.map(|p| p.request), expected.map(|p| p.request));
+            if let Err(reason) = selected {
+                assert!(matches!(
+                    summary_failure(reason),
+                    Some(SummaryResult::Unavailable)
+                ));
+                assert_eq!(reason, automatic::QUOTE_UNAVAILABLE);
+            }
+            assert_eq!(
+                selected.ok().map(|p| p.request),
+                expected.map(|p| p.request)
+            );
             if first == Some(3) {
                 assert_eq!(quotes, [original.request, compact.request]);
             } else {
                 assert_eq!(quotes, [original.request]);
             }
         }
-        assert!(
+        assert_eq!(
             affordable(&original, None, 2, |_| std::future::ready(Some(3)))
                 .await
-                .is_none()
+                .err(),
+            Some(automatic::QUOTE_UNAVAILABLE)
         );
+        assert!(summary_failure("budget").is_none());
     }
 
     const NOW: u64 = 1_800_000_000;
