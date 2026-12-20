@@ -3990,30 +3990,42 @@ perl -e '
         let dir = unique_temp_dir("agy-banner");
         let idle = frame_file(&dir, "idle", samples::ANTIGRAVITY_IDLE);
         let working = frame_file(&dir, "working", samples::ANTIGRAVITY_WORKING);
-        // Each frame goes out in one write, as the client draws it: the banner above an
-        // editor that shows the first words of the paste, then the whole paste.
-        let draw = frame_file(
+        // Launching a process for each read and redraw can use up the
+        // handoff deadline. Preload both screens before showing the editor.
+        // The same client checks for early input and draws both echoes.
+        let client = frame_file(
             &dir,
-            "draw.pl",
+            "client.pl",
             r#"
+  use strict;
+  use IO::Select;
   binmode STDOUT, ":utf8"; $| = 1;
-  my ($part, $h) = @ARGV;
-  if ($part eq "partial") { $h = substr($h, 0, 30) } else { $h =~ s/(.{56})/$1\r\n  /g }
+  sub frame { open my $f, "<:utf8", shift or die; local $/; return scalar <$f> }
+  my ($idle, $working) = map { frame($_) } @ARGV;
+  my $input = IO::Select->new(\*STDIN);
   my $rule = "\x{2500}" x 60;
-  print "\e[2J\e[H \x{2503} Introducing Gemini Helium\r\n \x{2503} esc to dismiss\r\n"
-    . "$rule\r\n> $h\r\n$rule\r\n? for shortcuts       auto \x{b7} Gemini Neon \x{b7} high";"#,
+  sub draw {
+    my ($text) = @_;
+    print "\e[2J\e[H \x{2503} Introducing Gemini Helium\r\n \x{2503} esc to dismiss\r\n"
+      . "$rule\r\n> $text\r\n$rule\r\n? for shortcuts       auto \x{b7} Gemini Neon \x{b7} high";
+  }
+  print $idle;
+  sysread(STDIN, my $handoff, 65536) or exit 4;
+  exit 3 if $handoff =~ /\r/;
+  exit 4 unless $handoff =~ /\AYou are continuing /;
+  draw(substr($handoff, 0, 30));
+  exit 9 if $input->can_read(0.3);
+  $handoff =~ s/(.{56})/$1\r\n  /g;
+  draw($handoff);
+  sysread(STDIN, my $key, 1) == 1 or exit 4;
+  exit 4 unless $key eq "\r";
+  print $working, "\r\nHANDOFF_ACCEPTED";"#,
         );
         let script = dir.join("mock_claude_b.sh");
         write_executable_script(
             &script,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 20\ncat '{idle}'\n\
-                 {READ_HANDOFF}\nperl '{draw}' partial \"$handoff\"\n\
-                 stty raw -echo min 0 time 3\n\
-                 dd bs=1 count=1 of=early 2>/dev/null\n\
-                 test ! -s early || exit 9\n\
-                 stty raw -echo min 0 time 20\nperl '{draw}' full \"$handoff\"\n\
-                 {READ_ENTER}\ncat '{working}'\nprintf '\\r\\nHANDOFF_ACCEPTED'\n"
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 20\nperl '{client}' '{idle}' '{working}'\n"
             ),
         );
         let (_, sink) = event_log();
