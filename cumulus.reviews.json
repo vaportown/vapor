@@ -643,9 +643,9 @@
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "uploads.rs 3dc4795e takes the queue, answers, and review SQL from the packed schema in the same digest order. The ready trigger requires a choice for future edits. The store checks the preview limit, file binding, and permission stamp. Each send rechecks its rows. All 48 upload recovery tests passed, including the independent model, earlier schema, file replacement, pause, and restore. The sync CLI tests passed.",
-    "fingerprint": "2c2f3a6e88ef428d437cc392c31e5f64178a535927577f9a633e547661545bfd"
+    "date": "2026-12-20",
+    "evidence": "Checked uploads.sql cfbffad4 on ba996b94. Resolving a source uses the same category, parent and skip rules. The preview high-water, file identity, permission generation and final row checks remain in place. All 49 upload cases passed, including malformed links, stale SQL, pause and restore, plus 256 model histories, 12 sync CLI tests and 11 daemon management tests. A file replay in both upgrade directions preserved seven permission states and sent only authorized questions to a mock transport.",
+    "fingerprint": "3cd987928f51f1cd99f1357fcd68d9b9c74cd977ca894529cfac53291733f324"
   },
   "sync.session-row": {
     "assessment": "supported",

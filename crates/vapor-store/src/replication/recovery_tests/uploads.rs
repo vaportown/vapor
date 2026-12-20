@@ -444,7 +444,12 @@ fn changed_repaired_or_unrecognized_rows_stay_here() {
                ('core','core_record_facets','[\"session\",{},true]','upsert','3'),
                ('core','core_record_facets','[\"forum_post\",\"orphan\",\"n\"]','upsert','4'),
                ('core','core_record_facets',x'00ffee','upsert','5'),
-               ('core','core_record_facets',json_array('session',hex(zeroblob(1024)),'example'),'upsert','6')",
+               ('core','core_record_facets',json_array('session',hex(zeroblob(1024)),'example'),'upsert','6'),
+               ('plugin:forum','posts','no-post','upsert','7'),
+               ('plugin:forum','answer_revisions','no-answer','upsert','8');
+         INSERT INTO _vapor_outbox(namespace,table_name,pk,op,hlc,envelope_json)
+         VALUES('plugin:forum','decisions','missing','upsert','9',json_object('answer_revision_id','absent')),
+               ('plugin:forum','decisions','invalid','upsert','10',json_object('answer_revision_id',json_array()))",
         )
         .unwrap();
     // The repaired edit left the scheduling index with its approval.
@@ -458,7 +463,7 @@ fn changed_repaired_or_unrecognized_rows_stay_here() {
         .get_i64(0);
     assert_eq!(indexed, 0);
     let shown = db.sync_upload_preview().unwrap();
-    assert_eq!(shown.unclassified, 6);
+    assert_eq!(shown.unclassified, 10);
     assert!(!serde_json::to_string(&shown).unwrap().contains("private"));
     assert_eq!(category(&shown, Forum).approved, 0);
     reviewed(&db, denied);
@@ -469,7 +474,7 @@ fn changed_repaired_or_unrecognized_rows_stay_here() {
         assert_eq!(req.ops[0].envelope["question"], "changed");
         receipt(&bytes)
     });
-    assert_eq!(db.outbox_len().unwrap(), 6);
+    assert_eq!(db.outbox_len().unwrap(), 10);
 }
 
 #[test]
@@ -709,6 +714,39 @@ fn a_preview_id_cannot_claim_edits_it_never_counted() {
 }
 
 #[test]
+fn a_facet_source_uses_one_key_classification() {
+    use vapor_os::rusqlite::StatementStatus;
+
+    let db = linked();
+    db.patch_record_facet("account", "a", "sample", &json!({"v": 1}), 10)
+        .unwrap();
+    let preview = db.sync_upload_preview().unwrap();
+    assert_eq!(category(&preview, Plugins).queued, 1);
+
+    // An account facet is its own source. Both lookups check the same key.
+    // Compare work in this SQLite build, independent of machine speed.
+    let inner = std::sync::Arc::into_inner(db.inner)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    let conn = inner.conn.into_companion_connection();
+    let read = |sql| {
+        let mut statement = conn.prepare(sql).unwrap();
+        let key = statement
+            .query_one([], |row| row.get::<_, String>(0))
+            .unwrap();
+        (key, statement.get_status(StatementStatus::VmStep))
+    };
+    let (record, once) = read("SELECT record FROM _vapor_upload_sources");
+    let (source, steps) = read("SELECT source FROM _vapor_upload_sources");
+    assert_eq!(record, source);
+    assert!(
+        steps < 2 * once,
+        "{steps} steps for the source, {once} for the record"
+    );
+}
+
+#[test]
 fn writers_only_compile_upload_rules_when_review_needs_them() {
     let db = linked();
     let triggers = || {
@@ -755,6 +793,7 @@ fn an_earlier_upload_schema_is_replaced_at_open() {
          CREATE TRIGGER trg_upload_reuse AFTER INSERT ON _vapor_outbox
          BEGIN UPDATE _vapor_upload_grant SET changes=changes+1; END;
          CREATE TRIGGER trg_upload_ready AFTER INSERT ON _vapor_outbox BEGIN SELECT 1; END;
+         CREATE VIEW _vapor_upload_sources AS SELECT 1 AS stale;
          CREATE VIEW _vapor_upload_selection AS SELECT 1 AS stale;
          CREATE VIEW _vapor_mission_answers AS SELECT 1 AS stale;
          DELETE FROM _vapor_meta WHERE key='upload_schema';",
