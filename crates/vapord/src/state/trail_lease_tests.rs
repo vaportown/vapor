@@ -148,7 +148,7 @@ async fn a_restored_lease_waits_for_its_original_payer_rather_than_anchoring_ano
     );
 }
 
-/// Released and expired leases never gain an anchor, whatever the meter says later.
+/// A released lease never gains an anchor, whatever the meter says later.
 #[tokio::test]
 async fn a_released_lease_is_never_anchored() {
     let dir = tempfile::tempdir().unwrap();
