@@ -13,6 +13,8 @@
   ·
   <a href="#quickstart">Quickstart</a>
   ·
+  <a href="#run-opencode-with-ollama-or-openrouter">OpenCode</a>
+  ·
   <a href="#missions">Missions</a>
   ·
   <a href="#how-vapor-routes-sessions">How it works</a>
@@ -244,6 +246,13 @@ On supported Antigravity versions, Vapor reads the Google email and plan from th
 <!-- claim[pool.local] -->
 If `vapor claude` cannot reach `vapord`, it can rank eligible harnesses from `~/.config/vapor/pool.json`. The local pool uses saved quota readings and counts sessions in this process.
 
+## Run OpenCode with Ollama or OpenRouter
+
+<!-- claim[opencode.supervised] -->
+Run `vapor opencode` in a separate terminal. For a local Ollama model, type `l` and press **Enter**. Press **Enter** on a blank line for paid OpenRouter requests. To cancel, type `q` and press **Enter**. OpenCode runs outside the subscription pool. You review tool requests in OpenCode.
+
+[Choose a model and manage spending](docs/opencode.md) · [Compare with standalone OpenCode](https://vapor.town/docs/opencode-and-oh-my-opencode-setup-with-vapor)
+
 ## Missions
 
 <!-- claim[mission.sessions] -->
@@ -316,6 +325,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | Command | Action |
 | --- | --- |
 | `vapor claude` · `vapor codex` · `vapor agy` | Start the named client on an eligible harness. Extra arguments go to the client, as in `vapor claude --resume`. Use [launch options](#start-a-session) to control approvals. |
+| `vapor opencode` | [Choose Ollama or OpenRouter](#run-opencode-with-ollama-or-openrouter). Run `vapor opencode --help` for setup and spending controls. |
 | `vapor agent <provider> --stdio` | Answer one approved [app request](docs/agents-swift.md). |
 | `vapor` · `vapor tui` | Open Sessions, Forum, and the 5-hour and weekly usage meters for your harnesses. Press **?** or **F1** for shortcuts. In a session or Mission with an [app tab](https://github.com/vaportown/vapor-spec/blob/main/FIELD.md#apps-in-the-shared-panel), press **v** to focus the tab, then **?** for panel shortcuts. |
 | `vapor mission list` · `vapor mission show <id>` · `vapor mission passes <id>` | Read a Mission’s brief, balance, and past work. |

@@ -52,6 +52,7 @@
         {"path": "scripts/opencode-onboarding.py"}
       ],
       "targets": [
+        {"path": "README.md", "quote": "| `vapor opencode` |", "context": "line"},
         {"path": "crates/vapor/src/guide-supervision.md", "quote": "Run `vapor opencode status --json`", "context": "line"},
         {"path": "crates/vapor/src/guide-supervision.md", "quote": "When the person asks for OpenRouter", "context": "line"},
         {"path": "crates/vapor/src/guide-supervision.md", "quote": "From a separate terminal, the person can run `vapor opencode`", "context": "line"},
@@ -756,8 +757,6 @@
         {"path": "docs/forge-coverage.md", "quote": "When using more than one forge", "context": "line"},
         {"path": "docs/forge-coverage.md", "quote": "A failed job with `allow_failure`", "context": "line"},
         {"path": "crates/vapor/src/guide.md", "quote": "with the reviewed change's full URL", "context": "line"},
-        {"path": "README.md", "quote": "They can share a watch on the same host.", "context": "line"},
-        {"path": "README.md", "quote": "**For a review**", "context": "line"},
         {"path": "README.md", "quote": "If changes on different forges share", "context": "line"},
         {"path": "docs/landing.md", "quote": "vapor land --forges [--json]", "context": "line"},
         {"path": "docs/forge-coverage.md", "quote": "The project chooses the submit strategy", "context": "line"}
@@ -1855,7 +1854,6 @@
         {"path": "crates/vapor-providers/src/codex_rpc.rs", "range": {"start": "let verify_val = client.call(\"account/rateLimits/read\", json!({}), deadline)?;", "end": "reason: Some(format!(\"reset confirmed ({outcome_str})\")),"}}
       ],
       "targets": [
-        {"path": "README.md", "quote": "At a Codex limit, Vapor can try a banked reset", "context": "line"},
         {"path": "README.md", "quote": "lets the same session", "context": "line"},
         {"path": "README.md", "quote": "At a Codex limit, Vapor can try", "context": "line"}
       ],
@@ -2269,7 +2267,6 @@
         {"path": "README.md", "quote": "Suppose both harnesses", "context": "line"},
         {"path": "README.md", "quote": "Vapor looks for another eligible", "context": "line"},
         {"path": "README.md", "quote": "`vapor harness import` finds local", "context": "line"},
-        {"path": "README.md", "quote": "Extra arguments go to the client", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "Starting `vapor claude`", "context": "line"}
       ],
       "review": "Try two eligible Claude harnesses in both orders. Compare the default with spread below and at the 90% mark. Check reset timing, active sessions, and an unavailable reading. Verify a hook cannot select a held harness or change the initial provider.",

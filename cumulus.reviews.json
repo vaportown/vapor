@@ -289,9 +289,9 @@
   },
   "land.forges": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "I compared both CLI tables and their JSON with the guide on 939f1443. The adapters and command output match the crates tree 80032ad6c0ea. The offline tests covered ten forges, seven merge targets, and three recall targets. I traced credential selection, discovery, CI results, log access, merge methods, and branch deletion. The registration, approval, and cancellation checks preserved the host, repository, and number as the watch key. Recovery kept the same watch and sent a new failure to the reattached wrapper.",
-    "fingerprint": "ba85375b8146b8cf45ab699a52f79bf19444d951520417aa8bb921cedcccd8d0"
+    "date": "2026-12-20",
+    "evidence": "Rechecked the two README lines on 5976cce4 against vapor land --forges and its JSON for ten adapters. The forge parser, three method mappings, cancellation, recall and landing tests passed. Removed two redundant quote lookups. Probes on the watch wording and shared-path warning both reopened this claim. No adapter or CLI change.",
+    "fingerprint": "f4a1b8206ea8797f20a4137379ebb1101d73364ff21e3bc26e29161d28ea685c"
   },
   "land.head": {
     "assessment": "supported",
@@ -488,8 +488,8 @@
   "opencode.supervised": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "Vapor OpenCode benchmark view and score filter in the topic for 0.7.79. Compared the bundled Terminal-Bench 4.1 measurements with Harbor submissions at bcbb24f5, checked model revisions against the public OpenRouter catalog, and compared Sol and Neon with the Vapor and AI Charts exports. Opus has a separate 4.1 leaderboard reference. The isolated CLI returned identical JSON under person, session, and OpenCode access, including with file writes, network, and Keychain service access blocked. The loopback broker retained the confirmed 57 percent selection across refresh and stopped at the remaining allowance. The handoff test passed for a folder with shell characters. OpenCode 2.6.4 protocol replays passed with both simulated providers. The onboarding replay opened benchmark details, declined a benchmark-filtered preview, and verified unfiltered routing and the allowance stop at 60 and 120 columns. The picker shows the benchmark client and redraws the numbered choices after comparison. Checkout cancel and refresh also passed. No personal connection or inference was used.",
-    "fingerprint": "ed8a2932d73ef0897520a053220677ea17557e2ceaa48e683c111c61c9980bd3"
+    "evidence": "Compared the chooser, status, setup and cost controls against release 0.7.79 and 5976cce4. The verified OpenCode 2.6.4 binary passed the loopback onboarding replay at 60 and 120 columns for cancellation, local model pinning, tool review, the model picker, three Auto routes, four receipts and an allowance stop. Reviewed pending and over-estimate decisions, linked provider billing, sign-out and the separate checkout. The workspace and documentation mutations passed. Probes reopened this claim for the README paragraph and command row. The score filter is separate from the released setup guide. The benchmark, source and protocol evidence from 5976cce4 applies unchanged.",
+    "fingerprint": "e60dda679c4b0ae4f3668c67ab92b9005df3b0c7d18d6a8822ae81964f1d4a90"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -511,9 +511,9 @@
   },
   "pool.ranking": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "At 79f90110 with lease source ad576649, eligible_leases_follow_the_pool_order_with_and_without_health matched spread, health, and sequential drain with a held preference. The hook and named provider tests passed. The selector matched 16,384 generated decisions and 36,864 more for spread with health. With both Claude logins capped, Standard on Claude beat a preferred Codex login. Disabling model fallback selected Codex at Frontier.",
-    "fingerprint": "aaff511a04e0b989e51212cdc120235d14d606c137807ea38d331584bbbbe18d"
+    "date": "2026-12-20",
+    "evidence": "On 5976cce4 the workspace tests passed for eligible lease order with and without health, spread, full windows, active leases, reset timing and frontier eligibility. The README command row retains its line selector. The extra arguments probe reopened pool.ranking. No ranking or command change.",
+    "fingerprint": "360e4fe18191f5773fbb55f1b71c64215cf61fdaf2a56edc5fbe3cb86e6f1b46"
   },
   "pro.monthly": {
     "assessment": "supported",
@@ -607,9 +607,9 @@
   },
   "rotation.reset": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "I traced the claim callback and the second account/rateLimits/read in codex_rpc.rs. A restored reset kept the original client. The PTY tests confirmed one claim per refused turn across split redraws, no second claim when the original log reopened, and no claim from another session or profile.",
-    "fingerprint": "6d141dee982ee0f74656a00a95f33f6e0bacf6dde958e2d48c907017b8bc534a"
+    "date": "2026-12-20",
+    "evidence": "On 5976cce4 the three inline earned reset cases in swap.rs kept a confirmed reset in place and rejected a foreign rollout or writer. The shorter matching prefix selects the same line as the removed duplicate. A banked reset wording probe reopened this claim. The callback and second usage read are unchanged.",
+    "fingerprint": "079b6d3d21d153c3c008a88690d6265e77dd840df9a6abab95f533dc929ba37d"
   },
   "rotation.signals": {
     "assessment": "supported",
