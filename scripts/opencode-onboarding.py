@@ -41,14 +41,19 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
-def interact(command, env, home, width, steps, status):
+def interact(command, env, home, width, steps, status, *, restore=False):
     """Drive the visible prompts only. Never copy terminal output into a log."""
     main, slave = pty.openpty()
     try:
+        original = termios.tcgetattr(slave) if restore else None
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, width, 0, 0))
         child = subprocess.Popen(command, cwd=home, env=env, start_new_session=True,
                                  stdin=slave, stdout=slave, stderr=slave)
-    finally:
+    except BaseException:
+        os.close(slave)
+        os.close(main)
+        raise
+    if not restore:
         os.close(slave)
     try:
         deadline = time.monotonic() + 120
@@ -78,7 +83,15 @@ def interact(command, env, home, width, steps, status):
                     require(not steps, "Stopped before the last expected prompt")
                     return
                 if answer:
-                    os.write(main, answer)
+                    if isinstance(answer, tuple):
+                        # Model separate terminal writes during a slow paste.
+                        delay, first, *rest = answer
+                        os.write(main, first)
+                        for piece in rest:
+                            time.sleep(delay)
+                            os.write(main, piece)
+                    else:
+                        os.write(main, answer)
                     frame = b""
                     break
                 # Status and the next control can be painted in one read.
@@ -87,7 +100,21 @@ def interact(command, env, home, width, steps, status):
         if steps:
             raise RuntimeError(f"Missing prompt {steps[0][0]!r} at width {width}")
         require(child.wait(timeout=5) == status, "Unexpected setup exit")
+        if restore:
+            require(b"weekly usd" not in frame.lower() and b"in your browser" not in frame.lower(),
+                    "Trailing input opened a second prompt")
+            require(frame.rfind(b"\x1b[?2004l") > frame.rfind(b"\x1b[?2004h"),
+                    "Setup left bracketed paste active")
+            # Read an independent line before comparing modes. Darwin
+            # clears PENDIN on this first read after restoring ICANON.
+            os.write(main, b"next prompt\n")
+            require(select.select([slave], [], [], 2)[0]
+                    and os.read(slave, 256) == b"next prompt\n",
+                    "Setup left input for the next prompt")
+            require(termios.tcgetattr(slave) == original, "Setup left raw mode active")
     finally:
+        if restore:
+            os.close(slave)
         os.close(main)
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGTERM)
@@ -95,7 +122,7 @@ def interact(command, env, home, width, steps, status):
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
+                child.wait(timeout=5)
 
 
 def replay(vapor, opencode, home, unit):
@@ -113,8 +140,8 @@ def replay(vapor, opencode, home, unit):
         require(result.returncode == status, f"Unexpected exit for {args}")
         return result
 
-    def play(steps, *args, width=60, status=0):
-        interact(command + list(args), env, home, width, steps, status)
+    def play(steps, *args, width=60, status=0, restore=False):
+        interact(command + list(args), env, home, width, steps, status, restore=restore)
 
     def agent(*args, status=0):
         child_env = dict(env, VAPOR_SESSION_ID="session-fixture", VAPOR_ACCOUNT_ID="fixture")
@@ -137,6 +164,9 @@ def replay(vapor, opencode, home, unit):
             "Unexpected state in a fresh profile")
     require(not Path(home, ".local/share/vapor-opencode").exists(),
             "Status created a profile")
+    path = Path(home, ".local/share/vapor-opencode/allowance.json")
+    play([(b"choose a source", b"\r"), (b"weekly usd", b"q\r")])
+    require(not path.exists(), "Cancelling first setup wrote an allowance")
     require(b"disconnected" in check("models", status=1).stderr,
             "Fresh setup used an ambient credential")
     agent("install")
@@ -170,8 +200,13 @@ def replay(vapor, opencode, home, unit):
     require(b"weekly limit $8.50" in check("usage", status=1).stderr, "Missing stored allowance")
     # A saved profile is enough for an idempotent setup. There is no
     # password-store entry or desktop in this test.
-    path = Path(home, ".local/share/vapor-opencode/allowance.json")
     original = path.read_bytes()
+    for key in (b"q\r", b"\x1b", b"\x04", b"\x03"):
+        play([(b"press enter to keep $8.50", b""), (b"weekly usd", key)], "--auto")
+        play([(b"weekly usd", b"off\r"), (b"allow spending", key)], "login")
+        require(path.read_bytes() == original, "Cancelled setup changed the saved allowance")
+    play([(b"weekly usd", b"\r"), (b"in your browser?", b"n\r")], "login")
+    require(path.read_bytes() == original, "Declining sign-in changed the saved allowance")
     saved = dict(json.loads(original), connection="24" * 16)
     path.write_text(json.dumps(saved))
     snapshot = path.read_bytes()
@@ -217,8 +252,15 @@ def replay(vapor, opencode, home, unit):
     Path(home, "opencode.json").write_text("invalid")
 
     for width in (60, 120):
-        play([(b"choose a source", b"q\r")], width=width)
+        for keys in (b"q\r", b"\x1b[A", b"\x1b[200~7\r", (0.015, b"\r", b"\n7\r"),
+                     (0.045, b"\x1b", b"[200~", b"\r7\r\nq", b"\r\x1b[201~")):
+            play([(b"choose a source", keys)], width=width, restore=True)
+        play([(b"choose a source", b"\r"), (b"weekly usd", (0.015, b"5\r", b"\nq\r"))],
+             width=width, restore=True)
     if unit:
+        for width in (60, 120):
+            cancel_setup(unit, env, home, width)
+            require(path.read_bytes() == original, "The workspace changed the allowance")
         # The fixture checks each selected model, rate, and reservation.
         # The fifth prompt has $0.015 left. Even the cheapest model
         # needs $0.0151552, so the provider must see only four calls.
@@ -279,6 +321,18 @@ def replay(vapor, opencode, home, unit):
             require(not local.models, "Incomplete metadata led to inference")
             local.incomplete = None
             local.paths.clear()
+            if unit:
+                path.write_text(json.dumps(dict(pending, connection=None)))
+                for width in (60, 120):
+                    workspace(unit, env, home, width)
+                    require(json.loads(path.read_bytes()) == dict(pending, connection=None),
+                            "Workspace handoff changed a signed-out OpenRouter hold")
+                require(local.models == ["fixture/one", "fixture/one"],
+                        "Workspace launch sent an unexpected request")
+                print("Cancellation, draft recovery, and local handoff passed at 60 and 120 columns.",
+                      flush=True)
+                local.models.clear()
+                path.write_bytes(snapshot)
             for width in (60, 120):
                 play([(b"choose a source", b"l\r"), (b"number or filter", b"1\r"),
                       (b"start in this folder", b"y\r"), (b"ollama", b"show folder"),
@@ -300,6 +354,58 @@ def replay(vapor, opencode, home, unit):
             require(path.read_bytes() == snapshot, "Local sessions changed an OpenRouter hold")
         finally:
             local.shutdown()
+
+
+def cancel_setup(unit, env, home, width):
+    command = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
+               "command::opencode::broker::tests::standalone_workspace"]
+    steps = [(b"o opencode", b"\x1b"), (b"new prompt", b"ndraft-fixture"),
+             (b"draft-fixture", b"\x1b"), (b"open draft", b"2")]
+    for key in (b"q\r", b"\x1b", b"\x04", b"\x03"):
+        steps.extend([(b"o opencode", b"o"), (b"choose a source", key),
+                      (b"o opencode", b"o"), (b"choose a source", b"\r"),
+                      (b"weekly usd", key), (b"o opencode", b"o"),
+                      (b"choose a source", b"\r"), (b"weekly usd", b"7\r"),
+                      (b"in your browser?", key)])
+    for keys in (b"\x1b[A", b"\x03\r\n", b"5\r\nq\r", b"\x1b[200~8\r",
+                 (0.015, b"\r", b"\n7\r"), (0.015, b"5\r", b"\nq\r"),
+                 (0.045, b"\x1b", b"[200~", b"\r7\r\nq", b"\r\x1b[201~")):
+        steps.extend([(b"o opencode", b"o"), (b"choose a source", keys),
+                      (b"o opencode", b"o"), (b"choose a source", b"\r"),
+                      (b"weekly usd", keys)])
+    # Pasting a single-line amount fills the field for review. Only a
+    # separate Enter can submit it. Backspace and cancel without saving.
+    steps.extend([(b"o opencode", b"o"), (b"choose a source", b"\r"),
+                  (b"weekly usd", b"\x1b[200~7.12\x1b[201~"),
+                  (b"7.12", b"\x7f\x03")])
+    steps.extend([(b"o opencode", b"n"), (b"draft-fixture", None)])
+    interact(command, env, home, width, steps, 0)
+
+
+def workspace(unit, env, home, width):
+    command = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
+               "command::opencode::broker::tests::standalone_workspace"]
+    interact(command, env, home, width, [
+        (b"o opencode", b"o"), (b"cancel to keep your draft", b""),
+        (b"you review tool requests", b""),
+        (b"paid per request", b""), (b"local models on this computer", b""),
+        (b"choose a source", b"q\r"),
+        (b"o opencode", b"\x1b"), (b"new prompt", b"ndraft-fixture"),
+        (b"draft-fixture", b"\x1b"), (b"open draft", b"2"),
+        (b"o opencode", b"o"), (b"choose a source", b"\r"),
+        (b"vapor opencode resolve", b""), (b"return to vapor", b"\r"),
+        (b"o opencode", b"o"), (b"choose a source", b"l\r"),
+        (b"number or filter", b"\x1b"),
+        (b"o opencode", b"o"), (b"choose a source", b"l\r"),
+        (b"number or filter", b"1\r"), (b"start in this folder", b"y\x03"),
+        (b"o opencode", b"n"), (b"draft-fixture", b"\x1b"),
+        (b"open draft", b"2"), (b"o opencode", b"o"),
+        (b"choose a source", b"l\r"), (b"number or filter", b"1\r"),
+        (b"start in this folder", b"n\r"), (b"o opencode", b"o"),
+        (b"choose a source", b"l\r"), (b"number or filter", b"1\r"),
+        (b"start in this folder", b"y\r"), (b"ollama", b"show folder"),
+        (b"folder", b"\r"), (b"pwd", None),
+    ], 0)
 
 
 class Local(runpy.run_path(str(Path(__file__).with_name("opencode-protocol.py")))["Router"]):

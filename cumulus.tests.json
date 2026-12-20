@@ -9,6 +9,12 @@
         "opencode.supervised"
       ]
     },
+    "opencode.draft": {
+      "path": "crates/vapor-tui/src/lib.rs",
+      "before": "state.should_quit = false;",
+      "after": "state.should_quit = true;",
+      "expect": ["opencode.supervised"]
+    },
     "opencode.checkout": {
       "kind": "document",
       "path": "crates/vapor/src/guide-supervision.md",

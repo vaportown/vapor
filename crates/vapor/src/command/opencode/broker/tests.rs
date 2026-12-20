@@ -759,6 +759,36 @@ async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
 }
 
+// Use the real workspace and a private terminal without connecting to the
+// person's service. The driver supplies an unresolved, signed-out hold.
+#[test]
+#[ignore = "Needs the pinned OpenCode executable and the onboarding PTY driver"]
+fn standalone_workspace() {
+    use vapor_tui::{TuiConfig, TuiExit, onboarding::Step};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let config = TuiConfig {
+        first_run: Some(|_| Ok(std::thread::spawn(|| Step::Install))),
+        ..Default::default()
+    };
+    let mut child = None;
+    let exit = vapor_tui::run_tui_with_chooser(
+        config,
+        Some(|| {
+            child = runtime.block_on(super::super::prepare_tui());
+            child.is_some()
+        }),
+        |_, _| {},
+        |_| {},
+        || None,
+    )
+    .unwrap();
+    assert_eq!(exit, TuiExit::OpenCode);
+    runtime.block_on(super::super::finish(child)).unwrap();
+}
+
 // scripts/opencode-onboarding.py supplies a private home, PATH with the
 // pinned executable, terminal input, and assertions on the synthetic receipt.
 // The production executable has no fixture mode or override for OpenRouter.
@@ -785,23 +815,29 @@ async fn standalone_openrouter() {
     // First inspect the manual picker and decline the pin. There is no
     // extra charge and no session before the person accepts Auto.
     fixture.credits.store(10, Ordering::SeqCst);
-    super::super::start_cloud(
-        &root,
-        &account,
-        Login::new(ID, GRANT.as_bytes()).unwrap(),
-        super::super::Selection::Choose,
-    )
-    .await
-    .unwrap();
+    assert!(
+        super::super::start_cloud(
+            &root,
+            &account,
+            Login::new(ID, GRANT.as_bytes()).unwrap(),
+            super::super::Selection::Choose,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
-    super::super::start_cloud(
-        &root,
-        &account,
-        Login::new(ID, GRANT.as_bytes()).unwrap(),
-        super::super::Selection::Auto(super::super::AutoSelection::TerminalScore(57)),
-    )
-    .await
-    .unwrap();
+    assert!(
+        super::super::start_cloud(
+            &root,
+            &account,
+            Login::new(ID, GRANT.as_bytes()).unwrap(),
+            super::super::Selection::Auto(super::super::AutoSelection::TerminalScore(57)),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     fixture.credits.store(1, Ordering::SeqCst);
     let mut attempts = 0;
@@ -815,10 +851,10 @@ async fn standalone_openrouter() {
         }
         Ok(())
     };
-    timeout(
-        Duration::from_secs(120),
-        super::super::connected(&root, &account, login, open),
-    )
+    timeout(Duration::from_secs(120), async {
+        let running = super::super::connected(&root, &account, login, open).await?;
+        super::super::finish(running).await
+    })
     .await
     .unwrap()
     .unwrap();

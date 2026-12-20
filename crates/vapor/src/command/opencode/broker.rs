@@ -465,13 +465,20 @@ impl Session {
     }
 }
 
-pub(super) async fn run(profile: Profile, target: Target) -> Result<i32, String> {
+/// Only relinquish a workspace once both the client and its broker exist.
+pub(in crate::command) struct Running {
+    child: tokio::process::Child,
+    listener: TcpListener,
+    session: Arc<Session>,
+}
+
+pub(super) async fn start(profile: Profile, target: Target) -> Result<Running, String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| START)?;
     let address = listener.local_addr().map_err(|_| START)?;
     let token = URL_SAFE_NO_PAD.encode(login::random::<32>()?);
-    let mut child = tokio::process::Command::from(profile.launch(&target, address, &token))
+    let child = tokio::process::Command::from(profile.launch(&target, address, &token))
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
@@ -481,6 +488,19 @@ pub(super) async fn run(profile: Profile, target: Target) -> Result<i32, String>
         client,
         last_paid: Mutex::new(None),
     });
+    Ok(Running {
+        child,
+        listener,
+        session,
+    })
+}
+
+pub(super) async fn run(running: Running) -> Result<i32, String> {
+    let Running {
+        mut child,
+        listener,
+        session,
+    } = running;
     let mut handlers = JoinSet::new();
     loop {
         tokio::select! {

@@ -234,7 +234,7 @@ where
     run_tui_with_launch(config, false, on_tick_or_action, apply_updates, feed_ready).map(|_| ())
 }
 
-/// Hand the terminal back to the caller before any new client takes over.
+/// Whether the workspace closed for OpenCode or the person quit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TuiExit {
     Quit,
@@ -248,8 +248,7 @@ pub(crate) enum OpenCodeLaunch {
     Requested,
 }
 
-/// The personal CLI can offer OpenCode in setup and on the Pool screen.
-/// It closes the workspace feed before passing the terminal to OpenCode.
+/// Hand the terminal to a caller that manages its own launch.
 pub fn run_tui_with_launch<F, U>(
     config: TuiConfig,
     offer_opencode: bool,
@@ -261,10 +260,32 @@ where
     F: FnMut(Option<TuiAction>, &mut TuiState),
     U: FnMut(&mut TuiState),
 {
+    run_tui_with_chooser(
+        config,
+        offer_opencode.then_some(|| true),
+        on_tick_or_action,
+        apply_updates,
+        feed_ready,
+    )
+}
+
+/// Temporarily yield the terminal to the personal OpenCode chooser. Return
+/// true once the child has started. On cancel or failure, restore the TUI.
+pub fn run_tui_with_chooser<F, U>(
+    config: TuiConfig,
+    choose: Option<impl FnMut() -> bool>,
+    on_tick_or_action: F,
+    apply_updates: U,
+    feed_ready: impl Fn() -> Option<bool>,
+) -> io::Result<TuiExit>
+where
+    F: FnMut(Option<TuiAction>, &mut TuiState),
+    U: FnMut(&mut TuiState),
+{
     ExitSignals::run(|signals| {
         run_loop(
             config,
-            offer_opencode,
+            choose,
             on_tick_or_action,
             apply_updates,
             signals,
@@ -353,9 +374,27 @@ impl Drop for ExitSignals {
     }
 }
 
+fn choose_opencode(
+    terminal: &mut Terminal<CrosstermBackend<Box<dyn Write>>>,
+    guard: TerminalGuard,
+    choose: &mut Option<impl FnMut() -> bool>,
+) -> io::Result<Option<TerminalGuard>> {
+    drop(guard);
+    // The chooser owns input here. Hangup and termination must still
+    // end the process while the TUI is no longer polling for signals.
+    default_armed().store(true, std::sync::atomic::Ordering::SeqCst);
+    if choose.as_mut().is_some_and(|start| start()) {
+        return Ok(None);
+    }
+    default_armed().store(false, std::sync::atomic::Ordering::SeqCst);
+    let guard = TerminalGuard::enter()?;
+    terminal.clear()?;
+    Ok(Some(guard))
+}
+
 fn run_loop<F, U>(
     config: TuiConfig,
-    offer_opencode: bool,
+    mut choose: Option<impl FnMut() -> bool>,
     mut on_tick_or_action: F,
     mut apply_updates: U,
     signals: &ExitSignals,
@@ -369,10 +408,20 @@ where
     let mut guard = TerminalGuard::enter()?;
     let mut screen = Screen::open()?;
     let terminal = &mut screen.0;
-    if let Some(request) = config.first_run
-        && let Some(exit) = onboarding::run(terminal, &guard, signals, request, offer_opencode)?
-    {
-        return Ok(exit);
+    let offer_opencode = choose.is_some();
+    if let Some(request) = config.first_run {
+        // Recheck first-run state after a cancellation. No install or
+        // import is repeated when setup starts with its read-only check.
+        while let Some(exit) = onboarding::run(terminal, &guard, signals, request, offer_opencode)?
+        {
+            if exit != TuiExit::OpenCode || signals.received().is_some() {
+                return Ok(TuiExit::Quit);
+            }
+            let Some(restored) = choose_opencode(terminal, guard, &mut choose)? else {
+                return Ok(TuiExit::OpenCode);
+            };
+            guard = restored;
+        }
     }
 
     let receiver = graphics::detect_terminal(config.override_graphics);
@@ -501,6 +550,19 @@ where
         }
         state.voice_stall(busy.elapsed());
 
+        if state.opencode == OpenCodeLaunch::Requested && signals.received().is_none() {
+            recorder.close(&mut state, Instant::now());
+            let Some(restored) = choose_opencode(terminal, guard, &mut choose)? else {
+                return Ok(TuiExit::OpenCode);
+            };
+            guard = restored;
+            previous_link = None;
+            key_releases = false;
+            state.opencode = OpenCodeLaunch::Offered;
+            state.should_quit = false;
+            continue;
+        }
+
         // Keep background refreshes out of an open recording.
         if !state.should_quit
             && state.apps.is_none()
@@ -522,11 +584,7 @@ where
 
     // A quit or a signal: the helper's last words go into the draft, never out.
     recorder.close(&mut state, Instant::now());
-    Ok(if state.opencode == OpenCodeLaunch::Requested {
-        TuiExit::OpenCode
-    } else {
-        TuiExit::Quit
-    })
+    Ok(TuiExit::Quit)
 }
 
 /// One terminal event, voice first in the composer. Returns the actions for the caller.

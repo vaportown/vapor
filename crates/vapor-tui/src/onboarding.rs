@@ -348,7 +348,7 @@ impl Panel {
             _ => Vec::new(),
         };
         if self.can_start_opencode() {
-            keys.push(("o OpenCode · open models", Char('o')));
+            keys.push(("o OpenCode · local or paid", Char('o')));
         }
         if matches!(self.step, Step::Routing { .. }) && !self.details {
             keys.push(("d Details", Char('d')));
@@ -509,7 +509,7 @@ mod tests {
         for (width, height) in [(30, 14), (100, 24)] {
             let mut fresh = Panel::new(Step::Install).with_opencode(true);
             let service = screen(&mut fresh, width, height);
-            assert!(service.contains("o OpenCode · open models"), "{service}");
+            assert!(service.contains("o OpenCode · local or paid"), "{service}");
             assert_eq!(fresh.key(KeyCode::Char('o')), None);
             assert_eq!(fresh.step, Step::OpenCode);
             let mut panel = Panel::new(Step::AddHarnesses);
@@ -518,7 +518,7 @@ mod tests {
             assert_eq!(panel.step, Step::AddHarnesses);
             let mut panel = panel.with_opencode(true);
             let visible = screen(&mut panel, width, height);
-            assert!(visible.contains("o OpenCode · open models"), "{visible}");
+            assert!(visible.contains("o OpenCode · local or paid"), "{visible}");
             assert!(visible.contains("f Find and import"), "{visible}");
             assert_eq!(panel.key(KeyCode::Char('f')), Some(Action::Import));
             assert_eq!(panel.key(KeyCode::Char('o')), None);
