@@ -39,9 +39,9 @@ bash "$ROOT_DIR/scripts/verify-repo.sh"
 
 # Review evidence is checked prose too. Run after recording it, even when
 # the code and the pinned index already passed an earlier comparison.
+echo "==> Checking spec names, citations and the verification ledger..."
+python3 -IB "$ROOT_DIR/scripts/preflight-spec.py" "${PLATFORM_LEDGER_BASE:-}"
 if command -v cumulus >/dev/null && [[ -n "${PLATFORM_LEDGER_BASE:-}" ]]; then
-  echo "==> Checking spec names and citations in the final tree..."
-  (cd "$ROOT_DIR" && cumulus spec check --summary --diff-base "$PLATFORM_LEDGER_BASE")
   # A split paragraph can leave a claim behind even when its original
   # selector still resolves. Run the same coverage check as the CI scope job.
   (cd "$ROOT_DIR" && cumulus coverage --since "$PLATFORM_LEDGER_BASE" --fail-on-loss --fail-on-exclusion --candidates)
