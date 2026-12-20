@@ -30,12 +30,20 @@ fn write() -> Write<'static> {
         now: now(),
     }
 }
+fn typed_question(session: &str) -> vapor_notify::Content {
+    let mut source = asked(session);
+    source.request.as_mut().unwrap().answer = Some(vapor_notify::Answer {
+        kind: vapor_notify::AnswerKind::Text,
+        options: Vec::new(),
+    });
+    source
+}
 fn issue(db: &VaporStore) -> Review {
     db.open_notification(
         write(),
         SOURCE,
         "session/synthetic/ask/test",
-        asked("synthetic"),
+        typed_question("synthetic"),
     )
     .unwrap()
     .unwrap();
@@ -77,6 +85,66 @@ fn another_review(db: &VaporStore, recipient: &Audience) -> Option<Review> {
         Ok(true)
     })
     .unwrap()
+}
+
+#[test]
+fn phone_review_requires_a_session_and_an_answer_type_even_for_a_mission() {
+    let mut without_session = typed_question("synthetic");
+    without_session.refs.session = None;
+    let mut mission_only = without_session.clone();
+    mission_only.refs.mission = Some("mission".into());
+    for source in [without_session, mission_only, asked("synthetic")] {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        db.open_notification(write(), SOURCE, "ask/question", source)
+            .unwrap()
+            .unwrap();
+        assert!(another_review(&db, &who()).is_none());
+        let grants = db
+            .notification_grants(&wire::GrantQuery {
+                host_id: HOST.into(),
+                after: None,
+            })
+            .unwrap()
+            .unwrap();
+        assert!(grants.grants.is_empty());
+        let step = Step::Answer {
+            given: vapor_notify::Given {
+                action: "reply".into(),
+                text: Some("local".into()),
+                value: None,
+            },
+            seen: Some(now()),
+        };
+        let local = db
+            .notification_step_receipt(write(), SOURCE, &step, Some("mac"))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(local.applied);
+    }
+}
+
+// spec[verify session.live.question]
+#[test]
+fn phone_reader_requires_the_session_and_answer_type_of_a_mission_question() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let mut source = typed_question("synthetic");
+    source.refs.mission = Some("mission".into());
+    db.open_notification(write(), SOURCE, "session/synthetic/ask/test", source)
+        .unwrap()
+        .unwrap();
+    let review = another_review(&db, &who()).unwrap();
+    let matches = |value| {
+        serde_json::from_value::<wire::PhoneForm>(value)
+            .unwrap()
+            .matches(&review.locator)
+    };
+    assert!(matches(review.form.clone()));
+    for pointer in ["/session_id", "/request/answer"] {
+        let mut value = review.form.clone();
+        *value.pointer_mut(pointer).unwrap() = Value::Null;
+        assert!(!matches(value), "{pointer}");
+    }
 }
 
 #[test]
@@ -500,7 +568,7 @@ fn identical_timestamp_and_restored_form_bytes_never_resurrect_a_grant() {
             .unwrap()
             .is_none()
     );
-    rewrite(&asked("synthetic").title);
+    rewrite(&typed_question("synthetic").title);
     assert!(
         db.show_paired_notification(&who(), &loc, now(), &|_| Ok(true))
             .unwrap()
@@ -662,7 +730,7 @@ fn a_host_task_identifier_is_visible_only_if_its_registered_value_is_clear() {
     ));
     assert!(crate::scrub::is_host_task_id("task-0-0"));
     let task_id = "task-1800000000-7";
-    let content = asked(task_id);
+    let content = typed_question(task_id);
     db.open_notification(
         write(),
         SOURCE,
@@ -798,7 +866,7 @@ fn signed_out_link_at_the_writer_cannot_consume_an_authorized_mailbox() {
 #[test]
 fn a_delayed_claim_cannot_cross_the_offered_forms_host_clock_deadline() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
-    let mut source = asked("synthetic");
+    let mut source = typed_question("synthetic");
     let due = Timestamp::from_millis(now().millis() + 10);
     source.request.as_mut().unwrap().expires = Some(due);
     db.open_notification(write(), SOURCE, "session/synthetic/ask/expiry", source)
@@ -834,7 +902,7 @@ fn signing_out_while_reviewing_an_approval_leaves_the_grant_pending() {
         write(),
         SOURCE,
         "session/synthetic/ask/approval",
-        asked("synthetic"),
+        typed_question("synthetic"),
     )
     .unwrap()
     .unwrap();
@@ -877,7 +945,7 @@ fn signing_out_while_reviewing_an_approval_leaves_the_grant_pending() {
 fn reaching_the_form_deadline_while_approving_leaves_the_phone_unadmitted() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
     let due = Timestamp::from_millis(now().millis() + 10);
-    let mut source = asked("synthetic");
+    let mut source = typed_question("synthetic");
     source.request.as_mut().unwrap().expires = Some(due);
     db.open_notification(write(), SOURCE, "session/synthetic/ask/grant-clock", source)
         .unwrap()

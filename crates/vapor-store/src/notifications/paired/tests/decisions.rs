@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use vapor_notify::{Content, Request};
+use vapor_notify::{AnswerPath, Content, Request};
 
 fn permission() -> Content {
     let mut source = asked("synthetic");

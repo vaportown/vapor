@@ -282,6 +282,7 @@
     "session.grid.pin",
     "session.live.freshness",
     "session.live.outcome",
+    "session.live.question",
     "session.live.queue",
     "session.live.steer",
     "session.primer.given",

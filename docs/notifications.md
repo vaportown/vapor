@@ -40,7 +40,7 @@ On an otherwise empty host the three status calls return these counts.
 | Snooze | 1 | The host hides the question and pauses reminders for ten minutes. You can answer by ID during that time. |
 | Answer | 0 | The host saved `Stable` and resolved the question. |
 
-If someone replies on the phone first, your command fails. Use `vapor notification show "$question"` to see which answer the host accepted. The [event log](events.md) lets you trace the acknowledgement and answer without copying the question into a second log. You can also [test a trigger against those two events](triggers.md#test-a-trigger-before-enabling-it).
+If another terminal answers first, the host keeps that answer. Use `vapor notification show "$question"` to see which answer the host accepted. The [event log](events.md) lets you trace the acknowledgement and answer without copying the question into a second log. You can also [test a trigger against those two events](triggers.md#test-a-trigger-before-enabling-it).
 
 ## Records
 
@@ -71,7 +71,7 @@ A **declared** record can offer actions. For example, if the daemon cannot renew
 
 The host keeps an answer on the notification. To wait for it, the asker reads `GET /v2/notifications/<id>/answer?wait=<seconds>` with a whole number from 0 to 60. This mailbox is the only answer path the host accepts when opening a record.
 
-Suppose you pick Stable on your laptop as someone picks Preview on a phone. The first answer the host saves wins. If the phone wins, `vapor notification answer` on your laptop exits with status 0 and prints `already_resolved_elsewhere` in `disposition`. The result includes the notification `id` and the accepted answer in `resolution`. In this example, `resolution.value` is `Preview`.
+Suppose you pick Stable in one terminal as someone picks Preview in another. The first answer the host saves wins. If Preview wins, your `vapor notification answer` command exits with status 0 and prints `already_resolved_elsewhere` in `disposition`. The result includes the notification `id` and the accepted answer in `resolution`. In this example, `resolution.value` is `Preview`.
 
 In a script, check `disposition` before acting on your choice. When another client won, your choice had no effect. If the open question changed since the version you passed to `--seen`, the command exits with an error. Read the record again before answering.
 
@@ -196,7 +196,9 @@ A paired iPhone can check whether its answer reached the host after the text exp
 
 ## Review one mailbox form for a paired iPhone
 
-The host owner can review one `needs_you` mailbox request for one signed-in iPhone. The review names the host, device, notification, exact `updated` timestamp, and actions offered on iOS. Preparing and approving a review require a relay configured for the paired mailbox audience.
+On a paired iPhone, open the session that asked the `needs_you` mailbox question. Choose a question with a declared answer type, such as text or a list of choices. If the question has no session, answer it on the host.
+
+The host owner reviews one request for one signed-in iPhone. The review names the host, device, notification, exact `updated` timestamp, and actions offered on iOS. You need an iPhone build and a relay that support paired mailbox requests.
 
 Use a local terminal outside a session. Put the identifiers and timestamp from the request into `source.json`.
 
@@ -217,7 +219,9 @@ vapor notification paired prepare --stdin < source.json > "$work/review.json"
 jq '{locator, form}' "$work/review.json"
 ```
 
-Check the recipient, timestamp, question, and offered actions. Preparing the same pending review again returns its grant ID. The iPhone cannot read the form until you approve that review.
+Check the recipient, timestamp, question, and offered actions. A Vapor 0.7.80 host can prepare a review without `form.session_id` or `form.request.answer.kind`. If either is missing, answer on the host.
+
+Preparing the same pending review again returns its grant ID. The iPhone cannot read the form until you approve that review.
 
 If you want to share this form with that iPhone, approve the locator.
 
