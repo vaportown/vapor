@@ -507,6 +507,31 @@ async fn built_in_triggers_cannot_be_edited_renamed_or_removed() {
     );
 }
 
+// A refusal can finish the HTTP request without reaching the mock. In
+// that case Rex still owns the sender and waiting only for it hangs.
+async fn question_during_archive(
+    archive: impl Future<Output = (u16, Value)>,
+    question: impl Future<Output = (u16, Value)>,
+    begun: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+        tokio::pin!(archive);
+        tokio::select! {
+            started = begun => started.expect("Rex dropped the archive checkpoint"),
+            response = &mut archive => panic!("Archive finished before the Rex checkpoint: {response:?}"),
+        }
+        let (status, response) = question.await;
+        release.send(()).unwrap();
+        assert_eq!(status, 409, "{response}");
+        let (closed, receipt) = archive.await;
+        assert_eq!(closed, 200, "{receipt}");
+        receipt
+    })
+    .await
+    .expect("question and archive did not complete")
+}
+
 #[tokio::test]
 async fn archive_and_actionable_question_admission_have_one_order() {
     let rex = std::sync::Arc::new(crate::MockRexClient::new());
@@ -574,15 +599,13 @@ async fn archive_and_actionable_question_admission_have_one_order() {
         mock.live_blocks = Some(vec!["block".into()]);
         mock.close_receipt = Some((started, finish));
     }
-    let (live_path, live_selection) = (path.clone(), selection.clone());
-    let closing =
-        tokio::spawn(async move { post_as(addr, TOKEN, &live_path, live_selection).await });
-    begun.await.unwrap();
-    let (status, response) = ask("during", "needs_you").await;
-    release.send(()).unwrap();
-    let (closed, receipt) = closing.await.unwrap();
-    assert_eq!(status, 409, "{response}");
-    assert_eq!(closed, 200, "{receipt}");
+    let receipt = question_during_archive(
+        post_as(addr, TOKEN, &path, selection.clone()),
+        ask("during", "needs_you"),
+        begun,
+        release,
+    )
+    .await;
     assert_eq!(receipt["outcome"], "closed");
 
     // An ended record can still receive a session comment or question while its
@@ -592,14 +615,19 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     rex.inner.lock().unwrap().inspect_receipt = Some((started, finish));
     let mut historical = selection;
     historical["updated_at_secs"] = state.get_task(&task.id).unwrap().updated_at_secs.into();
-    let history = tokio::spawn(async move { post_as(addr, TOKEN, &path, historical).await });
-    begun.await.unwrap();
-    let (status, response) = ask("during-history", "needs_you").await;
-    release.send(()).unwrap();
-    assert_eq!(status, 409, "{response}");
-    assert_eq!(history.await.unwrap().0, 200);
+    question_during_archive(
+        post_as(addr, TOKEN, &path, historical),
+        ask("during-history", "needs_you"),
+        begun,
+        release,
+    )
+    .await;
     drop(wrapper.stdin.take());
-    assert!(wrapper.wait().await.unwrap().success());
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), wrapper.wait())
+        .await
+        .expect("the synthetic wrapper did not exit after EOF")
+        .unwrap();
+    assert!(status.success());
 }
 
 #[tokio::test]
