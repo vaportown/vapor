@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "On c36bf5ba an isolated host and signed Trail 0.6.17 verified three local turns in two chapters, zero-cost receipts, duplicate events and late settlement without publication after withdrawal. A personal Terra fixture sent the shorter excerpt once. A malformed reply kept one measured receipt. A positive balance or a refused estimate prevented dispatch. Two short Hydrogen turns succeeded and a missing personal plan blocked both. Tests checked a bound revision, legacy omission, removal, empty tools, model changes and interruption. All providers were synthetic.",
-    "fingerprint": "f1ef191915de38927b8b638776a30d039fdb73a3cc2fcdf18730f1bb18a4506a"
+    "evidence": "An isolated daemon and signed Trail 0.6.17 verified consent, pre-consent exclusion, two chapters, duplicate events, interruptions, oversized replies and settlement after withdrawal. An unavailable primary reached the chosen helper once. A temporary limit or lone expensive turn kept work pending. Only a terminal successor could advance past a confirmed high estimate. No skipped text reached the helper. The prior chapter remained intact. A missing price stayed retryable in both orders. Tests denied stale original lookups. The earlier synthetic replay on c36bf5ba verified zero-cost local recovery, a single shortened Terra call, one measured malformed reply and no call with credits or unknown personal eligibility. Every provider used a fixture.",
+    "fingerprint": "d54728963f570769915833c377bbcb193baed23390944e9c323ecaf875660122"
   },
   "history.import": {
     "assessment": "supported",
