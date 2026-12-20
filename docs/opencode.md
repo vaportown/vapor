@@ -19,6 +19,9 @@ In Vapor’s terminal, press `o` when you see **OpenCode** during setup or on th
 Local inference uses the Ollama server on this computer. Vapor never switches a local session to OpenRouter. Commands and web tools you approve can use the network. If your model changes on disk, run `vapor opencode --local` again and select the installed weights.
 
 <!-- claim[opencode.supervised] -->
+If a model lacks tool support and you have others installed, press `y` when prompted to choose again. On 0.7.79 and 0.7.80, run `vapor opencode --local` again. A pin such as `vapor opencode --local <ID>` stops if the model is unavailable or incompatible.
+
+<!-- claim[opencode.supervised] -->
 With OpenRouter, prompts and code can reach OpenRouter and its model hosts. OpenRouter bills per request. Linked providers may also bill you directly.
 
 <!-- claim[opencode.supervised] -->

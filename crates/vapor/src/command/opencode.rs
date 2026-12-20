@@ -363,25 +363,14 @@ fn describe(review: Review) {
 }
 
 async fn start_local(root: &Path, pin: Option<String>) -> Result<Option<Running>, String> {
-    let models = local::list().await?;
-    let ids = models.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
-    let id = if let Some(id) = pin.as_deref() {
-        id
-    } else {
-        eprintln!("Ollama · installed on this computer");
-        let Some(id) = choose(&ids, model_query)? else {
-            return Ok(None);
-        };
-        id
+    let Some(device) = local::select(pin.as_deref()).await? else {
+        return Ok(None);
     };
-    let model = models
-        .iter()
-        .find(|m| m.id == id)
-        .ok_or("That model is unavailable. Run vapor opencode --local.")?;
-    let target = Target::Local(model.verify().await?);
     eprintln!(
-        "Ollama · {id}\nOpenCode sends prompts to Ollama on this computer.\nOpenRouter does not bill local requests."
+        "Ollama · {}\nOpenCode sends prompts to Ollama on this computer.\nOpenRouter does not bill local requests.",
+        device.weights.id
     );
+    let target = Target::Local(device);
     eprintln!(
         "Folder · {:?}",
         std::env::current_dir().map_err(|e| e.to_string())?

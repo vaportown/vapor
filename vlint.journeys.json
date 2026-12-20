@@ -1144,6 +1144,7 @@
         {"action":"Request Auto or credits during review. Sign out and resolve.","expect":"Only the person sees details and confirms the hold."},
         {"action":"Decline a filtered preview, then approve Auto.","expect":"The allowance stops request five after four receipts."},
         {"action":"Cancel from setup. Try OpenRouter from Pool, then Ollama.","expect":"A held charge preserves the draft. Local launch waits for consent."},
+        {"action":"Choose an Ollama model without tool support, cancel, then retry. Try a removed model and an explicit pin.","expect":"Cancel keeps the draft. Choosing again refreshes the local list. A pin stops without switching models. The paid hold stays unchanged."},
         {"action":"Retry incomplete Ollama metadata.","expect":"The local model asks before a shell command."},
         {"action":"Try a blocked tool, output limit and partial reply.","expect":"Each stops after one local request and keeps the OpenRouter hold."},
         {"action":"Send a prompt larger than Ollama’s active context.","expect":"OpenCode explains how to check the active size with ollama ps. No retry or OpenRouter charge follows."}
