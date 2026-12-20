@@ -41,7 +41,7 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
-def interact(command, env, home, width, steps, status, *, restore=False):
+def interact(command, env, home, width, steps, status, *, restore=False, read_after_exit=False):
     """Drive the visible prompts only. Never copy terminal output into a log."""
     main, slave = pty.openpty()
     try:
@@ -53,14 +53,19 @@ def interact(command, env, home, width, steps, status, *, restore=False):
         os.close(slave)
         os.close(main)
         raise
-    if not restore:
-        os.close(slave)
+    # Darwin may discard unread output when the last slave closes.
+    # Keep this copy until the final frame has been checked.
     try:
         deadline = time.monotonic() + 120
+        if read_after_exit:
+            child.wait(timeout=120)
         frame = b""
         while time.monotonic() < deadline:
-            if not select.select([main], [], [], 0.2)[0]:
-                if child.poll() is not None:
+            # A process can print and exit just after select times out.
+            # Observe the exit first, then drain any output still waiting.
+            exited = child.poll() is not None
+            if not select.select([main], [], [], 0 if exited else 0.2)[0]:
+                if exited:
                     break
                 continue
             try:
@@ -116,8 +121,7 @@ def interact(command, env, home, width, steps, status, *, restore=False):
                     "Setup left input for the next prompt")
             require(termios.tcgetattr(slave) == original, "Setup left raw mode active")
     finally:
-        if restore:
-            os.close(slave)
+        os.close(slave)
         os.close(main)
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGTERM)
@@ -143,8 +147,9 @@ def replay(vapor, opencode, home, unit):
         require(result.returncode == status, f"Unexpected exit for {args}")
         return result
 
-    def play(steps, *args, width=60, status=0, restore=False):
-        interact(command + list(args), env, home, width, steps, status, restore=restore)
+    def play(steps, *args, width=60, status=0, restore=False, read_after_exit=False):
+        interact(command + list(args), env, home, width, steps, status,
+                 restore=restore, read_after_exit=read_after_exit)
 
     def agent(*args, status=0):
         child_env = dict(env, VAPOR_SESSION_ID="session-fixture", VAPOR_ACCOUNT_ID="fixture")
@@ -460,8 +465,10 @@ def local_picker(play, local):
             play(rejected + [(retry, cancel)], "--local", width=width, restore=True)
             require(local.paths == lookup, "Cancelled selection refreshed or probed another model")
         local.paths.clear()
+        # A pinned rejection is short and needs no input. At one width
+        # let the client exit before the first read, as on a busy machine.
         play([(b"does not support tools", b"")], "--local", "fixture/alternative",
-             status=1, width=width)
+             status=1, width=width, read_after_exit=width == 120)
         require(local.paths == lookup, "A pin selected a different local model")
         local.paths.clear()
         play([(b"choose a source", b"l\r")] + rejected + [(retry, b"y\r"),
