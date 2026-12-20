@@ -64,7 +64,9 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: cumulus coverage --since "$BASE" --fail-on-loss --fail-on-exclusion --candidates
       - name: Check which claims each source edit affects
-        run: cumulus test
+        run: |
+          cumulus test
+          python3 -IB scripts/check-journey-claims.py
       - name: Check passages affected by the integration commit
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
