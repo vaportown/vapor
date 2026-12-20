@@ -1889,6 +1889,20 @@
       "after": "r.revision <= revision",
       "expect": ["history.automatic"]
     },
+    "history.automatic-first-turn-time": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "Later replies in the earlier conversation remain outside automatic summaries.",
+      "after": "Later replies in the earlier conversation also receive automatic summaries.",
+      "expect": ["history.automatic"]
+    },
+    "history.automatic-same-second": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "means the first turn began before or in the same second as permission",
+      "after": "means the first turn began strictly before permission",
+      "expect": ["history.automatic"]
+    },
     "history.automatic-session-decision": {
       "kind": "document",
       "path": "crates/vapor/src/guide.md",
