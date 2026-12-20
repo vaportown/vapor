@@ -15,6 +15,20 @@
       "after": "Ollama always loads the entire advertised context.",
       "expect": ["opencode.supervised"]
     },
+    "opencode.guide-logout": {
+      "kind": "document",
+      "path": "docs/opencode.md",
+      "before": "Run `vapor opencode logout` to disconnect this computer.",
+      "after": "Run `vapor opencode logout` to revoke the key on OpenRouter.",
+      "expect": ["opencode.supervised"]
+    },
+    "opencode.guide-legacy": {
+      "kind": "document",
+      "path": "docs/opencode.md",
+      "before": "Neither upgrading nor running `vapor opencode logout` revokes that key on OpenRouter.",
+      "after": "Upgrading automatically revokes that key on OpenRouter.",
+      "expect": ["opencode.supervised"]
+    },
     "opencode.guide-cost": {
       "kind": "document",
       "path": "docs/opencode.md",
