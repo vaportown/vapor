@@ -8,7 +8,7 @@ Use [Vapor 0.7.79](https://github.com/vaportown/vapor/releases/tag/v0.7.79) or l
 <!-- claim[opencode.supervised] -->
 | To use | Run | Before you start |
 | --- | --- | --- |
-| Local Ollama model | `vapor opencode --local` | Start Ollama and install a text model with tool support and at least 16,384 context tokens. |
+| Local Ollama model | `vapor opencode --local` | Start Ollama and install a text model with tool support. Vapor checks that the weights advertise at least 16,384 context tokens. |
 | OpenRouter Auto | `vapor opencode --auto` | Choose a weekly allowance on first connection and approve the sign-in in your browser. Auto picks an eligible open-weight model for each request. |
 | One OpenRouter model | `vapor opencode --model <organization/model>` | Replace `<organization/model>` with an eligible ID. After sign-in, `vapor opencode models` lists available Auto defaults. |
 
@@ -20,6 +20,11 @@ With OpenRouter, prompts and code can reach OpenRouter and its model hosts. Open
 
 <!-- claim[opencode.supervised] -->
 Check the folder, model choices, and tool permissions before confirming. Vapor 0.7.79 offers to install its own verified copy of OpenCode 2.6.4. Local models with fewer than 32 billion parameters or an unknown count get read-only tools and up to two steps per prompt. The same limits apply to OpenRouter models outside the Auto list. Other models get up to eight steps. Each OpenRouter step can cost money.
+
+## If a local model rejects a long prompt
+
+<!-- claim[opencode.supervised] -->
+Ollama can load a model with less context than its weights support. Run `ollama ps` while the model is loaded and check **CONTEXT**. [Ollama’s OpenCode guide](https://docs.ollama.com/integrations/opencode) calls for at least 64K. Start a shorter conversation or [increase the context in Ollama](https://docs.ollama.com/context-length) if you have enough memory. Run `ollama ps` again to verify the new size.
 
 ## Have an agent prepare OpenCode
 

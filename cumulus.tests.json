@@ -8,6 +8,13 @@
       "after": "Vapor switches a local session to OpenRouter on failure.",
       "expect": ["opencode.supervised"]
     },
+    "opencode.local-context": {
+      "kind": "document",
+      "path": "docs/opencode.md",
+      "before": "Ollama can load a model with less context than its weights support.",
+      "after": "Ollama always loads the entire advertised context.",
+      "expect": ["opencode.supervised"]
+    },
     "opencode.guide-cost": {
       "kind": "document",
       "path": "docs/opencode.md",
