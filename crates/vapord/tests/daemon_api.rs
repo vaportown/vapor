@@ -4295,14 +4295,48 @@ async fn a_failed_wrapper_launch_settles_only_the_unattached_dispatched_task() {
     let failed = state.get_task(&task.id).unwrap();
     assert_eq!(failed.state, TaskState::Failed);
     assert!(failed.headline.contains("Open its terminal"));
-    assert_eq!(
-        state.vapor_store().unwrap().get_task(&task.id).unwrap(),
-        Some(failed.clone())
-    );
+    // Dispatch may publish its first icon just before or after either read.
+    // Require the failure on disk immediately, including the unchanged title.
+    let db = state.vapor_store().unwrap();
+    let mut saved = db.get_task(&task.id).unwrap().unwrap();
+    if saved != failed {
+        let mut expected = failed.clone();
+        expected.facets.remove("session-art");
+        let mut with_icon = expected.clone();
+        with_icon
+            .facets
+            .insert("session-art".into(), first_icon(&task));
+        assert!(failed == expected || failed == with_icon);
+        assert!(saved == expected || saved == with_icon, "{saved:?}");
+        // commit_art publishes before its SQLite write. The first icon must
+        // reach both stores. Never force persistence from the test.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while saved != with_icon {
+                tokio::task::yield_now().await;
+                saved = db.get_task(&task.id).unwrap().unwrap();
+                assert!(saved == expected || saved == with_icon, "{saved:?}");
+            }
+        })
+        .await
+        .expect("the failed launch icon did not reach disk");
+        assert_eq!(state.get_task(&task.id).unwrap(), saved);
+    }
     assert_eq!(failed.prompt, task.prompt);
     assert_eq!(state.get_task(&live.id).unwrap().state, TaskState::Working);
     server.abort();
-    let _ = server.await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("the test server did not stop");
+}
+
+fn first_icon(task: &TaskRecord) -> serde_json::Value {
+    let icon = vapor_app_core::generate_procedural_icon_png(&task.id, None, 128).unwrap();
+    serde_json::json!({
+        "generator": "procedural",
+        "icon_sha256": icon.sha256,
+        "fallback_glyph": icon.fallback_glyph,
+        "accent_hex": icon.accent_hex,
+    })
 }
 
 /// Attaches a wrapper to `task`, so events for `session` reach it.
@@ -5752,17 +5786,9 @@ async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
             if !expected.facets.contains_key("session-art")
                 && current.facets.contains_key("session-art")
             {
-                let icon =
-                    vapor_app_core::generate_procedural_icon_png(&original.id, None, 128).unwrap();
-                expected.facets.insert(
-                    "session-art".into(),
-                    serde_json::json!({
-                        "generator": "procedural",
-                        "icon_sha256": icon.sha256,
-                        "fallback_glyph": icon.fallback_glyph,
-                        "accent_hex": icon.accent_hex,
-                    }),
-                );
+                expected
+                    .facets
+                    .insert("session-art".into(), first_icon(&original));
             }
             assert_eq!(current, expected);
             mock.inner.lock().unwrap().resume_lookup_unavailable = false;
