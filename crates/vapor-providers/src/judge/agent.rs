@@ -184,14 +184,23 @@ mod tests {
         for capability in [
             "shell_tool",
             "unified_exec",
-            "web_search",
             "plugins",
             "browser_use",
             "computer_use",
             "apps",
+            "view_image",
+            "image_generation",
+            "memories",
+            "goals",
         ] {
             assert!(codex.windows(2).any(|w| w == ["--disable", capability]));
         }
+        assert!(!codex.windows(2).any(|w| w == ["--disable", "web_search"]));
+        assert!(
+            codex
+                .windows(2)
+                .any(|w| w == ["-c", r#"web_search="disabled""#])
+        );
         assert!(codex.contains(&"--no-subagents".into()));
         assert!(codex.contains(&"mcp_servers={}".into()));
         assert!(codex.contains(&"--ignore-user-config".into()));
@@ -235,7 +244,9 @@ mod tests {
             answer(ProviderKind::Antigravity, agy.as_bytes()).unwrap(),
             "Rain"
         );
+        let warning = r#"{"type":"item.completed","item":{"type":"error","severity":"warning","message":"deprecated option"}}"#;
         for bad in [
+            format!("{warning}\n{codex}"),
             codex.lines().next().unwrap().to_owned(),
             codex.replace("turn.completed", "turn.failed"),
             codex.replace("agent_message", "command_execution"),

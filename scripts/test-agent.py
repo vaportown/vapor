@@ -39,6 +39,7 @@ if provider == "claude":
 elif provider == "codex":
     assert args[0] == "exec" and "--ephemeral" in args and "read-only" in args
     assert "--ignore-user-config" in args and "shell_tool" in args
+    assert "web_search" not in args
     assert "mcp_servers={}" in args and 'web_search="disabled"' in args
 else:
     assert "--sandbox" in args and "--no-server" in args
