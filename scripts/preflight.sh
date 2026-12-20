@@ -47,7 +47,7 @@ if command -v cumulus >/dev/null && [[ -n "${PLATFORM_LEDGER_BASE:-}" ]]; then
   (cd "$ROOT_DIR" && cumulus coverage --since "$PLATFORM_LEDGER_BASE" --fail-on-loss --fail-on-exclusion --candidates)
   # Source-only changes can invalidate an edit fixture or reopen a review.
   echo "==> Replaying source and documentation edits..."
-  (cd "$ROOT_DIR" && cumulus test)
+  (cd "$ROOT_DIR" && cumulus test && python3 -IB scripts/check-journey-claims.py)
   (cd "$ROOT_DIR" && cumulus check --require-reviews --selectors --since "$PLATFORM_LEDGER_BASE")
 fi
 
