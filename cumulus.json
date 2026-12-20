@@ -512,6 +512,7 @@
         {"path": "docs/prompt-history.md", "quote": "On a host that advertises"},
         {"path": "docs/prompt-history.md", "quote": "vapor history auto-summaries on --source claude"},
         {"path": "docs/prompt-history.md", "quote": "**The example sends selected text to Claude Sonnet.**"},
+        {"path": "docs/prompt-history.md", "quote": "If you see only reply excerpts"},
         {"path": "docs/prompt-history.md", "quote": "After a completed turn, the host sends"},
         {"path": "docs/prompt-history.md", "quote": "If the helper says to continue a chapter and also closes it"},
         {"path": "docs/prompt-history.md", "quote": "When a turn fails or you interrupt it"},

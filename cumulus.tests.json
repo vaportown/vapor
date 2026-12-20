@@ -1821,6 +1821,19 @@
       "after": "and can spend OpenRouter credit.",
       "expect": ["history.automatic"]
     },
+    "history.fallback-local-context": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "If neither fits, Vapor sends no conversation text to Ollama.",
+      "after": "If neither fits, Vapor drops an earlier chapter.",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-local-selection": {
+      "path": "crates/vapord/src/summary_fallback.rs",
+      "before": "opencode::probe(input, abbreviated).await",
+      "after": "opencode::probe(input, None).await",
+      "expect": ["history.automatic"]
+    },
     "history.fallback-dispatch": {
       "path": "crates/vapord/src/summary_fallback.rs",
       "before": "for &destination in self.fallbacks() {",
@@ -1874,6 +1887,27 @@
       "path": "crates/vapord/src/session_summary_check.rs",
       "before": "r.revision == revision",
       "after": "r.revision <= revision",
+      "expect": ["history.automatic"]
+    },
+    "history.automatic-first-turn-time": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "Later replies in the earlier conversation remain outside automatic summaries.",
+      "after": "Later replies in the earlier conversation also receive automatic summaries.",
+      "expect": ["history.automatic"]
+    },
+    "history.automatic-same-second": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "means the first turn began before or in the same second as permission",
+      "after": "means the first turn began strictly before permission",
+      "expect": ["history.automatic"]
+    },
+    "history.automatic-reservation-only": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "The gate does not check when the conversation began, what a turn will cost or whether a helper is ready.",
+      "after": "The gate verifies that a helper can afford the next turn.",
       "expect": ["history.automatic"]
     },
     "history.automatic-session-decision": {
