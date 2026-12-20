@@ -349,6 +349,12 @@ private func signal(_ events: AsyncStream<Void>) async throws {
     defer { request.cancel() }
     try await signal(model.started)
     #expect(!fixture.server.stopIfIdle(for: 0))
+    // A second connection must finish its handshake and status check
+    // while the first still has a live request, without sending a prompt.
+    let status = try await fixture.client.check(.status(.local))
+    #expect(status.action == .verifyLocal && status.local == ready)
+    #expect(await model.calls == 1)
+    #expect(!fixture.server.stopIfIdle(for: 0))
     request.cancel()
     await #expect(throws: CancellationError.self) { try await request.value }
     try await signal(model.finished)
