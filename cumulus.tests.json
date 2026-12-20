@@ -1903,6 +1903,13 @@
       "after": "means the first turn began strictly before permission",
       "expect": ["history.automatic"]
     },
+    "history.automatic-reservation-only": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "The gate does not check when the conversation began, what a turn will cost or whether a helper is ready.",
+      "after": "The gate verifies that a helper can afford the next turn.",
+      "expect": ["history.automatic"]
+    },
     "history.automatic-session-decision": {
       "kind": "document",
       "path": "crates/vapor/src/guide.md",
