@@ -36,6 +36,8 @@ use vapor_store::{
 
 #[path = "summary_fallback.rs"]
 mod fallback;
+#[path = "summary_limit.rs"]
+mod limit;
 
 #[derive(Deserialize)]
 struct Segment {
@@ -898,6 +900,7 @@ enum Authority {
 // Publication and the complete Mission receipt are different outcomes.
 // A useful turn can keep the previous chapter when no boundary is known.
 enum Publication {
+    EstimateLimit,
     Cached,
     Turn,
     Chapter(Published),
@@ -992,7 +995,7 @@ impl Job<'_> {
         Ok((prompt, answer, labels))
     }
 
-    async fn produce(&self) -> Result<Publication, &'static str> {
+    async fn produce(&self, successor: Option<&str>) -> Result<Publication, &'static str> {
         if let Authority::Automatic(approval) = &self.authority
             && !automatic::current(self.state, approval).await
         {
@@ -1049,8 +1052,9 @@ impl Job<'_> {
         .then(|| excerpt_text(&prompt, &answer, &labels, SHORT_INPUT_BYTES));
         // Keep the local preview independent of helper truncation.
         let preview = local_preview(&self.grant.session_id, answer, labels);
-        let current = cleaned(self.state, &current).await?;
-        let old = cleaned(self.state, &old).await?;
+        let missing_chapter = current == limit::NO_CHAPTER;
+        let current = cleaned(self.state, limit::chapter_input(&current)).await?;
+        let old = cleaned(self.state, limit::chapter_input(&old)).await?;
         let session_id = match &self.authority {
             Authority::Manual(effect) => format!("system-digest-{}-{}", effect.mission, effect.key),
             Authority::Automatic(_) => format!(
@@ -1070,9 +1074,18 @@ impl Job<'_> {
             response,
             ..input
         });
-        let selection = self
+        let selection = match self
             .choose(SessionId(session_id), &input, abbreviated.as_ref())
-            .await?;
+            .await
+        {
+            Err(automatic::QUOTE_EXCEEDED) => {
+                let next = successor.ok_or(automatic::QUOTE_EXCEEDED)?;
+                return self
+                    .note_estimate_limit(next, record, generation, prev)
+                    .await;
+            }
+            other => other?,
+        };
         let observations = self.state.begin_observation().await;
         let fallback::Receipt {
             mut attempt,
@@ -1177,6 +1190,9 @@ impl Job<'_> {
                 summary: cleaned(self.state, &digest.chapter_summary).await?,
             },
             finalized: match digest.finalized_chapter {
+                // The helper was shown no previous chapter. A boundary can
+                // close that entry, but it cannot supply unseen content.
+                Some(_) if missing_chapter => Some(self.local_chapter(prev).await?),
                 Some(previous) => Some(ChapterText {
                     title: cleaned(self.state, &previous.title).await?,
                     summary: cleaned(self.state, &previous.summary).await?,
@@ -1323,6 +1339,15 @@ impl Job<'_> {
         }
     }
 
+    async fn local_chapter(&self, prev: u64) -> Result<ChapterText, &'static str> {
+        let host = self.host.clone();
+        let sid = self.grant.session_id.clone();
+        let mut lane = history_op(&self.history, move |db| db.digest_lane(&host, &sid))
+            .await?
+            .ok_or("withheld")?;
+        limit::retained_chapter(lane.pop(), prev)
+    }
+
     async fn publish_local(
         &self,
         record: DigestSource,
@@ -1330,22 +1355,7 @@ impl Job<'_> {
         prev: u64,
         short_turn: String,
     ) -> Result<Publication, &'static str> {
-        let host = self.host.clone();
-        let sid = self.grant.session_id.clone();
-        let mut lane = history_op(&self.history, move |db| db.digest_lane(&host, &sid))
-            .await?
-            .ok_or("withheld")?;
-        let chapter = match lane.pop() {
-            Some(last) if last.revision == prev => ChapterText {
-                title: last.chapter_title.ok_or("source")?,
-                summary: last.chapter_so_far,
-            },
-            None if prev == 0 => ChapterText {
-                title: "Summary unavailable".into(),
-                summary: "The first turn has no generated summary.".into(),
-            },
-            _ => return Err("source"),
-        };
+        let chapter = self.local_chapter(prev).await?;
         self.verify_context(&record, generation, prev).await?;
         match self
             .publish(
@@ -1498,7 +1508,7 @@ pub(super) async fn run(
             history: history::path(&history_path),
             host: state.host_id().0.clone(),
         };
-        job.produce().await
+        job.produce(None).await
     } else {
         Err("unqualified")
     };
@@ -1506,7 +1516,7 @@ pub(super) async fn run(
         let (receipt, error) = match result {
             Ok(Publication::Chapter(value)) => (Some(value), None),
             Ok(Publication::Cached) => (None, None),
-            Ok(Publication::Turn) => (None, Some("unqualified")),
+            Ok(Publication::Turn | Publication::EstimateLimit) => (None, Some("unqualified")),
             Err(reason) => (None, Some(reason)),
         };
         db.finish_digest(&effect, receipt, error, DaemonState::now_secs())
@@ -1519,7 +1529,9 @@ fn summary_failure(reason: &str) -> Option<SummaryResult> {
     match reason {
         "model" => Some(SummaryResult::Model),
         "capacity" => Some(SummaryResult::Capacity),
-        "usage" | "unqualified" | automatic::QUOTE_UNAVAILABLE => Some(SummaryResult::Unavailable),
+        "usage" | "unqualified" | automatic::QUOTE_UNAVAILABLE | automatic::QUOTE_EXCEEDED => {
+            Some(SummaryResult::Unavailable)
+        }
         _ => None,
     }
 }
@@ -1530,6 +1542,7 @@ pub(crate) async fn generate(
     approval: Approval,
     grant: Request,
     metadata: Value,
+    successor: Option<&str>,
 ) -> Result<SummaryObservation, &'static str> {
     let job = Job {
         state,
@@ -1547,9 +1560,10 @@ pub(crate) async fn generate(
         }
         automatic::Outcome::Completed => (),
     }
-    let result = job.produce().await;
+    let result = job.produce(successor).await;
     let observation = match result {
         Ok(Publication::Turn | Publication::Chapter(_)) => Some(SummaryResult::Published),
+        Ok(Publication::EstimateLimit) => Some(SummaryResult::Unavailable),
         Ok(Publication::Cached) => None,
         Err(reason) => summary_failure(reason),
     };
@@ -1564,6 +1578,7 @@ pub(crate) async fn generate(
         .await;
     }
     match result {
+        Ok(Publication::EstimateLimit) => Ok(SummaryObservation::LocalStatus),
         Err(reason @ ("unqualified" | "usage" | "duplicate" | "budget")) => {
             job.recover().await.map_err(|_| reason)?;
             Ok(SummaryObservation::ReplyFallback)
