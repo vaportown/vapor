@@ -55,10 +55,10 @@ On macOS or Linux, read `vapor opencode --help` first. If it lists the exact com
 Choose `vapor opencode setup local --json` for Ollama or `vapor opencode setup auto --json` for paid OpenRouter Auto. Only a local app or personal terminal can request this reply. An agent can use the setup commands above.
 
 <!-- claim[opencode.supervised] -->
-Exit 0 means Vapor returned one line of JSON. Check version 1, the chosen source (`ollama` or `openrouter`), and the status. For example, a busy OpenRouter account returns `{"version":1,"source":"openrouter","status":"busy"}`.
+Exit 0 means Vapor returned one line of JSON. Check version 1, the chosen source (`ollama` or `openrouter`), and the status. For example, during OpenRouter sign-in on this computer, Auto returns `{"version":1,"source":"openrouter","status":"busy"}`.
 
 <!-- claim[opencode.supervised] -->
-`busy` means wait for the current request. `review_required` means check the pending charge. Both apply only to OpenRouter. `blocked` means Vapor could not send the terminal request.
+`busy` means wait for sign-in, checkout, or the current request to finish. `review_required` means check the pending charge. Both apply only to OpenRouter. `blocked` means Vapor could not send the terminal request.
 
 <!-- claim[opencode.supervised] -->
 `requested` means the terminal reached the project folder. The person must continue there. It leaves the model choice, tool approvals, charges, and session start unconfirmed. With `unconfirmed`, a terminal may have opened. Check for it before trying again. Do the same for missing or unexpected output. Never retry automatically.
