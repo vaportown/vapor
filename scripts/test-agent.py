@@ -267,7 +267,10 @@ def replay(vapor, home, env, account, _frame, request, _running, _person):
             f"os.execve({str(vapor)!r}, sys.argv, {env!r})\n"
         )
         adapter.chmod(0o700)
-        command = ["swift", "test"]
+        # -j limits compilation only. Starting every fixture at once can
+        # starve socket greetings on a small runner. Keep the real deadlines
+        # and exercise concurrent clients explicitly inside the socket tests.
+        command = ["swift", "test", "--no-parallel"]
         if options.scratch_path:
             command.extend(["--scratch-path", options.scratch_path])
         if options.jobs:
