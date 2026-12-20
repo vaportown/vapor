@@ -73,6 +73,7 @@ async fn request(
     }
 }
 
+// spec[impl helper.small-tier+2]
 async fn check(port: u16, item: &Installed) -> Option<LocalModel> {
     // The settlement identity also contains the "ollama:" prefix.
     if item.id.len() > 128 {
@@ -211,6 +212,7 @@ impl LocalModel {
     }
 }
 
+// spec[impl helper.no-tools+3] spec[impl summary.final.harness-model+2]
 async fn run_at(
     port: u16,
     model: &LocalModel,

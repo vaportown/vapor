@@ -69,7 +69,7 @@ fn binding_key(account: &AccountRecord) -> Option<String> {
 }
 
 impl ModelRoute {
-    // spec[impl helper.small-tier] spec[impl helper.no-step-up]
+    // spec[impl helper.small-tier+2] spec[impl helper.no-step-up]
     pub fn summary_efforts(&self) -> impl Iterator<Item = &'static str> + '_ {
         vapor_proto::chapters::SUMMARY_EFFORTS
             .into_iter()
@@ -1001,7 +1001,7 @@ fn routes_at(
         {
             continue;
         }
-        // spec[impl helper.no-tools+2] spec[impl harness.slot.exclusive-switching]
+        // spec[impl helper.no-tools+3] spec[impl harness.slot.exclusive-switching]
         if (waiting.is_some() || discovery.is_summary())
             && a.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET)
             && vapor_proto::ExclusiveSlotMeta::from_record(a)

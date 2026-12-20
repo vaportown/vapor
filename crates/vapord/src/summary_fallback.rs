@@ -35,6 +35,7 @@ impl Job<'_> {
         }
     }
 
+    // spec[impl summary.final.harness-model+2]
     // spec[impl helper.vendor-setting] spec[impl helper.no-step-up]
     pub(super) async fn choose<'i>(
         &self,
@@ -182,6 +183,7 @@ impl Job<'_> {
         }
     }
 
+    // spec[impl helper.leased+2]
     async fn reserve_local(
         &self,
         model: &str,

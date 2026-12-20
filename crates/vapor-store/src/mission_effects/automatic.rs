@@ -556,6 +556,7 @@ impl VaporStore {
             .is_empty())
     }
 
+    // spec[impl helper.leased+2]
     // spec[impl summary.turn.automatic] spec[impl search.content.forget]
     pub fn reserve_summary<G>(
         &self,

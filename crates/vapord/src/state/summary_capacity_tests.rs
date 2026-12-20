@@ -84,7 +84,7 @@ async fn fixture(dir: &Path, persist: bool) -> (DaemonState, AccountRecord, Leas
     (state, account, lease)
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom] spec[verify helper.leased]
+// spec[verify summary.turn.automatic] spec[verify helper.headroom] spec[verify helper.leased+2]
 #[tokio::test]
 async fn automatic_summary_can_share_only_a_verified_idle_login() {
     let dir = tempfile::tempdir().unwrap();
