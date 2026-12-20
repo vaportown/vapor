@@ -599,7 +599,27 @@ async fn connected(
 pub(super) async fn run(action: Action) -> Result<i32, String> {
     if action == Action::Help {
         println!(
-            "{USAGE}\nRun vapor opencode for guided setup.\n  status       Show local setup and the defaults, with --json for agents\n  setup        Install and offer browser sign-in in a separate terminal\n  setup PAGE   Open login, auto, credits, or local for the person to review\n  benchmarks   Compare published scores, with --json for agents\n  --auto       Choose an open-weight model for each OpenRouter request\n  --choice     Limit Auto to a tier (light, standard, or frontier)\n  --min-terminal-score <percent>   Limit Auto to published Terminal-Bench scores\n  models       List available defaults for this OpenRouter connection\n  --model ID   Pin an eligible open-weight model by ID\n  --local      Choose installed Ollama weights on this computer\n  login        Connect OpenRouter in your browser\n  credits      Add credits in a private payment window\n  budget USD   Set a weekly allowance on this computer, or use off\n  usage        Refresh spending, credits, and pending receipts\n  resolve      Review an interrupted request or an unexpected charge\n  logout       Disconnect this computer\n  install      Install the pinned OpenCode release"
+            "{USAGE}
+Run vapor opencode for guided setup. OpenRouter bills per request.
+You review tools in OpenCode. These sessions run outside the subscription pool.
+  status       Check setup and pending reviews, with --json for agents
+  setup        Install and offer browser sign-in in a separate terminal
+  setup PAGE   Open login, auto, credits, or local for the person to review
+  setup auto --min-terminal-score <percent>   Preview Auto with a minimum score
+  benchmarks   Compare published scores, with --json for agents
+  --auto       Choose an open-weight model for each OpenRouter request
+  --choice TIER   Limit Auto to light, standard, or frontier
+  --min-terminal-score <percent>   Set a minimum published Terminal-Bench score for Auto
+  models       List available defaults for this OpenRouter connection
+  --model ID   Pin an eligible open-weight model by ID
+  --local [ID] Choose installed Ollama weights or pin one by ID
+  login        Connect OpenRouter in your browser
+  credits      Add OpenRouter credits in a private payment window
+  budget USD   Set a weekly allowance on this computer, or use off
+  usage        Refresh spending, credits, and pending receipts
+  resolve      Review an interrupted request or an unexpected charge
+  logout       Disconnect this computer
+  install      Install the pinned OpenCode release"
         );
         return Ok(0);
     }
@@ -657,8 +677,17 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
         | Action::Start(Some(_)) => {
             let login = if matches!(action, Action::Usage | Action::Models) {
                 let Some(login) = account.load()? else {
+                    let state = account.wallet.read()?;
                     if action == Action::Usage {
-                        print_ledger(&account.wallet.read()?);
+                        print_ledger(&state);
+                    }
+                    if let Some(message) = account::review(&state) {
+                        return Err(if action == Action::Usage {
+                            "OpenRouter is disconnected."
+                        } else {
+                            message
+                        }
+                        .into());
                     }
                     return Err("OpenRouter is disconnected. Run vapor opencode login.".into());
                 };

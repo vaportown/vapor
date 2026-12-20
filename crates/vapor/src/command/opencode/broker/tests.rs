@@ -47,6 +47,9 @@ enum Outcome {
     Unavailable,
     WrongModel,
     Truncated,
+    Expired,
+    HiddenBalance,
+    BalanceUnavailable,
 }
 
 struct Fixture {
@@ -94,6 +97,18 @@ impl Fixture {
                             format!("Bearer {GRANT}")
                         );
                         let result = match path.as_str() {
+                            "/api/v1/key"
+                                if matches!(mode, Outcome::Unavailable)
+                                    && count.load(Ordering::SeqCst) > 0 =>
+                            {
+                                response(StatusCode::UNAUTHORIZED, json!({}))
+                            }
+                            "/api/v1/credits"
+                                if matches!(mode, Outcome::WrongModel)
+                                    && count.load(Ordering::SeqCst) > 0 =>
+                            {
+                                response(StatusCode::PAYMENT_REQUIRED, json!({}))
+                            }
                             "/api/v1/key" => response(
                                 StatusCode::OK,
                                 json!({"data":{"usage_weekly":0,"byok_usage_weekly":0,
@@ -129,6 +144,15 @@ impl Fixture {
                                         json!("mistralai/unreviewed");
                                 }
                                 response(StatusCode::OK, catalog)
+                            }
+                            "/api/v1/credits" if matches!(mode, Outcome::Expired) => {
+                                response(StatusCode::UNAUTHORIZED, json!({}))
+                            }
+                            "/api/v1/credits" if matches!(mode, Outcome::HiddenBalance) => {
+                                response(StatusCode::FORBIDDEN, json!({}))
+                            }
+                            "/api/v1/credits" if matches!(mode, Outcome::BalanceUnavailable) => {
+                                response(StatusCode::BAD_GATEWAY, json!({}))
                             }
                             "/api/v1/credits" => response(
                                 StatusCode::OK,
@@ -376,6 +400,73 @@ async fn benchmark_minimum_survives_refresh_and_cannot_spend_past_the_allowance(
 }
 
 #[tokio::test]
+async fn checkout_cannot_overlap_a_request_or_use_an_expired_login() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let before = wallet.snapshot().unwrap();
+    let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+    for mode in [
+        Outcome::HiddenBalance,
+        Outcome::Expired,
+        Outcome::BalanceUnavailable,
+    ] {
+        let fixture = Fixture::serve(wallet.clone(), mode).await;
+        let account = super::super::Account {
+            wallet: wallet.clone(),
+            router: Router::Fixture(fixture.host),
+        };
+        let other = wallet.exclusive().unwrap();
+        let blocked = account
+            .credits(&login, || panic!("checkout overlapped another request"))
+            .await;
+        assert!(blocked.unwrap_err().contains("in progress"));
+        drop(other);
+
+        let mut opened = false;
+        let outcome = account
+            .credits(&login, || {
+                assert!(wallet.busy().unwrap());
+                opened = true;
+                Ok(())
+            })
+            .await;
+        if matches!(mode, Outcome::HiddenBalance) {
+            // A workspace can allow inference while hiding account totals.
+            assert!(opened);
+            assert!(outcome.is_ok());
+        } else {
+            assert!(!opened);
+            let message = outcome.unwrap_err();
+            assert!(message.contains(if matches!(mode, Outcome::Expired) {
+                "vapor opencode login"
+            } else {
+                "Could not refresh"
+            }));
+        }
+        assert!(!wallet.busy().unwrap());
+        assert_eq!(wallet.snapshot().unwrap(), before);
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+async fn check_review_before_checkout(wallet: &Wallet, fixture: &Fixture) {
+    let account = super::super::Account {
+        wallet: wallet.clone(),
+        router: Router::Fixture(fixture.host),
+    };
+    let before = wallet.snapshot().unwrap();
+    let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+    let message = account
+        .credits(&login, || panic!("checkout opened during review"))
+        .await
+        .err()
+        .unwrap();
+    assert!(message.contains("vapor opencode resolve"));
+    assert!(!message.contains("gen-fixture"));
+    assert_eq!(wallet.snapshot().unwrap(), before);
+}
+
+#[tokio::test]
 async fn a_zero_credit_charge_can_exceed_the_hold_and_pause_routing() {
     let root = tempfile::tempdir().unwrap();
     let wallet = ledger(root.path());
@@ -388,6 +479,7 @@ async fn a_zero_credit_charge_can_exceed_the_hold_and_pause_routing() {
     assert_eq!(state.spent, Usd::budget("0.03").unwrap());
     assert!(state.paused);
     assert!(matches!(cloud.reserve("next").await, Err(PAUSED)));
+    check_review_before_checkout(&wallet, &fixture).await;
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
 }
 
@@ -474,6 +566,7 @@ async fn a_payment_refusal_permits_a_retry_but_a_paid_response_does_not() {
     assert_eq!(wallet.read().unwrap().spent.precise(), "$0.003000000");
 }
 
+// spec[verify routing.filter.extra-billing]
 #[tokio::test]
 async fn conditional_debits_and_interrupted_stream_recovery() {
     for mode in [
@@ -490,6 +583,17 @@ async fn conditional_debits_and_interrupted_stream_recovery() {
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 1, "{reply}");
         let state = wallet.read().unwrap();
         assert_eq!(state.spent, Usd::ZERO);
+        if matches!(mode, Outcome::Interrupted | Outcome::Unavailable) {
+            check_review_before_checkout(&wallet, &fixture).await;
+            assert!(reply.contains(PENDING), "{reply}");
+            assert!(request(&s, &l, SESSION, "").await.contains(PENDING));
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+        }
+        let account = super::super::Account {
+            wallet: wallet.clone(),
+            router: Router::Fixture(fixture.host),
+        };
+        let login = Login::new(ID, GRANT.as_bytes()).unwrap();
         match mode {
             Outcome::Declined => assert!(state.pending.is_none()),
             Outcome::Interrupted => {
@@ -497,11 +601,6 @@ async fn conditional_debits_and_interrupted_stream_recovery() {
                     state.pending.unwrap().generation.as_deref(),
                     Some("gen-fixture-0")
                 );
-                let account = super::super::Account {
-                    wallet: wallet.clone(),
-                    router: Router::Fixture(fixture.host),
-                };
-                let login = Login::new(ID, GRANT.as_bytes()).unwrap();
                 account.status(&login).await.unwrap();
                 account.status(&login).await.unwrap();
                 assert_eq!(wallet.read().unwrap().spent.precise(), "$0.014000000");
@@ -509,6 +608,12 @@ async fn conditional_debits_and_interrupted_stream_recovery() {
             _ => {
                 assert!(state.pending.is_some());
                 assert!(!reply.contains("fixture-result"));
+                let message = account.status(&login).await.unwrap_err();
+                assert!(message.contains("vapor opencode resolve"), "{message}");
+                assert!(!message.contains("vapor opencode login"));
+                assert!(!message.contains("vapor opencode credits"));
+                assert_eq!(wallet.snapshot().unwrap(), state);
+                assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
             }
         }
     }

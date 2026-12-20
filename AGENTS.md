@@ -224,6 +224,9 @@ bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vapo
 bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vaportown-vlint-0.10.0.tgz vlint walk find-session
 ```
 
+<!-- claim[opencode.supervised] -->
+Run [`vlint walk opencode-session`](scripts/opencode-onboarding.py) on loopback with port 11434 free.
+
 On macOS with Xcode 16 or later, run `cargo build --locked -p vapor -p vapord` and `vlint walk use-agent-sdk`. The Swift replay uses a private socket and scripted clients. It opens no windows and needs no sign-in or model download.
 
 Use `vlint walk expand-browser-tab` on any terminal platform to check a local page preview, zoom, pan and recovery after navigation. The walkthrough supplies a synthetic JPEG and Browser replies. It requires no desktop window or live credentials. A real preview needs the person's local Vapor Browser. It does not qualify WebRTC or remote input.

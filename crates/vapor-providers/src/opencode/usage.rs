@@ -122,6 +122,7 @@ pub fn recovery_charge(response: &Value, id: &str, model: &str, canonical: &str)
 
 pub const INVALID: &str =
     "OpenRouter returned an incomplete or unexpected stream. Check vapor opencode usage.";
+pub const LOCAL: &str = "Ollama did not complete the local request. Check the installed model.";
 const LINE_LIMIT: usize = 1024 * 1024;
 
 /// OpenRouter sends one JSON value per data line. No partial event reaches
@@ -142,7 +143,7 @@ impl Stream {
     }
 
     pub fn local(&mut self, bytes: &[u8], model: &str) -> Result<Vec<Value>, &'static str> {
-        self.decode(bytes, None, model)
+        self.decode(bytes, None, model).map_err(|_| LOCAL)
     }
 
     fn decode(
@@ -168,6 +169,11 @@ impl Stream {
                     return Err(INVALID);
                 }
                 if body == b"[DONE]" {
+                    // OpenRouter also needs a receipt. For Ollama, this is
+                    // the last chance to reject a prematurely closed answer.
+                    if offer.is_none() && !self.finished {
+                        return Err(LOCAL);
+                    }
                     self.done = true;
                 } else {
                     let event: Value = serde_json::from_slice(body).map_err(|_| INVALID)?;
@@ -186,7 +192,6 @@ impl Stream {
                     let reported = event["model"].as_str().ok_or(INVALID)?;
                     if !offer.map_or(reported == model, |o| o.recognizes(reported))
                         || !event["error"].is_null()
-                        || !event["choices"].is_array()
                         || self
                             .generation
                             .as_deref()
@@ -194,17 +199,23 @@ impl Stream {
                     {
                         return Err(INVALID);
                     }
+                    let choices = event["choices"].as_array().ok_or(INVALID)?;
                     self.generation.get_or_insert_with(|| id.to_owned());
-                    if offer.is_some() {
-                        let choices = event["choices"].as_array().ok_or(INVALID)?;
-                        if choices.len() > 1 || (self.finished && !choices.is_empty()) {
-                            return Err(INVALID);
-                        }
-                        self.finished |= choices
-                            .first()
-                            .is_some_and(|c| finished(&c["finish_reason"]));
+                    if choices.len() > 1 || (self.finished && !choices.is_empty()) {
+                        return Err(INVALID);
                     }
-                    if self.finished
+                    if let Some(choice) = choices.first() {
+                        let reason = &choice["finish_reason"];
+                        if offer.is_none()
+                            && !reason.is_null()
+                            && !matches!(reason.as_str(), Some("stop" | "tool_calls" | "length"))
+                        {
+                            return Err(LOCAL);
+                        }
+                        self.finished = finished(reason);
+                    }
+                    if offer.is_some()
+                        && self.finished
                         && let Some(value) = event["usage"].get("cost")
                     {
                         let usage = &event["usage"];
@@ -342,6 +353,41 @@ mod tests {
             assert_eq!(s.generation.as_deref(), Some("gen-7"));
             assert_eq!(s.receipt().unwrap().precise(), "$0.003000000");
             assert!(s.push(SSE, &offer).is_err());
+        }
+    }
+
+    #[test]
+    fn local_stream_needs_a_single_finished_choice_and_never_a_charge() {
+        let event = |choices: Value| {
+            let data = json!({"id":"chat-1","model":"local","choices":choices,"usage":{"cost":1}});
+            format!("data: {data}\n\n")
+        };
+        let partial = event(json!([{"delta":{"content":"partial"},"finish_reason":null}]));
+        let stop = event(json!([{"finish_reason":"stop"}]));
+        let done = "data: [DONE]\n\n";
+        for prefix in [
+            String::new(),
+            partial.clone(),
+            event(json!([{"finish_reason":"error"}])),
+            event(json!([{"finish_reason":"stop"},{"finish_reason":"stop"}])),
+            format!("{stop}{partial}"),
+        ] {
+            let mut stream = Stream::default();
+            let wire = format!("{prefix}{done}");
+            assert_eq!(stream.local(wire.as_bytes(), "local"), Err(LOCAL), "{wire}");
+            assert!(!stream.ended());
+        }
+
+        for reason in ["stop", "tool_calls", "length"] {
+            let finish = event(json!([{"finish_reason":reason}]));
+            let usage = event(json!([]));
+            let wire = format!("{partial}{finish}{usage}{done}");
+            let mut stream = Stream::default();
+            for byte in wire.as_bytes().chunks(1) {
+                stream.local(byte, "local").unwrap();
+            }
+            assert!(stream.ended());
+            assert_eq!(stream.receipt(), None);
         }
     }
 
