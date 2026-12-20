@@ -1,9 +1,9 @@
 {
   "agents.sdk": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "Verified the v0.7.77 tag at ffba75fe7df152826fd72ed3dee970355d8f922f and the exact SwiftPM revision. ClipCheck built offline against Swift sources archived from that commit. The duration example rejected a correct guess without a call, an unknown tool, duplicate calls, and a third turn. It displayed the measured nine seconds even when the final reply said twenty. Rechecked Client.swift blob 2822d209 with a private daemon and scripted clients in the use-agent-sdk journey. First reproduced five malformed reasoning prefixes passing all three setup paths. All 67 Swift tests then passed, including these cases, six languages, blank and echoed turns, invalid tool text, private sockets, cancellation, and changed approvals. Compiled the guide snippets. Replayed setup, file review, creation, undo, and the exact canceled preview for all three hosted clients. Each completed a two-turn tool exchange and sent each approved request once. These checks used synthetic data, without live providers, installed weights or a signed app.",
-    "fingerprint": "06e790d28dd54119afd7d6d421385f156d615bda4b53c5c6a63ed8938ac90246"
+    "date": "2026-12-20",
+    "evidence": "Checked the common Codex helper arguments on 47fd1ebb plus this change. A scripted client first rejected the old search switch. Real Codex 0.179.0 with an isolated loopback server emitted a deprecation warning on all five old invocations. The fixed app and three supported approval invocations completed without it. The unsupported model kept its separate error. All eight approval requests sent the same schema. Search remains disabled, and any tool activity or warning item still fails the reply. The use-agent-sdk replay on a private daemon passed all 67 Swift tests, one call per approval, setup, cancellation, file review and undo, and a two-turn exchange per provider. The example rejects guessed duration and measures the selected clip. No live data or credentials in the replay.",
+    "fingerprint": "7f9efb64b3ff22c4898b319dfe0625ac72a7a431fa9c07e684dc9a442eb53665"
   },
   "apps.terminal": {
     "assessment": "supported",

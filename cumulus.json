@@ -92,6 +92,7 @@
         {"path": "swift/VaporAgents/WorkspaceFiles.swift"},
         {"path": "swift/AgentExample/AgentExample.swift"},
         {"path": "crates/vapor/src/command/agent.rs"},
+        {"path": "crates/vapor-providers/src/judge.rs", "range": {"start": "fn isolated_codex_argv(model: Option<&str>, schema_path: Option<&Path>) -> Vec<String> {", "end": "/// The verdict text inside a client's JSON envelope: its structured output when it has one,"}},
         {"path": "crates/vapor-providers/src/judge/agent.rs"}
       ],
       "targets": [

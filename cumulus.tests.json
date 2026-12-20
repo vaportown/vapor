@@ -65,6 +65,12 @@
         "opencode.supervised"
       ]
     },
+    "agents.codex-search": {
+      "path": "crates/vapor-providers/src/judge.rs",
+      "before": "r#\"web_search=\"disabled\"\"#.into(),",
+      "after": "r#\"web_search=\"cached\"\"#.into(),",
+      "expect": ["agents.sdk"]
+    },
     "agents.approval": {
       "path": "swift/VaporAgents/Client.swift",
       "before": "guard !preview.requiresConsent || consentID == preview.id else { throw AgentError.consentRequired }",

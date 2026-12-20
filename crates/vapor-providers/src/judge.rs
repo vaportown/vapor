@@ -3317,37 +3317,31 @@ fn isolated_codex_argv(model: Option<&str>, schema_path: Option<&Path>) -> Vec<S
         "--ignore-user-config".into(),
         "--ignore-rules".into(),
         "--skip-git-repo-check".into(),
-        "--disable".into(),
-        "shell_tool".into(),
-        "--disable".into(),
-        "unified_exec".into(),
-        "--disable".into(),
-        "web_search".into(),
-        "--disable".into(),
-        "browser_use".into(),
-        "--disable".into(),
-        "computer_use".into(),
-        "--disable".into(),
-        "apps".into(),
-        "--disable".into(),
-        "plugins".into(),
+        "--no-subagents".into(),
+        // Codex 0.179 reports the old feature switch as an error item
+        // before the turn. Both readers reject that stream, even on success.
+        "-c".into(),
+        r#"web_search="disabled""#.into(),
     ];
+    // The judge needs structured output, with the same limits as the app.
+    for capability in [
+        "shell_tool",
+        "unified_exec",
+        "browser_use",
+        "computer_use",
+        "apps",
+        "plugins",
+        "view_image",
+        "image_generation",
+        "memories",
+        "goals",
+    ] {
+        argv.extend(["--disable".into(), capability.into()]);
+    }
     if let Some(path) = schema_path {
         argv.extend([
             "--output-schema".into(),
             path.to_string_lossy().into_owned(),
-        ]);
-    } else {
-        argv.extend([
-            "--no-subagents".into(),
-            "--disable".into(),
-            "view_image".into(),
-            "--disable".into(),
-            "image_generation".into(),
-            "--disable".into(),
-            "memories".into(),
-            "-c".into(),
-            r#"web_search="disabled""#.into(),
         ]);
     }
     argv.extend([
@@ -3587,9 +3581,32 @@ mod tests {
         let codex = codex_judge_argv(Some("gpt-6.1-terra"), Path::new("/tmp/s.json"));
         assert_eq!(codex[0], "exec");
         assert!(codex.windows(2).any(|w| w == ["--sandbox", "read-only"]));
-        assert!(codex.windows(2).any(|w| w == ["--disable", "shell_tool"]));
-        assert!(codex.windows(2).any(|w| w == ["--disable", "browser_use"]));
-        assert!(codex.windows(2).any(|w| w == ["--disable", "web_search"]));
+        assert!(
+            codex
+                .windows(2)
+                .any(|w| w == ["--output-schema", "/tmp/s.json"])
+        );
+        assert!(codex.contains(&"--no-subagents".into()));
+        for capability in [
+            "shell_tool",
+            "unified_exec",
+            "browser_use",
+            "computer_use",
+            "apps",
+            "plugins",
+            "view_image",
+            "image_generation",
+            "memories",
+            "goals",
+        ] {
+            assert!(codex.windows(2).any(|w| w == ["--disable", capability]));
+        }
+        assert!(!codex.windows(2).any(|w| w == ["--disable", "web_search"]));
+        assert!(
+            codex
+                .windows(2)
+                .any(|w| w == ["-c", r#"web_search="disabled""#])
+        );
         assert!(codex.windows(2).any(|w| w == ["-c", "mcp_servers={}"]));
         assert!(codex.contains(&"--ephemeral".to_string()));
         assert!(codex.contains(&"--ignore-user-config".to_string()));
@@ -4553,6 +4570,8 @@ mod tests {
                 rationale: "Runs unit tests.".into()
             })
         );
+        let warning = r#"{"type":"item.completed","item":{"type":"error","severity":"warning","message":"deprecated option"}}"#;
+        assert!(parse_codex_jsonl(format!("{warning}\n{jsonl}").as_bytes()).is_err());
         for (reason, expected) in [
             ("rate_limit_error", "the reviewer reported a usage limit"),
             ("model_not_found", "model_unavailable"),
