@@ -354,9 +354,13 @@ def replay(vapor, opencode, home, unit):
                      "--local", "fixture/one", status=1)
             require(not local.models, "Incomplete metadata led to inference")
             local.incomplete = None
+            local_picker(play, local)
+            require(not local.models and path.read_bytes() == snapshot,
+                    "Local selection sent a prompt or changed a paid hold")
             local.paths.clear()
             if unit:
                 path.write_text(json.dumps(dict(pending, connection=None)))
+                local.alternative = "tools"
                 for width in (60, 120):
                     workspace(unit, env, home, width)
                     require(json.loads(path.read_bytes()) == dict(pending, connection=None),
@@ -366,6 +370,7 @@ def replay(vapor, opencode, home, unit):
                 print("Cancellation, draft recovery, and local handoff passed at 60 and 120 columns.",
                       flush=True)
                 local.models.clear()
+                local.alternative = None
                 path.write_bytes(snapshot)
             for width in (60, 120):
                 play([(b"choose a source", b"l\r"), (b"number or filter", b"1\r"),
@@ -389,6 +394,39 @@ def replay(vapor, opencode, home, unit):
             require(path.read_bytes() == snapshot, "Local sessions changed an OpenRouter hold")
         finally:
             local.shutdown()
+
+
+def local_picker(play, local):
+    # Both tags look valid until Ollama describes the selected weights.
+    first = (b"number or filter", b"1\r")
+    retry = b"choose another local model"
+    rejected = [first, (b"fixture/alternative", b""), (b"does not support tools", b"")]
+    lookup = ["/api/tags", "/api/show"]
+    for width in (60, 120):
+        local.alternative = "tools"
+        for cancel in (b"\r", b"q\r", b"\x1b", b"\x04", b"\x03"):
+            local.paths.clear()
+            play(rejected + [(retry, cancel)], "--local", width=width, restore=True)
+            require(local.paths == lookup, "Cancelled selection refreshed or probed another model")
+        local.paths.clear()
+        play([(b"does not support tools", b"")], "--local", "fixture/alternative",
+             status=1, width=width)
+        require(local.paths == lookup, "A pin selected a different local model")
+        local.paths.clear()
+        play([(b"choose a source", b"l\r")] + rejected + [(retry, b"y\r"),
+              (b"number or filter", b"2\r"), (b"ollama \xc2\xb7 fixture/one", b""),
+              (b"start in this folder", b"n\r")], width=width)
+        require(local.paths == lookup * 2, "Expected one fresh lookup per selection")
+    local.alternative = "withdrawn"
+    local.paths.clear()
+    play([first, (b"no longer available", b""), (retry, b"y\r"),
+          (b"of 1", b""), first, (b"start in this folder", b"n\r")], "--local")
+    require(local.paths == lookup * 2, "Picker reused a stale model list")
+    local.alternative = "malformed"
+    local.paths.clear()
+    play([first, (b"could not read model details", b"")], "--local", status=1)
+    require(local.paths == lookup, "Invalid metadata led to a retry")
+    local.alternative = None
 
 
 def cancel_setup(unit, env, home, width):
@@ -432,12 +470,15 @@ def workspace(unit, env, home, width):
         (b"o opencode", b"o"), (b"choose a source", b"l\r"),
         (b"number or filter", b"\x1b"),
         (b"o opencode", b"o"), (b"choose a source", b"l\r"),
-        (b"number or filter", b"1\r"), (b"start in this folder", b"y\x03"),
+        (b"number or filter", b"1\r"), (b"choose another local model", b"\x04"),
+        (b"o opencode", b"n"), (b"draft-fixture", b"\x1b"), (b"open draft", b"2"),
+        (b"o opencode", b"o"), (b"choose a source", b"l\r"),
+        (b"number or filter", b"2\r"), (b"start in this folder", b"y\x03"),
         (b"o opencode", b"n"), (b"draft-fixture", b"\x1b"),
         (b"open draft", b"2"), (b"o opencode", b"o"),
-        (b"choose a source", b"l\r"), (b"number or filter", b"1\r"),
+        (b"choose a source", b"l\r"), (b"number or filter", b"2\r"),
         (b"start in this folder", b"n\r"), (b"o opencode", b"o"),
-        (b"choose a source", b"l\r"), (b"number or filter", b"1\r"),
+        (b"choose a source", b"l\r"), (b"number or filter", b"2\r"),
         (b"start in this folder", b"y\r"), (b"ollama", b"show folder"),
         (b"folder", b"\r"), (b"pwd", None),
     ], 0)
@@ -469,15 +510,27 @@ class Local(runpy.run_path(str(Path(__file__).with_name("opencode-protocol.py"))
         if self.path != "/api/tags":
             self.send_error(404)
             return
+        names = ["fixture/cloud", "fixture/one"]
+        if getattr(self.server, "alternative", None):
+            names.append("fixture/alternative")
         self.send_json({"models": [
             {"name": name, "model": name, "size": 1000, "digest": "a"*64}
-            for name in ["fixture/cloud", "fixture/one"]
+            for name in names
         ]})
 
     def do_POST(self):
         if self.path == "/api/show":
             self.server.paths.append(self.path)
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if body["model"] == "fixture/alternative":
+                if self.server.alternative == "withdrawn":
+                    self.server.alternative = None
+                    self.send_error(404)
+                elif self.server.alternative == "malformed":
+                    self.send_json({"capabilities": "private fixture detail"})
+                else:
+                    self.send_json({"capabilities": ["completion"]})
+                return
             require(body["model"] == "fixture/one", "Wrong model metadata")
             self.send_json({"capabilities": ["completion", "tools"], "model_info": {
                 "llama.context_length": 65536, "general.parameter_count": self.server.parameters,

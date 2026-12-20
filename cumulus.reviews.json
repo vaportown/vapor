@@ -488,8 +488,8 @@
   "opencode.supervised": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "Compared the archived Vapor 0.7.76 OpenCode login and separate profile with the managed path and password-store logout since 0.7.77. Verified both guide links and rendered the Markdown. Signed Linux ARM64 0.7.79 in an isolated guest rejected logout during a request. A synthetic password store verified targeted removal and a retry after failure. The allowance, pending receipt, and four old-profile markers survived. Checked local-only selection, weekly recovery and draft preservation with the pinned OpenCode 2.6.4 terminal replay at 60 and 120 columns on the release candidate. Windows CI rejected eight unsupported commands before creating a profile. No personal credentials, provider changes, checkout or remote inference. The terminal status and handoff change passed 31 focused tests and the OpenCode 2.6.4 replay at 60 and 120 columns, including a fresh home, a live request, an unreadable ledger, permission denial, and saved drafts. Status names both local commands and defers the model check to launch. Login guidance stays with the paid route.",
-    "fingerprint": "057d31c572bc23d59e31ad947f277d67344fe8087b09d7bc50c6bdb51a2c1f66"
+    "evidence": "Reviewed the local picker and guide on 9d016009 with this change. On signed 0.7.80 an installed model without tools closed the menu. At 60 and 120 columns on macOS and Linux, the revised menu identified the problem, canceled safely, and fetched fresh choices only on request. A pin, damaged reply, and two slow lookups stopped before inference. The workspace kept the draft and the OpenRouter hold stayed unchanged. In the Mac replay the three simulated Auto routes produced four receipts and blocked the fifth call. No provider login or payment was involved.",
+    "fingerprint": "a7d9d2056fb7e3725ca0041b8eb452bb748bd33067f5b85dd891f4a69ca87203"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -572,8 +572,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "Verified the CI commands and all 46 review.passages edits on Cumulus 0.16.0. The Field guide passage lost coverage on move and regained it after moving the selector. Exact and edited Markdown exclusions failed. The rollback and CLI heading edits reopened reviews outside the source filter, and expired or missing pro.monthly evidence blocked approval. The 1967 shared cases and 22 unchanged journey edits passed on 0.16 and 0.18. With 150 extra journeys, the combined run hit its scan limit but both split runs passed. All 71 CI scope tests passed. The status step now belongs to opencode.supervised. The false login requirement in the new mutation reopens that review. All 1975 shared cases and 23 journey probes passed on Cumulus 0.16.0.",
-    "fingerprint": "9a27972ae8f95a7061ec44e25ca61b0436436f4c838c1f37eebda6fe3e62730b"
+    "evidence": "Verified the CI commands and all 46 review.passages edits on Cumulus 0.16.0. The Field guide passage lost coverage on move and regained it after moving the selector. Exact and edited Markdown exclusions failed. The rollback and CLI heading edits reopened reviews outside the source filter, and expired or missing pro.monthly evidence blocked approval. The 1967 shared cases and 22 unchanged journey edits passed on 0.16 and 0.18. With 150 extra journeys, the combined run hit its scan limit but both split runs passed. All 71 CI scope tests passed. On 9d016009 with the local chooser change, a false OpenRouter requirement in status and a false paid fallback in the model picker each reopened only opencode.supervised. Cumulus 0.16.0 and 0.18.0 passed all 1,975 shared cases and 24 journey probes.",
+    "fingerprint": "a17164260c35a0e370905cca0ae41aa5f2eeb4dacfe48768c340be75b4e32396"
   },
   "rex.recovery": {
     "assessment": "supported",

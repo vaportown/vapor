@@ -6,6 +6,13 @@
       "expect": ["opencode.supervised"],
       "expectBroken": []
     },
+    "opencode.local-chooser": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/opencode-session/steps/7/expect",
+      "value": "A failed Ollama selection sends the draft to OpenRouter.",
+      "expect": ["opencode.supervised"],
+      "expectBroken": []
+    },
     "development.first-run-command": {
       "path": "vlint.journeys.json",
       "pointer": "/journeys/first-run/run",
