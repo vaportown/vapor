@@ -1,4 +1,11 @@
 {
+    "opencode.local-status": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/opencode-session/steps/0/expect",
+      "value": "Status verifies local models and requires an OpenRouter login.",
+      "expect": ["opencode.supervised"],
+      "expectBroken": []
+    },
     "development.first-run-command": {
       "path": "vlint.journeys.json",
       "pointer": "/journeys/first-run/run",
