@@ -56,21 +56,26 @@ FROM _vapor_outbox;
 CREATE VIEW IF NOT EXISTS _vapor_upload_sources AS
 SELECT c.local_seq, c.category, c.table_name, c.pk,
     CASE WHEN c.category<>0 THEN json_array(c.namespace,c.table_name,c.pk) END AS record,
-    CASE
-    WHEN c.category=0 THEN NULL
-    WHEN c.category=1 AND c.table_name='core_record_facets'
+    -- SQLite expands each reference to the category into a full key check.
+    -- A simple CASE evaluates it once per source lookup.
+    CASE c.category
+    WHEN 0 THEN NULL
+    WHEN 1 THEN CASE WHEN c.table_name='core_record_facets'
         THEN json_array('core','core_tasks',json_extract(c.pk,'$[1]'))
-    WHEN c.category=2 AND c.table_name IN ('posts','core_record_facets') THEN
-        (SELECT json_array('plugin:forum','threads',thread_id) FROM plugin_forum__posts
-         WHERE id=CASE c.table_name WHEN 'posts' THEN c.pk ELSE json_extract(c.pk,'$[1]') END)
-    WHEN c.category=2 AND c.table_name='answer_revisions' THEN
-        (SELECT json_array('plugin:forum','questions',question_id)
-         FROM plugin_forum__answer_revisions WHERE id=c.pk)
-    WHEN c.category=2 AND c.table_name='decisions' AND json_valid(c.envelope_json) THEN
-        CASE WHEN json_extract(c.envelope_json,'$.answer_revision_id') IS NOT NULL THEN
+        ELSE json_array(c.namespace,c.table_name,c.pk) END
+    WHEN 2 THEN CASE
+        WHEN c.table_name IN ('posts','core_record_facets') THEN
+            (SELECT json_array('plugin:forum','threads',thread_id) FROM plugin_forum__posts
+             WHERE id=CASE c.table_name WHEN 'posts' THEN c.pk ELSE json_extract(c.pk,'$[1]') END)
+        WHEN c.table_name='answer_revisions' THEN
             (SELECT json_array('plugin:forum','questions',question_id)
-             FROM plugin_forum__answer_revisions
-             WHERE id=json_extract(c.envelope_json,'$.answer_revision_id'))
+             FROM plugin_forum__answer_revisions WHERE id=c.pk)
+        WHEN c.table_name='decisions' AND json_valid(c.envelope_json) THEN
+            CASE WHEN json_extract(c.envelope_json,'$.answer_revision_id') IS NOT NULL THEN
+                (SELECT json_array('plugin:forum','questions',question_id)
+                 FROM plugin_forum__answer_revisions
+                 WHERE id=json_extract(c.envelope_json,'$.answer_revision_id'))
+            ELSE json_array(c.namespace,c.table_name,c.pk) END
         ELSE json_array(c.namespace,c.table_name,c.pk) END
     ELSE json_array(c.namespace,c.table_name,c.pk) END AS source
 FROM _vapor_upload_categories c;
