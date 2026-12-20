@@ -28,6 +28,8 @@ sqlite-backup = ["sqlite", "rusqlite/backup"]
 secrets = ["dep:base64", "dep:rand", "dep:sha2", "dep:zeroize"]
 # Handing a wrapped client's terminal to a newer copy of the wrapper across exec.
 pty-handover = ["dep:portable-pty", "dep:anyhow"]
+# One-shot desktop commands can remove their private files before terminating.
+termination-cleanup = ["dep:signal-hook"]
 # Test builds only: the connection store is the in-memory one, and opening a platform
 # store panics. The daemon's dev-dependencies turn it on for every workspace test build.
 test-store = ["secrets"]
@@ -53,6 +55,7 @@ rusqlite = { version = "0.41", optional = true, features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+signal-hook = { version = "0.3", optional = true }
 rustix = { version = "1.1.6", features = ["event", "fs", "termios"] }
 sha2.workspace = true
 socket2 = "0.6.5"
