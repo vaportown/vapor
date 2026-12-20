@@ -162,6 +162,7 @@ for m in re.finditer(r"PERF_METRIC\s+([a-z0-9_]+)=([0-9.]+)", perf_out):
 rows = []
 failures = []
 ratchets = []
+durable_overrun = False
 
 known = {"linux", "macos", "linux-peers", "linux-static", "linux-shadow", "linux-vocab", "linux-client", "linux-approval"}
 for key, spec in budgets.items():
@@ -202,10 +203,15 @@ for key, spec in budgets.items():
         goal_str = f">= {goal} {unit}"
         suggested = round(actual * 0.8, 1)
 
-    status = "FAIL" if not ok else ("RATCHET" if headroom >= ratchet_ratio else "OK")
+    # The same durable append can see very different disk service times.
+    # budgets.json asks us to consider this hint only on a slow disk.
+    suggest = headroom >= ratchet_ratio and key != "event_append_us_p95"
+    status = "FAIL" if not ok else ("RATCHET" if suggest else "OK")
     if not ok:
         failures.append(f"{key}: {actual} {unit} violates {limit_str}")
-    elif headroom >= ratchet_ratio:
+        if key == "event_append_us_p95":
+            durable_overrun = True
+    elif suggest:
         ratchets.append(f"{key}: {actual} {unit} ({int(headroom * 100)}% headroom — consider ratcheting to {suggested} {unit})")
 
     rows.append(f"| `{key}` | **{actual} {unit}** | {limit_str} | {goal_str} | {status} |")
@@ -222,6 +228,26 @@ lines = [
     *rows,
     "",
 ]
+if timings_only and durable_overrun:
+    import subprocess, tempfile
+
+    # Run once, after the decision. The control can neither replace Vapor's
+    # measurement nor turn a failed job green, even if it times out.
+    context = [f"{label} {measured[key]} us" for key, label in [
+        ("event_append_us_p99", "durable p99"),
+        ("event_append_memory_us_p95", "in-memory p95"),
+    ] if key in measured]
+    if context:
+        lines.append("Event append, independent best results · " + ", ".join(context))
+    control = os.path.join(os.path.dirname(cfg_path), "scripts", "append-wal-control.py")
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            sample = subprocess.run([sys.executable, "-IB", control, folder],
+                                    capture_output=True, text=True, check=True, timeout=5)
+            lines.append("SQLite WAL control after failure · " + sample.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        lines.append("SQLite WAL control unavailable. The original failure stands.")
+    lines.extend(["Compare disk and memory results on matching code before changing the limit.", ""])
 if ratchets:
     lines.append("**Ratchet opportunities (>20% headroom):**")
     lines.extend(f"- {r}" for r in ratchets)
