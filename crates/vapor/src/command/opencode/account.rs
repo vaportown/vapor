@@ -27,21 +27,42 @@ pub(super) fn amount(raw: &str) -> Result<Option<Usd>, String> {
     Usd::budget(raw).map(Some).ok_or_else(|| BUDGET.into())
 }
 
-pub(super) fn choose_limit(current: Option<Usd>) -> Result<Option<Usd>, String> {
+pub(super) enum LimitChoice {
+    Cancel,
+    Apply(Option<Usd>),
+}
+
+fn limit_answer(prompt: &str) -> Result<Option<String>, String> {
+    Ok(ask(prompt)?.filter(|reply| !reply.eq_ignore_ascii_case("q")))
+}
+
+pub(super) fn choose_limit(current: Option<Usd>) -> Result<LimitChoice, String> {
     eprintln!(
         "\nChoose a weekly allowance in USD for this computer.\nIt resets Monday at 00:00 UTC. Vapor counts OpenRouter\ncharges and any direct provider costs it reports.\nOther apps and devices can spend separately."
     );
     if let Some(limit) = current {
         eprintln!("Press Enter to keep {limit} per week.");
     }
+    eprintln!("Enter an amount such as 5, or off for no limit.");
     loop {
-        let raw = ask("Weekly USD · enter an amount such as 5, or off for no limit")?;
+        let Some(raw) = limit_answer("Weekly USD · q cancels")? else {
+            return Ok(LimitChoice::Cancel);
+        };
         if raw.is_empty() && current.is_some() {
-            return Ok(current);
+            return Ok(LimitChoice::Apply(current));
         }
         match amount(&raw) {
-            Ok(None) if !confirm("Allow spending without a weekly Vapor limit? [y/N]")? => continue,
-            Ok(choice) => return Ok(choice),
+            Ok(None) => {
+                let Some(answer) =
+                    limit_answer("Allow spending without a weekly Vapor limit? [y/N]")?
+                else {
+                    return Ok(LimitChoice::Cancel);
+                };
+                if matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes") {
+                    return Ok(LimitChoice::Apply(None));
+                }
+            }
+            Ok(choice) => return Ok(LimitChoice::Apply(choice)),
             Err(message) => eprintln!("{message}"),
         }
     }
@@ -270,7 +291,7 @@ pub(super) struct Account {
 
 impl Account {
     pub(super) fn load(&self) -> Result<Option<Login>, String> {
-        let state = self.wallet.read()?;
+        let state = self.wallet.snapshot()?;
         let Some(id) = &state.connection else {
             return Ok(None);
         };
@@ -290,14 +311,16 @@ impl Account {
 
     pub(super) async fn connect(&self) -> Result<Option<Login>, String> {
         let _lock = self.wallet.exclusive()?;
-        let state = self.wallet.read()?;
+        let state = self.wallet.snapshot()?;
         if let Some(message) = review(&state) {
             return Err(message.into());
         }
         if state.connection.is_some() && !confirm("Replace the saved OpenRouter sign-in? [y/N]")? {
             return Ok(None);
         }
-        let limit = choose_limit(state.limit)?;
+        let LimitChoice::Apply(limit) = choose_limit(state.limit)? else {
+            return Ok(None);
+        };
         eprintln!(
             "Vapor saves this connection in the system password store.\nOpenRouter handles sign-in, credits, and charges."
         );

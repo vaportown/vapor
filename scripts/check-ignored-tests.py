@@ -59,6 +59,8 @@ BY_HAND = {
         "prints the lowest qualifying crash and liar seeds for a person to pin; it asserts nothing",
     ("crates/vapor/src/command/opencode/broker/tests.rs", "standalone_openrouter"):
         "scripts/opencode-onboarding.py drives the pinned OpenCode binary in an isolated terminal",
+    ("crates/vapor/src/command/opencode/broker/tests.rs", "standalone_workspace"):
+        "scripts/opencode-onboarding.py drives first run and Pool recovery in an isolated terminal",
     ("crates/vapor/src/client.rs", "installed_tls_transport_reaches_public_health_from_async_and_blocking_clients"):
         "needs the installed TLS helper and the public health endpoint",
     ("crates/vapord/src/rex_client.rs", "focus_script_on_a_rex_server"):
