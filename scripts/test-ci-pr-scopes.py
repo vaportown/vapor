@@ -7,11 +7,13 @@ from pathlib import Path
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "local_files", "paired_preview", "client", "release", "release_version", "apple_sdk", "windows"}
@@ -22,6 +24,33 @@ def run_block(marker):
     lines = step.split("        run: |\n", 1)[1].splitlines()
     end = next((i for i, line in enumerate(lines) if line.strip() and not line.startswith("          ")), len(lines))
     return textwrap.dedent("\n".join(lines[:end]))
+
+
+class JourneyClaims(unittest.TestCase):
+    def test_ci_and_preflight_keep_the_map_probes_after_all_shared_cases(self):
+        root = WORKFLOW.parents[2]
+        command = "python3 -IB scripts/check-journey-claims.py"
+        step = run_block("- name: Check which claims each source edit affects")
+        self.assertIn("cumulus test\n" + command, step)
+        self.assertIn("cumulus test && " + command, (root / "scripts/preflight.sh").read_text())
+        self.assertIn("cumulus test\n" + command, (root / "AGENTS.md").read_text())
+        runner = runpy.run_path(str(root / "scripts/check-journey-claims.py"))
+        cases = json.loads(runner["CASES"].read_bytes())
+        self.assertGreaterEqual(len(cases), 22)
+        self.assertGreaterEqual(sum(not case["expect"] for case in cases.values()), 3)
+        self.assertGreaterEqual(sum(bool(case.get("expectBroken")) for case in cases.values()), 8)
+
+        # A missing break, a passage reported as a source, and an invalid
+        # probe of a quiet control must each fail the step.
+        for name, status in [("terminal.regular-image", 0), ("terminal.regular-action", 0),
+                             ("terminal.other-screen", 2)]:
+            case = cases[name]
+            report = {"path": case["path"], "source": case["expect"], "document": [],
+                      "affected": case["expect"], "broken": []}
+            result = subprocess.CompletedProcess([], status, json.dumps(report), "")
+            with self.subTest(name=name), patch("subprocess.run", return_value=result):
+                with self.assertRaises(ValueError):
+                    runner["probe"]((name, case))
 
 
 class MacSmokeProfile(unittest.TestCase):

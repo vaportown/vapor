@@ -2087,7 +2087,7 @@ impl RexClient for MockRexClient {
         let pause = self.inner.lock().unwrap().inspect_receipt.take();
         if let Some((started, finish)) = pause {
             started.send(()).unwrap();
-            finish.recv().unwrap();
+            finish.recv_timeout(Duration::from_secs(10)).unwrap();
         }
         let st = self.inner.lock().unwrap();
         Ok(st

@@ -178,9 +178,13 @@ Use [Cumulus](https://github.com/vaportown/cumulus) 0.16 or later to compare the
 ```sh
 cumulus affected --since origin/main --selectors
 cumulus test
+python3 -IB scripts/check-journey-claims.py
 cumulus coverage --since origin/main --fail-on-loss --fail-on-exclusion --candidates
 cumulus check --require-reviews --since origin/main --summary
 ```
+
+<!-- claim[review.passages] -->
+Keep edits to `vlint.journeys.json` in the [journey cases](scripts/fixtures/terminal-journey-mutations.json). The script runs each edit with `cumulus probe` so the growing map has a separate scan budget for each case.
 
 <!-- claim[review.passages] -->
 Start with `affected` to include edited passages and reviews that have come due. Add `--changes-only` to isolate changed sources and their dependents. A review can have no source findings when only the wording changes. The required check can fail on a missing or expired review outside your diff.

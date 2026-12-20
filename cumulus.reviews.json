@@ -571,9 +571,9 @@
   },
   "review.passages": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "With Cumulus 0.16.0 from the pinned release I replayed the Field guide and all 46 edits for this claim on ffba75fe with the version selector. The withdrawal edit and the CLI heading reopened their passages outside the source filter. Expired and missing pricing reviews each blocked the check. Moving a paragraph lost coverage until I moved its marker. An exact move outside Markdown failed. An edited move appeared as unregistered.",
-    "fingerprint": "7096c5f6013db39e7ceeaa2217587da231d6706a87aedd544288857a7816ffb5"
+    "date": "2026-12-20",
+    "evidence": "Verified the CI commands and all 46 review.passages edits on Cumulus 0.16.0. The Field guide passage lost coverage on move and regained it after moving the selector. Exact and edited Markdown exclusions failed. The rollback and CLI heading edits reopened reviews outside the source filter, and expired or missing pro.monthly evidence blocked approval. The 1967 shared cases and 22 unchanged journey edits passed on 0.16 and 0.18. With 150 extra journeys, the combined run hit its scan limit but both split runs passed. All 71 CI scope tests passed.",
+    "fingerprint": "b58ae4db267206fa119be3b369016836f630a0d99cecffc232fe684de2684987"
   },
   "rex.recovery": {
     "assessment": "supported",
