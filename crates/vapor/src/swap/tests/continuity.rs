@@ -7,6 +7,45 @@ use super::*;
 
 // spec[verify session.rotation.at-limit]
 #[test]
+fn a_handoff_waits_for_the_current_read_to_be_classified() {
+    let colour = b"\x1b]11;rgb:ffff/ffff/ffff\x07";
+    for (chunk, keep) in [
+        (colour.as_slice(), true),
+        (&colour[..colour.len() - 1], false),
+        (b"\x1b[Iq".as_slice(), false),
+    ] {
+        let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
+        let (checking, started) = mpsc::channel();
+        let (result, verdict) = mpsc::channel();
+        let timeout = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            let reader = &router;
+            let input = router.input.observe_with(chunk, |bytes| {
+                // The switch must already see the read, even before enqueue.
+                assert!(!router.input_current(0));
+                scope.spawn(move || {
+                    checking.send(()).unwrap();
+                    result.send(reader.handoff_current(0, 0)).unwrap();
+                });
+                started.recv_timeout(timeout).unwrap();
+                assert_eq!(
+                    verdict.recv_timeout(Duration::from_millis(20)),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                    "the handoff decided before classification"
+                );
+                is_terminal_report(bytes)
+            });
+            // The decision depends on the bytes, never on a later PTY write.
+            assert_eq!(verdict.recv_timeout(timeout), Ok(keep));
+            assert_eq!(router.input_generation(), 0);
+            router.forward_observed(input);
+            assert_eq!(router.handoff_current(0, 0), keep);
+        });
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
 fn only_complete_terminal_replies_preserve_the_handoff() {
     let reports: &[&[u8]] = &[
         b"\x1b[I",
@@ -30,7 +69,7 @@ fn only_complete_terminal_replies_preserve_the_handoff() {
         r.forward(b"previous input");
         r.forward(b"\x1b[O");
         let before = r.input_generation();
-        let replies = r.input.handoff_replies.load(Ordering::SeqCst);
+        let replies = *r.input.replies();
         r.forward(report);
         assert!(
             !r.input_current(before),

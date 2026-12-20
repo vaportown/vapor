@@ -374,9 +374,9 @@ pub type SizeSource = Arc<dyn Fn() -> Option<TermSize> + Send + Sync>;
 struct InputProgress {
     read: AtomicU64,
     flushed: AtomicU64,
-    /// Complete focus and colour replies, counted only after the read
-    /// invalidates every earlier observation.
-    handoff_replies: AtomicU64,
+    /// Publish a read and its reply classification together to handoffs.
+    /// Other checks still see the read as soon as classification starts.
+    handoff_replies: Mutex<u64>,
     /// Replies from the terminal cannot change the person's menu selection.
     selections_read: AtomicU64,
     selections_flushed: AtomicU64,
@@ -391,16 +391,32 @@ struct HostInput {
 }
 
 impl InputProgress {
+    fn replies(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.handoff_replies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     fn observe(&self, bytes: impl AsRef<[u8]> + Into<Vec<u8>>) -> HostInput {
+        self.observe_with(bytes, is_terminal_report)
+    }
+
+    fn observe_with(
+        &self,
+        bytes: impl AsRef<[u8]> + Into<Vec<u8>>,
+        is_report: impl FnOnce(&[u8]) -> bool,
+    ) -> HostInput {
         let chunk = bytes.as_ref();
         let mut from_person = false;
         if !chunk.is_empty() {
+            // Release before allocating, queueing or taking any writer lock.
+            let mut replies = self.replies();
             self.read.fetch_add(1, Ordering::SeqCst);
-            from_person = !is_terminal_report(chunk);
+            from_person = !is_report(chunk);
             if from_person {
                 self.selections_read.fetch_add(1, Ordering::SeqCst);
             } else if vapor_vt::handoff_replies_only(chunk) {
-                self.handoff_replies.fetch_add(1, Ordering::SeqCst);
+                *replies = replies.wrapping_add(1);
             }
         }
         HostInput {
@@ -805,10 +821,10 @@ impl InputRouter {
         self.input.read.load(Ordering::SeqCst) == observed
     }
 
-    /// After retargeting, a terminal reply does not take over the new
-    /// editor. Read the total last so an unclassified read always vetoes.
+    /// After retargeting, only complete terminal replies may preserve the
+    /// draft. Keep the guard through both reads to exclude partial updates.
     fn handoff_current(&self, observed: u64, replies_before: u64) -> bool {
-        let replies = self.input.handoff_replies.load(Ordering::SeqCst);
+        let replies = self.input.replies();
         self.input_current(observed.wrapping_add(replies.wrapping_sub(replies_before)))
     }
 
@@ -6233,7 +6249,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut replacement_rechecks = 0;
         // Any read before the target changes cancels the switch, even
         // a terminal reply. Only the subsequent handoff uses this count.
-        let replies_before = router.input.handoff_replies.load(Ordering::SeqCst);
+        let replies_before = *router.input.replies();
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
         let reads_at_refusal = active.absorbed_reads;
         let progress = active.native_progress;
