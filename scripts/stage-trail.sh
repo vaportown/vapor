@@ -14,7 +14,7 @@ if [ -z "$target" ]; then
     *) echo "No Vapor Trail release binary for $(uname -s)/$(uname -m); pass a target" >&2; exit 1 ;;
   esac
 fi
-version=0.6.16
+version=0.6.17
 case "$target" in
   x86_64-pc-windows-msvc) suffix=.exe ;;
   aarch64-apple-darwin | x86_64-unknown-linux-gnu | x86_64-unknown-linux-musl | aarch64-unknown-linux-musl) suffix= ;;
