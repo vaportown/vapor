@@ -2815,17 +2815,26 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
         // Leave a busy client alive through its deadline. Any input sent to this
         // hidden editor would finish its read and leave evidence on disk.
         let stuck = dir.join("mock_claude_b.sh");
+        let frame = frame_file(&dir, "unavailable", initial);
         let wait = if wait_for_deadline {
-            "dd bs=1 count=1 of=rejected-input 2>/dev/null"
+            // Create the witness and arm its reader before publishing the frame.
+            format!(
+                r#"perl -0777 -e '
+                    use strict;
+                    $| = 1;
+                    my ($busy) = <>;
+                    open my $out, ">", "rejected-input" or die;
+                    print $busy;
+                    sysread(STDIN, my $key, 1) or exit 0;
+                    syswrite($out, $key, 1) == 1 or die;
+                ' '{frame}' || exit $?"#
+            )
         } else {
-            "sleep 0.3"
+            format!("cat '{frame}'\nsleep 0.3")
         };
         write_executable_script(
             &stuck,
-            &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n{wait}\nexit 0\n",
-                frame_file(&dir, "unavailable", initial)
-            ),
+            &format!("#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n{wait}\nexit 0\n"),
         );
         // Echo at most the 38 columns after the prompt mark. A separate Enter
         // submits each draft. After the receipt, catch any unexpected fourth one.
@@ -3965,17 +3974,26 @@ perl -e '
         write_executable_script(
             &script,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 20\ncat '{idle}'\n\
-                 {READ_HANDOFF}\n\
-                 sed 's/Done./Welcome to Claude Code/' '{idle}'\n\
-                 stty raw -echo min 0 time 2\n\
-                 dd bs=1 count=1 of=early 2>/dev/null\n\
-                 test ! -s early || exit 9\n\
-                 stty raw -echo min 0 time 20\n\
-                 printf '\\033[2J\\033[H Welcome to Claude Code\\r\\n────────────────────\\r\\n❯ '\n\
-                 printf '%s' \"$handoff\" | perl -pe 's/(.{{64}})/$1\\r\\n  /g'\n\
-                 printf '\\r\\n────────────────────\\r\\n  ? for shortcuts'\n\
-                 {READ_ENTER}\ncat '{working}'\nprintf '\\r\\nHANDOFF_ACCEPTED'\n"
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo min 0 time 20
+perl -0777 -MIO::Select -e '
+    use strict;
+    $| = 1;
+    my ($ready, $working) = <>;
+    my $keys = IO::Select->new(\*STDIN);
+    print $ready;
+    {PASTED_LINE}
+    $ready =~ s/Done\./Welcome to Claude Code/;
+    print $ready;
+    exit 9 if $keys->can_read(0.2);
+    $line =~ s/(.{{64}})/$1\r\n  /g;
+    print "\033[2J\033[H Welcome to Claude Code\r\n────────────────────\r\n❯ $line";
+    print "\r\n────────────────────\r\n  ? for shortcuts";
+    {SEPARATE_ENTER}
+    print "$working\r\nHANDOFF_ACCEPTED";
+' '{idle}' '{working}'
+"#
             ),
         );
         let (_, sink) = event_log();
@@ -4092,11 +4110,7 @@ perl -e '
                 samples::CLAUDE_IDLE
             },
         );
-        let enter = if response == samples::CLAUDE_FOLDER_QUESTION {
-            ""
-        } else {
-            READ_ENTER
-        };
+        let after_enter = response != samples::CLAUDE_FOLDER_QUESTION;
         // Vapor reports a reply it cannot read as unconfirmed, as it would a late reply.
         let step = if reason == "submitted" {
             QUICK_STEP
@@ -4104,16 +4118,14 @@ perl -e '
             ANSWER_STEP
         };
         let response = frame_file(&dir, "response", response);
+        let handoff = first_handoff_frame(&idle, &response, after_enter);
         write_executable_script(
             &dir.join("mock_claude_b.sh"),
             &format!(
                 "#!/bin/sh\n\
              {WATCHDOG}\n\
              stty raw -echo\n\
-             cat '{idle}'\n\
-             {READ_HANDOFF}\n\
-             {enter}\n\
-             cat '{response}'\n\
+             {handoff}\n\
              {KEYS_AFTER_HOLD}\n\
              stty raw -echo min 1 time 0\n\
              printf '\\033]0;waiting\\007\\033]7501;?\\007'\n\
@@ -4366,6 +4378,30 @@ perl -e '
   sub frame { open my $f, "<", shift or die; local $/; return scalar <$f> }
   my ($idle, $draft, $working) = map { frame($_) } @ARGV;
   print $idle;"#;
+
+    const PASTED_LINE: &str = r#"sysread(STDIN, my $line, 65536) or exit 4;
+    exit 3 if $line =~ /\r/;
+    exit 4 unless $line =~ /\AYou are continuing /;"#;
+    const SEPARATE_ENTER: &str = r#"sysread(STDIN, my $enter, 1) == 1 or exit 4;
+    exit 4 unless $enter eq "\r";"#;
+
+    // Read the frames and start the input reader before advertising idle.
+    // Spawning dd after painting let Paste and Enter reach the first read
+    // together, or let the menu arrive only after the submission deadline.
+    fn first_handoff_frame(idle: &str, response: &str, after_enter: bool) -> String {
+        let submit = if after_enter { SEPARATE_ENTER } else { "" };
+        format!(
+            r#"perl -0777 -e '
+                use strict;
+                $| = 1;
+                my ($ready, $reply) = <>;
+                print $ready;
+                {PASTED_LINE}
+                {submit}
+                print $reply if defined $reply;
+            ' '{idle}' '{response}' || exit $?"#
+        )
+    }
 
     const READ_HANDOFF: &str = "handoff=$(dd bs=65536 count=1 2>/dev/null)\n\
         case \"$handoff\" in *\"$(printf '\\r')\"*) exit 3;; 'You are continuing '*) ;; *) exit 4;; esac";
@@ -5366,35 +5402,40 @@ perl -e '
     /// empty frames while it waits, as Codex does under an MCP tool approval.
     fn approval_script(dir: &Path, frame: &str, tenths: u32, stop: &Path, redraw: bool) -> PathBuf {
         let script = dir.join("mock_claude_approval.sh");
-        let (start_redraw, stop_redraw) = if redraw {
-            (
-                "( while :; do printf '\\033[?2026h\\033[?2026l'; sleep 0.01; done ) & redraw=$!",
-                "kill $redraw 2>/dev/null; wait $redraw 2>/dev/null",
-            )
-        } else {
-            (":", ":")
-        };
+        // Keep the response in the same process as the key read. Starting
+        // dd, od, tr and cat after painting could cost the whole answer grace.
         write_executable_script(
             &script,
             &format!(
-                "#!/bin/sh\n\
-                 {WATCHDOG}\n\
-                 stty -icanon -echo min 0 time 1\n\
-                 cat '{question}'\n\
-                 {start_redraw}\n\
-                 keys=''\n\
-                 left={tenths}\n\
-                 while [ \"$left\" -gt 0 ]; do\n\
-                   keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
-                   [ -n \"$keys\" ] && break\n\
-                   left=$((left - 1))\n\
-                   if [ -f '{stop}' ] && [ \"$left\" -gt {STOP_GRACE_TENTHS} ]; then left={STOP_GRACE_TENTHS}; fi\n\
-                 done\n\
-                 {stop_redraw}\n\
-                 cat '{idle}'\n\
-                 [ -n \"$keys\" ] && sleep 0.2\n\
-                 printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
-                 exit 0\n",
+                r#"#!/bin/sh
+{WATCHDOG}
+stty -icanon -echo min 0 time 1
+perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
+    use strict;
+    $| = 1;
+    my $stop = shift;
+    my ($question, $idle) = <>;
+    my $input = IO::Select->new(\*STDIN);
+    my $key = "";
+    my $left = {tenths};
+    my $ticks = {ticks};
+    print $question;
+    while ($left-- > 0) {{
+        for (1 .. $ticks) {{
+            print "\033[?2026h\033[?2026l" if $ticks > 1;
+            next unless $input->can_read(0.1 / $ticks);
+            sysread(STDIN, $key, 1) == 1 or exit 3;
+            last;
+        }}
+        last if length $key;
+        $left = {STOP_GRACE_TENTHS} if -f $stop && $left > {STOP_GRACE_TENTHS};
+    }}
+    print $idle;
+    sleep 0.2 if length $key;
+    printf "\033[2J\033[HDONE keys=[%s]\r\n", unpack("H*", $key);
+' '{stop}' '{question}' '{idle}'
+"#,
+                ticks = if redraw { 10 } else { 1 },
                 question = frame_file(dir, "approval", frame),
                 idle = frame_file(dir, "idle", samples::CLAUDE_IDLE),
                 stop = stop.display(),
@@ -5699,8 +5740,24 @@ perl -e '
             .collect();
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
-        let read_key =
-            |n: usize| format!("$(dd bs=1 count={n} 2>/dev/null | od -An -tx1 | tr -d ' \\n')");
+        // One reader handles the five menu frames. Spawning a pipeline for
+        // each key could use up the admission window before the last choice.
+        let menu = r#"perl -0777 -e '
+            use strict;
+            $| = 1;
+            my @frames = <>;
+            my @seen;
+            for my $n (3, 3, 1, 3, 1) {
+                print shift @frames;
+                my $key = "";
+                while (length($key) < $n) {
+                    sysread(STDIN, $key, $n - length($key), length($key)) or exit 4;
+                }
+                push @seen, unpack("H*", $key);
+            }
+            open my $out, ">", "copy-keys" or die;
+            print $out join(",", @seen), "\n";
+        '"#;
         let found = dir.join("copy-found");
         let found_at = found.clone();
         let script_b = dir.join("mock_claude_b.sh");
@@ -5714,15 +5771,15 @@ perl -e '
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}/{agent}\" ] || {{ printf 'B_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  stty -icanon -echo\n\
-                 cat '{f0}'\nk1={k3}\ncat '{f1}'\nk2={k3}\ncat '{f2}'\nk3={k1}\n\
-                 cat '{f3}'\nk4={k3}\ncat '{f4}'\nk5={k1}\n\
+                 {menu} '{f0}' '{f1}' '{f2}' '{f3}' '{f4}' || exit $?\n\
+                 IFS= read -r keys < copy-keys || exit 4\n\
                  printf '{{\"type\":\"session-owner\",\"accountUuid\":\"b\",\"organizationUuid\":\"o\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\\n' \
                    > \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\"\n\
                  stty icanon\n\
                  cat '{idle}'\n\
                  IFS= read -r line\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'COPY_NO_AGENTS\\r\\n'; exit 10; }}\n\
-                 printf \"\\033[2J\\033[HKEYS=%s,%s,%s,%s,%s\\r\\n\" \"$k1\" \"$k2\" \"$k3\" \"$k4\" \"$k5\"\n\
+                 printf '\\033[2J\\033[HKEYS=%s\\r\\n' \"$keys\"\n\
                  cat '{working}'\n\
                  n=0; while [ ! -f '{found}' ]; do n=$((n+1)); [ $n -gt 250 ] && {{ printf 'COPY_NEVER_FOUND\\r\\n'; exit 9; }}; sleep 0.02; done\n\
                  cat '{limit}'\n\
@@ -5733,8 +5790,6 @@ perl -e '
                 f2 = frames[2],
                 f3 = frames[3],
                 f4 = frames[4],
-                k3 = read_key(3),
-                k1 = read_key(1),
             ),
         );
         let script_c = dir.join("mock_claude_c.sh");
@@ -7402,14 +7457,13 @@ perl -e '
             };
             let logo = "printf '\\033[2J\\033[H>_ OpenAI Codex (v0.178.0)'";
             let editor = format!("sleep {pause}\ncat '{painted}'");
-            let welcome = format!("{logo}\n{editor}");
             let echo = "printf '\\033[2J\\033[H› '\n\
                         printf '%s' \"$handoff\" | perl -pe 's/(.{68})/$1\\r\\n  /g'\n\
                         printf '\\r\\n\\r\\n  GPT-6.3-Astra persistent · ~/src/demo\\r\\n'";
             match startup {
                 CodexStartup::BeforePaste | CodexStartup::SlowEditor => {
                     format!(
-                        "while [ ! -f '{marker}' ]; do sleep 0.01; done\n\
+                        "cat '{idle}'\nwhile [ ! -f '{marker}' ]; do sleep 0.01; done\n\
                          {logo}\n: > '{marker}.drawn'\n{editor}\n{READ_HANDOFF}\n{echo}\n{READ_ENTER}",
                         marker = start.display(),
                     )
@@ -7441,10 +7495,12 @@ perl -e '
                 CodexStartup::Animated => {
                     // Move only the dotted logo throughout both waits. Stop
                     // on a single complete paste followed by a single Enter.
-                    r#"perl -e '
+                    let animation = r#"perl -0777 -e '
                         $| = 1; alarm 6;
+                        my ($idle) = <>;
                         my $in = ""; vec($in, 0, 1) = 1;
                         my $tick = 0; my $bytes = ""; my $draft = 0;
+                        print $idle;
                         print "\e[?2004h\e[2J\e[H>_ OpenAI Codex (v0.178.0)\r\n  ⣀⣤⣶⣿\r\n\r\n";
                         print "› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~/work\r\n  ← for agents · ? for shortcuts\e[4;3H";
                         while (1) {
@@ -7466,7 +7522,8 @@ perl -e '
                                 exit($bytes eq "\r" ? 0 : 8);
                             }
                         }
-                    ' || exit $?"#.into()
+                    '"#;
+                    format!("{animation} '{idle}' || exit $?")
                 }
                 CodexStartup::GrowingEcho | CodexStartup::Reports => {
                     // As in AfterPaste, start the reader before showing idle. If
@@ -7518,28 +7575,30 @@ perl -e '
                 }
                 CodexStartup::Erased | CodexStartup::PasteCount => {
                     let draft = if startup == CodexStartup::PasteCount {
-                        format!("handoff=\"[Pasted Content ${{#handoff}} chars]\"\n{echo}")
+                        r#"my $label = "[Pasted Content " . length($line) . " chars]";
+                           print "\033[2J\033[H› $label\r\n\r\n  GPT-6.3-Astra persistent · ~/src/demo\r\n";"#
                     } else {
-                        welcome
+                        r#"print "\033[2J\033[H>_ OpenAI Codex (v0.178.0)";
+                           select undef, undef, undef, 0.20;
+                           print $empty;"#
                     };
                     format!(
-                        "{READ_HANDOFF}\n{draft}\n\
-                         dd bs=1 count=1 of=unexpected 2>/dev/null\n\
-                         test ! -s unexpected || exit 5"
+                        r#"perl -0777 -e '
+                            use strict;
+                            $| = 1;
+                            my ($ready, $empty) = <>;
+                            print $ready;
+                            {PASTED_LINE}
+                            {draft}
+                            my $read = sysread(STDIN, my $key, 1);
+                            exit 5 unless defined $read && $read == 0;
+                        ' '{idle}' '{painted}' || exit $?"#
                     )
                 }
                 CodexStartup::Ready => unreachable!(),
             }
         } else {
-            format!("{READ_HANDOFF}\n{READ_ENTER}")
-        };
-        let input = if matches!(
-            startup,
-            CodexStartup::AfterPaste | CodexStartup::GrowingEcho | CodexStartup::Reports
-        ) {
-            input
-        } else {
-            format!("cat '{idle}'\n{input}")
+            first_handoff_frame(&idle, "/dev/null", true)
         };
         let argv = dir.join("codex-argv");
         let script_a = dir.join("mock_claude_a.sh");
@@ -9151,11 +9210,14 @@ now=$({STAMP})
             String::new()
         };
         let second_script = if paid {
+            let handoff = first_handoff_frame(
+                &frame_file(&dir, "claude-idle", samples::CLAUDE_IDLE),
+                &frame_file(&dir, "paid", samples::CLAUDE_LIMIT_MENU),
+                false,
+            );
             format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 120\ncat '{}'\n\
-                 {READ_HANDOFF}\ncat '{}'\ndd bs=1 count=1 of=paid-input 2>/dev/null\nexit 7\n",
-                frame_file(&dir, "claude-idle", samples::CLAUDE_IDLE),
-                frame_file(&dir, "paid", samples::CLAUDE_LIMIT_MENU)
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 120\n{handoff}\n\
+                 dd bs=1 count=1 of=paid-input 2>/dev/null\nexit 7\n"
             )
         } else {
             format!(
@@ -9175,7 +9237,7 @@ now=$({STAMP})
 {WATCHDOG}
 stty -echo
 if {repaint}; then : > admitted; fi
-cat '{idle}'
+if ! {silent}; then cat '{idle}'; fi
 if {title}; then
     for i in $(seq 1 60); do
         printf '\033]0;waiting %d\007' "$i"
@@ -9184,17 +9246,25 @@ if {title}; then
 fi
 if {silent}; then
     stty raw -echo min 0 time 40
-    {READ_HANDOFF}
-    printf '%s' "$handoff" > received
-    if ! {deferred}; then cat '{held}'; fi
-    {READ_ENTER}
+    perl -0777 -e '
+        use strict;
+        $| = 1;
+        my ($idle, $held) = <>;
+        print $idle;
+        {PASTED_LINE}
+        open my $out, ">", "received" or die;
+        print $out $line;
+        close $out or die;
+        print $held unless {hold_echo};
+        {SEPARATE_ENTER}
+        print $idle unless {has_log};
+    ' '{idle}' '{held}' || exit $?
     if {logged}; then
+        handoff=$(cat received)
         now=$({STAMP})
         perl -MJSON::PP -e 'print encode_json({{type=>"user",message=>{{role=>"user",content=>$ARGV[0]}}}}),"\n"' "$handoff" > "{project}/$2.jsonl"
         printf '{{"type":"assistant","timestamp":"%s","message":{{"id":"recap","role":"assistant","stop_reason":"end_turn","content":"Here are the results."}}}}\n' "$now" >> "{project}/$2.jsonl"
         cat '{held}'
-    else
-        cat '{idle}'
     fi
     sleep 2.35
     if ! {logged}; then
@@ -9227,18 +9297,29 @@ now=$({STAMP})
 perl -MJSON::PP -e 'print encode_json({{type=>"user",message=>{{role=>"user",content=>$ARGV[0]}}}}),"\n"' "$line" > "{project}/$2.jsonl"
 printf '{{"type":"assistant","timestamp":"%s","message":{{"id":"recap","role":"assistant","stop_reason":"end_turn","content":"Here are the results."}}}}\n' "$now" >> "{project}/$2.jsonl"
 stty raw -echo min 0 time 60
-if ! {late} && ! {after_idle}; then cat '{idle}'; fi
 if {disputed} || {recap_only}; then
+    if ! {late} && ! {after_idle}; then cat '{idle}'; fi
     stty raw -echo min 0 time 25
     dd bs=65536 count=1 of=unexpected 2>/dev/null
     exit 0
 fi
-line=$(dd bs=1 count={size} 2>/dev/null)
-[ -n "$line" ] || exit 3
-cat '{draft}'
-{READ_ENTER}
-printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
+perl -0777 -e '
+    use strict;
+    $| = 1;
+    my ($idle, $draft) = <>;
+    print $idle if {paint_idle};
+    my $line = "";
+    while (length($line) < {size}) {{
+        sysread(STDIN, $line, {size} - length($line), length($line)) or exit 3;
+    }}
+    print $draft;
+    {SEPARATE_ENTER}
+    print "\033[2J\033[HFOLLOWED: $line\r\n";
+' '{idle}' '{draft}'
 "#,
+                hold_echo = u8::from(deferred),
+                has_log = u8::from(logged),
+                paint_idle = u8::from(!late && !after_idle),
                 project = project.display(),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
                 held = frame_file(
