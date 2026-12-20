@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "Vapor #735 at 962f3704. CI run 50603446727 measured the Apple silicon image at 18,359,360 bytes, 9,280 above its limit. The project sync tool set only that cap to 17.75 MiB. The runtime and plugin host total of 23,973,808 bytes fits the unchanged 23 MiB limit. Verified the release table and Trail limit against budgets.json 62fbfd21. Both package paths call runtime-sizes.py. In standard and official mode on each of the four targets, hard-linked commands and a separate plugin host passed exactly at the three limits. An extra runtime, installed or Trail byte failed independently, covering 32 cases. Both release_limits tests, 13 size sync checks and three budget tests passed.",
-    "fingerprint": "46e8a93f3e1fe61efd03460111ccb7024d2b012ad5caf7b0e6481d14364aab70"
+    "evidence": "Vapor #754, CI 50647576242 at 7bb4d61b. The rerun confirmed all three Linux archive measurements. The project sync tool raised the three Linux image and installed limits and the workspace installed limit by 0.25 MiB each. The GNU, x86-64 musl and ARM64 musl images measured 24,288,016, 25,601,728 and 20,546,520 bytes. Apple silicon and Trail limits still fit. Compared all four guide rows with budgets.json 538165b3. Both package paths call runtime-sizes.py. In standard and official mode on each target, hard-linked commands and a separate plugin host passed at all three limits. One extra byte in each image, installed total or Trail failed independently. All 32 cases, both release_limits tests, 13 sync checks and eight budget checks passed.",
+    "fingerprint": "79fba1925b18903fd5604ee1d3d701e942db64010199b936470e72aa1f0daec8"
   },
   "release.shares": {
     "assessment": "supported",
