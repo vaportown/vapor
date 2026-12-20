@@ -14,7 +14,8 @@ use vapor_providers::opencode::{allowance::Ledger, routing::valid_model, usage::
 
 const UNAVAILABLE: &str =
     "The private OpenRouter allowance is unreadable. Restore its file before spending.";
-const BUSY: &str = "Another OpenRouter request is in progress. Wait for it to finish.";
+pub(super) const BUSY: &str =
+    "OpenRouter sign-in, checkout, or request in progress. Wait for it to finish.";
 
 pub(super) fn now() -> Result<u64, &'static str> {
     SystemTime::now()
@@ -27,7 +28,7 @@ pub(super) fn now() -> Result<u64, &'static str> {
 pub(super) struct Wallet(pub(super) PathBuf);
 
 impl Wallet {
-    /// Inspect an active browser sign-in or request without creating a lock file.
+    /// Inspect an active sign-in, checkout, or request without creating a lock file.
     pub(super) fn busy(&self) -> Result<bool, &'static str> {
         let lock = match private_file::open_regular(&self.0.join("request.lock")) {
             Ok(file) if private_file::owned_private_regular(&file).unwrap_or(false) => file,

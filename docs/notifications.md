@@ -71,7 +71,9 @@ A **declared** record can offer actions. For example, if the daemon cannot renew
 
 The host keeps an answer on the notification. To wait for it, the asker reads `GET /v2/notifications/<id>/answer?wait=<seconds>` with a whole number from 0 to 60. This mailbox is the only answer path the host accepts when opening a record.
 
-Suppose you pick Stable on your laptop as someone picks Preview on a phone. The first answer the host commits wins. To see the result, read the record again.
+Suppose you pick Stable on your laptop as someone picks Preview on a phone. The first answer the host saves wins. If the phone wins, `vapor notification answer` on your laptop exits with status 0 and prints `already_resolved_elsewhere` in `disposition`. The result includes the notification `id` and the accepted answer in `resolution`. In this example, `resolution.value` is `Preview`.
+
+In a script, check `disposition` before acting on your choice. When another client won, your choice had no effect. If the open question changed since the version you passed to `--seen`, the command exits with an error. Read the record again before answering.
 
 | What the host received | Result |
 | --- | --- |

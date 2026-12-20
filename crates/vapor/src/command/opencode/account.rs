@@ -3,7 +3,11 @@
 
 //! Provider credits, connection limits, and this host's allowance are separate.
 
-use super::{api::Router, ask, benchmark_view, confirm, login, wallet::Wallet};
+use super::{
+    api::{self, Router},
+    ask, benchmark_view, confirm, login,
+    wallet::Wallet,
+};
 use vapor_os::secrets::openrouter::Login;
 use vapor_providers::opencode::{
     allowance::{Ledger, Usd},
@@ -14,6 +18,7 @@ use vapor_providers::opencode::{
 const CONNECT: &str = "Connect OpenRouter with vapor opencode login.";
 const STORE: &str = "Could not open the system password store. Unlock Keychain or install secret-tool and unlock Secret Service on Linux.";
 const BUDGET: &str = "Enter a positive USD amount with up to two decimal places, or type off.";
+const BALANCE_ERROR: &str = "Could not refresh the OpenRouter balance. Check your connection and review https://openrouter.ai/activity before paying.";
 
 pub(super) fn amount(raw: &str) -> Result<Option<Usd>, String> {
     if raw == "off" {
@@ -22,21 +27,42 @@ pub(super) fn amount(raw: &str) -> Result<Option<Usd>, String> {
     Usd::budget(raw).map(Some).ok_or_else(|| BUDGET.into())
 }
 
-pub(super) fn choose_limit(current: Option<Usd>) -> Result<Option<Usd>, String> {
+pub(super) enum LimitChoice {
+    Cancel,
+    Apply(Option<Usd>),
+}
+
+fn limit_answer(prompt: &str) -> Result<Option<String>, String> {
+    Ok(ask(prompt)?.filter(|reply| !reply.eq_ignore_ascii_case("q")))
+}
+
+pub(super) fn choose_limit(current: Option<Usd>) -> Result<LimitChoice, String> {
     eprintln!(
         "\nChoose a weekly allowance in USD for this computer.\nIt resets Monday at 00:00 UTC. Vapor counts OpenRouter\ncharges and any direct provider costs it reports.\nOther apps and devices can spend separately."
     );
     if let Some(limit) = current {
         eprintln!("Press Enter to keep {limit} per week.");
     }
+    eprintln!("Enter an amount such as 5, or off for no limit.");
     loop {
-        let raw = ask("Weekly USD · enter an amount such as 5, or off for no limit")?;
+        let Some(raw) = limit_answer("Weekly USD · q cancels")? else {
+            return Ok(LimitChoice::Cancel);
+        };
         if raw.is_empty() && current.is_some() {
-            return Ok(current);
+            return Ok(LimitChoice::Apply(current));
         }
         match amount(&raw) {
-            Ok(None) if !confirm("Allow spending without a weekly Vapor limit? [y/N]")? => continue,
-            Ok(choice) => return Ok(choice),
+            Ok(None) => {
+                let Some(answer) =
+                    limit_answer("Allow spending without a weekly Vapor limit? [y/N]")?
+                else {
+                    return Ok(LimitChoice::Cancel);
+                };
+                if matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes") {
+                    return Ok(LimitChoice::Apply(None));
+                }
+            }
+            Ok(choice) => return Ok(LimitChoice::Apply(choice)),
             Err(message) => eprintln!("{message}"),
         }
     }
@@ -135,7 +161,40 @@ fn previous_week_pending(ledger: &Ledger) -> bool {
     super::wallet::now().is_ok_and(|now| ledger.prior_week_pending(now))
 }
 
+/// Safe to show in an agent terminal. Recovery never needs a new login or a payment.
+pub(super) fn review(ledger: &Ledger) -> Option<&'static str> {
+    if ledger.connection.is_some()
+        && ledger
+            .pending
+            .as_ref()
+            .is_some_and(|h| h.generation.is_some())
+    {
+        return Some(
+            "In a personal terminal, run vapor opencode usage when the request finishes.\nIf the hold remains, check https://openrouter.ai/activity before running vapor opencode resolve.",
+        );
+    }
+    manual_review(ledger)
+}
+
+fn manual_review(ledger: &Ledger) -> Option<&'static str> {
+    if ledger.pending.is_some() {
+        return Some(
+            "Vapor has no receipt for an OpenRouter request. Check https://openrouter.ai/activity before running vapor opencode resolve in a personal terminal.",
+        );
+    }
+    ledger.paused.then_some(
+        "A charge exceeded its hold. Check https://openrouter.ai/activity before running vapor opencode resolve in a personal terminal.",
+    )
+}
+
 pub(super) fn print_ledger(ledger: &Ledger) {
+    print_amounts(ledger);
+    if let Some(message) = review(ledger) {
+        eprintln!("{message}");
+    }
+}
+
+fn print_amounts(ledger: &Ledger) {
     let period = if previous_week_pending(ledger) {
         "prior week"
     } else {
@@ -155,16 +214,7 @@ pub(super) fn print_ledger(ledger: &Ledger) {
         eprintln!("{} · {kind} {}", last.model, last.charge.compact());
     }
     if let Some(h) = &ledger.pending {
-        eprintln!(
-            "{} · {} held\nRun vapor opencode usage when the request finishes.",
-            h.model,
-            h.maximum.compact()
-        );
-    }
-    if ledger.paused {
-        eprintln!(
-            "A charge exceeded its hold. Check OpenRouter activity.\nhttps://openrouter.ai/activity\nThen run vapor opencode resolve."
-        );
+        eprintln!("{} · {} held", h.model, h.maximum.compact());
     }
 }
 
@@ -241,13 +291,14 @@ pub(super) struct Account {
 
 impl Account {
     pub(super) fn load(&self) -> Result<Option<Login>, String> {
-        let Some(id) = self.wallet.read()?.connection else {
+        let state = self.wallet.snapshot()?;
+        let Some(id) = &state.connection else {
             return Ok(None);
         };
         let login = Login::load()
             .map_err(|_| STORE)?
             .filter(|l| l.id() == id)
-            .ok_or(CONNECT)?;
+            .ok_or_else(|| manual_review(&state).unwrap_or(CONNECT))?;
         Ok(Some(login))
     }
 
@@ -260,14 +311,16 @@ impl Account {
 
     pub(super) async fn connect(&self) -> Result<Option<Login>, String> {
         let _lock = self.wallet.exclusive()?;
-        let state = self.wallet.read()?;
-        if state.pending.is_some() {
-            return Err("Review the pending request with vapor opencode usage or vapor opencode resolve first.".into());
+        let state = self.wallet.snapshot()?;
+        if let Some(message) = review(&state) {
+            return Err(message.into());
         }
         if state.connection.is_some() && !confirm("Replace the saved OpenRouter sign-in? [y/N]")? {
             return Ok(None);
         }
-        let limit = choose_limit(state.limit)?;
+        let LimitChoice::Apply(limit) = choose_limit(state.limit)? else {
+            return Ok(None);
+        };
         eprintln!(
             "Vapor saves this connection in the system password store.\nOpenRouter handles sign-in, credits, and charges."
         );
@@ -317,7 +370,7 @@ impl Account {
     pub(super) async fn status(&self, login: &Login) -> Result<Next, String> {
         let current = self.wallet.read()?;
         if current.connection.as_deref() != Some(login.id()) {
-            return Err(CONNECT.into());
+            return Err(manual_review(&current).unwrap_or(CONNECT).into());
         }
         if let Some(h) = current.pending.as_ref()
             && let Some(id) = &h.generation
@@ -336,6 +389,14 @@ impl Account {
         }
         let ledger = self.wallet.read()?;
         let (stats, balance) = tokio::join!(self.router.usage(login), self.router.balance(login));
+        // A refused refresh can suggest login or checkout. Both remain
+        // blocked until the person has reviewed the outstanding charge.
+        if (stats.is_err() || balance.is_err())
+            && let Some(message) = manual_review(&ledger)
+        {
+            print_amounts(&ledger);
+            return Err(format!("Could not refresh OpenRouter usage. {message}"));
+        }
         let stats = match stats {
             Ok(stats) => stats,
             Err(message) => {
@@ -344,12 +405,7 @@ impl Account {
             }
         };
         print_usage(stats, balance.as_ref().ok().copied().flatten(), &ledger);
-        if ledger.pending.is_some() {
-            eprintln!(
-                "An interrupted request stays reserved.\nRun vapor opencode resolve to review it."
-            );
-        }
-        if !ledger.paused {
+        if review(&ledger).is_none() {
             eprintln!("Review charges at https://openrouter.ai/activity");
         }
         Ok(Next::suggest(&ledger, stats, balance?))
@@ -360,11 +416,23 @@ impl Account {
         login: &Login,
         open: impl FnOnce() -> Result<(), String>,
     ) -> Result<Next, String> {
-        if self.wallet.read()?.connection.as_deref() != Some(login.id()) {
+        // A browser handoff can outlive the balance check. Keep the same
+        // connection and a single checkout until the person returns.
+        let _lock = self.wallet.exclusive()?;
+        let state = self.wallet.read()?;
+        if let Some(message) = review(&state) {
+            return Err(message.into());
+        }
+        if state.connection.as_deref() != Some(login.id()) {
             return Err(CONNECT.into());
         }
-        if let Ok(Some(balance)) = self.router.balance(login).await {
-            eprintln!("OpenRouter balance before checkout · {}", balance.purchased);
+        match self.router.balance(login).await {
+            Ok(Some(balance)) => {
+                eprintln!("OpenRouter balance before checkout · {}", balance.purchased)
+            }
+            Ok(None) => eprintln!("OpenRouter balance unavailable to this connection."),
+            Err(api::DENIED) => return Err(api::DENIED.into()),
+            Err(_) => return Err(BALANCE_ERROR.into()),
         }
         open()?;
         eprintln!("Refreshing balance. Payments can take time to appear.");
@@ -376,9 +444,6 @@ impl Account {
         let state = self.wallet.read()?;
         print_ledger(&state);
         if let Some(h) = state.pending {
-            eprintln!(
-                "Try vapor opencode usage first to look for a receipt.\nCheck https://openrouter.ai/activity before continuing."
-            );
             if confirm(&format!(
                 "Count the full hold of {} toward the request’s week? This will not make a payment. [y/N]",
                 h.maximum.compact()

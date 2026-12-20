@@ -4,7 +4,10 @@
 //! A coding agent can prepare the client and request a view. Only the
 //! separate desktop terminal runs personal commands and receives replies.
 
-use super::{AutoSelection, DEFAULTS, Wallet, checkout, install, profile, profile_path, root};
+use super::{
+    AutoSelection, DEFAULTS, Wallet, account, checkout, install, profile, profile_path, root,
+    wallet::BUSY,
+};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -50,18 +53,22 @@ struct Snapshot {
     connected: bool,
     limit: bool,
     busy: bool,
-    review: bool,
+    review: Option<&'static str>,
+}
+
+fn inspect_wallet(root: &Path) -> Result<Wallet, String> {
+    match fs::symlink_metadata(root) {
+        Ok(m) if m.is_dir() && private_file::is_private(&m) == Some(true) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        _ => return Err("The OpenCode profile must be a private folder.".into()),
+    }
+    Ok(Wallet(root.to_owned()))
 }
 
 impl Snapshot {
     // spec[impl harness.credentials.untouched]
     fn inspect(root: &Path) -> Result<Self, String> {
-        match fs::symlink_metadata(root) {
-            Ok(m) if m.is_dir() && private_file::is_private(&m) == Some(true) => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            _ => return Err("The OpenCode profile must be a private folder.".into()),
-        }
-        let wallet = Wallet(root.to_owned());
+        let wallet = inspect_wallet(root)?;
         let installed = install::release()?.managed(root).is_some();
         let ledger = wallet.snapshot()?;
         Ok(Self {
@@ -69,7 +76,7 @@ impl Snapshot {
             connected: ledger.connection.is_some(),
             limit: ledger.limit.is_some(),
             busy: wallet.busy()?,
-            review: ledger.paused || ledger.pending.is_some(),
+            review: account::review(&ledger),
         })
     }
 
@@ -78,7 +85,7 @@ impl Snapshot {
             "version":1, "opencode":install::VERSION, "installed":self.installed,
             "openrouter":if self.connected { "saved" } else { "disconnected" },
             "weekly_limit_set":self.limit, "busy":self.busy,
-            "review_required":self.review,
+            "review_required":self.review.is_some(),
             "defaults": DEFAULTS.map(|m| json!({"id":m.id,"name":m.name,"tier":m.tier,"work":m.work})),
         })
     }
@@ -104,9 +111,9 @@ pub(super) fn status(json: bool) -> Result<i32, String> {
             install::VERSION
         );
         if state.busy {
-            println!("Sign-in or request in progress.");
-        } else if state.review {
-            println!("Review charges with vapor opencode usage.");
+            println!("{BUSY}");
+        } else if let Some(message) = state.review {
+            println!("{message}");
         } else if !state.installed || !state.connected {
             println!("Run vapor opencode setup to prepare OpenRouter.");
         }
@@ -122,17 +129,22 @@ pub(super) fn setup(page: Page) -> Result<i32, String> {
     if let Page::BenchmarkedAuto(percent) = page {
         AutoSelection::TerminalScore(percent).check()?;
     }
-    if page == Page::Connect {
-        let root = root()?;
-        profile(&root, true)?;
-        let wallet = Wallet(root);
+    if page != Page::Local {
+        let wallet = inspect_wallet(&profile_path()?)?;
         if wallet.busy()? {
-            println!("Sign-in or request in progress. Check vapor opencode status.");
+            println!("{BUSY} Check vapor opencode status.");
             return Ok(0);
         }
-        if wallet.snapshot()?.connection.is_some() {
-            println!("OpenCode is ready. OpenRouter sign-in saved.");
-            return Ok(0);
+        let state = wallet.snapshot()?;
+        if let Some(message) = account::review(&state) {
+            return Err(message.into());
+        }
+        if page == Page::Connect {
+            profile(&root()?, true)?;
+            if state.connection.is_some() {
+                println!("OpenCode installed. OpenRouter sign-in saved.");
+                return Ok(0);
+            }
         }
     }
     present(page).map_err(|_| format!(

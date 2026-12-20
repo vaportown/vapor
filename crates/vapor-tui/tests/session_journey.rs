@@ -63,7 +63,7 @@ fn first_run_needs_consent_for_service_and_import_and_can_recover() {
     let first = support::surface(100, "first-run-service.svg", |f| panel.draw(f));
     for hint in [
         "i Install",
-        "o OpenCode · open models",
+        "o OpenCode · local or paid",
         "Esc Skip",
         "q Quit",
     ] {
@@ -85,7 +85,7 @@ fn first_run_needs_consent_for_service_and_import_and_can_recover() {
         "Codex",
         "Antigravity",
         "f Find and import",
-        "o OpenCode · open models",
+        "o OpenCode · local or paid",
         "Esc Skip",
     ] {
         assert!(add.contains(phrase), "{add}");

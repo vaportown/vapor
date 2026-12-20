@@ -27,9 +27,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetStatus, DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
 };
-use vapor_tui::{
-    TuiAction, TuiConfig, TuiExit, app::workspace_read::Destination, run_tui_with_launch,
-};
+use vapor_tui::{TuiAction, TuiConfig, app::workspace_read::Destination, run_tui_with_chooser};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -1619,7 +1617,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
 
             let manual_missions = mission_panel::can_create(&client, personal);
             let handle = tokio::runtime::Handle::current();
-            let exit = tokio::task::spawn_blocking(move || {
+            let running = tokio::task::spawn_blocking(move || {
                 let status = std::cell::Cell::new(if feed.is_some() {
                     FeedStatus::Active
                 } else {
@@ -1640,9 +1638,13 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let summary_panel =
                     std::cell::RefCell::new(crate::summary_panel::SummaryPanel::new());
                 let slot_host = env::var("VAPOR_HOST_ID").ok().filter(|s| !s.is_empty());
-                let result = run_tui_with_launch(
+                let mut child = None;
+                let result = run_tui_with_chooser(
                     config,
-                    offer_opencode,
+                    offer_opencode.then_some(|| {
+                        child = handle.block_on(opencode::prepare_tui());
+                        child.is_some()
+                    }),
                     |action, state| match action {
                         _ if status.get() == FeedStatus::Denied => {}
                         Some(action @ (TuiAction::NextMissions | TuiAction::PreviousMissions))
@@ -1813,15 +1815,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 if let Some(session) = feed.into_inner() {
                     handle.block_on(session.stop());
                 }
-                result.map_err(|e| format!("TUI failed: {e}"))
+                result.map(|_| child).map_err(|e| format!("TUI failed: {e}"))
             })
             .await
             .map_err(|e| format!("TUI task panicked: {e}"))??;
 
-            match exit {
-                TuiExit::Quit => Ok(0),
-                TuiExit::OpenCode => opencode::run(opencode::Action::Start(None)).await,
-            }
+            opencode::finish(running).await
         }
         Command::RexStatus => {
             println!("{}", rex_status_summary());

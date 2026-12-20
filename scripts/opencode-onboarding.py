@@ -9,6 +9,11 @@ python3 -I scripts/opencode-onboarding.py target/debug/vapor /path/to/opencode
 For the synthetic paid route, append the test executable printed by
 cargo test --locked -p vapor --lib --no-run. The test build contains the local
 OpenRouter server. The shipping CLI always uses OpenRouter's public endpoints.
+
+For vlint walk opencode-session on macOS or Linux, build the CLI with
+cargo build --locked -p vapor --bin vapor. Set VAPOR_TEST_OPENCODE to the
+pinned executable and VAPOR_TEST_OPENCODE_UNIT to the test binary above.
+Use a runner with port 11434 free. Leave running Ollama services alone.
 """
 
 import errno
@@ -36,14 +41,19 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
-def interact(command, env, home, width, steps, status):
+def interact(command, env, home, width, steps, status, *, restore=False):
     """Drive the visible prompts only. Never copy terminal output into a log."""
     main, slave = pty.openpty()
     try:
+        original = termios.tcgetattr(slave) if restore else None
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, width, 0, 0))
         child = subprocess.Popen(command, cwd=home, env=env, start_new_session=True,
                                  stdin=slave, stdout=slave, stderr=slave)
-    finally:
+    except BaseException:
+        os.close(slave)
+        os.close(main)
+        raise
+    if not restore:
         os.close(slave)
     try:
         deadline = time.monotonic() + 120
@@ -73,7 +83,15 @@ def interact(command, env, home, width, steps, status):
                     require(not steps, "Stopped before the last expected prompt")
                     return
                 if answer:
-                    os.write(main, answer)
+                    if isinstance(answer, tuple):
+                        # Model separate terminal writes during a slow paste.
+                        delay, first, *rest = answer
+                        os.write(main, first)
+                        for piece in rest:
+                            time.sleep(delay)
+                            os.write(main, piece)
+                    else:
+                        os.write(main, answer)
                     frame = b""
                     break
                 # Status and the next control can be painted in one read.
@@ -82,7 +100,21 @@ def interact(command, env, home, width, steps, status):
         if steps:
             raise RuntimeError(f"Missing prompt {steps[0][0]!r} at width {width}")
         require(child.wait(timeout=5) == status, "Unexpected setup exit")
+        if restore:
+            require(b"weekly usd" not in frame.lower() and b"in your browser" not in frame.lower(),
+                    "Trailing input opened a second prompt")
+            require(frame.rfind(b"\x1b[?2004l") > frame.rfind(b"\x1b[?2004h"),
+                    "Setup left bracketed paste active")
+            # Read an independent line before comparing modes. Darwin
+            # clears PENDIN on this first read after restoring ICANON.
+            os.write(main, b"next prompt\n")
+            require(select.select([slave], [], [], 2)[0]
+                    and os.read(slave, 256) == b"next prompt\n",
+                    "Setup left input for the next prompt")
+            require(termios.tcgetattr(slave) == original, "Setup left raw mode active")
     finally:
+        if restore:
+            os.close(slave)
         os.close(main)
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGTERM)
@@ -90,7 +122,7 @@ def interact(command, env, home, width, steps, status):
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
+                child.wait(timeout=5)
 
 
 def replay(vapor, opencode, home, unit):
@@ -108,8 +140,8 @@ def replay(vapor, opencode, home, unit):
         require(result.returncode == status, f"Unexpected exit for {args}")
         return result
 
-    def play(steps, *args, width=60, status=0):
-        interact(command + list(args), env, home, width, steps, status)
+    def play(steps, *args, width=60, status=0, restore=False):
+        interact(command + list(args), env, home, width, steps, status, restore=restore)
 
     def agent(*args, status=0):
         child_env = dict(env, VAPOR_SESSION_ID="session-fixture", VAPOR_ACCOUNT_ID="fixture")
@@ -118,6 +150,10 @@ def replay(vapor, opencode, home, unit):
         require(result.returncode == status, f"Unexpected agent exit for {args}")
         return result
 
+    help_text = agent("--help").stdout
+    require(b"setup auto --min-terminal-score <percent>" in help_text
+            and b"OpenRouter bills per request" in help_text
+            and b"outside the subscription pool" in help_text, "Missing launch or billing guidance")
     benchmarks = json.loads(agent("benchmarks", "--json").stdout)
     require(benchmarks["defaults"][0]["run"]["accuracy"] == 59.7
             and benchmarks["defaults"][1]["run"]["accuracy"] == 56.97
@@ -128,6 +164,9 @@ def replay(vapor, opencode, home, unit):
             "Unexpected state in a fresh profile")
     require(not Path(home, ".local/share/vapor-opencode").exists(),
             "Status created a profile")
+    path = Path(home, ".local/share/vapor-opencode/allowance.json")
+    play([(b"choose a source", b"\r"), (b"weekly usd", b"q\r")])
+    require(not path.exists(), "Cancelling first setup wrote an allowance")
     require(b"disconnected" in check("models", status=1).stderr,
             "Fresh setup used an ambient credential")
     agent("install")
@@ -140,6 +179,9 @@ def replay(vapor, opencode, home, unit):
     require(b"No bundled Terminal-Bench result" in
             check("--min-terminal-score", "60", status=1).stderr,
             "Unmet benchmark minimum requested a sign-in")
+    require(b"No bundled Terminal-Bench result" in
+            agent("setup", "auto", "--min-terminal-score", "60", status=1).stderr,
+            "Unmet benchmark minimum requested a separate terminal")
     check("--min-terminal-score", "57.5", status=2)
     for tier in ("standard", "frontier"):
         require(b"No open-weight defaults" in check("--choice", tier, status=1).stderr,
@@ -158,8 +200,13 @@ def replay(vapor, opencode, home, unit):
     require(b"weekly limit $8.50" in check("usage", status=1).stderr, "Missing stored allowance")
     # A saved profile is enough for an idempotent setup. There is no
     # password-store entry or desktop in this test.
-    path = Path(home, ".local/share/vapor-opencode/allowance.json")
     original = path.read_bytes()
+    for key in (b"q\r", b"\x1b", b"\x04", b"\x03"):
+        play([(b"press enter to keep $8.50", b""), (b"weekly usd", key)], "--auto")
+        play([(b"weekly usd", b"off\r"), (b"allow spending", key)], "login")
+        require(path.read_bytes() == original, "Cancelled setup changed the saved allowance")
+    play([(b"weekly usd", b"\r"), (b"in your browser?", b"n\r")], "login")
+    require(path.read_bytes() == original, "Declining sign-in changed the saved allowance")
     saved = dict(json.loads(original), connection="24" * 16)
     path.write_text(json.dumps(saved))
     snapshot = path.read_bytes()
@@ -167,12 +214,53 @@ def replay(vapor, opencode, home, unit):
     require(json.loads(agent("status", "--json").stdout)["openrouter"] == "saved",
             "Saved sign-in missing from status")
     require(path.read_bytes() == snapshot, "Setup wrote to the saved account")
+    hold = dict(number=1, model="fixture/private", maximum=50_000_000,
+                generation="gen-private", canonical=None)
+    pending = dict(saved, next=2, pending=hold)
+    path.write_text(json.dumps(pending))
+    with path.with_name("request.lock").open("r+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for page in ([], ["auto"], ["credits"]):
+            require(b"in progress" in agent("setup", *page).stdout,
+                    "Setup offered recovery during an active request")
+    for ledger in (dict(saved, paused=True), pending, dict(pending, connection=None)):
+        path.write_text(json.dumps(ledger))
+        snapshot = path.read_bytes()
+        require(json.loads(agent("status", "--json").stdout)["review_required"],
+                "Missing review flag")
+        guidance = agent("status").stdout
+        require(b"vapor opencode resolve" in guidance and b"private" not in guidance
+                and b"$" not in guidance, "Status omitted recovery or exposed the ledger")
+        for page in ([], ["login"], ["auto"], ["auto", "--min-terminal-score", "57"], ["credits"]):
+            blocked = agent("setup", *page, status=1)
+            require(b"vapor opencode resolve" in blocked.stderr and b"private" not in blocked.stderr
+                    and not blocked.stdout, "Setup ignored a charge or exposed receipt details")
+        require(path.read_bytes() == snapshot, "Setup changed a pending review")
+    require(b"vapor opencode --local" in agent("setup", "local", status=1).stderr,
+            "A pending OpenRouter charge blocked the local setup handoff")
+    # Logout leaves the hold intact. Login cannot recover this generation.
+    disconnected = check("usage", status=1).stderr
+    require(b"vapor opencode resolve" in disconnected and b"vapor opencode login" not in disconnected,
+            "Disconnected account sent the person back through login")
+    play([(b"count the full hold", b"n\r")], "resolve")
+    require(path.read_bytes() == snapshot, "Declining settled the hold")
+    play([(b"count the full hold", b"y\r")], "resolve")
+    settled = json.loads(path.read_bytes())
+    require(settled["pending"] is None and settled["spent"] == hold["maximum"]
+            and settled["last"]["estimated"], "Expected a single explicit estimate")
     path.write_bytes(original)
     Path(home, "opencode.json").write_text("invalid")
 
     for width in (60, 120):
-        play([(b"choose a source", b"q\r")], width=width)
+        for keys in (b"q\r", b"\x1b[A", b"\x1b[200~7\r", (0.015, b"\r", b"\n7\r"),
+                     (0.045, b"\x1b", b"[200~", b"\r7\r\nq", b"\r\x1b[201~")):
+            play([(b"choose a source", keys)], width=width, restore=True)
+        play([(b"choose a source", b"\r"), (b"weekly usd", (0.015, b"5\r", b"\nq\r"))],
+             width=width, restore=True)
     if unit:
+        for width in (60, 120):
+            cancel_setup(unit, env, home, width)
+            require(path.read_bytes() == original, "The workspace changed the allowance")
         # The fixture checks each selected model, rate, and reservation.
         # The fifth prompt has $0.015 left. Even the cheapest model
         # needs $0.0151552, so the provider must see only four calls.
@@ -217,12 +305,34 @@ def replay(vapor, opencode, home, unit):
 
     # Bind the local path before starting the client. Never send a prompt to
     # a person's Ollama service or use their model catalog.
+    path.write_text(json.dumps(pending))
+    snapshot = path.read_bytes()
     with ThreadingHTTPServer(("127.0.0.1", 11434), Local) as local:
         local.provider, local.base = "ollama", "/v1"
-        local.parameters, local.truncate = 32_000_000_000, False
+        local.parameters, local.finish = 32_000_000_000, "tool_calls"
         local.models, local.paths, local.receipts = [], [], {}
+        local.incomplete = None
         threading.Thread(target=local.serve_forever, daemon=True).start()
         try:
+            for path_name in ("/api/tags", "/api/show"):
+                local.incomplete = path_name
+                play([(b"could not read model details from ollama", b"")],
+                     "--local", "fixture/one", status=1)
+            require(not local.models, "Incomplete metadata led to inference")
+            local.incomplete = None
+            local.paths.clear()
+            if unit:
+                path.write_text(json.dumps(dict(pending, connection=None)))
+                for width in (60, 120):
+                    workspace(unit, env, home, width)
+                    require(json.loads(path.read_bytes()) == dict(pending, connection=None),
+                            "Workspace handoff changed a signed-out OpenRouter hold")
+                require(local.models == ["fixture/one", "fixture/one"],
+                        "Workspace launch sent an unexpected request")
+                print("Cancellation, draft recovery, and local handoff passed at 60 and 120 columns.",
+                      flush=True)
+                local.models.clear()
+                path.write_bytes(snapshot)
             for width in (60, 120):
                 play([(b"choose a source", b"l\r"), (b"number or filter", b"1\r"),
                       (b"start in this folder", b"y\r"), (b"ollama", b"show folder"),
@@ -230,29 +340,93 @@ def replay(vapor, opencode, home, unit):
             require(local.models == ["fixture/one", "fixture/one"], "Local model did not stay pinned")
             require(local.paths.count("/api/show") >= 4, "Missing local metadata recheck")
 
-            # Send a forbidden shell call anyway, then an output limit. Both
-            # must stop in OpenCode without an automatic second request.
+            # A blocked tool, an output limit and an incomplete stream must
+            # all stop in OpenCode without an automatic second request.
             local.parameters = 1_500_000_000
-            for truncate, message in [(False, b"vapor blocked"), (True, b"output limit")]:
-                local.truncate = truncate
+            for finish, message in [("tool_calls", b"vapor blocked"), ("length", b"output limit"),
+                                    (None, b"ollama did not complete")]:
+                local.finish = finish
                 local.models.clear()
                 play([(b"read-only tools", b""), (b"start in this folder", b"y\r"),
                       (b"ollama", b"show folder"), (b"folder", b"\r"),
                       (message, b"\x03\x03")], "--local", "fixture/one", width=120)
                 require(local.models == ["fixture/one"], "Unexpected continuation")
+            require(path.read_bytes() == snapshot, "Local sessions changed an OpenRouter hold")
         finally:
             local.shutdown()
 
 
+def cancel_setup(unit, env, home, width):
+    command = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
+               "command::opencode::broker::tests::standalone_workspace"]
+    steps = [(b"o opencode", b"\x1b"), (b"new prompt", b"ndraft-fixture"),
+             (b"draft-fixture", b"\x1b"), (b"open draft", b"2")]
+    for key in (b"q\r", b"\x1b", b"\x04", b"\x03"):
+        steps.extend([(b"o opencode", b"o"), (b"choose a source", key),
+                      (b"o opencode", b"o"), (b"choose a source", b"\r"),
+                      (b"weekly usd", key), (b"o opencode", b"o"),
+                      (b"choose a source", b"\r"), (b"weekly usd", b"7\r"),
+                      (b"in your browser?", key)])
+    for keys in (b"\x1b[A", b"\x03\r\n", b"5\r\nq\r", b"\x1b[200~8\r",
+                 (0.015, b"\r", b"\n7\r"), (0.015, b"5\r", b"\nq\r"),
+                 (0.045, b"\x1b", b"[200~", b"\r7\r\nq", b"\r\x1b[201~")):
+        steps.extend([(b"o opencode", b"o"), (b"choose a source", keys),
+                      (b"o opencode", b"o"), (b"choose a source", b"\r"),
+                      (b"weekly usd", keys)])
+    # Pasting a single-line amount fills the field for review. Only a
+    # separate Enter can submit it. Backspace and cancel without saving.
+    steps.extend([(b"o opencode", b"o"), (b"choose a source", b"\r"),
+                  (b"weekly usd", b"\x1b[200~7.12\x1b[201~"),
+                  (b"7.12", b"\x7f\x03")])
+    steps.extend([(b"o opencode", b"n"), (b"draft-fixture", None)])
+    interact(command, env, home, width, steps, 0)
+
+
+def workspace(unit, env, home, width):
+    command = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
+               "command::opencode::broker::tests::standalone_workspace"]
+    interact(command, env, home, width, [
+        (b"o opencode", b"o"), (b"cancel to keep your draft", b""),
+        (b"you review tool requests", b""),
+        (b"paid per request", b""), (b"local models on this computer", b""),
+        (b"choose a source", b"q\r"),
+        (b"o opencode", b"\x1b"), (b"new prompt", b"ndraft-fixture"),
+        (b"draft-fixture", b"\x1b"), (b"open draft", b"2"),
+        (b"o opencode", b"o"), (b"choose a source", b"\r"),
+        (b"vapor opencode resolve", b""), (b"return to vapor", b"\r"),
+        (b"o opencode", b"o"), (b"choose a source", b"l\r"),
+        (b"number or filter", b"\x1b"),
+        (b"o opencode", b"o"), (b"choose a source", b"l\r"),
+        (b"number or filter", b"1\r"), (b"start in this folder", b"y\x03"),
+        (b"o opencode", b"n"), (b"draft-fixture", b"\x1b"),
+        (b"open draft", b"2"), (b"o opencode", b"o"),
+        (b"choose a source", b"l\r"), (b"number or filter", b"1\r"),
+        (b"start in this folder", b"n\r"), (b"o opencode", b"o"),
+        (b"choose a source", b"l\r"), (b"number or filter", b"1\r"),
+        (b"start in this folder", b"y\r"), (b"ollama", b"show folder"),
+        (b"folder", b"\r"), (b"pwd", None),
+    ], 0)
+
+
 class Local(runpy.run_path(str(Path(__file__).with_name("opencode-protocol.py")))["Router"]):
+    def send_json(self, data):
+        if self.path == self.server.incomplete:
+            self.send_response(200)
+            self.send_header("Content-Length", "20")
+            self.end_headers()
+            self.wfile.write(b"{}")
+            self.close_connection = True
+            return
+        super().send_json(data)
+
     def answer(self, body, attempt):
         tools = {tool["function"]["name"] for tool in body.get("tools", [])}
         if self.server.parameters == 1_500_000_000:
             require(tools == {"read", "grep", "glob", "question"}, "Unexpected read-only tools")
         else:
             require("shell" in tools, "Missing supervised shell")
-        if self.server.truncate:
-            return dict(content="Partial answer"), "length"
+        if self.server.finish != "tool_calls":
+            return dict(content="Partial answer"), self.server.finish
         return super().answer(body, attempt)
 
     def do_GET(self):
@@ -279,7 +453,14 @@ class Local(runpy.run_path(str(Path(__file__).with_name("opencode-protocol.py"))
 
 
 if __name__ == "__main__":
+    paths = sys.argv[1:]
+    if not paths:
+        # The mapped journey always includes the simulated paid route.
+        paths = ["target/debug/vapor", os.environ.get("VAPOR_TEST_OPENCODE"),
+                 os.environ.get("VAPOR_TEST_OPENCODE_UNIT")]
+        require(all(paths), "Set VAPOR_TEST_OPENCODE and VAPOR_TEST_OPENCODE_UNIT as in AGENTS.md")
+    require(len(paths) in (2, 3), "Pass the Vapor and OpenCode paths and an optional test executable")
+    vapor, opencode, *tests = (Path(path).resolve(strict=True) for path in paths)
     with tempfile.TemporaryDirectory() as home:
-        unit = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 else None
-        replay(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), home, unit)
+        replay(vapor, opencode, home, tests[0] if tests else None)
     print("OpenCode setup, cancellation, allowance, local tool review, and model pinning passed at 60 and 120 columns.")

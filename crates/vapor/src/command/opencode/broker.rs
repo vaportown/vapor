@@ -34,15 +34,14 @@ use tokio::{net::TcpListener, sync::mpsc, task::JoinSet, time::timeout};
 use vapor_os::{peer, secrets::openrouter::Login};
 use vapor_providers::opencode::{
     allowance::{EXHAUSTED, Ledger, PAUSED, PENDING, Usd},
-    request::{Prompt, Review},
+    request::{INVALID, Prompt, Review},
     routing::{AUTO, Catalog, Offer},
-    usage::{Balance, Stream, Usage},
+    usage::{Balance, LOCAL, Stream, Usage},
 };
 
 const REFUSED: &str = "Only the OpenCode process started by Vapor can use this session.";
 const DUPLICATE: &str =
     "Vapor stopped a repeated request. Review vapor opencode usage before retrying.";
-const LOCAL: &str = "Ollama did not complete the local request. Check the installed model.";
 const START: &str = "Could not start the private OpenCode connection.";
 
 pub(super) struct Cloud {
@@ -199,17 +198,18 @@ async fn relay(
 ) -> Result<(), &'static str> {
     let mut stream = Stream::default();
     let mut stopped = None;
+    let interrupted = if debit.is_some() { PENDING } else { LOCAL };
     while let Some(frame) = timeout(Duration::from_secs(120), source.frame())
         .await
-        .map_err(|_| api::UNAVAILABLE)?
+        .map_err(|_| interrupted)?
     {
-        let Ok(data) = frame.map_err(|_| api::UNAVAILABLE)?.into_data() else {
+        let Ok(data) = frame.map_err(|_| interrupted)?.into_data() else {
             continue;
         };
         let fresh = stream.generation.is_none();
         let events = match debit {
             Some(d) => stream.push(&data, &d.offer),
-            None => stream.local(&data, model).map_err(|_| LOCAL),
+            None => stream.local(&data, model),
         };
         // Save the ID before forwarding even the first byte. If delivery is
         // interrupted, a later usage check can reconcile this exact generation.
@@ -229,7 +229,7 @@ async fn relay(
             value["model"] = Value::from(model);
             tx.send(Bytes::from(format!("data: {value}\n\n")))
                 .await
-                .map_err(|_| PENDING)?;
+                .map_err(|_| interrupted)?;
         }
         if stream.ended() {
             if let Some(d) = debit {
@@ -242,7 +242,7 @@ async fn relay(
             return Ok(());
         }
     }
-    Err(if debit.is_some() { PENDING } else { LOCAL })
+    Err(interrupted)
 }
 
 fn response(status: StatusCode, value: Value) -> Answer {
@@ -370,8 +370,10 @@ impl Session {
         if request.method() != Method::POST || path != endpoint {
             return Err(REFUSED);
         }
-        let bytes = api::bounded(request.into_body(), 2 * 1024 * 1024).await?;
-        let raw: Value = serde_json::from_slice(&bytes).map_err(|_| REFUSED)?;
+        let bytes = api::bounded(request.into_body(), 2 * 1024 * 1024)
+            .await
+            .map_err(|_| INVALID)?;
+        let raw: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
         let review = self.target.review();
         let model = self.target.model();
         let prompt = Prompt::parse(raw, model, review)?;
@@ -399,7 +401,11 @@ impl Session {
                     }
                     last.replace(key)
                 };
-                let result = cloud.router.chat(&cloud.login, data.into()).await?;
+                let result = cloud
+                    .router
+                    .chat(&cloud.login, data.into())
+                    .await
+                    .map_err(|_| PENDING)?;
                 let status = result.status();
                 if status != StatusCode::OK {
                     if matches!(
@@ -408,8 +414,9 @@ impl Session {
                     ) {
                         d.wallet.update(|l| l.reject(d.number))?;
                         *self.last_paid.lock().map_err(|_| REFUSED)? = previous;
+                        return Err(api::problem(status));
                     }
-                    return Err(api::problem(status));
+                    return Err(PENDING);
                 }
                 (result, Some(d))
             }
@@ -458,13 +465,20 @@ impl Session {
     }
 }
 
-pub(super) async fn run(profile: Profile, target: Target) -> Result<i32, String> {
+/// Only relinquish a workspace once both the client and its broker exist.
+pub(in crate::command) struct Running {
+    child: tokio::process::Child,
+    listener: TcpListener,
+    session: Arc<Session>,
+}
+
+pub(super) async fn start(profile: Profile, target: Target) -> Result<Running, String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| START)?;
     let address = listener.local_addr().map_err(|_| START)?;
     let token = URL_SAFE_NO_PAD.encode(login::random::<32>()?);
-    let mut child = tokio::process::Command::from(profile.launch(&target, address, &token))
+    let child = tokio::process::Command::from(profile.launch(&target, address, &token))
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
@@ -474,6 +488,19 @@ pub(super) async fn run(profile: Profile, target: Target) -> Result<i32, String>
         client,
         last_paid: Mutex::new(None),
     });
+    Ok(Running {
+        child,
+        listener,
+        session,
+    })
+}
+
+pub(super) async fn run(running: Running) -> Result<i32, String> {
+    let Running {
+        mut child,
+        listener,
+        session,
+    } = running;
     let mut handlers = JoinSet::new();
     loop {
         tokio::select! {

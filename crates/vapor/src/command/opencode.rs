@@ -14,13 +14,15 @@ mod install;
 mod local;
 mod login;
 mod loopback;
+mod prompt;
 mod wallet;
 
 use account::{Account, print_ledger};
 use api::Router;
-use broker::{Cloud, Target};
+use broker::{Cloud, Running, Target};
+use prompt::ask;
 use serde_json::json;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -163,25 +165,15 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
     Ok(action)
 }
 
-fn ask(message: &str) -> Result<String, String> {
-    eprint!("{message} ");
-    io::stderr().flush().map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    if io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?
-        == 0
-    {
-        return Err("OpenCode setup stopped.".into());
-    }
-    Ok(line.trim().to_owned())
+fn confirm(message: &str) -> Result<bool, String> {
+    Ok(ask(message)?
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "y" | "yes")))
 }
 
-fn confirm(message: &str) -> Result<bool, String> {
-    Ok(matches!(
-        ask(message)?.to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+// Both model pickers use an empty answer to cancel. A typed q can be
+// a model filter, so only the surrounding menus reserve it for cancel.
+fn model_query(message: &str) -> Result<String, String> {
+    Ok(ask(message)?.unwrap_or_default())
 }
 
 fn choose(
@@ -370,15 +362,15 @@ fn describe(review: Review) {
     eprintln!("You approve tools. Vapor sends no follow-up prompts.");
 }
 
-async fn start_local(root: &Path, pin: Option<String>) -> Result<i32, String> {
+async fn start_local(root: &Path, pin: Option<String>) -> Result<Option<Running>, String> {
     let models = local::list().await?;
     let ids = models.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
     let id = if let Some(id) = pin.as_deref() {
         id
     } else {
         eprintln!("Ollama · installed on this computer");
-        let Some(id) = choose(&ids, ask)? else {
-            return Ok(0);
+        let Some(id) = choose(&ids, model_query)? else {
+            return Ok(None);
         };
         id
     };
@@ -396,12 +388,12 @@ async fn start_local(root: &Path, pin: Option<String>) -> Result<i32, String> {
     );
     describe(target.review());
     if !confirm("Start in this folder? [y/N]")? {
-        return Ok(0);
+        return Ok(None);
     }
     let Some(profile) = profile(root, false)? else {
-        return Ok(0);
+        return Ok(None);
     };
-    broker::run(profile, target).await
+    broker::start(profile, target).await.map(Some)
 }
 
 enum Selection {
@@ -415,7 +407,7 @@ async fn start_cloud(
     account: &Account,
     login: secrets::openrouter::Login,
     selection: Selection,
-) -> Result<i32, String> {
+) -> Result<Option<Running>, String> {
     let router = account.router;
     let wallet = account.wallet.clone();
     let ledger = wallet.read()?;
@@ -436,8 +428,8 @@ async fn start_cloud(
         }
         Selection::Pin(id) => (catalog, Some(id)),
         Selection::Choose => {
-            let Some(id) = account::choose_model(&catalog, ask)? else {
-                return Ok(0);
+            let Some(id) = account::choose_model(&catalog, model_query)? else {
+                return Ok(None);
             };
             (catalog, Some(id))
         }
@@ -492,28 +484,31 @@ async fn start_cloud(
         "Start in this folder? [y/N]"
     };
     if !confirm(start)? {
-        return Ok(0);
+        return Ok(None);
     }
     let Some(profile) = profile(root, false)? else {
-        return Ok(0);
+        return Ok(None);
     };
-    broker::run(profile, target).await
+    broker::start(profile, target).await.map(Some)
 }
 
-async fn setup(root: &Path, account: &Account) -> Result<i32, String> {
+async fn setup(root: &Path, account: &Account) -> Result<Option<Running>, String> {
     eprintln!(
-        "OpenCode · open models\n  Enter  OpenRouter · use your own credits\n  l      Local · installed Ollama models\n  q      Cancel"
+        "You review tool requests in OpenCode.\nNo subscription rotation or automatic follow-ups.\n  Enter  OpenRouter · paid per request\n  l      Ollama · local models on this computer\n  q      Cancel"
     );
     loop {
-        match ask("Choose a source")?.to_ascii_lowercase().as_str() {
+        let Some(reply) = ask("Choose a source")? else {
+            return Ok(None);
+        };
+        match reply.to_ascii_lowercase().as_str() {
             "" | "o" => break,
             "l" => return start_local(root, None).await,
-            "q" => return Ok(0),
+            "q" => return Ok(None),
             _ => eprintln!("Press Enter for OpenRouter, l for Ollama, or q to cancel."),
         }
     }
     let Some(login) = account.login_or_connect().await? else {
-        return Ok(0);
+        return Ok(None);
     };
     connected(root, account, login, checkout::open).await
 }
@@ -523,7 +518,7 @@ async fn connected(
     account: &Account,
     login: secrets::openrouter::Login,
     mut open: impl FnMut() -> Result<(), String>,
-) -> Result<i32, String> {
+) -> Result<Option<Running>, String> {
     use account::Next;
     let mut next = account.status(&login).await?;
     let mut opened_checkout = false;
@@ -551,7 +546,10 @@ async fn connected(
             }
         }
         eprintln!("  q      Cancel");
-        let key = ask("OpenRouter choice")?.to_ascii_lowercase();
+        let Some(reply) = ask("OpenRouter choice")? else {
+            return Ok(None);
+        };
+        let key = reply.to_ascii_lowercase();
         let action = if key.is_empty() {
             default
         } else {
@@ -579,7 +577,11 @@ async fn connected(
                 account.credits(&login, &mut open).await?
             }
             "b" if next != Next::Review => {
-                account.set_budget(account::choose_limit(account.wallet.read()?.limit)?)?;
+                let current = account.wallet.snapshot()?.limit;
+                let account::LimitChoice::Apply(limit) = account::choose_limit(current)? else {
+                    return Ok(None);
+                };
+                account.set_budget(limit)?;
                 account.status(&login).await?
             }
             "r" if next == Next::Review => {
@@ -587,7 +589,7 @@ async fn connected(
                 account.status(&login).await?
             }
             "u" => account.status(&login).await?,
-            "q" => return Ok(0),
+            "q" => return Ok(None),
             _ => {
                 eprintln!("Choose an action above.");
                 continue;
@@ -596,10 +598,49 @@ async fn connected(
     }
 }
 
+pub(super) async fn prepare_tui() -> Option<Running> {
+    eprintln!("Starting OpenCode closes this workspace.\nCancel to keep your draft.");
+    match personal(Action::Start(None)).await {
+        Ok(running) => running,
+        Err(message) => {
+            eprintln!("{message}");
+            let _ = ask("Press Enter to return to Vapor.");
+            None
+        }
+    }
+}
+
+pub(super) async fn finish(running: Option<Running>) -> Result<i32, String> {
+    match running {
+        Some(client) => broker::run(client).await,
+        None => Ok(0),
+    }
+}
+
 pub(super) async fn run(action: Action) -> Result<i32, String> {
     if action == Action::Help {
         println!(
-            "{USAGE}\nRun vapor opencode for guided setup.\n  status       Show local setup and the defaults, with --json for agents\n  setup        Install and offer browser sign-in in a separate terminal\n  setup PAGE   Open login, auto, credits, or local for the person to review\n  benchmarks   Compare published scores, with --json for agents\n  --auto       Choose an open-weight model for each OpenRouter request\n  --choice     Limit Auto to a tier (light, standard, or frontier)\n  --min-terminal-score <percent>   Limit Auto to published Terminal-Bench scores\n  models       List available defaults for this OpenRouter connection\n  --model ID   Pin an eligible open-weight model by ID\n  --local      Choose installed Ollama weights on this computer\n  login        Connect OpenRouter in your browser\n  credits      Add credits in a private payment window\n  budget USD   Set a weekly allowance on this computer, or use off\n  usage        Refresh spending, credits, and pending receipts\n  resolve      Review an interrupted request or an unexpected charge\n  logout       Disconnect this computer\n  install      Install the pinned OpenCode release"
+            "{USAGE}
+Run vapor opencode for guided setup. OpenRouter bills per request.
+You review tools in OpenCode. These sessions run outside the subscription pool.
+  status       Check setup and pending reviews, with --json for agents
+  setup        Install and offer browser sign-in in a separate terminal
+  setup PAGE   Open login, auto, credits, or local for the person to review
+  setup auto --min-terminal-score <percent>   Preview Auto with a minimum score
+  benchmarks   Compare published scores, with --json for agents
+  --auto       Choose an open-weight model for each OpenRouter request
+  --choice TIER   Limit Auto to light, standard, or frontier
+  --min-terminal-score <percent>   Set a minimum published Terminal-Bench score for Auto
+  models       List available defaults for this OpenRouter connection
+  --model ID   Pin an eligible open-weight model by ID
+  --local [ID] Choose installed Ollama weights or pin one by ID
+  login        Connect OpenRouter in your browser
+  credits      Add OpenRouter credits in a private payment window
+  budget USD   Set a weekly allowance on this computer, or use off
+  usage        Refresh spending, credits, and pending receipts
+  resolve      Review an interrupted request or an unexpected charge
+  logout       Disconnect this computer
+  install      Install the pinned OpenCode release"
         );
         return Ok(0);
     }
@@ -618,6 +659,10 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
         Action::Auto(choice) => choice.check()?,
         _ => (),
     }
+    finish(personal(action).await?).await
+}
+
+async fn personal(action: Action) -> Result<Option<Running>, String> {
     crate::client::require_person_context("OpenCode")?;
     if !matches!(action, Action::Models | Action::Usage)
         && !(io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal())
@@ -657,15 +702,24 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
         | Action::Start(Some(_)) => {
             let login = if matches!(action, Action::Usage | Action::Models) {
                 let Some(login) = account.load()? else {
+                    let state = account.wallet.read()?;
                     if action == Action::Usage {
-                        print_ledger(&account.wallet.read()?);
+                        print_ledger(&state);
+                    }
+                    if let Some(message) = account::review(&state) {
+                        return Err(if action == Action::Usage {
+                            "OpenRouter is disconnected."
+                        } else {
+                            message
+                        }
+                        .into());
                     }
                     return Err("OpenRouter is disconnected. Run vapor opencode login.".into());
                 };
                 login
             } else {
                 let Some(login) = account.login_or_connect().await? else {
-                    return Ok(0);
+                    return Ok(None);
                 };
                 login
             };
@@ -699,7 +753,7 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
             }
         }
     }
-    Ok(0)
+    Ok(None)
 }
 
 #[cfg(test)]
