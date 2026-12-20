@@ -628,9 +628,10 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
 On macOS or Linux, run vapor opencode for guided setup.
 OpenRouter bills per request.
 You review tools in OpenCode. These sessions run outside the subscription pool.
-  status       Check setup and pending reviews, with --json for agents
-  setup        Install and offer browser sign-in in a separate terminal
-  setup PAGE   Open login, auto, credits, or local for the person to review
+  status       Check installation and OpenRouter setup offline, with --json
+  setup local  Let the person choose an Ollama model in a separate terminal
+  setup        Install OpenCode and offer OpenRouter sign-in
+  setup PAGE   Open login, auto, or credits for the person to review
   setup auto --min-terminal-score <percent>   Preview Auto with a minimum score
   benchmarks   Compare published scores, with --json for agents
   --auto       Choose an open-weight model for each OpenRouter request

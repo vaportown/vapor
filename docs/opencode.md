@@ -32,7 +32,13 @@ Ollama can load a model with less context than its weights support. Run `ollama 
 ## Have an agent prepare OpenCode
 
 <!-- claim[opencode.supervised] -->
-An agent can run `vapor opencode status --json` to check installation and saved setup. A saved sign-in can expire. To prepare OpenRouter, ask the agent to run `vapor opencode setup`. Choose the allowance in the terminal and approve sign-in in your browser. Keep API keys out of the chat. If a separate terminal can’t open, run the suggested command yourself.
+Ask your agent to run `vapor opencode setup local` in your project folder. Choose an Ollama model in the separate terminal. You can do this while an OpenRouter charge needs review.
+
+<!-- claim[opencode.supervised] -->
+An agent can run `vapor opencode status --json` offline to check Vapor’s copy of OpenCode and the saved OpenRouter sign-in. A saved sign-in can expire. Vapor checks for Ollama models when you start local setup.
+
+<!-- claim[opencode.supervised] -->
+To prepare OpenRouter, ask your agent to run `vapor opencode setup`. Choose the allowance in the terminal and approve sign-in in your browser. Keep API keys out of the chat. If a separate terminal can’t open, run the suggested command yourself.
 
 ## Disconnect OpenRouter or revoke a key
 
