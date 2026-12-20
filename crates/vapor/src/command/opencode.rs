@@ -7,6 +7,7 @@
 mod account;
 mod api;
 mod assist;
+mod benchmark_view;
 mod broker;
 mod checkout;
 mod install;
@@ -28,17 +29,18 @@ use vapor_proto::dispatch::ModelChoice;
 use vapor_providers::opencode::{
     allowance::Usd,
     request::Review,
-    routing::{AUTO, CONTEXT, DEFAULTS, OUTPUT, valid_model},
+    routing::{AUTO, CONTEXT, Catalog, DEFAULTS, OUTPUT, valid_model},
 };
 use wallet::Wallet;
 
 pub(super) const CHILD: &str = "VAPOR_OPENCODE_CHILD";
-const USAGE: &str = "usage: vapor opencode [--auto | --choice <tier> | --model <organization/model> | --local [model] | status [--json] | setup [login|auto|credits|local] | install | login | logout | models | usage | credits | budget <USD|off> | resolve]";
+const USAGE: &str = "usage: vapor opencode [--auto | --choice <tier> | --min-terminal-score <percent> | --model <organization/model> | --local [model] | status [--json] | benchmarks [--json] | setup [login|auto|credits|local] | install | login | logout | models | usage | credits | budget <USD|off> | resolve]";
 const POLICY: &str = include_str!("opencode/policy.json");
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Status { json: bool },
+    Benchmarks { json: bool },
     Setup(assist::Page),
     Install,
     Login,
@@ -49,9 +51,63 @@ pub(super) enum Action {
     Budget(Option<Usd>),
     Resolve,
     Start(Option<String>),
-    Auto(ModelChoice),
+    Auto(AutoSelection),
     Local(Option<String>),
     Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AutoSelection {
+    Tier(ModelChoice),
+    TerminalScore(u8),
+}
+
+impl AutoSelection {
+    fn check(self) -> Result<(), String> {
+        match self {
+            Self::Tier(tier)
+                if tier != ModelChoice::Auto && !DEFAULTS.iter().any(|m| m.tier == tier) =>
+            {
+                Err(format!(
+                    "No open-weight defaults in {tier:?}. Run vapor opencode status to see the available tiers."
+                ))
+            }
+            Self::TerminalScore(percent)
+                if !DEFAULTS.iter().any(|model| {
+                    model
+                        .terminal_bench()
+                        .is_some_and(|run| run.meets_minimum(percent))
+                }) =>
+            {
+                Err(format!(
+                    "No bundled Terminal-Bench result reaches {percent}%. Run vapor opencode benchmarks to compare scores."
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn filter(self, catalog: Catalog) -> Result<Catalog, String> {
+        match self {
+            Self::Tier(tier) => Ok(catalog.for_choice(tier)),
+            Self::TerminalScore(percent) => {
+                let eligible = catalog.for_terminal_score(percent);
+                if eligible.automatic().next().is_none() {
+                    return Err(format!(
+                        "No available model meets the {percent}% Terminal-Bench minimum. Run vapor opencode models to check availability."
+                    ));
+                }
+                Ok(eligible)
+            }
+        }
+    }
+}
+
+fn terminal_score(raw: &str) -> Result<u8, String> {
+    raw.parse::<u8>()
+        .ok()
+        .filter(|n| *n <= 100 && raw.len() <= 3 && raw.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| "Enter a whole Terminal-Bench percent from 0 through 100.".into())
 }
 
 pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
@@ -59,6 +115,7 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
         [] => Action::Start(None),
         [op] => match op.as_str() {
             "status" => Action::Status { json: false },
+            "benchmarks" => Action::Benchmarks { json: false },
             "setup" => Action::Setup(assist::Page::Connect),
             "install" => Action::Install,
             "login" => Action::Login,
@@ -67,12 +124,21 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
             "usage" => Action::Usage,
             "credits" => Action::Credits,
             "resolve" => Action::Resolve,
-            "--auto" => Action::Auto(ModelChoice::Auto),
+            "--auto" => Action::Auto(AutoSelection::Tier(ModelChoice::Auto)),
             "--local" => Action::Local(None),
             "--help" | "-h" => Action::Help,
             _ => return Err(USAGE.into()),
         },
         [cmd, flag] if cmd == "status" && flag == "--json" => Action::Status { json: true },
+        [cmd, flag] if cmd == "benchmarks" && flag == "--json" => Action::Benchmarks { json: true },
+        [flag, percent] if flag == "--min-terminal-score" => {
+            Action::Auto(AutoSelection::TerminalScore(terminal_score(percent)?))
+        }
+        [cmd, page, flag, percent]
+            if cmd == "setup" && page == "auto" && flag == "--min-terminal-score" =>
+        {
+            Action::Setup(assist::Page::BenchmarkedAuto(terminal_score(percent)?))
+        }
         [cmd, page] if cmd == "setup" => Action::Setup(match page.as_str() {
             "login" => assist::Page::Login,
             "auto" => assist::Page::Auto,
@@ -80,13 +146,15 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
             "local" => assist::Page::Local,
             _ => return Err(USAGE.into()),
         }),
-        [flag, tier] if flag == "--choice" => Action::Auto(match tier.as_str() {
-            "auto" => ModelChoice::Auto,
-            "light" => ModelChoice::Light,
-            "standard" => ModelChoice::Standard,
-            "frontier" => ModelChoice::Frontier,
-            _ => return Err(USAGE.into()),
-        }),
+        [flag, tier] if flag == "--choice" => {
+            Action::Auto(AutoSelection::Tier(match tier.as_str() {
+                "auto" => ModelChoice::Auto,
+                "light" => ModelChoice::Light,
+                "standard" => ModelChoice::Standard,
+                "frontier" => ModelChoice::Frontier,
+                _ => return Err(USAGE.into()),
+            }))
+        }
         [flag, id] if flag == "--model" && valid_model(id) => Action::Start(Some(id.clone())),
         [flag, id] if flag == "--local" && local::valid(id) => Action::Local(Some(id.clone())),
         [cmd, amount] if cmd == "budget" => Action::Budget(account::amount(amount)?),
@@ -337,7 +405,7 @@ async fn start_local(root: &Path, pin: Option<String>) -> Result<i32, String> {
 }
 
 enum Selection {
-    Auto(ModelChoice),
+    Auto(AutoSelection),
     Choose,
     Pin(String),
 }
@@ -359,7 +427,13 @@ async fn start_cloud(
     )?;
     let funds = broker::available(&ledger, usage, balance);
     let (catalog, pin) = match selection {
-        Selection::Auto(tier) => (catalog.for_choice(tier), None),
+        Selection::Auto(choice) => {
+            let eligible = choice.filter(catalog)?;
+            if let AutoSelection::TerminalScore(percent) = choice {
+                eprintln!("Auto requires a published Terminal-Bench score of at least {percent}%.");
+            }
+            (eligible, None)
+        }
         Selection::Pin(id) => (catalog, Some(id)),
         Selection::Choose => {
             let Some(id) = account::choose_model(&catalog, ask)? else {
@@ -467,7 +541,7 @@ async fn connected(
         if next == Next::Review {
             eprintln!("  u      Refresh usage");
         } else {
-            eprintln!("  m      Choose a model");
+            eprintln!("  m      Choose a model\n  v      Compare benchmarks");
             if default != "c" {
                 eprintln!("  c      Add credits");
             }
@@ -485,7 +559,17 @@ async fn connected(
         };
         next = match action {
             "a" if next == Next::Auto => {
-                return start_cloud(root, account, login, Selection::Auto(ModelChoice::Auto)).await;
+                return start_cloud(
+                    root,
+                    account,
+                    login,
+                    Selection::Auto(AutoSelection::Tier(ModelChoice::Auto)),
+                )
+                .await;
+            }
+            "v" if next != Next::Review => {
+                eprint!("{}", benchmark_view::text());
+                continue;
             }
             "m" if next != Next::Review => {
                 return start_cloud(root, account, login, Selection::Choose).await;
@@ -515,12 +599,13 @@ async fn connected(
 pub(super) async fn run(action: Action) -> Result<i32, String> {
     if action == Action::Help {
         println!(
-            "{USAGE}\nRun vapor opencode for guided setup.\n  status       Show local setup and the defaults, with --json for agents\n  setup        Install and offer browser sign-in in a separate terminal\n  setup PAGE   Open login, auto, credits, or local for the person to review\n  --auto       Choose an open-weight model for each OpenRouter request\n  --choice     Limit Auto to a tier (light, standard, or frontier)\n  models       List available defaults for this OpenRouter connection\n  --model ID   Pin an eligible open-weight model by ID\n  --local      Choose installed Ollama weights on this computer\n  login        Connect OpenRouter in your browser\n  credits      Add credits in a private payment window\n  budget USD   Set a weekly allowance on this computer, or use off\n  usage        Refresh spending, credits, and pending receipts\n  resolve      Review an interrupted request or an unexpected charge\n  logout       Disconnect this computer\n  install      Install the pinned OpenCode release"
+            "{USAGE}\nRun vapor opencode for guided setup.\n  status       Show local setup and the defaults, with --json for agents\n  setup        Install and offer browser sign-in in a separate terminal\n  setup PAGE   Open login, auto, credits, or local for the person to review\n  benchmarks   Compare published scores, with --json for agents\n  --auto       Choose an open-weight model for each OpenRouter request\n  --choice     Limit Auto to a tier (light, standard, or frontier)\n  --min-terminal-score <percent>   Limit Auto to published Terminal-Bench scores\n  models       List available defaults for this OpenRouter connection\n  --model ID   Pin an eligible open-weight model by ID\n  --local      Choose installed Ollama weights on this computer\n  login        Connect OpenRouter in your browser\n  credits      Add credits in a private payment window\n  budget USD   Set a weekly allowance on this computer, or use off\n  usage        Refresh spending, credits, and pending receipts\n  resolve      Review an interrupted request or an unexpected charge\n  logout       Disconnect this computer\n  install      Install the pinned OpenCode release"
         );
         return Ok(0);
     }
     match action {
         Action::Status { json } => return assist::status(json),
+        Action::Benchmarks { json } => return Ok(benchmark_view::show(json)),
         Action::Setup(page) => return assist::setup(page),
         Action::Install => {
             profile(&root()?, true)?;
@@ -530,15 +615,10 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
             );
             return Ok(0);
         }
-        Action::Auto(tier)
-            if tier != ModelChoice::Auto && !DEFAULTS.iter().any(|m| m.tier == tier) =>
-        {
-            return Err(format!(
-                "No open-weight defaults in {tier:?}. Run vapor opencode status to see the available tiers."
-            ));
-        }
-        _ => crate::client::require_person_context("OpenCode")?,
+        Action::Auto(choice) => choice.check()?,
+        _ => (),
     }
+    crate::client::require_person_context("OpenCode")?;
     if !matches!(action, Action::Models | Action::Usage)
         && !(io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal())
     {
@@ -551,7 +631,11 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
     };
     let _ = secrets::protect_process();
     match action {
-        Action::Help | Action::Status { .. } | Action::Setup(_) | Action::Install => unreachable!(),
+        Action::Help
+        | Action::Status { .. }
+        | Action::Benchmarks { .. }
+        | Action::Setup(_)
+        | Action::Install => unreachable!(),
         Action::Local(id) => return start_local(&root, id).await,
         Action::Start(None) => return setup(&root, &account).await,
         Action::Login => {
@@ -605,8 +689,8 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
                 Action::Credits => {
                     account.credits(&login, checkout::open).await?;
                 }
-                Action::Auto(tier) => {
-                    return start_cloud(&root, &account, login, Selection::Auto(tier)).await;
+                Action::Auto(choice) => {
+                    return start_cloud(&root, &account, login, Selection::Auto(choice)).await;
                 }
                 Action::Start(Some(id)) => {
                     return start_cloud(&root, &account, login, Selection::Pin(id)).await;

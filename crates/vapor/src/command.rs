@@ -1378,7 +1378,7 @@ pub async fn run_from_env() -> ExitCode {
     if env::var_os(opencode::CHILD).is_some() {
         let result = match parse_args(args) {
             Ok(cmd @ (Command::Guide | Command::Help | Command::Version
-                | Command::OpenCode(opencode::Action::Help))) => run_command(cmd).await,
+                | Command::OpenCode(opencode::Action::Help | opencode::Action::Benchmarks { .. }))) => run_command(cmd).await,
             _ => Err("OpenCode tools have no Vapor session access. Run this command from a personal terminal.".into()),
         };
         return match result {
@@ -4358,8 +4358,19 @@ mod tests {
     #[test]
     fn parses_opencode_without_client_argument_passthrough() {
         for action in [
-            "install", "setup", "status", "login", "logout", "models", "usage", "credits",
-            "resolve", "--local", "--auto", "--help",
+            "install",
+            "setup",
+            "status",
+            "login",
+            "logout",
+            "models",
+            "usage",
+            "credits",
+            "resolve",
+            "--local",
+            "--auto",
+            "--help",
+            "benchmarks",
         ] {
             assert!(matches!(
                 parse_args(vec_s(&["opencode", action])),
@@ -4376,6 +4387,8 @@ mod tests {
             ["setup", "credits"],
             ["setup", "local"],
             ["status", "--json"],
+            ["benchmarks", "--json"],
+            ["--min-terminal-score", "57"],
             ["--choice", "light"],
             ["--choice", "frontier"],
             ["--choice", "standard"],
@@ -4392,6 +4405,15 @@ mod tests {
             vec!["setup", "https://example.org"],
             vec!["setup", "login\n"],
             vec!["status", "--verbose"],
+            vec!["benchmarks", "--open"],
+            vec!["benchmarks", "--json", "help"],
+            vec!["--min-terminal-score", "+57"],
+            vec!["--min-terminal-score", "57.5"],
+            vec!["--min-terminal-score", "101"],
+            vec!["--min-terminal-score", "57;true"],
+            vec!["--min-terminal-score", "55", "--model", "x/y"],
+            vec!["setup", "auto", "--min-terminal-score", "57\n"],
+            vec!["setup", "local", "--min-terminal-score", "57"],
             vec!["--choice", "opus"],
             vec!["--auto", "other"],
             vec!["login", "--answer"],

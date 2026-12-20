@@ -281,6 +281,7 @@ async fn a_setup_agent_can_inspect_readiness_but_cannot_read_the_account_or_star
         &["logout"],
         &["resolve"],
         &["--auto"],
+        &["--min-terminal-score", "57"],
         &["--model", "test/model"],
         &["--local"],
     ] {
@@ -291,15 +292,52 @@ async fn a_setup_agent_can_inspect_readiness_but_cannot_read_the_account_or_star
     }
     // A dispatched session can request a handoff. A disposable HOME has
     // no personal desktop, so the CLI must return the manual command.
-    let blocked = run(&["setup", "auto"])
-        .env("VAPOR_TASK_ID", "dispatched")
-        .output()
-        .await
-        .unwrap();
-    assert!(!blocked.status.success());
-    assert!(String::from_utf8_lossy(&blocked.stderr).contains("vapor opencode --auto"));
-    assert!(blocked.stdout.is_empty());
+    for (args, fallback) in [
+        (&["setup", "auto"][..], "vapor opencode --auto"),
+        (
+            &["setup", "auto", "--min-terminal-score", "57"][..],
+            "vapor opencode --min-terminal-score 57",
+        ),
+    ] {
+        let blocked = run(args)
+            .env("VAPOR_TASK_ID", "dispatched")
+            .output()
+            .await
+            .unwrap();
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains(fallback));
+        assert!(blocked.stdout.is_empty());
+    }
     assert!(!home.path().join(".local/share/vapor-opencode").exists());
+}
+
+#[tokio::test]
+async fn benchmark_results_are_identical_for_people_and_wrapped_agents() {
+    let home = tempfile::tempdir().unwrap();
+    let mut outputs = Vec::new();
+    for context in [None, Some("VAPOR_SESSION_ID"), Some("VAPOR_OPENCODE_CHILD")] {
+        let mut command = vapor_cmd(home.path());
+        if let Some(key) = context {
+            command.env(key, "test");
+        }
+        let result = command
+            .args(["opencode", "benchmarks", "--json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(result.status.success());
+        assert!(result.stderr.is_empty());
+        outputs.push(result.stdout);
+    }
+    assert!(outputs.windows(2).all(|p| p[0] == p[1]));
+    let data: serde_json::Value = serde_json::from_slice(&outputs[0]).unwrap();
+    assert_eq!(data["version"], 1);
+    assert_eq!(data["benchmark"]["version"], "4.1.0");
+    assert_eq!(data["defaults"][0]["run"]["accuracy"], 59.7);
+    assert_eq!(data["defaults"][1]["run"]["accuracy"], 56.97);
+    assert!(data["defaults"][2]["run"].is_null());
+    assert_eq!(data["hosted_references"].as_array().unwrap().len(), 3);
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
 #[tokio::test]
@@ -310,6 +348,10 @@ async fn opencode_tools_without_a_vapor_session_can_read_help_but_never_act_as_t
         (&["opencode", "usage"], false),
         (&["opencode", "status", "--json"], false),
         (&["opencode", "setup"], false),
+        (
+            &["opencode", "setup", "auto", "--min-terminal-score", "57"],
+            false,
+        ),
         (&["opencode", "install"], false),
         (&["guide"], true),
         (&["opencode", "--help"], true),

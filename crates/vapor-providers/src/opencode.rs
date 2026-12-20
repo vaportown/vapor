@@ -6,6 +6,7 @@
 //! Neither snapshot authorizes a response or proves which model served the call.
 
 pub mod allowance;
+pub mod benchmarks;
 pub mod request;
 pub mod routing;
 pub mod usage;

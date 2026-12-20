@@ -3,7 +3,7 @@
 
 //! Provider credits, connection limits, and this host's allowance are separate.
 
-use super::{api::Router, ask, confirm, login, wallet::Wallet};
+use super::{api::Router, ask, benchmark_view, confirm, login, wallet::Wallet};
 use vapor_os::secrets::openrouter::Login;
 use vapor_providers::opencode::{
     allowance::{Ledger, Usd},
@@ -42,6 +42,10 @@ pub(super) fn choose_limit(current: Option<Usd>) -> Result<Option<Usd>, String> 
     }
 }
 
+fn describe_benchmark(offer: &Offer) {
+    eprintln!("     {}", benchmark_view::summary(offer.terminal_bench()));
+}
+
 fn label(offer: &Offer) -> String {
     offer.recommendation().map_or_else(
         || offer.id.clone(),
@@ -65,9 +69,14 @@ pub(super) fn choose_model(
             label(offer),
             offer.maximum.compact()
         );
+        describe_benchmark(offer);
     }
     loop {
-        let answer = prompt("Choose a number · Enter cancels")?;
+        let answer = prompt("Choose a number · v compares benchmarks · Enter cancels")?;
+        if answer == "v" {
+            eprint!("{}", benchmark_view::text());
+            continue;
+        }
         if answer.is_empty() {
             return Ok(None);
         }
@@ -91,6 +100,7 @@ pub(super) fn print_offer(offer: &Offer) {
         offer.output.per_million(),
         offer.maximum.compact()
     );
+    describe_benchmark(offer);
 }
 
 pub(super) fn preview(catalog: &Catalog, funds: Usd) {
@@ -115,7 +125,9 @@ pub(super) fn preview(catalog: &Catalog, funds: Usd) {
             _ => tasks.join(" + "),
         };
         eprintln!("  {task} · {} · {}", label(offer), offer.maximum.compact());
+        describe_benchmark(offer);
     }
+    eprintln!("See the test settings with vapor opencode benchmarks.");
     eprintln!("Vapor rechecks the model, price, and funds each time.");
 }
 

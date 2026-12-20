@@ -4,7 +4,7 @@
 //! Only the connection and mode a person selected can supply a turn. A route
 //! selects a model. It confers no authority to accept a tool or continue a run.
 
-use super::{allowance::Usd, request::Review};
+use super::{allowance::Usd, benchmarks, request::Review};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use vapor_core::mission_routing::classify;
@@ -26,6 +26,12 @@ pub struct Recommendation {
     // The tier narrows selection. Review is a separate decision for this
     // specific release, even when its position in the ranking changes.
     review: Review,
+}
+
+impl Recommendation {
+    pub fn terminal_bench(&self) -> Option<&'static benchmarks::Run> {
+        benchmarks::default_run(self.id, self.canonical)
+    }
 }
 
 // 2026-12-19. Top three open weights on Artificial Analysis v5.1.
@@ -199,6 +205,10 @@ impl Offer {
             .find(|model| self.id == model.id && self.canonical == model.canonical)
     }
 
+    pub fn terminal_bench(&self) -> Option<&'static benchmarks::Run> {
+        self.recommendation()?.terminal_bench()
+    }
+
     pub fn recognizes(&self, model: &str) -> bool {
         model == self.id || model == self.canonical
     }
@@ -281,6 +291,17 @@ impl Catalog {
         self
     }
 
+    /// Narrow Auto to evaluated revisions. Catalog scores and unmeasured models
+    /// cannot satisfy an explicit minimum.
+    pub fn for_terminal_score(mut self, percent: u8) -> Self {
+        self.0.retain(|_, offer| {
+            offer
+                .terminal_bench()
+                .is_some_and(|run| run.meets_minimum(percent))
+        });
+        self
+    }
+
     /// Only the eligible models displayed at confirmation enter the session.
     /// Dispatch can narrow this set when spending or account limits change.
     // spec[impl routing.filter.extra-billing]
@@ -355,6 +376,40 @@ mod tests {
             ]
         });
         item
+    }
+
+    #[test]
+    fn benchmark_filter_is_optional_and_missing_or_changed_revisions_cannot_match() {
+        let mut mistral = fixture(MISTRAL, "0.0000001");
+        mistral["benchmarks"] = json!({"terminal_bench":100});
+        let mut rotated_kimi = fixture(KIMI, "0.0000002");
+        rotated_kimi["canonical_slug"] = json!("moonshotai/kimi-k3.1-pro-next");
+        let catalog = |kimi| {
+            Catalog::parse(&json!({"data": [
+                kimi, fixture(DEEPSEEK, "0.0000002"), mistral
+            ]}))
+            .unwrap()
+        };
+        let original = catalog(fixture(KIMI, "0.0000002"));
+        let ids = |c: Catalog| c.automatic().map(|o| o.id.clone()).collect::<Vec<_>>();
+
+        assert_eq!(ids(original.clone()), [KIMI, DEEPSEEK, MISTRAL]);
+        for minimum in [0, 55, 56] {
+            assert_eq!(
+                ids(original.clone().for_terminal_score(minimum)),
+                [KIMI, DEEPSEEK]
+            );
+        }
+        assert_eq!(ids(original.clone().for_terminal_score(57)), [KIMI]);
+        assert!(ids(original.clone().for_terminal_score(60)).is_empty());
+        let refreshed = catalog(rotated_kimi);
+        assert_eq!(ids(refreshed.clone().for_terminal_score(55)), [DEEPSEEK]);
+        assert!(
+            refreshed
+                .within_selection(&original.for_terminal_score(57))
+                .choose(None, "fix spelling", Usd::MAX)
+                .is_none()
+        );
     }
 
     #[test]

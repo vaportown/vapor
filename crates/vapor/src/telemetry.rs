@@ -36,6 +36,7 @@ pub(crate) struct Run {
 
 // These commands run without opening the telemetry or account state.
 const TRAIL_WAIT_REPORT: &str = "trail session-waits";
+const OPENCODE_BENCHMARKS: &str = "opencode benchmarks";
 
 fn passive(command: &str) -> bool {
     matches!(
@@ -50,6 +51,7 @@ fn passive(command: &str) -> bool {
             | "health"
             | "host health"
             | TRAIL_WAIT_REPORT
+            | OPENCODE_BENCHMARKS
     )
 }
 
@@ -215,6 +217,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "report" => "report",
         "land" => "land",
         "routing" => "routing",
+        "opencode" if second == Some("benchmarks") => OPENCODE_BENCHMARKS,
         "mission" | "missions" => "mission",
         "claude" => "claude",
         "codex" => "codex",
@@ -382,6 +385,9 @@ mod tests {
         assert_eq!(name(&["daemon", "restart"]), "daemon restart");
         assert_eq!(name(&["search", "my private query"]), "search");
         assert_eq!(name(&["presence", "wait", "--until", "idle"]), "presence");
+        let benchmarks = name(&["opencode", "benchmarks", "--json"]);
+        assert_eq!(benchmarks, OPENCODE_BENCHMARKS);
+        assert!(passive(benchmarks));
         assert_eq!(
             name(&["trail", "--d", "ledger", "session-waits"]),
             TRAIL_WAIT_REPORT
