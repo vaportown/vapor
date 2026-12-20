@@ -526,3 +526,50 @@ async fn check_prompt_change(forget: bool) {
     assert!(!called.get());
     assert_eq!(outcome, Err("withdrawn"));
 }
+
+// spec[verify summary.turn.automatic] spec[verify helper.headroom]
+#[tokio::test(start_paused = true)]
+async fn a_stale_idle_prompt_needs_a_new_authenticated_poll_before_the_forecast() {
+    use crate::session_approval::input::expire_test_prompt;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, account, lease) = fixture(dir.path(), false).await;
+    crate::session_approval::register_test_wrapper(&state, &lease.session_id);
+    test_prompt(&state, &lease, 1, true).await;
+    expire_test_prompt(&state, &lease);
+    let mut request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
+    let capacity = state.helper_capacity_binding(&account.id, None, true);
+    tokio::pin!(capacity);
+    tokio::select! {
+        biased;
+        _ = &mut capacity => panic!("a stale idle flag must request a new poll"),
+        result = request.changed() => result.unwrap(),
+    }
+    test_prompt(&state, &lease, 2, true).await;
+    assert!(
+        capacity.await.is_some(),
+        "a fresh confirmation should recover"
+    );
+
+    expire_test_prompt(&state, &lease);
+    assert!(
+        state
+            .helper_capacity_binding(&account.id, None, true)
+            .await
+            .is_none(),
+        "a silent wrapper must not make an old idle flag valid"
+    );
+    test_prompt(&state, &lease, 3, true).await;
+    let helper = acquire(&state, "summary").await;
+    expire_test_prompt(&state, &lease);
+    let request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
+    assert!(
+        state
+            .helper_capacity_binding(&account.id, Some(helper.token), true)
+            .await
+            .is_none()
+    );
+    assert!(
+        !request.has_changed().unwrap(),
+        "only initial discovery can wait"
+    );
+}

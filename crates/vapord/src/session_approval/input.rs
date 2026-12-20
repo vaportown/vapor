@@ -111,6 +111,9 @@ impl PendingPrompts {
         // The terminal allows three seconds of quiet after the last input.
         tokio::time::timeout(Duration::from_secs(4), async {
             for mut prompt in self.0 {
+                // A stale offer can still have a true flag. Require an
+                // update after subscription before trusting that flag.
+                prompt.changed().await.ok()?;
                 prompt.wait_for(|idle| *idle).await.ok()?;
             }
             Some(())
@@ -150,7 +153,7 @@ impl Sessions {
         if !live.matches(&subject, pid, &birth) {
             return None;
         }
-        if !*live.prompt.borrow() {
+        if !*live.prompt.borrow() || live.input.as_ref().is_some_and(|offer| !offer.fresh()) {
             if let Some(pending) = pending {
                 // The wrapper can be between approval polls because it
                 // is already sending the prompt. Keep listening either way.
@@ -545,11 +548,15 @@ impl Offer {
                 == Some(&self.child_birth)
     }
 
+    fn fresh(&self) -> bool {
+        self.last.elapsed() < Duration::from_secs(10)
+    }
+
     fn available_for_summary(&self, state: &DaemonState, lease: LeaseToken) -> bool {
         self.idle
             && !self.waiting
             && self.steering.is_none()
-            && self.last.elapsed() < Duration::from_secs(10)
+            && self.fresh()
             && self.current(state, lease)
     }
 
@@ -566,7 +573,7 @@ impl Offer {
         }
         let available =
             task.attention.is_none() && matches!(task.state, TaskState::Working | TaskState::Idle);
-        let fresh = self.last.elapsed() < Duration::from_secs(10);
+        let fresh = self.fresh();
         let prompt = available && task.state == TaskState::Idle;
         let working = available && task.state == TaskState::Working;
         if !working || !fresh {
@@ -871,6 +878,14 @@ impl Offer {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn expire_test_prompt(state: &DaemonState, lease: &vapor_proto::Lease) {
+    let mut sessions = state.approval_controls().0.lock().unwrap();
+    let live = sessions.get_mut(&lease.session_id.0).unwrap();
+    assert!(*live.prompt.borrow());
+    live.input.as_mut().unwrap().last = Instant::now() - Duration::from_secs(11);
 }
 
 #[cfg(test)]
