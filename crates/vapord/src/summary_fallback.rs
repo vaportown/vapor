@@ -100,14 +100,7 @@ impl Job<'_> {
                 // rejected price look like a wait for a free login.
                 Err(reason @ ("capacity" | "model")) => {
                     deferred.push(family.provider());
-                    if reason == "capacity"
-                        && !matches!(
-                            blocked,
-                            automatic::QUOTE_UNAVAILABLE | automatic::QUOTE_EXCEEDED
-                        )
-                    {
-                        blocked = reason;
-                    }
+                    blocked = deferral(blocked, reason);
                     continue;
                 }
                 Err(_) => continue,
@@ -123,8 +116,7 @@ impl Job<'_> {
                         input,
                     });
                 }
-                Err(reason) if blocked != automatic::QUOTE_UNAVAILABLE => blocked = reason,
-                Err(_) => (),
+                Err(reason) => blocked = deferral(blocked, reason),
             }
             let _ = self.state.release_lease(seat.2.token).await;
         }
@@ -263,6 +255,18 @@ fn estimated_usage(input: &Input<'_>) -> Option<Usage> {
         cache_creation_input_tokens: 0,
         cache_creation: None,
     })
+}
+
+// Every attempted estimate must be conclusive before publishing a limit
+// notice. A missed quote is still unknown after a different helper quotes.
+fn deferral(previous: &'static str, next: &'static str) -> &'static str {
+    use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
+    match (previous, next) {
+        (QUOTE_UNAVAILABLE, _) | (_, QUOTE_UNAVAILABLE) => QUOTE_UNAVAILABLE,
+        (QUOTE_EXCEEDED, _) | (_, QUOTE_EXCEEDED) => QUOTE_EXCEEDED,
+        (_, "capacity") => "capacity",
+        _ => previous,
+    }
 }
 
 fn capacity_may_return(
@@ -706,6 +710,22 @@ mod tests {
             Some(automatic::QUOTE_EXCEEDED)
         );
         assert!(summary_failure("budget").is_none());
+    }
+
+    // spec[verify summary.turn.automatic]
+    #[test]
+    fn one_missing_price_keeps_both_helper_orders_retryable() {
+        use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
+
+        for other in [QUOTE_EXCEEDED, "capacity", "model"] {
+            for attempts in [[QUOTE_UNAVAILABLE, other], [other, QUOTE_UNAVAILABLE]] {
+                let result = attempts.into_iter().fold("capacity", deferral);
+                assert_eq!(result, QUOTE_UNAVAILABLE);
+            }
+        }
+        for prior in ["unqualified", "capacity", "model", QUOTE_EXCEEDED] {
+            assert_eq!(deferral(prior, QUOTE_EXCEEDED), QUOTE_EXCEEDED);
+        }
     }
 
     // spec[verify summary.turn.automatic]
