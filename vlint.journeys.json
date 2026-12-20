@@ -1141,6 +1141,7 @@
         {"action":"Cancel the source, weekly limit and sign-in prompts with q, Escape, EOF or Ctrl-C.","expect":"The draft and saved allowance survive. First setup writes no allowance."},
         {"action":"Send an arrow, a split multiline paste and a truncated paste. Reopen setup.","expect":"No trailing text chooses a source or submits an amount. The draft is unchanged."},
         {"action":"Cancel login, then retry with a saved profile.","expect":"Cancel leaves you signed out. Setup reuses a saved sign-in."},
+        {"action":"Request the Ollama and OpenRouter terminals from a local app, then from an agent.","expect":"The app distinguishes a busy OpenRouter request from a pending charge. An alternate home blocks the terminal. The agent receives no app response."},
         {"action":"Request Auto or credits during review. Sign out and resolve.","expect":"Only the person sees details and confirms the hold."},
         {"action":"List OpenRouter models, decline a pin and a filtered preview, then approve Auto.","expect":"The full list marks a read-only pin. The picker keeps three Auto defaults. The allowance stops request five after four receipts."},
         {"action":"Cancel from setup. Try OpenRouter from Pool, then Ollama.","expect":"A held charge preserves the draft. Local launch waits for consent."},

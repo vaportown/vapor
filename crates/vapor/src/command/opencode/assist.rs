@@ -8,6 +8,7 @@ use super::{
     AutoSelection, DEFAULTS, Wallet, account, checkout, install, profile, profile_path, root,
     wallet::BUSY,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -145,32 +146,109 @@ pub(super) fn status(json: bool) -> Result<i32, String> {
     Ok(0)
 }
 
+enum Gate {
+    Ready { connected: bool },
+    Busy,
+    Review(&'static str),
+}
+
+// Check for a live request first. A hold in that request must not invite recovery.
+fn paid_gate() -> Result<Gate, String> {
+    let wallet = inspect_wallet(&profile_path()?)?;
+    if wallet.busy()? {
+        return Ok(Gate::Busy);
+    }
+    let state = wallet.snapshot()?;
+    Ok(match account::review(&state) {
+        Some(message) => Gate::Review(message),
+        None => Gate::Ready {
+            connected: state.connection.is_some(),
+        },
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(in crate::command) enum Source {
+    Ollama,
+    OpenRouter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Requested,
+    Busy,
+    ReviewRequired,
+    Blocked,
+    Unconfirmed,
+}
+
+#[derive(Serialize)]
+struct Handoff {
+    version: u8,
+    source: Source,
+    status: Status,
+}
+
+fn request(
+    source: Source,
+    gate: impl FnOnce() -> Result<Gate, String>,
+    launch: impl FnOnce(Page) -> io::Result<Status>,
+) -> Handoff {
+    let status = match source {
+        Source::Ollama => launch(Page::Local).unwrap_or(Status::Blocked),
+        Source::OpenRouter => match gate() {
+            Ok(Gate::Ready { .. }) => launch(Page::Auto).unwrap_or(Status::Blocked),
+            Ok(Gate::Busy) => Status::Busy,
+            Ok(Gate::Review(_)) => Status::ReviewRequired,
+            Err(_) => Status::Blocked,
+        },
+    };
+    Handoff {
+        version: 1,
+        source,
+        status,
+    }
+}
+
+pub(super) fn handoff(source: Source) -> Result<i32, String> {
+    crate::client::require_person_context("OpenCode")?;
+    let response = request(source, paid_gate, present);
+    println!(
+        "{}",
+        serde_json::to_string(&response).map_err(|_| "Could not report the terminal request.")?
+    );
+    Ok(0)
+}
+
 pub(super) fn setup(page: Page) -> Result<i32, String> {
     if let Page::BenchmarkedAuto(percent) = page {
         AutoSelection::TerminalScore(percent).check()?;
     }
     if page != Page::Local {
-        let wallet = inspect_wallet(&profile_path()?)?;
-        if wallet.busy()? {
-            println!("{BUSY} Check vapor opencode status.");
-            return Ok(0);
-        }
-        let state = wallet.snapshot()?;
-        if let Some(message) = account::review(&state) {
-            return Err(message.into());
-        }
-        if page == Page::Connect {
-            profile(&root()?, true)?;
-            if state.connection.is_some() {
-                println!("OpenCode installed. OpenRouter sign-in saved.");
+        match paid_gate()? {
+            Gate::Busy => {
+                println!("{BUSY} Check vapor opencode status.");
                 return Ok(0);
             }
+            Gate::Review(message) => return Err(message.into()),
+            Gate::Ready { connected } if page == Page::Connect => {
+                profile(&root()?, true)?;
+                if connected {
+                    println!("OpenCode installed. OpenRouter sign-in saved.");
+                    return Ok(0);
+                }
+            }
+            Gate::Ready { .. } => (),
         }
     }
-    present(page).map_err(|_| format!(
-        "Could not confirm a separate terminal. Check for an open window. If needed, run vapor opencode {} in a personal terminal.",
-        page.argument()
-    ))?;
+    if !matches!(present(page), Ok(Status::Requested)) {
+        return Err(format!(
+            "Could not confirm a separate terminal. Check for an open window. If needed, run vapor opencode {} in a personal terminal.",
+            page.argument()
+        ));
+    }
     println!(
         "Requested a separate terminal for vapor opencode {}.\n{}",
         page.argument(),
@@ -232,7 +310,8 @@ fn terminal(platform: Platform, path: &Path) -> io::Result<Command> {
     Ok(cmd)
 }
 
-fn present(page: Page) -> io::Result<()> {
+// Only failures before a successful spawn can rule out an open terminal.
+fn present(page: Page) -> io::Result<Status> {
     // Do not open a personal window for an alternate home or relay user.
     let home = paths::account_home().ok_or(io::ErrorKind::NotFound)?;
     if std::env::var_os("HOME").as_deref() != Some(home.as_os_str()) {
@@ -254,24 +333,117 @@ fn present(page: Page) -> io::Result<()> {
         &std::env::current_dir()?,
         page,
     )?;
-    let mut child = terminal(platform, &script)?.spawn()?;
-    let ready = stage.path().join("ready");
+    let child = terminal(platform, &script)?.spawn()?;
+    Ok(acknowledge(
+        child,
+        &stage.path().join("ready"),
+        Duration::from_secs(10),
+    ))
+}
+
+// The script acknowledges the resolved project immediately before exec.
+// It cannot confirm that OpenCode started or the person approved anything.
+fn acknowledge(mut child: std::process::Child, ready: &Path, limit: Duration) -> Status {
     let start = Instant::now();
     while !ready.is_dir() {
-        if child.try_wait()?.is_some_and(|status| !status.success())
-            || start.elapsed() > Duration::from_secs(10)
-        {
-            return Err(io::ErrorKind::TimedOut.into());
+        match child.try_wait() {
+            Ok(None) => (),
+            Ok(Some(status)) if status.success() => (),
+            _ => return Status::Unconfirmed,
+        }
+        if start.elapsed() > limit {
+            return Status::Unconfirmed;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
+    Status::Requested
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use vapor_providers::opencode::allowance::{Receipt, Usd};
+
+    #[test]
+    fn local_requests_skip_paid_state_and_report_only_the_terminal_handoff() {
+        let local = request(
+            Source::Ollama,
+            || panic!("queried an OpenRouter profile"),
+            |page| {
+                assert_eq!(page, Page::Local);
+                Ok(Status::Requested)
+            },
+        );
+        assert_eq!(
+            serde_json::to_string(&local).unwrap(),
+            r#"{"version":1,"source":"ollama","status":"requested"}"#
+        );
+        let paid = request(
+            Source::OpenRouter,
+            || Ok(Gate::Ready { connected: false }),
+            |page| {
+                assert_eq!(page, Page::Auto);
+                Ok(Status::Unconfirmed)
+            },
+        );
+        assert_eq!(
+            serde_json::to_string(&paid).unwrap(),
+            r#"{"version":1,"source":"openrouter","status":"unconfirmed"}"#
+        );
+        let blocked = request(
+            Source::Ollama,
+            || panic!("queried an OpenRouter profile"),
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+        );
+        assert_eq!(blocked.status, Status::Blocked);
+    }
+
+    #[test]
+    fn paid_refusals_never_spawn_or_disclose_the_reason_text() {
+        for (gate, reason) in [
+            (Ok(Gate::Busy), "busy"),
+            (Ok(Gate::Review("private details")), "review_required"),
+            (Err("private path".into()), "blocked"),
+        ] {
+            let response = request(Source::OpenRouter, || gate, |_| panic!("opened a terminal"));
+            assert_eq!(
+                json!(response),
+                json!({"version":1,"source":"openrouter","status":reason})
+            );
+        }
+    }
+
+    #[test]
+    fn a_desktop_exit_cannot_confirm_the_project_or_a_completed_launch() {
+        if !matches!(Platform::current(), Platform::MacOs | Platform::Linux) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        for code in ["0", "1"] {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", &format!("exit {code}")])
+                .env_clear()
+                .spawn()
+                .unwrap();
+            child.wait().unwrap();
+            assert_eq!(
+                acknowledge(child, &ready, Duration::ZERO),
+                Status::Unconfirmed
+            );
+        }
+        fs::create_dir(&ready).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 1"])
+            .env_clear()
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            acknowledge(child, &ready, Duration::ZERO),
+            Status::Requested
+        );
+    }
 
     #[test]
     fn only_login_handoffs_refer_to_saved_setup() {

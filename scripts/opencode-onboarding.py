@@ -157,6 +157,30 @@ def replay(vapor, opencode, home, unit):
     require(b"setup auto --min-terminal-score <percent>" in help_text
             and b"OpenRouter bills per request" in help_text
             and b"outside the subscription pool" in help_text, "Missing launch or billing guidance")
+    def app_handoff(page, status):
+        result = check("setup", page, "--json")
+        source = {"local": "ollama", "auto": "openrouter"}[page]
+        line = json.dumps(dict(version=1, source=source, status=status), separators=(",", ":"))
+        require(result.stdout == (line + "\n").encode() and not result.stderr,
+                f"Unexpected {page} terminal receipt")
+
+    # The alternate home blocks desktop access. No successful process exit
+    # can stand in for a script acknowledging the requested project.
+    for page in ("local", "auto"):
+        flags = ("setup", page, "--json")
+        require(any(line.strip().startswith(f"setup {page} --json ".encode())
+                    for line in help_text.splitlines()), "Missing app handoff in help")
+        app_handoff(page, "blocked")
+        rejected = agent(*flags, status=1)
+        require(b"person's local client" in rejected.stderr and not rejected.stdout,
+                "A session could request an app receipt")
+        tool = subprocess.run(command + list(flags), env=dict(env, VAPOR_OPENCODE_CHILD="1"),
+                              cwd=home, timeout=90, stdin=subprocess.DEVNULL, capture_output=True)
+        require(tool.returncode == 1 and b"no Vapor session access" in tool.stderr and not tool.stdout,
+                "An OpenCode tool could request an app receipt")
+    for args in ((), ("credits",), ("login",), ("auto", "--min-terminal-score", "57"),
+                 ("local", "--model", "example/model"), ("auto", "--json"), ("--auto",)):
+        require(not check("setup", *args, "--json", status=2).stdout, "Ambiguous terminal request")
     benchmarks = json.loads(agent("benchmarks", "--json").stdout)
     require(benchmarks["defaults"][0]["run"]["accuracy"] == 59.7
             and benchmarks["defaults"][1]["run"]["accuracy"] == 56.97
@@ -251,6 +275,8 @@ def replay(vapor, opencode, home, unit):
     path.write_text(json.dumps(pending))
     with path.with_name("request.lock").open("r+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        app_handoff("auto", "busy")
+        app_handoff("local", "blocked")
         busy = agent("status").stdout
         both_sources(busy)
         require(b"in progress" in busy and b"vapor opencode resolve" not in busy,
@@ -263,6 +289,8 @@ def replay(vapor, opencode, home, unit):
         snapshot = path.read_bytes()
         require(json.loads(agent("status", "--json").stdout)["review_required"],
                 "Missing review flag")
+        app_handoff("auto", "review_required")
+        app_handoff("local", "blocked")
         guidance = agent("status").stdout
         both_sources(guidance)
         require(b"vapor opencode resolve" in guidance and b"private" not in guidance
@@ -282,6 +310,8 @@ def replay(vapor, opencode, home, unit):
     # A damaged paid ledger blocks paid setup. The alternate home keeps
     # the local handoff on its manual fallback without opening a window.
     path.write_bytes(b"{")
+    app_handoff("auto", "blocked")
+    app_handoff("local", "blocked")
     require(b"unreadable" in agent("setup", status=1).stderr,
             "Setup ignored a damaged OpenRouter ledger")
     require(b"vapor opencode --local" in agent("setup", "local", status=1).stderr

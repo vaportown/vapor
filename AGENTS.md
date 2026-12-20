@@ -225,7 +225,7 @@ bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vapo
 ```
 
 <!-- claim[opencode.supervised] -->
-Run [`vlint walk opencode-session`](scripts/opencode-onboarding.py) on macOS or Linux with only loopback access and port 11434 free. Build the CLI with `cargo build --locked -p vapor --bin vapor`. Set `VAPOR_TEST_OPENCODE` to the pinned OpenCode 2.6.4 executable and `VAPOR_TEST_OPENCODE_UNIT` to the test binary printed by `cargo test --locked -p vapor --lib --no-run`. On Windows, `vlint walk renew-terminal-session` checks that attempts to start OpenCode name the supported hosts and leave the profile absent. The bundled benchmarks remain available.
+Run [`vlint walk opencode-session`](scripts/opencode-onboarding.py) on macOS or Linux with only loopback access and port 11434 free. Build the CLI with `cargo build --locked -p vapor --bin vapor`. Set `VAPOR_TEST_OPENCODE` to the pinned OpenCode 2.6.4 executable and `VAPOR_TEST_OPENCODE_UNIT` to the test binary printed by `cargo test --locked -p vapor --lib --no-run`. The temporary home blocks desktop launches. Check that a local app gets separate results for a busy OpenRouter request, a pending charge, and a blocked terminal. The CLI tests exercise the acknowledgement with a temporary script. On Windows, `vlint walk renew-terminal-session` checks that attempts to start OpenCode name the supported hosts and leave the profile absent. The bundled benchmarks remain available.
 
 On macOS with Xcode 16 or later, run `cargo build --locked -p vapor -p vapord` and `vlint walk use-agent-sdk`. The Swift replay uses a private socket and scripted clients. It opens no windows and needs no sign-in or model download.
 
