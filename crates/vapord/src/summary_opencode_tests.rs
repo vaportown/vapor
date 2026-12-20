@@ -35,6 +35,7 @@ fn reply() -> Value {
         "message":{"role":"assistant","content":answer.to_string()}})
 }
 
+// spec[verify helper.no-tools+3]
 #[test]
 fn local_usage_never_authenticates_another_model_or_a_tool_call() {
     let local = LocalModel {
@@ -73,6 +74,7 @@ fn local_usage_never_authenticates_another_model_or_a_tool_call() {
     }
 }
 
+// spec[verify helper.small-tier+2] spec[verify helper.no-tools+3]
 #[tokio::test]
 async fn only_the_checked_local_weights_receive_one_tool_free_request() {
     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));

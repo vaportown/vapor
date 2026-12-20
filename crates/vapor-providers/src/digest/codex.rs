@@ -96,7 +96,7 @@ fn usage(frame: &Value) -> Option<Usage> {
     })
 }
 
-// spec[impl helper.no-tools+2] spec[impl helper.metered]
+// spec[impl helper.no-tools+3] spec[impl helper.metered]
 pub(super) fn run(
     account: &AccountRecord,
     route: &ModelRoute,

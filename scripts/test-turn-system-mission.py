@@ -652,7 +652,7 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
 
     ready = eventually(generated, "No automatic chapter boundary", 60)
     assert eventually(lambda: api("GET", path)["last_generated_at_secs"], "Missing generation time", 10) >= later
-    # spec[verify summary.chapter.same-call] spec[verify summary.final.harness-model]
+    # spec[verify summary.chapter.same-call] spec[verify summary.final.harness-model+2]
     # Read the compact and expanded views before counting calls. Crossing a
     # boundary must publish both chapter edits with the same third reply.
     assert ready["chapters"] == [
