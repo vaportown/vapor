@@ -37,15 +37,19 @@ def cross_publication(home, eventually, issue, read):
                 effect = pool.submit(issue, "eligible-context")
                 calls = home / "digest-operating-calls"
                 eventually(lambda: calls.read_text().splitlines() == ["1", "2"], "No second preview", 5)
-                preview = read()
-                assert preview[0]["pending_turn"]["turn"] == 2
+            # The helper records its call after preview registration and waits
+            # for us. Release both in-flight readers before spending any of
+            # their refresh window on the independent comparison.
+            preview = read()
+            assert preview[0]["pending_turn"]["turn"] == 2
             observed = starting.result(timeout=6)
             delayed = excerpt.result(timeout=6)
             with verifying(home, eventually, pool, read) as publishing:
                 pause.unlink()
                 receipt = effect.result(timeout=6)
-                finished = read()
-                assert finished[0]["latest_turn"]["turn"] == 2
+            # The settled receipt likewise fixes the publication boundary.
+            finished = read()
+            assert finished[0]["latest_turn"]["turn"] == 2
             published = publishing.result(timeout=6)
             assert observed == preview, ("lost the chapter when the helper started", observed)
             assert delayed == preview, ("lost the chapter while checking the excerpt", delayed)

@@ -57,7 +57,20 @@ def delayed_verifier(directory, home):
         shutil.copy2(directory / name, stage / name)
     trail, = directory.glob("vapor-trail-*")
     shutil.copy2(trail, stage / "verify-trail")
-    executable(stage / trail.name, """import json, os, subprocess, sys, time
+    # Most reads must go straight to the packaged binary. Starting a second
+    # Python interpreter for each ordinary read can use the refresh window
+    # while another reader is deliberately held at verification.
+    launcher = stage / trail.name
+    launcher.write_text("""#!/bin/sh
+case "$1" in
+    summary-verify|summary-input)
+        if [ -f "$HOME/block-$1" ]; then exec "${0%/*}/observe-trail" "$@"; fi ;;
+    mission-receipt) exec "${0%/*}/observe-trail" "$@" ;;
+esac
+exec "${0%/*}/verify-trail" "$@"
+""")
+    launcher.chmod(0o700)
+    executable(stage / "observe-trail", """import json, os, subprocess, sys, time
 from pathlib import Path
 program = Path(__file__).with_name("verify-trail")
 command = sys.argv[1]
