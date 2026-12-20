@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Read};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Value> {
+pub(crate) fn decode(bytes: &[u8]) -> serde_json::Result<Value> {
     serde_json::from_slice::<Frame>(bytes).map(|frame| frame.0)
 }
 

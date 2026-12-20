@@ -74,9 +74,15 @@ impl ModelRoute {
         vapor_proto::chapters::SUMMARY_EFFORTS
             .into_iter()
             .filter(|level| {
-                self.family == ModelFamily::Sonnet
-                    && self.provider == ProviderKind::Claude
-                    && self.efforts.contains(level)
+                self.efforts.contains(level)
+                    && match (self.family, self.provider) {
+                        (ModelFamily::Sonnet, ProviderKind::Claude) => true,
+                        (ModelFamily::Terra, ProviderKind::Codex) => *level == "low",
+                        (ModelFamily::Hydrogen, ProviderKind::Antigravity) => {
+                            self.model == "gemini-4-hydrogen-low" && *level == "low"
+                        }
+                        _ => false,
+                    }
             })
     }
 
@@ -405,14 +411,21 @@ fn codex_offers(rows: &[Value]) -> Vec<Offer> {
             }
             let id = m.get("model").or_else(|| m.get("id"))?.as_str()?;
             let (family, _) = ModelFamily::release(id)?;
+            let levels = m["supportedReasoningEfforts"].as_array()?;
             let effort = codex_default_effort(
                 family,
-                m["supportedReasoningEfforts"]
-                    .as_array()?
-                    .iter()
-                    .filter_map(|v| v["reasoningEffort"].as_str()),
+                levels.iter().filter_map(|v| v["reasoningEffort"].as_str()),
             )?;
-            offer(ProviderKind::Codex, id, effort, id)
+            let mut row = offer(ProviderKind::Codex, id, effort, id)?;
+            row.efforts = EFFORTS
+                .into_iter()
+                .filter(|level| {
+                    levels
+                        .iter()
+                        .any(|v| v["reasoningEffort"].as_str() == Some(level))
+                })
+                .collect();
+            Some(row)
         })
         .collect()
 }
@@ -454,6 +467,7 @@ fn probe(
     cwd: &Path,
     account: &AccountRecord,
     deadline: Instant,
+    discovery: Discovery,
 ) -> Result<(Vec<Offer>, Option<ClaudeMeter>), String> {
     let profile = Path::new(
         account
@@ -475,6 +489,11 @@ fn probe(
                 cmd.env("CODEX_HOME", profile);
             }
             ProviderKind::Antigravity => {
+                if discovery.is_summary() {
+                    cmd.env_clear()
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("BROWSER", "/usr/bin/false");
+                }
                 cmd.env("HOME", home)
                     .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
             }
@@ -483,6 +502,13 @@ fn probe(
     };
     let mut claude_meter = None;
     let offers = match account.provider {
+        ProviderKind::Codex if discovery.is_summary() => {
+            codex_offers(&codex_rpc::isolated::models(
+                program.to_str().ok_or("Invalid Codex executable path")?,
+                profile,
+                deadline,
+            )?)
+        }
         ProviderKind::Codex => codex_offers(&codex_rpc::mission_models(
             program.to_str().ok_or("Invalid Codex executable path")?,
             profile,
@@ -767,7 +793,34 @@ pub fn summary_routes(
     accounts: &[AccountRecord],
     check: SummaryCheck,
 ) -> Result<Vec<ModelRoute>, String> {
-    let prefs = MissionRoutingPreferences::fixed_order(vec![ModelFamily::Sonnet]);
+    summary_family(home, accounts, check, ModelFamily::Sonnet)
+}
+
+/// A fallback preference is not permission to use Mission's defaults, upgrade
+/// a client or try another family. Require a fresh catalog with low effort.
+pub fn fallback_summary_routes(
+    home: &Path,
+    accounts: &[AccountRecord],
+    family: ModelFamily,
+) -> Result<Vec<ModelRoute>, String> {
+    if !matches!(family, ModelFamily::Terra | ModelFamily::Hydrogen) {
+        return Err("Unavailable summary family".into());
+    }
+    let mut routes = summary_family(home, accounts, SummaryCheck::Confirm, family)?;
+    routes.retain(|r| r.family == family && r.summary_efforts().any(|e| e == "low"));
+    for route in &mut routes {
+        route.effort = "low".into();
+    }
+    Ok(routes)
+}
+
+fn summary_family(
+    home: &Path,
+    accounts: &[AccountRecord],
+    check: SummaryCheck,
+    family: ModelFamily,
+) -> Result<Vec<ModelRoute>, String> {
+    let prefs = MissionRoutingPreferences::fixed_order(vec![family]);
     resolve_using(
         home,
         home,
@@ -1113,6 +1166,19 @@ mod tests;
 
 #[cfg(test)]
 impl ModelRoute {
+    pub(crate) fn test_bound_route(
+        account: &AccountRecord,
+        family: ModelFamily,
+        model: &str,
+        program: PathBuf,
+    ) -> Self {
+        let mut route = Self::test_route_for(account, family, model, program);
+        route.effort = "low".into();
+        route.discovered_program =
+            Some(catalog::Program::inspect(&route.program).expect("test executable"));
+        route
+    }
+
     pub(crate) fn test_route_for(
         account: &AccountRecord,
         family: ModelFamily,

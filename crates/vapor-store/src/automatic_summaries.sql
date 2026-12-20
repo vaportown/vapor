@@ -21,6 +21,12 @@ CREATE TABLE IF NOT EXISTS automatic_summary_options (
     last_generated INTEGER NOT NULL DEFAULT 0, last_issue TEXT NOT NULL DEFAULT ''
 );
 
+-- Destinations are a separate, revision-bound permission. Older hosts see
+-- an unknown source sentinel and cannot silently discard that permission.
+CREATE TABLE IF NOT EXISTS automatic_summary_fallbacks (
+    host TEXT PRIMARY KEY, epoch INTEGER NOT NULL, destinations TEXT NOT NULL
+);
+
 -- Check only this host's current UTC day when an event wakes the worker.
 CREATE INDEX IF NOT EXISTS automatic_summary_allowance
     ON mission_digest_calls(host,begun,amount,reserved)

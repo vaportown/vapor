@@ -163,6 +163,20 @@ pub(crate) async fn read(
         .ok_or_else(|| "The reply does not match this turn.".into())
 }
 
+// The order is part of the person’s choice. Never guess an intended
+// destination from a misspelling, an empty value or a reordered list.
+fn summary_fallbacks(value: &str) -> Option<Vec<&str>> {
+    if value == "none" {
+        return Some(Vec::new());
+    }
+    let mut order = ["codex", "agy", "opencode"].into_iter();
+    let providers: Vec<_> = value.split(',').take(4).collect();
+    providers
+        .iter()
+        .all(|name| order.any(|allowed| allowed == *name))
+        .then_some(providers)
+}
+
 // spec[impl helper.vendor-setting] spec[impl summary.turn.automatic]
 fn summary_change(args: &[&str]) -> Option<serde_json::Value> {
     use serde_json::json;
@@ -190,6 +204,7 @@ fn summary_change(args: &[&str]) -> Option<serde_json::Value> {
             {
                 ("model", json!(value))
             }
+            ("on", "--fallbacks") => ("fallbacks", json!(summary_fallbacks(value)?)),
             ("on", "--effort") if vapor_proto::chapters::SUMMARY_EFFORTS.contains(value) => {
                 ("effort", json!(value))
             }
@@ -204,6 +219,17 @@ fn summary_change(args: &[&str]) -> Option<serde_json::Value> {
         return None;
     }
     if *action == "on" {
+        if let Some(providers) = fields["fallbacks"].as_array()
+            && (fields["host_id"].is_null()
+                || fields["model"].is_null()
+                || fields["effort"].is_null()
+                || (!providers.is_empty()
+                    && (fields["source"] != "all"
+                        || fields["model"] != "sonnet"
+                        || fields["effort"] != "low")))
+        {
+            return None;
+        }
         let daily = fields["daily_fuel"].as_u64()?;
         let turn = fields["turn_fuel"].as_u64()?;
         if fields["source"].is_null()
@@ -221,7 +247,7 @@ fn summary_change(args: &[&str]) -> Option<serde_json::Value> {
 const SUMMARIES: &str = "/v1/history/auto-summaries";
 
 fn summary_update(settings: &serde_json::Value) -> &'static str {
-    if ["host_id", "revision", "model", "effort"]
+    if ["host_id", "revision", "model", "effort", "fallbacks"]
         .iter()
         .any(|key| settings.get(key).is_some())
     {
@@ -241,8 +267,11 @@ pub(crate) async fn automatic(
         ["status"] => (SUMMARIES, None),
         ["models"] => ("/v1/history/auto-summaries/models", None),
         _ => {
-            let settings = summary_change(options)
-                .ok_or("Check the summary model, sources, and fuel limits.")?;
+            let settings = summary_change(options).ok_or(if options.contains(&"--fallbacks") {
+                "Check --if-host and --if-revision against status. Specify the model and effort with --fallbacks none to clear. To allow backups, use --source all --model sonnet --effort low with a comma-separated subset of codex,agy,opencode in that order."
+            } else {
+                "Check the summary model, sources, and fuel limits."
+            })?;
             (
                 summary_update(&settings),
                 Some(serde_json::to_vec(&settings).map_err(|e| e.to_string())?),
@@ -279,7 +308,7 @@ async fn session_check() -> Result<String, String> {
 }
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL]) | (prompts|chapters|session-summaries|turn|attachment) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
+    let usage = "usage: vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]]) | (prompts|chapters|session-summaries|turn|attachment) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     if args.as_slice() == ["chapters", "--help"] {
         println!(
@@ -403,6 +432,90 @@ mod tests {
         assert!(serde_json::from_value::<Legacy>(guarded.clone()).is_ok());
         assert_eq!(summary_update(&off), SUMMARIES);
         assert_ne!(summary_update(&guarded), SUMMARIES);
+    }
+
+    // spec[verify summary.turn.automatic]
+    #[test]
+    fn summary_fallbacks_require_a_bound_explicit_selection() {
+        let on = [
+            "on",
+            "--source",
+            "all",
+            "--model",
+            "sonnet",
+            "--effort",
+            "low",
+            "--daily-fuel",
+            "20",
+            "--turn-fuel",
+            "2",
+        ];
+        let host = ["--if-host", "desk", "--if-revision", "7"];
+        let args = [on.as_slice(), &host].concat();
+        let choose =
+            |value: &str| summary_change(&[args.as_slice(), &["--fallbacks", value]].concat());
+        for value in [
+            "codex",
+            "agy",
+            "opencode",
+            "codex,agy",
+            "codex,opencode",
+            "agy,opencode",
+            "codex,agy,opencode",
+        ] {
+            let selected = choose(value).unwrap();
+            assert_eq!(
+                selected["fallbacks"],
+                serde_json::json!(value.split(',').collect::<Vec<_>>())
+            );
+            assert_eq!(
+                summary_update(&selected),
+                "/v1/history/auto-summaries/selection"
+            );
+            assert_eq!(selected["host_id"], "desk");
+            assert_eq!(selected["revision"], 7);
+        }
+        for value in [
+            "",
+            "all",
+            "none,agy",
+            "OpenCode",
+            "opencode,",
+            "codex, agy",
+            "codex,codex",
+            "opencode,agy",
+            "codex,agy,opencode,other",
+            "openrouter",
+        ] {
+            assert!(choose(value).is_none());
+        }
+        assert!(summary_change(&args).unwrap().get("fallbacks").is_none());
+        assert_eq!(choose("none").unwrap()["fallbacks"], serde_json::json!([]));
+        assert!(summary_change(&[on.as_slice(), &["--fallbacks", "codex"]].concat()).is_none());
+        assert!(summary_change(&[on.as_slice(), &["--fallbacks", "none"]].concat()).is_none());
+        assert!(
+            summary_change(
+                &[
+                    args.as_slice(),
+                    &["--fallbacks", "codex", "--fallbacks", "agy"]
+                ]
+                .concat()
+            )
+            .is_none()
+        );
+        for (i, value) in [(2, "claude"), (4, "claude-sonnet-4-6"), (6, "medium")] {
+            let mut invalid = args.clone();
+            invalid[i] = value;
+            invalid.extend(["--fallbacks", "codex"]);
+            assert!(summary_change(&invalid).is_none());
+        }
+        let clear = ["--fallbacks", "none"];
+        for missing in [3, 5] {
+            let mut incomplete = args.clone();
+            incomplete.drain(missing..missing + 2);
+            assert!(summary_change(&[incomplete.as_slice(), &clear].concat()).is_none());
+        }
+        assert!(summary_change(&["off", "--fallbacks", "none"]).is_none());
     }
 
     // spec[verify summary.turn.automatic]

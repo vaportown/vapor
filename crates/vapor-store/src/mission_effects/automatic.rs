@@ -9,6 +9,9 @@ use super::{
 };
 use crate::history::{ChapterBinding, chapter_binding_from};
 
+mod fallbacks;
+pub use fallbacks::Fallback;
+
 /// The family alias follows an available release. An exact choice never falls
 /// through to another release or to the Mission router's maximum effort.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -54,7 +57,9 @@ pub struct Policy {
     pub host_id: String,
     #[serde(flatten)]
     pub choice: Choice,
+    pub fallbacks: Vec<Fallback>,
     pub reserved_microfuel: u64,
+    pub over_turn_limit: bool,
     pub last_generated_at_secs: u64,
     pub last_issue: String,
     pub enabled: bool,
@@ -115,23 +120,30 @@ fn has_options(db: &SqliteConn) -> Result<bool, String> {
     table(db, "automatic_summary_options")
 }
 
-fn used(db: &SqliteConn, host: &str, now: u64) -> Result<(u64, u64), String> {
+fn used(db: &SqliteConn, host: &str, now: u64) -> Result<(u64, u64, bool), String> {
     let day = now - now % 86400;
     let totals = db.query_cached(
         "SELECT COALESCE(SUM(COALESCE(amount,reserved)),0),
-                COALESCE(SUM(CASE WHEN amount IS NULL THEN reserved END),0)
+                COALESCE(SUM(CASE WHEN amount IS NULL THEN reserved END),0),
+                COALESCE(MAX(amount>reserved),0)
         FROM mission_digest_calls
         WHERE host=?1 AND mission='automatic-summaries' AND begun>=?2",
         &[host.into(), day.into()],
     )?;
-    Ok((totals[0].get_u64(0), totals[0].get_u64(1)))
+    Ok((
+        totals[0].get_u64(0),
+        totals[0].get_u64(1),
+        totals[0].get_u64(2) != 0,
+    ))
 }
 
 fn policy(db: &SqliteConn, host: &str, now: u64) -> Result<Policy, String> {
     let mut p = Policy {
         host_id: host.into(),
         choice: Choice::default(),
+        fallbacks: Vec::new(),
         reserved_microfuel: 0,
+        over_turn_limit: false,
         last_generated_at_secs: 0,
         last_issue: String::new(),
         enabled: false,
@@ -155,7 +167,7 @@ fn policy(db: &SqliteConn, host: &str, now: u64) -> Result<Policy, String> {
     p.source = r.get_string(2);
     p.daily_microfuel = r.get_u64(3);
     p.per_turn_microfuel = r.get_u64(4);
-    (p.used_microfuel, p.reserved_microfuel) = used(db, host, now)?;
+    (p.used_microfuel, p.reserved_microfuel, p.over_turn_limit) = used(db, host, now)?;
     // Read legacy rows without changing their eligibility date or writing
     // during status and permission checks.
     if has_options(db)?
@@ -164,14 +176,20 @@ fn policy(db: &SqliteConn, host: &str, now: u64) -> Result<Policy, String> {
             &[host.into(), p.epoch.into()],
         )?.first()
     {
-        if p.source == "selected" {
+        if matches!(p.source.as_str(), "selected" | "routed") {
+            if p.source == "routed" {
+                p.fallbacks = fallbacks::read(db, host, p.epoch)?;
+            }
             p.source = o.get_string(0);
             p.choice = Choice { model:o.get_string(1), effort:o.get_string(2) };
         }
         p.last_generated_at_secs = o.get_u64(3);
         p.last_issue = o.get_string(4);
     }
-    if !matches!(p.source.as_str(), "off" | "all" | "claude") || !p.choice.valid() {
+    if !matches!(p.source.as_str(), "off" | "all" | "claude")
+        || !p.choice.valid()
+        || !Fallback::valid(&p.fallbacks, &p.source, &p.choice)
+    {
         return Err("Unreadable automatic summary settings".into());
     }
     p.enabled = p.source != "off";
@@ -183,11 +201,16 @@ impl Policy {
     }
 
     pub fn allows_provider(&self, provider: &str) -> bool {
-        self.enabled && (self.source == "all" || self.source == provider)
+        // New destinations do not add new input sources. Keep even a
+        // future session provider outside an existing "all" grant.
+        self.enabled
+            && matches!(provider, "claude" | "codex" | "antigravity")
+            && (self.source == "all" || self.source == provider)
     }
 
     fn covers_turn(&self) -> bool {
-        self.used_microfuel.saturating_add(self.per_turn_microfuel) <= self.daily_microfuel
+        !self.over_turn_limit
+            && self.used_microfuel.saturating_add(self.per_turn_microfuel) <= self.daily_microfuel
     }
 
     // spec[impl summary.turn.automatic] spec[impl helper.vendor-setting]
@@ -228,6 +251,7 @@ impl Approval {
         Ok(p.allows_provider(&self.binding.provider)
             && p.epoch == job.policy.epoch
             && p.choice == job.policy.choice
+            && p.fallbacks == job.policy.fallbacks
             && p.since < now
             && self.binding.wrapper.is_some()
             // Observation grants can withdraw before the history write.
@@ -275,6 +299,18 @@ impl VaporStore {
         settings: Settings<'_>,
         now: u64,
     ) -> Result<Policy, String> {
+        self.configure_summary_destinations(host, settings, None, now)
+    }
+
+    /// A client that knows about fallback destinations must name the current
+    /// revision and send an explicit list, including [] to remove permission.
+    pub fn configure_summary_destinations(
+        &self,
+        host: &str,
+        settings: Settings<'_>,
+        destinations: Option<&[Fallback]>,
+        now: u64,
+    ) -> Result<Policy, String> {
         let Settings {
             source,
             daily,
@@ -282,7 +318,10 @@ impl VaporStore {
             choice,
             expected_revision,
         } = settings;
+        let fallbacks = destinations.unwrap_or_default();
         if host.is_empty()
+            || (destinations.is_some() && expected_revision.is_none())
+            || !Fallback::valid(fallbacks, source, &choice)
             || !choice.valid()
             || (source == "off" && choice != Choice::default())
             || !matches!(
@@ -300,11 +339,13 @@ impl VaporStore {
             // Retrying a save after a lost response must preserve the original
             // opt-in time, pending sessions and any matching in-flight work.
             let existing = policy(db, host, now)?;
-            if expected_revision.is_some_and(|epoch| epoch != existing.epoch) {
+            if expected_revision.is_some_and(|epoch| epoch != existing.epoch)
+                || (source != "off" && destinations.is_none() && !existing.fallbacks.is_empty()) {
                 return Err("Automatic summary settings changed".into());
             }
             if existing.epoch > 0
                 && existing.choice == choice
+                && existing.fallbacks == fallbacks
                 && existing.source == source
                 && existing.daily_microfuel == daily * 1_000_000
                 && existing.per_turn_microfuel == turn * 1_000_000
@@ -321,7 +362,7 @@ impl VaporStore {
                 &[
                     host.into(),
                     now.into(),
-                    if choice == Choice::default() { source } else { "selected" }.into(),
+                    if !fallbacks.is_empty() { "routed" } else if choice == Choice::default() { source } else { "selected" }.into(),
                     (daily * 1_000_000).into(),
                     (turn * 1_000_000).into(),
                 ],
@@ -331,6 +372,7 @@ impl VaporStore {
                  SELECT host,epoch,?2,?3,?4 FROM automatic_summaries WHERE host=?1",
                 &[host.into(), source.into(), choice.model.into(), choice.effort.into()],
             )?;
+            fallbacks::write(db, host, fallbacks)?;
             policy(db, host, now)
         })
     }
@@ -532,11 +574,11 @@ impl VaporStore {
         let key = digest::identity(host, grant, lineage.0, lineage.1)?;
         inner.conn.with_tx(|db| {
             if !approval.current(db, inner.clock.device_hex16(), at)?
-                || !approval.job.policy.choice.accepts(model)
+                || !approval.job.policy.permits_model(model)
                 || approval.job.policy.choice.effort != effort
                 || grant.session_id != approval.session
                 || grant.max_microfuel != approval.job.policy.per_turn_microfuel
-                || grant.vendors != [vapor_proto::ProviderKind::Claude]
+                || grant.vendors != approval.job.policy.vendors()
             {
                 return Ok(Reserved::Refused("withdrawn"));
             }
@@ -553,7 +595,8 @@ impl VaporStore {
             {
                 return Ok(Reserved::Refused("capacity"));
             }
-            if used(db, host, at)?.0.saturating_add(grant.max_microfuel)
+            let (spent, _, over_turn_limit) = used(db, host, at)?;
+            if over_turn_limit || spent.saturating_add(grant.max_microfuel)
                 > approval.job.policy.daily_microfuel
             {
                 return Ok(Reserved::Refused("budget"));

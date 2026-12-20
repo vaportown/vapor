@@ -242,6 +242,7 @@ const COMMANDS: &[CommandSpec] = &[
             "--source",
             "--daily-fuel",
             "--turn-fuel",
+            "--fallbacks",
             "--model",
             "--effort",
             "--if-host",

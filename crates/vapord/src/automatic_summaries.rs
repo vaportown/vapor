@@ -19,13 +19,15 @@ use vapor_search::{SearchIndex, history};
 use vapor_store::{
     VaporStore,
     mission_effects::{
-        automatic::{Approval, Choice, Progress, Settings, Work},
+        automatic::{Approval, Choice, Fallback, Policy, Progress, Settings, Work},
         digest,
     },
 };
 
 #[path = "session_summary_check.rs"]
 pub(crate) mod check;
+#[path = "summary_opencode.rs"]
+pub(crate) mod opencode;
 
 pub(super) fn routes() -> Router<DaemonState> {
     Router::new()
@@ -37,7 +39,7 @@ pub(super) fn routes() -> Router<DaemonState> {
         )
         .route(
             "/v1/history/auto-summaries/selection",
-            axum::routing::post(update),
+            axum::routing::post(select),
         )
 }
 
@@ -52,6 +54,8 @@ enum Change {
         model: Option<String>,
         #[serde(default, deserialize_with = "supplied")]
         effort: Option<String>,
+        #[serde(default, deserialize_with = "supplied")]
+        fallbacks: Option<Vec<Fallback>>,
         #[serde(default, deserialize_with = "supplied")]
         host_id: Option<String>,
         #[serde(default, deserialize_with = "supplied")]
@@ -81,6 +85,7 @@ fn explicit_null_cannot_remove_a_guard_or_replace_a_model_with_the_default() {
         json!({"action":"off","revision":null}),
         json!({"action":"on","source":"claude","daily_fuel":20,"turn_fuel":2,"model":null}),
         json!({"action":"on","source":"claude","daily_fuel":20,"turn_fuel":2,"effort":null}),
+        json!({"action":"on","source":"all","daily_fuel":20,"turn_fuel":2,"fallbacks":null}),
     ] {
         assert!(serde_json::from_value::<Change>(change).is_err());
     }
@@ -91,6 +96,7 @@ struct Request {
     daily: u64,
     turn: u64,
     choice: Choice,
+    fallbacks: Option<Vec<Fallback>>,
     check_catalog: bool,
     revision: Option<u64>,
 }
@@ -116,6 +122,7 @@ impl Change {
                 turn_fuel,
                 model,
                 effort,
+                fallbacks,
                 ..
             } => {
                 if !matches!(source.as_str(), "all" | "claude")
@@ -126,16 +133,30 @@ impl Change {
                 }
                 // Earlier clients opt in to Sonnet at low effort and can do
                 // that before signing in. Explicit selections require a probe.
-                let check_catalog = model.is_some() || effort.is_some();
+                let explicit = model.is_some() || effort.is_some();
                 let default = Choice::default();
+                if fallbacks.is_some()
+                    && (revision.is_none() || model.is_none() || effort.is_none())
+                {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                let choice = Choice {
+                    model: model.unwrap_or(default.model),
+                    effort: effort.unwrap_or(default.effort),
+                };
+                if !Fallback::valid(fallbacks.as_deref().unwrap_or_default(), &source, &choice) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                // A default preference can wait for a sign-in. Adding or
+                // withdrawing fallback consent must also work while signed out.
+                let check_catalog =
+                    explicit && !(fallbacks.is_some() && choice == Choice::default());
                 Ok(Request {
                     source,
                     daily: daily_fuel,
                     turn: turn_fuel,
-                    choice: Choice {
-                        model: model.unwrap_or(default.model),
-                        effort: effort.unwrap_or(default.effort),
-                    },
+                    choice,
+                    fallbacks,
                     check_catalog,
                     revision,
                 })
@@ -145,6 +166,7 @@ impl Change {
                 daily: 0,
                 turn: 0,
                 choice: Choice::default(),
+                fallbacks: None,
                 check_catalog: false,
                 revision,
             }),
@@ -340,8 +362,35 @@ async fn update(
     h: HeaderMap,
     PrivateJson(change): PrivateJson<Change>,
 ) -> Response {
+    if matches!(
+        change,
+        Change::On {
+            fallbacks: Some(_),
+            ..
+        }
+    ) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     settings(state, g, peer, h, Some(change)).await
 }
+async fn select(
+    State(state): State<DaemonState>,
+    Extension(g): Extension<Arc<Guard>>,
+    peer: Origin,
+    h: HeaderMap,
+    PrivateJson(change): PrivateJson<Change>,
+) -> Response {
+    settings(state, g, peer, h, Some(change)).await
+}
+
+#[derive(serde::Serialize)]
+struct Status {
+    #[serde(flatten)]
+    policy: Policy,
+    supported_fallbacks: &'static [Fallback],
+    subscription_estimates: bool,
+}
+
 async fn settings(
     state: DaemonState,
     g: Arc<Guard>,
@@ -375,7 +424,7 @@ async fn settings(
     let result = crate::blocking::run(move || {
         let now = DaemonState::now_secs();
         match settings {
-            Some(edit) => db.configure_auto_summary(
+            Some(edit) => db.configure_summary_destinations(
                 &host,
                 Settings {
                     source: &edit.source,
@@ -384,6 +433,7 @@ async fn settings(
                     choice: edit.choice,
                     expected_revision: edit.revision,
                 },
+                edit.fallbacks.as_deref(),
                 now,
             ),
             None => db.auto_summary_status(&host, now),
@@ -391,7 +441,18 @@ async fn settings(
     })
     .await;
     match result {
-        Ok(Ok(p)) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(p)).into_response(),
+        Ok(Ok(policy)) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(Status {
+                subscription_estimates: policy
+                    .fallbacks
+                    .iter()
+                    .any(|f| matches!(f, Fallback::Codex | Fallback::Agy)),
+                policy,
+                supported_fallbacks: &Fallback::SUPPORTED,
+            }),
+        )
+            .into_response(),
         Ok(Err(reason)) if reason == "Automatic summary settings changed" => {
             StatusCode::CONFLICT.into_response()
         }
@@ -579,7 +640,7 @@ async fn advance(
     }
     let grant = digest::request(
         &json!({"session_id":sid,"exchange_id":row.exchange_id,"source_revision":selected["source_revision"],
-        "context":"session_chapter_summaries","retain":"local_summaries","vendors":["claude"],"max_microfuel":w.policy.per_turn_microfuel}),
+        "context":"session_chapter_summaries","retain":"local_summaries","vendors":w.policy.vendors(),"max_microfuel":w.policy.per_turn_microfuel}),
     )?;
     let wrapper = wrapper.to_owned();
     let report_session = sid.clone();
@@ -721,4 +782,51 @@ fn an_earlier_conversation_can_only_delay_its_own_repeated_checks() {
     }
     assert_eq!(previous.check_at(first, 1, 13), None);
     assert_eq!(previous.check_at("codex:63", 1, 13), Some(32));
+}
+
+// spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
+#[test]
+fn explicit_fallback_updates_require_the_current_host_default_preference_and_order() {
+    let request = |payload| {
+        serde_json::from_value::<Change>(payload)
+            .ok()?
+            .request("host")
+            .ok()
+    };
+    let valid = json!({"action":"on","source":"all","model":"sonnet","effort":"low",
+        "host_id":"host","revision":0,"daily_fuel":20,"turn_fuel":2,"fallbacks":["codex","agy","opencode"]});
+    let edit = request(valid.clone()).unwrap();
+    assert!(
+        !edit.check_catalog,
+        "the preference can be saved before sign-in"
+    );
+    assert_eq!(edit.fallbacks.unwrap(), Fallback::SUPPORTED);
+    for key in ["model", "effort", "host_id", "revision"] {
+        let mut bad = valid.clone();
+        bad.as_object_mut().unwrap().remove(key);
+        assert!(request(bad).is_none(), "{key}");
+    }
+    for (key, value) in [
+        ("source", json!("claude")),
+        ("model", json!("claude-sonnet-4-6")),
+        ("effort", json!("medium")),
+        ("host_id", json!("other")),
+        ("fallbacks", json!(["opencode", "agy"])),
+        ("fallbacks", json!(["codex", "codex"])),
+        ("fallbacks", json!(["openrouter"])),
+        ("fallbacks", json!(["astra"])),
+        ("fallbacks", json!(null)),
+    ] {
+        let mut bad = valid.clone();
+        bad[key] = value;
+        assert!(request(bad).is_none(), "{key}");
+    }
+    let mut clear = valid.clone();
+    clear["fallbacks"] = json!([]);
+    assert!(!request(clear).unwrap().check_catalog);
+    let mut legacy = valid;
+    legacy.as_object_mut().unwrap().remove("fallbacks");
+    let existing = request(legacy).unwrap();
+    assert!(existing.fallbacks.is_none());
+    assert!(existing.check_catalog);
 }

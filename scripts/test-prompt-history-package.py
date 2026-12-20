@@ -75,6 +75,26 @@ def installed_import(extracted, root, env, parent_namespace, prompt):
         declined = settings(*summaries, "off", *guard)
         assert not declined["enabled"] and declined["revision"] == 1
         assert settings(*summaries, "status") == declined
+        assert status["fallbacks"] == [] and status["supported_fallbacks"] == ["codex", "agy", "opencode"]
+        # This clean host has no helper credentials or eligible conversation.
+        # A person can authorize future work without sending a turn.
+        def configure(revision, *extra, reject=False):
+            return settings(*summaries, "on", "--source", "all", "--daily-fuel", "20", "--turn-fuel", "2",
+                            "--model", "sonnet", "--effort", "low", "--if-host", host, "--if-revision", str(revision),
+                            *extra, reject=reject)
+        configure(0, "--fallbacks", "codex", reject=True)
+        configure(1, "--fallbacks", "opencode,codex", reject=True)
+        assert settings(*summaries, "status") == declined
+        saved = configure(1, "--fallbacks", "codex,agy,opencode")
+        assert saved["enabled"] and saved["revision"] == 2 and saved["fallbacks"] == status["supported_fallbacks"]
+        assert saved["subscription_estimates"] and not saved["over_turn_limit"]
+        configure(2, reject=True)
+        configure(1, "--fallbacks", "none", reject=True)
+        assert settings(*summaries, "status") == saved
+        cleared = configure(2, "--fallbacks", "none")
+        assert cleared["enabled"] and cleared["revision"] == 3 and not cleared["fallbacks"]
+        assert not cleared["subscription_estimates"]
+        assert not settings(*summaries, "off", "--if-host", host, "--if-revision", "3")["enabled"]
     finally:
         proc.terminate()
         try:

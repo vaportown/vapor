@@ -34,6 +34,9 @@ use vapor_store::{
     },
 };
 
+#[path = "summary_fallback.rs"]
+mod fallback;
+
 #[derive(Deserialize)]
 struct Segment {
     prompt: Option<String>,
@@ -332,10 +335,15 @@ pub(crate) async fn qualified_helper(
     family: ModelFamily,
     max_microfuel: u64,
 ) -> Result<(ModelRoute, AccountRecord, Lease, Headroom), &'static str> {
+    let fallback = family.provider() != ProviderKind::Claude;
+    if fallback && !automatic.is_some_and(|c| c == &Choice::default()) {
+        return Err("unqualified");
+    }
     let accounts = state.accounts().await;
     // The last usable login can disappear while Trail is reading the turn.
     // Classify the same pool snapshot that supplies the route candidates.
-    if automatic.is_some()
+    if !fallback
+        && automatic.is_some()
         && waiting_for_claude(&accounts, state.host_id(), DaemonState::now_secs())
     {
         return Err("capacity");
@@ -343,7 +351,7 @@ pub(crate) async fn qualified_helper(
     let candidates: Vec<_> = accounts
         .iter()
         .filter(|a| {
-            a.provider == ProviderKind::Claude && crate::trail::local_enrollment(a, state.host_id())
+            a.provider == family.provider() && crate::trail::local_enrollment(a, state.host_id())
         })
         .cloned()
         .collect();
@@ -358,6 +366,9 @@ pub(crate) async fn qualified_helper(
     };
     let home = state.effective_home_dir();
     let routes = crate::blocking::run(move || {
+        if fallback {
+            return mission_routing::fallback_summary_routes(&home, &candidates, family);
+        }
         if family == ModelFamily::Sonnet {
             return mission_routing::summary_routes(
                 &home,
@@ -424,6 +435,9 @@ pub(crate) async fn qualified_helper(
         {
             continue;
         }
+        if fallback && !fallback::preflight(account, &route, max_microfuel).await {
+            continue;
+        }
         let req = AcquireLeaseRequest {
             session_id: session_id.clone(),
             host_id: account
@@ -431,7 +445,7 @@ pub(crate) async fn qualified_helper(
                 .as_ref()
                 .unwrap_or(state.host_id())
                 .clone(),
-            provider: ProviderKind::Claude,
+            provider: family.provider(),
             tier: family.tier(),
             exclude_accounts: accounts
                 .iter()
@@ -485,7 +499,11 @@ async fn headroom(
         .await?;
     let observed = meter.at;
     let summary = if automatic {
-        if !route.matches_meter(&meter.identity.key, meter.identity.plan.as_deref()) {
+        if account.provider == ProviderKind::Claude {
+            if !route.matches_meter(&meter.identity.key, meter.identity.plan.as_deref()) {
+                return None;
+            }
+        } else if !fallback::can_meter(account, &meter) {
             return None;
         }
         Some(SummaryLimit {
@@ -515,7 +533,12 @@ async fn headroom(
         std::time::Duration::from_secs(if automatic { 15 } else { 3 }),
     )
     .await?;
-    let fits = helper_fits(&fit, quote, DaemonState::now_secs(), summary)
+    let now = DaemonState::now_secs();
+    let fits = match account.provider {
+        ProviderKind::Claude => helper_fits(&fit, quote, now, summary),
+        _ => fallback::matches_report(account, &fit, quote, max, now),
+    };
+    let fits = fits
         && state
             .helper_capacity_binding(&account.id, token, automatic)
             .await
@@ -613,15 +636,26 @@ fn helper_fits(
     now: u64,
     summary: Option<SummaryLimit<'_>>,
 ) -> bool {
-    let Some(buckets) = fit["buckets"].as_array() else {
+    let Some(applicable) = current_buckets(fit, quote, now) else {
         return false;
     };
+    if summary.as_ref().is_some_and(|s| !s.has_room(quote)) {
+        return false;
+    }
+    match fit["fit"].as_str() {
+        Some("yes") => applicable.iter().all(|b| b["fit"] == "yes"),
+        Some("unknown") => summary.is_some_and(|limit| limit.permits(&applicable, quote)),
+        _ => false,
+    }
+}
+
+fn current_buckets(fit: &Value, quote: CapacityQuote, now: u64) -> Option<Vec<&Value>> {
+    let buckets = fit["buckets"].as_array()?;
     let applicable: Vec<_> = buckets
         .iter()
         .filter(|b| b["historical_plan"] != true && b["model_scope"] != "inapplicable")
         .collect();
     if applicable.is_empty()
-        || summary.as_ref().is_some_and(|s| !s.has_room(quote))
         || fit["has_reference_price"] != true
         || fit["conflicting_observations"] != 0
         || !applicable.iter().all(|b| {
@@ -630,13 +664,9 @@ fn helper_fits(
                 && b["resets_at"].as_u64().is_some_and(|n| n > now)
         })
     {
-        return false;
+        return None;
     }
-    match fit["fit"].as_str() {
-        Some("yes") => applicable.iter().all(|b| b["fit"] == "yes"),
-        Some("unknown") => summary.is_some_and(|limit| limit.permits(&applicable, quote)),
-        _ => false,
-    }
+    Some(applicable)
 }
 
 // spec[verify helper.headroom] spec[verify summary.turn.automatic]
@@ -810,7 +840,18 @@ pub(crate) async fn helper_receipt(
     model: &str,
     usage: &vapor_providers::digest::Usage,
 ) -> Option<(u64, String)> {
-    let quote=trail(path,"helper-receipt",&json!({"provider":"anthropic","model":model,"input":usage.input_tokens,
+    price(path, ProviderKind::Claude, model, usage).await
+}
+
+async fn price(
+    path: &Path,
+    provider: ProviderKind,
+    model: &str,
+    usage: &vapor_providers::digest::Usage,
+) -> Option<(u64, String)> {
+    let model = mission_routing::forecast_model(provider, model)?;
+    let provider = vapor_providers::trail::provider(provider);
+    let quote=trail(path,"helper-receipt",&json!({"provider":provider,"model":model,"input":usage.input_tokens,
         "output":usage.output_tokens,"cache_read":usage.cache_read_input_tokens,"cache_write":usage.cache_creation_input_tokens,
         "cache_write_1h":usage.cache_creation.as_ref().map(|c|c.ephemeral_1h_input_tokens)})).await?;
     let amount = quote["microfuel"].as_u64()?;
@@ -959,6 +1000,7 @@ impl Job<'_> {
         // the turn, so a login change during the read cannot authorize a call.
         let automatic = matches!(self.authority, Authority::Automatic(_));
         if automatic
+            && self.fallbacks().is_empty()
             && waiting_for_claude(
                 &self.state.accounts().await,
                 self.state.host_id(),
@@ -982,17 +1024,6 @@ impl Job<'_> {
                 self.grant.exchange_id, self.grant.source_revision
             ),
         };
-        let (route, account, lease, headroom) = qualified(
-            self.state,
-            self.db,
-            &self.grant,
-            SessionId(session_id),
-            match &self.authority {
-                Authority::Automatic(a) => Some(&a.job.policy.choice),
-                Authority::Manual(_) => None,
-            },
-        )
-        .await?;
         let input = Input {
             turn: meta.turn,
             previous_chapter: &old,
@@ -1000,28 +1031,32 @@ impl Job<'_> {
             request: &model_request,
             response: &model_answer,
         };
+        let helper = self.choose(SessionId(session_id), &input).await?;
         let observations = self.state.begin_observation().await;
-        let result = match self.verify_context(&record, generation, prev).await {
-            Ok(()) => {
-                self.state
-                    .chapter_reads()
-                    .call_digest(
-                        &record,
-                        prev,
-                        (&prompt, &preview),
-                        self.reserve(&route, &account, lease.token, generation, prev, headroom),
-                        || self.infer(&account, &route, &input),
-                    )
-                    .await
-            }
-            Err(reason) => Err(reason),
-        };
-        let _ = self.state.release_lease(lease.token).await;
-        let mut attempt = result?;
+        let fallback::Receipt {
+            mut attempt,
+            harness,
+            model,
+            provider,
+        } = self
+            .dispatch(
+                helper,
+                &record,
+                (generation, prev),
+                (&prompt, &preview),
+                &input,
+            )
+            .await?;
         let usage = attempt.usage.take().ok_or("usage")?;
-        let (amount, basis) = helper_receipt(&self.path, &route.model, &usage)
-            .await
-            .ok_or("usage")?;
+        let (amount, basis) = match provider {
+            Some(provider) => price(&self.path, provider, &model, &usage)
+                .await
+                .ok_or("usage")?,
+            None if usage.input_tokens > 0 && usage.output_tokens > 0 => {
+                (0, "ollama-local".to_owned())
+            }
+            None => return Err("usage"),
+        };
         let db = self.db.clone();
         let authority = self.authority.clone();
         let grant = self.grant.clone();
@@ -1050,8 +1085,8 @@ impl Job<'_> {
                 let scope = Scope {
                     session: Some(&session),
                     mission,
-                    harness: Some(&account.id.0),
-                    model: Some(&route.model),
+                    harness: harness.as_deref(),
+                    model: Some(&model),
                     client: None,
                 };
 
@@ -1336,9 +1371,12 @@ impl Job<'_> {
                     let history = history_op(&self.history, Ok).await?;
                     let profile = Path::new(account.config_dir.as_deref().ok_or("capacity")?);
                     let bin = route.program.to_str().ok_or("capacity")?;
-                    let signed_in = crate::trail::claude_status(bin, profile)
-                        .await
-                        .and_then(|status| crate::trail::claude_identity(&status, profile));
+                    let signed_in = match account.provider {
+                        ProviderKind::Claude => crate::trail::claude_status(bin, profile)
+                            .await
+                            .and_then(|status| crate::trail::claude_identity(&status, profile)),
+                        _ => fallback::confirm(account, route).await,
+                    };
                     if signed_in.as_ref() != Some(&identity) {
                         return Err("capacity");
                     }
@@ -1371,6 +1409,7 @@ impl Job<'_> {
         &self,
         account: &AccountRecord,
         route: &ModelRoute,
+        payer: String,
         input: &Input<'_>,
     ) -> Result<Attempt, &'static str> {
         let data = (
@@ -1384,10 +1423,11 @@ impl Job<'_> {
         let route = route.clone();
         let cap = self.grant.max_microfuel;
         crate::blocking::run(move || {
-            vapor_providers::digest::run(
+            vapor_providers::digest::run_bound(
                 &acct,
                 &route,
                 cap,
+                &payer,
                 &Input {
                     turn: data.0,
                     previous_chapter: &data.1,

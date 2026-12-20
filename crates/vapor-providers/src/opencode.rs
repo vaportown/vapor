@@ -7,6 +7,7 @@
 
 pub mod allowance;
 pub mod benchmarks;
+pub mod local;
 pub mod request;
 pub mod routing;
 pub mod usage;

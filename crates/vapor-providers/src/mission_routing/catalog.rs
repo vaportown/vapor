@@ -88,7 +88,7 @@ fn read(
                 profile_key: key.profile_key,
             });
         }
-        let result = probe(bin, home, cwd, a, deadline);
+        let result = probe(bin, home, cwd, a, deadline, discovery);
         if binding_key(a).as_ref() != Some(&key.profile_key) {
             return Err("The harness configuration folder changed during discovery".into());
         }

@@ -1,0 +1,85 @@
+#!/bin/sh
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+# An offline, single-turn subscription server. No real account, tools or API.
+set -eu
+mode=
+if test -f "$CODEX_HOME/mode"; then IFS= read -r mode < "$CODEX_HOME/mode" || :; fi
+case "$*" in
+    *'model_provider="openai"'*'forced_login_method="chatgpt"'*'--disable shell_tool'*'--disable hooks'*'app-server --listen stdio://') ;;
+    *) exit 82 ;;
+esac
+test "$HOME" != "$CODEX_HOME"
+test "$HOME" = "$TMPDIR"
+receive() {
+    IFS= read -r packet || exit 0
+    case "$packet" in *'"method":"'"$1"'"'*) ;; *) exit 83 ;; esac
+}
+send() { printf '%s\n' "$1"; }
+receive initialize
+send '{"id":1,"result":{}}'
+receive initialized
+receive config/read
+redirect=null
+if test "$mode" = redirect; then redirect='"https://example.invalid"'; fi
+send '{"id":2,"result":{"config":{"model_provider":"openai","forced_login_method":"chatgpt","chatgpt_base_url":"https://chatgpt.com/backend-api/","cli_auth_credentials_store":"file","model_providers":{},"openai_base_url":'"$redirect"',"history":{"persistence":"none"},"web_search":"disabled","notify":[],"mcp_servers":{},"analytics":{"enabled":false},"feedback":{"enabled":false},"otel":{"log_user_prompt":false,"exporter":"none","trace_exporter":"none","metrics_exporter":"none"},"features":{"sleep_tool":false,"apps":false,"browser_use":false,"computer_use":false,"goals":false,"hooks":false,"image_generation":false,"memories":false,"multi_agent":false,"plugins":false,"shell_tool":false,"unbounded_connection_retries":false,"unified_exec":false,"view_image":false}}}}'
+receive thread/start
+case "$packet" in
+    *'"allowProviderModelFallback":false'*'"dynamicTools":[]'*'"environments":[]'*'"isolatedDynamicTools":true'*'"model":"gpt-6.1-terra"'*'"runtimeWorkspaceRoots":[]'*) ;;
+    *) exit 84 ;;
+esac
+isolation=true
+model=gpt-6.1-terra
+plan=pro
+kind=chatgpt
+window='{"usedPercent":5,"windowDurationMins":10080,"resetsAt":@RESET@}'
+case "$mode" in
+    warning) send '{"method":"warning","params":{}}' ;;
+    no-isolation) isolation=false ;;
+    wrong-model) model=gpt-6.1-astra ;;
+    tools) send '{"id":71,"method":"item/tool/call","params":{}}' ;;
+    managed) plan=enterprise ;;
+    signed-out) kind=apiKey ;;
+    exhausted) window='{"usedPercent":100,"windowDurationMins":10080,"resetsAt":@RESET@}' ;;
+    incomplete) window='{"usedPercent":5}' ;;
+esac
+thread='{"id":"thread","ephemeral":true,"modelProvider":"openai","path":null}'
+send '{"id":3,"result":{"cwd":"'"$(pwd -P)"'","thread":'"$thread"',"isolatedDynamicTools":'"$isolation"',"model":"'"$model"'","modelProvider":"openai","reasoningEffort":"low","serviceTier":null,"approvalPolicy":"never","instructionSources":[],"runtimeWorkspaceRoots":[],"sandbox":{"type":"readOnly","networkAccess":false}}}'
+send '{"method":"thread/started","params":{"thread":'"$thread"'}}'
+receive account/read
+identity='{"type":"'"$kind"'","accountId":"expected","planType":"'"$plan"'"}'
+send '{"id":4,"result":{"account":'"$identity"'}}'
+receive account/rateLimits/read
+credits='{"hasCredits":false,"unlimited":false,"balance":null}'
+if test "$mode" = credits; then credits='{"hasCredits":true,"unlimited":false,"balance":"1.25"}'; fi
+send '{"id":5,"result":{"rateLimits":{"allowed":true,"credits":'"$credits"',"primary":'"$window"',"secondary":null,"planType":"'"$plan"'"}}}'
+receive account/read
+if test "$mode" = swapped; then identity='{"type":"chatgpt","accountId":"other","planType":"pro"}'; fi
+send '{"id":6,"result":{"account":'"$identity"'}}'
+receive turn/start
+printf '%s\n' "$packet" >> "$CODEX_HOME/dispatched"
+start='{"id":"turn","status":"inProgress","error":null,"items":[]}'
+send '{"id":7,"result":{"turn":'"$start"'}}'
+send '{"method":"turn/started","params":{"threadId":"thread","turn":'"$start"'}}'
+event() { send '{"method":"'"$1"'","params":{"threadId":"thread","turnId":"turn",'"$2"'}}'; }
+event item/started '"item":{"type":"userMessage","id":"question"}'
+event item/completed '"item":{"type":"userMessage","id":"question"}'
+answer='{\"turn_summary\":\"The build passed.\",\"chapter_title\":\"Build status\",\"chapter_summary\":\"The test build passed.\",\"starts_chapter\":true,\"finalized_chapter\":null,\"outcome\":\"done\",\"asks\":[]}'
+status=completed
+case "$mode" in
+    warning-after) send '{"method":"warning","params":{}}' ;;
+    tool-after) event item/started '"item":{"type":"commandExecution","id":"tool"}' ;;
+    different-turn) send '{"method":"item/started","params":{"turnId":"unrelated","threadId":"thread"}}' ;;
+    failed) status=failed ;;
+    malformed) answer='{}' ;;
+esac
+event item/started '"item":{"type":"agentMessage","id":"response"}'
+item='{"type":"agentMessage","id":"response","text":"'"$answer"'"}'
+event item/completed '"item":'"$item"
+counts='{"inputTokens":24,"cachedInputTokens":3,"cacheWriteInputTokens":2,"outputTokens":8,"reasoningOutputTokens":5,"totalTokens":32}'
+total="$counts"
+if test "$mode" = mismatched-usage; then total='{}'; fi
+meter='"tokenUsage":{"last":'"$counts"',"total":'"$total"'}'
+event thread/tokenUsage/updated "$meter"
+if test "$mode" = duplicate-usage; then event thread/tokenUsage/updated "$meter"; fi
+send '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"'"$status"'","items":['"$item"'],"error":null}}}'
