@@ -7,15 +7,17 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, call, patch
 
 
 class ReleaseTiming(unittest.TestCase):
-    def run_gate(self, mode, output, expected_rc, sizes=None, *, summary=False, control=True):
+    def run_gate(self, mode, output, expected_rc, sizes=None, *, summary=False, control=True, sample=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             scripts = root / "scripts"
@@ -23,7 +25,16 @@ class ReleaseTiming(unittest.TestCase):
             gate = scripts / "check-budgets.sh"
             shutil.copyfile(Path(__file__).with_name(gate.name), gate)
             if control:
-                shutil.copyfile(Path(__file__).with_name("append-wal-control.py"), scripts / "append-wal-control.py")
+                # The gate treats a slow disk as an unavailable diagnostic.
+                # Supply a deterministic result here and test measure() below.
+                (scripts / "append-wal-control.py").write_text("""
+from pathlib import Path
+import sys
+Path(sys.argv[1], "control.db").touch(exist_ok=False)
+with Path("sample.calls").open("a") as calls:
+    print("sample", file=calls)
+print("fixture p95 123.45 us, p99 678.90 us")
+""")
             budgets = {
                 "workspace_test_ms": {"max": 3, "unit": "ms", "goal": 1},
                 "event_append_us_p95": {"max": 450, "unit": "us", "goal": 200},
@@ -61,6 +72,8 @@ esac
             )
             self.assertEqual(result.returncode, expected_rc, result.stderr)
             self.assertEqual(list(root.rglob("control.db*")), [])
+            calls = root / "sample.calls"
+            self.assertEqual(calls.read_text() if calls.exists() else "", "sample\n" if sample else "")
             expected = ["compile", "flush", "measure"]
             if expected_rc == 17 or sizes is not None:
                 expected.append("build")
@@ -72,11 +85,12 @@ esac
                   "PERF_METRIC event_append_us_p99=7195.18\n"
                   "PERF_METRIC event_append_memory_us_p95=31.89\n"
                   "PERF_METRIC vt_parse_mb_per_sec=10")
-        summary = self.run_gate("--release-budgets", output, 1, summary=True)
+        summary = self.run_gate("--release-budgets", output, 1, summary=True, sample=True)
         self.assertIn("durable p99 7195.18 us", summary)
         self.assertIn("in-memory p95 31.89 us", summary)
         self.assertIn("WAL control after failure", summary)
-        self.assertIn("256 single-row commits with FULL sync", summary)
+        self.assertIn("WAL control after failure · fixture p95 123.45 us, p99 678.90 us", summary)
+        self.assertEqual(summary.count("WAL control after failure"), 1)
         self.assertIn("FAIL", summary)
         self.assertNotIn("runtime_image_mb", summary)
 
@@ -88,6 +102,28 @@ esac
         self.assertIn("FAIL", summary)
         self.assertIn("WAL control unavailable", summary)
         self.assertNotIn("durable p99", summary)
+
+    def test_control_measures_single_commits_after_warmup(self):
+        # Exercise the actual SQL and percentile calculation without making
+        # the gate's own self-test depend on 288 disk flushes.
+        database = Mock()
+        database.execute.return_value.fetchone.return_value = ("wal",)
+        # Warmups only read the start clock. Descending samples require a sort.
+        ticks = [0] * 32 + [t for us in reversed(range(256)) for t in (0, us * 1000)]
+        program = Path(__file__).with_name("append-wal-control.py")
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("sqlite3.connect", return_value=database) as connect, \
+                patch("time.perf_counter_ns", side_effect=ticks) as clock:
+            measure = runpy.run_path(str(program))["measure"]
+            self.assertEqual(measure(Path(directory)), (243.0, 253.0))
+            connect.assert_called_once_with(Path(directory, "control.db"), isolation_level=None)
+            self.assertEqual(clock.call_count, len(ticks))
+        self.assertEqual(database.execute.call_args_list, [
+            call("PRAGMA journal_mode=WAL"),
+            call("PRAGMA synchronous=FULL"),
+            call("CREATE TABLE sample (n INTEGER PRIMARY KEY)"),
+        ] + [call("INSERT INTO sample DEFAULT VALUES")] * 288)
+        database.close.assert_called_once_with()
 
     def test_control_refuses_an_existing_database(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -116,12 +152,12 @@ esac
                     self.assertIn("FAIL", summary)
 
     def test_checks_both_bounds_and_missing_measurements_before_build(self):
-        for values, failure in [
-            ("event_append_us_p95=840.32\nPERF_METRIC vt_parse_mb_per_sec=10", "840.32 us violates"),
-            ("event_append_us_p95=450\nPERF_METRIC vt_parse_mb_per_sec=9", "9.0 MB/s violates"),
-            ("vt_parse_mb_per_sec=10", "missing metric event_append_us_p95"),
+        for values, failure, sample in [
+            ("event_append_us_p95=840.32\nPERF_METRIC vt_parse_mb_per_sec=10", "840.32 us violates", True),
+            ("event_append_us_p95=450\nPERF_METRIC vt_parse_mb_per_sec=9", "9.0 MB/s violates", False),
+            ("vt_parse_mb_per_sec=10", "missing metric event_append_us_p95", False),
         ]:
-            stderr = self.run_gate("--release-budgets", "PERF_METRIC " + values, 1)
+            stderr = self.run_gate("--release-budgets", "PERF_METRIC " + values, 1, sample=sample)
             self.assertIn(failure, stderr)
             self.assertNotIn("runtime_image_mb", stderr)
 
