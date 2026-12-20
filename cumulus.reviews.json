@@ -488,8 +488,8 @@
   "opencode.supervised": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "The signed 0.7.81 client rejected both new flags with no stdout. On ffdce477 over 7bb4d61b, the same synthetic lock returned a successful text exit and an explicit busy reply to an app. Only OpenRouter checks busy state and charge review. Ollama bypassed even an invalid allowance. The private script acknowledged the selected project without proving a launch. A failed spawn blocked the request and an unacknowledged spawn stayed uncertain. Neither response exposed identifiers or retried. The session and child refusals produced no reply. Pinned OpenCode 2.6.4 passed setup at 60 and 120 columns on loopback including cancellation, draft recovery, local model pins, tool review, three Auto routes, four simulated receipts and the allowance stop. A pinned invalid model produced the exact rejection even after the client exited before the first read. Both sources passed four protocol calls and the late receipt check. No provider was charged.",
-    "fingerprint": "e68dfb7a77a062e3e59b90a1585f6b33fc6f80784d33e4d393f3958beee4790c"
+    "evidence": "On 65bc173d over 1c1cf709 the same synthetic lock returned a successful text exit and a busy reply to the app. Eight malformed or different folder IDs blocked both sources before any paid check. The exact ID passed. The generated script rejected a replacement folder and a symlink before acknowledgement or exec. The terminal receives no expectation from the app. Launch, consent and payment remain unconfirmed. The signed 0.7.81 client rejected the two new flags with empty stdout. Pinned OpenCode 2.6.4 passed at 60 and 120 columns on loopback, including the delayed final read, cancellation, draft recovery, charge review, local model pins, tool review, three Auto routes, four receipts and the allowance stop. The separate four-call protocol checks covered both sources and a late receipt. No provider was charged.",
+    "fingerprint": "3b1bc3491eaad4cdf03e3c4e4412770bce749ffbb8aae4fe514cce1b8dae2b89"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -572,7 +572,7 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "In temporary edits on 7bb4d61b with the handoff, I falsely claimed the reply confirmed a completed session or approved a charge. Each edit reopened only opencode.supervised. Cumulus 0.16.0 and 0.18.0 passed 1,990 shared cases and 26 journey probes. The Field replay verified citations, reusable keys, moved text, and evidence invalidation. Coverage found no lost passages across 60 documents. All 74 CI scope tests passed on the initial handoff branch. The command selectors and required approval logic are unchanged.",
+    "evidence": "In temporary edits on 65bc173d, I falsely claimed the reply confirmed a completed session or approved a charge. Each edit reopened only opencode.supervised. Cumulus 0.16.0 and 0.18.0 passed 1,990 shared cases and 26 journey probes. The Field replay verified citations, reusable keys, moved text, and evidence invalidation. Coverage found no lost passages across 60 documents. All 74 CI scope tests passed on the initial handoff branch. The command selectors and required approval logic are unchanged.",
     "fingerprint": "58c6c7574c0e5ed1449040b7ff406b2e5c0518d87ad0d4c656fad9338559bdac"
   },
   "rex.recovery": {
