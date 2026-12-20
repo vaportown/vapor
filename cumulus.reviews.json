@@ -488,8 +488,8 @@
   "opencode.supervised": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "On 65bc173d over 1c1cf709 the same synthetic lock returned a successful text exit and a busy reply to the app. Eight malformed or different folder IDs blocked both sources before any paid check. The exact ID passed. The generated script rejected a replacement folder and a symlink before acknowledgement or exec. The terminal receives no expectation from the app. Launch, consent and payment remain unconfirmed. The signed 0.7.81 client rejected the two new flags with empty stdout. Pinned OpenCode 2.6.4 passed at 60 and 120 columns on loopback, including the delayed final read, cancellation, draft recovery, charge review, local model pins, tool review, three Auto routes, four receipts and the allowance stop. The separate four-call protocol checks covered both sources and a late receipt. No provider was charged.",
-    "fingerprint": "3b1bc3491eaad4cdf03e3c4e4412770bce749ffbb8aae4fe514cce1b8dae2b89"
+    "evidence": "I reproduced both interrupted launch directories on signed Linux arm64 0.7.82 in an isolated guest. A substitute terminal exercised both model sources, the original project script with Unicode names, replacement folders, a changed link, a busy OpenRouter request and a stale project. The old path failed the lifetime test. The 61aa350d patch passed all eight setup tests, including cleanup on a confirmed or unknown handoff and on SIGTERM with the original signal exit. The unrelated folder remained intact. Pinned OpenCode 2.6.4 passed the loopback exercises at 60 and 120 columns. All three supervised Auto routes, four synthetic receipts, the allowance stop, cancellation, draft recovery, local tool review and pins passed. Both four-call protocol exercises verified the model, blocked tools and handled late receipts. No real sign-in, desktop or payment was used.",
+    "fingerprint": "c6b7a759c19da75aa04baba1a5c07eb6f47d7ace164b3673311fdd8a280c6ba5"
   },
   "panel.tabs": {
     "assessment": "supported",
