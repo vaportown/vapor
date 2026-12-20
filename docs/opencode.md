@@ -34,8 +34,13 @@ Ollama can load a model with less context than its weights support. Run `ollama 
 <!-- claim[opencode.supervised] -->
 An agent can run `vapor opencode status --json` to check installation and saved setup. A saved sign-in can expire. To prepare OpenRouter, ask the agent to run `vapor opencode setup`. Choose the allowance in the terminal and approve sign-in in your browser. Keep API keys out of the chat. If a separate terminal can’t open, run the suggested command yourself.
 
+## Disconnect OpenRouter or revoke a key
+
 <!-- claim[opencode.supervised] -->
-Vapor stores the OpenRouter connection in Keychain on macOS or Secret Service on Linux. Linux requires `secret-tool`. Run `vapor opencode logout` to disconnect this computer. To revoke access on OpenRouter, remove the connection under [API keys](https://openrouter.ai/settings/keys).
+Run `vapor opencode logout` to disconnect this computer. A successful logout removes the saved sign-in from Keychain on macOS or Secret Service on Linux. Linux requires `secret-tool`. To revoke the Vapor connection on OpenRouter, remove it under [API keys](https://openrouter.ai/settings/keys).
+
+<!-- claim[opencode.supervised] -->
+If you entered an OpenRouter API key in OpenCode with [Vapor 0.7.76](https://github.com/vaportown/vapor/blob/55ae87f974555463cac643e28db34481c8dabe83/crates/vapor/src/command/opencode.rs#L226-L242), OpenCode saved it in a separate profile. Neither upgrading nor running `vapor opencode logout` revokes that key on OpenRouter. If you’ve finished using it, delete only that key from [OpenRouter’s API keys page](https://openrouter.ai/settings/keys).
 
 ## Check a pending charge
 
