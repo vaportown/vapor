@@ -173,6 +173,14 @@ pub(super) fn has_permission(request: &Request) -> bool {
         })
 }
 
+/// The phone opens the question inside a session and builds its controls from the answer type.
+// spec[ref session.live.authority] spec[ref session.live.question]
+pub(super) fn session_mailbox(request: &Request, session: Option<&str>) -> bool {
+    session.is_some_and(|s| !s.is_empty())
+        && request.answer_path == AnswerPath::Mailbox
+        && request.answer.is_some()
+}
+
 /// Match both the complete declaration and the reviewed phone projection.
 /// A label or a single positive button by itself never constitutes a decision.
 pub(super) fn one_time(request: &Request, session: Option<&str>, mission: Option<&str>) -> bool {
@@ -334,7 +342,7 @@ impl PhoneForm {
         self.id == loc.notification_id
             && self.updated == loc.seen_updated
             && self.state != vapor_notify::State::Resolved
-            && self.request.answer_path == vapor_notify::AnswerPath::Mailbox
+            && session_mailbox(&request, self.session_id.as_deref())
             && (1..=8).contains(&actions.len())
             && actions.iter().enumerate().all(|(i, a)| {
                 offered_answer(&a.id)

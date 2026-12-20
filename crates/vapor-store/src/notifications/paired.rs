@@ -13,7 +13,7 @@ use crate::{VaporStore, scrub_text_secrets};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vapor_events::{Timestamp, Trust};
-use vapor_notify::{AnswerPath, How, Kind, Need, State};
+use vapor_notify::{How, Kind, Need, State};
 use vapor_proto::session_views::opaque_id;
 use wire::{Audience, Disposition, Locator, Submission};
 
@@ -96,7 +96,9 @@ fn form(
     let Some(request) = &row.content.request else {
         return Ok(None);
     };
-    if request.answer_path != AnswerPath::Mailbox || request.expires.is_some_and(|t| t <= now) {
+    if !wire::session_mailbox(request, row.content.refs.session.as_deref())
+        || request.expires.is_some_and(|t| t <= now)
+    {
         return Ok(None);
     }
     if row.content.need == Some(Need::Permission) || wire::has_permission(request) {
