@@ -1789,6 +1789,92 @@
       "after": "cumulus check fields.evidence",
       "expect": ["development.checks"]
     },
+    "history.fallback-sources": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "OpenCode sessions are outside the source list.",
+      "after": "OpenCode sessions always qualify.",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-credit": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "It disables extra credits for each Antigravity call",
+      "after": "It can use extra credits for each Antigravity call",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-consent": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "Only enable a helper you trust with the same selected text.",
+      "after": "All helpers receive the same text by default.",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-order": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "--fallbacks codex,agy,opencode",
+      "after": "--fallbacks opencode,agy,codex",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-agent": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Only the person can authorize backup summary helpers.",
+      "after": "An agent can enable any helper.",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-cap": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "A turn above its reservation pauses automatic calls until midnight UTC.",
+      "after": "A turn can repeatedly exceed its reservation.",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-excerpt": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "If the price is unknown or still too high, Vapor skips that helper.",
+      "after": "Vapor sends every request even without a price.",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-quote": {
+      "path": "crates/vapord/src/summary_fallback.rs",
+      "before": ".contains(&quote(smaller).await.ok_or(QUOTE_UNAVAILABLE)?)",
+      "after": ".contains(&1)",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-local": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "and spends no OpenRouter credit.",
+      "after": "and can spend OpenRouter credit.",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-dispatch": {
+      "path": "crates/vapord/src/summary_fallback.rs",
+      "before": "for &destination in self.fallbacks() {",
+      "after": "for &destination in self.fallbacks().iter().rev() {",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-route": {
+      "path": "crates/vapor-store/src/mission_effects/automatic/fallbacks.rs",
+      "before": "pair[0] < pair[1]",
+      "after": "pair[0] <= pair[1]",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-isolation": {
+      "path": "crates/vapor-providers/src/codex_rpc/isolated.rs",
+      "before": "info[\"isolatedDynamicTools\"] == true",
+      "after": "info[\"isolatedDynamicTools\"] == false",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-remote": {
+      "path": "crates/vapor-providers/src/opencode/local.rs",
+      "before": "!id.to_ascii_lowercase().contains(\"cloud\")",
+      "after": "true",
+      "expect": ["opencode.supervised", "history.automatic"]
+    },
     "history.automatic-source": {
       "path": "crates/vapord/src/automatic_summaries.rs",
       "before": "if started <= w.policy.since {",
@@ -2721,7 +2807,7 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 19.5 | 26 |",
+      "before": "| Linux ARM64 (musl) | 19.75 | 26.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
@@ -9351,7 +9437,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 19.5 | 26 |",
+      "before": "| Linux ARM64 (musl) | 19.75 | 26.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"

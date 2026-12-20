@@ -191,7 +191,7 @@ pub fn parse_agy_models(output: &str) -> Vec<AntigravityModel> {
     models
 }
 
-pub(crate) fn is_gemini_group(g: &QuotaGroup) -> bool {
+pub fn is_gemini_group(g: &QuotaGroup) -> bool {
     let lower = g.name.trim().to_ascii_lowercase();
     lower == "gemini"
         || lower.starts_with("gemini ")
@@ -199,7 +199,7 @@ pub(crate) fn is_gemini_group(g: &QuotaGroup) -> bool {
         || lower.starts_with("gemini_")
 }
 
-pub(crate) fn is_third_party_group(g: &QuotaGroup) -> bool {
+pub fn is_third_party_group(g: &QuotaGroup) -> bool {
     matches!(
         g.name.trim().to_ascii_lowercase().as_str(),
         "3p" | "claude and gpt models"

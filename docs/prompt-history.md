@@ -144,7 +144,7 @@ vapor history auto-summaries status
 vapor history auto-summaries on --source claude --daily-fuel 20 --turn-fuel 2
 ```
 
-**Claude Sonnet receives the selected text.** The example covers local Claude conversations that start after you enable it. Choose `--source all` to also send selected text from Codex and Antigravity to Claude. The host checks the beginning of the conversation, even if the first turn appears in the index much later. Saving the same settings again keeps pending summaries. Changing the settings or turning summaries off and back on starts a new eligibility period.
+**The example sends selected text to Claude Sonnet.** The example covers local Claude conversations that start after you enable it. Choose `--source all` to also send selected text from Codex and Antigravity to Claude. The host checks the beginning of the conversation, even if the first turn appears in the index much later. Saving the same settings again keeps pending summaries. Changing the settings or turning summaries off and back on starts a new eligibility period.
 
 After a completed turn, the host sends the scrubbed request and reply, attachment labels, turn number and up to two chapter summaries. It keeps media bytes local. Long turns include the beginning and end with a gap marker. A qualified helper with enough subscription capacity can update the turn and chapter summaries in one call.
 
@@ -155,6 +155,30 @@ When a turn fails or you interrupt it, the host can show a local status in its p
 The example reserves two fuel per call and allows 20 fuel per UTC day. Status reports millionths of a fuel, including reservations with no receipt yet. The host releases any unused part of a reservation when it receives measured usage. Enabling summaries again preserves today's spending. A lost response leaves its reservation in place and blocks another call for that input.
 
 Use `vapor history auto-summaries off` to stop processing. A call already sent can still consume fuel. A late answer cannot publish after you turn summaries off. Existing summaries stay available until you [forget the session](#forget-a-session).
+
+### Decide who can summarize when Sonnet is busy
+
+OpenCode sessions are outside the source list. A Mission conversation can qualify when its source segments agree on one eligible session. The same setting can retain a short Mission checkpoint preview locally without making another model call.
+
+The conversation source and the helper are separate choices. `--source all` alone gives no other helper access. Run `vapor history auto-summaries status` on the host you want to change. Check `host_id`, `revision`, `fallbacks` and `supported_fallbacks`. If the last field is missing, update the host first.
+
+**Only enable a helper you trust with the same selected text.** The next example allows Codex, Antigravity and the local model used by OpenCode, in that order. Replace the two quoted values with the host ID and revision you just checked. Run this yourself outside an agent session.
+
+```sh
+vapor history auto-summaries on --source all --daily-fuel 20 --turn-fuel 2 \
+  --model sonnet --effort low --if-host 'HOST_ID' --if-revision 'REVISION' \
+  --fallbacks codex,agy,opencode
+```
+
+Remove names to allow fewer helpers. Keep the listed order. A backup requires all conversation sources and Sonnet at low effort. A pinned model stays on that model. If another device changed the settings, check status again before deciding whether to save. A different selection covers new conversations only.
+
+- Codex and Antigravity require a verified personal subscription and available quota. Vapor skips Codex when the CLI reports a pay-as-you-go balance. It disables extra credits for each Antigravity call and skips the helper if the CLI cannot confirm the personal plan. A quota bar alone is insufficient.
+- Vapor checks a fuel estimate before sending and records measured use afterward. The estimate can be low. A turn above its reservation pauses automatic calls until midnight UTC.
+- If a Codex or Antigravity estimate exceeds the turn limit, Vapor can price a shorter excerpt locally before sending anything. It keeps both chapters and up to 2 KiB of the turn, preserving the start and end of long messages and marking gaps. Each attachment keeps a caption, shortened if needed. Your local preview stays intact. If the price is unknown or still too high, Vapor skips that helper.
+- `opencode` uses eligible small Ollama weights installed on this host through the same checks as OpenCode. It uses no agent tools, launches no OpenCode session and spends no OpenRouter credit. Verified local work costs zero fuel.
+- If a helper cannot start, Vapor can check the next approved one. Once a call might have been sent, it will not send that turn to another helper.
+
+To remove the backups, read the latest revision and repeat the command with `--fallbacks none`. To stop all automatic summaries, run `vapor history auto-summaries off`.
 
 ## Observe future turns
 

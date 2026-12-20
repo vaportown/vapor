@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "The new stale-prompt regression failed before 829f8048 and passed with a fresh authenticated reply. Requiring a new empty prompt for the existing idle lease does not admit a changed login, a new holder, an active turn or a withdrawn grant. The same four-second budget covers the whole exchange. The synthetic daemon verified future-only consent, a delayed login, duplicate reports, interruption, oversize recovery and settlement after withdrawal. A timed digest replay checked both preview transitions and a source change against the packaged Trail verifier.",
-    "fingerprint": "fe138ee2f64d5cb4c987289fb436c793fa953f7c189665ec9fac97ca4b861e64"
+    "evidence": "On c36bf5ba an isolated host and signed Trail 0.6.17 verified three local turns in two chapters, zero-cost receipts, duplicate events and late settlement without publication after withdrawal. A personal Terra fixture sent the shorter excerpt once. A malformed reply kept one measured receipt. A positive balance or a refused estimate prevented dispatch. Two short Hydrogen turns succeeded and a missing personal plan blocked both. Tests checked a bound revision, legacy omission, removal, empty tools, model changes and interruption. All providers were synthetic.",
+    "fingerprint": "f1ef191915de38927b8b638776a30d039fdb73a3cc2fcdf18730f1bb18a4506a"
   },
   "history.import": {
     "assessment": "supported",
@@ -367,9 +367,9 @@
   },
   "mission.effort": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On 3a0ecd37 with the model picker, traced the work class and requested effort through preview and launch. The catalog test chose persistent for Astra with max and ultra, max for Sol, and ultra for Astra with medium and ultra. The setup prompt and routed PTY tests passed. The guide asks for the requested effort, retry times, empty results, and approval before saving.",
-    "fingerprint": "7f21095630eb0663899cc565d17c6358acfc19f7eb064b600a6faffb7581ecde"
+    "date": "2026-12-20",
+    "evidence": "Reviewed the selector changes from 42af8438. Automatic fallback discovery admits the exact Terra or Hydrogen release at low effort only. Tests still select persistent for Astra below max and ultra, reject a missing effort and preserve native launch arguments, model versions, requested effort and the Sonnet catalog. The added helper routes do not participate in Mission selection.",
+    "fingerprint": "0414ab6e0b6394b446260acc22dfbc2da2a31ef52a1c08fc1879539bfd6c21ec"
   },
   "mission.families": {
     "assessment": "supported",
@@ -488,8 +488,8 @@
   "opencode.supervised": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "Compared OpenRouter listings and tool permissions on 3fdde035 with this change. The plain list kept its three Auto IDs and their order. The full list showed a read-only pin, its two-step limit, and its hold. A changed revision lost Auto eligibility. Empty, invalid, and duplicate listings offered no fallback. At 60 and 120 columns, the person declined the read-only pin, the three Auto routes produced four simulated receipts, and the allowance blocked the fifth request. Fresh and disconnected listings preserved private state. An agent and an OpenCode child could not query the connection. No provider sign-in or payment occurred.",
-    "fingerprint": "ef60b5d6e677050b1a100ef6c8e76104fa2bd3e0ab2439271e41d2c2bf74ab4a"
+    "evidence": "On c36bf5ba the terminal and local summary helper share the checked Ollama inventory parser. The pinned OpenCode 2.6.4 journey passed at 60 and 120 columns with a fresh home and loopback-only services. It covered cancellation, draft recovery, changed model pins, tool review, the context limit, all three Auto routes, four simulated receipts and the allowance stop. Subscription helpers and an OpenRouter key were absent from local summary requests. No provider was charged.",
+    "fingerprint": "f0efcd2fadbe06374602e55c21725392d7fe1bd6a162fa774b2f6fd07f0a18f3"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "Vapor #735 at 962f3704. CI run 50603446727 measured the Apple silicon image at 18,359,360 bytes, 9,280 above its limit. The project sync tool set only that cap to 17.75 MiB. The runtime and plugin host total of 23,973,808 bytes fits the unchanged 23 MiB limit. Verified the release table and Trail limit against budgets.json 62fbfd21. Both package paths call runtime-sizes.py. In standard and official mode on each of the four targets, hard-linked commands and a separate plugin host passed exactly at the three limits. An extra runtime, installed or Trail byte failed independently, covering 32 cases. Both release_limits tests, 13 size sync checks and three budget tests passed.",
-    "fingerprint": "46e8a93f3e1fe61efd03460111ccb7024d2b012ad5caf7b0e6481d14364aab70"
+    "evidence": "Vapor #754, CI 50647576242 at 7bb4d61b. The rerun confirmed all three Linux archive measurements. The project sync tool raised the three Linux image and installed limits and the workspace installed limit by 0.25 MiB each. The GNU, x86-64 musl and ARM64 musl images measured 24,288,016, 25,601,728 and 20,546,520 bytes. Apple silicon and Trail limits still fit. Compared all four guide rows with budgets.json 538165b3. Both package paths call runtime-sizes.py. In standard and official mode on each target, hard-linked commands and a separate plugin host passed at all three limits. One extra byte in each image, installed total or Trail failed independently. All 32 cases, both release_limits tests, 13 sync checks and eight budget checks passed.",
+    "fingerprint": "79fba1925b18903fd5604ee1d3d701e942db64010199b936470e72aa1f0daec8"
   },
   "release.shares": {
     "assessment": "supported",

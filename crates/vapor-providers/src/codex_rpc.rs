@@ -3,6 +3,8 @@
 
 //! Native Codex `app-server` stdio JSON-RPC usage prober and idempotent earned-reset claimer.
 
+pub(crate) mod isolated;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -281,7 +283,62 @@ pub fn probe_codex_usage_sync(
         AppServerClient::spawn(codex_bin, config_dir, deadline, None)?,
         observed_at_secs,
         deadline,
+        false,
     )
+}
+
+/// Summary admission requires a complete, explicitly dated native meter.
+/// The ordinary UI can still display a partial provider report.
+pub fn probe_codex_summary_usage(
+    bin: &str,
+    profile: &Path,
+    now: u64,
+) -> Result<CodexRateLimitsReading, String> {
+    isolated::meter(bin, profile, now)
+}
+
+fn complete_summary_meter(report: &Value, now: u64) -> bool {
+    let Some(bucket) = report
+        .pointer("/rateLimitsByLimitId/codex")
+        .or_else(|| report.get("rateLimits"))
+    else {
+        return false;
+    };
+    // Only included subscription usage. A positive or ambiguous cash
+    // balance on either representation of the Codex meter disqualifies it,
+    // even when the selected bucket currently shows quota headroom.
+    let eligible = |meter: &Value| {
+        let credits = &meter["credits"];
+        let empty = |s: &str| {
+            s == "0"
+                || s.strip_prefix("0.").is_some_and(|fraction| {
+                    !fraction.is_empty() && fraction.bytes().all(|b| b == b'0')
+                })
+        };
+        meter.get("ordinaryUsageAllowed").is_none_or(|v| v == true)
+            && meter.get("allowed").is_none_or(|v| v == true)
+            && meter["rateLimitReachedType"].is_null()
+            && (credits.is_null()
+                || (credits["hasCredits"] == false
+                    && credits["unlimited"] == false
+                    && (credits["balance"].is_null()
+                        || credits["balance"].as_str().is_some_and(empty))))
+    };
+    if !eligible(report) || !eligible(bucket) || !eligible(&report["rateLimits"]) {
+        return false;
+    }
+    let dated = |key: &str, minutes| {
+        let w = &bucket[key];
+        w["windowDurationMins"].as_u64() == Some(minutes)
+            && w["usedPercent"]
+                .as_f64()
+                .is_some_and(|n| (0.0..=100.0).contains(&n))
+            && w["resetsAt"]
+                .as_u64()
+                .is_some_and(|end| end > now && end.saturating_sub(now) <= minutes * 60)
+    };
+    (dated("primary", 10080) && bucket["secondary"].is_null())
+        || (dated("primary", 300) && dated("secondary", 10080))
 }
 
 /// Lists the models offered to this signed-in Codex profile. Both identity reads
@@ -292,7 +349,11 @@ pub(crate) fn mission_models(
     cwd: &Path,
     deadline: Instant,
 ) -> Result<Vec<Value>, String> {
-    let mut client = AppServerClient::spawn(bin, Some(dir), deadline, Some(cwd))?;
+    let client = AppServerClient::spawn(bin, Some(dir), deadline, Some(cwd))?;
+    listed_models(client, deadline)
+}
+
+fn listed_models(mut client: AppServerClient, deadline: Instant) -> Result<Vec<Value>, String> {
     let identity = |client: &mut AppServerClient| {
         let reply = client.call("account/read", json!({"refreshToken":false}), deadline)?;
         let account = parse_account_identity(&reply);
@@ -345,6 +406,7 @@ pub fn probe_codex_child_usage(
         AppServerClient::spawn(bin, Some(profile), deadline, Some(cwd))?,
         now,
         deadline,
+        false,
     )
 }
 
@@ -352,12 +414,25 @@ fn read_usage(
     mut client: AppServerClient,
     observed_at_secs: u64,
     deadline: Instant,
+    summary: bool,
+) -> Result<CodexRateLimitsReading, String> {
+    read_usage_on(&mut client, observed_at_secs, deadline, summary)
+}
+
+fn read_usage_on(
+    client: &mut AppServerClient,
+    observed_at_secs: u64,
+    deadline: Instant,
+    summary: bool,
 ) -> Result<CodexRateLimitsReading, String> {
     let before_val = client.call("account/read", json!({ "refreshToken": false }), deadline)?;
     let before = parse_account_identity(&before_val);
     verify_chatgpt_account(&before)?;
 
     let limits_val = client.call("account/rateLimits/read", json!({}), deadline)?;
+    if summary && !complete_summary_meter(&limits_val, observed_at_secs) {
+        return Err("Incomplete Codex summary meter".into());
+    }
     let mut reading = parse_rate_limits_response(&limits_val, observed_at_secs)?;
 
     let after_val = client.call("account/read", json!({ "refreshToken": false }), deadline)?;
@@ -795,6 +870,7 @@ fn verify_account_stable(before: &AccountIdentity, after: &AccountIdentity) -> R
 }
 
 struct AppServerClient {
+    isolated: bool,
     auth_revision: u64,
     lines_rx: Receiver<io::Result<Option<String>>>,
     next_id: u64,
@@ -824,6 +900,11 @@ impl AppServerClient {
             cmd.env("CODEX_HOME", dir);
         }
 
+        Self::start(cmd, deadline, false)
+    }
+
+    fn start(mut cmd: Command, deadline: Instant, isolated: bool) -> Result<Self, String> {
+        let codex_bin = cmd.get_program().to_string_lossy().into_owned();
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("failed to spawn `{codex_bin}` app-server: {err}"))?;
@@ -869,6 +950,7 @@ impl AppServerClient {
         });
 
         let mut client = Self {
+            isolated,
             child,
             stdin: Some(stdin),
             lines_rx: rx,
@@ -877,19 +959,15 @@ impl AppServerClient {
         };
         // App-server rejects account methods until each connection completes
         // the handshake. Share the caller's deadline with the usage/reset work.
-        client.call(
-            "initialize",
-            json!({
-                "clientInfo": {
-                    "name": "vapor",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }),
-            deadline,
-        )?;
+        let mut params = json!({"clientInfo":{"name":"vapor","version":env!("CARGO_PKG_VERSION")}});
+        if isolated {
+            params["capabilities"] = json!({"experimentalApi":true});
+        }
+        client.call("initialize", params, deadline)?;
         client.send_message(
             "initialized",
             json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            deadline,
         )?;
         Ok(client)
     }
@@ -904,7 +982,10 @@ impl AppServerClient {
             "method": method,
             "params": params,
         });
-        self.send_message(method, request)?;
+        self.send_message(method, request, deadline)?;
+        if self.isolated {
+            return self.isolated_reply(req_id, deadline);
+        }
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -978,9 +1059,17 @@ impl AppServerClient {
         }
     }
 
-    fn send_message(&mut self, method: &str, message: Value) -> Result<(), String> {
+    fn send_message(
+        &mut self,
+        method: &str,
+        message: Value,
+        deadline: Instant,
+    ) -> Result<(), String> {
         let encoded = serde_json::to_string(&message)
             .map_err(|err| format!("failed to encode JSON-RPC message `{method}`: {err}"))?;
+        if self.isolated {
+            return self.isolated_write(encoded, deadline);
+        }
         let stdin = self
             .stdin
             .as_mut()
@@ -994,6 +1083,9 @@ impl AppServerClient {
 impl Drop for AppServerClient {
     fn drop(&mut self) {
         self.stdin.take();
+        if self.isolated {
+            let _ = vapor_os::process::kill_group(self.child.id());
+        }
         if let Ok(None) = self.child.try_wait() {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -2482,4 +2574,56 @@ for line in sys.stdin:
             }
         }
     }
+}
+
+// spec[verify helper.headroom]
+#[test]
+fn summary_meter_requires_complete_dated_windows_even_when_only_the_weekly_bar_exists() {
+    let mut limits = json!({"rateLimits":{"planType":"pro","primary":{"usedPercent":24.0,"windowDurationMins":10080,"resetsAt":600000},"secondary":null}});
+    let ok = |row: &Value| complete_summary_meter(row, 1000);
+    assert!(ok(&limits));
+    // Earned reset credits are never used by the helper and are unrelated
+    // to an automatic draw from the account's pay-as-you-go balance.
+    limits["rateLimitResetCredits"] = json!({"credits":[{"creditId":"unused"}]});
+    limits["rateLimits"]["credits"] =
+        json!({"hasCredits":false,"unlimited":false,"balance":"0.00"});
+    assert!(ok(&limits));
+    for value in [
+        json!({"hasCredits":true,"unlimited":false}),
+        json!({"hasCredits":false,"unlimited":true}),
+        json!({"hasCredits":false,"unlimited":false,"balance":"0.01"}),
+        json!({"hasCredits":false,"unlimited":false,"balance":"unexpected"}),
+        json!({"hasCredits":false}),
+        json!(false),
+    ] {
+        let mut bad = limits.clone();
+        bad["rateLimits"]["credits"] = value.clone();
+        assert!(!ok(&bad));
+        bad["rateLimitsByLimitId"]["codex"] = limits["rateLimits"].clone();
+        assert!(!ok(&bad));
+        bad["rateLimits"] = limits["rateLimits"].clone();
+        bad["rateLimitsByLimitId"]["codex"]["credits"] = value;
+        assert!(!ok(&bad));
+    }
+    for key in ["usedPercent", "resetsAt", "windowDurationMins"] {
+        let mut missing = limits.clone();
+        missing["rateLimits"]["primary"][key] = Value::Null;
+        assert!(!ok(&missing));
+    }
+    for (key, bad) in [
+        ("usedPercent", json!(-1)),
+        ("resetsAt", json!(1000)),
+        ("windowDurationMins", json!(300)),
+    ] {
+        let mut changed = limits.clone();
+        changed["rateLimits"]["primary"][key] = bad;
+        assert!(!ok(&changed));
+    }
+    limits["rateLimits"]["secondary"] = limits["rateLimits"]["primary"].clone();
+    assert!(!ok(&limits));
+    limits["rateLimits"]["primary"] =
+        json!({"usedPercent":15.0,"windowDurationMins":300,"resetsAt":1700});
+    assert!(ok(&limits));
+    limits["ordinaryUsageAllowed"] = json!(false);
+    assert!(!ok(&limits));
 }

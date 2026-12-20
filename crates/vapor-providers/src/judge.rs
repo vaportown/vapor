@@ -39,6 +39,7 @@ use crate::claude_usage::{CLAUDE_USAGE_FLAGS, PrivateTempDir, read_bounded};
 
 pub mod agent;
 mod reply;
+pub(crate) use reply::decode as strict_frame;
 mod startup;
 pub use startup::ReviewClock;
 

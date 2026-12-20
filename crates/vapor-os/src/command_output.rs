@@ -187,3 +187,87 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }
+
+/// Send at most one request after verifying a child's startup response.
+/// No child is started if the platform cannot bound writes or observe stderr
+/// independently. The caller remains responsible for stopping the child.
+pub struct Handshake {
+    #[cfg(unix)]
+    input: Option<std::os::unix::net::UnixStream>,
+    #[cfg(unix)]
+    diagnostic: std::os::unix::net::UnixStream,
+}
+
+impl Handshake {
+    pub fn spawn(command: &mut Command) -> io::Result<(std::process::Child, Self)> {
+        #[cfg(unix)]
+        {
+            use std::os::{fd::OwnedFd, unix::net::UnixStream};
+            use std::process::Stdio;
+            let (input, reader) = UnixStream::pair()?;
+            let (diagnostic, writer) = UnixStream::pair()?;
+            diagnostic.set_nonblocking(true)?;
+            let child = crate::process::own_group(command)
+                .stdin(Stdio::from(OwnedFd::from(reader)))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(OwnedFd::from(writer)))
+                .spawn()?;
+            Ok((
+                child,
+                Self {
+                    input: Some(input),
+                    diagnostic,
+                },
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = command;
+            Err(crate::unsupported("bounded interactive command"))
+        }
+    }
+
+    /// True only when the child has produced no pending diagnostic bytes.
+    pub fn quiet(&mut self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            match self.diagnostic.read(&mut [0]) {
+                Ok(0) => true,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        false
+    }
+
+    pub fn send_once(&mut self, bytes: &[u8], deadline: std::time::Instant) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::{io::Write, time::Instant};
+            let mut input = self
+                .input
+                .take()
+                .ok_or_else(|| io::Error::other("request already sent"))?;
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or(io::ErrorKind::TimedOut)?;
+                input.set_write_timeout(Some(remaining))?;
+                let written = input.write(rest)?;
+                if written == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                rest = &rest[written..];
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (bytes, deadline);
+            Err(crate::unsupported("bounded interactive command"))
+        }
+    }
+}
