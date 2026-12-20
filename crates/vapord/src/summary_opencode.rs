@@ -9,6 +9,7 @@ use hyper::{Request, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{net::Ipv4Addr, time::Duration};
+use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
 use vapor_providers::{
     digest::{self, Attempt, Input, Usage},
@@ -35,6 +36,17 @@ async fn request(
     body: Option<Value>,
     limit: usize,
 ) -> Option<Value> {
+    let socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok()?;
+    exchange(socket, port, path, body, limit).await
+}
+
+async fn exchange(
+    socket: TcpStream,
+    port: u16,
+    path: &'static str,
+    body: Option<Value>,
+    limit: usize,
+) -> Option<Value> {
     let method = if body.is_some() { "POST" } else { "GET" };
     let bytes = match body {
         Some(value) => Bytes::from(serde_json::to_vec(&value).ok()?),
@@ -47,9 +59,6 @@ async fn request(
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CONNECTION, "close")
         .body(Full::new(bytes))
-        .ok()?;
-    let socket = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-        .await
         .ok()?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
         .await
@@ -247,41 +256,78 @@ impl LocalModel {
     }
 }
 
-// spec[impl helper.no-tools+3] spec[impl summary.final.harness-model+2]
-async fn run_at(
+/// Final model checks and opening a socket may both block. Finish them
+/// before the store checks the current grant and reserves this exact turn.
+/// A refusal drops an idle connection without writing any HTTP bytes.
+pub(crate) struct Prepared<'a> {
+    socket: TcpStream,
     port: u16,
-    model: &LocalModel,
-    reserved_microfuel: u64,
-    input: &Input<'_>,
-) -> Result<Attempt, &'static str> {
-    if reserved_microfuel == 0 {
+    model: &'a LocalModel,
+    input: &'a Input<'a>,
+    context: u64,
+    payload: Value,
+}
+
+pub(crate) async fn prepare<'a>(
+    model: &'a LocalModel,
+    max_microfuel: u64,
+    input: &'a Input<'a>,
+) -> Result<Prepared<'a>, &'static str> {
+    prepare_at(PORT, model, max_microfuel, input).await
+}
+
+// spec[impl helper.no-tools+3] spec[impl summary.final.harness-model+2]
+async fn prepare_at<'a>(
+    port: u16,
+    model: &'a LocalModel,
+    max_microfuel: u64,
+    input: &'a Input<'a>,
+) -> Result<Prepared<'a>, &'static str> {
+    if max_microfuel == 0 {
         return Err(UNAVAILABLE);
     }
     let prompt = digest::prompt(input)?;
     let context = model.context(&prompt).ok_or(UNAVAILABLE)?;
+    let deadline = Instant::now() + CHECK;
     available(port, Some(model), &prompt, None)
         .await
+        .ok_or(UNAVAILABLE)?;
+    let socket = timeout_at(deadline, TcpStream::connect((Ipv4Addr::LOCALHOST, port)))
+        .await
+        .ok()
+        .and_then(Result::ok)
         .ok_or(UNAVAILABLE)?;
     let payload = json!({"model":model.id,"stream":false,"think":false,"format":answer_format(),
         "options":{"num_ctx": context, "num_predict":OUTPUT,"temperature":0},
         "messages":[{"role":"user","content":prompt}]});
-    let response = timeout(
-        Duration::from_secs(55),
-        request(port, "/api/chat", Some(payload), 128 * 1024),
-    )
-    .await
-    .ok()
-    .flatten()
-    .ok_or(FAILED)?;
-    completion(&response, model, context, input)
+    Ok(Prepared {
+        socket,
+        port,
+        model,
+        input,
+        context,
+        payload,
+    })
 }
 
-pub(crate) async fn run(
-    model: &LocalModel,
-    reserved_microfuel: u64,
-    input: &Input<'_>,
-) -> Result<Attempt, &'static str> {
-    run_at(PORT, model, reserved_microfuel, input).await
+impl Prepared<'_> {
+    pub(crate) async fn run(self) -> Result<Attempt, &'static str> {
+        let response = timeout(
+            Duration::from_secs(55),
+            exchange(
+                self.socket,
+                self.port,
+                "/api/chat",
+                Some(self.payload),
+                128 * 1024,
+            ),
+        )
+        .await
+        .ok()
+        .flatten()
+        .ok_or(FAILED)?;
+        completion(&response, self.model, self.context, self.input)
+    }
 }
 
 #[cfg(test)]
