@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "Reopened only by the trail.bundle pin. Trail v0.6.17 (tag on e21a4074, published 2026-12-20T13:04Z) differs from v0.6.16 only by the read-only quota-windows command (src/quota_windows.rs, src/cli.rs, src/lib.rs, tests, README) and the version bump; git diff v0.6.16 v0.6.17 touches no sync, index, pricing, text, or approval code.",
-    "fingerprint": "f449fdbdfb3faf14fc8850b80afe12273728375e23183970d5dec46d1d6d6909"
+    "evidence": "The new stale-prompt regression failed before 829f8048 and passed with a fresh authenticated reply. Requiring a new empty prompt for the existing idle lease does not admit a changed login, a new holder, an active turn or a withdrawn grant. The same four-second budget covers the whole exchange. The synthetic daemon verified future-only consent, a delayed login, duplicate reports, interruption, oversize recovery and settlement after withdrawal. A timed digest replay checked both preview transitions and a source change against the packaged Trail verifier.",
+    "fingerprint": "fe138ee2f64d5cb4c987289fb436c793fa953f7c189665ec9fac97ca4b861e64"
   },
   "history.import": {
     "assessment": "supported",
@@ -313,9 +313,9 @@
   },
   "links.saved": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "Base 951a44259d, staged vapord diff SHA-256 16d380a9c5934c42. Reviewed the input offer, writing capture, reader, and link store. The shared check retains the lease, enrollment, and child process tests before an exchange. Only confirmed writing and submitted replies can contribute. Workspace tests covered a draft, interrupted delivery, duplicate submission, stale edits, disabled and reenabled capture, link preferences, the review of both texts, PDF search by page and heading, and passage fallback.",
-    "fingerprint": "78794921e1508516754eb1045af37a852a0d795eb0bd331273a34553fbfdc4cf"
+    "date": "2026-12-20",
+    "evidence": "Checked 829f8048 against c8f5d86d. The refresh runs only for idle summary capacity, outside message capture. Twelve focused authority, capture, library and search tests passed. They require the original wrapper and a confirmed launch with continuous consent, preserve a newer opt-out and reject incomplete page rankings. The private automatic replay also checked duplicate delivery, PDF pages, stable link revisions and removal.",
+    "fingerprint": "5faa04b9aef4329ec4492e20497d9806653c4fc3853e6f659c24b2d7c3ad78d1"
   },
   "messaging.fallback": {
     "assessment": "supported",
