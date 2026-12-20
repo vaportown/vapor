@@ -334,7 +334,9 @@ fn native_claude_discovery_distinguishes_signed_out_from_unavailable() {
             r#"#!/bin/sh
 [ "$*" = "auth status --json" ] || exit 19
 [ "$CLAUDE_CODE_OAUTH_TOKEN" = "fixture-only" ] || exit 20
-case "$(cat "$CLAUDE_CONFIG_DIR/mode")" in
+mode=
+IFS= read -r mode < "$CLAUDE_CONFIG_DIR/mode" || :
+case "$mode" in
   out) echo '{"loggedIn":false}'; exit 1;;
   in) echo '{"loggedIn":true,"authMethod":"oauth_token"}'; exit 0;;
   *) echo 'temporarily unavailable'; exit 2;;
@@ -745,13 +747,16 @@ while IFS= read -r line; do
     case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
     id=${line#'{"id":'}
     id=${id%%,*}
-    email=$(cat "$CODEX_HOME/email")
-    seat=$(cat "$CODEX_HOME/seat" 2>/dev/null || true)
     case "$line" in
     *'"method":"initialize"'*) out='{}' ;;
     *'"method":"account/read","params":{"refreshToken":false}}')
+        # Fixture files have one line with no newline. Read again on every request.
+        email=
+        IFS= read -r email < "$CODEX_HOME/email" || :
         out="{\"account\":{\"type\":\"chatgpt\",\"email\":\"$email\",\"planType\":\"promax\"}}" ;;
     *'"method":"account/rateLimits/read"'*)
+        seat=
+        IFS= read -r seat 2>/dev/null < "$CODEX_HOME/seat" || :
         if [ -n "$seat" ]; then
             out="{\"accountId\":\"$seat\"}"
         else
