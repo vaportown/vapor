@@ -488,8 +488,8 @@
   "opencode.supervised": {
     "assessment": "supported",
     "date": "2026-12-20",
-    "evidence": "Verified signed macOS and Linux ARM64 0.7.79 archives and inspected the source release selector. Windows and unknown platforms fail before setup, sign-in or profile access. Compared both help views, README and agent guidance. The Windows preview fixture checks eight refusals plus bundled help and benchmark access. On macOS, the OpenCode 2.6.4 terminal replay at 60 and 120 columns passed draft recovery, local launch, all three Auto routes, four synthetic receipts and the allowance stop. Separate loopback tests checked the context error, the 4 KiB boundary, a stalled response, and preservation of a pending paid receipt. The CLI restored terminal input in 31 direct checks. No personal credentials, checkout or remote inference.",
-    "fingerprint": "f39be2f53b27a86a980205cebe69d83b9c0f8e809c5dd7e5d74d2786a03da747"
+    "evidence": "Compared the archived Vapor 0.7.76 OpenCode login and separate profile with the managed path and password-store logout since 0.7.77. Verified both guide links and rendered the Markdown. Signed Linux ARM64 0.7.79 in an isolated guest rejected logout during a request. A synthetic password store verified targeted removal and a retry after failure. The allowance, pending receipt, and four old-profile markers survived. Checked local-only selection, weekly recovery and draft preservation with the pinned OpenCode 2.6.4 terminal replay at 60 and 120 columns on the release candidate. Windows CI rejected eight unsupported commands before creating a profile. No personal credentials, provider changes, checkout or remote inference.",
+    "fingerprint": "23aac2709bc4d36102e2c591009f5121e8db054a004d75fa3e9549692648e8a0"
   },
   "panel.tabs": {
     "assessment": "supported",
