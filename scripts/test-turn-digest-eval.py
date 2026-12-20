@@ -31,6 +31,18 @@ class TurnDigestEvaluation(unittest.TestCase):
             self.assertNotIn("expected", request)
         self.assertTrue(requests[3]["input"]["previous_chapter"])
 
+    def test_only_exact_repetitions_collapse_in_the_reading_estimate(self):
+        cases = self.cases[:4]
+        responses = {c["id"]: self.outputs[c["id"]] for c in cases}
+        for output, chapter in zip(responses.values(), (
+            "Checked café.", "Checked cafe\u0301.", "Checked  café.", "Checked café twice."
+        )):
+            output.update(turn_summary="Checked café.", chapter_summary=chapter)
+        score = EVAL["evaluate"](cases, responses)
+        self.assertEqual(score["failed_cases"], [])
+        self.assertEqual(score["reading"], {"turn_words": 8, "chapter_words": 9,
+                                            "identical_pairs": 1, "visible_words": 15})
+
     def test_two_compulsory_openings_do_not_inflate_boundary_accuracy(self):
         score = EVAL["evaluate"](self.cases, self.outputs)
         self.assertEqual(score["chapter_decisions"], 8)
