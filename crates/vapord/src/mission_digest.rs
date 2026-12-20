@@ -29,7 +29,7 @@ use vapor_store::{
     VaporStore,
     mission_effects::{
         MissionEffect,
-        automatic::{Approval, Choice, SummaryResult},
+        automatic::{Approval, Choice, Fallback, SummaryResult},
         digest::{self, CapacityQuote, Measured, Published, Request, Reserved},
     },
 };
@@ -125,6 +125,8 @@ fn local_preview(session_id: &str, answer: String, labels: String) -> String {
     }
 }
 
+const SHORT_INPUT_BYTES: usize = 2048;
+
 // The full scrubbed selection stays available to the local reader. Keep the
 // question at the end and the initial request in the bounded provider input.
 fn model_text(
@@ -133,13 +135,22 @@ fn model_text(
     captions: &str,
     max_microfuel: u64,
 ) -> (String, String) {
-    // Leave room for the system prompt and chapter output under small caps.
-    // This only guides selection. The provider still receives the actual cap.
-    let available: usize = match max_microfuel {
-        0..=1_000_000 => 2048,
+    // Leave room for instructions and the chapter output. A smaller
+    // excerpt never changes the actual reservation or authorized limit.
+    let available = match max_microfuel {
+        0..=1_000_000 => SHORT_INPUT_BYTES,
         1_000_001..=2_000_000 => 8192,
         _ => 32768,
     };
+    excerpt_text(request, response, captions, available)
+}
+
+fn excerpt_text(
+    request: &str,
+    response: &str,
+    captions: &str,
+    available: usize,
+) -> (String, String) {
     // Short replies can use the spare space for complete captions. Even
     // at the smallest cap, 32 labels get at least 21 bytes per line.
     let spare = available.saturating_sub(request.len() + response.len() + 1);
@@ -348,13 +359,31 @@ pub(crate) async fn qualified_helper(
     {
         return Err("capacity");
     }
-    let candidates: Vec<_> = accounts
-        .iter()
-        .filter(|a| {
-            a.provider == family.provider() && crate::trail::local_enrollment(a, state.host_id())
-        })
-        .cloned()
-        .collect();
+    let mut candidates = Vec::new();
+    for account in mission_routing::local_catalogs(
+        &accounts,
+        Some(state.host_id()),
+        &crate::state::local_hostname(),
+    ) {
+        if account.provider != family.provider() {
+            continue;
+        }
+        // Resolve the owner of a shared login before filtering the pool.
+        // Do not even ask for a fallback catalog on a busy or unverified seat.
+        if fallback
+            && (account.active_sessions != 0
+                || !state
+                    .helper_capacity_binding(&account.id, None, true)
+                    .await
+                    .is_some_and(|meter| fallback::can_meter(account, &meter)))
+        {
+            continue;
+        }
+        candidates.push(account.clone());
+    }
+    if fallback && candidates.is_empty() {
+        return Err("capacity");
+    }
     let waiting = if automatic.is_some()
         && candidates
             .iter()
@@ -1013,6 +1042,11 @@ impl Job<'_> {
         let (prompt, answer, labels) = self.selection(selected).await?;
         let (model_request, model_answer) =
             model_text(&prompt, &answer, &labels, self.grant.max_microfuel);
+        // Quote a second size only for eligible subscriptions. Build both
+        // from the same verified source so every caption gets its share.
+        let smaller = (model_request.len() + model_answer.len() > SHORT_INPUT_BYTES
+            && self.fallbacks().iter().any(Fallback::subscription))
+        .then(|| excerpt_text(&prompt, &answer, &labels, SHORT_INPUT_BYTES));
         // Keep the local preview independent of helper truncation.
         let preview = local_preview(&self.grant.session_id, answer, labels);
         let current = cleaned(self.state, &current).await?;
@@ -1031,7 +1065,14 @@ impl Job<'_> {
             request: &model_request,
             response: &model_answer,
         };
-        let helper = self.choose(SessionId(session_id), &input).await?;
+        let abbreviated = smaller.as_ref().map(|(request, response)| Input {
+            request,
+            response,
+            ..input
+        });
+        let selection = self
+            .choose(SessionId(session_id), &input, abbreviated.as_ref())
+            .await?;
         let observations = self.state.begin_observation().await;
         let fallback::Receipt {
             mut attempt,
@@ -1039,13 +1080,7 @@ impl Job<'_> {
             model,
             provider,
         } = self
-            .dispatch(
-                helper,
-                &record,
-                (generation, prev),
-                (&prompt, &preview),
-                &input,
-            )
+            .dispatch(selection, &record, (generation, prev), (&prompt, &preview))
             .await?;
         let usage = attempt.usage.take().ok_or("usage")?;
         let (amount, basis) = match provider {

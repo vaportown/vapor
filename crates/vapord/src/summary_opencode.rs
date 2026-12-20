@@ -98,7 +98,7 @@ async fn check(port: u16, item: &Installed) -> Option<LocalModel> {
     })
 }
 
-async fn available(port: u16, expected: Option<&LocalModel>) -> Option<LocalModel> {
+async fn available(port: u16, expected: Option<&LocalModel>, prompt: &str) -> Option<LocalModel> {
     let tags = request(port, "/api/tags", None, 2 * 1024 * 1024).await?;
     let entries = tags["models"].as_array()?;
     // Reject a second tag with the same name even if that entry is a
@@ -119,16 +119,25 @@ async fn available(port: u16, expected: Option<&LocalModel>) -> Option<LocalMode
             .find(|item| **item == selected.device.weights)?;
         return check(port, weights).await.filter(|model| model == selected);
     }
+    // A small, installed model may fit the device but not this turn.
+    // Keep looking inside the same bounded metadata probe. Once selected,
+    // the launch path above rechecks only those exact weights.
     for weights in candidates.iter().take(4) {
-        if let Some(model) = check(port, weights).await {
+        if let Some(model) = check(port, weights).await
+            && model.context(prompt).is_some()
+        {
             return Some(model);
         }
     }
     None
 }
 
-pub(crate) async fn probe() -> Option<LocalModel> {
-    timeout(CHECK, available(PORT, None)).await.ok().flatten()
+pub(crate) async fn probe(input: &Input<'_>) -> Option<LocalModel> {
+    let prompt = digest::prompt(input).ok()?;
+    timeout(CHECK, available(PORT, None, &prompt))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn answer_format() -> Value {
@@ -194,12 +203,6 @@ fn completion(
 }
 
 impl LocalModel {
-    /// Reject inputs that cannot fit before reserving the turn. Repeat this
-    /// check at the launch boundary with the same validated model.
-    pub(crate) fn accepts(&self, input: &Input<'_>) -> bool {
-        digest::prompt(input).is_ok_and(|prompt| self.context(&prompt).is_some())
-    }
-
     fn context(&self, prompt: &str) -> Option<u64> {
         // Leave room for template and output even with byte-level tokens.
         let required = prompt.len() as u64 + 1024 + OUTPUT;
@@ -219,7 +222,7 @@ async fn run_at(
     }
     let prompt = digest::prompt(input)?;
     let context = model.context(&prompt).ok_or(UNAVAILABLE)?;
-    timeout(CHECK, available(port, Some(model)))
+    timeout(CHECK, available(port, Some(model), &prompt))
         .await
         .ok()
         .flatten()

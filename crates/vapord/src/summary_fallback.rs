@@ -6,12 +6,18 @@
 use super::*;
 use automatic::opencode;
 use vapor_providers::digest::{self, Usage};
-use vapor_store::mission_effects::automatic::Fallback;
 
 type Seat = (ModelRoute, AccountRecord, Lease, Headroom);
-pub(super) enum Helper {
+enum Helper {
     Subscription(Box<Seat>),
     Local(opencode::LocalModel),
+}
+
+// Dispatch consumes the pair. Callers cannot substitute the full input
+// after a smaller excerpt was the only one that fit the reservation.
+pub(super) struct Selection<'i> {
+    helper: Helper,
+    input: &'i Input<'i>,
 }
 
 pub(super) struct Receipt {
@@ -30,18 +36,24 @@ impl Job<'_> {
     }
 
     // spec[impl helper.vendor-setting] spec[impl helper.no-step-up]
-    pub(super) async fn choose(
+    pub(super) async fn choose<'i>(
         &self,
         session: SessionId,
-        input: &Input<'_>,
-    ) -> Result<Helper, &'static str> {
+        input: &'i Input<'i>,
+        abbreviated: Option<&'i Input<'i>>,
+    ) -> Result<Selection<'i>, &'static str> {
         let choice = match &self.authority {
             Authority::Automatic(a) => Some(&a.job.policy.choice),
             Authority::Manual(_) => None,
         };
         let mut blocked =
             match qualified(self.state, self.db, &self.grant, session.clone(), choice).await {
-                Ok(seat) => return Ok(Helper::Subscription(Box::new(seat))),
+                Ok(seat) => {
+                    return Ok(Selection {
+                        helper: Helper::Subscription(Box::new(seat)),
+                        input,
+                    });
+                }
                 Err(reason) => reason,
             };
         for &destination in self.fallbacks() {
@@ -53,10 +65,11 @@ impl Job<'_> {
             }
             let family = match destination {
                 Fallback::Opencode => {
-                    if let Some(model) = opencode::probe().await
-                        && model.accepts(input)
-                    {
-                        return Ok(Helper::Local(model));
+                    if let Some(model) = opencode::probe(input).await {
+                        return Ok(Selection {
+                            helper: Helper::Local(model),
+                            input,
+                        });
                     }
                     continue;
                 }
@@ -83,11 +96,15 @@ impl Job<'_> {
                 }
                 Err(_) => continue,
             };
-            if estimate(&self.path, &seat.0, input)
-                .await
-                .is_some_and(|n| n <= self.grant.max_microfuel)
-            {
-                return Ok(Helper::Subscription(Box::new(seat)));
+            let quoted = affordable(input, abbreviated, self.grant.max_microfuel, |part| {
+                estimate(&self.path, &seat.0, part)
+            })
+            .await;
+            if let Some(input) = quoted {
+                return Ok(Selection {
+                    helper: Helper::Subscription(Box::new(seat)),
+                    input,
+                });
             }
             let _ = self.state.release_lease(seat.2.token).await;
             blocked = "budget";
@@ -97,12 +114,12 @@ impl Job<'_> {
 
     pub(super) async fn dispatch(
         &self,
-        helper: Helper,
+        selected: Selection<'_>,
         record: &DigestSource,
         lineage: (u64, u64),
         preview: (&str, &str),
-        input: &Input<'_>,
     ) -> Result<Receipt, &'static str> {
+        let Selection { helper, input } = selected;
         let (generation, prev) = lineage;
         let verified = self.verify_context(record, generation, prev).await;
         let reads = self.state.chapter_reads();
@@ -216,6 +233,24 @@ fn estimated_usage(input: &Input<'_>) -> Option<Usage> {
         cache_creation_input_tokens: 0,
         cache_creation: None,
     })
+}
+
+// Missing pricing never qualifies. Only an actual above-limit quote can
+// trigger a second, local price lookup. Neither lookup sends any text.
+async fn affordable<'i, F: std::future::Future<Output = Option<u64>>>(
+    input: &'i Input<'i>,
+    abbreviated: Option<&'i Input<'i>>,
+    cap: u64,
+    mut quote: impl FnMut(&'i Input<'i>) -> F,
+) -> Option<&'i Input<'i>> {
+    let full = quote(input).await?;
+    if full <= cap {
+        return (full > 0).then_some(input);
+    }
+    let smaller = abbreviated?;
+    (1..=cap)
+        .contains(&quote(smaller).await?)
+        .then_some(smaller)
 }
 
 async fn estimate(path: &Path, route: &ModelRoute, input: &Input<'_>) -> Option<u64> {
@@ -466,6 +501,7 @@ pub(super) async fn confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vapor_proto::{BasisPoints, QuotaGroup, QuotaWindow, UsageSnapshot};
 
     #[test]
     fn quota_or_unconfirmed_account_tiers_cannot_authorize_automatic_credits() {
@@ -485,7 +521,6 @@ mod tests {
             assert!(personal_agy_plan(Some(receipt)));
         }
     }
-    use vapor_proto::{BasisPoints, QuotaGroup, QuotaWindow, UsageSnapshot};
 
     // spec[verify helper.call-cap]
     #[test]
@@ -511,6 +546,102 @@ mod tests {
         );
         input.request = "";
         assert!(estimated_usage(&input).is_none());
+    }
+
+    // spec[verify helper.call-cap] spec[verify summary.media.context]
+    #[tokio::test]
+    async fn a_second_price_uses_the_bounded_excerpt_and_never_replaces_the_local_preview() {
+        let request = format!(
+            "Can you review {} and tell me what changed?",
+            "海".repeat(1800)
+        );
+        let response = format!("Updated {} and verified the build.", "🍃".repeat(3000));
+        let captions = (1..=32)
+            .map(|n| format!("[Attached image: S{n:02} {}]", "図".repeat(180)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (long_q, long_a) = model_text(&request, &response, &captions, 2_000_000);
+        let (short_q, short_a) = excerpt_text(&request, &response, &captions, SHORT_INPUT_BYTES);
+        let complete = Input {
+            turn: 7,
+            previous_chapter: "First topic",
+            current_chapter: "Second topic",
+            request: &long_q,
+            response: &long_a,
+        };
+        let small = Input {
+            request: &short_q,
+            response: &short_a,
+            ..complete
+        };
+        let mut quoted = Vec::new();
+        let selected = affordable(&complete, Some(&small), 2_000_000, |part| {
+            let usage = estimated_usage(part).unwrap();
+            quoted.push(usage.input_tokens);
+            // A deterministic estimate in microfuel. Only the short excerpt fits.
+            std::future::ready(Some(usage.input_tokens * 100 + usage.output_tokens * 500))
+        })
+        .await
+        .unwrap();
+        assert_eq!(quoted.len(), 2);
+        assert!(quoted[0] > quoted[1]);
+        assert!(std::ptr::eq(selected, &small));
+        assert_eq!(selected.turn, complete.turn);
+        assert_eq!(selected.previous_chapter, complete.previous_chapter);
+        assert_eq!(selected.current_chapter, complete.current_chapter);
+        assert!(selected.request.starts_with("Can you review "));
+        assert!(selected.request.ends_with("what changed?"));
+        assert!(selected.request.contains("[… middle omitted …]"));
+        assert!(selected.response.contains("[… middle omitted …]"));
+        assert!(selected.response.contains("verified the build."));
+        assert!(selected.response.len() + selected.request.len() <= SHORT_INPUT_BYTES);
+        for n in 1..=32 {
+            assert!(selected.response.contains(&format!("S{n:02}")));
+        }
+        let preview = local_preview("claude:sample", response.clone(), captions.clone());
+        assert!(preview.contains(&response) && preview.contains(&captions));
+    }
+
+    #[tokio::test]
+    async fn missing_cost_does_not_trigger_a_second_quote_and_both_sizes_obey_the_same_limit() {
+        let original = Input {
+            turn: 1,
+            previous_chapter: "",
+            current_chapter: "",
+            request: "Review the full change",
+            response: "Tested",
+        };
+        let compact = Input {
+            request: "Review",
+            ..original
+        };
+        for (first, second, expected) in [
+            (Some(2), None, Some(&original)),
+            (Some(3), Some(1), Some(&compact)),
+            (Some(3), Some(3), None),
+            (Some(3), None, None),
+            (Some(3), Some(0), None),
+            (None, Some(1), None),
+            (Some(0), Some(1), None),
+        ] {
+            let mut quotes = Vec::new();
+            let selected = affordable(&original, Some(&compact), 2, |part| {
+                quotes.push(part.request);
+                std::future::ready(if quotes.len() == 1 { first } else { second })
+            })
+            .await;
+            assert_eq!(selected.map(|p| p.request), expected.map(|p| p.request));
+            if first == Some(3) {
+                assert_eq!(quotes, [original.request, compact.request]);
+            } else {
+                assert_eq!(quotes, [original.request]);
+            }
+        }
+        assert!(
+            affordable(&original, None, 2, |_| std::future::ready(Some(3)))
+                .await
+                .is_none()
+        );
     }
 
     const NOW: u64 = 1_800_000_000;

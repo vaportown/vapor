@@ -172,8 +172,9 @@ vapor history auto-summaries on --source all --daily-fuel 20 --turn-fuel 2 \
 
 Remove names to allow fewer helpers. Keep the listed order. A backup requires all conversation sources and Sonnet at low effort. A pinned model stays on that model. If another device changed the settings, check status again before deciding whether to save. A different selection covers new conversations only.
 
-- Codex and Antigravity require a verified personal subscription and available quota. Vapor skips a Codex account that reports a pay-as-you-go balance. It disables extra credits for each Antigravity call and skips the helper if the CLI cannot confirm the personal plan. A quota bar alone is insufficient.
+- Codex and Antigravity require a verified personal subscription and available quota. Vapor skips Codex when the CLI reports a pay-as-you-go balance. It disables extra credits for each Antigravity call and skips the helper if the CLI cannot confirm the personal plan. A quota bar alone is insufficient.
 - Vapor checks a fuel estimate before sending and records measured use afterward. The estimate can be low. A turn above its reservation pauses automatic calls until midnight UTC.
+- If a Codex or Antigravity estimate exceeds the turn limit, Vapor can price a shorter excerpt locally before sending anything. It keeps both chapters and up to 2 KiB of the turn, preserving the start and end of long messages and marking gaps. Each attachment keeps a caption, shortened if needed. Your local preview stays intact. If the price is unknown or still too high, Vapor skips that helper.
 - `opencode` uses eligible small Ollama weights installed on this host through the same checks as OpenCode. It uses no agent tools, launches no OpenCode session and spends no OpenRouter credit. Verified local work costs zero fuel.
 - If a helper cannot start, Vapor can check the next approved one. Once a call might have been sent, it will not send that turn to another helper.
 

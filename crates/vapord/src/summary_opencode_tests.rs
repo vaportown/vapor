@@ -91,6 +91,11 @@ async fn only_the_checked_local_weights_receive_one_tool_free_request() {
             post({
                 let details = details.clone();
                 move |Json(body): Json<Value>| async move {
+                    if body == json!({"model":"zinc:roomy"}) {
+                        let mut roomy = show();
+                        roomy["model_info"]["llama.context_length"] = json!(65536);
+                        return Json(roomy);
+                    }
                     assert_eq!(body, json!({"model":"copper:small"}));
                     Json(details.lock().unwrap().clone())
                 }
@@ -114,15 +119,27 @@ async fn only_the_checked_local_weights_receive_one_tool_free_request() {
     // Dropping the fixture also drops the server. A failed client can
     // never leave the test waiting for another request.
     let exercise = async {
-        let model = available(port, None).await.unwrap();
         let original = input();
+        let prompt = digest::prompt(&original).unwrap();
+        let model = available(port, None, &prompt).await.unwrap();
         assert!(run_at(port, &model, 0, &original).await.is_err());
         let huge = "x".repeat(18000);
-        assert!(model.accepts(&original));
-        assert!(!model.accepts(&Input {
+        let long = Input {
             response: &huge,
             ..input()
-        }));
+        };
+        let long_prompt = digest::prompt(&long).unwrap();
+        let roomy =
+            json!({"name":"zinc:roomy","model":"zinc:roomy","size":2048,"digest":"c".repeat(64)});
+        *tags.lock().unwrap() = json!({"models":[roomy, weights()]});
+        let selected = available(port, None, &long_prompt).await.unwrap();
+        assert_eq!(selected.id, "zinc:roomy");
+        assert_eq!(available(port, None, &prompt).await.unwrap().id, model.id);
+        *tags.lock().unwrap() = json!({"models":[weights()]});
+        assert!(available(port, None, &long_prompt).await.is_none());
+        assert!(run_at(port, &selected, 1, &long).await.is_err());
+        assert!(model.context(&prompt).is_some());
+        assert!(model.context(&long_prompt).is_none());
         assert!(
             run_at(
                 port,
@@ -157,7 +174,7 @@ async fn only_the_checked_local_weights_receive_one_tool_free_request() {
         short["model_info"]["llama.context_length"] = json!(4096);
         for changed in [cloud, large, unknown, short] {
             *details.lock().unwrap() = changed;
-            assert!(available(port, None).await.is_none());
+            assert!(available(port, None, &prompt).await.is_none());
             assert!(run_at(port, &model, 1, &original).await.is_err());
         }
         assert!(calls.lock().unwrap().is_empty());

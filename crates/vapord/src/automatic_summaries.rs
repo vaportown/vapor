@@ -444,10 +444,7 @@ async fn settings(
         Ok(Ok(policy)) => (
             [(axum::http::header::CACHE_CONTROL, "no-store")],
             Json(Status {
-                subscription_estimates: policy
-                    .fallbacks
-                    .iter()
-                    .any(|f| matches!(f, Fallback::Codex | Fallback::Agy)),
+                subscription_estimates: policy.fallbacks.iter().any(Fallback::subscription),
                 policy,
                 supported_fallbacks: &Fallback::SUPPORTED,
             }),

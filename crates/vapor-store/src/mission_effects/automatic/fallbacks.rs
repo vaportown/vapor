@@ -19,6 +19,10 @@ pub enum Fallback {
 impl Fallback {
     pub const SUPPORTED: [Self; 3] = [Self::Codex, Self::Agy, Self::Opencode];
 
+    pub fn subscription(&self) -> bool {
+        matches!(self, Self::Codex | Self::Agy)
+    }
+
     pub fn valid(destinations: &[Self], source: &str, choice: &Choice) -> bool {
         destinations.is_empty()
             || (source == "all"

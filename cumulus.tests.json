@@ -1831,6 +1831,19 @@
       "after": "A turn can repeatedly exceed its reservation.",
       "expect": ["history.automatic"]
     },
+    "history.fallback-excerpt": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "If the price is unknown or still too high, Vapor skips that helper.",
+      "after": "Vapor sends every request even without a price.",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-quote": {
+      "path": "crates/vapord/src/summary_fallback.rs",
+      "before": ".contains(&quote(smaller).await?)",
+      "after": ".contains(&1)",
+      "expect": ["history.automatic"]
+    },
     "history.fallback-local": {
       "kind": "document",
       "path": "docs/prompt-history.md",

@@ -67,6 +67,8 @@ fn a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once() 
     let (a, r, payer) = fixture(dir.path());
     let calls = dir.path().join("dispatched");
     assert!(crate::digest::eligible(&a, &r, 2_000_000));
+    fs::write(dir.path().join("mode"), "empty-balance").unwrap();
+    assert!(crate::digest::eligible(&a, &r, 2_000_000));
     assert!(!calls.exists());
     let result = crate::digest::run_bound(&a, &r, 2_000_000, &payer, &INPUT).unwrap();
     assert!(result.digest.is_some());
@@ -113,6 +115,7 @@ fn a_changed_profile_identity_or_missing_protection_never_receives_a_prompt() {
         "signed-out",
         "exhausted",
         "credits",
+        "credits-late",
         "redirect",
         "incomplete",
         "swapped",

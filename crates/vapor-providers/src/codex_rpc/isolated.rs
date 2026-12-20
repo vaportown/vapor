@@ -151,7 +151,8 @@ impl AppServerClient {
             }
             match msg["method"].as_str() {
                 Some("remoteControl/status/changed") if msg["params"]["status"] == "disabled" => {}
-                Some("account/rateLimits/updated") if msg["params"]["rateLimits"].is_object() => {}
+                // A quota change while checking the login invalidates the
+                // snapshot. Never send text on stale credit or plan evidence.
                 _ => return Err(INVALID.into()),
             }
         }
@@ -183,7 +184,7 @@ fn subscription(r: &CodexRateLimitsReading) -> bool {
         && !r.rate_limit_reached
         && matches!(
             r.plan.as_deref(),
-            Some("plus" | "pro" | "prolite" | "promax" | "pro_lite" | "pro_plus")
+            Some("plus" | "pro" | "prolite" | "promax")
         )
         && r.usage.weekly.as_ref().is_some_and(|w| w.used.0 <= 9500)
         && r.usage.five_hour.as_ref().is_none_or(|w| w.used.0 <= 9000)

@@ -39,6 +39,7 @@ case "$mode" in
     wrong-model) model=gpt-6.1-astra ;;
     tools) send '{"id":71,"method":"item/tool/call","params":{}}' ;;
     managed) plan=enterprise ;;
+    empty-balance) plan=prolite ;;
     signed-out) kind=apiKey ;;
     exhausted) window='{"usedPercent":100,"windowDurationMins":10080,"resetsAt":@RESET@}' ;;
     incomplete) window='{"usedPercent":5}' ;;
@@ -51,9 +52,13 @@ identity='{"type":"'"$kind"'","accountId":"expected","planType":"'"$plan"'"}'
 send '{"id":4,"result":{"account":'"$identity"'}}'
 receive account/rateLimits/read
 credits='{"hasCredits":false,"unlimited":false,"balance":null}'
+if test "$mode" = empty-balance; then credits='{"hasCredits":false,"unlimited":false,"balance":"0.00"}'; fi
 if test "$mode" = credits; then credits='{"hasCredits":true,"unlimited":false,"balance":"1.25"}'; fi
 send '{"id":5,"result":{"rateLimits":{"allowed":true,"credits":'"$credits"',"primary":'"$window"',"secondary":null,"planType":"'"$plan"'"}}}'
 receive account/read
+if test "$mode" = credits-late; then
+    send '{"method":"account/rateLimits/updated","params":{"rateLimits":{"credits":{"hasCredits":true,"unlimited":false,"balance":"1.00"}}}}'
+fi
 if test "$mode" = swapped; then identity='{"type":"chatgpt","accountId":"other","planType":"pro"}'; fi
 send '{"id":6,"result":{"account":'"$identity"'}}'
 receive turn/start
