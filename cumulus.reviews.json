@@ -205,9 +205,9 @@
   },
   "health.recovery": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "Read all sixteen health.recovery passages and replayed the Antigravity, retry, handoff, unanswered panel and local comparison fixtures. On Ubuntu the two bounded transcript tails rejected all 84 equal-length rewrites on tmpfs and disk. The 44 provider checks, 21 focused Health and handoff checks, 203 terminal cases including opt-in tests, and the store comparison passed. The synthetic report kept one outcome per attempt, counted 27 reviews with 21 retries, reported 21 problems in 21 comparable attempts on the new build and 21 prior recoveries after retry with a 125 ms p95. Neither transcript text nor private logs enter the handoff. The original request window, retry and reporting rules still match the guide.",
-    "fingerprint": "67a53bd71162e7300e691f13c80f4864c442ca4e638cb4722d111f4ca0d3fbf9"
+    "date": "2026-12-20",
+    "evidence": "On 6debd826 with the Codex queue check, the workspace and PTY tests distinguished a cleared editor from confirmed work, held an unanswered panel, and accepted a matching late receipt. Local Health retained one outcome per retry and used matching attempts for build comparisons. A queued side message did not count as delivered.",
+    "fingerprint": "7ff81fce48fc46f6f0f51fcffaeb469b5b104a009fdbec2c30f59f8d0076030b"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -391,9 +391,9 @@
   },
   "mission.idle": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On 3866611b with the Codex screen changes, traced the two Mission idle thresholds in autopilot.rs. The clock tests covered checkpoint timing, work, waits, and approvals. The Antigravity to Codex Mission PTY kept questions and drafts open and exited on confirmation with an empty editor.",
-    "fingerprint": "a82999d9aeed60fb959fc3bfc11d21e931c6512aab3bc2a59e1dc34c9fdf212c"
+    "date": "2026-12-20",
+    "evidence": "On 6debd826 with the Codex inbox changes, the supplied-clock tests preserved the two-hour and checkpoint thresholds and deferred warnings during work, waits, and approvals. The Antigravity-to-Codex Mission PTY kept the question and draft open and exited from the empty editor after confirmation.",
+    "fingerprint": "838bea863eac4f7aae2437d3f59c262499b72b305c74a26883b65b6f42cb65c1"
   },
   "mission.keep": {
     "assessment": "supported",
@@ -613,9 +613,9 @@
   },
   "rotation.signals": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "On 93d1f4fe with the approval fix, 26 Antigravity PTY cases passed. Clock and date notices switched. A quote, log alone, open paste, and draft did not. Signed 0.7.67 missed an immediate Codex refusal after a shortcut. At 62 and 147 columns, the revised CLI delivered once to Claude in 24 cases and held all 52 controls, including overwritten drafts, changed commands, and unfinished redraws. A local check of each byte split on six screens matched all 2624 expected outcomes.",
-    "fingerprint": "229b11938048fc5bf84b7927113d93363228de926097ab710bb2d3628b91a986"
+    "date": "2026-12-20",
+    "evidence": "On 6debd826 with the Codex side-tab focus check, the provider, screen, and rotation PTY tests passed. An Antigravity quota screen triggered the handoff. A quoted refusal, a log entry alone, a draft, and an open paste kept the original client. A focused Codex side tab could acknowledge a question without admitting keyboard input.",
+    "fingerprint": "7064630784a55976b48a55a7c8ac7a8f41ed05dca92b778bc8ed33c2cc5cde71"
   },
   "routing.threshold": {
     "assessment": "supported",

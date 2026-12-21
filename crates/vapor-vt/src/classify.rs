@@ -404,6 +404,15 @@ fn prompt_echo_inner(
             (composer.input, composer.width, &['>'])
         }
     };
+    prompt_rows(rows, marks, prompt, width.min(screen.cols()))
+}
+
+fn prompt_rows(
+    rows: &[String],
+    marks: &[char],
+    prompt: &str,
+    width: usize,
+) -> Option<PromptProgress> {
     let (line, rest) = rows.split_first()?;
     let first = line.trim_start().strip_prefix(marks)?;
     let mut remaining = prompt;
@@ -438,8 +447,23 @@ fn prompt_echo_inner(
         .sum();
     Some(PromptProgress {
         visible,
-        echo: (visible >= 24 && used >= width.min(screen.cols())).then_some(PromptEcho::AtEdge),
+        echo: (visible >= 24 && used >= width).then_some(PromptEcho::AtEdge),
     })
+}
+
+/// After Enter, Codex can focus a side tab instead of returning to the main
+/// editor. Only the full question in that tab can acknowledge this submission.
+/// This observation never admits input into the side tab.
+// spec[impl session.commands.durable+2]
+#[must_use]
+pub fn codex_btw_received(screen: &VtScreen, prompt: &str) -> bool {
+    let Some(question) = prompt.strip_prefix("/btw ") else {
+        return false;
+    };
+    settled(screen)
+        && codex_screen::side_question(screen.visible_lines())
+            .and_then(|rows| prompt_rows(&rows, &['›', '»'], question, screen.cols()))
+            .is_some_and(|p| p.echo == Some(PromptEcho::Complete))
 }
 
 /// Whether `screen` shows rows its client finished drawing for the current width. Inside a

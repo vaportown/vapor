@@ -293,11 +293,20 @@ fn shortcut_footer(text: &str, after_model: bool) -> bool {
         })
 }
 
+/// With text in the editor, Codex replaces the shortcuts with the queue
+/// hint or leaves only the persistent clock. A clock needs a model row
+/// above it so a line of draft text cannot pass for the badge.
+// spec[impl session.commands.durable+2]
+fn draft_footer(text: &str, after_model: bool) -> bool {
+    eq_norm_words(text, "tab to queue message")
+        || (after_model && text.strip_prefix("∞ ").is_some_and(persistent_badge))
+}
+
 /// A row the client draws under its editor that takes no answer.
 fn status_footer(text: &str, after_model: bool) -> bool {
     model_footer(text)
         || warning_footer(text)
-        || eq_norm_words(text, "tab to queue message")
+        || draft_footer(text, after_model)
         || shortcut_footer(text, after_model)
         || text.split_once('%').is_some_and(|(percent, suffix)| {
             !percent.is_empty()
@@ -319,7 +328,7 @@ fn wrapped_model_footer(below: &[String], index: usize, model_at: Option<usize>)
     if (!ruled && !is_blank(&below[model - 1]))
         || next.is_some_and(|line| {
             let row = strip_box_frame(line);
-            !shortcut_footer(row, false) && !warning_footer(row)
+            !shortcut_footer(row, false) && !warning_footer(row) && !draft_footer(row, true)
         })
     {
         return false;
@@ -517,6 +526,7 @@ fn empty_working_pane(lines: &[String]) -> bool {
     editor(lines).is_some_and(|editor| {
         editor.empty
             && working_above(lines, editor.row)
+            && !queued_btw_above(lines, editor.row)
             && !dialog_above(lines, editor.row)
             && !limit_notice_above(lines, editor.row)
     }) && folder_question(lines).is_none()
@@ -557,6 +567,8 @@ fn draft_for_enter_inner(
             return None;
         }
         (left, column)
+    } else if full_screen_side_tab(&lines) {
+        return None;
     } else {
         (lines, width)
     };
@@ -593,7 +605,7 @@ pub enum CodexEditor {
 #[must_use]
 pub fn codex_editor(lines: &[String]) -> Option<CodexEditor> {
     let input = editor(lines)?;
-    if split_side_panes(lines).is_some() || pane_has_dialog(lines) {
+    if full_screen_side_tab(lines) || split_side_panes(lines).is_some() || pane_has_dialog(lines) {
         return None;
     }
     Some(if !input.model_footer {
@@ -623,7 +635,7 @@ pub(crate) fn has_empty_working_composer(lines: &[String]) -> bool {
             && !pane_has_dialog(&right)
             && empty_working_pane(&left);
     }
-    empty_working_pane(lines)
+    empty_working_pane(lines) && !full_screen_side_tab(lines)
 }
 
 /// Codex can display Session ID alone or next to the model. Only read the
@@ -818,6 +830,26 @@ fn history_bottom(lines: &[String], editor: usize) -> Option<usize> {
         return Some(row);
     }
     None
+}
+
+/// Codex can queue Enter during startup. An empty composer beneath that
+/// queue cannot confirm the side question or accept another delivery.
+// spec[impl session.commands.durable+2]
+fn queued_btw_above(lines: &[String], editor: usize) -> bool {
+    let Some(end) = history_bottom(lines, editor) else {
+        return false;
+    };
+    if lines[end].trim() != "⇧← edit last queued message" {
+        return false;
+    }
+    let block = &lines[end.saturating_sub(ACTIVITY_REACH)..end];
+    let Some(header) = block.iter().rposition(|row| !row.starts_with(' ')) else {
+        return false;
+    };
+    block[header].trim_end() == "• Queued follow-up inputs"
+        && block[header + 1..]
+            .iter()
+            .any(|row| row.trim_start().starts_with("↳ /btw Vapor: "))
 }
 
 /// A collapsed question is a wait only when work has stopped. Require
@@ -1239,6 +1271,55 @@ fn split_at_divider(line: &str, col: usize) -> Option<(&str, &str)> {
     None
 }
 
+/// In a compact terminal the focused side tab replaces Main. Even a
+/// familiar model footer under its editor cannot grant keyboard focus.
+fn side_tab_title(row: &str) -> Option<&str> {
+    let (title, controls) = row.trim().rsplit_once('×')?;
+    (!title.is_empty() && !title.contains('│') && eq_norm_words(controls, "+ ›"))
+        .then_some(title.trim_end())
+}
+
+fn full_screen_side_tab(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .find(|row| !is_blank(row))
+        .is_some_and(|row| side_tab_title(row).is_some())
+}
+
+/// The first submitted message in a focused side tab. On a narrow screen
+/// this tab fills the terminal. In a split, both model rows can wrap while
+/// Main loses its placeholder, so use the tab bar to locate the right pane.
+// spec[impl session.commands.durable+2]
+pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
+    let top = lines.iter().position(|row| !is_blank(row))?;
+    let last = lines.iter().rposition(|row| !is_blank(row))?;
+    let (tab, split) = match lines[top].rsplit_once('│') {
+        Some((left, right)) => (right, Some(left.chars().count())),
+        None => (lines[top].as_str(), None),
+    };
+    if !side_tab_title(tab)?.starts_with("Vapor:") {
+        return None;
+    }
+    let side = &mut lines[top..=last];
+    if let Some(col) = split {
+        for row in side.iter_mut() {
+            *row = split_at_divider(row, col)?.1.to_owned();
+        }
+    }
+    let input = side.iter().rposition(|row| row.starts_with(PROMPTS))?;
+    if !eq_norm_words(
+        side[input].strip_prefix(PROMPTS)?,
+        "Ask a follow-up question",
+    ) || !side[input + 1..].iter().any(|row| model_footer(row.trim()))
+    {
+        return None;
+    }
+    let body = side.get(1..input)?;
+    let start = body.iter().position(|row| !is_blank(row))?;
+    let end = start + body[start..].iter().position(|row| is_blank(row))?;
+    Some(body[start..end].to_vec())
+}
+
 /// Projects Codex's side-by-side agent split (`⌃/ for side`) into its left (Main) and right
 /// (side thread) panes when a contiguous bottom-anchored `│` column divides at least the
 /// bottom viewport (`>= 4` rows ending at `last`), including under `--no-alt-screen` where
@@ -1341,7 +1422,10 @@ fn read_pane(lines: &[String]) -> Reading {
     if limit_notice_above(lines, editor.row) {
         return Reading::UsageLimit;
     }
-    if editor.model_footer && !dialog_above(lines, editor.row) {
+    if editor.model_footer
+        && !dialog_above(lines, editor.row)
+        && !queued_btw_above(lines, editor.row)
+    {
         Reading::Idle
     } else {
         Reading::Unknown
@@ -1390,7 +1474,10 @@ pub(crate) fn read(lines: &[String]) -> Reading {
             return Reading::Unknown;
         }
     }
-    read_pane(lines)
+    match read_pane(lines) {
+        Reading::Idle if full_screen_side_tab(lines) => Reading::Unknown,
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -2356,6 +2443,56 @@ mod tests {
     }
 
     #[test]
+    // spec[verify session.commands.durable+2]
+    fn working_codex_drops_shortcuts_while_echoing_a_side_question() {
+        use crate::{
+            PromptEcho, ProviderKind, VtScreen, has_empty_working_composer,
+            prompt_echo_while_working,
+        };
+
+        let prompt = "/btw Vapor: Which checks passed before the release?";
+        let rule = "─".repeat(65);
+        let model = "  GPT-6.3-Astra persistent · ~/work · Test inbox · Main";
+        let frame = |draft: &str, model: &str, hint: &str| {
+            let mut screen = VtScreen::new(24, 67, 0);
+            screen.feed(
+                format!(
+                    "• Working (12s • esc to interrupt)\r\n{rule}\r\n› {draft}\r\n{rule}\r\n{model}\r\n  {hint}"
+                )
+                .as_bytes(),
+            );
+            screen
+        };
+        let echo =
+            |screen: &VtScreen| prompt_echo_while_working(ProviderKind::Codex, screen, prompt);
+        let wrapped = format!("{model}\r\n  [default]");
+        for status in [model, &wrapped] {
+            let empty = frame(
+                "Ask Codex to do anything",
+                status,
+                "← for agents   ∞ Persistent (12s)",
+            );
+            assert!(has_empty_working_composer(ProviderKind::Codex, &empty));
+            for hint in [
+                "                            ∞ Persistent (13s)",
+                "tab to queue message",
+            ] {
+                let draft = frame(prompt, status, hint);
+                assert_eq!(echo(&draft), Some(PromptEcho::Complete), "{status} {hint}");
+                assert!(!has_empty_working_composer(ProviderKind::Codex, &draft));
+                assert_eq!(echo(&frame(&format!("{prompt} edit"), status, hint)), None);
+            }
+            for bad in [
+                "∞ Persistent (allow once)",
+                "∞ Persistent (13s) · enter to accept",
+                "tab to queue message or confirm",
+            ] {
+                assert_eq!(echo(&frame(prompt, status, bad)), None, "{bad}");
+            }
+        }
+    }
+
+    #[test]
     fn status_rows_are_the_clients_own() {
         for row in [
             "GPT-6.2-Astra high · ~/work",
@@ -2388,6 +2525,86 @@ mod tests {
                 format!("{l}{}│{r}", " ".repeat(pad)).trim_end().to_string()
             })
             .collect()
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn a_queued_btw_is_not_an_empty_composer_receipt() {
+        for activity in ["• Working (1s • esc to interrupt)", ""] {
+            let frame = format!(
+                "{activity}\n• Queued follow-up inputs\n  ↳ /btw Vapor: [from build] Status?\n    ⇧← edit last queued message\n\n\
+                 › Ask Codex to do anything\n\n  GPT-6.3-Astra persistent · ~/work\n  ← for agents · ? for shortcuts"
+            );
+            let free = |text: &str| {
+                has_empty_working_composer(&lines(text)) || read(&lines(text)) == Reading::Idle
+            };
+            assert!(!free(&frame));
+            assert!(free(&frame.replace("/btw Vapor: ", "")));
+        }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn a_full_screen_side_question_never_admits_the_next_message() {
+        for activity in ["• Working (1s • esc to interrupt)", "  Worked for 1s"] {
+            let frame = format!(
+                " Vapor: Status? ×          +  ›\n\n› Vapor: Status?\n\n{activity}\n\n\
+                 › Ask a follow-up question\n\n  GPT-6.3-Astra default · ~/work · Vapor: Status? · Agent\n  ← for agents · Side from main thread · ⌃/ to switch"
+            );
+            assert!(!has_empty_working_composer(&lines(&frame)));
+            assert_ne!(read(&lines(&frame)), Reading::Idle);
+            let draft = frame.replace("Ask a follow-up question", "/btw Vapor: Next?");
+            assert_eq!(draft_for_enter_while_working(lines(&draft), 91), None);
+        }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn codex_side_receipt_needs_the_submitted_question_on_the_focused_tab() {
+        let prompt = "/btw Vapor: [from build] How did the checks go?";
+        let tab = [
+            " Vapor: [f… ×                      +  ›",
+            "",
+            "› Vapor: [from build] How did the",
+            "  checks go?",
+            "",
+            "• Working (1s • esc to interrupt)",
+            "",
+            "› Ask a follow-up question",
+            "",
+            "  GPT-6.3-Astra default · ~/work ·",
+            "  Vapor: [from build] How… · Agent",
+            "  ← for agents · ? for shortcuts",
+        ];
+        let received = |frame: &str| {
+            let mut screen = crate::VtScreen::new(16, 120, 0);
+            screen.feed(frame.as_bytes());
+            crate::classify::codex_btw_received(&screen, prompt)
+        };
+        let main = [
+            "• Working (18s)",
+            "",
+            "›",
+            "",
+            "  GPT-6.3-Astra persistent · ~/work",
+        ];
+        for frame in [
+            tab.join("\r\n"),
+            join_side_by_side(&main, &tab, 79).join("\r\n"),
+        ] {
+            assert!(received(&frame), "{frame}");
+            for changed in [
+                frame.replace("checks go?", "tests go?"),
+                frame.replace("checks go?", "checks"),
+                frame.replace("checks go?", "checks go? edit"),
+                frame.replace("Ask a follow-up question", "my edit"),
+                frame.replace("×", "x"),
+                frame.replace("› Vapor:", "› /btw Vapor:"),
+                format!("{frame}\x1b[?2026h"),
+            ] {
+                assert!(!received(&changed), "{changed}");
+            }
+        }
     }
 
     #[test]
