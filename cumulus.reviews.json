@@ -487,9 +487,9 @@
   },
   "opencode.supervised": {
     "assessment": "supported",
-    "date": "2026-12-20",
-    "evidence": "I reproduced both interrupted launch directories on signed Linux arm64 0.7.82 in an isolated guest. A substitute terminal exercised both model sources, the original project script with Unicode names, replacement folders, a changed link, a busy OpenRouter request and a stale project. The old path failed the lifetime test. The 61aa350d patch passed all eight setup tests, including cleanup on a confirmed or unknown handoff and on SIGTERM with the original signal exit. The unrelated folder remained intact. Pinned OpenCode 2.6.4 passed the loopback exercises at 60 and 120 columns. All three supervised Auto routes, four synthetic receipts, the allowance stop, cancellation, draft recovery, local tool review and pins passed. Both four-call protocol exercises verified the model, blocked tools and handled late receipts. No real sign-in, desktop or payment was used.",
-    "fingerprint": "c6b7a759c19da75aa04baba1a5c07eb6f47d7ace164b3673311fdd8a280c6ba5"
+    "date": "2026-12-21",
+    "evidence": "Traced the terminal choices and the project check in opencode.rs and assist.rs. The new app request opens the same chooser, while plain setup still requests OpenRouter sign-in. A blank line cancels. A single Ollama model must pass local checks. Only a ready OpenRouter connection and an explicit Auto choice skip the second menu. Both paths keep folder and tool review before launch. The paid path keeps the balance and reservation checks. Verified the menu at 60 and 120 columns against eight checkpoints. A stand-in drove ten terminal cases and caught five changes including a paid default and a saved allowance after cancellation.",
+    "fingerprint": "c6fad7c36a586a778eed896dadf9c926a8d9398c1fd76ae525d9ebfcbfc8c69b"
   },
   "panel.tabs": {
     "assessment": "supported",

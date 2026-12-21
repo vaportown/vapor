@@ -163,18 +163,21 @@ def replay(vapor, opencode, home, unit):
     require(b"setup auto --min-terminal-score <percent>" in help_text
             and b"OpenRouter bills per request" in help_text
             and b"outside the subscription pool" in help_text, "Missing launch or billing guidance")
+    def app_flags(page):
+        return ("setup", "--json") if page == "choose" else ("setup", page, "--json")
+
     def app_handoff(page, status, project=None):
-        result = check("setup", page, "--json", project=project)
-        source = {"local": "ollama", "auto": "openrouter"}[page]
+        result = check(*app_flags(page), project=project)
+        source = {"choose": "choose", "local": "ollama", "auto": "openrouter"}[page]
         line = json.dumps(dict(version=1, source=source, status=status), separators=(",", ":"))
         require(result.stdout == (line + "\n").encode() and not result.stderr,
                 f"Unexpected {page} terminal receipt")
 
     # The alternate home blocks desktop access. No successful process exit
     # can stand in for a script acknowledging the requested project.
-    for page in ("local", "auto"):
-        flags = ("setup", page, "--json")
-        require(any(line.strip().startswith(f"setup {page} --json ".encode())
+    for page in ("choose", "local", "auto"):
+        flags = app_flags(page)
+        require(any(line.strip().startswith((" ".join(flags) + " ").encode())
                     for line in help_text.splitlines()), "Missing app handoff in help")
         app_handoff(page, "blocked")
         rejected = agent(*flags, status=1)
@@ -184,7 +187,7 @@ def replay(vapor, opencode, home, unit):
                               cwd=home, timeout=90, stdin=subprocess.DEVNULL, capture_output=True)
         require(tool.returncode == 1 and b"no Vapor session access" in tool.stderr and not tool.stdout,
                 "An OpenCode tool could request an app receipt")
-    for args in ((), ("credits",), ("login",), ("auto", "--min-terminal-score", "57"),
+    for args in (("choose",), ("--json",), ("credits",), ("login",), ("auto", "--min-terminal-score", "57"),
                  ("local", "--model", "example/model"), ("auto", "--json"), ("--auto",)):
         require(not check("setup", *args, "--json", status=2).stdout, "Ambiguous terminal request")
     benchmarks = json.loads(agent("benchmarks", "--json").stdout)
@@ -225,7 +228,9 @@ def replay(vapor, opencode, home, unit):
         require(tool.returncode == 1 and b"no Vapor session access" in tool.stderr and not tool.stdout,
                 "An OpenCode tool could read the account catalog")
     require(not path.parent.exists(), "Listing models created a profile")
-    play([(b"choose a source", b"\r"), (b"weekly usd", b"q\r")])
+    play([(b"choose a source", b"\r")], restore=True)
+    for choice in (b"o\r", b"m\r"):
+        play([(b"choose a source", choice), (b"weekly usd", b"q\r")])
     require(not path.exists(), "Cancelling first setup wrote an allowance")
     agent("install")
     state = json.loads(agent("status", "--json").stdout)
@@ -283,6 +288,7 @@ def replay(vapor, opencode, home, unit):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         app_handoff("auto", "busy")
         app_handoff("local", "blocked")
+        app_handoff("choose", "blocked")
         # Use the paid lock to distinguish a valid folder expectation from
         # one that must stop before probing the paid profile or the desktop.
         stat = os.stat(home)
@@ -293,6 +299,7 @@ def replay(vapor, opencode, home, unit):
                       f"{device}:{stat.st_ino + 1}", f"{device + 1}:{stat.st_ino}", os.fsdecode(b"\xff")):
             app_handoff("auto", "blocked", wrong)
             app_handoff("local", "blocked", wrong)
+            app_handoff("choose", "blocked", wrong)
         require(b"in progress" in check("setup", "auto", project="invalid").stdout,
                 "A local app precondition changed the plain setup command")
         busy = agent("status").stdout
@@ -309,6 +316,7 @@ def replay(vapor, opencode, home, unit):
                 "Missing review flag")
         app_handoff("auto", "review_required")
         app_handoff("local", "blocked")
+        app_handoff("choose", "blocked")
         guidance = agent("status").stdout
         both_sources(guidance)
         require(b"vapor opencode resolve" in guidance and b"private" not in guidance
@@ -330,6 +338,7 @@ def replay(vapor, opencode, home, unit):
     path.write_bytes(b"{")
     app_handoff("auto", "blocked")
     app_handoff("local", "blocked")
+    app_handoff("choose", "blocked")
     require(b"unreadable" in agent("setup", status=1).stderr,
             "Setup ignored a damaged OpenRouter ledger")
     require(b"vapor opencode --local" in agent("setup", "local", status=1).stderr
@@ -352,7 +361,7 @@ def replay(vapor, opencode, home, unit):
         for keys in (b"q\r", b"\x1b[A", b"\x1b[200~7\r", (0.015, b"\r", b"\n7\r"),
                      (0.045, b"\x1b", b"[200~", b"\r7\r\nq", b"\r\x1b[201~")):
             play([(b"choose a source", keys)], width=width, restore=True)
-        play([(b"choose a source", b"\r"), (b"weekly usd", (0.015, b"5\r", b"\nq\r"))],
+        play([(b"choose a source", b"o\r"), (b"weekly usd", (0.015, b"5\r", b"\nq\r"))],
              width=width, restore=True)
     if unit:
         for width in (60, 120):
@@ -383,11 +392,13 @@ def replay(vapor, opencode, home, unit):
                 (b"start in this folder", b"\r"),
                 (b"at least 57%", b""), (b"all tasks", b""),
                 (b"59.7%", b""), (b"start in this folder", b"\r"),
-                (b"private checkout", b"\r"),
-                # An unchanged balance offers a refresh. Enter cannot start
-                # another checkout, even after refreshing at zero.
-                (b"refresh balance", b"\r"), (b"refresh balance", b"c\r"),
-                (b"balance \xc2\xb7 $9.00", b""), (b"match the model", b"\r"),
+                # Auto skips the paid menu only for a ready account. A blank
+                # answer starts neither a session nor a checkout.
+                (b"auto shortcut \xc2\xb7 ready", b""), (b"start in this folder", b"\r"),
+                (b"auto shortcut \xc2\xb7 empty", b""), (b"private checkout", b"\r"),
+                (b"private checkout", b"c\r"),
+                (b"refresh balance", b"u\r"), (b"refresh balance", b"c\r"),
+                (b"balance \xc2\xb7 $9.00", b""), (b"match the model", b"a\r"),
                 (b"kimi k3.1 pro", b""), (b"light", b""), (b"deepseek v4.1 flash 1214", b""),
                 (b"mistral 5 flash", b""), (b"charges can exceed", b""),
                 (b"providers can also bill", b""), (b"folder", b""),
@@ -442,7 +453,9 @@ def replay(vapor, opencode, home, unit):
                 local.alternative = None
                 path.write_bytes(snapshot)
             for width in (60, 120):
-                play([(b"choose a source", b"l\r"), (b"number or filter", b"1\r"),
+                play([(b"choose a source", b"l\r"), (b"ollama \xc2\xb7 fixture/one", b""),
+                      (b"start in this folder", b"\r")], width=width)
+                play([(b"choose a source", b"l\r"), (b"ollama \xc2\xb7 fixture/one", b""),
                       (b"start in this folder", b"y\r"), (b"ollama", b"show folder"),
                       (b"folder", b"\r"), (b"pwd", None)], width=width)
             require(local.models == ["fixture/one", "fixture/one"], "Local model did not stay pinned")
@@ -491,7 +504,7 @@ def local_picker(play, local):
     local.alternative = "withdrawn"
     local.paths.clear()
     play([first, (b"no longer available", b""), (retry, b"y\r"),
-          (b"of 1", b""), first, (b"start in this folder", b"n\r")], "--local")
+          (b"ollama \xc2\xb7 fixture/one", b""), (b"start in this folder", b"n\r")], "--local")
     require(local.paths == lookup * 2, "Picker reused a stale model list")
     local.alternative = "malformed"
     local.paths.clear()
@@ -504,22 +517,23 @@ def cancel_setup(unit, env, home, width):
     command = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
                "command::opencode::broker::tests::standalone_workspace"]
     steps = [(b"o opencode", b"\x1b"), (b"new prompt", b"ndraft-fixture"),
-             (b"draft-fixture", b"\x1b"), (b"open draft", b"2")]
+             (b"draft-fixture", b"\x1b"), (b"open draft", b"2"),
+             (b"o opencode", b"o"), (b"choose a source", b"\r")]
     for key in (b"q\r", b"\x1b", b"\x04", b"\x03"):
         steps.extend([(b"o opencode", b"o"), (b"choose a source", key),
-                      (b"o opencode", b"o"), (b"choose a source", b"\r"),
+                      (b"o opencode", b"o"), (b"choose a source", b"o\r"),
                       (b"weekly usd", key), (b"o opencode", b"o"),
-                      (b"choose a source", b"\r"), (b"weekly usd", b"7\r"),
+                      (b"choose a source", b"o\r"), (b"weekly usd", b"7\r"),
                       (b"in your browser?", key)])
     for keys in (b"\x1b[A", b"\x03\r\n", b"5\r\nq\r", b"\x1b[200~8\r",
                  (0.015, b"\r", b"\n7\r"), (0.015, b"5\r", b"\nq\r"),
                  (0.045, b"\x1b", b"[200~", b"\r7\r\nq", b"\r\x1b[201~")):
         steps.extend([(b"o opencode", b"o"), (b"choose a source", keys),
-                      (b"o opencode", b"o"), (b"choose a source", b"\r"),
+                      (b"o opencode", b"o"), (b"choose a source", b"o\r"),
                       (b"weekly usd", keys)])
     # Pasting a single-line amount fills the field for review. Only a
     # separate Enter can submit it. Backspace and cancel without saving.
-    steps.extend([(b"o opencode", b"o"), (b"choose a source", b"\r"),
+    steps.extend([(b"o opencode", b"o"), (b"choose a source", b"o\r"),
                   (b"weekly usd", b"\x1b[200~7.12\x1b[201~"),
                   (b"7.12", b"\x7f\x03")])
     steps.extend([(b"o opencode", b"n"), (b"draft-fixture", None)])
@@ -532,11 +546,13 @@ def workspace(unit, env, home, width):
     interact(command, env, home, width, [
         (b"o opencode", b"o"), (b"cancel to keep your draft", b""),
         (b"you review tool requests", b""),
-        (b"paid per request", b""), (b"local models on this computer", b""),
-        (b"choose a source", b"q\r"),
+        (b"l  ollama", b""), (b"local models on this computer", b""),
+        (b"o  openrouter auto", b""), (b"paid per request", b""),
+        (b"m  openrouter models, usage and credits", b""),
+        (b"choose a source", b""), (b"enter cancels", b"q\r"),
         (b"o opencode", b"\x1b"), (b"new prompt", b"ndraft-fixture"),
         (b"draft-fixture", b"\x1b"), (b"open draft", b"2"),
-        (b"o opencode", b"o"), (b"choose a source", b"\r"),
+        (b"o opencode", b"o"), (b"choose a source", b"o\r"),
         (b"vapor opencode resolve", b""), (b"return to vapor", b"\r"),
         (b"o opencode", b"o"), (b"choose a source", b"l\r"),
         (b"number or filter", b"\x1b"),
