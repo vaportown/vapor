@@ -251,7 +251,7 @@ If `vapor claude` cannot reach `vapord`, it can rank eligible harnesses from `~/
 <!-- claim[opencode.supervised] -->
 On macOS or Linux, run `vapor opencode` in a separate terminal. For a local Ollama model, type `l` and press **Enter**. Press **Enter** on a blank line for paid OpenRouter requests. To cancel, type `q` and press **Enter**. OpenCode runs outside the subscription pool. You review tool requests in OpenCode.
 
-[Choose a model and manage spending](docs/opencode.md) · [Compare with standalone OpenCode](https://vapor.town/docs/opencode-and-oh-my-opencode-setup-with-vapor)
+[Choose a model and manage spending](docs/opencode.md) · [Automatic summaries](docs/opencode.md#automatic-summaries) · [Compare with standalone OpenCode](https://vapor.town/docs/opencode-and-oh-my-opencode-setup-with-vapor)
 
 ## Missions
 
