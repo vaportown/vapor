@@ -85,6 +85,8 @@ pub(super) async fn select(pin: Option<&str>) -> Result<Option<Device>, String> 
         let ids = models.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
         let id = if let Some(id) = pin {
             id
+        } else if let [id] = ids.as_slice() {
+            id
         } else {
             eprintln!("Ollama · installed on this computer");
             let Some(id) = choose(&ids, model_query)? else {

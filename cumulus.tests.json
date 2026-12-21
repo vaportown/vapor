@@ -22,6 +22,20 @@
       "after": "`requested` means a session started and the person approved charges.",
       "expect": ["opencode.supervised"]
     },
+    "opencode.guide-source-choice": {
+      "kind": "document",
+      "path": "docs/opencode.md",
+      "before": "When you see **Enter cancels**, a blank answer cancels the choice.",
+      "after": "When you see **Enter cancels**, a blank answer selects paid Auto.",
+      "expect": ["opencode.supervised"]
+    },
+    "opencode.guide-app-chooser": {
+      "kind": "document",
+      "path": "docs/opencode.md",
+      "before": "This opens the source chooser without checking the OpenRouter profile.",
+      "after": "This checks the OpenRouter profile and starts a paid session.",
+      "expect": ["opencode.supervised"]
+    },
     "opencode.guide-pins": {
       "kind": "document",
       "path": "docs/opencode.md",

@@ -25,6 +25,7 @@ use vapor_os::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::command) enum Page {
+    Choose,
     Connect,
     Login,
     Auto,
@@ -34,15 +35,16 @@ pub(in crate::command) enum Page {
 }
 
 impl Page {
-    fn argument(self) -> Cow<'static, str> {
+    fn command(self) -> Cow<'static, str> {
         let arg = match self {
-            Self::Connect | Self::Login => "login",
-            Self::Auto => "--auto",
+            Self::Choose => "opencode",
+            Self::Connect | Self::Login => "opencode login",
+            Self::Auto => "opencode --auto",
             Self::BenchmarkedAuto(percent) => {
-                return format!("--min-terminal-score {percent}").into();
+                return format!("opencode --min-terminal-score {percent}").into();
             }
-            Self::Credits => "credits",
-            Self::Local => "--local",
+            Self::Credits => "opencode credits",
+            Self::Local => "opencode --local",
         };
         arg.into()
     }
@@ -51,6 +53,7 @@ impl Page {
     // No saved state can confirm which Ollama model the person will choose.
     fn next_step(self) -> &'static str {
         match self {
+            Self::Choose => "Choose Ollama or paid OpenRouter in that terminal.",
             Self::Local => "Choose an Ollama model and review the folder in that terminal.",
             Self::Connect | Self::Login => {
                 "Check vapor opencode status for a saved OpenRouter sign-in."
@@ -171,6 +174,7 @@ fn paid_gate() -> Result<Gate, String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(in crate::command) enum Source {
+    Choose,
     Ollama,
     OpenRouter,
 }
@@ -198,6 +202,7 @@ fn request(
     launch: impl FnOnce(Page) -> io::Result<Status>,
 ) -> Handoff {
     let status = match source {
+        Source::Choose => launch(Page::Choose).unwrap_or(Status::Blocked),
         Source::Ollama => launch(Page::Local).unwrap_or(Status::Blocked),
         Source::OpenRouter => match gate() {
             Ok(Gate::Ready { .. }) => launch(Page::Auto).unwrap_or(Status::Blocked),
@@ -249,7 +254,7 @@ pub(super) fn setup(page: Page) -> Result<i32, String> {
     if let Page::BenchmarkedAuto(percent) = page {
         AutoSelection::TerminalScore(percent).check()?;
     }
-    if page != Page::Local {
+    if !matches!(page, Page::Local | Page::Choose) {
         match paid_gate()? {
             Gate::Busy => {
                 println!("{BUSY} Check vapor opencode status.");
@@ -269,13 +274,13 @@ pub(super) fn setup(page: Page) -> Result<i32, String> {
     let result = project_id(Path::new(".")).and_then(|id| present(page, id));
     if !matches!(result, Ok(Status::Requested)) {
         return Err(format!(
-            "Could not confirm a separate terminal. Check for an open window. If needed, run vapor opencode {} in a personal terminal.",
-            page.argument()
+            "Could not confirm a separate terminal. Check for an open window. If needed, run vapor {} in a personal terminal.",
+            page.command()
         ));
     }
     println!(
-        "Requested a separate terminal for vapor opencode {}.\n{}",
-        page.argument(),
+        "Requested a separate terminal for vapor {}.\n{}",
+        page.command(),
         page.next_step()
     );
     Ok(0)
@@ -324,9 +329,9 @@ actual=$({stat})
 [ "$actual" = "{device}:{inode}" ]
 [ . -ef "$dir/project" ]
 /bin/mkdir "$dir/ready"
-exec "$client" opencode {}
+exec "$client" {}
 "#,
-        page.argument()
+        page.command()
     );
     fs::write(&path, script)?;
     fs::set_permissions(&path, private_file::directory_permissions()?)?;
@@ -437,6 +442,20 @@ mod tests {
 
     #[test]
     fn local_requests_skip_paid_state_and_report_only_the_terminal_handoff() {
+        for status in [Status::Requested, Status::Blocked, Status::Unconfirmed] {
+            let choice = request(
+                Source::Choose,
+                || panic!("choosing a source read the OpenRouter profile"),
+                |page| {
+                    assert_eq!(page, Page::Choose);
+                    Ok(status)
+                },
+            );
+            assert_eq!(
+                serde_json::to_value(choice).unwrap(),
+                serde_json::json!({"version": 1, "source": "choose", "status": status})
+            );
+        }
         let local = request(
             Source::Ollama,
             || panic!("queried an OpenRouter profile"),
@@ -520,6 +539,7 @@ mod tests {
     fn only_login_handoffs_refer_to_saved_setup() {
         assert!(Page::Local.next_step().contains("Ollama"));
         for page in [
+            Page::Choose,
             Page::Local,
             Page::Credits,
             Page::Auto,
@@ -590,7 +610,12 @@ mod tests {
         if !matches!(Platform::current(), Platform::MacOs | Platform::Linux) {
             return;
         }
-        for (page, link) in [(Page::Local, false), (Page::Auto, true)] {
+        for (page, link) in [
+            (Page::Local, false),
+            (Page::Auto, true),
+            (Page::Choose, true),
+            (Page::Choose, false),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let folder = root.path().join("chosen");
             fs::create_dir(&folder).unwrap();
@@ -619,18 +644,22 @@ mod tests {
             return;
         }
         let root = tempfile::tempdir().unwrap();
-        let project = root.path().join("repo $(printf other) ' & $HOME");
+        let project = root.path().join("予算 β $(printf other) ' & $HOME");
         fs::create_dir(&project).unwrap();
         let exe = root.path().join("client $(printf unexpected) '");
         fs::write(&exe, "#!/bin/sh\n[ -z \"$VAPOR_OPENCODE_PROJECT_ID\" ] || exit 17\npwd -P\nprintf '%s\\n' \"$@\"\n").unwrap();
         fs::set_permissions(&exe, private_file::directory_permissions().unwrap()).unwrap();
-        for (page, action) in [
-            (Page::Connect, "login"),
-            (Page::Login, "login"),
-            (Page::Auto, "--auto"),
-            (Page::BenchmarkedAuto(55), "--min-terminal-score\n55"),
-            (Page::Local, "--local"),
-            (Page::Credits, "credits"),
+        for (page, expected) in [
+            (Page::Choose, "opencode"),
+            (Page::Connect, "opencode\nlogin"),
+            (Page::Login, "opencode\nlogin"),
+            (Page::Auto, "opencode\n--auto"),
+            (
+                Page::BenchmarkedAuto(55),
+                "opencode\n--min-terminal-score\n55",
+            ),
+            (Page::Local, "opencode\n--local"),
+            (Page::Credits, "opencode\ncredits"),
         ] {
             let directory = tempfile::tempdir_in(root.path()).unwrap();
             let script = prepare(
@@ -660,7 +689,7 @@ mod tests {
             assert_eq!(
                 String::from_utf8(result.stdout).unwrap(),
                 format!(
-                    "{}\nopencode\n{action}\n",
+                    "{}\n{expected}\n",
                     project.canonicalize().unwrap().display()
                 )
             );

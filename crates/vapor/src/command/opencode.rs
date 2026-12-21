@@ -36,7 +36,7 @@ use vapor_providers::opencode::{
 use wallet::Wallet;
 
 pub(super) const CHILD: &str = "VAPOR_OPENCODE_CHILD";
-const USAGE: &str = "usage: vapor opencode [--auto | --choice <tier> | --min-terminal-score <percent> | --model <organization/model> | --local [model] | status [--json] | benchmarks [--json] | setup [login|auto|credits|local] | install | login | logout | models [--all] | usage | credits | budget <USD|off> | resolve]";
+const USAGE: &str = "usage: vapor opencode [--auto | --choice <tier> | --min-terminal-score <percent> | --model <organization/model> | --local [model] | status [--json] | benchmarks [--json] | setup [login|auto|credits|local|--json] | install | login | logout | models [--all] | usage | credits | budget <USD|off> | resolve]";
 const POLICY: &str = include_str!("opencode/policy.json");
 
 #[derive(Debug, PartialEq, Eq)]
@@ -137,6 +137,9 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
         [cmd, flag] if cmd == "models" && flag == "--all" => Action::Models { all: true },
         [flag, percent] if flag == "--min-terminal-score" => {
             Action::Auto(AutoSelection::TerminalScore(terminal_score(percent)?))
+        }
+        [cmd, flag] if cmd == "setup" && flag == "--json" => {
+            Action::Handoff(assist::Source::Choose)
         }
         [cmd, page, flag] if cmd == "setup" && flag == "--json" => {
             Action::Handoff(match page.as_str() {
@@ -490,79 +493,80 @@ async fn start_cloud(
     broker::start(profile, target).await.map(Some)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaidStart {
+    Auto,
+    Options,
+}
+
 async fn setup(root: &Path, account: &Account) -> Result<Option<Running>, String> {
     eprintln!(
-        "You review tool requests in OpenCode.\nNo subscription rotation or automatic follow-ups.\n  Enter  OpenRouter · paid per request\n  l      Ollama · local models on this computer\n  q      Cancel"
+        "You review tool requests in OpenCode.\nNo subscription rotation or automatic follow-ups.\n  l  Ollama · local models on this computer\n  o  OpenRouter Auto · paid per request\n  m  OpenRouter models, usage and credits\n  q  Cancel"
     );
-    loop {
-        let Some(reply) = ask("Choose a source")? else {
+    let start = loop {
+        let Some(reply) = ask("Choose a source · Enter cancels")? else {
             return Ok(None);
         };
         match reply.to_ascii_lowercase().as_str() {
-            "" | "o" => break,
             "l" => return start_local(root, None).await,
-            "q" => return Ok(None),
-            _ => eprintln!("Press Enter for OpenRouter, l for Ollama, or q to cancel."),
+            "o" => break PaidStart::Auto,
+            "m" => break PaidStart::Options,
+            "" | "q" => return Ok(None),
+            _ => eprintln!(
+                "Choose l for Ollama, o for paid Auto, m for OpenRouter options, or q to cancel."
+            ),
         }
-    }
+    };
     let Some(login) = account.login_or_connect().await? else {
         return Ok(None);
     };
-    connected(root, account, login, checkout::open).await
+    connected(root, account, login, start, checkout::open).await
 }
 
 async fn connected(
     root: &Path,
     account: &Account,
     login: secrets::openrouter::Login,
+    start: PaidStart,
     mut open: impl FnMut() -> Result<(), String>,
 ) -> Result<Option<Running>, String> {
     use account::Next;
     let mut next = account.status(&login).await?;
+    let auto = Selection::Auto(AutoSelection::Tier(ModelChoice::Auto));
+    // Only an explicit Auto choice on a ready connection goes straight
+    // to the model and folder review. Recovery never starts a session.
+    if start == PaidStart::Auto && next == Next::Auto {
+        return start_cloud(root, account, login, auto).await;
+    }
     let mut opened_checkout = false;
     loop {
-        let (primary, default) = match next {
-            // A payment may still be processing. Enter must not suggest
-            // buying more credits until the person has checked the balance.
+        let (primary, key) = match next {
+            // A payment may still be processing. Lead with a refresh.
             Next::Fund if opened_checkout => ("Refresh balance · check before paying again", "u"),
             Next::Fund => ("Add credits · private checkout", "c"),
             Next::Review => ("Review pending charges", "r"),
             Next::Refresh => ("Refresh usage · spending limit reached", "u"),
             Next::Auto => ("Auto · match the model to the work", "a"),
         };
-        eprintln!("\n  Enter  {primary}");
+        eprintln!("\n  {key}      {primary}");
         if next == Next::Review {
             eprintln!("  u      Refresh usage");
         } else {
             eprintln!("  m      Pin an Auto default\n  v      Compare benchmarks");
-            if default != "c" {
+            if key != "c" {
                 eprintln!("  c      Add credits");
             }
             eprintln!("  b      Set weekly allowance");
-            if default != "u" {
+            if key != "u" {
                 eprintln!("  u      Refresh usage");
             }
         }
         eprintln!("  q      Cancel");
-        let Some(reply) = ask("OpenRouter choice")? else {
+        let Some(reply) = ask("OpenRouter choice · Enter cancels")? else {
             return Ok(None);
         };
-        let key = reply.to_ascii_lowercase();
-        let action = if key.is_empty() {
-            default
-        } else {
-            key.as_str()
-        };
-        next = match action {
-            "a" if next == Next::Auto => {
-                return start_cloud(
-                    root,
-                    account,
-                    login,
-                    Selection::Auto(AutoSelection::Tier(ModelChoice::Auto)),
-                )
-                .await;
-            }
+        next = match reply.to_ascii_lowercase().as_str() {
+            "a" if next == Next::Auto => return start_cloud(root, account, login, auto).await,
             "v" if next != Next::Review => {
                 eprint!("{}", benchmark_view::text());
                 continue;
@@ -587,7 +591,7 @@ async fn connected(
                 account.status(&login).await?
             }
             "u" => account.status(&login).await?,
-            "q" => return Ok(None),
+            "" | "q" => return Ok(None),
             _ => {
                 eprintln!("Choose an action above.");
                 continue;
@@ -624,6 +628,7 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
         println!(
             "{USAGE}
 On macOS or Linux, run vapor opencode for guided setup.
+Choose l for local Ollama, o for paid Auto or m for OpenRouter options.
 OpenRouter bills per request.
 You review tools in OpenCode. These sessions run outside the subscription pool.
   status       Check installation and OpenRouter setup offline, with --json
@@ -631,6 +636,7 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
   setup        Install OpenCode and offer OpenRouter sign-in
   setup PAGE   Open login, auto, or credits for the person to review
   setup auto --min-terminal-score <percent>   Preview Auto with a minimum score
+  setup --json         Request the source chooser from a local app
   setup local --json   Request the Ollama terminal from a local app
   setup auto --json    Request the paid OpenRouter terminal from a local app
   benchmarks   Compare published scores, with --json for agents
@@ -768,6 +774,24 @@ async fn personal(action: Action) -> Result<Option<Running>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_app_chooser_cannot_supply_a_model_or_a_prompt() {
+        for (args, source) in [
+            (vec!["--json"], assist::Source::Choose),
+            (vec!["local", "--json"], assist::Source::Ollama),
+            (vec!["auto", "--json"], assist::Source::OpenRouter),
+        ] {
+            let mut argv = vec!["setup".to_string()];
+            argv.extend(args.into_iter().map(String::from));
+            assert_eq!(parse(argv.clone()).unwrap(), Action::Handoff(source));
+            for extra in ["--auto", "--model", "--json", "draft"] {
+                let mut more = argv.clone();
+                more.push(extra.into());
+                assert!(parse(more).is_err());
+            }
+        }
+    }
 
     #[test]
     fn arguments_reject_overrides_and_invalid_amounts() {

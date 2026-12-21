@@ -920,7 +920,24 @@ async fn standalone_openrouter() {
         .is_none()
     );
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
-    fixture.credits.store(1, Ordering::SeqCst);
+    for (credits, state) in [(10, "ready"), (1, "empty")] {
+        fixture.credits.store(credits, Ordering::SeqCst);
+        eprintln!("Auto shortcut · {state}");
+        assert!(
+            super::super::connected(
+                &root,
+                &account,
+                Login::new(ID, GRANT.as_bytes()).unwrap(),
+                super::super::PaidStart::Auto,
+                || panic!("a blank answer opened checkout"),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(wallet.read().unwrap(), original);
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    }
     let mut attempts = 0;
     let open = || {
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
@@ -933,7 +950,14 @@ async fn standalone_openrouter() {
         Ok(())
     };
     timeout(Duration::from_secs(120), async {
-        let running = super::super::connected(&root, &account, login, open).await?;
+        let running = super::super::connected(
+            &root,
+            &account,
+            login,
+            super::super::PaidStart::Options,
+            open,
+        )
+        .await?;
         super::super::finish(running).await
     })
     .await
