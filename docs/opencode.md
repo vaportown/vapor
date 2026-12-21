@@ -35,6 +35,11 @@ Check the folder, model choices, and tool permissions before confirming. Vapor 0
 <!-- claim[opencode.supervised] -->
 Ollama can load a model with less context than its weights support. Run `ollama ps` while the model is loaded and check **CONTEXT**. [Ollama’s OpenCode guide](https://docs.ollama.com/integrations/opencode) calls for at least 64K. Start a shorter conversation or [increase the context in Ollama](https://docs.ollama.com/context-length) if you have enough memory. Run `ollama ps` again to verify the new size.
 
+## Automatic summaries
+
+<!-- claim[history.automatic] -->
+Vapor excludes OpenCode sessions from automatic summaries, even with `--source all`. If you [allow `opencode` as a backup](prompt-history.md#decide-who-can-summarize-when-sonnet-is-busy), Vapor can send eligible Claude Code, Codex and Antigravity turns to a small Ollama model on this computer without starting OpenCode or spending OpenRouter credit.
+
 ## Have an agent prepare OpenCode
 
 <!-- claim[opencode.supervised] -->
