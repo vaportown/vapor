@@ -1,6 +1,20 @@
 {
   "version": 1,
   "cases": {
+    "opencode.guide-sources": {
+      "kind": "document",
+      "path": "docs/opencode.md",
+      "before": "Vapor excludes OpenCode sessions from automatic summaries, even with `--source all`.",
+      "after": "Vapor includes OpenCode sessions in automatic summaries with `--source all`.",
+      "expect": ["history.automatic"]
+    },
+    "opencode.guide-backup": {
+      "kind": "document",
+      "path": "docs/opencode.md",
+      "before": "without starting OpenCode or spending OpenRouter credit.",
+      "after": "by starting OpenCode and spending OpenRouter credit.",
+      "expect": ["history.automatic"]
+    },
     "opencode.guide-handoff": {
       "kind": "document",
       "path": "docs/opencode.md",
