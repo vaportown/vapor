@@ -1828,6 +1828,19 @@
       "after": "If neither fits, Vapor drops an earlier chapter.",
       "expect": ["history.automatic"]
     },
+    "history.fallback-local-withdrawal": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "Vapor checks your permission again after verifying the selected model.",
+      "after": "Vapor uses the earlier permission when the check finishes.",
+      "expect": ["history.automatic"]
+    },
+    "history.fallback-local-reservation": {
+      "path": "crates/vapord/src/summary_fallback.rs",
+      "before": "self.reserve_local(&name, lineage),",
+      "after": "async { Ok(Reserved::Granted) },",
+      "expect": ["history.automatic"]
+    },
     "history.fallback-local-selection": {
       "path": "crates/vapord/src/summary_fallback.rs",
       "before": "opencode::probe(input, abbreviated).await",
