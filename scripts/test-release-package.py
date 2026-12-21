@@ -22,9 +22,39 @@ PREFIX = f"vapor-{TAG}-{TARGET}"
 PAYLOAD = b"fixture helper"
 
 
+def named_step(name):
+    return WORKFLOW.split(f"      - name: {name}\n", 1)[1].split("\n      - name:", 1)[0]
+
+
 def command(name):
-    step = WORKFLOW.split(f"      - name: {name}\n", 1)[1].split("\n      - name:", 1)[0]
+    step = named_step(name)
     return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+
+def check_arm_candidate():
+    # A fork must not publish a candidate. Keep the existing verified
+    # package for one day without adding an artifact to release runs.
+    name = "Keep the Linux ARM64 pull request archive"
+    assert WORKFLOW.count(f"      - name: {name}\n") == 1
+    step = named_step(name)
+    assert WORKFLOW.index("Smoke-test the packaged native binaries") < WORKFLOW.index(name)
+    guard, = re.findall(r"^        if: (.+)$", step, re.M)
+    assert set(guard.split(" && ")) == {
+        "github.event_name == 'pull_request'",
+        "github.repository == 'vaportown/vapor'",
+        "github.event.pull_request.head.repo.full_name == github.repository",
+        "matrix.target == 'aarch64-unknown-linux-musl'",
+    }
+    assert re.search(r"^        uses: actions/upload-artifact@[0-9a-f]{40}\b", step, re.M)
+    assert dict(re.findall(r"^          ([a-z-]+): (.+)$", step, re.M)) == {
+        "name": "candidate-aarch64-unknown-linux-musl",
+        "path": "dist/vapor-${{ steps.tag.outputs.value }}-aarch64-unknown-linux-musl.tar.gz",
+        "if-no-files-found": "error",
+        "retention-days": "1",
+    }
+
+
+check_arm_candidate()
 
 
 def check_revision(root, env, receipt, event):
