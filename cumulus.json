@@ -1006,7 +1006,7 @@
         {"path": "crates/vapor/src/swap/delivery.rs", "line": "if let Some(mut check) = self.check.take() {"},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "tracker.observe_mission_idle(", "end": "if let Some(event) = tracker.poll("}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "let at_empty_prompt = view.at_empty_prompt", "end": ".send_turn(b\"\\x04\", &router, input_at_detection)"}},
-        {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "fn wrapped_model_footer(below: &[String], index: usize, model_at: Option<usize>) -> bool {", "end": "struct Editor {"}},
+        {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "fn wrapped_model_footer(", "end": "struct Editor {"}},
         {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "fn working_marker(line: &str) -> bool {", "end": ".is_some_and(|line| working_marker(line))"}}
       ],
       "targets": [],

@@ -1876,6 +1876,12 @@ impl Inbox {
         })
     }
 
+    pub(crate) fn next_is_btw(&self) -> bool {
+        self.waiting.front().is_some_and(|message| {
+            message.delivery_mode == vapor_proto::MessageDeliveryMode::BtwSideChat
+        })
+    }
+
     /// A focused side tab can acknowledge a submitted question without
     /// ever making its composer available for another message.
     // spec[impl session.commands.durable+2]

@@ -5702,8 +5702,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !at_work(view.classification)
                 && !tracker.is_working()
                 && typed_ago.is_none();
-            let inbox_no_dialogs_base = !awaiting_codex_launch
-                && !verifying_handoff
+            let inbox_no_dialogs_base = !verifying_handoff
                 && !router.has_draft()
                 && !answering
                 && view.inbox_open(&tracker, &approver)
@@ -5735,6 +5734,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.provider,
                     &active.account.id.0,
                 );
+                // Poll normally while Codex starts. Only a side question
+                // needs to wait for the first turn to leave the main queue.
+                if awaiting_codex_launch && inbox.next_is_btw() {
+                    inbox_seen.at_empty_prompt = false;
+                }
                 if inbox.confirming_reply() {
                     inbox_seen.at_empty_prompt &= active.output_current();
                 }

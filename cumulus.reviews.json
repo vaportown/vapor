@@ -205,9 +205,9 @@
   },
   "health.recovery": {
     "assessment": "supported",
-    "date": "2026-12-20",
-    "evidence": "On 6debd826 with the Codex queue check, the workspace and PTY tests distinguished a cleared editor from confirmed work, held an unanswered panel, and accepted a matching late receipt. Local Health retained one outcome per retry and used matching attempts for build comparisons. A queued side message did not count as delivered.",
-    "fingerprint": "7ff81fce48fc46f6f0f51fcffaeb469b5b104a009fdbec2c30f59f8d0076030b"
+    "date": "2026-12-21",
+    "evidence": "Reviewed the Codex screen reader at blob 931f267f. The late-receipt, review-retry, handoff, and Local Health tests separated a cleared editor from a confirmed turn and counted one result per retry. The queue fixtures for attributed and preformatted side questions refused a receipt. The side-tab tests required the complete submitted question.",
+    "fingerprint": "54465147112a7eae9768bd38d40823fca3ea48219faa047fa18eef5c313e9fb8"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -391,9 +391,9 @@
   },
   "mission.idle": {
     "assessment": "supported",
-    "date": "2026-12-20",
-    "evidence": "On 6debd826 with the Codex inbox changes, the supplied-clock tests preserved the two-hour and checkpoint thresholds and deferred warnings during work, waits, and approvals. The Antigravity-to-Codex Mission PTY kept the question and draft open and exited from the empty editor after confirmation.",
-    "fingerprint": "838bea863eac4f7aae2437d3f59c262499b72b305c74a26883b65b6f42cb65c1"
+    "date": "2026-12-21",
+    "evidence": "Verified the clock-driven two-hour and checkpoint thresholds, work and capacity waits, and precedence for approvals in the Mission tests. The Antigravity-to-Codex handoff preserved a question and a draft until the empty editor. With Codex screen blob 931f267f, the terminal tests required a known status hint and a word that crossed the measured width before accepting a title wrapped without Main.",
+    "fingerprint": "7dcb0bac57945da1b99c2eff0a9eb690a373b1b51f5ab70007da770a7434a5d9"
   },
   "mission.keep": {
     "assessment": "supported",

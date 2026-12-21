@@ -264,19 +264,22 @@ fn shortcut_footer(text: &str, after_model: bool) -> bool {
         if !warning_footer(&text[hints.len()..]) {
             return false;
         }
-        hints
+        hints.trim_end().strip_suffix('·').unwrap_or(hints)
     } else {
         text
+    };
+    let hints = if let Some((keys, badge)) = hints.split_once('∞') {
+        if !persistent_badge(badge) {
+            return false;
+        }
+        keys
+    } else {
+        hints
     };
     let mut clauses = crate::rows::hint_clauses(hints);
     let Some(first) = clauses.next() else {
         return false;
     };
-    if let Some((keys, badge)) = first.split_once('∞') {
-        return eq_norm_words(keys, "← for agents")
-            && persistent_badge(badge)
-            && clauses.next().is_none();
-    }
     if !eq_norm_words(first, "← for agents") && !eq_norm_words(first, "? for shortcuts") {
         return false;
     }
@@ -318,7 +321,12 @@ fn status_footer(text: &str, after_model: bool) -> bool {
 /// A title or directory can wrap below the model even without the shortcut
 /// row. An isolated badge or ellipsis needs the rule and shortcuts as well.
 // spec[impl session.rotation.at-limit]
-fn wrapped_model_footer(below: &[String], index: usize, model_at: Option<usize>) -> bool {
+fn wrapped_model_footer(
+    below: &[String],
+    index: usize,
+    model_at: Option<usize>,
+    columns: Option<usize>,
+) -> bool {
     let Some(model) = model_at else { return false };
     if model == 0 || index != model + 1 {
         return false;
@@ -358,7 +366,22 @@ fn wrapped_model_footer(below: &[String], index: usize, model_at: Option<usize>)
     if !path.starts_with(['~', '/']) {
         return false;
     }
-    if clauses.next().is_some() {
+    if let Some(start) = clauses.next() {
+        // In a single pane a session title can wrap without a Main badge.
+        // Require a known hint below it and an actual word break at the
+        // right margin. An extra row under a short model is not a title.
+        if let (Some(width), Some(keys), Some(word)) =
+            (columns, next, title.split_whitespace().next())
+            && (shortcut_footer(keys.trim(), false) || draft_footer(keys.trim(), true))
+            && clauses.next().is_none()
+            && start != "Main"
+            && !title.contains(is_hint_separator)
+        {
+            let used = crate::rows::text_width(below[model].trim_end());
+            if used <= width && used + 1 + crate::rows::text_width(word) > width.saturating_sub(1) {
+                return true;
+            }
+        }
         return title
             .strip_suffix(" · Main [default]")
             .or_else(|| title.strip_suffix(" · Main"))
@@ -416,6 +439,10 @@ pub fn codex_reply_ambiguous(text: &str) -> bool {
 /// further rows indented under it, then status rows and nothing else. A numbered or
 /// yes-or-no row under the mark is a menu's choice, and no editor.
 fn editor(lines: &[String]) -> Option<Editor> {
+    editor_at_width(lines, None)
+}
+
+fn editor_at_width(lines: &[String], columns: Option<usize>) -> Option<Editor> {
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     let row = (last.saturating_sub(EDITOR_REACH)..=last)
         .rev()
@@ -441,7 +468,14 @@ fn editor(lines: &[String]) -> Option<Editor> {
         {
             footer = true;
             model |= model_footer(text);
-        } else if model && wrapped_model_footer(below, i, model_at) {
+        } else if model
+            && wrapped_model_footer(
+                below,
+                i,
+                model_at,
+                columns.filter(|_| working_above(lines, row)),
+            )
+        {
             continue;
         } else if footer || !line.starts_with(INDENT) {
             // Text after the status rows, or at the margin: something else is drawn here.
@@ -510,20 +544,10 @@ fn shows_draft_pane(lines: &[String]) -> bool {
         })
 }
 
-/// The editor holds a draft while a turn may be in progress, with no dialog or limit notice open.
-fn shows_draft_pane_allowing_working(lines: &[String]) -> bool {
-    folder_question(lines).is_none()
-        && editor(lines).is_some_and(|editor| {
-            !editor.empty
-                && !dialog_above(lines, editor.row)
-                && !limit_notice_above(lines, editor.row)
-        })
-}
-
 /// The editor is empty while a turn is in progress, with no dialog or limit notice open.
 /// Checks `editor` and `working_above` first so idle frames short-circuit without allocating.
-fn empty_working_pane(lines: &[String]) -> bool {
-    editor(lines).is_some_and(|editor| {
+fn empty_working_pane(lines: &[String], columns: Option<usize>) -> bool {
+    editor_at_width(lines, columns).is_some_and(|editor| {
         editor.empty
             && working_above(lines, editor.row)
             && !queued_btw_above(lines, editor.row)
@@ -572,15 +596,16 @@ fn draft_for_enter_inner(
     } else {
         (lines, width)
     };
-    let draft_ok = if allow_working {
-        shows_draft_pane_allowing_working(&main)
-    } else {
-        shows_draft_pane(&main)
-    };
-    if !draft_ok || pane_has_dialog(&main) {
+    let input = editor_at_width(&main, allow_working.then_some(width))?;
+    if input.empty
+        || folder_question(&main).is_some()
+        || dialog_above(&main, input.row)
+        || (!allow_working && working_above(&main, input.row))
+        || (allow_working && limit_notice_above(&main, input.row))
+        || pane_has_dialog(&main)
+    {
         return None;
     }
-    let input = editor(&main)?;
     let body = main
         .into_iter()
         .take(input.last_draft + 1)
@@ -627,15 +652,15 @@ pub fn codex_editor(lines: &[String]) -> Option<CodexEditor> {
 }
 
 /// Whether Main's focused editor is empty while a turn is in progress and no dialog is open.
-pub(crate) fn has_empty_working_composer(lines: &[String]) -> bool {
-    if let Some((left, right, _)) = split_side_panes(lines) {
+pub(crate) fn has_empty_working_composer(lines: &[String], columns: Option<usize>) -> bool {
+    if let Some((left, right, width)) = split_side_panes(lines) {
         return main_holds_focus(&left, &right)
             && editor(&right).is_some_and(|editor| editor.empty)
             && !matches!(read_pane(&right), Reading::UsageLimit)
             && !pane_has_dialog(&right)
-            && empty_working_pane(&left);
+            && empty_working_pane(&left, Some(width));
     }
-    empty_working_pane(lines) && !full_screen_side_tab(lines)
+    empty_working_pane(lines, columns) && !full_screen_side_tab(lines)
 }
 
 /// Codex can display Session ID alone or next to the model. Only read the
@@ -670,7 +695,7 @@ pub fn codex_working_session(lines: &[String]) -> Option<&str> {
             is_blank(line) || shortcut_footer(line.trim(), false) || warning_footer(line.trim())
         })
         || split_side_panes(lines).is_some()
-        || !empty_working_pane(&lines[..=row])
+        || !empty_working_pane(&lines[..=row], None)
     {
         return None;
     }
@@ -842,14 +867,14 @@ fn queued_btw_above(lines: &[String], editor: usize) -> bool {
     if lines[end].trim() != "⇧← edit last queued message" {
         return false;
     }
-    let block = &lines[end.saturating_sub(ACTIVITY_REACH)..end];
+    let block = &lines[..end];
     let Some(header) = block.iter().rposition(|row| !row.starts_with(' ')) else {
         return false;
     };
     block[header].trim_end() == "• Queued follow-up inputs"
         && block[header + 1..]
             .iter()
-            .any(|row| row.trim_start().starts_with("↳ /btw Vapor: "))
+            .any(|row| row.trim_start().starts_with("↳ /btw "))
 }
 
 /// A collapsed question is a wait only when work has stopped. Require
@@ -1271,19 +1296,18 @@ fn split_at_divider(line: &str, col: usize) -> Option<(&str, &str)> {
     None
 }
 
-/// In a compact terminal the focused side tab replaces Main. Even a
-/// familiar model footer under its editor cannot grant keyboard focus.
-fn side_tab_title(row: &str) -> Option<&str> {
-    let (title, controls) = row.trim().rsplit_once('×')?;
-    (!title.is_empty() && !title.contains('│') && eq_norm_words(controls, "+ ›"))
-        .then_some(title.trim_end())
+/// Shell output can remain above the tab bar with --no-alt-screen.
+/// In a compact terminal the focused side tab replaces Main.
+fn side_tab_row(lines: &[String]) -> Option<usize> {
+    lines.iter().rposition(|row| {
+        row.trim()
+            .rsplit_once('×')
+            .is_some_and(|(title, controls)| !title.is_empty() && eq_norm_words(controls, "+ ›"))
+    })
 }
 
 fn full_screen_side_tab(lines: &[String]) -> bool {
-    lines
-        .iter()
-        .find(|row| !is_blank(row))
-        .is_some_and(|row| side_tab_title(row).is_some())
+    side_tab_row(lines).is_some()
 }
 
 /// The first submitted message in a focused side tab. On a narrow screen
@@ -1291,17 +1315,15 @@ fn full_screen_side_tab(lines: &[String]) -> bool {
 /// Main loses its placeholder, so use the tab bar to locate the right pane.
 // spec[impl session.commands.durable+2]
 pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
-    let top = lines.iter().position(|row| !is_blank(row))?;
+    let top = side_tab_row(&lines)?;
     let last = lines.iter().rposition(|row| !is_blank(row))?;
-    let (tab, split) = match lines[top].rsplit_once('│') {
-        Some((left, right)) => (right, Some(left.chars().count())),
-        None => (lines[top].as_str(), None),
-    };
-    if !side_tab_title(tab)?.starts_with("Vapor:") {
-        return None;
-    }
     let side = &mut lines[top..=last];
-    if let Some(col) = split {
+    // A question can contain │ in its title. Require a divider on every
+    // row, even when neither pane's wrapped status fits the editor parser.
+    if let Some(col) = divider_columns(&side[0])
+        .into_iter()
+        .find(|&col| side.iter().all(|row| split_at_divider(row, col).is_some()))
+    {
         for row in side.iter_mut() {
             *row = split_at_divider(row, col)?.1.to_owned();
         }
@@ -1320,19 +1342,10 @@ pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
     Some(body[start..end].to_vec())
 }
 
-/// Projects Codex's side-by-side agent split (`⌃/ for side`) into its left (Main) and right
-/// (side thread) panes when a contiguous bottom-anchored `│` column divides at least the
-/// bottom viewport (`>= 4` rows ending at `last`), including under `--no-alt-screen` where
-/// earlier shell output sits above the inline TUI viewport.
-pub(crate) fn split_side_panes(lines: &[String]) -> Option<(Vec<String>, Vec<String>, usize)> {
-    const MIN_SPLIT_ROWS: usize = 4;
-    let last = lines.iter().rposition(|l| !is_blank(l))?;
-    if last + 1 < MIN_SPLIT_ROWS || lines[last].starts_with('│') {
-        return None;
-    }
+fn divider_columns(row: &str) -> Vec<usize> {
     let mut candidates = Vec::new();
     let mut width = 0usize;
-    for (chars, ch) in lines[last].chars().enumerate() {
+    for (chars, ch) in row.chars().enumerate() {
         if ch == '│' {
             if chars >= 8 && !candidates.contains(&chars) {
                 candidates.push(chars);
@@ -1343,7 +1356,20 @@ pub(crate) fn split_side_panes(lines: &[String]) -> Option<(Vec<String>, Vec<Str
         }
         width += display_width(ch);
     }
-    for col in candidates {
+    candidates
+}
+
+/// Projects Codex's side-by-side agent split (`⌃/ for side`) into its left (Main) and right
+/// (side thread) panes when a contiguous bottom-anchored `│` column divides at least the
+/// bottom viewport (`>= 4` rows ending at `last`), including under `--no-alt-screen` where
+/// earlier shell output sits above the inline TUI viewport.
+pub(crate) fn split_side_panes(lines: &[String]) -> Option<(Vec<String>, Vec<String>, usize)> {
+    const MIN_SPLIT_ROWS: usize = 4;
+    let last = lines.iter().rposition(|l| !is_blank(l))?;
+    if last + 1 < MIN_SPLIT_ROWS || lines[last].starts_with('│') {
+        return None;
+    }
+    for col in divider_columns(&lines[last]) {
         let mut start = last + 1;
         while start > 0 && split_at_divider(&lines[start - 1], col).is_some() {
             start -= 1;
@@ -1399,6 +1425,10 @@ fn main_holds_focus(left: &[String], right: &[String]) -> bool {
 
 /// Reads the bottom of a single Codex pane.
 fn read_pane(lines: &[String]) -> Reading {
+    read_pane_at_width(lines, None)
+}
+
+fn read_pane_at_width(lines: &[String], columns: Option<usize>) -> Reading {
     // The folder question is a screen of its own. `CodexState` has no state for it.
     if folder_question(lines).is_some() {
         return Reading::Unknown;
@@ -1409,7 +1439,7 @@ fn read_pane(lines: &[String]) -> Reading {
     if let Some(advice) = limit_advice(lines) {
         return advice;
     }
-    let Some(editor) = editor(lines) else {
+    let Some(editor) = editor_at_width(lines, columns) else {
         return Reading::Unknown;
     };
     if working_above(lines, editor.row) {
@@ -1440,7 +1470,7 @@ fn read_pane(lines: &[String]) -> Reading {
 /// harness and quota: a turn in progress or a typed draft in either pane takes precedence,
 /// and otherwise a usage-limit refusal in either pane reports `UsageLimit`. An idle screen
 /// requires Main to be idle and focused so automated input never lands in the side pane.
-pub(crate) fn read(lines: &[String]) -> Reading {
+pub(crate) fn read_at_width(lines: &[String], columns: Option<usize>) -> Reading {
     if let Some((left, right, _)) = split_side_panes(lines) {
         let (l_read, r_read) = (read_pane(&left), read_pane(&right));
         let (l_draft, r_draft) = (shows_draft_pane(&left), shows_draft_pane(&right));
@@ -1474,7 +1504,7 @@ pub(crate) fn read(lines: &[String]) -> Reading {
             return Reading::Unknown;
         }
     }
-    match read_pane(lines) {
+    match read_pane_at_width(lines, columns) {
         Reading::Idle if full_screen_side_tab(lines) => Reading::Unknown,
         other => other,
     }
@@ -1483,6 +1513,10 @@ pub(crate) fn read(lines: &[String]) -> Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(lines: &[String]) -> Reading {
+        read_at_width(lines, None)
+    }
 
     #[test]
     fn codex_model_change_only_owns_the_keyboard_as_a_complete_dialog() {
@@ -2536,9 +2570,11 @@ mod tests {
                  › Ask Codex to do anything\n\n  GPT-6.3-Astra persistent · ~/work\n  ← for agents · ? for shortcuts"
             );
             let free = |text: &str| {
-                has_empty_working_composer(&lines(text)) || read(&lines(text)) == Reading::Idle
+                has_empty_working_composer(&lines(text), Some(91))
+                    || read(&lines(text)) == Reading::Idle
             };
             assert!(!free(&frame));
+            assert!(!free(&frame.replace("Vapor: [from build] ", "")));
             assert!(free(&frame.replace("/btw Vapor: ", "")));
         }
     }
@@ -2551,10 +2587,20 @@ mod tests {
                 " Vapor: Status? ×          +  ›\n\n› Vapor: Status?\n\n{activity}\n\n\
                  › Ask a follow-up question\n\n  GPT-6.3-Astra default · ~/work · Vapor: Status? · Agent\n  ← for agents · Side from main thread · ⌃/ to switch"
             );
-            assert!(!has_empty_working_composer(&lines(&frame)));
-            assert_ne!(read(&lines(&frame)), Reading::Idle);
-            let draft = frame.replace("Ask a follow-up question", "/btw Vapor: Next?");
-            assert_eq!(draft_for_enter_while_working(lines(&draft), 91), None);
+            for view in [
+                frame.clone(),
+                format!("$ vapor codex --no-alt-screen\n{frame}"),
+                frame.replace("Vapor: Status?", "Build │ Status?"),
+            ] {
+                assert!(
+                    !has_empty_working_composer(&lines(&view), Some(91)),
+                    "{view}"
+                );
+                assert_ne!(read(&lines(&view)), Reading::Idle, "{view}");
+                assert_eq!(codex_editor(&lines(&view)), None);
+                let draft = view.replace("Ask a follow-up question", "/btw Vapor: Next?");
+                assert_eq!(draft_for_enter_while_working(lines(&draft), 91), None);
+            }
         }
     }
 
@@ -2576,11 +2622,12 @@ mod tests {
             "  Vapor: [from build] How… · Agent",
             "  ← for agents · ? for shortcuts",
         ];
-        let received = |frame: &str| {
+        let receipt = |frame: &str, expected: &str| {
             let mut screen = crate::VtScreen::new(16, 120, 0);
             screen.feed(frame.as_bytes());
-            crate::classify::codex_btw_received(&screen, prompt)
+            crate::classify::codex_btw_received(&screen, expected)
         };
+        let received = |frame: &str| receipt(frame, prompt);
         let main = [
             "• Working (18s)",
             "",
@@ -2593,6 +2640,18 @@ mod tests {
             join_side_by_side(&main, &tab, 79).join("\r\n"),
         ] {
             assert!(received(&frame), "{frame}");
+            assert!(received(&format!(
+                "$ vapor codex --no-alt-screen\r\n{frame}"
+            )));
+            for (prefix, tab) in [("Build │ ", "Build │ H…"), ("", "How did…")] {
+                let bare = frame
+                    .replace("Vapor: [f…", tab)
+                    .replace("Vapor: [from build] ", prefix);
+                assert!(
+                    receipt(&bare, &format!("/btw {prefix}How did the checks go?")),
+                    "{bare}"
+                );
+            }
             for changed in [
                 frame.replace("checks go?", "tests go?"),
                 frame.replace("checks go?", "checks"),
@@ -2603,6 +2662,64 @@ mod tests {
                 format!("{frame}\x1b[?2026h"),
             ] {
                 assert!(!received(&changed), "{changed}");
+            }
+        }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn a_wrapped_session_title_without_a_main_badge_preserves_the_draft() {
+        use crate::{
+            PromptEcho, ProviderKind, VtScreen, has_empty_working_composer,
+            prompt_echo_while_working,
+        };
+
+        let prompt = "/btw Vapor: What is the build status?";
+        for (cols, title, tail) in [
+            (80, "Local fixture client waiting for a", "response."),
+            (67, "Local fixture client waiting", "for a response."),
+        ] {
+            let frame = |text: &str, suffix: &str, keys: &str| {
+                let mut screen = VtScreen::new(24, cols, 0);
+                let rows = format!(
+                    "• Working (6s • esc to interrupt)\r\n\r\n› {text}\r\n\r\n  GPT-6.3-Astra persistent · ~/stage · {title}\r\n  {suffix}\r\n  {keys}"
+                );
+                screen.feed(rows.as_bytes());
+                screen
+            };
+            let model = ProviderKind::Codex;
+            for keys in [
+                "← for agents · ? for shortcuts       ∞ Persistent (6s)",
+                "← for agents · ? for shortcuts     ⚠ 1 warning · f2 to view",
+            ] {
+                let empty = frame("Ask Codex to do anything", tail, keys);
+                assert!(has_empty_working_composer(model, &empty));
+                assert_eq!(crate::classify_codex(&empty), crate::CodexState::Working);
+                assert!(!has_empty_working_composer(
+                    model,
+                    &frame(prompt, tail, keys)
+                ));
+                assert!(!super::has_empty_working_composer(
+                    &empty.visible_lines(),
+                    Some(120)
+                ));
+            }
+            let echo = |screen: &VtScreen| prompt_echo_while_working(model, screen, prompt);
+            for hint in ["∞ Persistent (6s)", "tab to queue message"] {
+                assert_eq!(echo(&frame(prompt, tail, hint)), Some(PromptEcho::Complete));
+                assert_eq!(echo(&frame(&format!("{prompt} edit"), tail, hint)), None);
+                for bad in [
+                    "1. Approve",
+                    "› draft",
+                    "Enter to confirm",
+                    "response. · Side",
+                    "Allow once",
+                ] {
+                    assert_eq!(echo(&frame(prompt, bad, hint)), None, "{bad}");
+                }
+            }
+            for unknown in ["", "Enter to confirm", "∞ Persistent (confirm)"] {
+                assert_eq!(echo(&frame(prompt, tail, unknown)), None, "{unknown}");
             }
         }
     }

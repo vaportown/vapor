@@ -98,7 +98,7 @@ pub fn classify_lines(
         ProviderKind::ClaudeCode => {
             ScreenClassification::ClaudeCode(claude_code_state(lines, columns, cursor))
         }
-        ProviderKind::Codex => ScreenClassification::Codex(classify_codex_lines(lines)),
+        ProviderKind::Codex => ScreenClassification::Codex(codex_state(lines, columns)),
         ProviderKind::Antigravity => {
             ScreenClassification::Antigravity(antigravity_state(lines, columns))
         }
@@ -331,7 +331,7 @@ pub fn has_empty_working_composer_lines(
                         && (c.empty || (cursor.is_some() && c.placeholder == cursor))
                 })
         }
-        ProviderKind::Codex => codex_screen::has_empty_working_composer(lines),
+        ProviderKind::Codex => codex_screen::has_empty_working_composer(lines, columns),
         ProviderKind::Antigravity => {
             antigravity_screen::folder_question(lines, columns).is_none()
                 && !antigravity_screen::command_approval(lines)
@@ -576,7 +576,7 @@ pub fn classify_codex(screen: &VtScreen) -> CodexState {
     if !settled(screen) {
         return CodexState::Unknown;
     }
-    classify_codex_lines(&screen.visible_lines())
+    codex_state(&screen.visible_lines(), Some(screen.cols()))
 }
 
 /// Classifies Codex screen lines directly: the whole of a terminal's screen, top to bottom.
@@ -593,7 +593,11 @@ pub fn classify_codex(screen: &VtScreen) -> CodexState {
 ///   which this enum has no state ([`crate::read_folder_question`] reads it).
 #[must_use]
 pub fn classify_codex_lines(lines: &[String]) -> CodexState {
-    match codex_screen::read(lines) {
+    codex_state(lines, None)
+}
+
+fn codex_state(lines: &[String], columns: Option<usize>) -> CodexState {
+    match codex_screen::read_at_width(lines, columns) {
         codex_screen::Reading::UsageLimit => CodexState::UsageLimitRefusal,
         codex_screen::Reading::RateLimitWarning => CodexState::RateLimitWarning,
         codex_screen::Reading::Working => CodexState::Working,
