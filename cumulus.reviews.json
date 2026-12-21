@@ -217,9 +217,9 @@
   },
   "history.automatic": {
     "assessment": "supported",
-    "date": "2026-12-20",
-    "evidence": "An isolated Linux daemon with Trail 0.6.17 passed automatic and manual digest replays covering consent, two chapters, interrupted and oversized turns, duplicate reports and withdrawal. A structured reply blocked on 0.7.82 now reached the local 16K model once with its final question and the 32K model once with the longer text. Both new regressions failed before the change and passed with it. The loopback fixture retained a shorter fit through a later timeout and refused changed weights. Signed 0.7.82 controls also kept a same-second conversation local, checked the exact Codex and Gemini tool and credit settings, skipped a missing personal plan, settled one invalid answer and suppressed a late result with zero remaining reservations. No real provider was used.",
-    "fingerprint": "6e05c4960dec576dbf310e3597612df9ece7e61ccc1531d0d264b55657a1d1f4"
+    "date": "2026-12-21",
+    "evidence": "On Linux ARM64, a synthetic loopback service received a prompt after permission changed during the last model check on signed 0.7.83. The revised host passed three focused Rust tests and both automatic and digest lifecycles. Across eleven isolated daemon runs the first grant check stopped discovery early, the final check blocked removal, disabling and restoring a grant, and a withdrawal after delivery withheld publication. Missing or changed weights could not substitute a different model or consume fuel. In two recovery controls, fresh selection and revalidation of the original weights delivered one prompt. All successful local calls settled at zero and no pre-dispatch refusal left a reservation. The trials used only simulated helpers and synthetic prompts.",
+    "fingerprint": "8aea3884c63c75a89dd686fb142f5dc29fbf657260c023d4db876aed21e9c96d"
   },
   "history.import": {
     "assessment": "supported",
