@@ -2177,7 +2177,7 @@ fi
 
     // An early reset between two native Codex readings lands in the quota history and
     // the event log once, timed by the probe; the first reading and a repeat add nothing.
-    #[cfg(unix)]
+    // Ignored, so only scripts/long-tests.sh runs it, on macOS: the mock is a shell script.
     #[tokio::test]
     #[ignore = "after the timed run: starts mock CLI and app-server scripts (scripts/long-tests.sh)"]
     async fn a_native_usage_drop_between_probes_is_kept_as_a_reset() {
