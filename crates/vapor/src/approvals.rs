@@ -42,9 +42,14 @@ use crate::autopilot::{Pace, TermModes};
 use crate::session_approval::{Policy, ReviewRoute, SessionApproval};
 
 /// Codex's bounded native reviewer launch options.
+///
+/// The sandbox is set as a config override, not with `--sandbox`. Codex 0.179 refuses to
+/// fork a thread started with `--sandbox` ("The server did not confirm the requested fork
+/// permissions or directories"), so its side chats never open. The override gives the
+/// same workspace sandbox.
 pub(crate) const CODEX_AUTO_REVIEW_ARGS: [&str; 6] = [
-    "--sandbox",
-    "workspace-write",
+    "-c",
+    r#"sandbox_mode="workspace-write""#,
     "--ask-for-approval",
     "on-request",
     "-c",
@@ -1874,6 +1879,32 @@ const fn action_kind(kind: ApprovalKind) -> ApprovalActionKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_defaults_set_the_sandbox_without_the_launch_flag() {
+        // Regression: Codex refuses to fork a thread started with `--sandbox`, so side
+        // chats in every Vapor Codex session failed with "The server did not confirm the
+        // requested fork permissions or directories". The config override keeps the
+        // same workspace sandbox and lets the fork through.
+        let mut args = Vec::new();
+        assert!(default_codex_permissions(&mut args));
+        let options: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(
+            !options
+                .iter()
+                .any(|arg| *arg == "-s" || arg.starts_with("--sandbox")),
+            "{options:?}"
+        );
+        assert!(
+            options
+                .windows(2)
+                .any(|pair| pair == ["-c", r#"sandbox_mode="workspace-write""#]),
+            "{options:?}"
+        );
+        // A later launch that already carries the defaults keeps them as they are.
+        assert!(!default_codex_permissions(&mut args));
+        assert_eq!(args, CODEX_AUTO_REVIEW_ARGS);
+    }
     use vapor_proto::ApprovalJudge;
     use vapor_providers::judge::{JudgeChoice, JudgeConfig};
     use vapor_vt::ProviderKind as VtProvider;
