@@ -1055,6 +1055,7 @@ async fn meta(
             "history-auto-summaries-v2",
             "routing-review-v1",
             vapor_proto::rex_grid::FEATURE,
+            vapor_proto::rex_grid::MOVE_FEATURE,
             vapor_proto::panel::FEATURE,
             "notes-v1",
             "notes-library-v1",

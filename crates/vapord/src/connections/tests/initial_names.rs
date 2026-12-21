@@ -123,9 +123,12 @@ impl RexClient for InspectLaunch {
                 .unwrap()
                 .extend(panes.iter().map(|pane| {
                     let title = pane.title.as_deref().unwrap_or("<placement>");
-                    match pane.rank {
-                        Some(rank) => format!("{} {title} at {rank}", pane.block),
-                        None => format!("{} {title}", pane.block),
+                    match (pane.rank, pane.previous) {
+                        (Some(rank), Some(previous)) => {
+                            format!("{} {title} from {previous} to {rank}", pane.block)
+                        }
+                        (Some(rank), None) => format!("{} {title} at {rank}", pane.block),
+                        (None, _) => format!("{} {title}", pane.block),
                     }
                 }));
             // The first pane already has its launch label.
@@ -373,6 +376,50 @@ async fn rex_receives_an_order_once_even_when_labels_refresh_and_the_grid_reopen
                 );
             }
         }
+    }
+    let c = cell("three", 1236);
+    state.present_rex_panes().await;
+    assert_eq!(
+        std::mem::take(&mut *rex.renames.lock().unwrap()),
+        ["three Scrolling"]
+    );
+    // A gesture carries only the interval it crossed. A stale neighbor
+    // refuses the entire move. A label refresh never repeats the request.
+    for (direction, pid, status, original) in [
+        ("earlier", b.pid, 204, [2, 0, 1]),
+        ("later", b.pid, 204, [1, 2, 0]),
+        ("earlier", b.pid + 1, 409, [2, 0, 1]),
+        ("later", b.pid + 1, 409, [1, 2, 0]),
+    ] {
+        let mut peer = b.clone();
+        peer.pid = pid;
+        let request = axum::http::Request::post(vapor_proto::rex_grid::PATH)
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer person")
+            .body(axum::body::Body::from(
+                json!({
+                    "host_id":state.host_id(),"rows":[&a, &peer, &c],"move":direction
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let result = tower::ServiceExt::oneshot(app.clone(), request)
+            .await
+            .unwrap();
+        assert_eq!(result.status(), status);
+        let recorded = std::mem::take(&mut *rex.renames.lock().unwrap());
+        if status == 204 {
+            let expected = ["one", "two", "three"]
+                .iter()
+                .enumerate()
+                .map(|(rank, name)| format!("{name} <placement> from {} to {rank}", original[rank]))
+                .collect::<Vec<_>>();
+            assert_eq!(recorded, expected);
+        } else {
+            assert!(recorded.is_empty());
+        }
+        state.present_rex_panes().await;
+        assert!(rex.renames.lock().unwrap().is_empty());
     }
 }
 

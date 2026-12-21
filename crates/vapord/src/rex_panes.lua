@@ -7,9 +7,10 @@ if not server or not server.host_id or (server.api_revision or 0) < 26 then retu
 
 -- A wrapper started from the shell may only know its pane. A lookup can
 -- resolve a label or an ID suffix. Only a full ID in a window counts.
-local queries, sessions = {}, {}
+local queries, sessions, scoped = {}, {}, false
 for i, row in ipairs(rows) do
   queries[i], row.index = row.block, i - 1
+  if row.previous ~= nil then scoped = true end
 end
 local reply = rex.call("target.resolve", { kinds = { "block" }, queries = queries })
 if not reply or not reply.results then return counts end
@@ -44,6 +45,14 @@ local function collect(node, eligible, slots, depth)
 end
 
 local function needs_move(slots)
+  -- A scoped move is valid only in the original order, entirely in one
+  -- tiled layer. Count against the input, including unresolved blocks.
+  if scoped then
+    if #slots ~= #rows then return false end
+    for i, slot in ipairs(slots) do
+      if slot.row.previous ~= i - 1 then return false end
+    end
+  end
   local inverted = false
   for i = 2, #slots do
     local a, b = slots[i-1], slots[i]
@@ -106,6 +115,7 @@ local function sync(session, group)
           for _, slot in ipairs(candidates) do
             if owns(slot.row) then slots[#slots + 1] = slot end
           end
+          if scoped and #slots ~= #rows then return counts end
         end
         local wanted, at = {}, {}
         for i, slot in ipairs(slots) do

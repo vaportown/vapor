@@ -110,7 +110,7 @@ Rex keeps the session name while the latest chapter describes the current object
 
 In a local Rex pane, the person can run `vapor tui`, press 1 for Sessions, and press `n` to start a session beside the list. Press `o` on a live session to open its pane. Routing rules can choose a different tab.
 
-The person's local desktop client can send the Sessions reading order to `vapor rex arrange --stdin` when the host offers `rex-session-grid-v1`. Each tiled window keeps its splits and focused pane. Only panes with a matching live wrapper take part. A wrapped session cannot change the order.
+In Projects, moving or pinning a session can move its pane in Rex. The Mac sends only that session and the neighbors it crossed through `vapor rex arrange --stdin` when the host offers `rex-session-move-v1`. They must remain in the original order in one tiled layer with the same live wrappers. A reconnect, a new session or a Mission starting leaves the panes in place. A wrapped session cannot issue a move. Older clients can send a reading order through `rex-session-grid-v1`.
 
 ## Illustrate a Forum post
 

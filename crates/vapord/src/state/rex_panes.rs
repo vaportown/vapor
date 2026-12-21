@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::Notify;
-use vapor_proto::rex_grid::{Cell, Grid, MAX_BYTES, PATH};
+use vapor_proto::rex_grid::{Cell, Grid, MAX_BYTES, Movement, PATH};
 use vapor_providers::rex_recovery::PreviousLabel;
 
 #[derive(Default)]
@@ -78,6 +78,45 @@ async fn project(
     }
     if !grid.valid() {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Some(movement) = grid.movement {
+        // Serialize with label updates. A delayed gesture expires here.
+        // Never store it for a future registration or reconnect.
+        let desktop = &state.inner.runtime.panes;
+        let Ok(_writer) = tokio::time::timeout(Duration::from_secs(1), desktop.writer.lock()).await
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Some(live) = state.local_panes() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let count = grid.rows.len();
+        let mut panes = Vec::with_capacity(count);
+        for (rank, cell) in grid.rows.into_iter().enumerate() {
+            if !live.contains_key(&cell) {
+                return StatusCode::CONFLICT.into_response();
+            }
+            let previous = match movement {
+                Movement::Earlier => (rank + count - 1) % count,
+                Movement::Later => (rank + 1) % count,
+            };
+            panes.push(RexPane {
+                block: cell.block_id,
+                pid: cell.pid,
+                title: None,
+                rank: Some(rank),
+                previous: Some(previous),
+            });
+        }
+        // Withdraw any older whole-grid request. Retain its identity so
+        // duplicate posts from a legacy client cannot reinstate it.
+        if let Ok(mut order) = desktop.order.lock() {
+            order.pending = false;
+        } else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        state.inner.rex_client.present_panes(&panes).await;
+        return StatusCode::NO_CONTENT.into_response();
     }
     let Some(live) = state.local_panes() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -251,6 +290,7 @@ impl DaemonState {
                             pid: cell.pid,
                             title: (!unchanged).then_some(title),
                             rank,
+                            previous: None,
                         },
                     ))
                 })
@@ -359,6 +399,7 @@ mod tests {
             pid: cell.pid,
             title: Some("Compare café menus".into()),
             rank: None,
+            previous: None,
         };
         let label = pane.title.as_ref().unwrap();
         assert_ne!(label, &row.title);
