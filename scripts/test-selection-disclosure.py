@@ -12,6 +12,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import runpy
 import select
 import signal
 import socket
@@ -230,10 +231,34 @@ def check_person_directory(vapor, home, environment):
                 child.kill()
 
 
+def check_opencode_chooser(vapor):
+    """Exercise first use with no sign-in, client, models or public network."""
+    interact = runpy.run_path(Path(__file__).with_name("opencode-onboarding.py"))["interact"]
+    for width in (60, 120):
+        with tempfile.TemporaryDirectory(prefix="vapor-opencode-") as home:
+            env = dict(HOME=home, TMPDIR=home, PATH="/usr/bin:/bin",
+                       TERM="xterm-256color", LANG="C.UTF-8")
+            menu = [(b"ollama", b""), (b"openrouter auto", b""), (b"paid per request", b""),
+                    (b"openrouter models, usage and credits", b""), (b"choose a source", b"")]
+            for answer in (b"\r", b"q\r", b"l\r", b"o\r", b"m\r"):
+                steps = [*menu, (b"enter cancels", answer)]
+                if answer == b"l\r":
+                    # The isolated namespace deliberately has no Ollama server.
+                    steps.append((b"start ollama and try again", b""))
+                elif answer in (b"o\r", b"m\r"):
+                    steps.append((b"weekly usd", b"q\r"))
+                interact([str(vapor), "opencode"], env, home, width, steps,
+                         1 if answer == b"l\r" else 0, restore=answer in (b"\r", b"q\r"))
+                if Path(home, ".local/share/vapor-opencode/allowance.json").exists():
+                    raise RuntimeError("Cancelled OpenCode setup saved an allowance")
+        print(f"Packaged OpenCode chooser passed at {width} columns.", flush=True)
+
+
 def run(directory, parent_namespace):
     person_cli = parent_namespace is not None
     if person_cli:
         check_namespace(parent_namespace)
+        check_opencode_chooser(directory / "vapor")
         # The edit replay owns this namespace's default loopback port until its host exits.
         lifecycle = Path(__file__).with_name("test-mission-lifecycle.py")
         subprocess.run([sys.executable, lifecycle, directory, "--case", "edit",
