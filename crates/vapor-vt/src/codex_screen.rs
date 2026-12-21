@@ -302,7 +302,20 @@ fn shortcut_footer(text: &str, after_model: bool) -> bool {
 // spec[impl session.commands.durable+2]
 fn draft_footer(text: &str, after_model: bool) -> bool {
     eq_norm_words(text, "tab to queue message")
-        || (after_model && text.strip_prefix("∞ ").is_some_and(persistent_badge))
+        || (after_model && text.strip_prefix("∞ ").is_some_and(badge_and_warnings))
+}
+
+/// With a draft in the editor Codex drops its shortcut hints, so the badge can stand
+/// alone or followed only by the warning count: "Persistent (5s) · ⚠ 5 · f2".
+fn badge_and_warnings(text: &str) -> bool {
+    let Some((badge, _)) = text.split_once('⚠') else {
+        return persistent_badge(text);
+    };
+    badge
+        .trim_end()
+        .strip_suffix('·')
+        .is_some_and(persistent_badge)
+        && warning_footer(&text[badge.len()..])
 }
 
 /// A row the client draws under its editor that takes no answer.
@@ -2630,6 +2643,67 @@ mod tests {
             ] {
                 assert_eq!(echo(&frame(prompt, status, bad)), None, "{bad}");
             }
+        }
+    }
+
+    #[test]
+    fn a_draft_above_the_persistent_badge_with_warnings_is_ours_to_send() {
+        // Regression: with a draft in the editor Codex drops its shortcut hints, and the
+        // row under the model shows only the badge and the warning count. That row was not
+        // read as part of the footer, so no editor was found, a typed Vapor notice was never
+        // recognised, and it was left unsent.
+        use crate::{PromptEcho, ProviderKind, VtScreen};
+        let prompt = "Vapor: The check build failed on example/repo#7. Fix it and push.";
+        let frame = |text: &str, hint: &str| {
+            let mut screen = VtScreen::new(24, 80, 0);
+            screen.feed(
+                format!(
+                    "• Done.\r\n\r\n› {text}\r\n\r\n  GPT-6.3-Astra persistent · ~ · Test inbox · Main [default]\r\n{hint}"
+                )
+                .as_bytes(),
+            );
+            screen
+        };
+        let echo = |screen: &VtScreen| crate::prompt_echo(ProviderKind::Codex, screen, prompt);
+        for hint in [
+            "                                   ∞ Persistent · ⚠ 5 warnings · f2 to view",
+            "                                       ∞ Persistent · ⚠ 1 warning · f2 to view",
+            "                                            ∞ Persistent (5s) · ⚠ 5 · f2",
+        ] {
+            assert_eq!(
+                echo(&frame(prompt, hint)),
+                Some(PromptEcho::Complete),
+                "{hint}"
+            );
+            assert_eq!(
+                echo(&frame(&format!("{prompt} edit"), hint)),
+                None,
+                "{hint}"
+            );
+        }
+        // The same row under a draft typed while a turn runs, as for a side-chat message.
+        let mut working = VtScreen::new(24, 80, 0);
+        working.feed(
+            format!(
+                "• Working (12s • esc to interrupt)\r\n\r\n› {prompt}\r\n\r\n  GPT-6.3-Astra persistent · ~ · Test inbox · Main\r\n                                            ∞ Persistent (12s) · ⚠ 2 · f2"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            crate::prompt_echo_while_working(ProviderKind::Codex, &working, prompt),
+            Some(PromptEcho::Complete)
+        );
+        assert!(!crate::has_empty_working_composer(
+            ProviderKind::Codex,
+            &working
+        ));
+        for bad in [
+            "  ∞ Persistent · ⚠ 5 warnings · enter to accept",
+            "  ∞ Persistent (allow once) · ⚠ 5 · f2",
+            "  ∞ Persistent ⚠ 5 · f2",
+            "  ∞ Persistent · ⚠ five · f2",
+        ] {
+            assert_eq!(echo(&frame(prompt, bad)), None, "{bad}");
         }
     }
 
