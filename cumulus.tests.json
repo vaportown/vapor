@@ -1835,6 +1835,12 @@
       "after": "Vapor uses the earlier permission when the check finishes.",
       "expect": ["history.automatic"]
     },
+    "history.fallback-local-recheck": {
+      "path": "crates/vapord/src/summary_fallback.rs",
+      "before": "self.check_local_approval().await?;",
+      "after": "let _ = self.check_local_approval().await;",
+      "expect": ["history.automatic"]
+    },
     "history.fallback-local-reservation": {
       "path": "crates/vapord/src/summary_fallback.rs",
       "before": "self.reserve_local(&name, lineage),",

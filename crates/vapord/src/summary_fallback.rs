@@ -180,6 +180,9 @@ impl Job<'_> {
                 })
             }
             Helper::Local(model) => {
+                // Discovery can outlive the grant. Avoid another model probe
+                // if it changed, without repeating the Trail context read.
+                self.check_local_approval().await?;
                 let name = format!("ollama:{}", model.id);
                 let prepared = opencode::prepare(&model, self.grant.max_microfuel, input).await?;
                 // Recheck source and permission after all model discovery.
@@ -202,6 +205,22 @@ impl Job<'_> {
                 })
             }
         }
+    }
+
+    async fn check_local_approval(&self) -> Result<(), &'static str> {
+        let Authority::Automatic(approval) = &self.authority else {
+            return Err("withdrawn");
+        };
+        let db = self.db.clone();
+        let approval = approval.clone();
+        crate::blocking::run(move || {
+            db.with_summary_approval(&approval, DaemonState::now_secs(), || ())
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .ok_or("withdrawn")
     }
 
     // spec[impl helper.leased+2]
