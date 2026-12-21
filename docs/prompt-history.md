@@ -160,6 +160,8 @@ Use `vapor history auto-summaries off` to stop processing. A call already sent c
 
 ### Decide who can summarize when Sonnet is busy
 
+**Update the host before enabling backups.** Hosts running 0.7.82 or 0.7.83 could still send a turn if you removed a backup while it was starting. Run `vapor daemon status` to check the running version.
+
 OpenCode sessions are outside the source list. A Mission conversation can qualify when its source segments agree on one eligible session. The same setting can retain a short Mission checkpoint preview locally without making another model call.
 
 The conversation source and the helper are separate choices. `--source all` alone gives no other helper access. Run `vapor history auto-summaries status` on the host you want to change. Check `host_id`, `revision`, `fallbacks` and `supported_fallbacks`. If the last field is missing, update the host first.
@@ -179,7 +181,8 @@ Remove names to allow fewer helpers. Keep the listed order. A backup requires al
 - If a Codex or Antigravity estimate exceeds the turn limit, Vapor can price a shorter excerpt locally before sending anything. It keeps both chapters and up to 2 KiB of the turn, preserving the start and end of long messages and marking gaps. Each attachment keeps a caption, shortened if needed. Your local preview stays intact. If the price is unknown or still too high, Vapor skips that helper.
 - If the available subscriptions all quote more than your turn limit and the next turn has ended, Vapor can show a fuel-limit notice on the expensive turn and move on. That notice contains no reply text. It uses no fuel, leaves your last chapter intact and never counts as a generated summary. You can still open the original reply. A missing price, a busy login or a lone expensive turn stays eligible for another check.
 - `opencode` uses eligible small Ollama weights installed on this host through the same checks as OpenCode. Vapor checks up to four installed models for one that can fit the full excerpt. If none fits, it can send the shorter excerpt with both chapters. If neither fits, Vapor sends no conversation text to Ollama. Vapor checks your permission again after verifying the selected model. If you remove the local backup or turn summaries off during that check, Vapor drops the request without reserving fuel or sending the turn. An already authorized call can still finish. It uses no agent tools, launches no OpenCode session and spends no OpenRouter credit. Verified local work costs zero fuel.
-- If a helper cannot start, Vapor can check the next approved one. Once a call might have been sent, it will not send that turn to another helper.
+- Vapor checks your permission again when the subscription client is ready. If you turn summaries off or remove that helper during startup, the pending turn stays on the host. Turning it back on does not revive the old permission. If startup fails before authorization, Vapor reserves no fuel.
+- If a helper is unavailable, Vapor can check the next approved one. Once Vapor authorizes a call, that call can finish. If delivery is uncertain, the reservation stays in place and Vapor will not send the turn to another helper.
 
 To remove the backups, read the latest revision and repeat the command with `--fallbacks none`. To stop all automatic summaries, run `vapor history auto-summaries off`.
 

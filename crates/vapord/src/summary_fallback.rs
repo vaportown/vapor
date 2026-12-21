@@ -150,27 +150,29 @@ impl Job<'_> {
             Helper::Subscription(seat) => {
                 let (route, account, lease, headroom) = *seat;
                 let payer = headroom.meter.identity.key.clone();
-                let result = match verify.await {
-                    Ok(()) => {
-                        reads
-                            .call_digest(
-                                record,
-                                prev,
-                                preview,
-                                self.reserve(
-                                    &route,
-                                    &account,
-                                    lease.token,
-                                    generation,
-                                    prev,
-                                    headroom,
-                                ),
-                                || self.infer(&account, &route, payer, input),
-                            )
-                            .await
-                    }
-                    Err(reason) => Err(reason),
+                // The live client can take seconds to initialize. Recheck
+                // the source, payer and current grant after it is ready.
+                let reserve = async {
+                    verify.await?;
+                    self.prepare_reservation(
+                        &route,
+                        &account,
+                        lease.token,
+                        generation,
+                        prev,
+                        headroom,
+                    )
+                    .await
                 };
+                let result = reads
+                    .call_subscription(
+                        record,
+                        prev,
+                        preview,
+                        reserve,
+                        self.subscription(&account, &route, payer, input),
+                    )
+                    .await;
                 let _ = self.state.release_lease(lease.token).await;
                 Ok(Receipt {
                     attempt: result?,

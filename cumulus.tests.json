@@ -1853,6 +1853,31 @@
       "after": "opencode::probe(input, None).await",
       "expect": ["history.automatic"]
     },
+    "history.withdraw-during-startup": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "Vapor checks your permission again when the subscription client is ready.",
+      "after": "Vapor checks your permission only before it starts the subscription client.",
+      "expect": ["history.automatic"]
+    },
+    "history.subscription-reservation": {
+      "path": "crates/vapord/src/chapter_reads.rs",
+      "before": "if !live() {",
+      "after": "if false {",
+      "expect": ["history.automatic"]
+    },
+    "history.subscription-input": {
+      "path": "crates/vapor-providers/src/digest.rs",
+      "before": "approval.grant(&mut live) && live()",
+      "after": "approval.grant(&mut live)",
+      "expect": ["history.automatic"]
+    },
+    "history.subscription-claude": {
+      "path": "crates/vapor-providers/src/judge.rs",
+      "before": "let prompt = input(child, deadline).ok_or(INPUT_CLOSED)?;",
+      "after": "let prompt = \"unapproved\";",
+      "expect": ["history.automatic"]
+    },
     "history.fallback-dispatch": {
       "path": "crates/vapord/src/summary_fallback.rs",
       "before": "for &destination in self.fallbacks() {",

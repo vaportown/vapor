@@ -4,7 +4,10 @@
 //! Produce one scrubbed turn digest and chapter update under a scoped person grant.
 
 use crate::{
-    prompt_history::summary_policy::automatic,
+    prompt_history::{
+        chapter_reads::{BeforeInput, Reservation},
+        summary_policy::automatic,
+    },
     state::DaemonState,
     trail::revisions::{self, SourceRevision},
 };
@@ -1391,7 +1394,7 @@ impl Job<'_> {
         }
     }
 
-    async fn reserve(
+    async fn prepare_reservation(
         &self,
         route: &ModelRoute,
         account: &AccountRecord,
@@ -1399,11 +1402,11 @@ impl Job<'_> {
         generation: u64,
         previous: u64,
         Headroom { meter, quote }: Headroom,
-    ) -> Result<Reserved, &'static str> {
+    ) -> Result<Reservation, &'static str> {
         let db = self.db.clone();
         let m = route.model.clone();
         match self.authority.clone() {
-            Authority::Manual(effect) => crate::blocking::run(move || {
+            Authority::Manual(effect) => Ok(Box::new(move || {
                 db.reserve_digest(
                     &effect,
                     generation,
@@ -1412,11 +1415,8 @@ impl Job<'_> {
                     quote,
                     DaemonState::now_secs(),
                 )
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or("budget"),
+                .map_err(|_| "budget")
+            })),
             Authority::Automatic(approval) => {
                 let grant = self.grant.clone();
                 let effort = route.effort.clone();
@@ -1443,7 +1443,7 @@ impl Job<'_> {
                     Ok(history)
                 };
                 self.state
-                    .reserve_automatic_summary(&account.id, token, meter, confirm, {
+                    .prepare_automatic_summary(&account.id, token, meter, confirm, {
                         let approval = approval.clone();
                         move |history, at| {
                             db.reserve_summary(
@@ -1465,13 +1465,14 @@ impl Job<'_> {
         }
     }
 
-    async fn infer(
+    fn subscription(
         &self,
         account: &AccountRecord,
         route: &ModelRoute,
         payer: String,
         input: &Input<'_>,
-    ) -> Result<Attempt, &'static str> {
+    ) -> impl FnOnce(BeforeInput<'_>) -> Result<Attempt, &'static str> + Send + 'static + use<>
+    {
         let data = (
             input.turn,
             input.previous_chapter.to_owned(),
@@ -1482,8 +1483,8 @@ impl Job<'_> {
         let acct = account.clone();
         let route = route.clone();
         let cap = self.grant.max_microfuel;
-        crate::blocking::run(move || {
-            vapor_providers::digest::run_bound(
+        move |permission| {
+            vapor_providers::digest::run_authorized(
                 &acct,
                 &route,
                 cap,
@@ -1495,12 +1496,10 @@ impl Job<'_> {
                     request: &data.3,
                     response: &data.4,
                 },
+                permission,
             )
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or("usage")
+            .map_err(|_| "usage")
+        }
     }
 }
 

@@ -150,6 +150,31 @@ printf '%s' '{output}'
     helper
 }
 
+// spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
+#[test]
+fn withdrawal_during_live_agent_startup_prevents_the_user_event() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let marker = home.join("permission");
+    fs::write(&marker, "approved").unwrap();
+    let live = fixture(home, |_| {}, r#"printf revoked > "$HOME/permission""#, "");
+    let mut asked = false;
+    let result = live.execute(Some(&INPUT), || {
+        asked = true;
+        fs::read_to_string(&marker).unwrap() == "approved"
+    });
+    assert!(asked && result.is_none());
+    assert_eq!(fs::read_to_string(marker).unwrap(), "revoked");
+    assert!(!home.join("dispatched").exists());
+    let bad = fixture(home, |init| init["init"]["tools"] = json!(["read"]), "", "");
+    assert!(
+        bad.execute(Some(&INPUT), || {
+            panic!("an agent with tools cannot request a reservation")
+        })
+        .is_none()
+    );
+}
+
 // spec[verify helper.one-per-turn] spec[verify summary.final.harness-model+2]
 #[test]
 fn trial_and_real_process_check_independent_workspaces_before_input() {
@@ -181,11 +206,11 @@ fn trial_and_real_process_check_independent_workspaces_before_input() {
     ] {
         assert!(file.contains(rule));
     }
-    assert!(trial.execute(None).unwrap().is_none());
+    assert!(trial.execute(None, || false).unwrap().is_none());
     assert!(!old.exists() && !home.join("dispatched").exists());
     let real = fixture(home, |_| {}, "", "");
     assert_ne!(old, real.work);
-    let result = real.execute(Some(&INPUT)).unwrap().unwrap();
+    let result = real.execute(Some(&INPUT), || true).unwrap().unwrap();
     assert!(result.digest.is_some());
     let raw = fs::read_to_string(home.join("dispatched")).unwrap();
     assert_eq!(raw.lines().count(), 1);
@@ -213,13 +238,13 @@ fn capability_changes_and_warnings_prevent_dispatch_and_late_failure_never_retri
         ("permission_mode", json!("always-proceed")),
     ] {
         let bad = fixture(home, |init| init["init"][key] = value, "", "");
-        assert!(bad.execute(Some(&INPUT)).is_none());
+        assert!(bad.execute(Some(&INPUT), || true).is_none());
     }
     let warning = fixture(home, |_| {}, "echo 'warning' >&2", "");
-    assert!(warning.execute(Some(&INPUT)).is_none());
+    assert!(warning.execute(Some(&INPUT), || true).is_none());
     assert!(!home.join("dispatched").exists());
     let failed = fixture(home, |_| {}, "", "exit 12");
-    assert!(failed.execute(Some(&INPUT)).is_none());
+    assert!(failed.execute(Some(&INPUT), || true).is_none());
     assert_eq!(
         fs::read_to_string(home.join("dispatched"))
             .unwrap()
@@ -238,7 +263,7 @@ fn diagnostics_after_the_reply_are_still_part_of_the_same_attempt() {
         "",
         "exec 1>&-; sleep 0.03; echo 'model changed' >&2",
     );
-    assert!(warning.execute(Some(&INPUT)).is_none());
+    assert!(warning.execute(Some(&INPUT), || true).is_none());
 }
 
 fn account(profile: &Path) -> AccountRecord {

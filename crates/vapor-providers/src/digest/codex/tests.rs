@@ -60,6 +60,31 @@ fn fixture(dir: &Path) -> (AccountRecord, ModelRoute, String) {
     )
 }
 
+// spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
+#[test]
+fn withdrawal_on_the_final_live_account_reply_prevents_turn_start() {
+    let dir = PrivateTempDir::create().unwrap();
+    let (account, route, payer) = fixture(dir.path());
+    let permission = dir.path().join("permission");
+    fs::write(&permission, "approved").unwrap();
+    fs::write(dir.path().join("mode"), "withdraw").unwrap();
+    let mut asked = false;
+    let result = crate::digest::run_authorized(&account, &route, 1, &payer, &INPUT, || {
+        asked = true;
+        fs::read_to_string(&permission).unwrap() == "approved"
+    });
+    assert!(asked && result.is_err());
+    assert_eq!(fs::read_to_string(permission).unwrap(), "revoked");
+    assert!(!dir.path().join("dispatched").exists());
+    fs::write(dir.path().join("mode"), "swapped").unwrap();
+    assert!(
+        crate::digest::run_authorized(&account, &route, 1, &payer, &INPUT, || {
+            panic!("a rejected payer must never request a reservation")
+        })
+        .is_err()
+    );
+}
+
 // spec[verify helper.no-tools+3] spec[verify helper.one-per-turn] spec[verify helper.metered]
 #[test]
 fn a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once() {
@@ -105,7 +130,7 @@ fn a_changed_profile_identity_or_missing_protection_never_receives_a_prompt() {
     let (a, mut r, payer) = fixture(dir.path());
     let calls = dir.path().join("dispatched");
     assert!(!eligible(&a, &r, 0));
-    assert!(run(&a, &r, 1, "changed", &INPUT).is_err());
+    assert!(run(&a, &r, 1, "changed", &INPUT, || true).is_err());
     for mode in [
         "warning",
         "no-isolation",
@@ -122,7 +147,7 @@ fn a_changed_profile_identity_or_missing_protection_never_receives_a_prompt() {
     ] {
         fs::write(dir.path().join("mode"), mode).unwrap();
         assert!(!eligible(&a, &r, 1), "{mode}");
-        assert!(run(&a, &r, 1, &payer, &INPUT).is_err(), "{mode}");
+        assert!(run(&a, &r, 1, &payer, &INPUT, || true).is_err(), "{mode}");
         assert!(!calls.exists(), "{mode}");
     }
     fs::write(dir.path().join("mode"), "").unwrap();
@@ -153,7 +178,7 @@ fn after_dispatch_a_failed_turn_is_terminal_and_an_invalid_answer_keeps_usage() 
     .enumerate()
     {
         fs::write(dir.path().join("mode"), mode).unwrap();
-        let receipt = run(&a, &r, 1, &payer, &INPUT);
+        let receipt = run(&a, &r, 1, &payer, &INPUT, || true);
         if mode == "malformed" {
             let receipt = receipt.unwrap();
             assert!(receipt.digest.is_none() && receipt.usage.is_some());

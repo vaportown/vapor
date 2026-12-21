@@ -5655,14 +5655,14 @@ impl DaemonState {
         use_capacity(capacity)
     }
 
-    pub(crate) async fn reserve_automatic_summary<T: Send + 'static, C: Send + 'static>(
+    pub(crate) async fn prepare_automatic_summary<T: Send + 'static, C: Send + 'static>(
         &self,
         id: &AccountId,
         token: LeaseToken,
         meter: crate::trail::Capacity,
         confirm: impl std::future::Future<Output = Result<C, &'static str>>,
         reserve: impl FnOnce(C, u64) -> Result<T, String> + Send + 'static,
-    ) -> Result<T, &'static str> {
+    ) -> Result<crate::prompt_history::chapter_reads::Reservation<T>, &'static str> {
         self.approval_controls()
             .refresh_prompts(&meter.idle)
             .await
@@ -5675,7 +5675,7 @@ impl DaemonState {
         // No await or queue between the final holder check and reservation.
         // A competing writer defers this attempt. Never hold these locks
         // during Trail, native status, an input poll, or the model call.
-        crate::blocking::run(move || {
+        let commit = move || {
             let ledger = state.inner.ledger.try_read().ok()?;
             let bindings = state.inner.runtime.trail_bindings.try_read().ok()?;
             state.with_helper_capacity(
@@ -5693,11 +5693,10 @@ impl DaemonState {
                         .while_idle(&latest.idle, || reserve(confirmed, Self::now_secs()))
                 },
             )
-        })
-        .await
-        .map_err(|_| "budget")?
-        .ok_or("capacity")?
-        .map_err(|_| "budget")
+        };
+        Ok(Box::new(move || {
+            commit().ok_or("capacity")?.map_err(|_| "budget")
+        }))
     }
 
     pub(crate) async fn trail_lease_binding(
