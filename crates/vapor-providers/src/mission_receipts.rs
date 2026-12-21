@@ -128,11 +128,30 @@ pub fn fuel_stop_requested(home: &Path, run: &str, pid: u32) -> bool {
     if !dir.join("fuel-stop").is_file() {
         return false;
     }
-    let expected = format!("{run}/{pid}");
-    read_marker_bounded(&dir, "fuel-stop", expected.len())
-        .is_ok_and(|marker| marker.as_deref() == Some(expected.as_bytes()))
+    stop_marker_matches(&dir, run, pid)
         && claim(&dir).ok() == Some(Claim::Owner(pid))
         && matches!(completion(&dir), Ok(None))
+}
+
+/// A request remains visible in history after exit. It cannot authorize a
+/// signal or prove that the wrapper saw it. Never return the marker contents.
+pub fn recorded_fuel_stop(home: &Path, run: &str) -> bool {
+    let Ok(dir) = run_dir(home, run) else {
+        return false;
+    };
+    if !dir.join("fuel-stop").is_file() {
+        return false;
+    }
+    let Ok(Claim::Owner(pid)) = claim(&dir) else {
+        return false;
+    };
+    stop_marker_matches(&dir, run, pid)
+}
+
+fn stop_marker_matches(dir: &Path, run: &str, pid: u32) -> bool {
+    let expected = format!("{run}/{pid}");
+    read_marker_bounded(dir, "fuel-stop", expected.len())
+        .is_ok_and(|marker| marker.as_deref() == Some(expected.as_bytes()))
 }
 
 fn segment(dir: &Path, token: LeaseToken) -> PathBuf {
@@ -602,6 +621,22 @@ mod tests {
         assert!(request_fuel_stop(&home, other).is_err());
         finish_wrapper(&home, run, 101, false).unwrap();
         assert!(!fuel_stop_requested(&home, run, 101));
+        assert!(recorded_fuel_stop(&home, run));
+        assert!(!recorded_fuel_stop(&home, other));
+        let dir = run_dir(&home, run).unwrap();
+        fs::write(dir.join("wrapper"), b"102").unwrap();
+        assert!(!recorded_fuel_stop(&home, run));
+        fs::write(dir.join("wrapper"), b"101").unwrap();
+        let path = dir.join("fuel-stop");
+        fs::write(&path, [marker.as_slice(), b"!"].concat()).unwrap();
+        assert!(!recorded_fuel_stop(&home, run));
+        let saved = dir.join("previous");
+        fs::rename(&path, &saved).unwrap();
+        fs::write(&saved, &marker).unwrap();
+        match vapor_os::update::symlink(&saved, &path) {
+            Ok(()) => assert!(!recorded_fuel_stop(&home, run)),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::Unsupported),
+        }
         fs::remove_dir_all(home).unwrap();
     }
 

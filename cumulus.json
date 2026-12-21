@@ -3469,19 +3469,24 @@
     },
     "mission.result": {
       "maxAgeDays": 120,
-      "statement": "The host records an exit if the wrapper finishes without a checkpoint. The pass can have a measured price. A newer brief keeps its wake.",
+      "statement": "The host records an exit if the wrapper finishes without a checkpoint. The result identifies a live fuel crossing. History shows a recorded stop request separately from the checkpoint and price, including older passes with surviving evidence. A newer brief keeps its wake.",
       "sources": [
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "async fn reconcile_mission(", "end": "self.settle_mission(db, r, now, measured(&home, &r.run))"}},
         {"path": "crates/vapor-providers/src/mission_receipts.rs", "range": {"start": "fn validate_pid(pid: u32) -> io::Result<u32> {", "end": "pub fn record_rex(home: &Path, run: &str, session: &str, block: &str) -> io::Result<()> {"}},
-        {"path": "crates/vapord/src/missions.rs", "range": {"start": "if run.checkpoint.is_none() {", "end": "db.mission_checkpoint(&host,&checkpoint,now)?;"}},
+        {"path": "crates/vapord/src/missions.rs", "range": {"start": "if run.checkpoint.is_none() {", "end": "db.mission_checkpoint_on_exit(&host, &run.run.id, now)?;"}},
+        {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "pub fn mission_checkpoint_on_exit(", "end": "return Err(\"Mission checkpoint conflict\".into());"}},
+        {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "const RUN_COLS: &str = \"id,mission_id,reserve,started,launch_claimed,checkpoint,settled,actual,brief_generation,admission,retry_count,retry_at,price_basis,", "end": "fuel_stop_pending: row.get_i64(13) != 0,"}},
+        {"path": "crates/vapor-providers/src/mission_receipts.rs", "range": {"start": "pub fn recorded_fuel_stop(home: &Path, run: &str) -> bool {", "end": "fn segment(dir: &Path, token: LeaseToken) -> PathBuf {"}},
+        {"path": "crates/vapord/src/missions.rs", "range": {"start": "\"fuel_stop_requested\": entry.fuel_stop_pending", "end": "|| (entry.launch_claimed && mission_receipts::recorded_fuel_stop(&home, &run.id)),"}},
+        {"path": "crates/vapor/src/mission_panel.rs", "range": {"start": "let stop = match pass.get(\"fuel_stop_requested\") {", "end": "rows.push(format!(\"{stop}{status} · {charge}\"));"}},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "if entry.actual_microfuel.is_some() {", "end": "return \"measured\";"}},
         {"path": "crates/vapord/src/missions.rs", "line": "\"checkpoint\": entry.checkpoint,"},
         {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "s.mission.last_result = Some(checkpoint.result.clone());", "end": "s.mission.brief.wake = checkpoint.next_wake.clone();"}},
         {"path": "crates/vapor-proto/src/missions.rs", "range": {"start": "pub struct MissionCheckpoint {", "end": "pub result: String,"}},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "if !run.estimated_settlement || actual.is_some() {", "end": "db.mission_settle_receipt(&host, &run.run.id, actual, now)?;"}}
       ],
-      "terms": ["before recording its checkpoint", "checkpoint.result"],
-      "review": "Let the same priced fixture exit with and without an agent checkpoint. Inspect the state, result, and next wake in pass history. Edit the brief after launch and check which wake survives.",
+      "terms": ["before recording its checkpoint", "checkpoint.result", "fuel_stop_requested"],
+      "review": "Let the same priced fixture exit with and without an agent checkpoint. Compare a live fuel stop before and after final pricing with an overrun observed only at exit. Inspect an older result, the local and relay history and the next wake. Edit the brief after launch and check which wake survives.",
       "dependsOn": ["mission.commands"]
     },
     "mission.history": {

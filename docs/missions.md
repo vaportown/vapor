@@ -193,7 +193,13 @@ Pausing or editing the Mission or asking a person cancels the reminder up to the
 A `checkpoint_reminder` value of `submitted` confirms submission of the reminder. With `delivery_unconfirmed`, inspect the session before sending anything. Neither value tells you whether the agent recorded a checkpoint.
 
 <!-- claim[mission.result] -->
-Read `checkpoint.result` in the pass history. When a session exits without an agent checkpoint, the host starts the result with `The session exited before recording its checkpoint.` The pass can show `measured` if Trail priced the session. The host sets a manual wake unless you edited the brief during the pass. Review the session before waking the Mission again.
+Read `checkpoint.result` in the pass history. When a session exits without an agent checkpoint, the host records `The session exited before recording its checkpoint.` If Vapor requested a fuel stop, the host starts the result with the reason. The host sets a manual wake unless you edited the brief during the pass.
+
+<!-- claim[mission.result] -->
+Look for `fuel_stop_requested` in the same pass. A value of `true` means Vapor recorded a request to stop after the pass crossed the Mission’s available fuel. A request can arrive after the agent saves a checkpoint. Check the session and fuel balance before waking the Mission again.
+
+<!-- claim[mission.result] -->
+Older hosts omit this field. An updated host can show **Fuel stop requested** for an older pass with a surviving record, leaving its original result intact. A value of `false` means the host found no evidence of a request. The pass can still show `measured` if Trail priced it.
 
 ### Coordinate a work item in Vapor Forum
 

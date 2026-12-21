@@ -307,11 +307,12 @@
         {"action":"Propose an app on the active Mission. Try a different Mission and an arbitrary installation ID.","expect":"Only the current Mission accepts the proposal. An identical retry keeps a single copy."},
         {"action":"Pause and checkpoint the pass. Repeat the context request and try reading and editing its Mission tabs.","expect":"The host denies every request from the old pass."},
         {"action":"Answer the pass's Forum question, then resume when the host has fuel.","expect":"The next pass receives the answer and its own session identity."},
+        {"action":"Cross the available fuel during a pass. Check its history before and after a delayed receipt.","expect":"The stop request and recovery advice stay with that pass. Its final price replaces the hold. A funded wake starts exactly one more pass."},
         {"action":"Read the first chapter while the helper starts and finishes the next summary.","expect":"The session shows the pending turn, then its published summary, without an empty response."},
         {"action":"Change the source of an earlier turn.","expect":"The session hides the chapter and the reply excerpt."}
       ],
       "run":["python3","scripts/test-mission-lifecycle.py","target/debug"],
-      "sources":["scripts/test-mission-lifecycle.py","crates/vapor/src/guide.md","scripts/test-turn-system-mission.py","crates/vapord/src/chapter_history.rs","crates/vapord/src/missions.rs","crates/vapor-store/src/missions.rs"]
+      "sources":["scripts/test-mission-lifecycle.py","scripts/test-mission-fuel.py","crates/vapor/src/guide.md","scripts/test-turn-system-mission.py","crates/vapord/src/chapter_history.rs","crates/vapord/src/missions.rs","crates/vapor-store/src/missions.rs","crates/vapor-providers/src/mission_receipts.rs","crates/vapor/src/mission_panel.rs"]
     },
     "steer-mission": {
       "title": "Read a Mission and decide when it returns",

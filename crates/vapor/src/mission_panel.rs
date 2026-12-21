@@ -102,7 +102,12 @@ fn pass_page(data: &Value, after: Option<&str>) -> Option<Page> {
                 pass["reserved_microfuel"].as_u64()? as f64 / 1e6
             )
         };
-        rows.push(format!("{status} · {charge}"));
+        let stop = match pass.get("fuel_stop_requested") {
+            Some(Value::Bool(true)) => "Fuel stop requested · ",
+            Some(Value::Bool(false)) | None => "",
+            _ => return None,
+        };
+        rows.push(format!("{stop}{status} · {charge}"));
         // Older daemons omit route evidence. The host bounds each pass at
         // 128 segments, with no separate cursor for these nested rows.
         if let Some(routes) = pass.get("routes") {
@@ -426,6 +431,28 @@ mod tests {
                 "capacity_microfuel":60000000, "estimate_microfuel":10000000, "wake":{"kind":"manual"}},
             "balance_microfuel":20000000, "goals":[], "pending_wake":false
         })).unwrap()
+    }
+
+    #[test]
+    fn fuel_stop_history_keeps_price_and_does_not_guess_from_spend_or_older_hosts() {
+        let mut data = serde_json::json!({"passes":[
+            {"id":"a","state":"estimated","reserved_microfuel":40_000_000,"fuel_stop_requested":true},
+            {"id":"b","state":"measured","actual_microfuel":60_000_000,"fuel_stop_requested":true},
+            {"id":"c","state":"measured","actual_microfuel":90_000_000,"fuel_stop_requested":false},
+            {"id":"d","state":"measured","actual_microfuel":99_000_000}
+        ]});
+        let page = pass_page(&data, None).unwrap();
+        assert_eq!(
+            page.rows,
+            [
+                "Fuel stop requested · estimated · 40.00 reserved",
+                "Fuel stop requested · measured · 60.00 used",
+                "measured · 90.00 used",
+                "measured · 99.00 used",
+            ]
+        );
+        data["passes"][0]["fuel_stop_requested"] = Value::from("true");
+        assert!(pass_page(&data, None).is_none());
     }
 
     // spec[verify mission.reference.host-qualified+2]

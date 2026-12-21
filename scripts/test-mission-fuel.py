@@ -43,7 +43,11 @@ def settle(home, run, view, history, eventually):
     assert (run / "finished").read_text() == "failed"
     assert (run / "fuel-stop").read_text() == f"{run.name}/" + (run / "wrapper").read_text()
     assert passes[0]["id"] == run.name and passes[0]["actual_microfuel"] is None
+    assert passes[0]["fuel_stop_requested"] is True
+    result = passes[0]["checkpoint"]["result"]
+    assert result.startswith("Vapor requested a stop") and "fuel budget" in result
     state = view()
+    assert state["last_result"] == result and state["brief"]["wake"] == {"kind": "manual"}
     earlier = sum(p["actual_microfuel"] for p in passes[1:])
     balance = state["brief"]["capacity_microfuel"] - earlier - 500_000_000
     assert state["balance_microfuel"] == balance < 0 and not state["active_run_id"]
@@ -71,6 +75,7 @@ def settle(home, run, view, history, eventually):
 
     final = eventually(settled, "the host did not settle the delayed receipt", 60)
     assert final["actual_microfuel"] == 500_150_000
+    assert final["fuel_stop_requested"] is True and final["checkpoint"]["result"] == result
     state = view()
     assert state["balance_microfuel"] == balance - 150_000 and not state["active_run_id"]
     assert len((home / "wrappers").read_text().splitlines()) == 3

@@ -12086,22 +12086,64 @@
       "expectBroken": ["mission.private"]
     },
     "mission.exit-result": {
-      "path": "crates/vapord/src/missions.rs",
-      "before": "The session exited before recording its checkpoint.",
+      "path": "crates/vapor-store/src/missions.rs",
+      "before": "The session exited before recording its checkpoint. Review the session before waking this Mission.",
       "after": "The agent saved a checkpoint.",
       "expect": ["mission.result"],
       "expectBroken": []
     },
-    "mission.manual-recovery": {
+    "mission.fuel-stop-result": {
+      "path": "crates/vapor-store/src/missions.rs",
+      "before": "result: if run.fuel_stop_pending {",
+      "after": "result: if run.launch_claimed {",
+      "expect": ["mission.result"],
+      "expectBroken": []
+    },
+    "mission.fuel-stop-crossing": {
+      "path": "crates/vapor-store/src/missions.rs",
+      "before": "fuel_stop_pending: row.get_i64(13) != 0,",
+      "after": "fuel_stop_pending: row.get_i64(4) != 0,",
+      "expect": ["mission.result"],
+      "expectBroken": ["mission.result"]
+    },
+    "mission.fuel-stop-marker": {
+      "path": "crates/vapor-providers/src/mission_receipts.rs",
+      "before": "marker.as_deref() == Some(expected.as_bytes())",
+      "after": "marker.is_some()",
+      "expect": ["mission.fuel", "mission.result"],
+      "expectBroken": []
+    },
+    "mission.fuel-stop-history": {
       "path": "crates/vapord/src/missions.rs",
-      "before": "                    next_wake: MissionWake::Manual,",
-      "after": "                    next_wake: MissionWake::At { at_secs: now },",
+      "before": "\"fuel_stop_requested\": entry.fuel_stop_pending",
+      "after": "\"fuel_stop_requested\": entry.launch_claimed",
+      "expect": ["mission.result"],
+      "expectBroken": ["mission.result"]
+    },
+    "mission.fuel-stop-panel": {
+      "path": "crates/vapor/src/mission_panel.rs",
+      "before": "Some(Value::Bool(true)) => \"Fuel stop requested · \",",
+      "after": "Some(Value::Bool(true)) => \"\",",
+      "expect": ["mission.result"],
+      "expectBroken": []
+    },
+    "mission.fuel-stop-document": {
+      "kind": "document",
+      "path": "docs/missions.md",
+      "before": "leaving its original result intact",
+      "after": "overwriting its original result",
+      "expect": ["mission.result"]
+    },
+    "mission.manual-recovery": {
+      "path": "crates/vapor-store/src/missions.rs",
+      "before": "                next_wake: MissionWake::Manual,",
+      "after": "                next_wake: MissionWake::At { at_secs: now },",
       "expect": ["mission.result"],
       "expectBroken": []
     },
     "mission.exit-record": {
       "path": "crates/vapord/src/missions.rs",
-      "before": "db.mission_checkpoint(&host,&checkpoint,now)?;",
+      "before": "db.mission_checkpoint_on_exit(&host, &run.run.id, now)?;",
       "after": "return Ok(());",
       "expect": ["mission.result"],
       "expectBroken": ["mission.result"]

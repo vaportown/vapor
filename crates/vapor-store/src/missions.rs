@@ -44,6 +44,10 @@ pub struct StoredMissionRun {
     pub retry_count: u32,
     pub retry_at_secs: u64,
     pub actual_microfuel: Option<i64>,
+    // The live meter's durable stop is retired when a final price arrives.
+    // This is local accounting evidence, never an instruction to a wrapper.
+    #[serde(skip)]
+    pub fuel_stop_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_basis: Option<String>,
 }
@@ -967,7 +971,8 @@ fn page_limit(limit: usize) -> Result<SqlVal, String> {
     Ok((limit as i64).into())
 }
 
-const RUN_COLS: &str = "id,mission_id,reserve,started,launch_claimed,checkpoint,settled,actual,brief_generation,admission,retry_count,retry_at,price_basis";
+const RUN_COLS: &str = "id,mission_id,reserve,started,launch_claimed,checkpoint,settled,actual,brief_generation,admission,retry_count,retry_at,price_basis,
+    EXISTS(SELECT 1 FROM mission_fuel_stops WHERE run_id=mission_runs.id)";
 fn run_identity(row: &SqlRow) -> MissionRun {
     MissionRun {
         id: row.get_string(0),
@@ -989,6 +994,7 @@ fn run_value(row: &SqlRow) -> Result<StoredMissionRun, String> {
         estimated_settlement: row.get_i64(6) != 0 && actual.is_none(),
         actual_microfuel: actual,
         price_basis: row.get_opt_string(12),
+        fuel_stop_pending: row.get_i64(13) != 0,
     })
 }
 fn run_row(db: &SqliteConn, host: &str, id: &str) -> Result<Option<SqlRow>, String> {
@@ -1262,13 +1268,10 @@ impl VaporStore {
     pub fn mission_checkpoint_from_pass(
         &self,
         host: &str,
-        incoming: &MissionCheckpoint,
+        checkpoint: &MissionCheckpoint,
         claude_only: bool,
         now: u64,
     ) -> Result<Mission, String> {
-        let mut original = incoming.clone();
-        let summary = original.summary.take();
-        let checkpoint = &original;
         if checkpoint.result.trim().is_empty()
             || checkpoint.result.len() > 65536
             || checkpoint.goals.len() > 128
@@ -1285,15 +1288,52 @@ impl VaporStore {
             }
             wake => validate_wake(wake)?,
         }
+        self.store_checkpoint(host, &checkpoint.run_id, Some(checkpoint), claude_only, now)
+    }
+
+    /// Called only after observing the wrapper's exit. The live meter may have
+    /// recorded a stop since the supervisor read this run. Resolve the cause
+    /// and preserve any racing agent checkpoint in the same transaction.
+    pub fn mission_checkpoint_on_exit(
+        &self,
+        host: &str,
+        id: &str,
+        now: u64,
+    ) -> Result<Mission, String> {
+        self.store_checkpoint(host, id, None, false, now)
+    }
+
+    fn store_checkpoint(
+        &self,
+        host: &str,
+        id: &str,
+        submitted: Option<&MissionCheckpoint>,
+        claude_only: bool,
+        now: u64,
+    ) -> Result<Mission, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
             return Err("Mission run belongs to another host".into());
         }
         guard.conn.with_tx(|db| {
-            let row = run_row(db, host, &checkpoint.run_id)?
+            let row = run_row(db, host, id)?
                 .ok_or("Mission run not found on this host")?;
             let run = run_value(&row)?;
             let mut s = require(db, host, &run.run.mission_id, now)?;
+            let mut original = submitted.cloned().unwrap_or_else(|| MissionCheckpoint {
+                run_id: id.into(),
+                result: if run.fuel_stop_pending {
+                    "Vapor requested a stop when this pass exceeded the Mission’s fuel budget. The session exited before recording its checkpoint. Check the work and fuel before waking this Mission."
+                } else {
+                    "The session exited before recording its checkpoint. Review the session before waking this Mission."
+                }.into(),
+                summary: None,
+                goals: run.admission.goals.clone(),
+                next_work_class: None,
+                next_wake: MissionWake::Manual,
+            });
+            let summary = original.summary.take();
+            let checkpoint = &original;
             if let Some(prior) = run.checkpoint {
                 if prior != *checkpoint {
                     return Err("Mission checkpoint conflict".into());
