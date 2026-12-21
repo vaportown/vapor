@@ -94,15 +94,27 @@ fn pass_page(data: &Value, after: Option<&str>) -> Option<Page> {
         }
         last = Some(id);
         let status = pass["state"].as_str()?.replace('_', " ");
+        let requested = match pass.get("fuel_stop_requested") {
+            Some(Value::Bool(yes)) => *yes,
+            None => false,
+            _ => return None,
+        };
         let charge = if let Some(actual) = pass["actual_microfuel"].as_u64() {
             format!("{:.2} used", actual as f64 / 1e6)
         } else {
-            format!(
-                "{:.2} reserved",
-                pass["reserved_microfuel"].as_u64()? as f64 / 1e6
-            )
+            let reserved = pass["reserved_microfuel"].as_u64()? as f64 / 1e6;
+            if requested && status == "estimated" {
+                format!("{reserved:.2} reserved at launch")
+            } else {
+                format!("{reserved:.2} reserved")
+            }
         };
-        rows.push(format!("{status} · {charge}"));
+        let stop = if requested {
+            "Fuel stop requested · "
+        } else {
+            ""
+        };
+        rows.push(format!("{stop}{status} · {charge}"));
         // Older daemons omit route evidence. The host bounds each pass at
         // 128 segments, with no separate cursor for these nested rows.
         if let Some(routes) = pass.get("routes") {
@@ -426,6 +438,34 @@ mod tests {
                 "capacity_microfuel":60000000, "estimate_microfuel":10000000, "wake":{"kind":"manual"}},
             "balance_microfuel":20000000, "goals":[], "pending_wake":false
         })).unwrap()
+    }
+
+    #[test]
+    fn fuel_stop_history_keeps_price_and_does_not_guess_from_spend_or_older_hosts() {
+        let mut data = serde_json::json!({"passes":[
+            {"id":"a","state":"estimated","reserved_microfuel":40_000_000,"fuel_stop_requested":true},
+            {"id":"b","state":"measured","actual_microfuel":60_000_000,"fuel_stop_requested":true},
+            {"id":"c","state":"measured","actual_microfuel":90_000_000,"fuel_stop_requested":false},
+            {"id":"d","state":"measured","actual_microfuel":99_000_000},
+            {"id":"e","state":"running","reserved_microfuel":5_000_000,"fuel_stop_requested":true},
+            {"id":"f","state":"estimated","reserved_microfuel":1_000_000,"fuel_stop_requested":false},
+            {"id":"g","state":"estimated","reserved_microfuel":2_000_000}
+        ]});
+        let page = pass_page(&data, None).unwrap();
+        assert_eq!(
+            page.rows,
+            [
+                "Fuel stop requested · estimated · 40.00 reserved at launch",
+                "Fuel stop requested · measured · 60.00 used",
+                "measured · 90.00 used",
+                "measured · 99.00 used",
+                "Fuel stop requested · running · 5.00 reserved",
+                "estimated · 1.00 reserved",
+                "estimated · 2.00 reserved",
+            ]
+        );
+        data["passes"][0]["fuel_stop_requested"] = Value::from("true");
+        assert!(pass_page(&data, None).is_none());
     }
 
     // spec[verify mission.reference.host-qualified+2]

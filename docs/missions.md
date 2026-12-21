@@ -110,7 +110,7 @@ Use Vapor 0.7.2 or later on the execution host to read or replace a shared allow
 
 Spare capacity adds a condition to the Mission's allowance. It needs a recent meter reading, a matching reference price, and a forecast for that harness. A stale meter, an unknown price, or a distant reset keeps the pass waiting. If you remove and reimport a harness, Vapor waits for a reading from the new enrollment. Use `vapor mission spare guide off` to remove the condition from the brief.
 
-In pass history, **measured** means Trail could price the linked native sessions and their workers. **Estimated** means Vapor is waiting for a complete receipt. It holds the reserved amount or the spending that triggered a stop, whichever is higher. A later receipt corrects the balance at the original settlement time, accounting for intervening grants, refills, and passes.
+In pass history, **measured** means Trail could price the linked native sessions and their workers. **Estimated** means Vapor is waiting for a complete receipt. After a fuel stop, **reserved at launch** shows the original reservation. Vapor holds the reserved amount or the spending that triggered a stop, whichever is higher. A later receipt corrects the balance at the original settlement time, accounting for intervening grants, refills, and passes.
 
 ## Choose the model
 
@@ -193,7 +193,13 @@ Pausing or editing the Mission or asking a person cancels the reminder up to the
 A `checkpoint_reminder` value of `submitted` confirms submission of the reminder. With `delivery_unconfirmed`, inspect the session before sending anything. Neither value tells you whether the agent recorded a checkpoint.
 
 <!-- claim[mission.result] -->
-Read `checkpoint.result` in the pass history. When a session exits without an agent checkpoint, the host starts the result with `The session exited before recording its checkpoint.` The pass can show `measured` if Trail priced the session. The host sets a manual wake unless you edited the brief during the pass. Review the session before waking the Mission again.
+Read `checkpoint.result` in the pass history. When a session exits without an agent checkpoint, the host records `The session exited before recording its checkpoint.` If Vapor requested a fuel stop, the host starts the result with the reason. The host sets a manual wake unless you edited the brief during the pass.
+
+<!-- claim[mission.result] -->
+Look for `fuel_stop_requested` in the same pass. A value of `true` means Vapor recorded a request to stop after the pass crossed the Mission’s available fuel. A request can arrive after the agent saves a checkpoint. Check the session and fuel balance before waking the Mission again.
+
+<!-- claim[mission.result] -->
+Older hosts omit this field. An updated host can show **Fuel stop requested** for an older pass with a surviving record, leaving its original result intact. A value of `false` means the host found no evidence of a request. The pass can still show `measured` if Trail priced it.
 
 ### Coordinate a work item in Vapor Forum
 

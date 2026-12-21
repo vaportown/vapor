@@ -245,6 +245,8 @@ async fn passes(
                         "work_class": entry.admission.pass_work_class(),
                         "project": entry.admission.brief.project,
                         "launch_claimed": entry.launch_claimed,
+                        "fuel_stop_requested": entry.fuel_stop_pending
+                            || (entry.launch_claimed && mission_receipts::recorded_fuel_stop(&home, &run.id)),
                         "checkpoint": entry.checkpoint,
                         "estimated_settlement": entry.estimated_settlement,
                         "actual_microfuel": entry.actual_microfuel,
@@ -836,15 +838,7 @@ impl DaemonState {
         // owner grants. Keep its database transaction off the async executor.
         crate::blocking::run(move || {
             if run.checkpoint.is_none() {
-                let checkpoint = MissionCheckpoint {
-                    run_id: run.run.id.clone(),
-                    result: "The session exited before recording its checkpoint. Review the session before waking this Mission.".into(),
-                    summary: None,
-                    goals: run.admission.goals.clone(),
-                    next_work_class: None,
-                    next_wake: MissionWake::Manual,
-                };
-                db.mission_checkpoint(&host,&checkpoint,now)?;
+                db.mission_checkpoint_on_exit(&host, &run.run.id, now)?;
             }
             if !run.estimated_settlement || actual.is_some() {
                 db.mission_settle_receipt(&host, &run.run.id, actual, now)?;
@@ -864,8 +858,10 @@ impl DaemonState {
                     Some(&format!("run/{}", run.run.id)),
                 );
             }
-            Ok::<_,String>(())
-        }).await.map_err(|err|err.to_string())??;
+            Ok::<_, String>(())
+        })
+        .await
+        .map_err(|err| err.to_string())??;
         Ok(())
     }
 

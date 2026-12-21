@@ -554,6 +554,12 @@ else:
                 assert (overrun/"fuel-stop").read_text() == f"{overrun.name}/{owner}"
                 assert (overrun/"finished").read_bytes() == b"failed", "a live stop must report interruption"
                 assert history()[0]["actual_microfuel"] == 500_000_000
+                stopped, second, first = history()
+                assert stopped["fuel_stop_requested"] is True
+                assert second["fuel_stop_requested"] is first["fuel_stop_requested"] is False
+                result = stopped["checkpoint"]["result"]
+                assert result.startswith("Vapor requested a stop") and "fuel budget" in result
+                assert "before recording its checkpoint" in result and result == view()["last_result"]
                 assert view()["brief"]["wake"]=={"kind":"manual"}
                 assert len((home/"wrappers").read_text().splitlines())==3
                 spent = sum(p["actual_microfuel"] for p in history())
@@ -580,6 +586,8 @@ else:
                 final = history()[0]
                 assert (home/"funded-native").read_text() == final["id"]
                 assert final["reserved_microfuel"] == estimate
+                assert final["fuel_stop_requested"] is False
+                assert history()[1]["fuel_stop_requested"] is True
                 assert view()["balance_microfuel"] == estimate - final["actual_microfuel"]
                 assert len((home/"wrappers").read_text().splitlines()) == 4
             except BaseException:

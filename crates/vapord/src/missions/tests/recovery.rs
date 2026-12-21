@@ -35,6 +35,135 @@ fn claimed(state: &DaemonState, pid: u32, checkpoint: bool) -> MissionRun {
     run
 }
 
+async fn first_pass(state: &DaemonState) -> Value {
+    let mut local = None;
+    for direct in [true, false] {
+        let response = routes(direct)
+            .with_state(state.clone())
+            .oneshot(
+                Request::get("/v1/missions/guide/passes?limit=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let data: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let pass = data["passes"][0].clone();
+        if let Some(expected) = &local {
+            assert_eq!(expected, &pass, "the relay must show the same pass");
+        }
+        local = Some(pass);
+    }
+    local.unwrap()
+}
+
+// spec[verify mission.fuel.stop]
+#[tokio::test]
+async fn fuel_stop_recovery_reads_the_committed_crossing_and_preserves_newer_wakes() {
+    let home = tempfile::tempdir().unwrap();
+    let state =
+        DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+    let host = &state.host_id().0;
+    let db = state.vapor_store().unwrap();
+    let run = claimed(&state, std::process::id(), false);
+    let stale = db.mission_run(host, &run.id).unwrap().unwrap();
+    let mut edit = db.mission(host, "guide", 100).unwrap().unwrap();
+    edit.brief.wake = MissionWake::At { at_secs: 800 };
+    db.mission_command(
+        host,
+        &MissionCommand {
+            request_id: "changed".into(),
+            host: host.clone(),
+            mission_id: edit.id,
+            expected_revision: edit.revision,
+            action: MissionAction::Edit {
+                brief: edit.brief.clone(),
+            },
+        },
+        101,
+    )
+    .unwrap();
+    // The pass reserved 40. Even spending exactly the available 100 is allowed.
+    let crosses = |amount| {
+        db.mission_request_fuel_stop(
+            host,
+            &run.id,
+            &MeasuredFuel::new(amount, None).unwrap(),
+            102,
+        )
+        .unwrap()
+    };
+    assert!(!crosses(100));
+    assert!(crosses(101));
+    // The host can restart after recording the crossing, before the wrapper
+    // sees a stop marker. Recovery cannot rely on its original snapshot.
+    mission_receipts::finish_wrapper(home.path(), &run.id, std::process::id(), false).unwrap();
+    state.reconcile_mission(&db, &stale, 103).await.unwrap();
+    let m = db.mission(host, "guide", 103).unwrap().unwrap();
+    assert_eq!(m.brief.wake, edit.brief.wake);
+    assert_eq!(m.balance_microfuel, -1);
+    let result = m.last_result.unwrap();
+    assert!(result.starts_with("Vapor requested a stop"), "{result}");
+    assert!(result.contains("fuel budget"));
+    assert!(result.contains("before recording its checkpoint"));
+    assert!(!result.contains("40"));
+    let pass = first_pass(&state).await;
+    assert_eq!(pass["state"], "estimated");
+    assert_eq!(pass["fuel_stop_requested"], true);
+    assert_eq!(pass["checkpoint"]["result"], result);
+    assert_eq!(pass["checkpoint"]["next_wake"]["kind"], "manual");
+    state.reconcile_mission(&db, &stale, 104).await.unwrap();
+    assert_eq!(
+        db.mission(host, "guide", 104).unwrap().unwrap().revision,
+        m.revision
+    );
+}
+
+// spec[verify mission.fuel.stop]
+#[tokio::test]
+async fn fuel_stop_history_survives_pricing_without_replacing_old_results() {
+    for (checkpoint, stop) in [(true, true), (false, true), (false, false)] {
+        let home = tempfile::tempdir().unwrap();
+        let state =
+            DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+        let host = &state.host_id().0;
+        let db = state.vapor_store().unwrap();
+        let run = claimed(&state, std::process::id(), checkpoint);
+        if stop {
+            let charge = MeasuredFuel::new(101, None).unwrap();
+            assert!(
+                db.mission_request_fuel_stop(host, &run.id, &charge, 101)
+                    .unwrap()
+            );
+            mission_receipts::request_fuel_stop(home.path(), &run.id).unwrap();
+        }
+        assert_eq!(first_pass(&state).await["fuel_stop_requested"], stop);
+        mission_receipts::finish_wrapper(home.path(), &run.id, std::process::id(), false).unwrap();
+        if !checkpoint {
+            // Earlier hosts recorded this same text for both exits.
+            db.mission_checkpoint(host, &MissionCheckpoint {
+                run_id: run.id.clone(),
+                result: "The session exited before recording its checkpoint. Review the session before waking this Mission.".into(),
+                summary: None, goals: vec![], next_wake: MissionWake::Manual, next_work_class: None,
+            }, 102).unwrap();
+        }
+        let saved = db.mission_run(host, &run.id).unwrap().unwrap();
+        // Even the control has a negative final balance. Price alone cannot prove a stop.
+        db.mission_settle(host, &run.id, Some(125), 103).unwrap();
+        let before = db.mission(host, "guide", 104).unwrap().unwrap();
+        let pass = first_pass(&state).await;
+        assert_eq!(pass["state"], "measured");
+        assert_eq!(pass["actual_microfuel"], 125);
+        assert_eq!(pass["fuel_stop_requested"], stop);
+        assert_eq!(pass["checkpoint"], json!(saved.checkpoint));
+        assert_eq!(pass["checkpoint"]["result"], json!(before.last_result));
+        assert_eq!(db.mission(host, "guide", 104).unwrap().unwrap(), before);
+    }
+}
+
 // spec[verify mission.supervision.lost-observed] spec[verify mission.end.no-start-while-ending]
 #[tokio::test]
 async fn lost_wrapper_recovers_once_without_rex_or_a_second_pass() {
