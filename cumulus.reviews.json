@@ -379,9 +379,9 @@
   },
   "mission.fuel": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "I ran the 35b9b315 package with Trail 0.6.16. A 500-fuel pass continued at equality and stopped one microfuel over, including a separate restart test. The host held 500 during an open turn and settled 500.15 on that pass. List and show agreed with zero daily refill. The grant retry, cap, and late-receipt replays passed. Restoring 42 fuel at 60 per day takes 60,480 seconds.",
-    "fingerprint": "9e6af441a8444c6d6cd86a1a8d4aefedad929ab2eab6250909646eeadc7879d2"
+    "date": "2026-12-21",
+    "evidence": "The create example sets 90 capacity, 30 reserved and 60 per day. After using 42 from 30, adding 42 to reach 30 takes 60,480 seconds. In the Linux recovery test reserving 40 microfuel left the same pass running at exactly 100 microfuel and triggered a stop at 101. The earlier 624 store tests cover reopen, refill, cap, grant retry and late receipts. The isolated 0.7.82 lifecycle checked debt, list and show with zero refill and a single funded wake. With signed Trail 0.6.17, repeated synthetic Opus reads stayed at 20 and a missing tool delayed final pricing.",
+    "fingerprint": "5b9b984a754f386cef2a0800d52a87cb88f01629f7be1058ae44dfe8f0eebb21"
   },
   "mission.history": {
     "assessment": "supported",
@@ -421,15 +421,15 @@
   },
   "mission.replay": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Ran vlint walk mission-lifecycle against the 0.7.59 staged runtime and Trail 0.6.12 with a synthetic provider and isolated socket. Restart, Forum answer, spare capacity, grants, digest, automatic summaries and Keep passed. A compact read spanning the start or publication of the next summary matched the fresh read, and editing an earlier turn removed the chapter and excerpt.",
-    "fingerprint": "32f0c6e964879b4d7b867835b59b069f73e075e5bf06482cc1b4088f9a0ff700"
+    "date": "2026-12-21",
+    "evidence": "The pinned journey invokes test-mission-lifecycle.py from the repository root. I checked both case commands and Trail staging. In the isolated Linux ARM64 guest, the 0.7.82 replay with Trail 0.6.17 exercised restart, recovery, Forum answers, pricing and one funded wake. Both updated cases on signed 0.7.83 reached the expected missing field after the live crossing. The new recovery tests on aab674e7 plus the pass changes confirmed the stop and the retained result. All inputs were synthetic.",
+    "fingerprint": "e4d341b7a37504e8e7181366ba835923bf14f4d89f82f2d6e8c935ea5fea0e59"
   },
   "mission.result": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "With the 35b9b315 package and Trail 0.6.16 I priced the same response three times at 160,000 microfuel. With a checkpoint the pass retained its question. Without one, history recorded the exit message and a manual wake. After an edit during the pass the brief kept the new event wake while the exit checkpoint recorded manual.",
-    "fingerprint": "b6a63db443a9285a9da8bda3e2402bdfde6c886d02d295ac0aa9cd47463f38b8"
+    "date": "2026-12-21",
+    "evidence": "The first Linux ARM64 candidate on aab674e7 passed eleven focused tests. Both direct and relayed histories showed a request at the live crossing and after final pricing. Three passes settled at 125 microfuel with the saved checkpoint, an older exit message and an overrun recognized only on exit. The last had no stop flag. The first two kept the original text. A stale snapshot recovered the stop inside the write transaction and kept a newer wake. Older hosts can omit the flag. Signed 0.7.83 lacked it in both isolated package cases.",
+    "fingerprint": "48b542190776b9393bb615249319278b62f3de637c1449fccfd5b2ba31818696"
   },
   "mission.retry": {
     "assessment": "supported",
