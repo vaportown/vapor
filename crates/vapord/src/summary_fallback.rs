@@ -144,13 +144,13 @@ impl Job<'_> {
     ) -> Result<Receipt, &'static str> {
         let Selection { helper, input } = selected;
         let (generation, prev) = lineage;
-        let verified = self.verify_context(record, generation, prev).await;
+        let verify = self.verify_context(record, generation, prev);
         let reads = self.state.chapter_reads();
         match helper {
             Helper::Subscription(seat) => {
                 let (route, account, lease, headroom) = *seat;
                 let payer = headroom.meter.identity.key.clone();
-                let result = match verified {
+                let result = match verify.await {
                     Ok(()) => {
                         reads
                             .call_digest(
@@ -180,15 +180,21 @@ impl Job<'_> {
                 })
             }
             Helper::Local(model) => {
-                verified?;
+                // Discovery can outlive the grant. Avoid another model probe
+                // if it changed, without repeating the Trail context read.
+                self.check_local_approval().await?;
                 let name = format!("ollama:{}", model.id);
+                let prepared = opencode::prepare(&model, self.grant.max_microfuel, input).await?;
+                // Recheck source and permission after all model discovery.
+                // A refusal here cannot select another helper.
+                verify.await?;
                 let attempt = reads
                     .call_digest(
                         record,
                         prev,
                         preview,
                         self.reserve_local(&name, lineage),
-                        || opencode::run(&model, self.grant.max_microfuel, input),
+                        || prepared.run(),
                     )
                     .await?;
                 Ok(Receipt {
@@ -199,6 +205,22 @@ impl Job<'_> {
                 })
             }
         }
+    }
+
+    async fn check_local_approval(&self) -> Result<(), &'static str> {
+        let Authority::Automatic(approval) = &self.authority else {
+            return Err("withdrawn");
+        };
+        let db = self.db.clone();
+        let approval = approval.clone();
+        crate::blocking::run(move || {
+            db.with_summary_approval(&approval, DaemonState::now_secs(), || ())
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .ok_or("withdrawn")
     }
 
     // spec[impl helper.leased+2]

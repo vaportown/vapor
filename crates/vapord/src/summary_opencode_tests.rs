@@ -8,6 +8,18 @@ use axum::{
 };
 use std::sync::{Arc, Mutex};
 
+async fn run_at(
+    port: u16,
+    model: &LocalModel,
+    max_microfuel: u64,
+    input: &Input<'_>,
+) -> Result<Attempt, &'static str> {
+    prepare_at(port, model, max_microfuel, input)
+        .await?
+        .run()
+        .await
+}
+
 fn input() -> Input<'static> {
     Input {
         turn: 1,
@@ -196,6 +208,10 @@ async fn full_context_wins_then_one_shorter_turn_can_reach_the_same_checked_weig
 // spec[verify helper.small-tier+2] spec[verify helper.no-tools+3]
 #[tokio::test]
 async fn only_the_checked_local_weights_receive_one_tool_free_request() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vapor_search::history::DigestSource;
+    use vapor_store::mission_effects::digest::Reserved;
+    let allowed = Arc::new(AtomicBool::new(true));
     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
     let tags = Arc::new(Mutex::new(json!({"models":[weights()]})));
     let details = Arc::new(Mutex::new(show()));
@@ -211,6 +227,7 @@ async fn only_the_checked_local_weights_receive_one_tool_free_request() {
             "/api/show",
             post({
                 let details = details.clone();
+                let allowed = allowed.clone();
                 move |Json(body): Json<Value>| async move {
                     if body == json!({"model":"zinc:roomy"}) {
                         let mut roomy = show();
@@ -218,6 +235,8 @@ async fn only_the_checked_local_weights_receive_one_tool_free_request() {
                         return Json(roomy);
                     }
                     assert_eq!(body, json!({"model":"copper:small"}));
+                    // Model a grant withdrawn before the metadata reply.
+                    allowed.store(false, Ordering::SeqCst);
                     Json(details.lock().unwrap().clone())
                 }
             }),
@@ -303,6 +322,40 @@ async fn only_the_checked_local_weights_receive_one_tool_free_request() {
         }
         assert!(calls.lock().unwrap().is_empty());
         *details.lock().unwrap() = show();
+        // The earlier selection succeeded, but permission is rechecked at
+        // reservation after /show. Refusal must drop the connection unsent.
+        allowed.store(true, Ordering::SeqCst);
+        let prepared = prepare_at(port, &model, 1, &original).await.unwrap();
+        let source = DigestSource {
+            session_id: "local".into(),
+            exchange_id: "exchange".into(),
+            source_revision: "revision".into(),
+            turn: 1,
+            previous_exchange_id: None,
+            member_exchange_ids: vec![],
+            local_status: None,
+            started_at_secs: 0,
+            project: None,
+        };
+        let reads = crate::prompt_history::chapter_reads::ChapterReads::default();
+        let refused = reads
+            .call_digest(
+                &source,
+                0,
+                (original.request, original.response),
+                async {
+                    Ok(if allowed.load(Ordering::SeqCst) {
+                        Reserved::Granted
+                    } else {
+                        Reserved::Refused("withdrawn")
+                    })
+                },
+                || prepared.run(),
+            )
+            .await;
+        assert!(matches!(refused, Err("withdrawn")));
+        assert!(reads.pending("local").is_none());
+        assert!(calls.lock().unwrap().is_empty());
         let result = run_at(port, &model, 1, &original).await.unwrap();
         assert_eq!(result.usage.unwrap().input_tokens, 101);
         assert_eq!(result.digest.unwrap().turn_summary, "The build passed.");
