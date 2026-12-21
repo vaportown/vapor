@@ -14249,8 +14249,8 @@ mod tests {
         let account = codex_account("codex:local", "Local", Path::new("/fixture/local"), false);
         let model_args = ["-c", "model_reasoning_effort=ultra"];
         let permissions = [
-            "--sandbox",
-            "workspace-write",
+            "-c",
+            r#"sandbox_mode="workspace-write""#,
             "--ask-for-approval",
             "on-request",
             "-c",
@@ -16061,8 +16061,8 @@ esac
         let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("prompt-handoff-sess".to_string());
         let reviewed = [
-            "--sandbox",
-            "workspace-write",
+            "-c",
+            r#"sandbox_mode="workspace-write""#,
             "--ask-for-approval",
             "on-request",
             "-c",
