@@ -2323,34 +2323,40 @@ impl LivePty {
             .map_or(SessionActivity::Idle, |reports| reports.current().activity)
     }
 
-    /// Whether Claude's limit menu has stood on screen for the whole grace period, so work
-    /// the client reports as running no longer holds the session at the limit. Its
-    /// background agents and shells keep the main turn waiting, and agents on the same
-    /// harness stop at the same limit.
+    /// Whether Claude's limit menu or Codex's usage-limit notice has stood on screen for the
+    /// whole grace period, so work the client reports as running no longer holds the session
+    /// at the limit. Background agents and shells keep reporting work after the refusal, and
+    /// agents on the same harness stop at the same limit.
     fn limit_menu_outlasted_background(&self, cls: ScreenClassification) -> bool {
-        self.provider == ProviderKind::Claude
-            && matches!(
-                cls,
-                ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
-            )
+        self.limit_stop_screen(cls)
             && self
                 .limit_menu_since
                 .get()
                 .is_some_and(|since| since.elapsed() >= self.limit_background_grace)
     }
 
-    /// Records when a complete frame first showed Claude's limit menu, and forgets it once a
+    /// Records when a complete frame first showed a limit stop screen, and forgets it once a
     /// complete frame shows anything else.
     fn note_limit_menu(&self, cls: ScreenClassification) {
-        let menu = self.provider == ProviderKind::Claude
-            && matches!(
-                cls,
-                ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
-            );
-        match (menu, self.limit_menu_since.get()) {
+        match (self.limit_stop_screen(cls), self.limit_menu_since.get()) {
             (true, None) => self.limit_menu_since.set(Some(Instant::now())),
             (false, Some(_)) => self.limit_menu_since.set(None),
             _ => {}
+        }
+    }
+
+    /// Claude's limit menu or Codex's usage-limit notice: the client refused the turn, and
+    /// its background agents and shells stop at the same limit on the same harness.
+    fn limit_stop_screen(&self, cls: ScreenClassification) -> bool {
+        match self.provider {
+            ProviderKind::Claude => matches!(
+                cls,
+                ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+            ),
+            ProviderKind::Codex => {
+                cls == ScreenClassification::Codex(CodexState::UsageLimitRefusal)
+            }
+            ProviderKind::Antigravity => false,
         }
     }
 
@@ -2370,6 +2376,13 @@ impl LivePty {
                     reports.allows_limit_dialog()
                 }
             })
+        } else if self.limit_menu_outlasted_background(cls) {
+            // Codex keeps reporting work for sub-agents and background terminals after it
+            // refuses the turn. Once the notice has stood for the grace period, only a
+            // request for the person holds the session.
+            self.reported
+                .as_ref()
+                .is_none_or(|reports| reports.allows_limit_dialog_beside_work())
         } else {
             self.native_activity() == SessionActivity::Idle
         }
@@ -7973,6 +7986,8 @@ struct ScreenView {
     dialog: Option<vapor_vt::ClientDialog>,
     /// Only the person can accept the proposed model.
     model_change: bool,
+    /// Codex's yearly recap card. Escape closes it and changes nothing else.
+    recap_card: bool,
     /// The request for permission the client is waiting on, read structurally.
     approval: Option<ApprovalRequest>,
     /// Claude Code's question about a conversation another account started.
@@ -7990,6 +8005,7 @@ impl Default for ScreenView {
             folder_question: None,
             dialog: None,
             model_change: false,
+            recap_card: false,
             approval: None,
             account_copy: None,
             at_empty_prompt: false,
@@ -8064,6 +8080,7 @@ impl ScreenView {
                 folder_question: None,
                 dialog: None,
                 model_change: false,
+                recap_card: false,
                 approval: None,
                 account_copy: None,
                 at_empty_prompt: false,
@@ -8089,6 +8106,8 @@ impl ScreenView {
             folder_question: read_folder_question_lines(provider, &lines, cols),
             model_change: pty.provider == ProviderKind::Codex
                 && vapor_vt::codex_model_change_lines(&lines),
+            recap_card: pty.provider == ProviderKind::Codex
+                && vapor_vt::codex_recap_card_lines(&lines),
             approval: read_approval_request_lines(provider, &lines, cols),
             account_copy: (pty.provider == ProviderKind::Claude)
                 .then(|| read_account_copy_question_lines(&lines, cols))
@@ -13359,6 +13378,64 @@ mod tests {
         pty.limit_menu_since
             .set(Instant::now().checked_sub(pty.limit_background_grace));
         pty.draw(b"\x1bc");
+        assert!(pty.limit_menu_since.get().is_none());
+    }
+
+    #[test]
+    fn codex_limit_notice_outlasts_background_work_after_the_grace_period() {
+        // spec[verify session.rotation.at-limit]
+        // Regression: two Codex sessions stopped at a weekly limit mid-turn while sub-agents
+        // and a background terminal kept sending `state=working`. The screen read as the
+        // usage-limit notice, yet each report marked the frame stale and the session waited
+        // at the notice for over half an hour with four Codex harnesses free.
+        const WORKING_BG: &[u8] = b"\x1b]7501;state=working:id=agents\x07";
+        const WORKING_TOP: &[u8] = b"\x1b]7501;state=working:app=codex\x07";
+        let notice = || ScreenClassification::Codex(CodexState::UsageLimitRefusal);
+        let codex = || {
+            let (mut pty, tx, out, pace) = idle_handoff_client();
+            pty.provider = ProviderKind::Codex;
+            (pty, tx, out, pace)
+        };
+        for working in [WORKING_BG, WORKING_TOP] {
+            let (mut pty, _tx, _, _) = codex();
+            pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+            pty.draw(working);
+            // Within the grace period the work holds the session.
+            assert!(is_limit_state(ScreenView::read(&pty).classification).is_none());
+            assert!(pty.limit_menu_since.get().is_some());
+            // Once the notice has stood for the grace period, it is the limit to act on.
+            pty.limit_menu_since
+                .set(Instant::now().checked_sub(pty.limit_background_grace));
+            assert_eq!(ScreenView::read(&pty).classification, notice());
+            assert!(pty.limit_activity_allows(notice()));
+        }
+
+        // A question or permission request still holds the session: the person is needed.
+        for blocked in [
+            b"\x1b]7501;state=blocked:app=codex:kind=permission\x07".as_slice(),
+            b"\x1b]7501;state=blocked:app=codex:kind=question\x07".as_slice(),
+        ] {
+            let (mut pty, _tx, _, _) = codex();
+            pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+            pty.draw(blocked);
+            let _ = ScreenView::read(&pty);
+            pty.limit_menu_since
+                .set(Instant::now().checked_sub(pty.limit_background_grace));
+            assert!(
+                is_limit_state(ScreenView::read(&pty).classification).is_none(),
+                "{blocked:?}"
+            );
+        }
+
+        // A working screen restarts the grace period.
+        let (mut pty, _tx, _, _) = codex();
+        pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+        pty.draw(WORKING_BG);
+        let _ = ScreenView::read(&pty);
+        pty.limit_menu_since
+            .set(Instant::now().checked_sub(pty.limit_background_grace));
+        pty.draw(vapor_vt::samples::CODEX_WORKING.as_bytes());
+        let _ = ScreenView::read(&pty);
         assert!(pty.limit_menu_since.get().is_none());
     }
 

@@ -1103,10 +1103,67 @@ pub fn codex_model_change_lines(lines: &[String]) -> bool {
             .is_some_and(|keys| hint_eq_clauses(keys, &["enter/esc continue", "⌃c quit"]))
 }
 
+/// Codex's yearly recap card, shown over a fresh client's editor at launch:
+///
+/// ```text
+///   Your 2026 Codex Recap
+/// › Watch now
+///   Don’t ask again for 2026
+///
+///   ↑↓ choose · enter select · esc dismiss · type to continue
+/// ```
+///
+/// The editor stays drawn beneath it, but Enter selects a choice instead of submitting
+/// a typed prompt. Escape only closes the card. Match the whole card: one pointer, both
+/// choices, the same year in heading and choice, and the client's own key row.
+pub fn codex_recap_card_lines(lines: &[String]) -> bool {
+    let Some(keys) = lines.iter().rposition(|line| {
+        hint_eq_clauses(
+            line.trim(),
+            &[
+                "↑↓ choose",
+                "enter select",
+                "esc dismiss",
+                "type to continue",
+            ],
+        )
+    }) else {
+        return false;
+    };
+    let mut rows = lines[..keys]
+        .iter()
+        .rev()
+        .map(|line| line.trim_end())
+        .filter(|line| !is_blank(line));
+    let (Some(skip), Some(watch), Some(heading)) = (rows.next(), rows.next(), rows.next()) else {
+        return false;
+    };
+    fn pointed(row: &str) -> (bool, &str) {
+        let row = row.trim_start();
+        row.strip_prefix(POINTER.trim_end())
+            .map_or((false, row), |rest| (true, rest.trim_start()))
+    }
+    let (skip_pointed, skip) = pointed(skip);
+    let (watch_pointed, watch) = pointed(watch);
+    let year = |text: &str| {
+        (text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.to_owned())
+    };
+    let skip_year = strip_prefix_norm(skip, "Don't ask again for ").and_then(|y| year(y.trim()));
+    let heading_year = strip_prefix_norm(heading.trim(), "Your ")
+        .and_then(|rest| rest.split_once(' '))
+        .filter(|(_, title)| eq_norm_words(title, "Codex Recap"))
+        .and_then(|(y, _)| year(y));
+    skip_pointed != watch_pointed
+        && eq_norm_words(watch, "Watch now")
+        && skip_year.is_some()
+        && skip_year == heading_year
+}
+
 /// An approval can keep an unchanged editor visible underneath it. It can also
 /// sit in the other pane, where the combined lines no longer match the form.
 pub(crate) fn pane_has_dialog(lines: &[String]) -> bool {
     codex_model_change_lines(lines)
+        || codex_recap_card_lines(lines)
         || folder_question(lines).is_some()
         || dialog_above(lines, editor(lines).map_or(lines.len(), |e| e.row))
         || crate::read_approval_request_lines(
@@ -1583,6 +1640,56 @@ mod tests {
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(str::to_owned).collect()
+    }
+
+    /// Codex 0.179 at launch on a fresh login, with a handoff prompt already typed beneath.
+    const RECAP_CARD: &str = "\
+  >_ OpenAI Codex (v0.179.0)
+     ~/project
+
+  Local  ⌃x b cycle
+
+  Your 2026 Codex Recap
+
+› Watch now
+  Don’t ask again for 2026
+
+  ↑↓ choose · enter select · esc dismiss · type to continue
+
+──────────────────────────────────────────────────────────────────
+› You are continuing an active coding session in `/work/project`
+  after Vapor switched this session to another harness.
+──────────────────────────────────────────────────────────────────
+  GPT-6.3-Astra persistent · ~/project";
+
+    #[test]
+    fn the_recap_card_owns_the_keyboard_over_a_typed_editor() {
+        let shown = lines(RECAP_CARD);
+        assert!(codex_recap_card_lines(&shown));
+        assert!(pane_has_dialog(&shown));
+        // The pointer can sit on either choice.
+        let moved = RECAP_CARD
+            .replace("› Watch now", "  Watch now")
+            .replace("  Don’t ask again for 2026", "› Don’t ask again for 2026");
+        assert!(codex_recap_card_lines(&lines(&moved)));
+    }
+
+    #[test]
+    fn a_recap_card_needs_its_heading_choices_and_keys() {
+        for (from, to) in [
+            ("esc dismiss", "esc back"),
+            ("Your 2026 Codex Recap", "Your 2025 Codex Recap"),
+            ("Your 2026 Codex Recap", "Codex Recap"),
+            ("› Watch now", "  Watch now"),
+            (
+                "  Don’t ask again for 2026",
+                "› Don’t ask again for 2026\n› Watch now",
+            ),
+            ("Watch now", "Watch later"),
+        ] {
+            let changed = RECAP_CARD.replacen(from, to, 1);
+            assert!(!codex_recap_card_lines(&lines(&changed)), "{from} -> {to}");
+        }
     }
 
     fn accept_row(prefix: &str) -> String {
