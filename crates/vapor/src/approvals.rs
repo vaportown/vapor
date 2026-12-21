@@ -1880,6 +1880,10 @@ const fn action_kind(kind: ApprovalKind) -> ApprovalActionKind {
 mod tests {
     use super::*;
 
+    use vapor_proto::ApprovalJudge;
+    use vapor_providers::judge::{JudgeChoice, JudgeConfig};
+    use vapor_vt::ProviderKind as VtProvider;
+
     #[test]
     fn codex_defaults_set_the_sandbox_without_the_launch_flag() {
         // Regression: Codex refuses to fork a thread started with `--sandbox`, so side
@@ -1905,9 +1909,6 @@ mod tests {
         assert!(!default_codex_permissions(&mut args));
         assert_eq!(args, CODEX_AUTO_REVIEW_ARGS);
     }
-    use vapor_proto::ApprovalJudge;
-    use vapor_providers::judge::{JudgeChoice, JudgeConfig};
-    use vapor_vt::ProviderKind as VtProvider;
 
     fn request(summary: &str, selected: usize) -> ApprovalRequest {
         ApprovalRequest {
