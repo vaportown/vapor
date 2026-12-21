@@ -4842,6 +4842,64 @@ impl DaemonState {
         Ok(())
     }
 
+    /// Keeps usage resets and reached limits in the harness's quota history, and
+    /// records a `harness.limit.reset` event for each reset. A failed write is
+    /// logged: the history is for reading later, and routing never waits on it.
+    pub(crate) fn record_quota_marks(&self, marks: &[vapor_proto::HarnessQuotaMark]) {
+        if marks.is_empty() {
+            return;
+        }
+        let stored = self
+            .vapor_store()
+            .map_err(|e| e.to_string())
+            .and_then(|db| db.record_quota_marks_at(marks, Self::now_secs()));
+        if let Err(err) = stored {
+            eprintln!("vapord: could not keep the quota history: {err}");
+        }
+        crate::events_v2::record_limit_resets(self, marks);
+    }
+
+    /// Keeps a usage limit a session reported in the harness's quota history, with
+    /// the window that was full in the harness's last usage reading.
+    pub(crate) async fn record_limit_reached(
+        &self,
+        account_id: &AccountId,
+        provider: ProviderKind,
+    ) {
+        let usage = {
+            let ledger = self.inner.ledger.read().await;
+            ledger
+                .get_account(account_id)
+                .and_then(|row| row.usage.clone())
+        };
+        let mark = vapor_core::quota_history::limit_reached(
+            account_id,
+            provider,
+            usage.as_ref(),
+            Self::now_secs(),
+        );
+        self.record_quota_marks(&[mark]);
+    }
+
+    /// The harness quota history from `since_secs` on, for one harness or all, with
+    /// totals for each harness window.
+    pub(crate) fn quota_history(
+        &self,
+        account_id: Option<&AccountId>,
+        since_secs: u64,
+    ) -> io::Result<vapor_proto::HarnessQuotaHistory> {
+        let marks = self
+            .vapor_store()?
+            .load_quota_marks(account_id, since_secs)
+            .map_err(io::Error::other)?;
+        Ok(vapor_proto::HarnessQuotaHistory {
+            generated_at_secs: Self::now_secs(),
+            since_secs,
+            summaries: vapor_core::quota_history::summarize(&marks),
+            marks,
+        })
+    }
+
     /// Serializes report acceptance through its routing effect and snapshot write.
     pub(crate) async fn lock_applying_reports(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.inner.runtime.applying_reports.lock().await
@@ -5290,6 +5348,7 @@ impl DaemonState {
         let mut changed = BTreeSet::new();
         let mut local_logins = BTreeMap::new();
         let mut needs_seat_comparison = false;
+        let mut quota_marks = Vec::new();
         if !updated.is_empty() {
             let stored_accounts = {
                 let mut ledger = self.inner.ledger.write().await;
@@ -5322,6 +5381,7 @@ impl DaemonState {
                     let Some(current) = ledger.get_account(&account.id) else {
                         continue;
                     };
+                    let previous_usage = current.usage.clone();
                     let before = accounts
                         .iter()
                         .find(|r| r.id == account.id)
@@ -5393,6 +5453,13 @@ impl DaemonState {
                     }
                     let fresh = account.usage.is_some();
                     if let Some(usage) = account.usage {
+                        quota_marks.extend(vapor_core::quota_history::detect_resets(
+                            &account.id,
+                            account.provider,
+                            previous_usage.as_ref(),
+                            &usage,
+                            vapor_proto::QuotaResetCause::Observed,
+                        ));
                         updated = ledger.update_account_usage(&account.id, usage);
                     } else if clear {
                         updated = ledger.clear_account_usage(&account.id);
@@ -5422,6 +5489,9 @@ impl DaemonState {
                 stored
             };
 
+            // The history lives in the store, apart from `pool.json`: keep it even
+            // when the snapshot write below fails.
+            self.record_quota_marks(&quota_marks);
             self.persist().await?;
             for (stored, identity, fresh, revision, summary_windows) in stored_accounts {
                 if rotation.is_some() {
@@ -5900,7 +5970,7 @@ impl DaemonState {
                         claim_url: None,
                         source: "native:codex".into(),
                     };
-                    let (committed, recheck) = {
+                    let (committed, recheck, claimed) = {
                         let mut ledger = self.inner.ledger.write().await;
                         if ledger.account_revision(&account.id) != Some(revision) {
                             return Ok(changed());
@@ -5912,7 +5982,15 @@ impl DaemonState {
                         let now = Self::now_secs();
                         let previous_limit =
                             vapor_core::lease::account_quota_deadline(&updated, now);
+                        let mut claimed = Vec::new();
                         if let Some(usage) = claim.updated_usage {
+                            claimed = vapor_core::quota_history::detect_resets(
+                                &updated.id,
+                                updated.provider,
+                                updated.usage.as_ref(),
+                                &usage,
+                                vapor_proto::QuotaResetCause::Claimed,
+                            );
                             updated.usage = Some(usage);
                         }
                         // A reset only clears the quota. Let the ledger recover the
@@ -5930,9 +6008,11 @@ impl DaemonState {
                                 .account_revision(&account.id)
                                 .expect("enrolled harness"),
                             recheck,
+                            claimed,
                         )
                     };
 
+                    self.record_quota_marks(&claimed);
                     self.persist().await?;
                     self.publish_meter(&account, committed, MeterUpdate::Reset, |event| {
                         self.emit_event(event);

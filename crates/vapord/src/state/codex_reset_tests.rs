@@ -446,3 +446,57 @@ async fn an_enrollment_issues_a_single_offer_without_an_extra_usage_observation(
         Err(broadcast::error::TryRecvError::Empty)
     ));
 }
+
+// A confirmed claim that empties a full week is kept as a claimed reset; a limit a
+// session reports names the window that was full.
+#[tokio::test]
+async fn a_confirmed_claim_and_a_reported_limit_enter_the_quota_history() {
+    use vapor_proto::{BasisPoints, QuotaMarkKind, QuotaResetCause, QuotaWindow, QuotaWindowName};
+    // Times near the clock: the history drops rows older than 400 days as it writes.
+    let now = DaemonState::now_secs();
+    let week = |used: u16, observed_at_secs: u64| UsageSnapshot {
+        observed_at_secs,
+        weekly: Some(QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(now + 86_400),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    };
+    let (state, account, _) = fixture(None).await;
+    let (account, revision) = {
+        let mut ledger = state.ledger().write().await;
+        let account = ledger
+            .update_account_usage(&account.id, week(10_000, now - 60))
+            .unwrap();
+        (
+            account.clone(),
+            ledger.account_revision(&account.id).unwrap(),
+        )
+    };
+    state
+        .record_limit_reached(&account.id, account.provider)
+        .await;
+    let mut outcome = confirmed();
+    outcome.updated_usage = Some(week(0, now - 30));
+    let response = state
+        .finish_codex_reset(account.clone(), revision, Ok(outcome))
+        .await
+        .unwrap();
+    assert_eq!(response.status, ClaimResetStatus::Restored);
+
+    let history = state.quota_history(Some(&account.id), 0).unwrap();
+    let kinds: Vec<_> = history.marks.iter().map(|m| m.kind).collect();
+    assert_eq!(kinds, [QuotaMarkKind::Reset, QuotaMarkKind::LimitReached]);
+    let reset = &history.marks[0];
+    assert_eq!(reset.cause, Some(QuotaResetCause::Claimed));
+    assert_eq!(reset.window, Some(QuotaWindowName::Weekly));
+    assert_eq!(reset.used_before, Some(BasisPoints::FULL));
+    assert_eq!(reset.used_after, Some(BasisPoints::ZERO));
+    let limit = &history.marks[1];
+    assert_eq!(limit.window, Some(QuotaWindowName::Weekly));
+    assert_eq!(limit.scheduled_reset_at_secs, Some(now + 86_400));
+    assert_eq!(history.summaries.len(), 1);
+    assert_eq!(history.summaries[0].claimed_resets, 1);
+    assert_eq!(history.summaries[0].limits_reached, 1);
+}

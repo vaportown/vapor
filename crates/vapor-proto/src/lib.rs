@@ -38,8 +38,9 @@ pub use messaging_shepherd::{
 pub use pool_governor::{
     DrainStrategy, EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState, FuelPressureBand,
     HEALTH_FACET, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
-    HealthComparisonReport, PoolFuelHorizon, ProviderConcurrency, RecordHealthSignalRequest,
-    SwitchSlotResponse,
+    HarnessQuotaHistory, HarnessQuotaMark, HarnessQuotaSummary, HealthComparisonReport,
+    PoolFuelHorizon, ProviderConcurrency, QUOTA_HISTORY_RETENTION_SECS, QuotaMarkKind,
+    QuotaResetCause, QuotaWindowName, RecordHealthSignalRequest, SwitchSlotResponse,
 };
 
 use serde::{Deserialize, Serialize};

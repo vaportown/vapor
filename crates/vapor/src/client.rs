@@ -1313,6 +1313,29 @@ impl VaporClient {
         serde_json::from_slice(&response.body).map_err(|e| e.to_string())
     }
 
+    /// Reads usage resets and reached limits kept for each harness, or for `harness`,
+    /// since `since_secs` (`GET /v1/harnesses/resets`).
+    pub async fn quota_history(
+        &self,
+        harness: Option<&str>,
+        since_secs: u64,
+    ) -> Result<vapor_proto::HarnessQuotaHistory, String> {
+        let endpoint = self
+            .endpoint
+            .as_ref()
+            .ok_or("Start the local Vapor daemon to read harness resets")?;
+        let mut path = format!("/v1/harnesses/resets?since_secs={since_secs}");
+        if let Some(harness) = harness {
+            path.push_str("&harness=");
+            path.push_str(&encode_path_segment(harness));
+        }
+        let response = self.req_async(endpoint, "GET", &path, None).await?;
+        if response.status != 200 {
+            return Err(format!("Harness resets returned HTTP {}.", response.status));
+        }
+        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
+    }
+
     /// Places an account into `Held` state (`POST /v1/accounts/{id}/hold`), falling back locally.
     pub async fn hold_account(
         &self,

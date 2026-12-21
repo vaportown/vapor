@@ -105,6 +105,7 @@ For the list on your host, run `vapor event types` or read `event_types` in `GET
 | `approval.launch.observed` | The host records a phase of a launch choice. Inspect `phase` before concluding that the client acted |
 | `harness.updated`, `harness.removed`, `harness.usage.observed` | A harness changes, disappears, or reports usage |
 | `harness.limit.reached`, `harness.reset_eligible` | A harness hits a limit or has a reset to claim |
+| `harness.limit.reset` | A usage window of a harness starts over. `data` has the window, use before and after in basis points, the scheduled and observed times, and `early_by_secs` for an early reset. `vapor harness resets` reads the same resets for 400 days |
 | `harness.lease.acquired`, `harness.lease.released` | A session takes or returns a harness lease |
 | `mission.started`, `mission.ending`, `mission.ended`, `mission.moved` | The [Mission actor](mission-actor.md) starts, begins or finishes ending a Mission, or moves it |
 | `file.added`, `file.available`, `file.trashed`, `file.restored`, `file.removed` | A file enters the library, becomes available, goes to the trash, returns, or leaves the library |

@@ -68,6 +68,18 @@ Use `vapor harness health` or `GET /v1/harnesses/health` on the host to compare 
 
 Vapor normally prefers a harness it has started using over an untouched reserve. Health and the five-hour demotion at 90% take precedence. The `spread` strategy removes the preference for a started harness. Other ranking rules can pick the same subscription again.
 
+## Usage reset history
+
+Run `vapor harness resets` to see when each harness's usage windows started over during the last 30 days, and when a session reached a limit. Add `--since 400` for the full history, `--harness <harness-id>` for one harness, and `--json` for the records.
+
+```sh
+vapor harness resets --harness codex:team --since 90
+```
+
+The daemon compares each usage reading with the one before it. A window counts as reset when its use falls by at least 5 percentage points, or when its scheduled reset time has passed and the next reading shows a later window with less use. An unused window whose reset time moves forward on every reading is not a reset, and neither is a smaller fall before the scheduled time. A reset seen more than 15 minutes before its scheduled time is early, and the record keeps how early. A reset the provider confirms after Vapor claims it counts as claimed.
+
+The host keeps these records for 400 days in its local database. The [event log](events.md) also records each reset as `harness.limit.reset`, for at most 30 days. `GET /v1/harnesses/resets?harness=<id>&since_secs=<unix-time>` returns the same records and totals per harness window.
+
 ## Settings
 
 Set these in the environment that starts `vapord`.

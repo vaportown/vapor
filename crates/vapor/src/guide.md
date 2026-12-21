@@ -190,6 +190,7 @@ A trail is the record of a session across the harnesses it ran on. One fuel repr
 - `vapor trail fuel` reports priced usage. Filter by payer with `--account <name>`, UTC month with `--month YYYY-MM`, or exchange with `--exchange <id>`.
 - `vapor trail forecast --account <name> --fuel <n>` tests whether a piece of work fits before a quota resets. `vapor trail accounts` lists the names. The forecast can report `unknown` when the available readings cannot settle the question.
 - `vapor harness health [--provider <claude|codex|agy>] [--json]` compares per-harness reliability, latency, 7-day fuel yield, and the active pool fuel horizon (abundant, conserving, or protected reserve).
+- `vapor harness resets [--harness <harness-id>] [--since <days>] [--json]` lists usage window resets and reached limits per harness for the last 30 days, up to 400. Each reset shows use before and after and how early it came.
 - `vapor harness switch <harness-id>` switches a host-exclusive login harness (such as Antigravity) to `<harness-id>` through its Vapor Browser profile once active sessions on that slot finish.
 
 Treat output from `vapor trail show <id> --include-text` as private. Trail can read the original transcript when the index lacks the text. Never commit Trail's database or its exports to a repository.

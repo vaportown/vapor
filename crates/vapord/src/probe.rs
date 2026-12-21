@@ -2105,6 +2105,86 @@ fi
         let _ = fs::remove_dir_all(&home);
     }
 
+    // An early reset seen between two probes lands in the harness's quota history
+    // and the event log once; the first reading and a repeated one add nothing.
+    #[tokio::test]
+    async fn a_usage_drop_between_probes_is_kept_as_a_reset() {
+        use crate::state::DaemonState;
+        use vapor_core::RoutingPolicy;
+        use vapor_proto::{QuotaMarkKind, QuotaWindowName};
+
+        let home = unique_temp_dir("quota-history");
+        let vapor_cfg = home.join(".config/vapor");
+        fs::create_dir_all(&vapor_cfg).unwrap();
+        let now = DaemonState::now_secs();
+        let due = now + 3 * 24 * 60 * 60;
+        let write = |used: f64, reset_at: u64| {
+            fs::write(
+                vapor_cfg.join("usage.json"),
+                format!(
+                    r#"{{"providers": {{"codex": {{"accounts": [
+                        {{ "id": "work", "weekly": {{ "usedPercent": {used}, "resetAt": {reset_at} }} }}
+                    ]}}}}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        let state = DaemonState::new(RoutingPolicy::default(), Some(home.join("pool.json")), None);
+        state
+            .upsert_account(codex_account(&home, "work"))
+            .await
+            .unwrap();
+        let probe = || {
+            state.probe_local_usage_with_home_and_bins(
+                &home,
+                "nonexistent-agy",
+                "nonexistent-claude",
+                "nonexistent-codex",
+            )
+        };
+        let resets = || {
+            let db = state.vapor_store().unwrap();
+            let events = db
+                .events_after("", 0, 500, &vapor_store::EventFilter::default())
+                .unwrap()
+                .events;
+            let logged = events
+                .iter()
+                .filter(|e| e.event_type.as_str() == "harness.limit.reset")
+                .count();
+            (state.quota_history(None, 0).unwrap(), logged)
+        };
+
+        write(100.0, due);
+        probe().await.unwrap();
+        let (history, logged) = resets();
+        assert!(history.marks.is_empty(), "{history:?}");
+        assert_eq!(logged, 0);
+
+        write(0.0, now + 7 * 24 * 60 * 60);
+        probe().await.unwrap();
+        probe().await.unwrap();
+        let (history, logged) = resets();
+        assert_eq!(history.marks.len(), 1, "{history:?}");
+        assert_eq!(logged, 1);
+        let mark = &history.marks[0];
+        assert_eq!(mark.account_id, AccountId("codex:work".into()));
+        assert_eq!(mark.kind, QuotaMarkKind::Reset);
+        assert_eq!(mark.window, Some(QuotaWindowName::Weekly));
+        assert_eq!(mark.used_before, Some(BasisPoints::FULL));
+        assert_eq!(mark.used_after, Some(BasisPoints::ZERO));
+        assert_eq!(mark.scheduled_reset_at_secs, Some(due));
+        assert!(
+            mark.early_by_secs
+                .is_some_and(|early| early > 2 * 24 * 60 * 60)
+        );
+        assert_eq!(history.summaries.len(), 1);
+        assert_eq!(history.summaries[0].resets, 1);
+        assert_eq!(history.summaries[0].early_resets, 1);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "after the timed run: starts mock CLI and app-server scripts (scripts/long-tests.sh)"]

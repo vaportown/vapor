@@ -17,6 +17,7 @@ pub mod messaging;
 pub mod mission_routing;
 pub mod mission_row;
 pub mod naming;
+pub mod quota_history;
 pub mod ranking;
 pub mod rotation;
 pub mod routing_config;
