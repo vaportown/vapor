@@ -200,6 +200,17 @@ jobs:
           command -v strace >/dev/null || { sudo apt-get update && sudo apt-get install -y strace; }
           bash scripts/check-static-perf.sh "${{ matrix.target }}"
 
+      # Reuse this tested binary on an isolated ARM host. A guest otherwise
+      # has to rebuild the same commit solely to run additional package checks.
+      - name: Keep the Linux ARM64 pull request archive
+        if: github.event_name == 'pull_request' && github.repository == 'vaportown/vapor' && github.event.pull_request.head.repo.full_name == github.repository && matrix.target == 'aarch64-unknown-linux-musl'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: candidate-aarch64-unknown-linux-musl
+          path: dist/vapor-${{ steps.tag.outputs.value }}-aarch64-unknown-linux-musl.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Upload release archive artifact
         if: github.event_name != 'pull_request' || startsWith(matrix.target, 'x86_64-unknown-linux-') || matrix.target == 'aarch64-apple-darwin'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
