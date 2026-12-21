@@ -12122,8 +12122,15 @@
     },
     "mission.fuel-stop-panel": {
       "path": "crates/vapor/src/mission_panel.rs",
-      "before": "Some(Value::Bool(true)) => \"Fuel stop requested · \",",
-      "after": "Some(Value::Bool(true)) => \"\",",
+      "before": "let stop = if requested {\n            \"Fuel stop requested · \"",
+      "after": "let stop = if requested {\n            \"\"",
+      "expect": ["mission.result"],
+      "expectBroken": []
+    },
+    "mission.fuel-stop-reservation": {
+      "path": "crates/vapor/src/mission_panel.rs",
+      "before": "if requested && status == \"estimated\" {",
+      "after": "if requested {",
       "expect": ["mission.result"],
       "expectBroken": []
     },

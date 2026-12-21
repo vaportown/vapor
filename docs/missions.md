@@ -110,7 +110,7 @@ Use Vapor 0.7.2 or later on the execution host to read or replace a shared allow
 
 Spare capacity adds a condition to the Mission's allowance. It needs a recent meter reading, a matching reference price, and a forecast for that harness. A stale meter, an unknown price, or a distant reset keeps the pass waiting. If you remove and reimport a harness, Vapor waits for a reading from the new enrollment. Use `vapor mission spare guide off` to remove the condition from the brief.
 
-In pass history, **measured** means Trail could price the linked native sessions and their workers. **Estimated** means Vapor is waiting for a complete receipt. It holds the reserved amount or the spending that triggered a stop, whichever is higher. A later receipt corrects the balance at the original settlement time, accounting for intervening grants, refills, and passes.
+In pass history, **measured** means Trail could price the linked native sessions and their workers. **Estimated** means Vapor is waiting for a complete receipt. After a fuel stop, **reserved at launch** shows the original reservation. Vapor holds the reserved amount or the spending that triggered a stop, whichever is higher. A later receipt corrects the balance at the original settlement time, accounting for intervening grants, refills, and passes.
 
 ## Choose the model
 

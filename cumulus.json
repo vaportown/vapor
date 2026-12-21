@@ -3478,7 +3478,7 @@
         {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "const RUN_COLS: &str = \"id,mission_id,reserve,started,launch_claimed,checkpoint,settled,actual,brief_generation,admission,retry_count,retry_at,price_basis,", "end": "fuel_stop_pending: row.get_i64(13) != 0,"}},
         {"path": "crates/vapor-providers/src/mission_receipts.rs", "range": {"start": "pub fn recorded_fuel_stop(home: &Path, run: &str) -> bool {", "end": "fn segment(dir: &Path, token: LeaseToken) -> PathBuf {"}},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "\"fuel_stop_requested\": entry.fuel_stop_pending", "end": "|| (entry.launch_claimed && mission_receipts::recorded_fuel_stop(&home, &run.id)),"}},
-        {"path": "crates/vapor/src/mission_panel.rs", "range": {"start": "let stop = match pass.get(\"fuel_stop_requested\") {", "end": "rows.push(format!(\"{stop}{status} · {charge}\"));"}},
+        {"path": "crates/vapor/src/mission_panel.rs", "range": {"start": "let requested = match pass.get(\"fuel_stop_requested\") {", "end": "rows.push(format!(\"{stop}{status} · {charge}\"));"}},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "if entry.actual_microfuel.is_some() {", "end": "return \"measured\";"}},
         {"path": "crates/vapord/src/missions.rs", "line": "\"checkpoint\": entry.checkpoint,"},
         {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "s.mission.last_result = Some(checkpoint.result.clone());", "end": "s.mission.brief.wake = checkpoint.next_wake.clone();"}},
