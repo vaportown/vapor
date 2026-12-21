@@ -2,8 +2,15 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use crate::prompt_history::chapter_reads::Reservation;
 use crate::session_approval::input::test_prompt;
 use vapor_proto::{SessionActivity, SessionId};
+
+async fn complete_reservation<T: Send + 'static>(
+    prepare: impl std::future::Future<Output = Result<Reservation<T>, &'static str>>,
+) -> Result<T, &'static str> {
+    crate::blocking::run(prepare.await?).await.unwrap()
+}
 
 async fn meter(state: &DaemonState, account: &AccountRecord, payer: &str) {
     let revision = state
@@ -331,7 +338,7 @@ async fn a_turn_starting_during_consent_cannot_reserve_fuel() {
             Ok(())
         }
     };
-    let reservation = state.reserve_automatic_summary(
+    let reservation = complete_reservation(state.prepare_automatic_summary(
         &account.id,
         helper.token,
         expected,
@@ -341,7 +348,7 @@ async fn a_turn_starting_during_consent_cannot_reserve_fuel() {
             Ok(())
         },
         reserve,
-    );
+    ));
     let transition = async {
         request.changed().await.unwrap();
         test_prompt(&state, &lease, 2, true).await;
@@ -372,13 +379,13 @@ async fn a_new_lease_during_the_final_prompt_check_defers_the_reservation() {
         .unwrap();
     let mut request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
     let reservation = || {
-        state.reserve_automatic_summary(
+        complete_reservation(state.prepare_automatic_summary(
             &account.id,
             helper.token,
             expected.clone(),
             std::future::ready(Ok(())),
             |(), _| Ok("reserved"),
-        )
+        ))
     };
     // No poll arrives. Virtual time advances to the confirmation deadline.
     assert_eq!(reservation().await, Err("capacity"));
@@ -490,7 +497,7 @@ async fn check_prompt_change(forget: bool) {
     let mut request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
     let reservations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = reservations.clone();
-    let reservation = state.reserve_automatic_summary(
+    let reservation = complete_reservation(state.prepare_automatic_summary(
         &account.id,
         helper.token,
         meter,
@@ -499,7 +506,7 @@ async fn check_prompt_change(forget: bool) {
             count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(Reserved::Granted)
         },
-    );
+    ));
     let called = std::cell::Cell::new(false);
     let call = state.chapter_reads().call_digest(
         &source,

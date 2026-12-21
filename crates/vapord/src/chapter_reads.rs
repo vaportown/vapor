@@ -16,6 +16,33 @@ use vapor_proto::chapters::PendingTurn;
 use vapor_search::history::DigestSource;
 use vapor_store::mission_effects::digest::Reserved;
 
+/// Preparing the reservation does not spend anything. The worker that owns
+/// the live client is the only place the database write can run.
+pub(crate) type Reservation<T = Reserved> = Box<dyn FnOnce() -> Result<T, &'static str> + Send>;
+
+pub(crate) struct BeforeInput<'a> {
+    ready: tokio::sync::oneshot::Sender<std::sync::mpsc::SyncSender<Reservation>>,
+    preview: Inference,
+    permission: &'a mut Result<Inference, &'static str>,
+}
+
+impl vapor_providers::digest::Authorization for BeforeInput<'_> {
+    fn grant(self, live: impl FnOnce() -> bool) -> bool {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        if self.ready.send(send).is_err() {
+            return false;
+        }
+        let Ok(reserve) = receive.recv_timeout(std::time::Duration::from_secs(45)) else {
+            return false;
+        };
+        if !live() {
+            return false;
+        }
+        *self.permission = reserve().and_then(|r| self.preview.admit(r));
+        self.permission.is_ok()
+    }
+}
+
 /// This checked preview lives only while its authorized inference is in flight.
 /// A caller must also verify the source revision and host binding on every read.
 pub(super) struct Preview {
@@ -25,15 +52,30 @@ pub(super) struct Preview {
     pub turn: PendingTurn,
 }
 
-pub(super) struct Inference<'a> {
-    registry: &'a ChapterReads,
+type Previews = Arc<Mutex<Vec<Arc<Preview>>>>;
+
+pub(super) struct Inference {
+    registry: Previews,
     preview: Arc<Preview>,
 }
 
-impl Drop for Inference<'_> {
+impl Inference {
+    fn admit(self, reservation: Reserved) -> Result<Self, &'static str> {
+        match reservation {
+            Reserved::Granted => self
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(self.preview.clone()),
+            Reserved::Refused(reason) => return Err(reason),
+        }
+        Ok(self)
+    }
+}
+
+impl Drop for Inference {
     fn drop(&mut self) {
         self.registry
-            .previews
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|item| !Arc::ptr_eq(item, &self.preview));
@@ -53,7 +95,7 @@ struct Flight {
 pub(crate) struct ChapterReads {
     available: Semaphore,
     flights: Mutex<Vec<Flight>>,
-    previews: Mutex<Vec<Arc<Preview>>>,
+    previews: Previews,
 }
 
 impl Default for ChapterReads {
@@ -61,7 +103,7 @@ impl Default for ChapterReads {
         Self {
             available: Semaphore::new(MAX_READERS),
             flights: Mutex::default(),
-            previews: Mutex::default(),
+            previews: Previews::default(),
         }
     }
 }
@@ -73,30 +115,74 @@ impl ChapterReads {
         &self,
         source: &DigestSource,
         previous: u64,
-        (request, response): (&str, &str),
+        preview: (&str, &str),
         reservation: impl Future<Output = Result<Reserved, &'static str>>,
         infer: impl FnOnce() -> F,
     ) -> Result<T, &'static str> {
-        // Keep the entire scrubbed Trail input and up to 32 captions for local
-        // connection checks. Only the provider sees a bounded excerpt.
-        if request.len().saturating_add(response.len()) > 80 * 1024 {
-            return Err("unqualified");
-        }
-        match reservation.await? {
-            Reserved::Granted => {}
-            Reserved::Refused(reason) => return Err(reason),
-        }
-        let _preview = self.begin(source, previous, request, response);
+        let preview = self.prepare(source, previous, preview)?;
+        let _preview = preview.admit(reservation.await?)?;
         infer().await
     }
 
+    /// Only the live process can request the grant. Neither a failed
+    /// handshake nor an expired worker can commit it. Always join a refused
+    /// client before the caller returns the lease to the pool.
+    // spec[impl helper.vendor-setting] spec[impl helper.leased+2]
+    pub(crate) async fn call_subscription<T: Send + 'static>(
+        &self,
+        source: &DigestSource,
+        previous: u64,
+        preview: (&str, &str),
+        prepare: impl Future<Output = Result<Reservation, &'static str>>,
+        start: impl FnOnce(BeforeInput<'_>) -> Result<T, &'static str> + Send + 'static,
+    ) -> Result<T, &'static str> {
+        let preview = self.prepare(source, previous, preview)?;
+        let (ready, live) = tokio::sync::oneshot::channel();
+        let worker = crate::blocking::run(move || {
+            let mut permission = Err("capacity");
+            let outcome = start(BeforeInput {
+                ready,
+                preview,
+                permission: &mut permission,
+            });
+            let _preview = permission?;
+            outcome
+        });
+        let result = async {
+            let send = live.await.map_err(|_| "capacity")?;
+            send.try_send(prepare.await?).map_err(|_| "capacity")
+        }
+        .await;
+        let outcome = worker.await;
+        result?;
+        outcome.map_err(|_| "usage")?
+    }
+
+    #[cfg(test)]
     pub(super) fn begin(
         &self,
         source: &DigestSource,
         previous: u64,
         request: &str,
         response: &str,
-    ) -> Inference<'_> {
+    ) -> Inference {
+        self.prepare(source, previous, (request, response))
+            .unwrap()
+            .admit(Reserved::Granted)
+            .unwrap()
+    }
+
+    fn prepare(
+        &self,
+        source: &DigestSource,
+        previous: u64,
+        (request, response): (&str, &str),
+    ) -> Result<Inference, &'static str> {
+        // Keep the entire scrubbed Trail input and up to 32 captions for local
+        // connection checks. Only the provider sees a bounded excerpt.
+        if request.len().saturating_add(response.len()) > 80 * 1024 {
+            return Err("unqualified");
+        }
         let preview = Arc::new(Preview {
             session: source.session_id.clone(),
             revision: source.source_revision.clone(),
@@ -108,14 +194,10 @@ impl ChapterReads {
                 response: response.to_owned(),
             },
         });
-        self.previews
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(preview.clone());
-        Inference {
-            registry: self,
+        Ok(Inference {
+            registry: self.previews.clone(),
             preview,
-        }
+        })
     }
 
     pub(super) fn pending(&self, sid: &str) -> Option<Arc<Preview>> {
@@ -211,11 +293,10 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tokio::sync::Notify;
+    use vapor_providers::digest::Authorization;
 
-    #[tokio::test]
-    async fn preview_only_spans_granted_inference() {
-        let reads = ChapterReads::default();
-        let source = DigestSource {
+    fn chosen() -> DigestSource {
+        DigestSource {
             session_id: "chosen".into(),
             exchange_id: "exchange".into(),
             source_revision: "revision".into(),
@@ -225,7 +306,125 @@ mod tests {
             local_status: None,
             started_at_secs: 0,
             project: None,
+        }
+    }
+
+    // spec[verify helper.vendor-setting] spec[verify helper.leased+2]
+    #[tokio::test]
+    async fn live_client_needs_a_fresh_reservation_before_any_input() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), exercise_grant())
+            .await
+            .unwrap();
+    }
+
+    async fn exercise_grant() {
+        for withdraw in [true, false] {
+            let reads = Arc::new(ChapterReads::default());
+            let client = reads.clone();
+            let source = chosen();
+            let progress = Arc::new(AtomicUsize::new(0));
+            let worker = progress.clone();
+            let result = reads
+                .call_subscription(
+                    &source,
+                    0,
+                    ("question", "answer"),
+                    async {
+                        assert!(reads.pending("chosen").is_none());
+                        assert_eq!(progress.swap(2, Ordering::SeqCst), 1);
+                        Ok(Box::new(move || {
+                            Ok(if withdraw {
+                                Reserved::Refused("withdrawn")
+                            } else {
+                                Reserved::Granted
+                            })
+                        }) as Reservation)
+                    },
+                    move |permission| {
+                        assert!(client.pending("chosen").is_none());
+                        worker.store(1, Ordering::SeqCst);
+                        let send = permission.grant(|| true);
+                        assert_eq!(client.pending("chosen").is_some(), send);
+                        assert_eq!(worker.swap(if send { 3 } else { 4 }, Ordering::SeqCst), 2);
+                        send.then_some(1).ok_or("no input")
+                    },
+                )
+                .await;
+            assert_eq!(result, if withdraw { Err("withdrawn") } else { Ok(1) });
+            assert_eq!(
+                progress.load(Ordering::SeqCst),
+                if withdraw { 4 } else { 3 }
+            );
+            assert!(reads.pending("chosen").is_none());
+        }
+        let reads = ChapterReads::default();
+        let failed = reads
+            .call_subscription(
+                &chosen(),
+                0,
+                ("question", "answer"),
+                async { panic!("a failed handshake cannot reserve a turn") },
+                |_| Err::<(), _>("startup"),
+            )
+            .await;
+        assert_eq!(failed, Err("capacity"));
+        let stale = reads
+            .call_subscription(
+                &chosen(),
+                0,
+                ("question", "answer"),
+                async {
+                    let reserve: Reservation =
+                        Box::new(|| panic!("late client output cannot consume fuel"));
+                    Ok(reserve)
+                },
+                |permission| {
+                    assert!(!permission.grant(|| false));
+                    Ok(())
+                },
+            )
+            .await;
+        assert_eq!(stale, Err("capacity"));
+    }
+
+    #[tokio::test]
+    async fn dropping_during_a_check_releases_the_live_client_without_sending() {
+        let reads = ChapterReads::default();
+        let (exited, done) = tokio::sync::oneshot::channel();
+        let waiting = Notify::new();
+        let source = chosen();
+        let test = async {
+            {
+                let job = reads.call_subscription(
+                    &source,
+                    0,
+                    ("question", "answer"),
+                    async {
+                        waiting.notify_one();
+                        std::future::pending().await
+                    },
+                    move |permission| {
+                        let _ = exited.send(permission.grant(|| true));
+                        Ok(())
+                    },
+                );
+                tokio::select! {
+                    _ = waiting.notified() => {}
+                    _ = job => panic!("client advanced without a reservation"),
+                }
+            }
+            assert!(!done.await.unwrap());
+            assert!(reads.pending("chosen").is_none());
         };
+        tokio::time::timeout(std::time::Duration::from_secs(5), test)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn preview_only_spans_granted_inference() {
+        let reads = ChapterReads::default();
+        let source = chosen();
         for granted in [false, true] {
             let reservation = Notify::new();
             let provider = Notify::new();

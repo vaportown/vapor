@@ -21,7 +21,7 @@ pub(crate) fn eligible(
     route: &ModelRoute,
     reserved_microfuel: u64,
 ) -> bool {
-    check(account, route, reserved_microfuel, None).is_ok()
+    check(account, route, reserved_microfuel, None, || false).is_ok()
 }
 
 pub(crate) fn run(
@@ -29,8 +29,9 @@ pub(crate) fn run(
     route: &ModelRoute,
     reserved_microfuel: u64,
     input: &Input<'_>,
+    authorize: impl crate::digest::Authorization,
 ) -> Result<Attempt, &'static str> {
-    check(account, route, reserved_microfuel, Some(input))?.ok_or(UNAVAILABLE)
+    check(account, route, reserved_microfuel, Some(input), authorize)?.ok_or(UNAVAILABLE)
 }
 
 fn check(
@@ -38,11 +39,12 @@ fn check(
     route: &ModelRoute,
     reserved_microfuel: u64,
     input: Option<&Input<'_>>,
+    authorize: impl crate::digest::Authorization,
 ) -> Result<Option<Attempt>, &'static str> {
     let home = std::env::var_os("HOME").ok_or(UNAVAILABLE)?;
     let helper = exchange::Helper::prepare(account, route, reserved_microfuel, home.as_ref())
         .ok_or(UNAVAILABLE)?;
     helper
-        .execute(input)
+        .execute(input, authorize)
         .ok_or("The digest harness did not return a verified result")
 }

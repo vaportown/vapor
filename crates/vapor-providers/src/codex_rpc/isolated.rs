@@ -264,9 +264,20 @@ impl Session {
         payer: &str,
         prompt: &str,
         schema: Value,
+        authorize: impl crate::digest::Authorization,
     ) -> Result<(String, Value), String> {
         self.verify(account, Some(payer))?;
-        let deadline = Instant::now() + Duration::from_secs(55);
+        let deadline = self.deadline + Duration::from_secs(55);
+        if !crate::digest::authorize_input(authorize, || {
+            Instant::now() < deadline
+                && matches!(self.client.child.try_wait(), Ok(None))
+                && matches!(
+                    self.client.lines_rx.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                )
+        }) {
+            return Err(INVALID.into());
+        }
         let response = self.client.call(
             "turn/start",
             json!({

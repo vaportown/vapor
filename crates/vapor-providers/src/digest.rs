@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! One tool-free, time-limited call for a finished turn and its running chapter.
-//! The caller grants a host-local harness and reserves Fuel before entry.
+//! The caller grants a host-local harness and reserves fuel before input.
+//! A live client can obtain its final grant after its startup checks.
 
 pub(crate) mod agy;
 mod codex;
@@ -224,6 +225,27 @@ fn helper_argv(model: &str, effort: &str, reserved_microfuel: u64, system: &str)
         .collect()
 }
 
+/// A live client can change or exit while the host verifies the source,
+/// login and policy. Check it again before committing the reservation.
+pub trait Authorization {
+    fn grant(self, live: impl FnOnce() -> bool) -> bool;
+}
+
+impl<F: FnOnce() -> bool> Authorization for F {
+    fn grant(self, live: impl FnOnce() -> bool) -> bool {
+        live() && self()
+    }
+}
+
+/// Diagnostics, exit or a quota update during the transaction still veto
+/// input. A committed reservation always excludes a second helper.
+pub(crate) fn authorize_input(
+    approval: impl Authorization,
+    mut live: impl FnMut() -> bool,
+) -> bool {
+    approval.grant(&mut live) && live()
+}
+
 /// The caller must admit a concrete release, the source's vendor, and its cap.
 /// Failure after dispatch leaves the host's reservation open for reconciliation.
 /// spec[impl summary.final.harness-model+2]
@@ -233,8 +255,18 @@ pub fn run(
     reserved_microfuel: u64,
     input: &Input<'_>,
 ) -> Result<Attempt, &'static str> {
+    run_unbound(account, route, reserved_microfuel, input, || true)
+}
+
+fn run_unbound(
+    account: &AccountRecord,
+    route: &crate::mission_routing::ModelRoute,
+    reserved_microfuel: u64,
+    input: &Input<'_>,
+    authorize: impl Authorization,
+) -> Result<Attempt, &'static str> {
     if route.provider == ProviderKind::Antigravity {
-        return agy::run(account, route, reserved_microfuel, input);
+        return agy::run(account, route, reserved_microfuel, input, authorize);
     }
     let model = route.model.as_str();
     let now = std::time::SystemTime::now()
@@ -262,6 +294,7 @@ pub fn run(
         &argv(model, &route.effort, reserved_microfuel),
         &prompt,
         Duration::from_secs(60),
+        authorize,
     )
     .map_err(|_| "The digest harness did not return a result")?;
     Ok(parse(&raw, model, input))
@@ -276,10 +309,24 @@ pub fn run_bound(
     payer: &str,
     input: &Input<'_>,
 ) -> Result<Attempt, &'static str> {
+    run_authorized(account, route, reserved_microfuel, payer, input, || true)
+}
+
+/// Ask for the final grant once, on the checked process, before sending text.
+/// A failed startup must not consume a turn or expose the original.
+// spec[impl helper.vendor-setting] spec[impl helper.one-per-turn]
+pub fn run_authorized(
+    account: &AccountRecord,
+    route: &crate::mission_routing::ModelRoute,
+    reserved_microfuel: u64,
+    payer: &str,
+    input: &Input<'_>,
+    authorize: impl Authorization,
+) -> Result<Attempt, &'static str> {
     if route.provider == ProviderKind::Codex {
-        codex::run(account, route, reserved_microfuel, payer, input)
+        codex::run(account, route, reserved_microfuel, payer, input, authorize)
     } else {
-        run(account, route, reserved_microfuel, input)
+        run_unbound(account, route, reserved_microfuel, input, authorize)
     }
 }
 
@@ -317,6 +364,23 @@ pub fn prompt(input: &Input<'_>) -> Result<String, &'static str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // spec[verify helper.vendor-setting]
+    #[test]
+    fn client_state_must_survive_the_commit_before_input() {
+        let current = std::cell::Cell::new(true);
+        let changed = authorize_input(
+            || {
+                current.set(false);
+                true
+            },
+            || current.get(),
+        );
+        assert!(!changed);
+        assert!(!authorize_input(|| panic!("stale client"), || false));
+        assert!(!authorize_input(|| false, || true));
+        assert!(authorize_input(|| true, || true));
+    }
 
     // spec[verify session.title.generated+2] spec[verify session.title.not-redundant]
     // spec[verify summary.chapter.same-call]

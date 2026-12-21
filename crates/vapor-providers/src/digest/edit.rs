@@ -151,6 +151,7 @@ pub fn run(
         &helper_argv(model, "low", MAX_MICROFUEL, SYSTEM),
         &prompt,
         remaining,
+        || true,
     )
     .map(|raw| parse(&raw, model, input))
     .unwrap_or_default()

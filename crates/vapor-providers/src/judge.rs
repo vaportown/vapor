@@ -1726,7 +1726,7 @@ fn run_one_followup(
             )?;
             run_decoded_with(
                 command,
-                prompt,
+                |_, _| Some(prompt),
                 timeout,
                 review,
                 Purpose::Single,
@@ -2463,7 +2463,7 @@ fn run_codex_isolated_with<T: PartialEq + Send + 'static>(
         let (command, _dir) = isolated_command(choice.provider, account, None, &args)?;
         run_decoded_with(
             command,
-            prompt,
+            |_, _| Some(prompt),
             budget,
             review,
             Purpose::Review,
@@ -2716,9 +2716,20 @@ pub(crate) fn run_isolated(
     args: &[String],
     prompt: &str,
     timeout: Duration,
+    authorize: impl crate::digest::Authorization,
 ) -> Result<Vec<u8>, String> {
     let (command, _dir) = isolated_command(provider, account, route, args)?;
-    run_process(command, prompt, timeout, Review::ALWAYS)
+    run_process_with(
+        command,
+        |child, deadline| {
+            crate::digest::authorize_input(authorize, || {
+                Instant::now() < deadline && matches!(child.try_wait(), Ok(None))
+            })
+            .then_some(prompt)
+        },
+        timeout,
+        Review::ALWAYS,
+    )
 }
 
 fn isolated_command(
@@ -2970,9 +2981,24 @@ fn run_process(
     timeout: Duration,
     review: Review<'_>,
 ) -> Result<Vec<u8>, String> {
-    run_decoded(command, prompt, timeout, review, Purpose::Raw, |bytes| {
-        Ok(bytes.to_vec())
-    })
+    run_process_with(command, |_, _| Some(prompt), timeout, review)
+}
+
+fn run_process_with<'a>(
+    command: Command,
+    input: impl FnOnce(&mut std::process::Child, Instant) -> Option<&'a str>,
+    timeout: Duration,
+    review: Review<'_>,
+) -> Result<Vec<u8>, String> {
+    run_decoded_with(
+        command,
+        input,
+        timeout,
+        review,
+        Purpose::Raw,
+        parse_approval_answer,
+        |bytes| Ok(bytes.to_vec()),
+    )
     .map_err(|failure| match failure {
         ReviewFailure::Unavailable(reason) => reason,
         ReviewFailure::Deadline(_) => OUTPUT_TIMEOUT.into(),
@@ -2992,7 +3018,7 @@ fn run_decoded<T>(
 ) -> Attempt<T> {
     run_decoded_with(
         command,
-        prompt,
+        |_, _| Some(prompt),
         timeout,
         review,
         purpose,
@@ -3001,9 +3027,9 @@ fn run_decoded<T>(
     )
 }
 
-fn run_decoded_with<T, P: PartialEq + Send + 'static>(
+fn run_decoded_with<'a, T, P: PartialEq + Send + 'static>(
     mut command: Command,
-    prompt: &str,
+    input: impl FnOnce(&mut std::process::Child, Instant) -> Option<&'a str>,
     timeout: Duration,
     review: Review<'_>,
     purpose: Purpose,
@@ -3048,6 +3074,7 @@ fn run_decoded_with<T, P: PartialEq + Send + 'static>(
     // An exited client can leave its input pipe open in another process.
     // Observe both pipes as well as the exit. When a pipe fails there is
     // no reason to keep the next reviewer waiting for this client's exit.
+    let prompt = input(child, deadline).ok_or(INPUT_CLOSED)?;
     let mut delivery =
         Some(review.start_delivery(stdin, prompt.as_bytes().to_vec(), deadline, None)?);
     // Only a silent client needs stderr to explain the missing decision.
@@ -6034,6 +6061,30 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result.rationale(), "current");
+    }
+
+    // spec[verify helper.vendor-setting]
+    #[test]
+    fn a_refused_digest_does_not_write_to_the_started_process() {
+        let dir = PrivateTempDir::create().unwrap();
+        let marker = dir.path().join("input");
+        let mut command = Command::new("sh");
+        command.env_clear().current_dir(dir.path()).args([
+            "-c",
+            r#"if IFS= read -r data || test -n "$data"; then printf sent > input; fi"#,
+        ]);
+        let mut checked = false;
+        let result = run_process_with(
+            command,
+            |_, _| {
+                checked = true;
+                None
+            },
+            Duration::from_secs(5),
+            Review::ALWAYS,
+        );
+        assert!(checked && result.is_err());
+        assert!(!marker.exists());
     }
 
     #[test]

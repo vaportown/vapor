@@ -103,12 +103,13 @@ pub(super) fn run(
     reserved: u64,
     payer: &str,
     input: &Input<'_>,
+    authorize: impl crate::digest::Authorization,
 ) -> Result<Attempt, &'static str> {
     let payload = prompt(input)?;
     let worker = session(account, route, reserved).ok_or("No qualified digest harness")?;
     let schema = serde_json::from_str(SCHEMA).map_err(|_| INVALID)?;
     let (answer, counts) = worker
-        .turn(account, payer, &payload, schema)
+        .turn(account, payer, &payload, schema, authorize)
         .map_err(|_| INVALID)?;
     let (digest, turn_only) = parse_answer(&answer, input);
     Ok(Attempt {

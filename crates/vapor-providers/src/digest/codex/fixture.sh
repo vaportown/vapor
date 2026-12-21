@@ -60,6 +60,7 @@ if test "$mode" = credits-late; then
     send '{"method":"account/rateLimits/updated","params":{"rateLimits":{"credits":{"hasCredits":true,"unlimited":false,"balance":"1.00"}}}}'
 fi
 if test "$mode" = swapped; then identity='{"type":"chatgpt","accountId":"other","planType":"pro"}'; fi
+if test "$mode" = withdraw; then printf 'revoked' > "$CODEX_HOME/permission"; fi
 send '{"id":6,"result":{"account":'"$identity"'}}'
 receive turn/start
 printf '%s\n' "$packet" >> "$CODEX_HOME/dispatched"
