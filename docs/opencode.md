@@ -7,7 +7,7 @@ Use [Vapor 0.7.79](https://github.com/vaportown/vapor/releases/tag/v0.7.79) or l
 At **Choose a source**, type `l` for local Ollama, `o` for paid OpenRouter Auto, or `m` for OpenRouter models, usage and credits. Press **Enter** to confirm your choice. Type `q` to cancel. Older versions can open paid setup on a blank line.
 
 <!-- claim[opencode.supervised] -->
-When you see **Enter cancels**, a blank answer cancels the choice. If Ollama lists only one model and it passes Vapor’s checks, you can review it right away. OpenRouter Auto also goes straight to review when your account is ready. Check the model, tools and folder. Type `y` to start.
+When you see **Enter cancels**, a blank answer cancels the choice. If Ollama lists only one model and it passes Vapor’s checks, you can review it right away. OpenRouter Auto also goes straight to review when your connection is ready. Check the model, tools and folder. Type `y` to start.
 
 <!-- claim[opencode.supervised] -->
 In Vapor’s terminal, press `o` when you see **OpenCode** during setup or on the Pool screen. Starting OpenCode closes that workspace. In 0.7.79, opening the chooser already closes the workspace, so copy any draft elsewhere first.

@@ -489,7 +489,7 @@
     "assessment": "supported",
     "date": "2026-12-21",
     "evidence": "Traced the terminal choices and the project check in opencode.rs and assist.rs. The new app request opens the same chooser, while plain setup still requests OpenRouter sign-in. A blank line cancels. A single Ollama model must pass local checks. Only a ready OpenRouter connection and an explicit Auto choice skip the second menu. Both paths keep folder and tool review before launch. The paid path keeps the balance and reservation checks. Verified the menu at 60 and 120 columns against eight checkpoints. A stand-in drove ten terminal cases and caught five changes including a paid default and a saved allowance after cancellation.",
-    "fingerprint": "a2a2bf3031446d6d71fa3c0945f03ec2e56bd0af7ab7a67fc494269c49cf9211"
+    "fingerprint": "c6fad7c36a586a778eed896dadf9c926a8d9398c1fd76ae525d9ebfcbfc8c69b"
   },
   "panel.tabs": {
     "assessment": "supported",
