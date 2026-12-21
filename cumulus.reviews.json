@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-21",
-    "evidence": "On Linux ARM64, a synthetic loopback service received a prompt after permission changed during the last model check on signed 0.7.83. The revised host passed three focused Rust tests and both automatic and digest lifecycles. Across eleven isolated daemon runs the first grant check stopped discovery early, the final check blocked removal, disabling and restoring a grant, and a withdrawal after delivery withheld publication. Missing or changed weights could not substitute a different model or consume fuel. In two recovery controls, fresh selection and revalidation of the original weights delivered one prompt. All successful local calls settled at zero and no pre-dispatch refusal left a reservation. The trials used only simulated helpers and synthetic prompts.",
-    "fingerprint": "8aea3884c63c75a89dd686fb142f5dc29fbf657260c023d4db876aed21e9c96d"
+    "evidence": "The signed 0.7.83 host sent synthetic input after a grant changed during client startup. The revised ARM64 Linux daemon passed 22 provider and 33 summary tests and all twelve isolated Codex and Antigravity trials. Removing a helper, disabling summaries or restoring permission during startup blocked both delivery and publication. Startup failures before authorization reserved no fuel. Four normal or retried calls delivered once and settled 114480 microfuel with nothing reserved. Eleven Ollama trials covered removal, changed weights and fresh selection. The earlier lifecycle checks cover pre-consent history and late metering. All tests used synthetic data.",
+    "fingerprint": "64040b88185f8d1a0848dbc2bfa1b21d34fb56f7cca9b5738ddc4ae0bc9d726a"
   },
   "history.import": {
     "assessment": "supported",
