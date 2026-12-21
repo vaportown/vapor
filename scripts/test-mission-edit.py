@@ -118,6 +118,9 @@ def replay(binaries, home, env, sock, host, profile, seed, connection, brief, co
     assert view() == paused and history() == []
 
     def recover():
+        # The socket is bound before the daemon replaces the local token.
+        # Wait for a served read before authenticating the first edit.
+        assert view() == paused
         assert edit(preview) == review and view() == paused
         receipt = edit(confirm)
         assert receipt["kind"] == "applied" and receipt["new_revision"] == paused["revision"] + 1
