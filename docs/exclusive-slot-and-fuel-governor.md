@@ -76,7 +76,13 @@ Run `vapor harness resets` to see when each harness's usage windows started over
 vapor harness resets --harness codex:team --since 90
 ```
 
-The daemon compares each usage reading with the one before it. A window counts as reset when its use falls by at least 5 percentage points, or when its scheduled reset time has passed and the next reading shows a later window with less use. An unused window whose reset time moves forward on every reading is not a reset, and neither is a smaller fall before the scheduled time. A reset seen more than 15 minutes before its scheduled time is early, and the record keeps how early. A reset the provider confirms after Vapor claims it counts as claimed.
+The daemon compares each usage reading it takes from a provider's own client with the reading before it. A cached reading from `~/.config/vapor/usage.json` never counts, because it can be older than the reading it replaces. A window counts as reset when its use falls by at least 5 percentage points, or when its scheduled reset time has passed and the next reading shows a later window with less use. An unused window whose reset time moves forward on every reading is not a reset, and neither is a smaller fall before the scheduled time. A reset seen more than 15 minutes before its scheduled time is early, and the record keeps how early. A reset the provider confirms after Vapor claims it counts as claimed. A window has one reset per scheduled reset time, so the same reset found again after a restart adds no record. Several sessions that reach the same limit on one harness add one record.
+
+The history has limits:
+
+- Records belong to the harness ID. A harness renamed or added again under a new ID starts a new history. One added again under the same ID continues the old history, even with another subscription.
+- When Vapor clears a Claude Code reading because the profile signed in as someone else, the next reading has nothing to compare with, and a reset at that moment is not recorded.
+- History starts with the release that records it.
 
 The host keeps these records for 400 days in its local database. The [event log](events.md) also records each reset as `harness.limit.reset`, for at most 30 days. `GET /v1/harnesses/resets?harness=<id>&since_secs=<unix-time>` returns the same records and totals per harness window.
 

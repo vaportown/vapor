@@ -55,6 +55,7 @@ VAPORD_LONG_RUN=(
   probe::tests::a_global_agy_meter_cannot_be_copied_to_multiple_accounts
   probe::tests::probes_antigravity_via_agy_usage_json
   probe::tests::probes_multiple_accounts_concurrently
+  probe::tests::a_native_usage_drop_between_probes_is_kept_as_a_reset
   probe::tests::probes_native_claude_and_codex_with_json_fallback
   probe::tests::refresh_respects_native_claude_signout_and_profile_scope
   rex_client::tests::a_rex_query_that_never_answers_is_stopped_at_the_deadline

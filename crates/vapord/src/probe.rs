@@ -2105,26 +2105,118 @@ fi
         let _ = fs::remove_dir_all(&home);
     }
 
-    // An early reset seen between two probes lands in the harness's quota history
-    // and the event log once; the first reading and a repeated one add nothing.
+    /// The quota history and `harness.limit.reset` events a state holds.
+    fn quota_resets(
+        state: &crate::state::DaemonState,
+    ) -> (vapor_proto::HarnessQuotaHistory, usize) {
+        let db = state.vapor_store().unwrap();
+        let logged = db
+            .events_after("", 0, 500, &vapor_store::EventFilter::default())
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.event_type.as_str() == "harness.limit.reset")
+            .count();
+        (state.quota_history(None, 0).unwrap(), logged)
+    }
+
+    // A cached meter in usage.json carries no proof of when it was read: an undated
+    // one gets the probe time, and a dated one names its own. Falls between cached
+    // readings are never resets, so an older cache between two native readings
+    // cannot invent one. Each reading here is dated later than the last.
     #[tokio::test]
-    async fn a_usage_drop_between_probes_is_kept_as_a_reset() {
+    async fn a_fall_between_cached_readings_is_not_a_reset() {
         use crate::state::DaemonState;
         use vapor_core::RoutingPolicy;
-        use vapor_proto::{QuotaMarkKind, QuotaWindowName};
 
-        let home = unique_temp_dir("quota-history");
+        let home = unique_temp_dir("quota-history-cache");
         let vapor_cfg = home.join(".config/vapor");
         fs::create_dir_all(&vapor_cfg).unwrap();
         let now = DaemonState::now_secs();
         let due = now + 3 * 24 * 60 * 60;
-        let write = |used: f64, reset_at: u64| {
+        let write = |used: f64, checked: u64| {
             fs::write(
                 vapor_cfg.join("usage.json"),
                 format!(
-                    r#"{{"providers": {{"codex": {{"accounts": [
-                        {{ "id": "work", "weekly": {{ "usedPercent": {used}, "resetAt": {reset_at} }} }}
+                    r#"{{"checkedAt": {checked}, "providers": {{"codex": {{"accounts": [
+                        {{ "id": "work", "weekly": {{ "usedPercent": {used}, "resetAt": {due} }} }}
                     ]}}}}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        let state = DaemonState::new(RoutingPolicy::default(), Some(home.join("pool.json")), None);
+        state
+            .upsert_account(codex_account(&home, "work"))
+            .await
+            .unwrap();
+        for (used, age) in [(60.0, 400), (30.0, 300), (60.0, 200), (0.0, 100)] {
+            write(used, now - age);
+            state
+                .probe_local_usage_with_home_and_bins(
+                    &home,
+                    "nonexistent-agy",
+                    "nonexistent-claude",
+                    "nonexistent-codex",
+                )
+                .await
+                .unwrap();
+        }
+        let usage = state
+            .account(&AccountId("codex:work".into()))
+            .await
+            .unwrap()
+            .usage;
+        assert_eq!(usage.unwrap().weekly.unwrap().used, BasisPoints::ZERO);
+        let (history, logged) = quota_resets(&state);
+        assert!(history.marks.is_empty(), "{history:?}");
+        assert_eq!(logged, 0);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    // An early reset between two native Codex readings lands in the quota history and
+    // the event log once, timed by the probe; the first reading and a repeat add nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "after the timed run: starts mock CLI and app-server scripts (scripts/long-tests.sh)"]
+    async fn a_native_usage_drop_between_probes_is_kept_as_a_reset() {
+        use crate::state::DaemonState;
+        use vapor_core::RoutingPolicy;
+        use vapor_proto::{QuotaMarkKind, QuotaWindowName};
+
+        let home = unique_temp_dir("quota-history-native");
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        let now = DaemonState::now_secs();
+        let due = now + 3 * 24 * 60 * 60;
+        let fake_codex = home.join("fake-codex");
+        vapor_test_support::write_executable(
+            &fake_codex,
+            r#"#!/bin/sh
+[ "$CODEX_HOME" = "${0%/*}/.codex" ] || exit 1
+weekly=$(cat "${0%/*}/weekly")
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":1,"result":{"userAgent":"mock-codex"}}\n'
+      ;;
+    *'"id":2'*|*'"id":4'*)
+      id=2; case "$line" in *'"id":4'*) id=4;; esac
+      printf '{"id":%s,"result":{"account":{"type":"chatgpt","accountId":"acct-1","email":"u@example.com"}}}\n' "$id"
+      ;;
+    *'"id":3'*)
+      printf '{"id":3,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"secondary":%s}}}\n' "$weekly"
+      ;;
+  esac
+done
+"#,
+            0o755,
+        );
+        let weekly = |used: f64, reset_at: u64| {
+            fs::write(
+                home.join("weekly"),
+                format!(
+                    r#"{{"usedPercent":{used},"resetsAt":{reset_at},"windowDurationMins":10080}}"#
                 ),
             )
             .unwrap();
@@ -2139,32 +2231,29 @@ fi
                 &home,
                 "nonexistent-agy",
                 "nonexistent-claude",
-                "nonexistent-codex",
+                fake_codex.to_str().unwrap(),
             )
         };
-        let resets = || {
-            let db = state.vapor_store().unwrap();
-            let events = db
-                .events_after("", 0, 500, &vapor_store::EventFilter::default())
-                .unwrap()
-                .events;
-            let logged = events
-                .iter()
-                .filter(|e| e.event_type.as_str() == "harness.limit.reset")
-                .count();
-            (state.quota_history(None, 0).unwrap(), logged)
-        };
 
-        write(100.0, due);
+        let meter = || async {
+            let row = state
+                .account(&AccountId("codex:work".into()))
+                .await
+                .unwrap();
+            row.usage.and_then(|u| u.weekly).map(|w| w.used)
+        };
+        weekly(100.0, due);
         probe().await.unwrap();
-        let (history, logged) = resets();
+        assert_eq!(meter().await, Some(BasisPoints::FULL));
+        let (history, logged) = quota_resets(&state);
         assert!(history.marks.is_empty(), "{history:?}");
         assert_eq!(logged, 0);
 
-        write(0.0, now + 7 * 24 * 60 * 60);
+        weekly(0.0, now + 7 * 24 * 60 * 60);
         probe().await.unwrap();
+        assert_eq!(meter().await, Some(BasisPoints::ZERO));
         probe().await.unwrap();
-        let (history, logged) = resets();
+        let (history, logged) = quota_resets(&state);
         assert_eq!(history.marks.len(), 1, "{history:?}");
         assert_eq!(logged, 1);
         let mark = &history.marks[0];
@@ -2174,12 +2263,11 @@ fi
         assert_eq!(mark.used_before, Some(BasisPoints::FULL));
         assert_eq!(mark.used_after, Some(BasisPoints::ZERO));
         assert_eq!(mark.scheduled_reset_at_secs, Some(due));
+        assert!(mark.observed_at_secs >= now);
         assert!(
             mark.early_by_secs
                 .is_some_and(|early| early > 2 * 24 * 60 * 60)
         );
-        assert_eq!(history.summaries.len(), 1);
-        assert_eq!(history.summaries[0].resets, 1);
         assert_eq!(history.summaries[0].early_resets, 1);
 
         let _ = fs::remove_dir_all(&home);

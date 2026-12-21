@@ -22,3 +22,5 @@ CREATE INDEX IF NOT EXISTS idx_harness_quota_history_account_time
     ON harness_quota_history(account_id, observed_at_secs DESC);
 CREATE INDEX IF NOT EXISTS idx_harness_quota_history_time
     ON harness_quota_history(observed_at_secs);
+CREATE INDEX IF NOT EXISTS idx_harness_quota_history_scheduled
+    ON harness_quota_history(account_id, kind, quota_window, quota_group, scheduled_reset_at_secs);

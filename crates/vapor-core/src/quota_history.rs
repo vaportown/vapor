@@ -34,18 +34,25 @@ pub const RESET_DROP: u16 = 500;
 pub const EARLY_GRACE_SECS: u64 = 15 * 60;
 
 /// The resets between two readings of one harness, one per window that started
-/// over. `before` is the reading the daemon held before `after`; with none (a new
-/// harness, or the first reading after a start), there is nothing to compare and no
-/// reset. A claimed reset counts any fall in use, since the provider confirmed it.
+/// over, seen at `at_secs`. `before` is the reading the daemon held before `after`.
+/// With none (a new harness, or a reading the daemon cleared), there is nothing to
+/// compare and no reset, and none when `before`'s reading is later than `at_secs`.
+/// Pass only a reading taken at `at_secs`: an older cached reading can show less use
+/// without any reset.
+///
+/// The reset is timed by `at_secs`, not by `after`, whose clock a provider can carry
+/// forward from an older reading. A claimed reset also counts a full window that
+/// fell at all, since the provider confirmed it.
 #[must_use]
 pub fn detect_resets(
     account_id: &AccountId,
     provider: ProviderKind,
     before: Option<&UsageSnapshot>,
     after: &UsageSnapshot,
+    at_secs: u64,
     cause: QuotaResetCause,
 ) -> Vec<HarnessQuotaMark> {
-    let Some(before) = before else {
+    let Some(before) = before.filter(|before| at_secs >= before.observed_at_secs) else {
         return Vec::new();
     };
     let mut marks = Vec::new();
@@ -56,7 +63,7 @@ pub fn detect_resets(
         let (Some(old), Some(new)) = (old, new) else {
             return;
         };
-        if let Some(mut mark) = window_reset(old, new, before, after, cause) {
+        if let Some(mut mark) = window_reset(old, new, before, at_secs, cause) {
             mark.account_id.clone_from(account_id);
             mark.provider = provider;
             mark.window = Some(name);
@@ -102,19 +109,20 @@ fn window_reset(
     old: &QuotaWindow,
     new: &QuotaWindow,
     before: &UsageSnapshot,
-    after: &UsageSnapshot,
+    observed: u64,
     cause: QuotaResetCause,
 ) -> Option<HarnessQuotaMark> {
     if new.used >= old.used {
         return None;
     }
-    let observed = after.observed_at_secs;
     let fell = old.used.0 - new.used.0;
     let rolled_over = old
         .resets_at_secs
         .is_some_and(|due| due <= observed && new.resets_at_secs.is_none_or(|next| next > due));
     let counts = match cause {
-        QuotaResetCause::Claimed => true,
+        QuotaResetCause::Claimed => {
+            fell >= RESET_DROP || rolled_over || old.used >= BasisPoints::FULL
+        }
         QuotaResetCause::Observed => fell >= RESET_DROP || rolled_over,
     };
     if !counts {

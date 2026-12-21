@@ -5055,6 +5055,7 @@ mod tests {
                 "weekly": {"used": 0, "resets_at_secs": 1_798_243_200u64, "window_secs": 604_800}
             }))
             .unwrap(),
+            1_797_638_400,
             QuotaResetCause::Observed,
         );
         let mut marks = early;

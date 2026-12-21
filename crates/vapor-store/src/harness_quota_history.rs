@@ -13,6 +13,10 @@ use vapor_proto::{
     QuotaMarkKind, QuotaResetCause, QuotaWindowName,
 };
 
+/// Limit reports for one harness with no full window known that come within this long
+/// (ten minutes) of the last one are the same limit, reported by another session.
+pub const LIMIT_REPEAT_SECS: u64 = 10 * 60;
+
 /// Upper bound on rows returned by a single query.
 pub const MAX_QUOTA_MARKS_PER_QUERY: usize = 50_000;
 
@@ -72,22 +76,35 @@ fn row_to_mark(row: &SqlRow) -> Option<HarnessQuotaMark> {
 
 impl VaporStore {
     /// Records quota history rows and prunes rows older than 400 days before
-    /// `prune_now_secs`. A row already recorded for the same harness, kind, window,
-    /// group, and time is left as it is, so a retried write adds nothing. Returns how
-    /// many rows were new.
+    /// `prune_now_secs`, and returns the rows that were new. A retried write adds
+    /// nothing. Neither does a reset of a window already recorded for the same
+    /// scheduled reset time, which a restart can find again, nor a limit another
+    /// session on the harness reported for the same window and reset time (or, with
+    /// neither known, within [`LIMIT_REPEAT_SECS`]).
     pub fn record_quota_marks_at(
         &self,
         marks: &[HarnessQuotaMark],
         prune_now_secs: u64,
-    ) -> Result<usize, String> {
+    ) -> Result<Vec<HarnessQuotaMark>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut added = 0;
+        let mut added = Vec::new();
         for mark in marks {
-            added += guard.conn.execute(
+            // One row per scheduled reset of a window, whichever reading found it, and
+            // one per limit: the same window and scheduled time, or with neither known,
+            // a report within LIMIT_REPEAT_SECS of the last.
+            let inserted = guard.conn.execute(
                 "INSERT OR IGNORE INTO harness_quota_history (account_id, provider, kind,
                     quota_window, quota_group, observed_at_secs, previous_observed_at_secs,
                     scheduled_reset_at_secs, used_before_bp, used_after_bp, early_by_secs, cause)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+                 WHERE NOT EXISTS (
+                    SELECT 1 FROM harness_quota_history
+                    WHERE account_id = ?1 AND kind = ?3 AND quota_window = ?4
+                      AND quota_group = ?5
+                      AND ((?8 IS NOT NULL AND scheduled_reset_at_secs = ?8)
+                        OR (?3 = 'limit_reached' AND ?8 IS NULL
+                            AND scheduled_reset_at_secs IS NULL
+                            AND observed_at_secs > ?6 - ?13 AND observed_at_secs <= ?6)))",
                 &[
                     SqlVal::from(mark.account_id.0.as_str()),
                     SqlVal::from(mark.provider.as_str()),
@@ -101,8 +118,12 @@ impl VaporStore {
                     opt_int(mark.used_after.map(|b| u64::from(b.0))),
                     opt_int(mark.early_by_secs),
                     SqlVal::from(mark.cause.map(|c| c.as_str().to_owned())),
+                    SqlVal::from(LIMIT_REPEAT_SECS),
                 ],
             )?;
+            if inserted > 0 {
+                added.push(mark.clone());
+            }
         }
         let prune_before = prune_now_secs.saturating_sub(QUOTA_HISTORY_RETENTION_SECS);
         if prune_before > 0 {
@@ -193,7 +214,7 @@ mod tests {
             grouped.clone(),
             limit("claude:work", NOW - 50),
         ];
-        assert_eq!(store.record_quota_marks_at(&marks, NOW).unwrap(), 3);
+        assert_eq!(store.record_quota_marks_at(&marks, NOW).unwrap(), marks);
 
         assert_eq!(store.load_quota_marks(None, 0).unwrap(), marks);
         assert_eq!(
@@ -214,9 +235,80 @@ mod tests {
     fn a_repeated_write_adds_no_row() {
         let store = VaporStore::open_in_memory("test-host").expect("open store");
         let marks = [reset("codex:team", NOW), limit("codex:team", NOW)];
-        assert_eq!(store.record_quota_marks_at(&marks, NOW).unwrap(), 2);
-        assert_eq!(store.record_quota_marks_at(&marks, NOW).unwrap(), 0);
+        assert_eq!(store.record_quota_marks_at(&marks, NOW).unwrap().len(), 2);
+        assert!(store.record_quota_marks_at(&marks, NOW).unwrap().is_empty());
         assert_eq!(store.load_quota_marks(None, 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_reset_found_again_after_a_restart_adds_no_row() {
+        // The snapshot write failed, so the next start compares the same two readings.
+        let store = VaporStore::open_in_memory("test-host").expect("open store");
+        let first = reset("codex:team", NOW);
+        assert_eq!(
+            store
+                .record_quota_marks_at(std::slice::from_ref(&first), NOW)
+                .unwrap(),
+            std::slice::from_ref(&first)
+        );
+        let mut again = reset("codex:team", NOW + 300);
+        again.scheduled_reset_at_secs = first.scheduled_reset_at_secs;
+        assert!(
+            store
+                .record_quota_marks_at(&[again], NOW)
+                .unwrap()
+                .is_empty()
+        );
+        // Another window, or the next scheduled reset, is a reset of its own.
+        let mut five = reset("codex:team", NOW + 300);
+        five.window = Some(QuotaWindowName::FiveHour);
+        five.scheduled_reset_at_secs = first.scheduled_reset_at_secs;
+        let next = reset("codex:team", NOW + 7 * 86_400);
+        assert_eq!(
+            store
+                .record_quota_marks_at(&[five, next], NOW)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn limits_from_several_sessions_on_one_harness_are_one_row() {
+        let store = VaporStore::open_in_memory("test-host").expect("open store");
+        let mut full = limit("codex:team", NOW);
+        full.window = Some(QuotaWindowName::Weekly);
+        full.scheduled_reset_at_secs = Some(NOW + 86_400);
+        let mut later = full.clone();
+        later.observed_at_secs = NOW + 5;
+        assert_eq!(
+            store
+                .record_quota_marks_at(&[full.clone(), later], NOW)
+                .unwrap(),
+            [full.clone()]
+        );
+        // With no full window known, reports within ten minutes collapse.
+        let bare = limit("codex:team", NOW);
+        let soon = limit("codex:team", NOW + LIMIT_REPEAT_SECS - 1);
+        let after = limit("codex:team", NOW + LIMIT_REPEAT_SECS);
+        assert_eq!(
+            store
+                .record_quota_marks_at(&[bare.clone(), soon, after.clone()], NOW)
+                .unwrap(),
+            [bare, after]
+        );
+        // The next window's limit, and another harness's, count.
+        let mut next = full.clone();
+        next.scheduled_reset_at_secs = Some(NOW + 8 * 86_400);
+        next.observed_at_secs = NOW + 7 * 86_400;
+        let other = limit("codex:other", NOW);
+        assert_eq!(
+            store
+                .record_quota_marks_at(&[next, other], NOW)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

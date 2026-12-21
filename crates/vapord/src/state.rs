@@ -4843,8 +4843,9 @@ impl DaemonState {
     }
 
     /// Keeps usage resets and reached limits in the harness's quota history, and
-    /// records a `harness.limit.reset` event for each reset. A failed write is
-    /// logged: the history is for reading later, and routing never waits on it.
+    /// records a `harness.limit.reset` event for each reset the history took. A
+    /// failed write is logged: the history is for reading later, and routing never
+    /// waits on it.
     pub(crate) fn record_quota_marks(&self, marks: &[vapor_proto::HarnessQuotaMark]) {
         if marks.is_empty() {
             return;
@@ -4853,10 +4854,11 @@ impl DaemonState {
             .vapor_store()
             .map_err(|e| e.to_string())
             .and_then(|db| db.record_quota_marks_at(marks, Self::now_secs()));
-        if let Err(err) = stored {
-            eprintln!("vapord: could not keep the quota history: {err}");
+        // Log only the resets the history took: a repeat it dropped is already logged.
+        match stored {
+            Ok(added) => crate::events_v2::record_limit_resets(self, &added),
+            Err(err) => eprintln!("vapord: could not keep the quota history: {err}"),
         }
-        crate::events_v2::record_limit_resets(self, marks);
     }
 
     /// Keeps a usage limit a session reported in the harness's quota history, with
@@ -5361,6 +5363,8 @@ impl DaemonState {
                     summary_windows,
                 } in updated
                 {
+                    // Only a reading from the provider's own client is fresh at `now`.
+                    let native_reading = native;
                     let native_claude = native && account.provider == ProviderKind::Claude;
                     let native_agy = native && account.provider == ProviderKind::Antigravity;
                     let native = native && account.provider == ProviderKind::Codex;
@@ -5453,13 +5457,19 @@ impl DaemonState {
                     }
                     let fresh = account.usage.is_some();
                     if let Some(usage) = account.usage {
-                        quota_marks.extend(vapor_core::quota_history::detect_resets(
-                            &account.id,
-                            account.provider,
-                            previous_usage.as_ref(),
-                            &usage,
-                            vapor_proto::QuotaResetCause::Observed,
-                        ));
+                        // A cached reading can predate the stored one, so a fall in use
+                        // between them is no reset. Time a reset by this probe: a
+                        // reading can carry an older clock forward.
+                        if native_reading {
+                            quota_marks.extend(vapor_core::quota_history::detect_resets(
+                                &account.id,
+                                account.provider,
+                                previous_usage.as_ref(),
+                                &usage,
+                                now,
+                                vapor_proto::QuotaResetCause::Observed,
+                            ));
+                        }
                         updated = ledger.update_account_usage(&account.id, usage);
                     } else if clear {
                         updated = ledger.clear_account_usage(&account.id);
@@ -5989,6 +5999,7 @@ impl DaemonState {
                                 updated.provider,
                                 updated.usage.as_ref(),
                                 &usage,
+                                now,
                                 vapor_proto::QuotaResetCause::Claimed,
                             );
                             updated.usage = Some(usage);

@@ -35,6 +35,7 @@ fn observed(before: &UsageSnapshot, after: &UsageSnapshot) -> Vec<HarnessQuotaMa
         ProviderKind::Codex,
         Some(before),
         after,
+        after.observed_at_secs,
         QuotaResetCause::Observed,
     )
 }
@@ -136,6 +137,7 @@ fn the_first_reading_is_never_a_reset() {
             ProviderKind::Codex,
             None,
             &after,
+            NOW,
             QuotaResetCause::Observed
         )
         .is_empty()
@@ -185,20 +187,75 @@ fn model_groups_reset_under_their_own_name() {
     assert_eq!(marks[0].window, Some(QuotaWindowName::FiveHour));
 }
 
+fn claimed(before: &UsageSnapshot, after: &UsageSnapshot) -> Vec<HarnessQuotaMark> {
+    detect_resets(
+        &id(),
+        ProviderKind::Codex,
+        Some(before),
+        after,
+        after.observed_at_secs,
+        QuotaResetCause::Claimed,
+    )
+}
+
 #[test]
-fn a_claimed_reset_counts_any_fall() {
+fn a_claimed_reset_needs_the_same_fall_as_an_observed_one_or_a_full_window() {
     let due = NOW + 2 * 24 * 60 * 60;
+    // A window the claim barely moved is not the one that reset.
     let before = weekly(NOW - 60, 1_000, Some(due));
-    let after = weekly(NOW, 800, Some(due));
+    assert!(claimed(&before, &weekly(NOW, 999, Some(due))).is_empty());
+    assert!(claimed(&before, &weekly(NOW, 1_000 - RESET_DROP + 1, Some(due))).is_empty());
+    let marks = claimed(&before, &weekly(NOW, 1_000 - RESET_DROP, Some(due)));
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].cause, Some(QuotaResetCause::Claimed));
+    // A full window that falls at all was emptied by the claim.
+    let full = weekly(NOW - 60, 10_000, Some(due));
+    assert_eq!(claimed(&full, &weekly(NOW, 9_900, Some(due))).len(), 1);
+}
+
+#[test]
+fn a_reading_older_than_the_stored_one_is_not_a_reset() {
+    // An older cached reading after a newer one looks like a fall in use.
+    let due = NOW + 3 * 24 * 60 * 60;
+    let before = weekly(NOW, 6_000, Some(due));
+    for at in [NOW - 600, NOW - 1] {
+        let older = weekly(at, 3_000, Some(due));
+        assert!(
+            detect_resets(
+                &id(),
+                ProviderKind::Codex,
+                Some(&before),
+                &older,
+                at,
+                QuotaResetCause::Observed,
+            )
+            .is_empty(),
+            "{at}"
+        );
+    }
+    // Two fresh readings in the same second compare: the second one can be the reset.
+    let same_second = weekly(NOW, 3_000, Some(due));
+    assert_eq!(observed(&before, &same_second).len(), 1);
+}
+
+#[test]
+fn a_reset_is_timed_by_the_probe_not_the_reading() {
+    // A reading can carry an older clock forward; the reset is seen at the probe.
+    let due = NOW + 3 * 24 * 60 * 60;
+    let before = weekly(NOW - 600, 9_000, Some(due));
+    let carried = weekly(NOW - 600, 0, Some(NOW + WEEK));
     let marks = detect_resets(
         &id(),
         ProviderKind::Codex,
         Some(&before),
-        &after,
-        QuotaResetCause::Claimed,
+        &carried,
+        NOW,
+        QuotaResetCause::Observed,
     );
     assert_eq!(marks.len(), 1);
-    assert_eq!(marks[0].cause, Some(QuotaResetCause::Claimed));
+    assert_eq!(marks[0].observed_at_secs, NOW);
+    assert_eq!(marks[0].previous_observed_at_secs, Some(NOW - 600));
+    assert_eq!(marks[0].early_by_secs, Some(due - NOW));
 }
 
 #[test]
