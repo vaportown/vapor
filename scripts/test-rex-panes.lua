@@ -86,6 +86,7 @@ end
 -- Breadth-first search gives the minimum number of swaps independently of
 -- the production algorithm. Try each position for an unrelated shell across
 -- the run, including a slot between two participants in the same cycle.
+local scoped_losses = 0
 local function exercise(n)
   local desired, rows, blocks, owner, results = {}, {}, {}, {}, {}
   local function register(id, rank, pid)
@@ -146,6 +147,59 @@ local function exercise(n)
   end
 
   local function key(v) return table.concat(v, ",") end
+  -- A desktop gesture describes just the interval that a single pane crossed.
+  -- Local edits, moving a pane to another layer or losing ownership must
+  -- invalidate the entire gesture, including the other registered neighbors.
+  if n >= 2 then
+    local shell = table.remove(rows)
+    for _, earlier in ipairs({false, true}) do
+      local before = {}
+      for i = 1, n do
+        local old = earlier and (i - 2) % n or i % n
+        rows[i].previous = old
+        before[old+1] = rows[i].block
+      end
+      local function try_move(order, expected, count)
+        slots, moves, interrupted, lose = {unpack_rows(order)}, 0, false, 0
+        present()
+        assert(moves == count and key(slots) == key(expected), "changed a newer desk or missed a gesture")
+      end
+      local changed = {unpack_rows(before)}
+      changed[1], changed[2] = changed[2], changed[1]
+      try_move(changed, changed, 0)
+      local missing = {unpack_rows(before)}
+      table.remove(missing, 2)
+      try_move(missing, missing, 0)
+      owner[before[2]] = nil
+      try_move(before, before, 0)
+      owner[before[2]] = rows[tonumber(before[2]:sub(5))].pid
+      results[2].status = "missing"
+      try_move(before, before, 0)
+      results[2].status = "resolved"
+      results[2].target.session_id = "other"
+      try_move(before, before, 0)
+      results[2].target.session_id = "desk"
+      local goal = {unpack_rows(desired)}
+      table.insert(before, 2, "shell")
+      table.insert(goal, 2, "shell")
+      try_move(before, goal, n-1)
+      try_move(goal, goal, 0)
+      for k = 1, n-1 do
+        slots, moves, interrupted, lose = {unpack_rows(before)}, 0, false, k
+        present()
+        assert(interrupted and moves == k and slots[2] == "shell")
+        -- The client never retries. A duplicate arriving after the loss
+        -- also has to leave the partial desk where the person found it.
+        local left = key(slots)
+        interrupted, lose = false, 0
+        present()
+        assert(moves == k and key(slots) == left, "replayed an uncertain move")
+        scoped_losses = scoped_losses + 1
+      end
+      for i = 1, n do rows[i].previous = nil end
+    end
+    rows[n+1] = shell
+  end
   local queue, distance = {desired}, {[key(desired)]=0}
   local head = 1
   while head <= #queue do
@@ -191,5 +245,7 @@ local function exercise(n)
 end
 
 for n = 1, 7 do exercise(n) end
+assert(scoped_losses == 42)
+print(scoped_losses .. " lost gesture replies stopped without a second move")
 assert(orders == 5913 and interruptions == 25148)
 print(orders .. " orders used the minimum swaps, " .. interruptions .. " lost replies recovered")

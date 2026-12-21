@@ -26,6 +26,9 @@ pub struct RexPane {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rank: Option<usize>,
+    /// Original slot in a gesture. Omit for labels and legacy lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<usize>,
 }
 
 /// Both lists finish a label request. Only writes qualify for recovery.
@@ -2821,6 +2824,7 @@ exit 1
                 title: Some("Review café menus".into()),
                 pid: 197,
                 rank: Some(0),
+                previous: None,
             }];
             let written = client.present_panes(&panes).await;
             assert_eq!(written, PaneLabels::default());
@@ -3422,6 +3426,7 @@ exit 1
                 pid: client.block_root_pid(sid, id).unwrap().unwrap(),
                 title: Some(title.into()),
                 rank: Some(rank),
+                previous: None,
             };
             let mut panes = [pane(right, 0, "Café review"), pane(left, 1, "修复排序")];
             let rt = tokio::runtime::Builder::new_current_thread()

@@ -839,6 +839,10 @@ mod tests {
             assert_eq!(meta.has_feature("history-auto-summaries-v2"), expected);
             assert_eq!(meta.has_feature("routing-review-v1"), expected);
             assert_eq!(meta.has_feature(vapor_proto::rex_grid::FEATURE), expected);
+            assert_eq!(
+                meta.has_feature(vapor_proto::rex_grid::MOVE_FEATURE),
+                expected
+            );
             assert_eq!(meta.has_feature("notes-v1"), expected);
             assert_eq!(meta.has_feature("notes-library-v1"), expected);
             assert_eq!(
