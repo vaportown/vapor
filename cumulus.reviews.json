@@ -541,9 +541,9 @@
   },
   "release.archive": {
     "assessment": "supported",
-    "date": "2026-12-20",
-    "evidence": "Vapor #754, CI 50647576242 at 7bb4d61b. The rerun confirmed all three Linux archive measurements. The project sync tool raised the three Linux image and installed limits and the workspace installed limit by 0.25 MiB each. The GNU, x86-64 musl and ARM64 musl images measured 24,288,016, 25,601,728 and 20,546,520 bytes. Apple silicon and Trail limits still fit. Compared all four guide rows with budgets.json 538165b3. Both package paths call runtime-sizes.py. In standard and official mode on each target, hard-linked commands and a separate plugin host passed at all three limits. One extra byte in each image, installed total or Trail failed independently. All 32 cases, both release_limits tests, 13 sync checks and eight budget checks passed.",
-    "fingerprint": "79fba1925b18903fd5604ee1d3d701e942db64010199b936470e72aa1f0daec8"
+    "date": "2026-12-21",
+    "evidence": "CI run 50708120469 on f1f69853 measured 18,508,848 runtime bytes and 24,123,264 runtime plus plugin bytes for the Apple silicon archive. The combined total exceeded 23 MiB by 6,016 bytes. The prescribed sync raised only that total to 23.25 MiB. The release guide and selector agree on both Mac limits. For all four targets in standard and official mode the archive checker accepted the exact limits and rejected a one-byte excess independently on the runtime, combined total or Trail. Both Cumulus 0.16.0 and 0.18.0 detected a stale table row and a reverted budget value.",
+    "fingerprint": "ba5a68595903ed5908046e4b6fc6d82a1adf4aebd0ddee679b24eda75b3c87b1"
   },
   "release.shares": {
     "assessment": "supported",
