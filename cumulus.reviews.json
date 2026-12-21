@@ -595,15 +595,15 @@
   },
   "rotation.order": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "In tree 35b9b315 on 3faa13af, I followed swap.rs from replacement admission through the last progress check and the commit. The original-progress PTY test canceled the switch, input during admission stayed with the original, and a failed replacement released only its own unstarted transcript. The rotation properties and split-record tests passed.",
-    "fingerprint": "ef5f1bd3bf866a59f046b31f26d19274352177b2649930551b14477aac496b0e"
+    "date": "2026-12-21",
+    "evidence": "crates/vapor/src/swap/admission.rs at 15d9035: admission still waits for an empty, ready replacement before Admitted; the change only closes a Codex recap card with Escape first, so the replacement-then-original recheck order is unchanged. cargo test -p vapor --test e2e_pty_rotation -- --include-ignored: 210 passed; cargo test -p vapor-core: 385 passed; replacement_admission_closes_a_codex_recap_card_before_admitting passes.",
+    "fingerprint": "c022264d0b513d9541a549e400e12fc52afbf30bd7410e32850e65baa894e09f"
   },
   "rotation.pane": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "In tree 35b9b315 on 3faa13af the Claude Code, Codex, and Antigravity spawn tests passed. Both children checked the session directory in the PTY handoff. Repeating an offer ended the walk. The waiting pane accepted a new harness before reset, moved on reset, and kept the original session when a replacement could not start.",
-    "fingerprint": "6686005e7574ba8a7b8fdd8994e020def57d9d58b6965be406ae7c6cbda05648"
+    "date": "2026-12-21",
+    "evidence": "crates/vapor/src/swap/admission.rs at 15d9035: pane placement, launch directory and the wait-for-reset path are untouched; the change adds an Escape for a Codex recap card before admission. cargo test -p vapor --test e2e_pty_rotation -- --include-ignored: 210 passed, covering handoff, repeated offer, a joining harness and a pool waiting for reset.",
+    "fingerprint": "669ecc9c5394c82e3273a0cef34d117e7a188102ee262a992f675f1f263bbea8"
   },
   "rotation.reset": {
     "assessment": "supported",

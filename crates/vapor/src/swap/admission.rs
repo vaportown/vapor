@@ -6,6 +6,11 @@
 
 use super::*;
 
+/// Escapes sent to close a recap card before admission waits it out.
+const MAX_RECAP_ESCAPES: u8 = 3;
+/// Time for the client to redraw after an Escape before sending another.
+const RECAP_ESCAPE_GAP: Duration = Duration::from_secs(1);
+
 pub(super) enum AdmissionResult {
     Admitted,
     ModelChange,
@@ -29,6 +34,8 @@ pub(super) fn wait_for_replacement_admission(
     let mut last = Instant::now();
     let admitted_policy = gate.current();
     let mut starting = true;
+    let mut recap_escapes = 0u8;
+    let mut last_recap_escape: Option<Instant> = None;
 
     loop {
         let now = Instant::now();
@@ -127,6 +134,19 @@ pub(super) fn wait_for_replacement_admission(
         }
         if let Some(reason) = is_limit_state(view.classification) {
             return AdmissionResult::Limited(reason.to_string());
+        }
+        // A fresh login can open Codex's yearly recap over the editor. Enter
+        // would pick one of its choices instead of sending the handoff, and no
+        // person watches this hidden terminal. Escape only closes the card.
+        if view.recap_card && rep.output_current() {
+            if recap_escapes < MAX_RECAP_ESCAPES
+                && last_recap_escape.is_none_or(|at| now.duration_since(at) >= RECAP_ESCAPE_GAP)
+            {
+                recap_escapes += 1;
+                last_recap_escape = Some(now);
+                let _ = rep.write_bytes(b"\x1b");
+            }
+            continue;
         }
         if view.at_empty_prompt && rep.delivery_refusal(false, false).is_none() {
             return AdmissionResult::Admitted;
