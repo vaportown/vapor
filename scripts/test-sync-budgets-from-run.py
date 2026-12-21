@@ -181,6 +181,21 @@ class TestSyncBudgetsFromRun(unittest.TestCase):
             with self.assertRaises(ValueError):
                 MOD.parse_size_reports(bad)
 
+    def test_preflight_catches_stale_review_selectors_after_sync(self) -> None:
+        # Catch a moved ceiling alongside a stale release guide, before
+        # running the full spec and document mutation suites.
+        root = SCRIPT.parents[1]
+        limits = json.loads((root / "budgets.json").read_text())
+        review = json.loads((root / "cumulus.json").read_text())["claims"]["release.archive"]
+        sources = {row["pointer"]: row["equals"] for row in review["sources"]
+                   if row["path"] == "budgets.json" and "pointer" in row}
+        for target, sizes in limits["releaseTargets"].items():
+            for key in ("imageMiB", "executablesMiB"):
+                pointer = f"/releaseTargets/{target}/{key}"
+                self.assertEqual(sources.get(pointer), sizes[key],
+                                 f"Update release.archive in cumulus.json for {pointer}")
+        self.assertEqual(sources.get("/trailExecutableMiB"), limits["trailExecutableMiB"])
+
     def test_preflight_catches_stale_archive_and_share_limits_after_sync(self) -> None:
         # Run before compiling all release targets. The packaged release test
         # also checks that the complete table contains exactly these rows.

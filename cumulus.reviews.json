@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-21",
-    "evidence": "CI run 50708120469 on f1f69853 measured 18,508,848 runtime bytes and 24,123,264 runtime plus plugin bytes for the Apple silicon archive. The combined total exceeded 23 MiB by 6,016 bytes. The prescribed sync raised only that total to 23.25 MiB. The release guide and selector agree on both Mac limits. For all four targets in standard and official mode the archive checker accepted the exact limits and rejected a one-byte excess independently on the runtime, combined total or Trail. Both Cumulus 0.16.0 and 0.18.0 detected a stale table row and a reverted budget value.",
-    "fingerprint": "ba5a68595903ed5908046e4b6fc6d82a1adf4aebd0ddee679b24eda75b3c87b1"
+    "evidence": "CI run 50723993956 for 51d981f2 measured a GNU x86-64 runtime of 24,379,432 bytes, 40 bytes over 23.25 MiB. Running the sync tool for PR 775 raised only this target to 23.5 MiB and kept its combined ceiling at 29.5 MiB. Matched the release table and source selector to those limits. The archive checker accepted the reported runtime in both modes. Across all four targets and both build modes it accepted all three exact byte limits and rejected each independent one-byte excess. A reverted selector failed the new sync test, and all 1,894 Cumulus cases passed with the corrected values.",
+    "fingerprint": "62228dd7329febe065c741551094296933a8d7274a83fd8c3840263f7e5e12de"
   },
   "release.shares": {
     "assessment": "supported",
