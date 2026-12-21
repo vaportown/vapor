@@ -13700,6 +13700,54 @@ mod tests {
     }
 
     #[test]
+    fn replacement_admission_closes_a_codex_recap_card_before_admitting() {
+        // Regression: a replacement Codex client on a fresh login opened its yearly recap
+        // over the editor. Admission read the editor as ready, the handoff was typed, and
+        // Enter went to the card, so the handoff never sent.
+        let card = || vapor_vt::samples::CODEX_RECAP_CARD.as_bytes().to_vec();
+        let (mut rep, tx, written, _) = idle_handoff_client();
+        rep.provider = ProviderKind::Codex;
+        tx.send(PtyEvent::Output(card())).unwrap();
+        // The client closes the card once Escape arrives.
+        let seen = written.clone();
+        let client = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while seen.text().is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            tx.send(PtyEvent::Output(
+                vapor_vt::samples::CODEX_IDLE.as_bytes().to_vec(),
+            ))
+            .unwrap();
+        });
+        let result = wait_for_replacement_admission(
+            &mut rep,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+            || false,
+        );
+        client.join().unwrap();
+        assert!(matches!(result, AdmissionResult::Admitted));
+        assert_eq!(written.text(), "\x1b");
+
+        // While the card stays, the editor beneath it is never admitted.
+        let (mut rep, tx, written, _) = idle_handoff_client();
+        rep.provider = ProviderKind::Codex;
+        tx.send(PtyEvent::Output(card())).unwrap();
+        let result = wait_for_replacement_admission(
+            &mut rep,
+            Duration::from_millis(200),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+            || false,
+        );
+        assert!(matches!(result, AdmissionResult::TimedOut));
+        assert_eq!(written.text(), "\x1b");
+        assert!(!ScreenView::read(&rep).at_empty_prompt);
+    }
+
+    #[test]
     fn a_new_transcript_limit_after_native_progress_needs_no_redraw() {
         // spec[verify session.rotation.at-limit]
         let (mut pty, _tx, _, _) = idle_handoff_client();

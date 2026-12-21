@@ -46,6 +46,10 @@ pub const CODEX_RATE_WARNING: &str = concat!(
 /// Codex refusing a turn at its usage limit: `CodexState::UsageLimitRefusal`.
 pub const CODEX_USAGE_LIMIT: &str = "\x1b[2J\x1b[H■ You’ve hit your usage limit. Try again at 3:13 PM.\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts";
 
+/// Codex's yearly recap card over a fresh client's empty editor. Enter picks a choice;
+/// [`crate::codex_recap_card_lines`] reads it as a dialog.
+pub const CODEX_RECAP_CARD: &str = "\x1b[2J\x1b[H  >_ OpenAI Codex (v0.179.0)\r\n     ~/work\r\n\r\n  Your 2026 Codex Recap\r\n\r\n› Watch now\r\n  Don’t ask again for 2026\r\n\r\n  ↑↓ choose · enter select · esc dismiss · type to continue\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.2-Astra high · ~/work";
+
 /// Codex's folder question about [`FOLDER`], pointer on the accepting choice. `CodexState`
 /// has no state for it (it classifies as `Unknown`); [`crate::read_folder_question`] reads
 /// it. Accepting takes Enter.
