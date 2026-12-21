@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-21",
-    "evidence": "The signed 0.7.83 host sent synthetic input after a grant changed during client startup. The revised ARM64 Linux daemon passed 22 provider and 33 summary tests and all twelve isolated Codex and Antigravity trials. Removing a helper, disabling summaries or restoring permission during startup blocked both delivery and publication. Startup failures before authorization reserved no fuel. Four normal or retried calls delivered once and settled 114480 microfuel with nothing reserved. Eleven Ollama trials covered removal, changed weights and fresh selection. The earlier lifecycle checks cover pre-consent history and late metering. All tests used synthetic data.",
-    "fingerprint": "64040b88185f8d1a0848dbc2bfa1b21d34fb56f7cca9b5738ddc4ae0bc9d726a"
+    "evidence": "Checked the source allowlist and the denial tests for OpenCode and OpenRouter. Selecting every source covers Claude Code, Codex and Antigravity. A separate grant permits the last helper to contact Ollama over loopback. It starts no OpenCode client and spends no OpenRouter credit. Both new edits reopened only this claim under Cumulus 0.16 and 0.18. The Linux ARM64 candidate passed automatic and digest, 22 provider and 33 summary tests, eleven local controls and twelve subscription controls. Removing or restoring permission during startup withheld the input. Four normal or retried calls settled 114480 microfuel with none reserved. Earlier conversations stayed local and late charges could settle without publication. All controls used synthetic data.",
+    "fingerprint": "e72552af7bdfbbed54c3a7aa813095ee942499671d6893091fdba9cd214e679f"
   },
   "history.import": {
     "assessment": "supported",
