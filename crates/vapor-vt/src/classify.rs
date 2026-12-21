@@ -98,7 +98,7 @@ pub fn classify_lines(
         ProviderKind::ClaudeCode => {
             ScreenClassification::ClaudeCode(claude_code_state(lines, columns, cursor))
         }
-        ProviderKind::Codex => ScreenClassification::Codex(classify_codex_lines(lines)),
+        ProviderKind::Codex => ScreenClassification::Codex(codex_state(lines, columns)),
         ProviderKind::Antigravity => {
             ScreenClassification::Antigravity(antigravity_state(lines, columns))
         }
@@ -331,7 +331,7 @@ pub fn has_empty_working_composer_lines(
                         && (c.empty || (cursor.is_some() && c.placeholder == cursor))
                 })
         }
-        ProviderKind::Codex => codex_screen::has_empty_working_composer(lines),
+        ProviderKind::Codex => codex_screen::has_empty_working_composer(lines, columns),
         ProviderKind::Antigravity => {
             antigravity_screen::folder_question(lines, columns).is_none()
                 && !antigravity_screen::command_approval(lines)
@@ -404,6 +404,15 @@ fn prompt_echo_inner(
             (composer.input, composer.width, &['>'])
         }
     };
+    prompt_rows(rows, marks, prompt, width.min(screen.cols()))
+}
+
+fn prompt_rows(
+    rows: &[String],
+    marks: &[char],
+    prompt: &str,
+    width: usize,
+) -> Option<PromptProgress> {
     let (line, rest) = rows.split_first()?;
     let first = line.trim_start().strip_prefix(marks)?;
     let mut remaining = prompt;
@@ -438,8 +447,23 @@ fn prompt_echo_inner(
         .sum();
     Some(PromptProgress {
         visible,
-        echo: (visible >= 24 && used >= width.min(screen.cols())).then_some(PromptEcho::AtEdge),
+        echo: (visible >= 24 && used >= width).then_some(PromptEcho::AtEdge),
     })
+}
+
+/// After Enter, Codex can focus a side tab instead of returning to the main
+/// editor. Only the full question in that tab can acknowledge this submission.
+/// This observation never admits input into the side tab.
+// spec[impl session.commands.durable+2]
+#[must_use]
+pub fn codex_btw_received(screen: &VtScreen, prompt: &str) -> bool {
+    let Some(question) = prompt.strip_prefix("/btw ") else {
+        return false;
+    };
+    settled(screen)
+        && codex_screen::side_question(screen.visible_lines())
+            .and_then(|rows| prompt_rows(&rows, &['›', '»'], question, screen.cols()))
+            .is_some_and(|p| p.echo == Some(PromptEcho::Complete))
 }
 
 /// Whether `screen` shows rows its client finished drawing for the current width. Inside a
@@ -552,7 +576,7 @@ pub fn classify_codex(screen: &VtScreen) -> CodexState {
     if !settled(screen) {
         return CodexState::Unknown;
     }
-    classify_codex_lines(&screen.visible_lines())
+    codex_state(&screen.visible_lines(), Some(screen.cols()))
 }
 
 /// Classifies Codex screen lines directly: the whole of a terminal's screen, top to bottom.
@@ -569,7 +593,11 @@ pub fn classify_codex(screen: &VtScreen) -> CodexState {
 ///   which this enum has no state ([`crate::read_folder_question`] reads it).
 #[must_use]
 pub fn classify_codex_lines(lines: &[String]) -> CodexState {
-    match codex_screen::read(lines) {
+    codex_state(lines, None)
+}
+
+fn codex_state(lines: &[String], columns: Option<usize>) -> CodexState {
+    match codex_screen::read_at_width(lines, columns) {
         codex_screen::Reading::UsageLimit => CodexState::UsageLimitRefusal,
         codex_screen::Reading::RateLimitWarning => CodexState::RateLimitWarning,
         codex_screen::Reading::Working => CodexState::Working,

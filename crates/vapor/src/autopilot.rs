@@ -1876,6 +1876,25 @@ impl Inbox {
         })
     }
 
+    pub(crate) fn next_is_btw(&self) -> bool {
+        self.waiting.front().is_some_and(|message| {
+            message.delivery_mode == vapor_proto::MessageDeliveryMode::BtwSideChat
+        })
+    }
+
+    /// A focused side tab can acknowledge a submitted question without
+    /// ever making its composer available for another message.
+    // spec[impl session.commands.durable+2]
+    pub(crate) fn confirm_btw(&mut self, received: impl FnOnce(&str) -> bool) {
+        if let Some(sent) = self.typing.take_if(|t| {
+            matches!(t.step, InboxStep::Started { .. })
+                && t.message.delivery_mode == vapor_proto::MessageDeliveryMode::BtwSideChat
+                && received(&t.message.text)
+        }) {
+            self.settle(sent.message.id, InboxSettle::SENT);
+        }
+    }
+
     /// Takes a message the daemon handed over. One whose id was offered before is not
     /// typed again: if its outcome is known, the outcome is reported once more.
     pub fn offer(&mut self, message: InboxMessage) {

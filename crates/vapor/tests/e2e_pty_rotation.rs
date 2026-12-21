@@ -4941,7 +4941,7 @@ perl -0777 -MIO::Select -e '
         run_inbox_message(
             dir,
             script,
-            ProviderKind::Claude,
+            (ProviderKind::Claude, None),
             200,
             Duration::from_millis(60),
             InboxMessage::simple(
@@ -4955,7 +4955,7 @@ perl -0777 -MIO::Select -e '
     fn run_inbox_message(
         dir: &Path,
         script: &str,
-        provider: ProviderKind,
+        (provider, prompt): (ProviderKind, Option<&str>),
         cols: u16,
         idle_settle: Duration,
         message: InboxMessage,
@@ -4973,6 +4973,7 @@ perl -0777 -MIO::Select -e '
         store.upsert_account(account).unwrap();
         let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-inbox".to_string());
+        config.initial_prompt = prompt.map(str::to_owned);
         config.cols = cols;
         config.pace = fast_pace();
         config.pace.idle_settle = idle_settle;
@@ -5051,7 +5052,7 @@ perl -0777 -MIO::Select -e '
         run_inbox_message(
             &dir,
             &script,
-            ProviderKind::Codex,
+            (ProviderKind::Codex, None),
             67,
             Duration::from_secs(60),
             message,
@@ -5061,6 +5062,15 @@ perl -0777 -MIO::Select -e '
 
     // spec[verify session.commands.durable+2]
     fn real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait() {
+        check_working_codex_inbox(false);
+    }
+
+    // spec[verify session.commands.durable+2]
+    fn real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it() {
+        check_working_codex_inbox(true);
+    }
+
+    fn check_working_codex_inbox(side: bool) {
         let dir = unique_temp_dir("inbox-working");
         let mut message = InboxMessage::simple(
             "msg/status/1",
@@ -5069,29 +5079,61 @@ perl -0777 -MIO::Select -e '
         message.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
         let expected = format!("/btw Vapor: {}", message.text);
         let rule = "─".repeat(65);
-        let frame = |name, draft: &str| {
+        let frame = |name, draft: &str, hints: &str| {
             frame_file(
                 &dir,
                 name,
                 &format!(
                     "\x1b[2J\x1b[H• Working (2m 31s • esc to interrupt)\r\n{rule}\r\n› {draft}\r\n\
-                 {rule}\r\n  GPT-6.3-Astra persistent · ~ · Test inbox · Main\r\n  [default]\r\n  ← for agents       ∞ Persistent (2m 31s) · ⚠ 3 · f2"
+                 {rule}\r\n  GPT-6.3-Astra persistent · ~ · Test inbox · Main\r\n  [default]\r\n  {hints}"
                 ),
             )
         };
-        let empty = frame("working", "Ask Codex to do anything");
+        let empty = frame(
+            "working",
+            "Ask Codex to do anything",
+            "← for agents       ∞ Persistent (2m 31s) · ⚠ 3 · f2",
+        );
         let (first, last) = expected.split_at(61);
-        let draft = frame("draft", &format!("{first}\r\n  {last}"));
+        let draft = frame(
+            "draft",
+            &format!("{first}\r\n  {last}"),
+            "                                      ∞ Persistent (2m 32s)",
+        );
+        let accepted = if side {
+            frame_file(
+                &dir,
+                "side",
+                "\x1b[2J\x1b[H Vapor: [from… ×                                   +  ›\r\n\r\n\
+                 › Vapor: [from build] Which checks passed before the current\r\n  release?\r\n\r\n\
+                 • Working (1s • esc to interrupt)\r\n\r\n› Ask a follow-up question\r\n\r\n  GPT-6.3-Astra default · ~ · Vapor: [from build] Which checks\r\n  passed… · Agent\r\n  ← for agents · Side from main thread · ⌃/ to switch",
+            )
+        } else {
+            empty.clone()
+        };
+        let startup = if side {
+            let splash = frame_file(
+                &dir,
+                "splash",
+                "\x1b[2J\x1b[H  >_ OpenAI Codex\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra default · ~/work\r\n  ← for agents · ? for shortcuts",
+            );
+            format!(
+                "stty raw -echo min 0 time 4\ncat '{splash}'\n{READ_TEXT}\ntest -z \"$text\" || exit 3"
+            )
+        } else {
+            String::new()
+        };
         let script = format!(
             "#!/bin/sh\n\
              {WATCHDOG}\n\
+             {startup}\n\
              stty raw -echo min 0 time 40\n\
              cat '{empty}'\n\
              {READ_TEXT}\n\
              [ \"$text\" = '{expected}' ] || exit 2\n\
              cat '{draft}'\n\
              {READ_ENTER}\n\
-             cat '{empty}'\n\
+             cat '{accepted}'\n\
              stty raw -echo min 0 time 12\n\
              {READ_TEXT}\n\
              test -z \"$text\"\n"
@@ -5100,7 +5142,7 @@ perl -0777 -MIO::Select -e '
         let (_, settled) = run_inbox_message(
             &dir,
             &script,
-            ProviderKind::Codex,
+            (ProviderKind::Codex, side.then_some("Run the checks.")),
             67,
             Duration::from_secs(60),
             message,
@@ -5380,7 +5422,7 @@ perl -0777 -MIO::Select -e '
         let (captured, settled) = run_inbox_message(
             &dir,
             &script,
-            ProviderKind::Claude,
+            (ProviderKind::Claude, None),
             200,
             Duration::from_millis(60),
             InboxMessage::simple(id, "Check lint failed on abc1234.\n  Log: /tmp/lint.log"),
@@ -9944,6 +9986,7 @@ perl -0777 -e '
         real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
         real_pty_a_split_working_redraw_keeps_the_persons_unsubmitted_draft,
         real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
+        real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_claude_startup_redraw_waits_for_the_pasted_handoff,

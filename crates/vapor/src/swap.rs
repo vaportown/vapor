@@ -3764,6 +3764,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         );
         let mut refresh_work = false;
         let first_start = active.started;
+        // Codex draws an idle editor before it has configured the session.
+        // Enter on that screen queues even a /btw command as a follow-up.
+        // A prompt supplied at launch owns the first turn.
+        // spec[impl session.commands.durable+2]
+        let mut awaiting_codex_launch = !adopted
+            && active.provider == ProviderKind::Codex
+            && self
+                .config
+                .initial_prompt
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty());
         let mut tracker = StatusTracker::new(
             self.config.session_id.clone(),
             Instant::now(),
@@ -5686,6 +5697,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     0
                 }
             };
+            awaiting_codex_launch &= active.started == first_start
+                && active.native_id.is_none()
+                && !at_work(view.classification)
+                && !tracker.is_working()
+                && typed_ago.is_none();
             let inbox_no_dialogs_base = !verifying_handoff
                 && !router.has_draft()
                 && !answering
@@ -5718,8 +5734,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.provider,
                     &active.account.id.0,
                 );
+                // Poll normally while Codex starts. Only a side question
+                // needs to wait for the first turn to leave the main queue.
+                if awaiting_codex_launch && inbox.next_is_btw() {
+                    inbox_seen.at_empty_prompt = false;
+                }
                 if inbox.confirming_reply() {
                     inbox_seen.at_empty_prompt &= active.output_current();
+                }
+                if inbox_child != 0
+                    && active.provider == ProviderKind::Codex
+                    && active.output_current()
+                {
+                    inbox.confirm_btw(|text| {
+                        vapor_vt::classify::codex_btw_received(&active.screen, text)
+                    });
                 }
                 let allow_working_draft = inbox.typing_allows_working();
                 let mut inbox_draft_shown = |text: &str| {
