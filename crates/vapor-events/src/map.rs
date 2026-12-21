@@ -19,8 +19,8 @@ use crate::Draft;
 use crate::envelope::{Refs, Subject, Timestamp};
 use serde_json::{Value, json};
 use vapor_proto::{
-    AccountReadiness, AccountRecord, ApprovalState, ForumQuestion, PoolEvent, QuotaWindow,
-    SessionActivity, TaskRecord, UsageSnapshot,
+    AccountReadiness, AccountRecord, ApprovalState, ForumQuestion, HarnessQuotaMark, PoolEvent,
+    QuotaMarkKind, QuotaWindow, SessionActivity, TaskRecord, UsageSnapshot,
 };
 
 fn subject(kind: &str, id: &str) -> Option<Subject> {
@@ -464,6 +464,39 @@ pub fn forum_question_changed(
     )
 }
 
+/// The `harness.limit.reset` event for a usage window that reset, timed when the
+/// daemon saw it. A limit reached or a mark with no window maps to nothing: the
+/// wrapper's report records `harness.limit.reached`.
+///
+/// The data holds the provider, the window and its model group, use before and
+/// after in basis points, the scheduled and observed times, and how early.
+pub fn limit_reset(mark: &HarnessQuotaMark) -> Option<Draft> {
+    if mark.kind != QuotaMarkKind::Reset {
+        return None;
+    }
+    let window = mark.window?;
+    let (subject, refs) = harness_target(&mark.account_id.0)?;
+    draft(
+        "harness.limit.reset",
+        Some(subject),
+        refs,
+        Some(Timestamp::from_secs(mark.observed_at_secs)),
+        json!({
+            "provider": mark.provider.as_str(),
+            "window": window.as_str(),
+            "group": mark.group,
+            "used_before_bp": mark.used_before.map(|b| b.0),
+            "used_after_bp": mark.used_after.map(|b| b.0),
+            "scheduled_reset_at": mark.scheduled_reset_at_secs,
+            "observed_at": mark.observed_at_secs,
+            "previous_observed_at": mark.previous_observed_at_secs,
+            "early": mark.early_by_secs.is_some(),
+            "early_by_secs": mark.early_by_secs,
+            "cause": mark.cause.map(|c| c.as_str()),
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +723,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_window_reset_maps_to_a_live_limit_reset_event() {
+        use vapor_proto::{AccountId, BasisPoints, ProviderKind, QuotaResetCause, QuotaWindowName};
+        let mut mark = HarnessQuotaMark {
+            account_id: AccountId("codex:team".into()),
+            provider: ProviderKind::Codex,
+            kind: QuotaMarkKind::Reset,
+            window: Some(QuotaWindowName::Weekly),
+            group: None,
+            observed_at_secs: 1_800_000_000,
+            previous_observed_at_secs: Some(1_799_999_940),
+            scheduled_reset_at_secs: Some(1_800_259_200),
+            used_before: Some(BasisPoints::FULL),
+            used_after: Some(BasisPoints::ZERO),
+            early_by_secs: Some(259_200),
+            cause: Some(QuotaResetCause::Observed),
+        };
+        let draft = limit_reset(&mark).expect("a reset maps");
+        assert_eq!(draft.event_type, "harness.limit.reset");
+        assert_eq!(draft.subject.to_string(), "harness/codex:team");
+        assert_eq!(draft.refs.harness.as_deref(), Some("codex:team"));
+        assert_eq!(draft.time, Some(Timestamp::from_secs(1_800_000_000)));
+        assert_eq!(
+            draft.data,
+            json!({
+                "provider": "codex",
+                "window": "weekly",
+                "group": null,
+                "used_before_bp": 10_000,
+                "used_after_bp": 0,
+                "scheduled_reset_at": 1_800_259_200u64,
+                "observed_at": 1_800_000_000u64,
+                "previous_observed_at": 1_799_999_940u64,
+                "early": true,
+                "early_by_secs": 259_200,
+                "cause": "observed",
+            })
+        );
+        let (family, spec) = lookup("harness.limit.reset").expect("registered");
+        assert_eq!(family.name, "harness");
+        assert!(spec.emitted, "the daemon emits harness.limit.reset");
+
+        mark.kind = QuotaMarkKind::LimitReached;
+        assert!(limit_reset(&mark).is_none());
+        mark.kind = QuotaMarkKind::Reset;
+        mark.window = None;
+        assert!(limit_reset(&mark).is_none());
     }
 }

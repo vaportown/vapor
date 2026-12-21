@@ -264,3 +264,159 @@ pub struct SwitchSlotResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+
+/// Which usage window of a harness a quota history row describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaWindowName {
+    FiveHour,
+    Weekly,
+}
+
+impl QuotaWindowName {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FiveHour => "five_hour",
+            Self::Weekly => "weekly",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "five_hour" => Some(Self::FiveHour),
+            "weekly" => Some(Self::Weekly),
+            _ => None,
+        }
+    }
+}
+
+/// What one row of a harness's quota history records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaMarkKind {
+    /// A usage window started over: its use fell, or its reset time passed.
+    Reset,
+    /// A session on the harness reported that it reached a usage limit.
+    LimitReached,
+}
+
+impl QuotaMarkKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reset => "reset",
+            Self::LimitReached => "limit_reached",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "reset" => Some(Self::Reset),
+            "limit_reached" => Some(Self::LimitReached),
+            _ => None,
+        }
+    }
+}
+
+/// How the daemon learned of a reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaResetCause {
+    /// Two usage readings in a row showed the window start over.
+    Observed,
+    /// The provider confirmed an earned reset that Vapor claimed.
+    Claimed,
+}
+
+impl QuotaResetCause {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::Claimed => "claimed",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "observed" => Some(Self::Observed),
+            "claimed" => Some(Self::Claimed),
+            _ => None,
+        }
+    }
+}
+
+/// One row of a harness's quota history: a usage window that reset, or a usage limit a
+/// session reached. The daemon keeps these for [`QUOTA_HISTORY_RETENTION_SECS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessQuotaMark {
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    pub kind: QuotaMarkKind,
+    /// The window that reset, or the window at its limit when a session reached one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<QuotaWindowName>,
+    /// The model group the window belongs to, for providers that meter groups apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// When the daemon saw it: the first reading after a reset.
+    pub observed_at_secs: u64,
+    /// The last reading before a reset. The reset happened between this and
+    /// `observed_at_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_observed_at_secs: Option<u64>,
+    /// When the provider said the window would reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_reset_at_secs: Option<u64>,
+    /// Use of the window in the last reading before a reset, or at the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_before: Option<BasisPoints>,
+    /// Use of the window in the first reading after a reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_after: Option<BasisPoints>,
+    /// How long before its scheduled time the window reset, for a reset seen early.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_by_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<QuotaResetCause>,
+}
+
+/// How long the daemon keeps quota history rows (400 days).
+pub const QUOTA_HISTORY_RETENTION_SECS: u64 = 400 * 24 * 60 * 60;
+
+/// Totals of one harness window's quota history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessQuotaSummary {
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    /// `None` collects limits reached while no window was full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<QuotaWindowName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub resets: u32,
+    pub early_resets: u32,
+    pub claimed_resets: u32,
+    pub limits_reached: u32,
+    /// Mean use in the last reading before each reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average_used_before: Option<BasisPoints>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reset_at_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_limit_at_secs: Option<u64>,
+}
+
+/// Payload returned by `GET /v1/harnesses/resets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessQuotaHistory {
+    pub generated_at_secs: u64,
+    pub since_secs: u64,
+    /// Oldest first.
+    pub marks: Vec<HarnessQuotaMark>,
+    pub summaries: Vec<HarnessQuotaSummary>,
+}

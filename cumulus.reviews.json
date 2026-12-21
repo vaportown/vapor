@@ -55,9 +55,9 @@
   },
   "event.content": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "At 6e8c523 the mapping test found no marked session text in the built-in data, subjects, or references. The daemon test read the supplied field from user.session-finished. CLI replays with and without a command before emit rejected scalar data. Only the user event carried the supplied synthetic prompt field. The log omitted command output. Listing, showing, and tailing found the same data. A second read after a host restart confirmed each field.",
-    "fingerprint": "3f12b235c28ec08984772837c3784a72651262ff132acedb449816d12605cf81"
+    "date": "2026-12-21",
+    "evidence": "On feat/harness-reset-history, map::limit_reset adds harness.limit.reset with provider, window and model group names, used_before_bp and used_after_bp, scheduled, observed, and previous reading times, early and early_by_secs, and cause; a_window_reset_maps_to_a_live_limit_reset_event pins that exact data, which holds no prompt, title, path, harness label, or model output. cargo test -p vapor-events passed all 28 tests, including the marker test for built-in data. The trigger emit path and user events are unchanged.",
+    "fingerprint": "9c87d37da96c04dfce98e295020aa8e3a42f723a7a67bc241240b657b1ba24cc"
   },
   "event.forum": {
     "assessment": "supported",

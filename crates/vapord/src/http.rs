@@ -169,6 +169,7 @@ fn scoped_router(
         .route("/v1/accounts/new", post(add_harness))
         .route("/v1/accounts/health", get(account_health_report))
         .route("/v1/harnesses/health", get(account_health_report))
+        .route("/v1/harnesses/resets", get(harness_quota_history))
         .route("/v1/accounts/import", post(import_accounts))
         .route("/v1/accounts/{id}", delete(remove_account))
         .route("/v1/accounts/{id}/health", post(record_account_health))
@@ -908,6 +909,29 @@ async fn account_health_report(
     axum::extract::Query(query): axum::extract::Query<ProviderFilterQuery>,
 ) -> Json<vapor_proto::HealthComparisonReport> {
     Json(state.health_comparison_report(query.provider).await)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QuotaHistoryQuery {
+    harness: Option<String>,
+    since_secs: Option<u64>,
+}
+
+/// The quota history of every harness, or of `harness`, from `since_secs` on (30
+/// days back by default).
+async fn harness_quota_history(
+    State(state): State<DaemonState>,
+    axum::extract::Query(query): axum::extract::Query<QuotaHistoryQuery>,
+) -> Result<Json<vapor_proto::HarnessQuotaHistory>, (StatusCode, String)> {
+    let since = query
+        .since_secs
+        .unwrap_or_else(|| DaemonState::now_secs().saturating_sub(30 * 24 * 60 * 60));
+    let harness = query.harness.map(AccountId);
+    crate::blocking::run(move || state.quota_history(harness.as_ref(), since))
+        .await
+        .map_err(|e| internal_error(io::Error::other(e)))?
+        .map(Json)
+        .map_err(internal_error)
 }
 
 async fn pool_horizon(

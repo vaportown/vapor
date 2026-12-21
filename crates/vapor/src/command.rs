@@ -148,6 +148,11 @@ enum Command {
         json: bool,
         provider: Option<ProviderKind>,
     },
+    PoolResets {
+        harness: Option<String>,
+        since_days: u64,
+        json: bool,
+    },
     PoolSwitch {
         account_id: String,
     },
@@ -564,7 +569,7 @@ where
 {
     let Some(sub) = iter.next() else {
         return Err(
-            "missing `harness` subcommand (expected: ls, add, import, status, health, switch, hold, unhold, rm, claim-reset, renew)"
+            "missing `harness` subcommand (expected: ls, add, import, status, health, resets, switch, hold, unhold, rm, claim-reset, renew)"
                 .to_string(),
         );
     };
@@ -590,6 +595,40 @@ where
                 }
             }
             Ok(Command::PoolHealth { json, provider })
+        }
+        "resets" => {
+            let mut json = false;
+            let mut harness = None;
+            let mut since_days = 30;
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--json" => json = true,
+                    "--harness" => {
+                        harness = Some(next_flag_value(&mut iter, "--harness")?);
+                    }
+                    "--since" => {
+                        let raw = next_flag_value(&mut iter, "--since")?;
+                        since_days = raw
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|days| (1..=400).contains(days))
+                            .ok_or_else(|| {
+                                format!(
+                                    "`--since` takes a number of days from 1 to 400, not `{raw}`"
+                                )
+                            })?;
+                    }
+                    "-h" | "--help" => return Ok(Command::Help),
+                    other => {
+                        return Err(format!("unknown flag `{other}` for `vapor harness resets`"));
+                    }
+                }
+            }
+            Ok(Command::PoolResets {
+                harness,
+                since_days,
+                json,
+            })
         }
         "switch" | "activate" => {
             let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
@@ -1453,6 +1492,102 @@ pub async fn run_from_env() -> ExitCode {
 }
 
 // spec[impl health.sample.evidence]
+/// A Unix time as `2026-12-19 14:02Z`.
+fn utc_minute(secs: u64) -> String {
+    let text = vapor_events::Timestamp::from_secs(secs).to_string();
+    format!("{} {}Z", &text[..10], &text[11..16])
+}
+
+/// A span as days, hours, or minutes, whichever is the largest whole unit.
+fn rough_span(secs: u64) -> String {
+    match secs {
+        s if s >= 86_400 => format!("{}d {}h", s / 86_400, s % 86_400 / 3_600),
+        s if s >= 3_600 => format!("{}h {}m", s / 3_600, s % 3_600 / 60),
+        s => format!("{}m", s / 60),
+    }
+}
+
+fn percent(bp: Option<vapor_proto::BasisPoints>) -> String {
+    bp.map_or_else(|| "?".into(), |bp| format!("{}%", bp.0 / 100))
+}
+
+/// `vapor harness resets` as text: totals per harness window, then each reset and
+/// reached limit, oldest first.
+fn quota_history_text(history: &vapor_proto::HarnessQuotaHistory, since_days: u64) -> String {
+    use std::fmt::Write;
+    use vapor_proto::QuotaMarkKind;
+
+    let mut text = String::new();
+    if history.marks.is_empty() {
+        let _ = writeln!(
+            text,
+            "No usage resets or reached limits in the last {since_days} days."
+        );
+        return text;
+    }
+    let window_name = |window: Option<vapor_proto::QuotaWindowName>, group: Option<&str>| {
+        let name = window.map_or("no full window", |w| match w {
+            vapor_proto::QuotaWindowName::FiveHour => "5-hour",
+            vapor_proto::QuotaWindowName::Weekly => "weekly",
+        });
+        group.map_or_else(|| name.to_owned(), |g| format!("{g} {name}"))
+    };
+    let _ = writeln!(text, "Last {since_days} days");
+    for row in &history.summaries {
+        let _ = write!(
+            text,
+            "{}  {}  {}: {} resets",
+            row.account_id.0,
+            row.provider.as_str(),
+            window_name(row.window, row.group.as_deref()),
+            row.resets
+        );
+        if row.resets > 0 {
+            let _ = write!(
+                text,
+                " ({} early, {} claimed) · average use before {}",
+                row.early_resets,
+                row.claimed_resets,
+                percent(row.average_used_before)
+            );
+        }
+        let _ = write!(text, " · limits reached {}", row.limits_reached);
+        if let Some(at) = row.last_reset_at_secs {
+            let _ = write!(text, " · last reset {}", utc_minute(at));
+        }
+        text.push('\n');
+    }
+    text.push('\n');
+    for mark in &history.marks {
+        let when = utc_minute(mark.observed_at_secs);
+        let window = window_name(mark.window, mark.group.as_deref());
+        let _ = match mark.kind {
+            QuotaMarkKind::Reset => write!(
+                text,
+                "{when}  {}  {window} reset {} -> {}",
+                mark.account_id.0,
+                percent(mark.used_before),
+                percent(mark.used_after)
+            ),
+            QuotaMarkKind::LimitReached => {
+                write!(
+                    text,
+                    "{when}  {}  limit reached ({window})",
+                    mark.account_id.0
+                )
+            }
+        };
+        if let Some(early) = mark.early_by_secs {
+            let _ = write!(text, " · {} early", rough_span(early));
+        }
+        if mark.cause == Some(vapor_proto::QuotaResetCause::Claimed) {
+            text.push_str(" · claimed");
+        }
+        text.push('\n');
+    }
+    text
+}
+
 fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
     use std::fmt::Write;
     use vapor_proto::ExclusiveSlotState;
@@ -2000,6 +2135,27 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             }
             for row in &report.harnesses {
                 println!("{}", harness_health_row(row));
+            }
+            Ok(0)
+        }
+        Command::PoolResets {
+            harness,
+            since_days,
+            json,
+        } => {
+            let client = VaporClient::from_env()?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let since = now.saturating_sub(since_days * 24 * 60 * 60);
+            let history = client.quota_history(harness.as_deref(), since).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&history).map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{}", quota_history_text(&history, since_days));
             }
             Ok(0)
         }
@@ -4840,6 +4996,140 @@ mod tests {
         ] {
             assert!(parse_args(vec_s(&args)).is_err());
         }
+    }
+
+    #[test]
+    fn harness_resets_parses_its_flags() {
+        assert_eq!(
+            parse_args(vec_s(&["harness", "resets"])).unwrap(),
+            Command::PoolResets {
+                harness: None,
+                since_days: 30,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&[
+                "harness",
+                "resets",
+                "--harness",
+                "codex:team",
+                "--since",
+                "400",
+                "--json"
+            ]))
+            .unwrap(),
+            Command::PoolResets {
+                harness: Some("codex:team".into()),
+                since_days: 400,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["harness", "resets", "--help"])).unwrap(),
+            Command::Help
+        );
+        for args in [
+            vec!["harness", "resets", "--since", "0"],
+            vec!["harness", "resets", "--since", "401"],
+            vec!["harness", "resets", "--since", "week"],
+            vec!["harness", "resets", "--harness"],
+            vec!["harness", "resets", "--provider", "codex"],
+        ] {
+            assert!(parse_args(vec_s(&args)).is_err(), "{args:?}");
+        }
+    }
+
+    fn sample_quota_history() -> vapor_proto::HarnessQuotaHistory {
+        use vapor_proto::{BasisPoints, ProviderKind, QuotaResetCause};
+        let id = AccountId("codex:team".into());
+        let early = vapor_core::quota_history::detect_resets(
+            &id,
+            ProviderKind::Codex,
+            Some(&serde_json::from_value(serde_json::json!({
+                "observed_at_secs": 1_797_638_340u64, "groups": [], "earned_reset_available": false,
+                "weekly": {"used": 10_000, "resets_at_secs": 1_797_897_600u64, "window_secs": 604_800}
+            })).unwrap()),
+            &serde_json::from_value(serde_json::json!({
+                "observed_at_secs": 1_797_638_400u64, "groups": [], "earned_reset_available": false,
+                "weekly": {"used": 0, "resets_at_secs": 1_798_243_200u64, "window_secs": 604_800}
+            }))
+            .unwrap(),
+            1_797_638_400,
+            QuotaResetCause::Observed,
+        );
+        let mut marks = early;
+        marks.push(vapor_core::quota_history::limit_reached(
+            &id,
+            ProviderKind::Codex,
+            None,
+            1_797_700_000,
+        ));
+        assert_eq!(marks[0].used_before, Some(BasisPoints::FULL));
+        vapor_proto::HarnessQuotaHistory {
+            generated_at_secs: 1_797_800_000,
+            since_secs: 1_795_208_000,
+            summaries: vapor_core::quota_history::summarize(&marks),
+            marks,
+        }
+    }
+
+    #[test]
+    fn harness_resets_text_lists_totals_then_each_mark() {
+        let text = quota_history_text(&sample_quota_history(), 30);
+        assert_eq!(
+            text,
+            "Last 30 days\n\
+             codex:team  codex  no full window: 0 resets · limits reached 1\n\
+             codex:team  codex  weekly: 1 resets (1 early, 0 claimed) · average use before 100% \
+             · limits reached 0 · last reset 2026-12-19 00:00Z\n\
+             \n\
+             2026-12-19 00:00Z  codex:team  weekly reset 100% -> 0% · 3d 0h early\n\
+             2026-12-19 17:06Z  codex:team  limit reached (no full window)\n"
+        );
+        let empty = vapor_proto::HarnessQuotaHistory {
+            marks: Vec::new(),
+            summaries: Vec::new(),
+            ..sample_quota_history()
+        };
+        assert_eq!(
+            quota_history_text(&empty, 7),
+            "No usage resets or reached limits in the last 7 days.\n"
+        );
+    }
+
+    #[test]
+    fn harness_resets_json_names_each_field() {
+        let json = serde_json::to_value(sample_quota_history()).unwrap();
+        assert_eq!(
+            json["marks"][0],
+            serde_json::json!({
+                "account_id": "codex:team",
+                "provider": "codex",
+                "kind": "reset",
+                "window": "weekly",
+                "observed_at_secs": 1_797_638_400u64,
+                "previous_observed_at_secs": 1_797_638_340u64,
+                "scheduled_reset_at_secs": 1_797_897_600u64,
+                "used_before": 10_000,
+                "used_after": 0,
+                "early_by_secs": 259_200,
+                "cause": "observed",
+            })
+        );
+        assert_eq!(
+            json["marks"][1],
+            serde_json::json!({
+                "account_id": "codex:team",
+                "provider": "codex",
+                "kind": "limit_reached",
+                "observed_at_secs": 1_797_700_000u64,
+            })
+        );
+        assert_eq!(json["summaries"][1]["early_resets"], 1);
+        assert_eq!(json["summaries"][1]["average_used_before"], 10_000);
+        let back: vapor_proto::HarnessQuotaHistory = serde_json::from_value(json).unwrap();
+        assert_eq!(back, sample_quota_history());
     }
 
     // spec[verify health.sample.evidence]

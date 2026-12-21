@@ -446,3 +446,96 @@ async fn an_enrollment_issues_a_single_offer_without_an_extra_usage_observation(
         Err(broadcast::error::TryRecvError::Empty)
     ));
 }
+
+// A confirmed claim that empties a full week is kept as a claimed reset; a limit a
+// session reports names the window that was full.
+#[tokio::test]
+async fn a_confirmed_claim_and_a_reported_limit_enter_the_quota_history() {
+    use vapor_proto::{BasisPoints, QuotaMarkKind, QuotaResetCause, QuotaWindow, QuotaWindowName};
+    // Times near the clock: the history drops rows older than 400 days as it writes.
+    let now = DaemonState::now_secs();
+    let week = |used: u16, observed_at_secs: u64| UsageSnapshot {
+        observed_at_secs,
+        weekly: Some(QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(now + 86_400),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    };
+    let (state, account, _) = fixture(None).await;
+    let (account, revision) = {
+        let mut ledger = state.ledger().write().await;
+        let account = ledger
+            .update_account_usage(&account.id, week(10_000, now - 60))
+            .unwrap();
+        (
+            account.clone(),
+            ledger.account_revision(&account.id).unwrap(),
+        )
+    };
+    state
+        .record_limit_reached(&account.id, account.provider)
+        .await;
+    let mut outcome = confirmed();
+    outcome.updated_usage = Some(week(0, now - 30));
+    let response = state
+        .finish_codex_reset(account.clone(), revision, Ok(outcome))
+        .await
+        .unwrap();
+    assert_eq!(response.status, ClaimResetStatus::Restored);
+
+    let history = state.quota_history(Some(&account.id), 0).unwrap();
+    let kinds: Vec<_> = history.marks.iter().map(|m| m.kind).collect();
+    // The limit came first; the claim's reset is timed when the claim finished.
+    assert_eq!(kinds, [QuotaMarkKind::LimitReached, QuotaMarkKind::Reset]);
+    let reset = &history.marks[1];
+    assert_eq!(reset.cause, Some(QuotaResetCause::Claimed));
+    assert_eq!(reset.window, Some(QuotaWindowName::Weekly));
+    assert_eq!(reset.used_before, Some(BasisPoints::FULL));
+    assert_eq!(reset.used_after, Some(BasisPoints::ZERO));
+    let limit = &history.marks[0];
+    assert_eq!(limit.window, Some(QuotaWindowName::Weekly));
+    assert_eq!(limit.scheduled_reset_at_secs, Some(now + 86_400));
+    assert_eq!(history.summaries.len(), 1);
+    assert_eq!(history.summaries[0].claimed_resets, 1);
+    assert_eq!(history.summaries[0].limits_reached, 1);
+}
+
+// A write the history drops as a repeat, such as a reset found again after a restart,
+// records no second `harness.limit.reset`.
+#[tokio::test]
+async fn a_reset_the_history_already_holds_logs_no_event() {
+    use vapor_proto::{
+        BasisPoints, HarnessQuotaMark, QuotaMarkKind, QuotaResetCause, QuotaWindowName,
+    };
+    let (state, account, _) = fixture(None).await;
+    let now = DaemonState::now_secs();
+    let mark = |observed_at_secs| HarnessQuotaMark {
+        account_id: account.id.clone(),
+        provider: account.provider,
+        kind: QuotaMarkKind::Reset,
+        window: Some(QuotaWindowName::Weekly),
+        group: None,
+        observed_at_secs,
+        previous_observed_at_secs: Some(now - 120),
+        scheduled_reset_at_secs: Some(now + 86_400),
+        used_before: Some(BasisPoints::FULL),
+        used_after: Some(BasisPoints::ZERO),
+        early_by_secs: Some(86_400),
+        cause: Some(QuotaResetCause::Observed),
+    };
+    state.record_quota_marks(&[mark(now - 60)]);
+    state.record_quota_marks(&[mark(now - 60)]);
+    state.record_quota_marks(&[mark(now)]);
+    let db = state.vapor_store().unwrap();
+    let logged = db
+        .events_after("", 0, 500, &vapor_store::EventFilter::default())
+        .unwrap()
+        .events
+        .iter()
+        .filter(|e| e.event_type.as_str() == "harness.limit.reset")
+        .count();
+    assert_eq!(state.quota_history(None, 0).unwrap().marks.len(), 1);
+    assert_eq!(logged, 1);
+}

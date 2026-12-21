@@ -473,6 +473,21 @@ pub(crate) fn record_reset_claimed_by_person(
     }
 }
 
+/// Records a `harness.limit.reset` event for each usage window reset in `marks`.
+pub(crate) fn record_limit_resets(state: &DaemonState, marks: &[vapor_proto::HarnessQuotaMark]) {
+    let drafts = marks
+        .iter()
+        .filter_map(vapor_events::map::limit_reset)
+        .collect();
+    append_drafts(
+        state,
+        drafts,
+        Origin::INTERNAL,
+        Some(&state.event_log().deadline()),
+        None,
+    );
+}
+
 /// Records that a harness was removed from the pool.
 pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
     if let Some((subject, refs)) = harness_target(&id.0) {

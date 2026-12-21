@@ -64,6 +64,7 @@ mod forum_prime;
 mod forum_publication;
 pub mod forum_quotes;
 pub mod harness_health;
+pub mod harness_quota_history;
 pub mod hlc;
 pub mod landings;
 pub mod local_apps;

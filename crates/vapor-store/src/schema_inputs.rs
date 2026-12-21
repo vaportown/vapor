@@ -28,6 +28,7 @@ pub const STAGES: [&[&str]; 9] = [
         include_str!("missions/request_wait.sql"),
         include_str!("definitions.sql"),
         include_str!("harness_health.sql"),
+        include_str!("harness_quota_history.sql"),
         include_str!("shepherd.sql"),
     ],
     // Only a store that adopts upload review installs these rules.

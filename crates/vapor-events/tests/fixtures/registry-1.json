@@ -203,7 +203,7 @@
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "harness.limit.reset"
         },
         {
