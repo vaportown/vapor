@@ -77,10 +77,10 @@ fn row_to_mark(row: &SqlRow) -> Option<HarnessQuotaMark> {
 impl VaporStore {
     /// Records quota history rows and prunes rows older than 400 days before
     /// `prune_now_secs`, and returns the rows that were new. A retried write adds
-    /// nothing. Neither does a reset of a window already recorded for the same
-    /// scheduled reset time, which a restart can find again, nor a limit another
-    /// session on the harness reported for the same window and reset time (or, with
-    /// neither known, within [`LIMIT_REPEAT_SECS`]).
+    /// nothing. Neither does a reset of a window already recorded from the same
+    /// earlier reading, which a restart can find again, nor a limit another session
+    /// on the harness reported for the same window and reset time with no reset of
+    /// the window between (or, with neither known, within [`LIMIT_REPEAT_SECS`]).
     pub fn record_quota_marks_at(
         &self,
         marks: &[HarnessQuotaMark],
@@ -89,19 +89,29 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut added = Vec::new();
         for mark in marks {
-            // One row per scheduled reset of a window, whichever reading found it, and
-            // one per limit: the same window and scheduled time, or with neither known,
-            // a report within LIMIT_REPEAT_SECS of the last.
+            // One reset per pair of readings: a restart that finds it again compares
+            // the same saved reading. One limit per window and scheduled time until the
+            // window resets, or with neither known, per report within
+            // LIMIT_REPEAT_SECS of the last.
             let inserted = guard.conn.execute(
                 "INSERT OR IGNORE INTO harness_quota_history (account_id, provider, kind,
                     quota_window, quota_group, observed_at_secs, previous_observed_at_secs,
                     scheduled_reset_at_secs, used_before_bp, used_after_bp, early_by_secs, cause)
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
                  WHERE NOT EXISTS (
-                    SELECT 1 FROM harness_quota_history
+                    SELECT 1 FROM harness_quota_history AS seen
                     WHERE account_id = ?1 AND kind = ?3 AND quota_window = ?4
                       AND quota_group = ?5
-                      AND ((?8 IS NOT NULL AND scheduled_reset_at_secs = ?8)
+                      AND ((?3 = 'reset' AND ?7 IS NOT NULL
+                            AND previous_observed_at_secs = ?7)
+                        OR (?3 = 'limit_reached' AND ?8 IS NOT NULL
+                            AND scheduled_reset_at_secs = ?8
+                            AND NOT EXISTS (
+                                SELECT 1 FROM harness_quota_history
+                                WHERE account_id = ?1 AND kind = 'reset'
+                                  AND quota_window = ?4 AND quota_group = ?5
+                                  AND observed_at_secs > seen.observed_at_secs
+                                  AND observed_at_secs <= ?6))
                         OR (?3 = 'limit_reached' AND ?8 IS NULL
                             AND scheduled_reset_at_secs IS NULL
                             AND observed_at_secs > ?6 - ?13 AND observed_at_secs <= ?6)))",
@@ -251,8 +261,10 @@ mod tests {
                 .unwrap(),
             std::slice::from_ref(&first)
         );
+        // It compares the same saved reading, found a later second.
         let mut again = reset("codex:team", NOW + 300);
         again.scheduled_reset_at_secs = first.scheduled_reset_at_secs;
+        again.previous_observed_at_secs = first.previous_observed_at_secs;
         assert!(
             store
                 .record_quota_marks_at(&[again], NOW)
@@ -262,7 +274,7 @@ mod tests {
         // Another window, or the next scheduled reset, is a reset of its own.
         let mut five = reset("codex:team", NOW + 300);
         five.window = Some(QuotaWindowName::FiveHour);
-        five.scheduled_reset_at_secs = first.scheduled_reset_at_secs;
+        five.previous_observed_at_secs = first.previous_observed_at_secs;
         let next = reset("codex:team", NOW + 7 * 86_400);
         assert_eq!(
             store
@@ -270,6 +282,72 @@ mod tests {
                 .unwrap()
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn an_early_reset_and_the_rollover_at_the_same_time_are_two_rows() {
+        // The provider resets early but keeps the scheduled time; use climbs again and
+        // the window rolls over at that time.
+        let store = VaporStore::open_in_memory("test-host").expect("open store");
+        let due = NOW + 3 * 86_400;
+        let mut early = reset("codex:team", NOW);
+        early.scheduled_reset_at_secs = Some(due);
+        let mut rollover = reset("codex:team", due + 60);
+        rollover.scheduled_reset_at_secs = Some(due);
+        rollover.early_by_secs = None;
+        assert_eq!(
+            store
+                .record_quota_marks_at(&[early.clone(), rollover.clone()], NOW)
+                .unwrap(),
+            [early, rollover.clone()]
+        );
+        // A restart that finds the rollover again compares the same saved reading.
+        let mut repeat = rollover.clone();
+        repeat.observed_at_secs = due + 400;
+        assert!(
+            store
+                .record_quota_marks_at(&[repeat], NOW)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.load_quota_marks(None, 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_reset_with_no_scheduled_time_found_again_after_a_restart_adds_no_row() {
+        let store = VaporStore::open_in_memory("test-host").expect("open store");
+        let mut first = reset("codex:team", NOW);
+        first.scheduled_reset_at_secs = None;
+        first.early_by_secs = None;
+        let mut repeat = first.clone();
+        repeat.observed_at_secs = NOW + 300;
+        assert_eq!(
+            store
+                .record_quota_marks_at(&[first.clone(), repeat], NOW)
+                .unwrap(),
+            [first]
+        );
+    }
+
+    #[test]
+    fn a_limit_after_a_reset_with_the_same_time_counts_again() {
+        let store = VaporStore::open_in_memory("test-host").expect("open store");
+        let due = NOW + 3 * 86_400;
+        let mut hit = limit("codex:team", NOW);
+        hit.window = Some(QuotaWindowName::Weekly);
+        hit.scheduled_reset_at_secs = Some(due);
+        let mut early = reset("codex:team", NOW + 100);
+        early.scheduled_reset_at_secs = Some(due);
+        let mut again = hit.clone();
+        again.observed_at_secs = NOW + 86_400;
+        let mut repeat = again.clone();
+        repeat.observed_at_secs = NOW + 86_405;
+        assert_eq!(
+            store
+                .record_quota_marks_at(&[hit.clone(), early.clone(), again.clone(), repeat], NOW)
+                .unwrap(),
+            [hit, early, again]
         );
     }
 
