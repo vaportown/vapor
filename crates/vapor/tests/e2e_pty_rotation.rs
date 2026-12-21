@@ -4977,6 +4977,9 @@ perl -0777 -MIO::Select -e '
         config.cols = cols;
         config.pace = fast_pace();
         config.pace.idle_settle = idle_settle;
+        // A message the client never shows is given up after the short wait, so a
+        // trial that waits it out stays brief.
+        config.pace.echo_wait = Duration::ZERO;
         config.approvals.mode = ApprovalMode::Auto;
 
         let (tx, rx) = mpsc::channel();

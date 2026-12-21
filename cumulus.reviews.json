@@ -319,9 +319,9 @@
   },
   "messaging.fallback": {
     "assessment": "supported",
-    "date": "2026-12-19",
-    "evidence": "docs/session-messaging-and-pr-shepherd.md: a running wrapper keeps its launch version until it moves to a newer release at an idle prompt (swap/handover.rs, README Update). Delivery modes, the two-minute expiry, and the older-host case are unchanged; the move waits for an empty inbox (Inbox::is_quiet).",
-    "fingerprint": "42706dc52afa195975bbba0bdedffdc9d58206b2fb37dbf6329ccc3a960f320d"
+    "date": "2026-12-21",
+    "evidence": "Source crates/vapor/src/autopilot.rs at ac9e44e8 (Inbox::tick). Checked: a typed message is submitted only when the composer shows the full text; person input, an open question or approval, and a turn for main mode still settle it unsent; btw and urgent messages still expire at 120 s and no Enter is sent after expiry; the change only lengthens the wait for the echo (30 s) and after a late Enter (up to 20 s). Unit tests: cargo test -p vapor --lib inbox, 39 passed.",
+    "fingerprint": "7fa9444c3c6cfd42261eb89b5c52fe5d8de75ef09ef4b45de8f2d1238a2a8142"
   },
   "messaging.reset": {
     "assessment": "supported",

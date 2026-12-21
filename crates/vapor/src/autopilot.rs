@@ -72,6 +72,12 @@ pub struct Pace {
     pub idle_recheck: Duration,
     /// Pause between typing the continue sentence and pressing Enter.
     pub enter_delay: Duration,
+    /// The longest a typed inbox message waits for the composer to show it. A client
+    /// that is busy when the text goes in can draw it seconds later. With the waits
+    /// after each Enter, a typed message is settled within 90 s of the typing, less
+    /// than a live message lasts. The daemon can offer a claimed message again at any
+    /// time. The remembered ids keep it from being typed twice, not this wait.
+    pub echo_wait: Duration,
     /// The least time between two reports of the client's window title to the daemon.
     pub title_report_pause: Duration,
     /// How often the profile is read for the conversation a copy made, after the client
@@ -104,6 +110,7 @@ impl Default for Pace {
             idle_settle: Duration::from_millis(1500),
             idle_recheck: Duration::from_secs(20),
             enter_delay: Duration::from_millis(150),
+            echo_wait: Duration::from_secs(30),
             title_report_pause: Duration::from_secs(2),
             copy_watch_every: Duration::from_millis(500),
             rewalk_floor: Duration::from_secs(60),
@@ -115,6 +122,22 @@ impl Default for Pace {
 }
 
 impl Pace {
+    /// The longest wait after an Enter into a client that showed the typed text late.
+    fn late_enter_grace(&self) -> Duration {
+        self.echo_wait * 2 / 3
+    }
+
+    /// How long the session has to start a turn after an Enter that went in `took`
+    /// after the text. A client that showed the text late takes Enter as slowly, so
+    /// it gets as long again, up to a cap, before another Enter or a verdict.
+    fn enter_grace(&self, took: Duration) -> Duration {
+        if took <= self.enter_delay + self.answer_grace {
+            self.answer_grace
+        } else {
+            took.min(self.late_enter_grace()).max(self.answer_grace)
+        }
+    }
+
     /// Every wait divided by `factor`.
     #[must_use]
     pub fn faster(self, factor: u32) -> Self {
@@ -131,6 +154,7 @@ impl Pace {
             idle_settle: self.idle_settle / factor,
             idle_recheck: self.idle_recheck / factor,
             enter_delay: self.enter_delay / factor,
+            echo_wait: self.echo_wait / factor,
             title_report_pause: self.title_report_pause / factor,
             copy_watch_every: self.copy_watch_every / factor,
             rewalk_floor: self.rewalk_floor / factor,
@@ -1812,6 +1836,10 @@ struct InboxTyping {
     message: InboxMessage,
     /// When the text went in, in Unix milliseconds.
     typed_ms: u64,
+    /// When the text went in.
+    typed_at: Instant,
+    /// How long the session has to start a turn after each Enter.
+    grace: Duration,
     /// The first Enter is due at this instant.
     enter_due: Instant,
     /// A first Enter that has not gone in by this instant is given up.
@@ -2179,8 +2207,11 @@ impl Inbox {
                         return InboxAction::Nothing;
                     }
                     typing.enters = 1;
+                    typing.grace = self
+                        .pace
+                        .enter_grace(now.saturating_duration_since(typing.typed_at));
                     typing.step = InboxStep::Started {
-                        until: now + self.pace.answer_grace,
+                        until: now + typing.grace,
                     };
                     self.unconfirmed = Some(InboxWrite::Enter);
                     return InboxAction::Type(b"\r".to_vec());
@@ -2216,7 +2247,7 @@ impl Inbox {
                         {
                             typing.enters += 1;
                             typing.step = InboxStep::Started {
-                                until: now + self.pace.answer_grace,
+                                until: now + typing.grace,
                             };
                             self.unconfirmed = Some(InboxWrite::Enter);
                             return InboxAction::Type(b"\r".to_vec());
@@ -2304,11 +2335,25 @@ impl Inbox {
                 };
             }
         };
+        // A person's reviewed line and a message bound to one recipient take one idle
+        // opportunity, so their Enter is given up after the short wait. Any other
+        // message waits longer for a client that draws the text late. Each step of
+        // that wait checks every rule the first Enter is sent under.
+        let short_wait = self.pace.enter_delay + self.pace.answer_grace;
+        let echo_wait = if message.selection_binding.is_some()
+            || message.id.starts_with(session_input::INBOX_REF)
+        {
+            short_wait
+        } else {
+            self.pace.echo_wait.max(short_wait)
+        };
         self.typing = Some(InboxTyping {
             message,
             typed_ms: now_ms,
+            typed_at: now,
+            grace: self.pace.answer_grace,
             enter_due: now + self.pace.enter_delay,
-            enter_by: now + self.pace.enter_delay + self.pace.answer_grace,
+            enter_by: now + echo_wait,
             enters: 0,
             step: InboxStep::Enter,
         });
@@ -2350,12 +2395,20 @@ mod tests {
         assert_eq!(pace.idle_settle, IDLE_SETTLE);
         assert_eq!(pace.idle_recheck, IDLE_RECHECK);
         assert_eq!(pace.enter_delay, ENTER_DELAY);
+        assert_eq!(pace.echo_wait, Duration::from_secs(30));
         // The copy watch reads the profile twice a second in production.
         assert_eq!(pace.copy_watch_every, Duration::from_millis(500));
         let fast = pace.faster(10);
         assert_eq!(fast.copy_watch_every, Duration::from_millis(50));
         assert_eq!(fast.settle, Duration::from_millis(25));
         assert_eq!(fast.deadline, Duration::from_millis(800));
+        assert_eq!(fast.echo_wait, Duration::from_secs(3));
+        // A typed message is settled before a live one would expire.
+        assert_eq!(pace.late_enter_grace(), Duration::from_secs(20));
+        assert!(
+            pace.echo_wait + pace.late_enter_grace() * INBOX_ENTER_ATTEMPTS
+                < Duration::from_secs(InboxMessage::LIVE_SECS)
+        );
         assert_eq!(pace.faster(0), pace);
     }
 
@@ -4348,6 +4401,8 @@ mod tests {
     // ---- Inbox ----
 
     const ANSWER_GRACE: Duration = Duration::from_secs(3);
+    /// The longest a typed message waits for the composer to show it.
+    const ECHO_WAIT: Duration = Duration::from_secs(30);
     const INBOX_AT_MS: u64 = 5_000_000;
     const INBOX_ID: &str = "landing/7/failed/abc/1";
     const INBOX_TYPED: &str = "Vapor: Check lint failed.";
@@ -4931,28 +4986,31 @@ mod tests {
         // A dialog the client drew over the composer reads exactly like the typed draft
         // in everything but the screen itself: not an empty prompt, nothing recognised
         // as a question. Enter would answer it. No key goes in while it stands, and the
-        // message is given up once the wait runs out.
+        // message is given up once the wait runs out, without another look at the screen.
         let (mut inbox, start, typed) = inbox_typed();
-        let due = typed + ENTER_DELAY;
         for after in [
-            Duration::ZERO,
             ENTER_DELAY,
+            ENTER_DELAY * 2,
             Duration::from_secs(1),
-            ANSWER_GRACE - Duration::from_millis(1),
+            ENTER_DELAY + ANSWER_GRACE,
+            Duration::from_secs(29),
+            ECHO_WAIT - Duration::from_millis(1),
         ] {
             assert_eq!(
-                step(&mut inbox, drafted(start, due + after), false),
-                InboxAction::Nothing
+                step(&mut inbox, drafted(start, typed + after), false),
+                InboxAction::Nothing,
+                "{after:?}"
             );
         }
         assert_eq!(
-            blind(&mut inbox, drafted(start, due + ANSWER_GRACE)),
+            blind(&mut inbox, drafted(start, typed + ECHO_WAIT)),
             settled(INBOX_ID, InboxSettle::LEFT_IN_EDITOR)
         );
         assert_eq!(
-            blind(&mut inbox, quiet(start, due + Duration::from_secs(30))),
+            blind(&mut inbox, quiet(start, typed + ECHO_WAIT * 2)),
             InboxAction::Nothing
         );
+        assert!(!inbox.holding());
 
         // A client slow to draw the text gets its Enter once the text is there.
         let (mut inbox, start, typed) = inbox_typed();
@@ -4968,6 +5026,182 @@ mod tests {
                 true
             ),
             enter()
+        );
+    }
+
+    #[test]
+    fn inbox_enter_goes_in_when_the_client_draws_the_typed_text_seconds_late() {
+        // A client busy with something else when the text went in draws it nine
+        // seconds later. Nothing else changed, so the message is submitted then.
+        let (mut inbox, start, typed) = inbox_typed();
+        let due = typed + ENTER_DELAY;
+        for after in [
+            Duration::ZERO,
+            ANSWER_GRACE,
+            ANSWER_GRACE + Duration::from_secs(1),
+            Duration::from_secs(8),
+        ] {
+            assert_eq!(
+                step(&mut inbox, drafted(start, due + after), false),
+                InboxAction::Nothing,
+                "{after:?}"
+            );
+            assert!(inbox.typing());
+        }
+        let shown = due + Duration::from_secs(9);
+        assert_eq!(step(&mut inbox, drafted(start, shown), true), enter());
+        assert_eq!(
+            blind(&mut inbox, turn(start, shown + ENTER_DELAY)),
+            settled(INBOX_ID, InboxSettle::SENT)
+        );
+        assert!(!inbox.holding());
+    }
+
+    #[test]
+    fn the_wait_for_a_late_drawn_inbox_message_ends_on_a_key_a_turn_or_a_question() {
+        let typed_ms = quiet(Instant::now(), IDLE_SETTLE).now_ms;
+        let changes: [fn(Observed, u64) -> Observed; 3] = [
+            |seen, typed_ms| Observed {
+                last_typed_ms: Some(typed_ms + 6_000),
+                ..seen
+            },
+            |seen, _| Observed {
+                working: true,
+                ..seen
+            },
+            |seen, _| Observed {
+                clear_to_submit: false,
+                ..seen
+            },
+        ];
+        for (case, change) in changes.into_iter().enumerate() {
+            let (mut inbox, start, typed) = inbox_typed();
+            let due = typed + ENTER_DELAY;
+            assert_eq!(
+                step(
+                    &mut inbox,
+                    drafted(start, due + Duration::from_secs(5)),
+                    false
+                ),
+                InboxAction::Nothing,
+                "case {case}"
+            );
+            // The screen is not read: what changed settles it, as it does before
+            // the first Enter is due.
+            let seen = change(drafted(start, due + Duration::from_secs(10)), typed_ms);
+            assert_eq!(
+                blind(&mut inbox, seen),
+                settled(INBOX_ID, InboxSettle::LEFT_IN_EDITOR),
+                "case {case}"
+            );
+            // No Enter later, even once the composer shows the text.
+            assert_eq!(
+                blind(&mut inbox, drafted(start, due + Duration::from_secs(12))),
+                InboxAction::Nothing,
+                "case {case}"
+            );
+            assert!(!inbox.holding());
+        }
+    }
+
+    #[test]
+    fn a_late_drawn_inbox_message_gets_as_long_after_enter_as_it_took_to_show() {
+        // The client took twelve seconds to draw the text. It takes Enter as slowly:
+        // the draft stands for seconds more, with no second Enter and no verdict.
+        let late = Duration::from_secs(12);
+        let entered_late = |late: Duration| {
+            let (mut inbox, start, typed) = inbox_typed();
+            assert_eq!(
+                step(&mut inbox, drafted(start, typed + ENTER_DELAY), false),
+                InboxAction::Nothing
+            );
+            assert_eq!(
+                step(&mut inbox, drafted(start, typed + late), true),
+                enter()
+            );
+            (inbox, start, typed + late)
+        };
+        let (mut inbox, start, entered) = entered_late(late);
+        for after in [ANSWER_GRACE, ANSWER_GRACE * 3] {
+            assert_eq!(
+                step(&mut inbox, drafted(start, entered + after), true),
+                InboxAction::Nothing,
+                "{after:?}"
+            );
+        }
+        assert_eq!(
+            blind(
+                &mut inbox,
+                turn(start, entered + ANSWER_GRACE * 3 + ENTER_DELAY)
+            ),
+            settled(INBOX_ID, InboxSettle::SENT)
+        );
+
+        // No turn: each Enter gets the same wait, and the verdict comes after the third.
+        let (mut inbox, start, entered) = entered_late(late);
+        for nth in 1..INBOX_ENTER_ATTEMPTS {
+            assert_eq!(
+                step(
+                    &mut inbox,
+                    drafted(start, entered + late * nth - Duration::from_millis(1)),
+                    true
+                ),
+                InboxAction::Nothing
+            );
+            assert_eq!(
+                step(&mut inbox, drafted(start, entered + late * nth), true),
+                enter()
+            );
+        }
+        assert_eq!(
+            step(
+                &mut inbox,
+                drafted(start, entered + late * INBOX_ENTER_ATTEMPTS),
+                true
+            ),
+            settled(INBOX_ID, InboxSettle::LEFT_IN_EDITOR)
+        );
+
+        // The wait is capped, so a message is settled before a live one would expire.
+        let (mut inbox, start, entered) = entered_late(Duration::from_secs(29));
+        let cap = Duration::from_secs(20);
+        assert_eq!(
+            step(
+                &mut inbox,
+                drafted(start, entered + cap - Duration::from_millis(1)),
+                true
+            ),
+            InboxAction::Nothing
+        );
+        assert_eq!(
+            step(&mut inbox, drafted(start, entered + cap), true),
+            enter()
+        );
+    }
+
+    #[test]
+    fn a_message_bound_to_one_recipient_keeps_the_short_wait_for_its_echo() {
+        let start = Instant::now();
+        let mut inbox = Inbox::new(Pace::default());
+        let mut bound = message("selection/receipt", "one passage");
+        bound.selection_binding = reply().selection_binding;
+        inbox.offer(bound);
+        assert_eq!(
+            blind(&mut inbox, quiet(start, Duration::ZERO)),
+            InboxAction::Nothing
+        );
+        assert!(matches!(
+            blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+            InboxAction::Type(_)
+        ));
+        let due = IDLE_SETTLE + ENTER_DELAY;
+        assert_eq!(
+            inbox.tick(drafted(start, due), &TermModes::default(), &mut |_| false),
+            InboxAction::Nothing
+        );
+        assert_eq!(
+            blind(&mut inbox, drafted(start, due + ANSWER_GRACE)),
+            settled("selection/receipt", InboxSettle::LEFT_IN_EDITOR)
         );
     }
 
@@ -5236,23 +5470,24 @@ mod tests {
             blind(&mut inbox, quiet(start, again)),
             InboxAction::Type(INBOX_TYPED.as_bytes().to_vec())
         );
-        // Enter refused: it is tried again while every rule still holds, and no longer
-        // than a few seconds. The text then stays in the composer.
+        // Enter refused: it is tried again while every rule still holds, for as long as
+        // a message drawn late is waited for. The text then stays in the composer.
         let due = again + ENTER_DELAY;
         for after in [
             Duration::ZERO,
             ENTER_DELAY,
-            ANSWER_GRACE - Duration::from_millis(1),
+            ANSWER_GRACE,
+            Duration::from_secs(20),
         ] {
             assert_eq!(step(&mut inbox, drafted(start, due + after), true), enter());
             inbox.withheld();
         }
         assert_eq!(
-            blind(&mut inbox, drafted(start, due + ANSWER_GRACE)),
+            blind(&mut inbox, drafted(start, again + ECHO_WAIT)),
             settled(INBOX_ID, InboxSettle::LEFT_IN_EDITOR)
         );
         assert_eq!(
-            blind(&mut inbox, quiet(start, due + Duration::from_secs(30))),
+            blind(&mut inbox, quiet(start, again + ECHO_WAIT * 2)),
             InboxAction::Nothing
         );
 
