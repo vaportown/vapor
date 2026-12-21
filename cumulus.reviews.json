@@ -542,8 +542,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-21",
-    "evidence": "CI run 50723993956 for 51d981f2 measured a GNU x86-64 runtime of 24,379,432 bytes, 40 bytes over 23.25 MiB. Running the sync tool for PR 775 raised only this target to 23.5 MiB and kept its combined ceiling at 29.5 MiB. Matched the release table and source selector to those limits. The archive checker accepted the reported runtime in both modes. Across all four targets and both build modes it accepted all three exact byte limits and rejected each independent one-byte excess. A reverted selector failed the new sync test, and all 1,894 Cumulus cases passed with the corrected values.",
-    "fingerprint": "62228dd7329febe065c741551094296933a8d7274a83fd8c3840263f7e5e12de"
+    "evidence": "CI run 50723993956 measured 24,379,432 bytes on GNU x86-64. Run 50730073704 measured 25,691,840 bytes on musl x86-64, 1,728 bytes above the previous limit. The repository sync tool produced 23.5 and 24.75 MiB respectively. Matched both selectors and the release table, retaining total and time limits. The real archive checker passed 36 synthetic size boundary cases over all targets and both modes. It accepted the measured sizes and each exact byte limit, then rejected independent one-byte excesses.",
+    "fingerprint": "5ab8579cb7694bb2b3c5b4288a6bc0b2976e66a93847882684a1eb86547f5625"
   },
   "release.shares": {
     "assessment": "supported",
