@@ -2681,6 +2681,22 @@ mod tests {
                 "{hint}"
             );
         }
+        // The same row under a draft typed while a turn runs, as for a side-chat message.
+        let mut working = VtScreen::new(24, 80, 0);
+        working.feed(
+            format!(
+                "• Working (12s • esc to interrupt)\r\n\r\n› {prompt}\r\n\r\n  GPT-6.3-Astra persistent · ~ · Test inbox · Main\r\n                                            ∞ Persistent (12s) · ⚠ 2 · f2"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            crate::prompt_echo_while_working(ProviderKind::Codex, &working, prompt),
+            Some(PromptEcho::Complete)
+        );
+        assert!(!crate::has_empty_working_composer(
+            ProviderKind::Codex,
+            &working
+        ));
         for bad in [
             "  ∞ Persistent · ⚠ 5 warnings · enter to accept",
             "  ∞ Persistent (allow once) · ⚠ 5 · f2",
