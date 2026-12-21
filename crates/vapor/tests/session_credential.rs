@@ -348,6 +348,7 @@ async fn opencode_tools_without_a_vapor_session_can_read_help_but_never_act_as_t
         (&["opencode", "usage"], false),
         (&["opencode", "status", "--json"], false),
         (&["opencode", "setup"], false),
+        (&["opencode", "setup", "--json"], false),
         (
             &["opencode", "setup", "auto", "--min-terminal-score", "57"],
             false,
