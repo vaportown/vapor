@@ -43,7 +43,7 @@ pub enum Picture {
 /// Asks whether the terminal shows pictures. It answers `OK`, or not at all.
 pub const ASK: &str = "\x1b_Gi=1,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
 
-/// Removes every picture and forgets its pixels.
+/// Removes every picture on screen, for a program that can't say which ones it sent.
 pub const CLEAR: &str = "\x1b_Ga=d,d=A,q=2\x1b\\";
 
 /// The size of a cell in pixels, when the terminal doesn't say. Twice the usual size, so that
@@ -313,9 +313,11 @@ impl Album {
         self.last
     }
 
-    /// The terminal lost its pictures, or shows them at another size.
-    pub fn forget(&mut self) {
-        self.sent.clear();
+    /// Removes every picture from the terminal, also those that aren't on screen.
+    pub fn clear(&mut self, out: &mut String) {
+        for (_, id) in self.sent.drain(..) {
+            drop_image(out, id);
+        }
         self.shown.clear();
     }
 

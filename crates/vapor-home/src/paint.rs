@@ -145,16 +145,26 @@ impl Painter {
             let Rgb([r, g, b]) = ACCENT;
             let _ = write!(out, "\x1b]12;#{r:02x}{g:02x}{b:02x}\x07");
         }
-        if self.theme.pictures {
-            out.push_str(pictures::CLEAR);
-            self.album.forget();
-            self.ripple = None;
-        }
+        self.clear_pictures(out);
         Canvas {
             grid: Grid::new(cols, rows),
             pictures: Vec::new(),
             cursor: None,
         }
+    }
+
+    fn clear_pictures(&mut self, out: &mut String) {
+        self.album.clear(out);
+        if let Some((id, _)) = self.ripple.take() {
+            pictures::drop_image(out, id);
+        }
+    }
+
+    /// The last bytes before the screen goes. They remove the pictures.
+    pub fn close(&mut self) -> String {
+        let mut out = String::new();
+        self.clear_pictures(&mut out);
+        out
     }
 
     /// A ring that leaves the text cursor, for a session that has just started. The terminal
@@ -359,7 +369,7 @@ mod tests {
         // Columns:           0         1         2         3
         //                    0123456789012345678901234567890123456789
         let (text, shown, on) = row(theme());
-        assert_eq!(text, "     ●  Opus  Fable           ━━╸───");
+        assert_eq!(text, format!("     ●  Opus  Fable{:14}━━╸───", ""));
         assert_eq!((shown, on.as_str()), (vec![], " Opus "));
 
         let (text, shown, on) = row(with_pictures());
@@ -383,7 +393,7 @@ mod tests {
             depth: Depth::Few,
             ..with_pictures()
         };
-        assert_eq!(row(few).1, []);
+        assert!(row(few).1.is_empty());
     }
 
     #[test]
@@ -416,6 +426,8 @@ mod tests {
         let bytes = painter.draw(&drawn(2), 12, 0);
         wall.play(&bytes);
         assert_eq!((wall.sent, wall.places().len()), (10, 5));
+        wall.play(&painter.close());
+        assert!(wall.places().is_empty());
     }
 
     #[test]

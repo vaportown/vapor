@@ -23,4 +23,7 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 
 [dev-dependencies]
+portable-pty.workspace = true
 proptest.workspace = true
+# Reads what a real terminal would show.
+vapor-vt.workspace = true
