@@ -377,7 +377,7 @@ async fn exchange_with_token(
     let token = match (method, override_token) {
         ("GET", _) => client.bearer_token().map(str::to_owned),
         (_, Some(tok)) => Some(tok.to_owned()),
-        _ => Some(crate::trigger_cli::token(client)?),
+        _ => Some(crate::shared::token(client)?),
     };
     let body = body.map(Value::to_string);
     // A registration waits for the daemon's own read of the pull request.

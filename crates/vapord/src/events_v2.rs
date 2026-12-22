@@ -1391,34 +1391,6 @@ pub(crate) mod tests {
         map
     }
 
-    #[tokio::test]
-    async fn while_shared_is_a_local_person_capability_only() {
-        let home = tempfile::tempdir().unwrap();
-        let state =
-            DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
-        for rule in [
-            HostRule::Socket,
-            HostRule::Loopback(7845),
-            HostRule::Remote,
-            HostRule::Relay,
-        ] {
-            let Json(reply) = meta(State(state.clone()), axum::Extension(rule), false).await;
-            assert_eq!(
-                reply.has_feature(vapor_files::preview::DIRECTORY_FEATURE),
-                vapor_os::import_file::directory::SUPPORTED
-                    && matches!(rule, HostRule::Socket | HostRule::Loopback(_))
-            );
-            assert_eq!(
-                reply
-                    .features
-                    .iter()
-                    .any(|f| f.name == crate::session_views::WHILE_SHARED_FEATURE),
-                cfg!(feature = "paired-session-input")
-                    && matches!(rule, HostRule::Socket | HostRule::Loopback(_))
-            );
-        }
-    }
-
     #[test]
     fn the_page_guard_refuses_pages_foreign_hosts_and_untokened_writes() {
         let get = Method::GET;

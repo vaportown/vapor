@@ -3,12 +3,12 @@
 
 //! The wrapper's report route over the daemon's own HTTP: a report sent with the
 //! local token is answered with the session's wrapper and session tokens; a session
-//! ending reported with the wrapper token fires a trigger, where the same ending
-//! through the v1 emit route does not; a repeated report is applied once, also after
+//! ending reported with the wrapper token is trusted, where the same ending through
+//! the v1 emit route is marked legacy; a repeated report is applied once, also after
 //! a restart; each token is refused where it may not write; and a report drives the
 //! same broadcast as the v1 route.
 //!
-//! These run inside the `daemon_api` test binary, as the trigger tests do.
+//! These run inside the `daemon_api` test binary.
 
 use std::net::SocketAddr;
 
@@ -144,36 +144,15 @@ async fn adopt(state: &DaemonState, session: &str) {
         .unwrap();
 }
 
-async fn create_on_end(addr: SocketAddr) {
-    let definition = json!({
-        "name": "on-end",
-        "on": [{"event": "session.ended", "match": {"data": {"exit_code": [{"anything-but": 0}]}}}],
-        "do": [{"emit": "session-failed"}]
-    });
-    let body = json!({"request_id": "c1", "command": "create", "definition": definition});
-    let (status, answer) = post(addr, TOKEN, "/v2/triggers/commands", &body.to_string()).await;
-    assert_eq!(status, 200, "{answer}");
-}
-
-async fn firings(addr: SocketAddr) -> usize {
-    get(addr, "/v2/triggers/on-end/firings").await["firings"]
-        .as_array()
-        .unwrap()
-        .len()
-}
-
-// The worked example of docs/triggers.md: a session that ends with a failure fires a
-// trigger when the wrapper reports it, a repeat of the report changes nothing, and
-// the same ending through the v1 emit route, as a forger or a released wrapper sends
-// it, is recorded `legacy` and fires nothing more.
+// A session's end is recorded once however often the wrapper repeats its report. The
+// same ending through the v1 emit route, as a forger or a released wrapper sends it, is
+// recorded `legacy`.
 #[tokio::test]
-async fn a_reported_session_ending_fires_once_and_the_v1_copy_does_not() {
+async fn a_reported_session_ending_is_recorded_once_and_the_v1_copy_is_marked() {
     let state = crate::refusing_state();
     let addr = serve(state.clone(), TOKEN).await;
     let meta: Meta = serde_json::from_value(get(addr, "/v2/meta").await).unwrap();
     assert!(meta.has_feature("reports"));
-    create_on_end(addr).await;
-    state.run_triggers().await.unwrap();
     adopt(&state, "s1").await;
 
     let (status, first) = report(addr, TOKEN, "r1", &started("s1")).await;
@@ -200,28 +179,23 @@ async fn a_reported_session_ending_fires_once_and_the_v1_copy_does_not() {
         (200, first)
     );
 
-    assert_eq!(state.run_triggers().await.unwrap(), 1);
     let ends = events_of(addr, "session.ended").await;
     assert_eq!(ends.len(), 1);
     assert_eq!(ends[0].trust.as_str(), "internal");
     assert_eq!(ends[0].id, "report/s1/r2");
     assert_eq!(events_of(addr, "session.started").await.len(), 1);
-    assert_eq!(events_of(addr, "user.session-failed").await.len(), 1);
 
-    // The same ending again through v1, as after a fallback: recorded legacy, and the
-    // trigger stays at one firing.
+    // The same ending again through v1, as after a fallback.
     emit_v1(addr, &ended("s1")).await;
-    state.run_triggers().await.unwrap();
     let ends = events_of(addr, "session.ended").await;
     assert_eq!(ends.len(), 2);
     assert_eq!(ends[1].trust.as_str(), "legacy");
-    assert_eq!(firings(addr).await, 1);
 }
 
 // Each token writes only what it may: a wrapper token reports its own session only;
-// a session token reports nothing and, like a wrapper token, writes no trigger; a
-// token the daemon did not issue is refused; and the route refuses bad reports with
-// the limit named, and pages, as every /v2 route does. Nothing refused is recorded.
+// a session token reports nothing; a token the daemon did not issue is refused; and
+// the route refuses bad reports with the limit named, and pages, as every /v2 route
+// does. Nothing refused is recorded.
 #[tokio::test]
 async fn each_token_is_refused_where_it_may_not_write() {
     let state = crate::refusing_state();
@@ -252,20 +226,6 @@ async fn each_token_is_refused_where_it_may_not_write() {
     )
     .await;
     assert_eq!(status, 401);
-    let create = json!({"request_id": "c1", "command": "create", "definition":
-        {"name": "x", "on": [{"event": "session.ended"}], "do": [{"notify": "x"}]}})
-    .to_string();
-    for token in [&wrapper, &session] {
-        let (status, body) = post(addr, token, "/v2/triggers/commands", &create).await;
-        assert_eq!(status, 403, "{body}");
-        assert!(
-            body["error"]
-                .as_str()
-                .unwrap()
-                .contains("cannot write, fire, or test triggers")
-        );
-    }
-
     let event = serde_json::to_value(ended("s1")).unwrap();
     let long = "r".repeat(65);
     for (body, expect) in [
