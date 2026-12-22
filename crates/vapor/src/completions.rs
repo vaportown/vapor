@@ -88,12 +88,8 @@ const PROVIDER_FLAGS: &[&str] = &[
     "--help",
 ];
 
-// Keep output flags off the launch command. In particular, --a should complete to --auto.
-const OPENCODE_OUTPUT_FLAGS: &[(&str, &str)] = &[
-    ("models", "all"),
-    ("status", "json"),
-    ("benchmarks", "json"),
-];
+// Keep output flags off the launch command.
+const OPENCODE_OUTPUT_FLAGS: &[(&str, &str)] = &[("models", "all"), ("status", "json")];
 
 const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -124,27 +120,10 @@ const COMMANDS: &[CommandSpec] = &[
         name: "opencode",
         description: "Start OpenCode with OpenRouter or local Ollama models",
         subcommands: &[
-            "install",
-            "setup",
-            "status",
-            "login",
-            "logout",
-            "models",
-            "usage",
-            "credits",
-            "budget",
-            "resolve",
-            "benchmarks",
+            "install", "setup", "status", "login", "logout", "models", "usage", "credits",
+            "budget", "resolve",
         ],
-        flags: &[
-            "--auto",
-            "--choice",
-            "--min-terminal-score",
-            "--model",
-            "--local",
-            "-h",
-            "--help",
-        ],
+        flags: &["--model", "--local", "-h", "--help"],
     },
     CommandSpec {
         name: "dispatch",
@@ -228,7 +207,6 @@ const COMMANDS: &[CommandSpec] = &[
             "--no-merge",
             "--merge",
             "--method",
-            "--forges",
             "--list",
             "--cancel",
             "-h",
@@ -743,15 +721,7 @@ mod tests {
         let bash = generate(Shell::Bash);
         let zsh = generate(Shell::Zsh);
         let fish = generate(Shell::Fish);
-        assert!(launch.flags.contains(&"--auto"));
-        assert!(
-            fish.contains("and not __fish_seen_subcommand_from models status benchmarks' -l auto")
-        );
-        for (name, flag) in [
-            ("models", "all"),
-            ("status", "json"),
-            ("benchmarks", "json"),
-        ] {
+        for &(name, flag) in OPENCODE_OUTPUT_FLAGS {
             assert!(launch.subcommands.contains(&name));
             assert!(!launch.flags.contains(&format!("--{flag}").as_str()));
             let arm = bash
