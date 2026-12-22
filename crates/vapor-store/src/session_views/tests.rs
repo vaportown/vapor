@@ -217,4 +217,3 @@ fn a_dispatch_receipt_and_its_task_commit_together_and_outlive_removal() {
     drop(restored);
     std::fs::remove_dir_all(dir).unwrap();
 }
-

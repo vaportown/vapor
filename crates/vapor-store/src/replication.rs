@@ -9,7 +9,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vapor_proto::{HlcStamp, SyncOp};
 
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncQueueStatus {
     pub pending: usize,
@@ -195,24 +194,25 @@ pub(crate) fn prepare_icon_recovery(conn: &SqliteConn) -> Result<(), String> {
 }
 
 pub(crate) mod uploads {
-//! The upload review tables, which stay for one release.
-use crate::{SqliteConn, hex_encode};
-use sha2::{Digest, Sha256};
+    //! The upload review tables, which stay for one release.
+    use crate::{SqliteConn, hex_encode};
+    use sha2::{Digest, Sha256};
 
-/// The account identifiers an upload review can name. Binding refuses any
-/// other, so a store never holds a pin that leaves uploads off for good.
-pub(crate) fn account_id(account: &str) -> bool {
-    (1..=256).contains(&account.len()) && account.bytes().all(|b| b.is_ascii_graphic())
-}
+    /// The account identifiers an upload review can name. Binding refuses any
+    /// other, so a store never holds a pin that leaves uploads off for good.
+    pub(crate) fn account_id(account: &str) -> bool {
+        (1..=256).contains(&account.len()) && account.bytes().all(|b| b.is_ascii_graphic())
+    }
 
-/// Nothing is under review without sync.
-pub(crate) fn keep_thread(_conn: &SqliteConn, _id: &str) -> Result<bool, String> {
-    Ok(false)
-}
+    /// Nothing is under review without sync.
+    pub(crate) fn keep_thread(_conn: &SqliteConn, _id: &str) -> Result<bool, String> {
+        Ok(false)
+    }
 
-// SQLite compiles an outbox trigger for every writer, even when its WHEN
-// clause is false. Install the upload rules when this store adopts review.
-const READY: &str = "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT ON _vapor_outbox
+    // SQLite compiles an outbox trigger for every writer, even when its WHEN
+    // clause is false. Install the upload rules when this store adopts review.
+    const READY: &str =
+        "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT ON _vapor_outbox
      WHEN EXISTS(SELECT 1 FROM _vapor_upload_grant WHERE NEW.local_seq>through AND future<>0)
      BEGIN
         INSERT OR IGNORE INTO _vapor_upload_ready
@@ -220,73 +220,73 @@ const READY: &str = "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT 
             WHERE local_seq=NEW.local_seq AND approved;
      END;";
 
-/// `CREATE ... IF NOT EXISTS` keeps the body a store was created with. Replace
-/// the compiled views and triggers whenever their text changes, so a later
-/// category or a corrected rule reaches every store at its next open.
-///
-/// `fresh` marks a database this open created: its bodies are this build's.
-pub(crate) fn migrate(conn: &SqliteConn, fresh: bool) -> Result<(), String> {
-    let [queue, answers, review] = crate::schema::upload_scripts()?;
-    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let version = VERSION
-        .get_or_init(|| hex_encode(&Sha256::digest([queue, answers, review, READY].concat())));
-    let record = |conn: &SqliteConn| {
-        conn.execute_cached(
-            "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('upload_schema',?1)",
+    /// `CREATE ... IF NOT EXISTS` keeps the body a store was created with. Replace
+    /// the compiled views and triggers whenever their text changes, so a later
+    /// category or a corrected rule reaches every store at its next open.
+    ///
+    /// `fresh` marks a database this open created: its bodies are this build's.
+    pub(crate) fn migrate(conn: &SqliteConn, fresh: bool) -> Result<(), String> {
+        let [queue, answers, review] = crate::schema::upload_scripts()?;
+        static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let version = VERSION
+            .get_or_init(|| hex_encode(&Sha256::digest([queue, answers, review, READY].concat())));
+        let record = |conn: &SqliteConn| {
+            conn.execute_cached(
+                "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('upload_schema',?1)",
+                &[version.as_str().into()],
+            )
+            .map(drop)
+        };
+        if fresh {
+            return record(conn);
+        }
+        let stored = conn.query_cached(
+            "SELECT 1 FROM _vapor_meta WHERE key='upload_schema' AND value=?1",
             &[version.as_str().into()],
-        )
-        .map(drop)
-    };
-    if fresh {
-        return record(conn);
-    }
-    let stored = conn.query_cached(
-        "SELECT 1 FROM _vapor_meta WHERE key='upload_schema' AND value=?1",
-        &[version.as_str().into()],
-    )?;
-    if !stored.is_empty() {
-        return Ok(());
-    }
-    // Every view and trigger the scripts define, so none keeps an earlier body.
-    let mut drops = String::new();
-    for line in [queue, answers, review, READY]
-        .into_iter()
-        .flat_map(|sql| sql.lines())
-    {
-        let mut words = line.split_whitespace();
-        if let (Some("CREATE"), Some(kind @ ("VIEW" | "TRIGGER")), Some(name)) =
-            (words.next(), words.next(), words.nth(3))
+        )?;
+        if !stored.is_empty() {
+            return Ok(());
+        }
+        // Every view and trigger the scripts define, so none keeps an earlier body.
+        let mut drops = String::new();
+        for line in [queue, answers, review, READY]
+            .into_iter()
+            .flat_map(|sql| sql.lines())
         {
-            drops.push_str(&format!("DROP {kind} IF EXISTS {name};"));
+            let mut words = line.split_whitespace();
+            if let (Some("CREATE"), Some(kind @ ("VIEW" | "TRIGGER")), Some(name)) =
+                (words.next(), words.next(), words.nth(3))
+            {
+                drops.push_str(&format!("DROP {kind} IF EXISTS {name};"));
+            }
         }
-    }
-    conn.exec_batch(&drops)?;
-    if conn
-        .query(
-            "SELECT 1 FROM pragma_table_info('_vapor_upload_grant') WHERE name='seen'",
-            &[],
-        )?
-        .is_empty()
-    {
-        conn.exec_batch(&format!(
-            "ALTER TABLE _vapor_upload_grant ADD COLUMN seen INTEGER NOT NULL DEFAULT 0;
+        conn.exec_batch(&drops)?;
+        if conn
+            .query(
+                "SELECT 1 FROM pragma_table_info('_vapor_upload_grant') WHERE name='seen'",
+                &[],
+            )?
+            .is_empty()
+        {
+            conn.exec_batch(&format!(
+                "ALTER TABLE _vapor_upload_grant ADD COLUMN seen INTEGER NOT NULL DEFAULT 0;
              UPDATE _vapor_upload_grant SET seen=max(through,{HIGH});"
-        ))?;
-    }
-    for sql in [queue, answers] {
-        conn.exec_batch(sql)?;
-    }
-    if let Some(grant) = conn
-        .query("SELECT future FROM _vapor_upload_grant", &[])?
-        .first()
-    {
-        conn.exec_batch(review)?;
-        if grant.get_i64(0) != 0 {
-            conn.exec_batch(READY)?;
+            ))?;
         }
+        for sql in [queue, answers] {
+            conn.exec_batch(sql)?;
+        }
+        if let Some(grant) = conn
+            .query("SELECT future FROM _vapor_upload_grant", &[])?
+            .first()
+        {
+            conn.exec_batch(review)?;
+            if grant.get_i64(0) != 0 {
+                conn.exec_batch(READY)?;
+            }
+        }
+        record(conn)
     }
-    record(conn)
-}
 
-const HIGH: &str = "coalesce((SELECT seq FROM sqlite_sequence WHERE name='_vapor_outbox'),0)";
+    const HIGH: &str = "coalesce((SELECT seq FROM sqlite_sequence WHERE name='_vapor_outbox'),0)";
 }
