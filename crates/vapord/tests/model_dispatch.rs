@@ -203,7 +203,6 @@ esac
     // Vapor stores no files, so a start that names one opens without it.
     let mut attached = body(&host.0, "hydrogen", prompt);
     attached["capture"] = json!({"kind":"text","data":"YWJj"});
-    attached["receipt"] = json!({"id":"0123456789abcdef0123456789abcdef", "action":"start"});
     let (status, receipt) = send(&app, &attached).await;
     assert_eq!(status, 200, "{receipt}");
     let task = &receipt["task"];
@@ -222,10 +221,14 @@ esac
     assert_eq!(routing["family_order"], json!(["hydrogen"]));
     assert!(task["facets"].get("vapor.initial_provider").is_none());
     // The same launch key sent twice starts one session.
+    let mut keyed = body(&host.0, "hydrogen", prompt);
+    keyed["receipt"] = json!({"id":"0123456789abcdef0123456789abcdef", "action":"start"});
+    let (status, first) = send(&app, &keyed).await;
+    assert_eq!(status, 200, "{first}");
     std::fs::remove_file(home.join("pane-argv")).unwrap();
-    let (status, again) = send(&app, &attached).await;
+    let (status, again) = send(&app, &keyed).await;
     assert_eq!(status, 200, "{again}");
-    assert_eq!(again["task"]["id"], task["id"]);
+    assert_eq!(again["task"]["id"], first["task"]["id"]);
     assert!(!home.join("pane-argv").exists());
-    assert_eq!(state.list_tasks().len(), 1);
+    assert_eq!(state.list_tasks().len(), 2);
 }
