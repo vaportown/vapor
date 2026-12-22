@@ -28,7 +28,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICK: Duration = Duration::from_secs(15);
 const IDLE_BEFORE_RESTART: Duration = Duration::from_secs(60);
 /// The exit status that tells launchd (`KeepAlive` on a failed exit) and systemd
-/// (`Restart=on-failure`) to start the daemon again: `EX_TEMPFAIL`.
+/// (`RestartForceExitStatus`) to start the daemon again: `EX_TEMPFAIL`.
 pub const RESTART_EXIT: u8 = 75;
 
 /// The command the daemon was started as, and the program it led to then.
@@ -258,15 +258,65 @@ pub fn spawn(
 /// the daemon knows a supervisor restarts it.
 pub const SUPERVISOR_ENV: &str = "VAPOR_SUPERVISOR";
 
+/// The variable launchd sets to a job's label, in the job and in every program it starts.
+const LAUNCHD_JOB_ENV: &str = "XPC_SERVICE_NAME";
+
+/// The variable systemd sets to the process id of a unit's main process.
+const SYSTEMD_MAIN_ENV: &str = "SYSTEMD_EXEC_PID";
+
+/// Whether a service manager runs this process as the daemon's own job. That manager
+/// then decides what follows the exit.
+///
+/// A program the daemon starts inherits the daemon's environment. Each rule therefore
+/// also checks that this process is the job:
+/// - launchd is the parent, and either the property list names it in [`SUPERVISOR_ENV`]
+///   or launchd gave the process the Vapor job label. The label covers a launch agent
+///   installed before the property list set the variable.
+/// - systemd is named in [`SUPERVISOR_ENV`], and [`SYSTEMD_MAIN_ENV`] is this process.
+///   A systemd that does not set the second variable is taken at its word.
+fn supervised(var: impl Fn(&str) -> Option<String>, pid: u32, parent: Option<u32>) -> bool {
+    let named = var(SUPERVISOR_ENV);
+    let launchd = parent == Some(1)
+        && (named.as_deref() == Some("launchd")
+            || var(LAUNCHD_JOB_ENV).as_deref() == Some(vapor_os::service::LAUNCH_AGENT_LABEL));
+    let systemd = named.as_deref() == Some("systemd")
+        && var(SYSTEMD_MAIN_ENV).is_none_or(|main| main == pid.to_string());
+    launchd || systemd
+}
+
+/// Whether a service manager runs this process as the daemon's own job.
+fn under_service() -> bool {
+    let pid = std::process::id();
+    supervised(
+        |key| std::env::var(key).ok(),
+        pid,
+        vapor_os::peer::parent_pid(pid),
+    )
+}
+
+/// The exit status after a stop signal: [`RESTART_EXIT`] under a service manager, and
+/// success for a daemon started by hand.
+///
+/// `vapor daemon stop`, `launchctl bootout`, and `systemctl stop` keep the service down
+/// whatever the status. A signal from anywhere else (a `pkill` whose pattern matched the
+/// daemon, or `kill` with its process id) ends this process and leaves the service
+/// loaded. With status 0 the service would stay down until someone started it.
+fn stop_status(supervised: bool) -> u8 {
+    if supervised { RESTART_EXIT } else { 0 }
+}
+
+/// Ends this daemon after a stop signal, with the status from [`stop_status`].
+pub fn stopped_by_signal() -> ExitCode {
+    ExitCode::from(stop_status(under_service()))
+}
+
 /// Ends this daemon so the new release starts: under the launchd or systemd service
 /// `vapor daemon install` writes, by exiting with [`RESTART_EXIT`], which both restart;
 /// otherwise by replacing this process with the command it was started as, with the
 /// same arguments.
 pub fn restart_process() -> ExitCode {
     forget_start();
-    let supervised =
-        std::env::var(SUPERVISOR_ENV).is_ok_and(|s| matches!(s.as_str(), "launchd" | "systemd"));
-    if supervised {
+    if under_service() {
         return ExitCode::from(RESTART_EXIT);
     }
     let command = STARTED
@@ -286,6 +336,48 @@ pub fn restart_process() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exit status after a stop signal for process 4321 with these variables and
+    /// this parent.
+    fn status(pairs: &[(&str, &str)], parent: Option<u32>) -> u8 {
+        let var = |key: &str| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.to_string())
+        };
+        stop_status(supervised(var, 4321, parent))
+    }
+
+    /// A stop signal that reaches a daemon under its service ends it with the status
+    /// the service restarts on. A daemon started by hand ends with success, and so does
+    /// a daemon started by a program that inherited the service's environment.
+    #[test]
+    fn a_stop_signal_under_a_service_asks_for_a_restart() {
+        let job = [(LAUNCHD_JOB_ENV, vapor_os::service::LAUNCH_AGENT_LABEL)];
+        let launchd = [(SUPERVISOR_ENV, "launchd")];
+        let systemd = [(SUPERVISOR_ENV, "systemd")];
+
+        assert_eq!(status(&[], Some(1)), 0);
+        assert_eq!(status(&[(SUPERVISOR_ENV, "tmux")], Some(1)), 0);
+
+        // launchd: named by the property list, or by the label on an earlier install.
+        assert_eq!(status(&launchd, Some(1)), RESTART_EXIT);
+        assert_eq!(status(&job, Some(1)), RESTART_EXIT);
+        // A program the job started inherits both variables and has another parent.
+        assert_eq!(status(&launchd, Some(77)), 0);
+        assert_eq!(status(&job, Some(77)), 0);
+        assert_eq!(status(&job, None), 0);
+        let app = [(LAUNCHD_JOB_ENV, "application.example")];
+        assert_eq!(status(&app, Some(1)), 0);
+
+        // systemd: the unit's main process, or a systemd that does not say which it is.
+        assert_eq!(status(&systemd, Some(77)), RESTART_EXIT);
+        let main = [systemd[0], (SYSTEMD_MAIN_ENV, "4321")];
+        assert_eq!(status(&main, Some(77)), RESTART_EXIT);
+        let child = [systemd[0], (SYSTEMD_MAIN_ENV, "77")];
+        assert_eq!(status(&child, Some(77)), 0);
+    }
 
     #[test]
     fn jitter_stays_in_range() {
