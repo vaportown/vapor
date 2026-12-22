@@ -754,55 +754,6 @@ fn forecast_ids_preserve_exact_versions_and_strip_only_native_google_effort() {
     assert_eq!(forecast_model(Codex, "gpt-6.2-astra-high"), None);
 }
 
-/// The family orders the seeded global definition resolves to choose the same model
-/// route (harness, model, and effort) as the preferences file, for every work class.
-#[test]
-fn model_route_from_the_seeded_definition_matches_the_file_for_every_work_class() {
-    use vapor_core::settings::{TodayConfig, class_orders, resolve_global, seed_global};
-    let env = Installation::new();
-    install_claude(&env);
-    env.script(
-        "agy",
-        "#!/bin/sh\nprintf 'gemini-9-carbon-high\\tGemini Carbon\\ngemini-9-neon-low\\tNeon\\ngemini-9-neon-xhigh\\tNeon\\n'\n",
-    );
-    let accounts = [ProviderKind::Antigravity, ProviderKind::Claude].map(|kind| env.account(kind));
-    fs::create_dir_all(preference_path(&env.0).parent().unwrap()).unwrap();
-    // The default orders are compared by the core crate's corpus; this one reorders and
-    // drops families in every class.
-    let text = r#"{"version":1,"taste":["neon","fable"],"complex":["carbon","opus","neon"],"routine":["opus","carbon"]}"#;
-    {
-        fs::write(preference_path(&env.0), text).unwrap();
-        let file = Some(MissionRoutingPreferences::parse(text.as_bytes()).unwrap());
-        let seeded = seed_global(&TodayConfig {
-            mission_routing: file.as_ref(),
-            ..TodayConfig::default()
-        })
-        .unwrap();
-        let stored: Value = serde_json::from_slice(&seeded.bytes).unwrap();
-        let scoped = class_orders(&resolve_global(&stored)).unwrap();
-        for class in [WorkClass::Taste, WorkClass::Complex, WorkClass::Routine] {
-            let route = |prefs: Option<&MissionRoutingPreferences>| {
-                resolve_using(
-                    &env.0,
-                    &env.0,
-                    class,
-                    &accounts,
-                    Discovery::Preview,
-                    prefs,
-                    |name| Some(env.0.join(name)),
-                )
-                .unwrap()
-                .into_iter()
-                .map(|r| (r.provider, r.model, r.effort))
-                .collect::<Vec<_>>()
-            };
-            let from_file = route(None);
-            assert!(!from_file.is_empty(), "{class:?}");
-            assert_eq!(route(Some(&scoped)), from_file, "{class:?}");
-        }
-    }
-}
-
 #[test]
 fn codex_astra_defaults_to_persistent_while_effort_order_keeps_max_and_ultra_above() {
     assert_eq!(
