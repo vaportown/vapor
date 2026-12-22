@@ -5,8 +5,14 @@
 mod checkpoint_reminder;
 pub mod edit;
 pub use checkpoint_reminder::{ReminderCheck, ReminderStep};
+pub use record::{
+    FIRST_CHECK_SECS, MAX_WORKERS, Managed, MissionEdit, MissionStep, NewEntry, NewMission,
+    NewQuestion,
+};
+pub(crate) use record::{of_session, settled};
 mod fuel_pool;
 mod question;
+mod record;
 pub(crate) mod request_wait;
 mod settlement;
 use super::{SqlVal, SqliteConn, VaporStore};
