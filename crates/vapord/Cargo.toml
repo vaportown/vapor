@@ -26,7 +26,6 @@ vapor-store.workspace = true
 vapor-library.workspace = true
 vapor-files.workspace = true
 ring.workspace = true
-vapor-kernel.workspace = true
 vapor-search.workspace = true
 vapor-proto = { workspace = true }
 vapor-events = { workspace = true }
