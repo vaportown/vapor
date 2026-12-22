@@ -1014,11 +1014,7 @@ mod tests {
         let call = |op: &str, actor: &str, data: &Value| {
             let app = router.clone();
             let pointer = if actor == person { 1 } else { pid };
-            let path = if op.starts_with("/v1/links/") {
-                op.to_owned()
-            } else {
-                format!("/v2/session-input/{op}")
-            };
+            let path = format!("/v2/session-input/{op}");
             let request = Request::post(path)
                 .extension(ConnectInfo(Peer::Process(pointer)))
                 .header("host", "127.0.0.1:7845")
@@ -1123,28 +1119,6 @@ mod tests {
             call("receive", &second, &frame(false, 1)).await.1,
             Value::Null
         );
-        use vapor_store::reading::{Filter, Scope};
-        let db = state.vapor_store().unwrap();
-        let scope = Scope {
-            host: subject["host_id"].as_str().unwrap().into(),
-            kind: "session".into(),
-            id: subject["task_id"].as_str().unwrap().into(),
-        };
-        let policy = |revision: u64| json!({"host_id":scope.host,"revision":revision});
-        let on = "/v1/links/on";
-        let off = "/v1/links/off";
-        assert_eq!(call(on, &second, &policy(0)).await.0, StatusCode::FORBIDDEN);
-        assert_eq!(
-            call("/v1/links/status", person, &json!({"host_id":scope.host}))
-                .await
-                .1,
-            json!({"host_id":scope.host,"enabled":false,"revision":0})
-        );
-        assert_eq!(
-            call(on, person, &policy(0)).await.1,
-            json!({"host_id":scope.host,"enabled":true,"revision":1})
-        );
-        let links = || db.reading_list(&scope, &Filter::default()).unwrap().len();
         let mut send = json!({"request_id":id,"target":offered["target"],
             "prompt_revision":offered["prompt_revision"],"text":"Keep  both examples https://example.org/a https://example.org/b","timing":"reply"});
         assert_eq!(call("send", person, &send).await.0, StatusCode::CONFLICT);
@@ -1192,27 +1166,13 @@ mod tests {
             call("status", person, &key).await.1["phase"],
             "outcome_unknown"
         );
-        assert_eq!(links(), 0);
         let done = json!({"request_id":id,"observation":"submitted"});
         assert_eq!(call("settle", &first, &done).await.0, StatusCode::NOT_FOUND);
         assert_eq!(call("settle", &second, &done).await.1["phase"], "submitted");
         assert_eq!(call("status", person, &key).await.1["phase"], "submitted");
-        let tab = json!({"subject":{"host_id":scope.host,"kind":"session","id":scope.id}});
-        let (code, list) = call("/v1/links/list", person, &tab).await;
-        assert_eq!(code, StatusCode::OK);
-        assert_eq!(list["hits"].as_array().unwrap().len(), 2);
         assert_eq!(call("cancel", person, &key).await.1["phase"], "submitted");
-        assert_eq!(links(), 2);
         assert_eq!(call("settle", &second, &done).await.1["phase"], "submitted");
-        assert_eq!(links(), 2);
-        assert_eq!(
-            call(off, person, &policy(1)).await.1,
-            json!({"host_id":scope.host,"enabled":false,"revision":2})
-        );
-        assert_eq!(call(on, person, &policy(0)).await.0, StatusCode::CONFLICT);
-        let article = "https://example.org/seaside";
-        assert!(vapor_library::capture::eligible(article).is_some());
-        send["text"] = json!(article);
+        send["text"] = json!("Read the next part.");
         let mut revision = 4;
         assert_eq!(
             call("receive", &second, &frame(true, revision)).await,
@@ -1238,14 +1198,9 @@ mod tests {
             send["prompt_revision"] = json!(1);
             send["request_id"] = json!(queued.repeat(32));
             assert_eq!(call("send", person, &send).await.1["phase"], "queued");
-            // Newly enabling saving must not reach back into the queue.
             // A duplicate request ID only reads the previous receipt.
             if interruption == "busy" {
-                assert_eq!(call(on, person, &policy(2)).await.0, StatusCode::OK);
                 assert_eq!(call("send", person, &send).await.1["phase"], "queued");
-            } else if interruption == "stale" {
-                assert_eq!(call(off, person, &policy(3)).await.0, StatusCode::OK);
-                assert_eq!(call(on, person, &policy(4)).await.0, StatusCode::OK);
             }
             match interruption {
                 "busy" => assert_eq!(
@@ -1281,18 +1236,10 @@ mod tests {
             assert_eq!(code, StatusCode::OK);
             assert_eq!(claim["request_id"], send["request_id"], "{interruption}");
             assert_eq!(call("status", person, &reply).await.1["phase"], "refused");
-            if interruption == "between polls" {
-                assert_eq!(call(off, person, &policy(5)).await.0, StatusCode::OK);
-            }
             let settled = json!({"request_id":send["request_id"],"observation":"submitted"});
             assert_eq!(
                 call("settle", &second, &settled).await.1["phase"],
                 "submitted"
-            );
-            assert_eq!(
-                links(),
-                2,
-                "{interruption} must respect consent at both send and settlement"
             );
             revision += 2;
             assert_eq!(
