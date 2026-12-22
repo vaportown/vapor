@@ -54,6 +54,8 @@ pub(super) fn ready(db: &SqliteConn, ledger: &Ledger, key: &str) -> Result<bool,
         &[key.into(),ledger.mission.host.as_str().into(),ledger.mission.id.as_str().into(),ledger.brief_generation.into()])?.is_empty())
 }
 
+/// Whether a question outlives the session that asked it. A mission's question does, until
+/// the mission is archived.
 pub(crate) fn keeps_notification(
     db: &SqliteConn,
     session: &str,
@@ -61,7 +63,10 @@ pub(crate) fn keeps_notification(
     version: u64,
 ) -> Result<bool, String> {
     Ok(!db.query_cached(
-        "SELECT 1 FROM _vapor_mission_mailboxes b JOIN mission_records m ON m.id=b.mission AND m.host=b.host
+        "SELECT 1 FROM notifications n JOIN missions m ON m.id=n.mission
+         WHERE n.id=?2 AND m.status<>'archived'
+         UNION ALL
+         SELECT 1 FROM _vapor_mission_mailboxes b JOIN mission_records m ON m.id=b.mission AND m.host=b.host
          WHERE b.origin=?1 AND b.notification=?2 AND b.seen=?3 AND b.state!='resolved'
            AND b.generation=json_extract(m.data,'$.brief_generation')
            AND json_extract(m.data,'$.mission.status') IN ('active','paused')
