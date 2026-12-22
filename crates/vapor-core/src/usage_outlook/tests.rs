@@ -1,0 +1,599 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use proptest::prelude::*;
+use vapor_proto::home::Window;
+
+/// Thursday, 17 December 2026, 3pm UTC.
+const NOW: u64 = 1_797_519_600;
+const MINUTE: u64 = 60;
+
+/// A time in December 2026.
+fn dec(day: u64, hour: u64) -> u64 {
+    NOW + (day * 24 + hour) * HOUR - (17 * 24 + 15) * HOUR
+}
+
+fn window(used: f64, resets: u64, secs: u64) -> QuotaWindow {
+    QuotaWindow {
+        used: BasisPoints((used * 100.0).round() as u16),
+        resets_at_secs: Some(resets),
+        window_secs: secs,
+    }
+}
+
+fn reading(at: u64, used: f64, resets: u64) -> UsageReading {
+    UsageReading {
+        from_secs: at,
+        to_secs: at,
+        weekly: window(used, resets, WEEK),
+        five_hour: None,
+    }
+}
+
+fn meter(id: &str, readings: Vec<UsageReading>) -> Meter {
+    Meter {
+        id: id.into(),
+        usable: true,
+        readings,
+        size: 1.0,
+        slides: id.starts_with("Codex"),
+        parked: false,
+        credits: Vec::new(),
+        to_claim: 0,
+    }
+}
+
+/// Hourly readings up to `age` seconds ago. `recent` is the speed of the last three hours.
+struct History {
+    left: f64,
+    resets: u64,
+    speed: f64,
+    recent: f64,
+    age: u64,
+    hours: u64,
+}
+
+impl History {
+    fn new(left: f64, resets: u64, speed: f64) -> Self {
+        Self {
+            left,
+            resets,
+            speed,
+            recent: speed,
+            age: 60,
+            hours: 48,
+        }
+    }
+
+    fn of(&self, id: &str) -> Meter {
+        let mut used = 100.0 - self.left;
+        let mut readings = Vec::new();
+        for hour in 0..=self.hours {
+            used -= match hour {
+                0 => 0.0,
+                1..=3 => self.recent,
+                _ => self.speed,
+            };
+            assert!(used > -1e-9, "{id} would start below zero");
+            let at = NOW - self.age - hour * HOUR;
+            readings.push(reading(at, used.max(0.0), self.resets));
+        }
+        readings.reverse();
+        meter(id, readings)
+    }
+}
+
+fn login(id: &str, left: f64, resets: u64, speed: f64) -> Meter {
+    History::new(left, resets, speed).of(id)
+}
+
+/// The five-hour limit of the last reading.
+fn with_five(mut meter: Meter, left: f64, resets: u64) -> Meter {
+    let last = meter.readings.last_mut().unwrap();
+    last.five_hour = Some(window(100.0 - left, resets, FIVE_HOURS));
+    meter
+}
+
+fn a() -> Meter {
+    login("Claude A", 50.0, dec(21, 19), 1.0)
+}
+
+fn b() -> Meter {
+    login("Claude B", 49.0, dec(21, 13), 0.8)
+}
+
+fn check(name: &str, meters: &[Meter], expected: Outlook) {
+    assert_eq!(outlook(meters, NOW, false), expected, "{name}");
+}
+
+fn depleted(at: u64, resets: u64) -> Outlook {
+    Outlook::Depleted {
+        at,
+        resets: Some(resets),
+        to_claim: 0,
+    }
+}
+
+fn on_pace(resets: u64) -> Outlook {
+    Outlook::OnPace { resets }
+}
+
+#[test]
+fn a_pool_that_runs_out_names_the_time_and_the_next_reset() {
+    let two = depleted(NOW + 198_000, dec(21, 13));
+    check("two logins", &[a(), b()], two);
+    let held = Meter {
+        usable: false,
+        ..login("Claude C", 90.0, dec(22, 9), 0.0)
+    };
+    check("and one on hold", &[a(), b(), held], two);
+    check(
+        "one login",
+        &[login("Claude A", 35.0, dec(21, 13), 1.2)],
+        depleted(NOW + 104_400, dec(21, 13)),
+    );
+    let fast = History {
+        recent: 5.0,
+        ..History::new(3.0, dec(21, 13), 1.0)
+    };
+    check(
+        "within the hour, at the speed of the last three",
+        &[fast.of("Claude A")],
+        depleted(NOW + 30 * MINUTE, dec(21, 13)),
+    );
+    let twice = Meter { size: 2.0, ..a() };
+    check(
+        "A holds twice as much",
+        &[twice, b()],
+        depleted(NOW + 191_700, dec(21, 13)),
+    );
+}
+
+#[test]
+fn a_pool_that_lasts_is_on_pace_or_has_some_to_spare() {
+    check(
+        "a reset comes before the end",
+        &[
+            login("Claude A", 80.0, dec(21, 19), 0.4),
+            login("Claude B", 30.0, dec(18, 13), 1.4),
+        ],
+        on_pace(dec(21, 19)),
+    );
+    let spare = |percent, expires, several| Outlook::Spare {
+        percent,
+        expires,
+        several,
+    };
+    check(
+        "spare on one login",
+        &[
+            login("Claude A", 80.0, dec(23, 13), 0.1),
+            login("Claude B", 43.0, dec(21, 13), 0.4),
+        ],
+        spare(42, dec(23, 13), false),
+    );
+    check(
+        "spare on two",
+        &[
+            login("Claude A", 71.0, dec(21, 19), 0.1),
+            login("Claude B", 43.0, dec(21, 13), 0.1),
+        ],
+        spare(82, dec(21, 13), true),
+    );
+    check(
+        "spare on the only one",
+        &[login("Claude A", 70.0, dec(21, 13), 0.4)],
+        spare(46, dec(21, 13), false),
+    );
+    let many: Vec<_> = (0..12)
+        .map(|n| login(&format!("Claude {n}"), 5.0, dec(21, 13), 0.0))
+        .collect();
+    check(
+        "a little on each of many",
+        &many,
+        spare(100, dec(21, 13), false),
+    );
+    check(
+        "a gap of a quarter of an hour is no run-out",
+        &[login("Claude A", 48.4, NOW + 48 * HOUR, 1.0)],
+        on_pace(NOW + 48 * HOUR),
+    );
+}
+
+#[test]
+fn an_empty_pool_names_its_first_reset() {
+    let empty = |resets, to_claim| Outlook::Empty {
+        resets: Some(resets),
+        to_claim,
+    };
+    check(
+        "soon",
+        &[
+            login("Claude A", 0.0, NOW + 44 * MINUTE, 1.0),
+            login("Claude B", 0.0, dec(21, 13), 1.0),
+        ],
+        empty(NOW + 44 * MINUTE, 0),
+    );
+    check(
+        "days away",
+        &[
+            login("Claude A", 0.0, dec(21, 19), 1.0),
+            login("Claude B", 0.0, dec(21, 13), 1.0),
+        ],
+        empty(dec(21, 13), 0),
+    );
+    let offer = Meter {
+        to_claim: 1,
+        ..login("Claude A", 0.0, dec(21, 19), 1.0)
+    };
+    check(
+        "a person can claim a reset",
+        &[offer],
+        empty(dec(21, 19), 1),
+    );
+}
+
+#[test]
+fn a_reset_counts_only_if_vapor_claims_it_by_itself_and_in_time() {
+    let offer = Meter { to_claim: 1, ..a() };
+    check(
+        "an offer never moves the time",
+        &[offer, b()],
+        Outlook::Depleted {
+            at: NOW + 198_000,
+            resets: Some(dec(21, 13)),
+            to_claim: 1,
+        },
+    );
+    let codex = |expires| {
+        let a = login("Codex A", 50.0, dec(21, 19), 1.0);
+        let credits = vec![expires];
+        [
+            Meter { credits, ..a },
+            login("Codex B", 49.0, dec(21, 13), 0.8),
+        ]
+    };
+    check("a credit", &codex(dec(31, 9)), on_pace(dec(21, 19)));
+    check(
+        "a credit that expires before the end",
+        &codex(dec(18, 9)),
+        depleted(NOW + 198_000, dec(21, 13)),
+    );
+}
+
+#[test]
+fn a_week_that_has_not_started_has_no_reset() {
+    check(
+        "Codex A starts its seven days at its first use",
+        &[
+            login("Codex A", 100.0, dec(24, 15), 0.0),
+            login("Codex B", 12.0, dec(19, 1), 1.0),
+        ],
+        on_pace(dec(19, 1)),
+    );
+    check(
+        "nothing used and nothing scheduled",
+        &[login("Codex A", 100.0, dec(24, 15), 0.0)],
+        Outlook::TooSoon { left: 100 },
+    );
+}
+
+#[test]
+fn a_full_five_hour_limit_blocks_its_login() {
+    let resets = NOW + 4 * HOUR + 30 * MINUTE;
+    let busy = History {
+        recent: 5.0,
+        ..History::new(45.0, dec(21, 13), 0.5)
+    };
+    check(
+        "it fills this afternoon",
+        &[with_five(busy.of("Claude A"), 40.0, resets)],
+        depleted(NOW + 2 * HOUR, resets),
+    );
+    check(
+        "it is full",
+        &[with_five(
+            login("Claude A", 60.0, dec(21, 13), 0.5),
+            0.0,
+            NOW + 44 * MINUTE,
+        )],
+        Outlook::Empty {
+            resets: Some(NOW + 44 * MINUTE),
+            to_claim: 0,
+        },
+    );
+}
+
+#[test]
+fn old_readings_count_only_where_nothing_could_have_changed() {
+    let passed = History {
+        age: 15 * MINUTE,
+        ..History::new(5.0, NOW - 10 * MINUTE, 1.0)
+    };
+    check(
+        "a login is full again after its reset",
+        &[
+            passed.of("Claude A"),
+            login("Claude B", 30.0, dec(21, 13), 1.2),
+        ],
+        depleted(NOW + 213_300, dec(21, 13)),
+    );
+    let unused = History {
+        age: 48 * HOUR,
+        ..History::new(80.0, dec(22, 9), 0.0)
+    };
+    let parked = Meter {
+        parked: true,
+        ..unused.of("Antigravity A")
+    };
+    check("parked", &[a(), b(), parked], on_pace(dec(22, 9)));
+    let aged = |left, resets, speed| History {
+        age: 2 * HOUR + MINUTE,
+        ..History::new(left, resets, speed)
+    };
+    check(
+        "two hours old",
+        &[
+            aged(50.0, dec(21, 19), 1.0).of("Claude A"),
+            aged(49.0, dec(21, 13), 0.8).of("Claude B"),
+        ],
+        Outlook::Stale {
+            read: NOW - 2 * HOUR - MINUTE,
+        },
+    );
+}
+
+#[test]
+fn without_enough_to_go_on_it_says_what_is_missing() {
+    let short = History {
+        hours: 2,
+        ..History::new(62.0, dec(21, 13), 1.0)
+    };
+    check(
+        "two hours of readings",
+        &[short.of("Claude A")],
+        Outlook::TooSoon { left: 62 },
+    );
+    let held = Meter {
+        usable: false,
+        ..a()
+    };
+    check("all on hold", &[held], Outlook::NoneUsable);
+    check("no login", &[], Outlook::NotSetUp);
+    check("not read", &[meter("Claude A", vec![])], Outlook::NotRead);
+}
+
+#[test]
+fn a_mission_holds_back_the_last_tenth_of_the_last_login() {
+    let one = [login("Claude A", 35.0, dec(21, 13), 1.2)];
+    let Outlook::Depleted { at, .. } = outlook(&one, NOW, true) else {
+        panic!("25 points last less than a day");
+    };
+    assert_eq!(at, NOW + 74_700, "25 points instead of 35");
+    let little = [login("Claude A", 9.0, dec(21, 13), 1.2)];
+    assert_eq!(
+        outlook(&little, NOW, true),
+        Outlook::Empty {
+            resets: Some(dec(21, 13)),
+            to_claim: 0
+        }
+    );
+    let soon = [login("Claude A", 9.0, NOW + 50 * MINUTE, 1.2)];
+    assert_eq!(
+        outlook(&soon, NOW, true),
+        outlook(&soon, NOW, false),
+        "nothing is held in the last hour"
+    );
+}
+
+#[test]
+fn only_use_counts_as_speed() {
+    let day = dec(21, 13);
+    let used = |readings: &[(u64, f64, u64)]| {
+        let readings = readings
+            .iter()
+            .map(|&(ago, used, resets)| reading(NOW - ago * MINUTE, used, resets));
+        used_and_open(&[meter("Claude A", readings.collect())], NOW, USUAL).0
+    };
+    assert_eq!(used(&[(60, 10.0, day), (0, 14.0, day)]), 4.0);
+    assert_eq!(used(&[(60, 10.5, day), (0, 10.2, day)]), 0.0, "it wavered");
+    let later = day + WEEK;
+    assert_eq!(used(&[(60, 90.0, day), (0, 3.0, later)]), 3.0, "a reset");
+    assert_eq!(
+        used(&[(600, 90.0, day), (0, 3.0, later)]),
+        0.0,
+        "a reset in a long gap"
+    );
+    assert_eq!(
+        used(&[(5, 10.0, day), (0, 80.0, later)]),
+        0.0,
+        "another login took this one's place"
+    );
+    assert_eq!(
+        used(&[(60, 0.0, day), (0, 2.0, day + 2 * HOUR)]),
+        2.0,
+        "a week that starts"
+    );
+}
+
+#[test]
+fn speed_is_measured_while_a_login_has_room() {
+    let busy = History {
+        recent: 5.0,
+        ..History::new(45.0, dec(21, 13), 0.5)
+    };
+    let busy = busy.of("Claude A");
+    let recent = speed(&busy, NOW, RECENT).unwrap();
+    assert!((recent - 5.0).abs() < 0.1, "{recent}");
+    let usual = speed(&busy, NOW, USUAL).unwrap();
+    assert!((usual - 0.78).abs() < 0.02, "{usual}");
+    let twice = Meter { size: 2.0, ..busy };
+    assert_eq!(speed(&twice, NOW, RECENT), Some(recent), "its own percent");
+    // Empty for two days, then a reset ten minutes ago and one point since.
+    let back = NOW - 10 * MINUTE;
+    let readings = vec![
+        reading(NOW - 48 * HOUR, 100.0, back),
+        reading(back - MINUTE, 100.0, back),
+        reading(back + MINUTE, 0.0, back + WEEK),
+        reading(NOW, 1.0, back + WEEK),
+    ];
+    assert_eq!(speed(&meter("a", readings), NOW, RECENT), Some(1.0));
+    assert_eq!(speed(&meter("a", vec![]), NOW, RECENT), None);
+}
+
+#[test]
+fn the_five_hour_rate_comes_from_the_logins_own_readings() {
+    let read = |step: u64, five: f64, week: f64| {
+        let mut r = reading(NOW - DAY + step * 10 * MINUTE, week, dec(21, 13));
+        r.five_hour = Some(window(five, NOW, FIVE_HOURS));
+        r
+    };
+    let steps = |last: u64| (0..=last).map(|n| read(n, n as f64 * 6.0, n as f64 * 2.0));
+    assert_eq!(five_per_week(&steps(5).collect::<Vec<_>>()), 3.0);
+    let few: Vec<_> = steps(2).collect();
+    assert_eq!(five_per_week(&few), FIVE_PER_WEEK, "four points say little");
+}
+
+#[test]
+fn the_run_out_stays_until_the_estimate_has_moved_enough() {
+    let out = |hours: u64| depleted(NOW + hours * HOUR, dec(21, 13));
+    let shown = |old, new| steady(Some(out(old)), out(new), NOW);
+    assert_eq!(shown(50, 42), out(50), "eight hours of 42 is under a fifth");
+    assert_eq!(shown(50, 41), out(41));
+    assert_eq!(shown(3, 4), out(4), "an hour of four");
+    assert_eq!(shown(50, 1), out(1), "within the hour every minute counts");
+    assert_eq!(steady(None, out(9), NOW), out(9));
+    let pace = on_pace(dec(21, 13));
+    assert_eq!(steady(Some(out(50)), pace, NOW), pace);
+}
+
+#[test]
+fn a_clients_share_leaves_out_logins_that_nothing_can_use() {
+    let login = |client, state, left: &[(u8, bool)]| Login {
+        id: String::new(),
+        client,
+        name: String::new(),
+        plan: None,
+        state,
+        windows: left
+            .iter()
+            .map(|&(left, one_model)| Window {
+                name: "Week".into(),
+                left,
+                resets: None,
+                only: one_model.then_some(vapor_proto::home::Family::Fable),
+            })
+            .collect(),
+        speed: None,
+        usual_speed: None,
+        sessions: 0,
+        read: None,
+        trouble: None,
+        to_claim: 0,
+        claim_by: None,
+        claims_itself: false,
+        sign_in_expires: None,
+    };
+    let logins = [
+        login(Client::Claude, LoginState::Ready, &[(80, false), (0, true)]),
+        login(
+            Client::Claude,
+            LoginState::Empty,
+            &[(60, false), (0, false)],
+        ),
+        login(Client::Claude, LoginState::SignedOut, &[(90, false)]),
+        login(Client::Codex, LoginState::Unknown, &[]),
+    ];
+    assert_eq!(client_left(&logins, Client::Claude), Some(40));
+    assert_eq!(client_left(&logins, Client::Codex), None);
+}
+
+#[test]
+fn times_are_short_and_on_the_readers_clock() {
+    let says = |at| when(at, NOW, 0);
+    assert_eq!(says(NOW - 5), "now");
+    assert_eq!(says(NOW + 20), "in 1m");
+    assert_eq!(says(NOW + 44 * MINUTE), "in 44m");
+    assert_eq!(says(NOW + 4 * HOUR + 30 * MINUTE), "7:30pm");
+    assert_eq!(says(NOW + 3 * HOUR), "6pm");
+    assert_eq!(says(dec(18, 1) + 15 * MINUTE), "Fri 1:15am");
+    assert_eq!(says(dec(18, 0)), "Fri 12am");
+    assert_eq!(says(dec(18, 12)), "Fri 12pm");
+    assert_eq!(says(dec(21, 13) - MINUTE), "Mon 1pm");
+    assert_eq!(says(dec(24, 14)), "Thu 2pm", "a time today has no day");
+    assert_eq!(says(dec(24, 15)), "24 Dec");
+    assert_eq!(says(dec(34, 9)), "3 Jan");
+    assert_eq!(about(NOW + 4 * HOUR + 40 * MINUTE, NOW, 0), "8pm");
+    assert_eq!(about(NOW, NOW, 0), "in 1m");
+    // Half past eight in the evening in India, where the day ends sooner.
+    let india = 5 * 3_600 + 1_800;
+    assert_eq!(when(NOW + 4 * HOUR, NOW, india), "Fri 12:30am");
+    assert_eq!(when(NOW + 3 * HOUR, NOW, india), "11:30pm");
+    assert_eq!(day(1_835_395_200, 0), "29 Feb", "a leap year");
+    assert_eq!(day(1_835_395_200, -3_600), "28 Feb");
+}
+
+/// Percent left, tenths of a percent used each hour, and quarter-hours until the reset.
+fn any_login() -> impl Strategy<Value = (u16, u16, u64)> {
+    (0u16..=100).prop_flat_map(|left| {
+        let fastest = ((100 - left) * 10 / 48).min(40);
+        (Just(left), 0..=fastest, 1..7 * 24 * 4u64)
+    })
+}
+
+fn pool(logins: &[(u16, u16, u64)]) -> Vec<Meter> {
+    let meter = |(n, &(left, speed, resets)): (usize, &(u16, u16, u64))| {
+        let speed = f64::from(speed) / 10.0;
+        login(
+            &format!("Claude {n}"),
+            f64::from(left),
+            NOW + resets * STEP,
+            speed,
+        )
+    };
+    logins.iter().enumerate().map(meter).collect()
+}
+
+/// How long this pool is known to last: to the run-out, or to the last reset it knows.
+fn lasts(meters: &[Meter], reserve: bool) -> u64 {
+    match outlook(meters, NOW, reserve) {
+        Outlook::Depleted { at, .. } => at,
+        Outlook::Empty { .. } => NOW,
+        Outlook::OnPace { .. } | Outlook::Spare { .. } => meters
+            .iter()
+            .filter_map(|m| m.readings.last()?.weekly.resets_at_secs)
+            .max()
+            .unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+proptest! {
+    #[test]
+    fn an_idle_login_never_brings_the_run_out_forward(
+        logins in prop::collection::vec(any_login(), 1..5),
+        (left, _, resets) in any_login(),
+    ) {
+        let mut more = logins.clone();
+        more.push((left, 0, resets));
+        prop_assert!(lasts(&pool(&more), false) >= lasts(&pool(&logins), false));
+    }
+
+    #[test]
+    fn more_left_never_brings_the_run_out_forward(
+        logins in prop::collection::vec(any_login(), 1..5),
+        which in any::<prop::sample::Index>(),
+        share in 0u16..=100,
+    ) {
+        let less = pool(&logins);
+        let mut more = less.clone();
+        let readings = &mut more[which.index(logins.len())].readings;
+        let extra = readings[0].weekly.used.0 / 100 * share;
+        for r in readings {
+            r.weekly.used.0 -= extra;
+        }
+        prop_assert!(lasts(&more, false) >= lasts(&less, false));
+        prop_assert!(lasts(&less, true) <= lasts(&less, false), "a reserve adds nothing");
+    }
+}

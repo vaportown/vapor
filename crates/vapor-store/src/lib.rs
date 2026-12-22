@@ -106,6 +106,7 @@ pub mod sync_blobs;
 pub mod sync_clock;
 pub mod sync_merge;
 pub mod triggers;
+pub mod usage_readings;
 pub mod vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
