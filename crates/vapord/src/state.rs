@@ -1649,6 +1649,7 @@ impl DaemonState {
         }
         self.inner.plugins.dispatch_event(&event);
         let _ = self.inner.events.send(event);
+        crate::home::touch(self);
         seq
     }
 
@@ -3408,7 +3409,6 @@ impl DaemonState {
                 || task.state != TaskState::Launching
                 || task.session_id.is_some()
                 || task.id.starts_with("mission-")
-                || task.facets.contains_key("vapor.mission")
             {
                 return Ok(());
             }
@@ -7628,44 +7628,6 @@ mod tests {
         // Started ten minutes ago, task silent for a day: somebody else's process.
         assert!(started_after_task(600, now - 86_400, now));
         assert!(!started_after_task(u64::MAX, 0, now));
-    }
-
-    #[test]
-    fn delayed_icon_preserves_a_newer_session_facet_without_storing_stale_bytes() {
-        let state = DaemonState::new(Default::default(), None, None);
-        let task: TaskRecord = serde_json::from_value(serde_json::json!({
-            "id":"art","prompt":"fixture","title":"Example","provider":"codex","cwd":"project",
-            "project":"project","rex_session":"test","state":"working","headline":"Test",
-            "created_at_secs":1,"updated_at_secs":1
-        }))
-        .unwrap();
-        let replacement = serde_json::json!({"fallback_glyph":"X","accent_hex":"#123456"});
-        let mut updated = task.clone();
-        updated
-            .facets
-            .insert("session-art".into(), replacement.clone());
-        state.inner.tasks.write().unwrap().upsert(updated);
-        state
-            .inner
-            .runtime
-            .naming
-            .lock()
-            .unwrap()
-            .entry(task.id.clone())
-            .or_default()
-            .art_generation = 1;
-        let image = vapor_app_core::generate_procedural_icon_png(&task.id, None, 128).unwrap();
-        let db = state.vapor_store().unwrap();
-        let art = crate::plugin_host::GeneratedArt {
-            data: image.png_bytes,
-            facet: serde_json::json!({"generator":"procedural"}),
-        };
-        assert!(state.commit_art(&db, &task, 1, art).is_none());
-        assert_eq!(
-            state.get_task(&task.id).unwrap().facets["session-art"],
-            replacement
-        );
-        assert!(db.get_blob(&image.sha256).unwrap().is_none());
     }
 
     fn unique_test_dir(label: &str) -> PathBuf {

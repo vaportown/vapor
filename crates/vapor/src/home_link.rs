@@ -2,7 +2,329 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Connects the screen in `vapor-home` to the daemon. `vapor home` starts here.
+//!
+//! The requests are HTTP/1.0, so the daemon ends each body by closing and nothing needs
+//! to decode chunks. The feed and each request have their own thread and runtime, so the
+//! screen's thread never waits.
+
+use crate::client::{DEFAULT_DAEMON_URL, DaemonEndpoint};
+use std::sync::{Arc, mpsc::Sender};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use vapor_home::link::{FromDaemon, Link};
+use vapor_home::run::{Exit, Options};
+use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest, Refusal};
+
+/// Set on the copy that replaced an earlier one, so a daemon that is older than this
+/// program can't make it start itself forever.
+const RESTARTED: &str = "VAPOR_HOME_RESTARTED";
+const INSIDE: &str = "This screen is only for you. Run `vapor home` outside an agent session.";
+const FIRST_WAIT: Duration = Duration::from_millis(50);
+const LONGEST_WAIT: Duration = Duration::from_secs(2);
+const REPLY_WITHIN: Duration = Duration::from_secs(30);
+const LINE_LIMIT: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn run() -> Result<(), String> {
-    Err("The screen isn't built yet.".into())
+    crate::client::require_person_context("This screen").map_err(|_| INSIDE.to_owned())?;
+    let at = crate::client::local_endpoint()?;
+    if at.is_tls() {
+        return Err("This screen reads only the daemon on this computer, without TLS.".into());
+    }
+    // Only the managed service is ours to start.
+    let managed = DaemonEndpoint::parse(DEFAULT_DAEMON_URL).is_ok_and(|default| default == at);
+    let daemon = Daemon {
+        at,
+        token: Arc::new(|| crate::client::local_actor_token(Some(INSIDE))),
+        start: managed.then(|| Arc::new(crate::daemon::start_for_setup) as Start),
+        restarted: std::env::var_os(RESTARTED).is_some(),
+        reply_within: REPLY_WITHIN,
+        line_limit: LINE_LIMIT,
+    };
+    let release = crate::update_cli::hold_release();
+    let options = Options {
+        saved: vapor_os::paths::state_dir().map(|dir| dir.join("home-screen.json")),
+        ..Options::from_env()
+    };
+    match vapor_home::run::run(Box::new(daemon), options).map_err(|e| e.to_string())? {
+        Exit::Quit => Ok(()),
+        Exit::Restart => {
+            drop(release);
+            Err(start_again())
+        }
+    }
 }
+
+/// Replaces this process with the installed release. Returns only when that fails.
+fn start_again() -> String {
+    let newer = vapor_update::Context::discover(env!("CARGO_PKG_VERSION"))
+        .ok()
+        .and_then(|ctx| {
+            let release = ctx.layout.current()?;
+            (release.version > ctx.running).then(|| ctx.layout.release_dir(&release).join("vapor"))
+        });
+    let error = match newer.map_or_else(vapor_os::update::running_program, Ok) {
+        Ok(program) => {
+            let mut command = std::process::Command::new(program);
+            command
+                .args(std::env::args_os().skip(1))
+                .env(RESTARTED, "1");
+            vapor_os::update::exec(&mut command)
+        }
+        Err(error) => error,
+    };
+    format!("Vapor was updated. Run `vapor home` again. ({error})")
+}
+
+type Start = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone)]
+struct Daemon {
+    at: DaemonEndpoint,
+    /// The person's token, read for each connection: the first start of the daemon
+    /// writes it.
+    token: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
+    start: Option<Start>,
+    restarted: bool,
+    reply_within: Duration,
+    line_limit: u64,
+}
+
+/// Why the feed ended.
+enum Ended {
+    /// The screen stopped listening.
+    Closed,
+    /// The daemon sends a format this program can't read.
+    OtherFormat,
+    NotRunning,
+    Dropped(String),
+}
+
+enum Failed {
+    /// Nothing was sent.
+    Connect,
+    /// Something may have been sent.
+    Lost,
+}
+
+/// A response's status, and a reader that holds its body.
+type Response = (u16, BufReader<Box<dyn crate::http1::Stream>>);
+
+impl Link for Daemon {
+    fn listen(&self, into: Sender<FromDaemon>) {
+        let daemon = self.clone();
+        std::thread::spawn(move || daemon.follow(&into));
+    }
+
+    fn ask(&self, number: u64, request: HomeRequest, into: Sender<FromDaemon>) {
+        let daemon = self.clone();
+        std::thread::spawn(move || {
+            // Sent once, whatever happens: a second answer could approve the next
+            // request, and a second start could run the work twice.
+            let reply = runtime()
+                .and_then(|runtime| runtime.block_on(daemon.act(&request)))
+                .unwrap_or_else(|say| HomeReply::Refused {
+                    why: Refusal::Failed,
+                    say,
+                });
+            let _ = into.send(FromDaemon::Reply(number, reply));
+        });
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Vapor couldn't start a connection: {e}"))
+}
+
+fn next_wait(wait: Duration) -> Duration {
+    (wait * 2).min(LONGEST_WAIT)
+}
+
+impl Daemon {
+    /// Reads the feed, and opens it again for as long as the screen listens.
+    fn follow(&self, into: &Sender<FromDaemon>) {
+        let runtime = match runtime() {
+            Ok(runtime) => runtime,
+            Err(words) => {
+                let _ = into.send(FromDaemon::Offline(words));
+                return;
+            }
+        };
+        let (mut wait, mut said, mut started, mut read_before) = (FIRST_WAIT, false, false, false);
+        loop {
+            let mut read = false;
+            let ended = runtime.block_on(self.feed(into, &mut read));
+            if read {
+                (wait, said, read_before) = (FIRST_WAIT, false, true);
+            }
+            let words = match ended {
+                Ended::Closed => return,
+                Ended::OtherFormat if read_before || !self.restarted => {
+                    let _ = into.send(FromDaemon::Restart);
+                    return;
+                }
+                Ended::OtherFormat => {
+                    "The daemon runs another version of Vapor. Run `vapor daemon restart`.".into()
+                }
+                Ended::NotRunning => {
+                    // Once, so that a person who stops the daemon keeps it stopped.
+                    let start = self.start.as_ref().filter(|_| !started);
+                    started = true;
+                    match start.map(|start| start()) {
+                        Some(Ok(())) => "Starting Vapor's daemon.".into(),
+                        Some(Err(why)) => format!("The daemon didn't start: {why}"),
+                        None => "The daemon isn't running. Run `vapor daemon start`.".into(),
+                    }
+                }
+                Ended::Dropped(words) => words,
+            };
+            if !said {
+                if into.send(FromDaemon::Offline(words)).is_err() {
+                    return;
+                }
+                said = true;
+            }
+            std::thread::sleep(wait);
+            wait = next_wait(wait);
+        }
+    }
+
+    /// One connection to the feed. Sets `read` once an event arrives.
+    async fn feed(&self, into: &Sender<FromDaemon>, read: &mut bool) -> Ended {
+        let lost = || Ended::Dropped("Lost the daemon. Trying again.".into());
+        let token = match (self.token)() {
+            Ok(token) => token,
+            // A daemon that never ran has not written the token yet.
+            Err(why) => {
+                return match crate::client::local_stream(&self.at).await {
+                    Ok(_) => Ended::Dropped(why),
+                    Err(_) => Ended::NotRunning,
+                };
+            }
+        };
+        let target = format!("GET {}?format={}", wire::FEED, wire::FORMAT);
+        let opened = tokio::time::timeout(self.reply_within, self.send(&target, &token, None));
+        let (status, mut body) = match opened.await {
+            Ok(Ok(response)) => response,
+            Ok(Err(Failed::Connect)) => return Ended::NotRunning,
+            Ok(Err(Failed::Lost)) | Err(_) => return lost(),
+        };
+        let refused = match status {
+            200 => None,
+            426 => return Ended::OtherFormat,
+            401 | 403 => {
+                Some("The daemon refused this screen. Run it in your own terminal.".into())
+            }
+            404 => Some(
+                "The running daemon is older than this screen. Run `vapor daemon restart`.".into(),
+            ),
+            status => Some(format!("The daemon answered with error {status}.")),
+        };
+        if let Some(words) = refused {
+            return Ended::Dropped(words);
+        }
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let mut bounded = (&mut body).take(self.line_limit + 1);
+            // A quiet feed sends nothing, so there is no time limit here.
+            if bounded.read_until(b'\n', &mut line).await.is_err()
+                || line.last() != Some(&b'\n')
+                || line.len() as u64 > self.line_limit
+            {
+                return lost();
+            }
+            let Ok(event) = serde_json::from_slice::<HomeEvent>(&line) else {
+                return lost();
+            };
+            *read = true;
+            if into.send(FromDaemon::Event(event)).is_err() {
+                return Ended::Closed;
+            }
+        }
+    }
+
+    /// Sends one request to the daemon. An error is the words of a refusal.
+    async fn act(&self, request: &HomeRequest) -> Result<HomeReply, String> {
+        const UNSURE: &str =
+            "Vapor didn't answer. It may still have happened, so look before you try again.";
+        let token = (self.token)()?;
+        let json = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+        let target = format!("POST {}", wire::ACT);
+        let exchange = async {
+            let (status, body) =
+                self.send(&target, &token, Some(&json))
+                    .await
+                    .map_err(|failed| match failed {
+                        Failed::Connect => "The daemon isn't running, so nothing was sent.",
+                        Failed::Lost => UNSURE,
+                    })?;
+            if status != 200 {
+                return Err(format!("The daemon refused this with error {status}."));
+            }
+            let mut reply = Vec::new();
+            body.take(self.line_limit)
+                .read_to_end(&mut reply)
+                .await
+                .map_err(|_| UNSURE)?;
+            serde_json::from_slice(&reply).map_err(|_| UNSURE.to_owned())
+        };
+        tokio::time::timeout(self.reply_within, exchange)
+            .await
+            .map_err(|_| UNSURE)?
+    }
+
+    /// Sends one request and reads the response's head.
+    async fn send(
+        &self,
+        target: &str,
+        token: &str,
+        json: Option<&[u8]>,
+    ) -> Result<Response, Failed> {
+        // Checks that the peer is on this computer before the token goes to it.
+        let mut socket = crate::client::local_stream(&self.at)
+            .await
+            .map_err(|_| Failed::Connect)?;
+        if token.chars().any(char::is_control) {
+            return Err(Failed::Connect);
+        }
+        let mut head = format!(
+            "{target} HTTP/1.0\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n",
+            self.at.host_header()
+        );
+        if let Some(json) = json {
+            head.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                json.len()
+            ));
+        }
+        head.push_str("\r\n");
+        let mut bytes = vapor_os::secrets::Zeroizing::new(head.into_bytes());
+        bytes.extend_from_slice(json.unwrap_or_default());
+        socket.write_all(&bytes).await.map_err(|_| Failed::Lost)?;
+
+        let mut socket = BufReader::new(socket);
+        let mut head = (&mut socket).take(32 * 1024);
+        let mut line = String::new();
+        head.read_line(&mut line).await.map_err(|_| Failed::Lost)?;
+        let status = line
+            .split_ascii_whitespace()
+            .nth(1)
+            .and_then(|status| status.parse().ok())
+            .ok_or(Failed::Lost)?;
+        loop {
+            line.clear();
+            if head.read_line(&mut line).await.map_err(|_| Failed::Lost)? == 0 {
+                return Err(Failed::Lost);
+            }
+            if line.trim_end().is_empty() {
+                return Ok((status, socket));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

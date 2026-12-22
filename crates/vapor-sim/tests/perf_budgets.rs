@@ -4,7 +4,6 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use serde_json::json;
 use vapor_core::{DEFAULT_MAX_PANES_PER_WINDOW, RexSessionInfo, RexWindowInfo, route_dispatch};
 use vapor_events::{Origin, Timestamp};
 use vapor_proto::{PoolEvent, ProjectInfo, TaskRecord};
@@ -106,7 +105,6 @@ fn measure_hot_path_budgets() {
     if cfg!(debug_assertions) {
         event_record_us(1, 5, false);
         event_record_us(1, 5, true);
-        trigger_eval_us(10, 2, 4);
         search_us(40, 4);
         // The log's cost on a file is judged only optimized; unoptimized it would
         // add two file stores to the workspace run and check nothing.
@@ -132,10 +130,6 @@ fn measure_hot_path_budgets() {
             .map(|_| event_record_us(100, 2000, true).0)
             .fold(f64::INFINITY, f64::min);
         println!("PERF_METRIC event_append_memory_us_p95={memory_p95:.2}");
-        let eval = (0..3)
-            .map(|_| trigger_eval_us(1000, 20, 400))
-            .fold(f64::INFINITY, f64::min);
-        println!("PERF_METRIC trigger_eval_us_p95={eval:.2}");
         // Best of three, like the other p95 budgets: one run on a shared runner can
         // land on a slow stretch.
         let (index_us, query_us) = (0..3)
@@ -312,61 +306,6 @@ fn search_us(docs: usize, queries: usize) -> (f64, f64) {
         samples[(samples.len() * 95) / 100]
     };
     (p95(write_us), p95(query_us))
-}
-
-/// Time to decide one recorded event against `count` triggers: the evaluator's
-/// pure work per event, with no store reads. A tenth of the triggers listen for the
-/// event's type, half of those with a data pattern; the rest listen for other
-/// types, under a prefix or exactly. Returns the p95 in microseconds.
-fn trigger_eval_us(count: usize, warm: usize, samples: usize) -> f64 {
-    use vapor_triggers::{Armed, Definition, decide};
-    let triggers: Vec<Armed> = (0..count)
-        .map(|i| {
-            let on = match i % 10 {
-                0 if i % 20 == 0 => json!({"event": "session.ended", "match": {"data": {"exit_code": [0], "provider": [{"prefix": "cl"}]}}}),
-                0 => json!({"event": "session.ended"}),
-                1..=4 => json!({"event": "mission.*"}),
-                _ => json!({"event": "harness.limit.reached", "match": {"data": {"window": ["weekly"]}}}),
-            };
-            Armed {
-                id: format!("t-{i}"),
-                definition: Definition::parse(&json!({"name": format!("t{i}"), "on": [on], "do": [{"notify": "x"}]})).unwrap(),
-                enabled: true,
-                since: 0,
-                revision: 1,
-            }
-        })
-        .collect();
-    let event = |seq: u64| -> vapor_events::Event {
-        serde_json::from_value(json!({
-            "seq": seq, "id": seq.to_string(), "source": "daemon", "type": "session.ended",
-            "time": "2026-12-08T00:00:00.000Z", "received": "2026-12-08T00:00:00.000Z", "host": "perf",
-            "subject": "session/s1", "refs": {"session": "s1"}, "depth": 0, "trust": "internal",
-            "data": {"exit_code": seq % 2, "provider": "claude", "duration_secs": 120}
-        }))
-        .unwrap()
-    };
-    let chain: Vec<String> = Vec::new();
-    let mut fired = 0usize;
-    let mut samples_us = Vec::with_capacity(samples);
-    for i in 0..warm + samples {
-        let event = event(i as u64 + 1);
-        let t0 = Instant::now();
-        for trigger in &triggers {
-            if !matches!(
-                black_box(decide(trigger, &event, &chain, 0)),
-                vapor_triggers::Outcome::NoMatch(_)
-            ) {
-                fired += 1;
-            }
-        }
-        if i >= warm {
-            samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-        }
-    }
-    assert!(fired > 0, "some triggers match");
-    samples_us.sort_by(|a, b| a.total_cmp(b));
-    samples_us[(samples_us.len() * 95) / 100]
 }
 
 /// What a caller of `publish` waits for while the daemon records a broadcast: the

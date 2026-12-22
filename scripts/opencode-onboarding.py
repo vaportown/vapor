@@ -10,7 +10,7 @@ For the synthetic paid route, append the test executable printed by
 cargo test --locked -p vapor --lib --no-run. The test build contains the local
 OpenRouter server. The shipping CLI always uses OpenRouter's public endpoints.
 
-For vlint walk opencode-session on macOS or Linux, build the CLI with
+To run it on macOS or Linux, build the CLI with
 cargo build --locked -p vapor --bin vapor. Set VAPOR_TEST_OPENCODE to the
 pinned executable and VAPOR_TEST_OPENCODE_UNIT to the test binary above.
 Use a runner with port 11434 free. Leave running Ollama services alone.

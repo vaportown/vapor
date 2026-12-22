@@ -73,7 +73,7 @@ Keep a separate `scroll::ListOffset` for each scrollable list. Wheel and page ge
 - **Cache wrapped line indices.** `forum_thread::ThreadView`, `document::Document`, and `canvas::CanvasCache` cache width-dependent layout so idle ticks and scroll events visit only visible rows instead of re-wrapping full transcripts.
 - **Terminal restoration on exit and external editor handoff.** `TerminalGuard` restores raw mode, alternate screen, mouse capture, bracketed paste, keyboard enhancement flags, and Kitty graphics on drop. `Ctrl-G` drops `TerminalGuard`, runs `external_editor::edit`, re-enters `TerminalGuard`, clears cached overlays, and forces `terminal.clear()`.
 
-## Verification and `vlint` walks
+## Verification
 
 Run targeted Rust tests during iteration.
 
@@ -85,58 +85,3 @@ cargo test -p vapor-tui --test proptest_tui
 ```
 
 `vapor-tui` uses headless `ratatui::TestBackend` snapshots, `proptest` fuzzing (`tests/proptest_tui.rs` covers resize, key sequences, Kitty APC chunking, and OSC 8 safety), and `vapor-sim` chaos snapshots. Do not add TLA+, Lean 4, or Kani proofs for this crate.
-
-Replay terminal journeys with the pinned `vlint` package (SVGs are written to `.vlint/walks/` only when `VLINT_WALK_DIR` or `RA_WALK_DIR` is set):
-
-```bash
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vaportown-vlint-0.10.0.tgz vlint map --summary
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vaportown-vlint-0.10.0.tgz vlint walk find-session
-```
-
-Use `vlint walk pin-browser-tab` to inspect the selected Browser tab and its neighboring tabs at two widths. The root instructions describe how to verify its receipt against the Swift client.
-
-For a native terminal on macOS, Linux or Windows, run `cargo build --locked -p vapor -p vapor-plugin-host` and `vlint walk launch-terminal`. To check an extracted package, set `VAPOR_TERMINAL_BINARIES` to its directory. The fixture needs a PTY or ConPTY and private loopback access. It clears inherited credentials and uses a disposable home. Windows CI runs the same fixture against its extracted preview.
-
-With `just` 1.29 or later, run every journey that names `vapor-tui` in its replay command, or select goals by name.
-
-```bash
-just vlint-walks
-just vlint-walks keyboard-focus
-just vlint-walks browse-directory
-just vlint-walks terminal-monochrome
-just vlint-walks native-apps inspect-pool
-just vlint-walks find-session inspect-pool read-forum
-just vlint-walks find-session terminal-pointer steer-mission scroll-terminal review-sessions
-```
-
-Run `just vlint-walks keyboard-focus` to check the shortcuts that disappear from a short footer. Click `? Keys` or press `?` or `F1` in a workspace. Wheel, page and drag to the last line, resize, then press `Esc`. Check the same selection, reply and saved prompt on return. Press `v` to focus an app tab and `?` to read the panel shortcuts. Try Delete during the guide and immediately after Escape, then type `?` in the tab title. The guide reuses the original turn reader. It owns input until closed and clears pointer targets, Kitty images and OSC 8 links. Editors keep `?` as text.
-
-Use `just vlint-walks terminal-monochrome` to inspect Pool selection, the moving scroll thumb, chart shading and typed block characters at narrow widths. This headless journey uses synthetic data and needs no graphics terminal.
-
-Run `just vlint-walks native-apps inspect-pool` to check local app pins and quota gauges. Open a session, press `+`, then choose Custom apps. Try pinning Books after a second visit has changed the library. Reload the choices with `r`, choose Books, and check that the shared tab has a generic title and opens the local installation. In Pool, check both percentages and their gauges at 30 columns. These headless walks use temporary app libraries and synthetic accounts.
-
-Run `just vlint-walks browse-directory` to open Drafts at 30 columns, read a note, and use Escape twice to return to the selected folder at 128 columns. Check the PNG fallback, focus loss, withdrawn access and paging. A fresh read restores each parent by handle. The terminal labels previews limited to the first 64 KiB. These headless checks use synthetic content and need no installed host.
-
-Use `just vlint-walks read-forum` for an illustrated post. At 30 columns, press f for the full thread and F8 to select another image. Tab shows the source. Press i in the formatted view, check the file ID and digest, then press Enter to load that PNG. Try Esc during loading and r after losing access. Check that opening a saved citation with l and returning with b preserves the image choice. The replay uses synthetic local files and a headless terminal.
-
-Use `just vlint-walks find-session` for two identically titled Music takes. Check the take number and credits after Left and Right, then try a failed project export and a stale click. At 30 columns keep all four actions visible. The focused keys are Enter for playback, s for a project, w for audio and l for a player link saved to a new text file.
-
-Use `just vlint-walks find-session` for meeting notes. At 30 columns, check the F3 confirmation, hour timer and finish key. Lose the recorder, reopen it with a fresh confirmation and check that only confirmed words appear. Run `cargo test -p vapor-tui --lib --test session_journey -- meeting` for the bounded pipe and draft tests. Both use synthetic input on a headless runner without a microphone or model.
-
-Use `just vlint-walks find-session` to inspect Missions and sessions together at 30 and 120 columns. Press Up from the first session, then Enter for Mission detail and Escape to return. Replace the Mission with the same ID on another host and click the old row. Select the new row explicitly. From a kept Mission, replace the active wrapper and verify that the session shortcut disappears. These checks run headlessly on synthetic data. The packaged person-only replay uses `scripts/test-selection-disclosure.py --person-cli` inside the Linux release job's private network namespace.
-
-Run `just vlint-walks find-session` to read a session across a switch. Check the active Codex result at 100 columns. Move left twice and expand the earlier Claude turns at 32 columns. Check that x cannot open the active conversation's original and that revoking the earlier conversation closes the reader. The test uses synthetic responses in a headless terminal.
-
-In the same headless replay, inspect the five attachments at 30 columns. Use c to read the full audio caption, End to reach the final cue and Escape to return to the previous line. Use [ and ] to move between items. Only s saves a copy. Check the page number on the saved Links reference and the address on the web reference. No network, display or dedicated runner is needed.
-
-Run `just vlint-walks find-session` to follow activity while reading an older chapter. Check Approval at 30 columns and 8 rows, then open the second turn and widen to 128 columns. The status line should track the same session. Withdrawing summary access closes the reader.
-
-Run `just vlint-walks steer-mission` to open a daily report at 30 columns. Check its schedule, fuel balance and newest result, then start a question. After a pause and a resize, the corrected result should appear with the question still unsent. The same walk shows a fuel debt and an ended Mission. In the synthetic edit steps, Ctrl+E shows the data and cost limit, Ctrl+P requests a preview, and Ctrl+S saves only after all values are visible. Check that a revision change closes the review and Escape restores the draft. This terminal walk uses a simulated receipt without a provider or dedicated runner.
-
-Run `just vlint-walks keep-terminal-mission` to review a live session with `F8 Keep Mission` and send a new prompt with `F8 Kept Mission`. Check the host, session and Mission before confirming with `Ctrl+S`. A changed Mission needs a fresh choice. A lost reply offers the same request for retry. Escape keeps an unsent prompt. The headless walk uses synthetic session data at 30 and 128 columns. Run `cargo test -p vapor --lib command::conversation::kept` to check the local requests against a loopback fixture.
-
-The last command checks grid reflow, replies, attachments, shared tabs and Mission conversations. Use `just vlint-walks scroll-terminal` to replay wheel input, page keys, resizing and returning from a later Forum page. These journeys use synthetic data with the terminal renderer and run headlessly on a regular machine. Rebuild `session_journey` after editing `vlint.journeys.json` because the tests embed the map.
-
-Run `vlint walk review-session-app` to inspect a suggested private app at 30 and 80 columns. Check the complete field list, canceled review, recovery when a saved copy loses its pin acknowledgement, and removal in a second window. Use `vlint walk propose-session-app` as described in the root instructions to verify the enrolled CLI.
-
-The first command includes `first-run` and `native-apps`. For `mission-lifecycle` and `trail-budget`, [build the CLI and daemon and stage Trail](../../AGENTS.md#terminal-session-replays-and-ui-token-generation) before running `vlint walk --all`.

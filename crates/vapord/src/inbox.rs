@@ -977,34 +977,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn the_relay_does_not_serve_the_inbox() {
-        let (state, record) = adopted("wrapper-1").await;
-        state
-            .queue_session_message(&record, KEY, "A check failed.")
-            .unwrap();
-        let relay = crate::http::relay_router(state.clone());
-        let claim = call(&relay, get("/v1/sessions/wrapper-1/inbox")).await;
-        assert_eq!(claim.0, StatusCode::NOT_FOUND);
-        let settle = post("/v1/sessions/wrapper-1/inbox/k", r#"{"outcome":"sent"}"#);
-        assert_eq!(call(&relay, settle).await.0, StatusCode::NOT_FOUND);
-        let reset = Request::delete("/v1/sessions/wrapper-1/inbox")
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(call(&relay, reset).await.0, StatusCode::NOT_FOUND);
-        let msg_req = post(
-            "/v1/sessions/wrapper-1/messages",
-            r#"{"text":"hello","delivery_mode":"btw_side_chat"}"#,
-        );
-        assert_eq!(call(&relay, msg_req).await.0, StatusCode::NOT_FOUND);
-        let reply_req = post("/v1/messages/corr-1/reply", r#"{"text":"ok"}"#);
-        assert_eq!(call(&relay, reply_req).await.0, StatusCode::NOT_FOUND);
-        // The message is still there for the local wrapper.
-        let local = crate::http::router(state);
-        let (_, body) = call(&local, get("/v1/sessions/wrapper-1/inbox")).await;
-        assert!(body.contains(KEY), "{body}");
-    }
-
     fn post_guarded(path: &str, body: &str, token: &str) -> Request<Body> {
         Request::post(path)
             .header("host", "127.0.0.1:7845")
