@@ -3,7 +3,8 @@
 
 //! `vapor daemon` on Linux: `vapord` as a systemd user service (`vapord.service`), managed
 //! with `systemctl --user`. The unit restarts `vapord` when it exits with a failure
-//! status, and when it exits with 75 to restart itself into an installed update. A user
+//! status, and when it exits with 75: to restart itself into an installed update, or
+//! after a stop signal that did not come from `systemctl --user stop`. A user
 //! service stops when its user's last session ends unless lingering is on
 //! (`loginctl enable-linger`).
 
@@ -56,10 +57,11 @@ fn quote_arg(raw: &str) -> String {
     quote(&raw.replace('$', "$$"))
 }
 
-/// The unit file. `Restart=on-failure` brings `vapord` back after a crash, and exit status
-/// 75 (how `vapord` restarts into an update) counts as a clean exit that is always
-/// restarted; `systemctl --user stop` leaves it stopped. `KillMode=process` stops only
-/// `vapord` itself, so programs it started keep running across a restart.
+/// The unit file. `Restart=on-failure` brings `vapord` back after a crash. Exit status 75
+/// (how `vapord` restarts into an update, and how it ends after a stop signal) counts as
+/// a clean exit that is always restarted; `systemctl --user stop` leaves it stopped.
+/// `KillMode=process` stops only `vapord` itself, so programs it started keep running
+/// across a restart.
 pub fn render_unit(cfg: &UnitConfig) -> String {
     let mut exec = vec![
         quote_arg(&cfg.vapord_bin.to_string_lossy()),

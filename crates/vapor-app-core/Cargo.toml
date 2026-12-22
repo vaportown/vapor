@@ -6,25 +6,12 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
-[lib]
-crate-type = ["rlib", "staticlib"]
-
 [features]
-# Existing desktop and Apple SDK builds include plugin execution. Mobile surfaces can
-# request only the session, projection, replica, and local app bindings.
+# Plugin execution is the default. `surface` holds the derives that the session types need.
 default = ["plugins"]
-surface = ["uniffi/macro-scaffolding", "dep:thiserror", "dep:unicode-normalization"]
+surface = ["uniffi/macro-scaffolding", "dep:thiserror"]
 plugins = ["surface", "dep:vapor-core", "dep:libc", "dep:rquickjs", "dep:wasmi", "dep:oxc_allocator", "dep:oxc_parser",
     "dep:oxc_span", "dep:oxc_semantic", "dep:oxc_codegen", "dep:oxc_transformer"]
-# The remote view transport for viewers. Off by default and in every shipped build
-# until the viewer slices use it.
-view = ["dep:vapor-view", "vapor-os/vapor-view"]
-# The private paired Watch carrier has no sockets or address selection.
-paired-watch = ["view"]
-# No platform connector or release build opts into this capability.
-sealed-files = ["dep:vapor-files", "vapor-files/sealed-files", "dep:vapor-os", "dep:zeroize", "vapor-store/sealed-sync"]
-sealed-http = ["sealed-files", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
-    "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:vapor-tls"]
 native-session = ["surface", "dep:vapor-notify", "dep:ring", "dep:percent-encoding", "dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:vapor-tls"]
 
 [dependencies]
@@ -44,10 +31,6 @@ vapor-notify = { workspace = true, optional = true }
 vapor-proto = { workspace = true }
 vapor-core = { workspace = true, optional = true }
 vapor-store = { workspace = true }
-vapor-files = { workspace = true, optional = true }
-vapor-os = { workspace = true, optional = true, features = ["sqlite"] }
-zeroize = { workspace = true, optional = true }
-vapor-view = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -67,20 +50,14 @@ oxc_semantic = { version = "0.150", optional = true }
 # Plugin registration reads only the emitted JavaScript.
 oxc_codegen = { version = "0.150", default-features = false, optional = true }
 oxc_transformer = { version = "0.150", optional = true }
-unicode-normalization = { version = "0.1", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
 
-# QuickJS ships generated headers for desktop targets. Generate bindings against
-# the selected Xcode SDK for both physical iPhones and the iOS Simulator.
-[target.'cfg(target_os = "ios")'.dependencies]
-rquickjs = { version = "0.15", features = ["bindgen"], optional = true }
-
 [dev-dependencies]
+unicode-normalization = "0.1"
 ring.workspace = true
 vapor-core.workspace = true
-vapor-device.workspace = true
 vapor-store = { workspace = true, features = ["test-template"] }
 axum = { workspace = true }
 tempfile = "3"
