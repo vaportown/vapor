@@ -1649,6 +1649,7 @@ impl DaemonState {
         }
         self.inner.plugins.dispatch_event(&event);
         let _ = self.inner.events.send(event);
+        crate::home::touch(self);
         seq
     }
 
@@ -3408,7 +3409,6 @@ impl DaemonState {
                 || task.state != TaskState::Launching
                 || task.session_id.is_some()
                 || task.id.starts_with("mission-")
-                || task.facets.contains_key("vapor.mission")
             {
                 return Ok(());
             }

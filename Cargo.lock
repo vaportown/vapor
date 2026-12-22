@@ -3920,7 +3920,6 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
- "vapor-view",
  "windows-sys 0.61.2",
  "zeroize",
 ]
