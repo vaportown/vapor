@@ -3,6 +3,7 @@
 
 pub mod activity;
 pub mod approval;
+pub mod choice;
 #[allow(clippy::large_enum_variant)]
 pub mod contracts;
 pub mod dispatch;
@@ -15,6 +16,7 @@ pub mod landing;
 pub mod lease;
 pub mod messaging;
 pub mod mission_routing;
+pub mod missions;
 pub mod naming;
 pub mod quota_history;
 pub mod ranking;
