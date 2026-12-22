@@ -959,7 +959,7 @@ case "$*" in
       weekly=100
       rm "$root/exhausted"
     fi
-    printf '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"duration_api_ms":0,"total_cost_usd":0,"result":"Current session: %s%% used · resets %s\nCurrent week (all models): %s%% used · resets %s"}\n' "$session" "$(cat "$root/session-reset")" "$weekly" "$(cat "$root/weekly-reset")" ;;
+    printf '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"duration_api_ms":0,"total_cost_usd":0,"result":"Current session: %s%% used · resets %s\\nCurrent week (all models): %s%% used · resets %s"}\n' "$session" "$(cat "$root/session-reset")" "$weekly" "$(cat "$root/weekly-reset")" ;;
   *) exit 1 ;;
 esac
 "#,
