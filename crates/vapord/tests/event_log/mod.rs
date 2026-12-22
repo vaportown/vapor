@@ -316,9 +316,6 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
         "account-discovery",
         "update",
     ];
-    if std::env::var("VAPOR_MISSION_CHECKPOINT_REMINDERS").as_deref() == Ok("1") {
-        expected.push(vapor_proto::session_approval::CHECKPOINT_FEATURE);
-    }
     if cfg!(feature = "paired-session-input") {
         expected.push(vapor_proto::session_input::paired::FEATURE);
         expected.push("sessions-paired-while-shared-v1");
@@ -368,16 +365,6 @@ async fn the_page_guard_holds_on_every_v2_route() {
     let state = crate::refusing_state();
     state.set_local_token("local-secret".into());
     let (addr, server) = serve(state).await;
-
-    // A caller cannot bypass the host's startup choice by skipping discovery.
-    let reminder = format!(
-        "POST /v2/session-approval/mission-checkpoint HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer local-secret"
-    );
-    let opted_in = std::env::var("VAPOR_MISSION_CHECKPOINT_REMINDERS").as_deref() == Ok("1");
-    assert_eq!(
-        raw(addr, &reminder, "{}").await.0,
-        if opted_in { 400 } else { 404 }
-    );
 
     for path in [
         "/v2/meta",

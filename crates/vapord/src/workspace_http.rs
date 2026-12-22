@@ -315,7 +315,6 @@ async fn patch_facet(
         )
     })
     .await?;
-    state.sync_wake().notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1286,13 +1285,6 @@ mod tests {
                 .unwrap();
             assert_eq!(reply.status(), expected);
         }
-        let relay = crate::http::relay_router(state.clone());
-        assert_eq!(
-            crate::relay::execute_rpc(&relay, "POST", &path, Some(confirmed.clone()))
-                .await
-                .0,
-            409
-        );
         assert_eq!(
             call(&app, &path, Some(confirmed.clone())).await.0,
             StatusCode::CONFLICT

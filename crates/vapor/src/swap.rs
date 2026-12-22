@@ -3908,7 +3908,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             )
             .with_judge_deadline(judge_deadline)
             .with_fast_allow(self.config.approvals.fast_allow && self.judge.is_none())
-            .with_oversight(oversight),
+            .with_oversight(oversight)
+            .with_answers(self.approval_control.answers.clone()),
         );
         approver.apply_session_policy(last_policy.enabled, false, now_secs());
         approver.set_review_route(active.review_route);
@@ -5407,6 +5408,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         self.health
                             .review_stage(id, health::ReviewStage::AnswerWritten, written);
                     }
+                }
+                // The person can answer from Vapor's own screen, also while automatic
+                // approvals are off.
+                if let Some(key) = approver.person_key(
+                    Instant::now(),
+                    frame,
+                    selection.current(),
+                    &context.facts,
+                    &active.modes,
+                ) {
+                    let written = active.send_keys_if(key, || selection.current());
+                    approver.person_key_written(written);
                 }
                 if let Some((approval_id, prompt)) =
                     approver.dispatch_review(step.judge, visible && active.output_current())

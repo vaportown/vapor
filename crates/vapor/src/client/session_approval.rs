@@ -75,6 +75,16 @@ impl VaporClient {
                 offered_on.clone(),
             ),
         );
+        super::spawn_session_task(
+            &runtime,
+            super::permission_menu::watch(
+                self.clone(),
+                endpoint.clone(),
+                session.clone(),
+                instance.clone(),
+                gate.answers.clone(),
+            ),
+        );
         let sub = Subscription {
             sequence: 0,
             session,
