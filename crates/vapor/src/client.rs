@@ -1659,37 +1659,6 @@ impl VaporClient {
         }
     }
 
-    /// Runs a synthetic test dispatch against a plugin (`POST /v1/plugins/{name}/test`)
-    /// and returns the `"output"` field from the JSON response.
-    pub async fn test_plugin(&self, name: &str) -> Result<String, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or_else(|| "vapord daemon not reachable".to_string())?;
-        let path = format!("/v1/plugins/{}/test", encode_path_segment(name));
-        let resp = self.req_async(ep, "POST", &path, None).await?;
-        if !(200..300).contains(&resp.status) {
-            let detail = String::from_utf8_lossy(&resp.body);
-            let detail = detail.trim();
-            return if detail.is_empty() {
-                Err(format!("vapord {path} returned HTTP {}", resp.status))
-            } else {
-                Err(format!(
-                    "vapord {path} returned HTTP {}: {detail}",
-                    resp.status
-                ))
-            };
-        }
-        let val: serde_json::Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid plugin test JSON from vapord: {e}"))?;
-        if let Some(output) = val.get("output").and_then(serde_json::Value::as_str) {
-            Ok(output.to_string())
-        } else {
-            serde_json::to_string_pretty(&val)
-                .map_err(|e| format!("failed to format plugin test response: {e}"))
-        }
-    }
-
     /// Dispatches a prompt to Rex via `vapord` (`POST /v1/dispatch`).
     pub async fn dispatch_task(&self, req: &DispatchRequest) -> Result<DispatchResponse, String> {
         self.dispatch_from_panel(req, None)
@@ -1830,100 +1799,6 @@ impl VaporClient {
             return Err(format!("Search returned HTTP {}", response.status));
         }
         serde_json::from_slice(&response.body).map_err(|e| e.to_string())
-    }
-
-    pub async fn index_media(
-        &self,
-        file: &Path,
-        project: Option<&str>,
-    ) -> Result<serde_json::Value, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or("vapord daemon not configured")?;
-        let local = match ep {
-            DaemonEndpoint::Tcp {
-                host, base_path, ..
-            } => {
-                base_path.is_empty()
-                    && host
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|addr| addr.is_loopback())
-            }
-            #[cfg(unix)]
-            DaemonEndpoint::Unix { base_path, .. } => base_path.is_empty(),
-        };
-        if !local {
-            return Err(
-                "Media indexing requires a loopback IP or a local Vapor Unix socket".into(),
-            );
-        }
-        let title = file
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or("Invalid media filename")?;
-        let bytes = crate::media::read_file(file)?;
-        let (format, body) = crate::media::payload(&bytes)?;
-        let path = format!(
-            "/v1/search/media?format={format}&title={}&project={}",
-            encode_path_segment(title),
-            encode_path_segment(project.unwrap_or(""))
-        );
-        let response = http_request_async_with_auth(
-            ep,
-            "POST",
-            &path,
-            Some(body),
-            self.bearer_token.as_deref(),
-            CONNECT_TIMEOUT,
-            Duration::from_secs(70),
-        )
-        .await?;
-        if response.status != 200 {
-            return Err(format!(
-                "Local media indexing returned HTTP {}",
-                response.status
-            ));
-        }
-        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
-    }
-    pub async fn registry(
-        &self,
-        action: &str,
-        selector: Option<&serde_json::Value>,
-    ) -> Result<serde_json::Value, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or("vapord daemon not configured")?;
-        let (verb, path) = match action {
-            "list" => ("GET", "/v1/registry"),
-            "preview" => ("POST", "/v1/registry/preview"),
-            "install" => ("POST", "/v1/registry/install"),
-            _ => return Err("Unknown registry action".into()),
-        };
-        let body = selector
-            .map(serde_json::to_vec)
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        let resp = http_request_async_with_auth(
-            ep,
-            verb,
-            path,
-            body.as_deref(),
-            self.bearer_token.as_deref(),
-            CONNECT_TIMEOUT,
-            Duration::from_secs(50),
-        )
-        .await?;
-        if resp.status != 200 {
-            return Err(format!(
-                "Registry HTTP {}: {}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            ));
-        }
-        serde_json::from_slice(&resp.body).map_err(|e| e.to_string())
     }
 
     /// Build a native deep link after the selected host confirmed this exact page and owner.
@@ -2589,25 +2464,6 @@ impl VaporClient {
         serde_json::from_slice::<vapor_proto::ResumeTaskResponse>(&resp.body)
             .map(|r| r.task)
             .map_err(|e| format!("invalid resume response from vapord: {e}"))
-    }
-
-    /// Asks the daemon to scan its plugins folder again (`POST /v1/plugins/reload`) and
-    /// returns the plugins it then has.
-    pub async fn reload_plugins(&self) -> Result<Vec<PluginInfo>, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or_else(|| "vapord daemon not reachable".to_string())?;
-        let resp = self
-            .req_async(ep, "POST", "/v1/plugins/reload", None)
-            .await?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!(
-                "vapord /v1/plugins/reload returned HTTP {}",
-                resp.status
-            ));
-        }
-        parse_plugin_list(&resp.body)
     }
 
     pub async fn task_launch_failed(&self, id: &str) -> Result<(), String> {
@@ -3537,104 +3393,6 @@ pub(crate) async fn dispatch_with_route(
         println!("Dispatched {} to {}", receipt.task.id, receipt.task.project);
     }
     Ok(0)
-}
-
-pub(crate) async fn start_forum_session(id: &str) -> Result<DispatchResponse, String> {
-    use std::io::Read;
-    let (endpoint, token) = local_dispatch_endpoint()?;
-    let mut body = Vec::new();
-    const LIMIT: usize = 16 * 1024;
-    io::stdin()
-        .lock()
-        .take((LIMIT + 1) as u64)
-        .read_to_end(&mut body)
-        .map_err(|e| e.to_string())?;
-    if body.len() > LIMIT {
-        return Err("Forum confirmation is too large.".into());
-    }
-    let confirmed: vapor_proto::ForumDispatchRequest =
-        serde_json::from_slice(&body).map_err(|_| "Invalid Forum project confirmation.")?;
-    let path = format!("/v1/forum/posts/{}/dispatch", encode_path_segment(id));
-    let response = http_request_async_with_auth(
-        &endpoint,
-        "POST",
-        &path,
-        Some(&body),
-        Some(&token),
-        CONNECT_TIMEOUT,
-        Duration::from_secs(60),
-    )
-    .await?;
-    if response.status != 200 {
-        return Err(format!(
-            "The host did not confirm the Forum start (HTTP {}).",
-            response.status
-        ));
-    }
-    let reply: DispatchResponse =
-        serde_json::from_slice(&response.body).map_err(|_| "Invalid Forum start receipt.")?;
-    if reply.task.host_id.as_ref() != Some(&confirmed.host_id)
-        || reply.task.project != confirmed.project
-        || reply.task.cwd != confirmed.cwd
-    {
-        return Err("The session receipt did not match the confirmed project.".into());
-    }
-    Ok(reply)
-}
-
-pub(crate) async fn read_forum_post(
-    id: &str,
-    location_only: bool,
-) -> Result<serde_json::Value, String> {
-    let endpoint = local_endpoint()?;
-    let token = session_access::for_delivery(&endpoint).await?;
-    let mut path = format!("/v1/forum/posts/{}", encode_path_segment(id));
-    let host = std::env::var_os("VAPOR_HOST_ID")
-        .map(|id| id.into_string().map_err(|_| "Invalid selected host."))
-        .transpose()?;
-    if let Some(host) = &host {
-        path.push_str("?host_id=");
-        path.push_str(&encode_path_segment(host));
-    }
-    let response = http_request_async_with_auth(
-        &endpoint,
-        "GET",
-        &path,
-        None,
-        Some(&token),
-        CONNECT_TIMEOUT,
-        IO_TIMEOUT,
-    )
-    .await?;
-    match response.status {
-        200 => {}
-        401 | 403 => return Err("The daemon refused this Forum credential.".into()),
-        404 => return Err(
-            "The post is unavailable on this host. A daemon with Forum post lookup is required."
-                .into(),
-        ),
-        code => return Err(format!("The Forum read failed (HTTP {code}).")),
-    }
-    #[derive(Deserialize)]
-    struct Answer {
-        host: String,
-        post: vapor_proto::ForumPost,
-    }
-    let answer: Answer =
-        serde_json::from_slice(&response.body).map_err(|_| "Invalid Forum post answer.")?;
-    if answer.post.id != id
-        || answer.host.is_empty()
-        || host.as_ref().is_some_and(|id| id != &answer.host)
-    {
-        return Err("The daemon returned a different Forum post or host.".into());
-    }
-    let post = answer.post;
-    let record = if location_only {
-        serde_json::json!({"id":post.id,"thread_id":post.thread_id,"project":post.project})
-    } else {
-        serde_json::to_value(post).map_err(|e| e.to_string())?
-    };
-    Ok(serde_json::json!({"host":answer.host,"post":record}))
 }
 
 fn resolve_env_bearer_token(endpoint: &DaemonEndpoint) -> Option<String> {
@@ -5538,7 +5296,6 @@ exit 1
         assert_eq!(claim.reason.as_deref(), Some("vapord daemon not reachable"));
 
         assert!(standalone.list_plugins().await.unwrap().is_empty());
-        assert!(standalone.test_plugin("tokscale").await.is_err());
         standalone
             .emit_event(&PoolEvent::LimitHit {
                 session_id: SessionId("s1".into()),
@@ -5593,10 +5350,10 @@ exit 1
             Err(e) => panic!("probe connect failed: {e}"),
         }
 
-        // Sixteen v1 requests, and the GET /v2/meta a lifecycle report asks first: this
+        // The v1 requests below, and the GET /v2/meta a lifecycle report asks first: this
         // daemon answers 404, so the report goes through v1 as it does on an older one.
         let server = tokio::spawn(async move {
-            for _ in 0..18 {
+            for _ in 0..17 {
                 let mut sock = accept_tcp_bounded(&listener).await;
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
@@ -5704,8 +5461,6 @@ exit 1
                         last_run_secs: None,
                     }];
                     ("200 OK", serde_json::to_string(&plugins).unwrap())
-                } else if first_line.starts_with("POST /v1/plugins/tokscale/test ") {
-                    ("200 OK", r#"{"output":"synced 42 tokens"}"#.to_string())
                 } else if first_line.starts_with("POST /v1/events/emit ") {
                     ("202 Accepted", String::new())
                 } else {
@@ -5778,9 +5533,6 @@ exit 1
         let plugins = client.list_plugins().await.unwrap();
         assert_eq!(plugins.len(), 1);
         assert_eq!(plugins[0].name, "tokscale");
-
-        let test_out = client.test_plugin("tokscale").await.unwrap();
-        assert_eq!(test_out, "synced 42 tokens");
 
         client
             .emit_event(&PoolEvent::SessionStarted {
