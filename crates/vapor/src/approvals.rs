@@ -1869,7 +1869,6 @@ mod tests {
     use super::*;
 
     use vapor_proto::ApprovalJudge;
-    use vapor_providers::judge::{JudgeChoice, JudgeConfig};
     use vapor_vt::ProviderKind as VtProvider;
 
     #[test]
