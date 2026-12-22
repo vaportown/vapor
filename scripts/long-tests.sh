@@ -57,6 +57,7 @@ VAPORD_LONG_RUN=(
   probe::tests::probes_multiple_accounts_concurrently
   probe::tests::a_native_usage_drop_between_probes_is_kept_as_a_reset
   probe::tests::probes_native_claude_and_codex_with_json_fallback
+  probe::tests::refresh_reads_the_sign_in_of_a_claude_harness_with_no_profile_directory
   probe::tests::refresh_respects_native_claude_signout_and_profile_scope
   rex_client::tests::a_rex_query_that_never_answers_is_stopped_at_the_deadline
   rex_client::tests::cli_rex_client_list_sessions_inspects_and_focus_skips_cli_clients

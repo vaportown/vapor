@@ -71,6 +71,17 @@ pub(crate) async fn claude_status(bin: &str, profile: &Path) -> Option<Value> {
     .flatten()
 }
 
+/// The sign-in of the profile a Claude harness with no directory uses.
+pub(crate) async fn claude_default_status(bin: &str) -> Option<Value> {
+    let bin = bin.to_owned();
+    crate::blocking::run(move || {
+        vapor_providers::claude_auth::default_status(&bin, Duration::from_secs(3))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub(crate) fn claude_identity(status: &Value, profile: &Path) -> Option<Identity> {
     let seat = vapor_providers::trail::claude_subject(status, profile)?;
     Identity::new(ProviderKind::Claude, &seat, claude_plan(status))

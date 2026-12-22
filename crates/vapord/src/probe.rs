@@ -234,6 +234,8 @@ pub(crate) async fn probe_observations(
         });
         let local_claude =
             vapor_providers::claude_auth::enrolled_profile(&account, home_dir).is_some();
+        // A harness enrolled with no directory answers for the client's default profile.
+        let default_claude = vapor_providers::claude_auth::enrolled_default(&account, home_dir);
         let logins = Arc::clone(&logins);
         jobs.spawn(async move {
             let mut account = account;
@@ -256,8 +258,11 @@ pub(crate) async fn probe_observations(
                     });
                     let before = match scope {
                         Some(path) => crate::trail::claude_status(&bin, path).await,
+                        None if default_claude => crate::trail::claude_default_status(&bin).await,
                         None => None,
                     };
+                    // The pool records the sign-in of these profiles.
+                    let owns_login = local_claude || default_claude;
                     // Only a profile one harness owns can say whose sign-in expires.
                     if unique_profile && let Some(status) = before.as_ref() {
                         logins.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -268,9 +273,9 @@ pub(crate) async fn probe_observations(
                     let mut observed = claude_auth::readiness(before.as_ref());
                     let mut usage = None;
                     let mut identity = None;
-                    let mut discard = local_claude && observed == AccountReadiness::SignedOut;
+                    let mut discard = owns_login && observed == AccountReadiness::SignedOut;
                     let readiness = vapor_core::lease::provider_readiness(&account);
-                    if local_claude
+                    if owns_login
                         && observed == claude_auth::unverified()
                         && (*readiness == AccountReadiness::SignedOut
                             || *readiness == claude_auth::unverified())
@@ -330,13 +335,12 @@ pub(crate) async fn probe_observations(
                         }
                         usage = report.map(|r| r.snapshot);
                     }
-                    if local_claude && let Some(next) = claude_auth::updated(&readiness, &observed)
-                    {
+                    if owns_login && let Some(next) = claude_auth::updated(&readiness, &observed) {
                         account.readiness = next;
                         readiness_changed = true;
                     }
                     // A cached historical meter cannot justify a restored login.
-                    if discard && !local_claude {
+                    if discard && !owns_login {
                         // An independently managed row keeps its previous operator-owned state.
                         return None;
                     }
@@ -1641,6 +1645,116 @@ exit 1
     async fn until_exists(path: &Path) {
         while !path.exists() {
             tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    // A harness enrolled with no profile directory uses the client's default profile.
+    #[tokio::test]
+    #[ignore = "after the timed run: re-runs this binary as a child (scripts/long-tests.sh)"]
+    async fn refresh_reads_the_sign_in_of_a_claude_harness_with_no_profile_directory() {
+        use crate::state::DaemonState;
+        use std::env;
+        use vapor_proto::{AccountReadiness, HostId};
+
+        const NAME: &str =
+            "probe::tests::refresh_reads_the_sign_in_of_a_claude_harness_with_no_profile_directory";
+        if env::var_os("VAPOR_CLAUDE_PROBE_FIXTURE").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", NAME, "--include-ignored", "--nocapture"])
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", "/usr/bin:/bin")
+                .env("VAPOR_CLAUDE_PROBE_FIXTURE", "1")
+                .env("VAPOR_CLAUDE_BIN", home.path().join("claude"))
+                .stderr(std::process::Stdio::inherit())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success(), "{stdout}");
+            assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+            return;
+        }
+        let home = PathBuf::from(env::var_os("HOME").unwrap());
+        let profile = home.join(".claude");
+        let bin = home.join("claude");
+        // Like the client, the status command answers for the default profile when no
+        // directory is named, and creates that profile as it does.
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+if [ "$*" = 'auth status --json' ]; then
+    mkdir -p "$dir"
+    if [ -f "$dir/status" ]; then cat "$dir/status"; else echo '{"loggedIn":false}'; fi
+elif grep -q '"loggedIn":true' "$dir/status" 2>/dev/null; then
+    printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 42%% used (resets 4pm)\\nCurrent week (all models): 71%% used (resets Dec 10, 12pm)"}'
+else
+    exit 2
+fi
+"#,
+            0o700,
+        );
+        let state = DaemonState::new(Default::default(), Some(home.join("pool.json")), None);
+        let stale = UsageSnapshot {
+            observed_at_secs: 1,
+            five_hour: None,
+            weekly: None,
+            groups: Vec::new(),
+            earned_reset_available: false,
+        };
+        let mut bare = sample_account("claude:bare", "Bare", ProviderKind::Claude);
+        bare.usage = Some(stale.clone());
+        let mut elsewhere = sample_account("claude:elsewhere", "Remote", ProviderKind::Claude);
+        elsewhere.host_id = Some(HostId("fixture-remote".into()));
+        elsewhere.usage = Some(stale);
+        for row in [&bare, &elsewhere] {
+            state.upsert_account(row.clone()).await.unwrap();
+        }
+        let probe = || async {
+            state
+                .probe_local_usage_with_home_and_bins(
+                    &home,
+                    "missing-agy",
+                    bin.to_str().unwrap(),
+                    "missing-codex",
+                )
+                .await
+                .unwrap()
+        };
+        let row = |snap: &vapor_proto::PoolSnapshot, id: &AccountId| {
+            snap.accounts.iter().find(|a| &a.id == id).unwrap().clone()
+        };
+
+        // Before the client has a default profile, no status command runs for the harness.
+        let snap = probe().await;
+        assert_eq!(row(&snap, &bare.id).readiness, AccountReadiness::Ready);
+        assert!(
+            !profile.exists(),
+            "probing must not create the default profile"
+        );
+
+        fs::create_dir_all(&profile).unwrap();
+        for (body, expected, metered) in [
+            (r#"{"loggedIn":false}"#, AccountReadiness::SignedOut, false),
+            // An answer that cannot be read cannot restore a signed-out harness.
+            ("not a status", AccountReadiness::SignedOut, false),
+            (r#"{"loggedIn":true}"#, AccountReadiness::Ready, true),
+            (r#"{"loggedIn":false}"#, AccountReadiness::SignedOut, false),
+        ] {
+            fs::write(profile.join("status"), body).unwrap();
+            let snap = probe().await;
+            let actual = row(&snap, &bare.id);
+            assert_eq!(actual.readiness, expected, "{body}");
+            assert_eq!(
+                actual.usage.is_some(),
+                metered,
+                "a signed-out harness keeps no meter: {body}"
+            );
+            // A harness on another host is never judged by this machine's login.
+            let remote = row(&snap, &elsewhere.id);
+            assert_eq!(remote.readiness, AccountReadiness::Ready, "{body}");
+            assert_eq!(remote.usage, elsewhere.usage, "{body}");
         }
     }
 
