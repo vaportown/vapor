@@ -266,6 +266,7 @@ const COMMANDS: &[CommandSpec] = &[
             "rm",
             "claim-reset",
             "renew",
+            "login",
         ],
         flags: &[
             "--id",

@@ -36,6 +36,7 @@ fn personal_workspace() -> bool {
 
 use crate::mission_panel;
 mod conversation;
+mod harness_login;
 mod opencode;
 mod session_marks;
 mod work_list;
@@ -145,6 +146,7 @@ enum Command {
     PoolClaimReset {
         account_id: String,
     },
+    HarnessLogin(harness_login::Who),
     PoolRenew {
         account_id: String,
     },
@@ -376,7 +378,7 @@ where
 {
     let Some(sub) = iter.next() else {
         return Err(
-            "missing `harness` subcommand (expected: ls, add, import, status, health, resets, switch, hold, unhold, rm, claim-reset, renew)"
+            "missing `harness` subcommand (expected: ls, add, import, status, health, resets, switch, hold, unhold, rm, claim-reset, renew, login)"
                 .to_string(),
         );
     };
@@ -520,6 +522,7 @@ where
                 .ok_or_else(|| "missing `<harness-id>` for `vapor harness rm`".to_string())?;
             Ok(Command::PoolRm { account_id, force })
         }
+        "login" => Ok(harness_login::parse(iter)?.map_or(Command::Help, Command::HarnessLogin)),
         "claim-reset" | "renew" => {
             let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
                 return Err(format!("missing `<harness-id>` for `vapor harness {sub}`"));
@@ -608,7 +611,7 @@ where
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, health, switch, hold, unhold, rm, claim-reset, renew)"
+            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, health, switch, hold, unhold, rm, claim-reset, renew, login)"
         )),
     }
 }
@@ -1963,6 +1966,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             }
             Ok(0)
         }
+        Command::HarnessLogin(who) => harness_login::run(who).await,
         Command::PoolRenew { account_id } => {
             let client = VaporClient::from_env()?;
             println!("Renewing the Claude Code sign-in for `{account_id}` in Vapor Browser...");
@@ -2262,9 +2266,16 @@ async fn run_provider(
         config.mission_run_id = Some(run.to_owned());
         config.initial_prompt = Some(prompt);
     } else if let Some(tid) = task_id {
+        // What makes a close final: a pane that Rex opens late, or a second
+        // pane for the same session, starts no client.
+        if let Some(home) = vapor_os::paths::local_client_home()
+            && !vapor_providers::mission_receipts::claim(&home, tid, std::process::id())
+        {
+            eprintln!("This session was closed or is already running.");
+            return Ok(1);
+        }
         let task = client.get_task(tid).await?;
-        recoverable = !task.facets.contains_key("vapor.trigger")
-            && !task.facets.contains_key("vapor.mission");
+        recoverable = !task.facets.contains_key("vapor.trigger") && !tid.starts_with("mission-");
         config.pin_initial_provider =
             task.facets.get("vapor.initial_provider") == Some(&serde_json::Value::Bool(true));
         config.native_auto_review =
