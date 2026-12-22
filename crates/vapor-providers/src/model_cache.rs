@@ -9,7 +9,7 @@
 
 use crate::host_identity::{load_host_id, local_hostname};
 use crate::mission_routing::{capture, claude_catalog, executable, local_catalogs};
-use crate::opencode::routing::DEFAULTS;
+use crate::opencode::routing::REVIEWED;
 use crate::stage::stage_atomic_with;
 use crate::{antigravity, codex_rpc};
 use serde::{Deserialize, Serialize};
@@ -201,9 +201,9 @@ const fn guess(family: Family) -> (&'static str, &'static [Effort]) {
         Family::Carbon => ("gemini-4-carbon", &[Low, Medium, High]),
         Family::Neon => ("gemini-4-neon", GEMINI),
         Family::Helium => ("gemini-helium", GEMINI),
-        Family::Kimi => (DEFAULTS[0].id, &[]),
-        Family::DeepSeek => (DEFAULTS[1].id, &[]),
-        Family::Mistral => (DEFAULTS[2].id, &[]),
+        Family::Kimi => (REVIEWED[0].id, &[]),
+        Family::DeepSeek => (REVIEWED[1].id, &[]),
+        Family::Mistral => (REVIEWED[2].id, &[]),
         Family::Local => ("", &[]),
     }
 }
@@ -532,7 +532,7 @@ mod tests {
             (Family::DeepSeek, "DeepSeek"),
             (Family::Mistral, "Mistral"),
         ] {
-            let model = DEFAULTS.iter().find(|m| m.id == guess(family).0).unwrap();
+            let model = REVIEWED.iter().find(|m| m.id == guess(family).0).unwrap();
             assert!(model.name.starts_with(name), "{}", model.name);
         }
     }
