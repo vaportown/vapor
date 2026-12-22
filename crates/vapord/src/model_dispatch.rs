@@ -33,10 +33,24 @@ const NO_CODEX: &str = "No Codex harness is ready on this host. Check Harnesses 
 const NO_CLAUDE: &str = "No Claude Code harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
 const NO_ANTIGRAVITY: &str = "No Antigravity harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
 
-pub(crate) fn routes() -> Router<DaemonState> {
-    Router::new()
+/// `POST /v2/dispatch`, which starts a session with a chosen model. Every caller passes the
+/// page guard, and [`dispatch`] then accepts only the person. The routes for another network
+/// interface leave this one out.
+pub(crate) fn routes(
+    state: DaemonState,
+    rule: HostRule,
+    auth_token: Option<String>,
+) -> Router<DaemonState> {
+    let action = Router::new()
         .route("/v2/dispatch", post(dispatch))
-        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024));
+    if rule == HostRule::Relay {
+        // Only the host's authenticated device channel builds this router. The
+        // allowlist grants precisely this action and no other event-store writes.
+        action.layer(Extension(rule))
+    } else {
+        crate::events_v2::guarded(action, state, rule, auth_token)
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -235,4 +249,39 @@ pub(crate) async fn admit(
     })
     .await
     .map_err(|_| DispatchError::Failed("Model discovery did not finish.".into()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    async fn start(app: &Router, token: Option<&str>, body: &Value) -> StatusCode {
+        let mut request = Request::post("/v2/dispatch").header("content-type", "application/json");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn only_the_person_on_this_host_can_start_a_session_with_a_chosen_model() {
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("local-test".into());
+        let (wrapper, session) = state.tokens().issue("fixture", "test").unwrap().unwrap();
+        let app = crate::http::router(state.clone());
+        let body = json!({"prompt":"work","route":{"choice":"auto","ultra":true}});
+        for (token, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(wrapper.as_str()), StatusCode::FORBIDDEN),
+            (Some(session.as_str()), StatusCode::FORBIDDEN),
+            // The person passes both guards, and only the unavailable mode stops this start.
+            (Some("local-test"), StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            assert_eq!(start(&app, token, &body).await, expected, "{token:?}");
+        }
+        assert!(state.list_tasks().is_empty());
+    }
 }

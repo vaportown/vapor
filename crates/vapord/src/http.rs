@@ -150,10 +150,15 @@ fn scoped_router(
     } else {
         get(snapshot)
     };
-    let forum_posts = if rule == HostRule::Remote {
+    let person_actions = if rule == HostRule::Remote {
         Router::new()
     } else {
-        crate::workspace_http::person_dispatch_actions(state.clone(), rule, auth_token.clone())
+        crate::model_dispatch::routes(state.clone(), rule, auth_token.clone())
+            .merge(crate::workspace_http::person_dispatch_actions(
+                state.clone(),
+                rule,
+                auth_token.clone(),
+            ))
             .merge(crate::events_v2::guarded_read(
                 crate::workspace_http::forum_post_reader(),
                 state.clone(),
@@ -211,7 +216,7 @@ fn scoped_router(
         .merge(crate::routing_preview::routes())
         .merge(crate::missions::routes(local))
         .merge(crate::workspace_http::routes())
-        .merge(forum_posts)
+        .merge(person_actions)
         .merge(crate::registry::routes())
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
@@ -1471,7 +1476,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_listener_does_not_offer_forum_post_reads_or_starts() {
+    async fn remote_listener_offers_no_forum_post_and_starts_no_chosen_model() {
         use tower::ServiceExt;
         let app = scoped_router(
             DaemonState::new(Default::default(), None, None),
@@ -1483,6 +1488,7 @@ mod tests {
             ("GET", "/v1/forum/posts/old"),
             ("POST", "/v1/forum/posts/old/dispatch"),
             ("POST", "/v1/panel/forum"),
+            ("POST", "/v2/dispatch"),
         ] {
             let req = axum::http::Request::builder()
                 .uri(path)
@@ -1665,8 +1671,6 @@ mod tests {
             "/v1/forum/claims",
             "/v1/forum/claims/read",
             "/v1/fuel-pools/commands",
-            "/v2/missions",
-            "/v2/missions/a/commands",
         ] {
             let request = Request::post(path)
                 .header("authorization", "Bearer person")

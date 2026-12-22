@@ -19,6 +19,8 @@ pub(crate) struct Pane {
     pub(crate) tab: Option<String>,
     /// Sorts the panes of a group: by tab, then top to bottom and left to right.
     pub(crate) order: u32,
+    /// The label that a person gave the pane or its tab. Absent when Vapor or Rex wrote it.
+    pub(crate) named: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

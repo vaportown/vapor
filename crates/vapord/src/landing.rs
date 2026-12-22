@@ -133,9 +133,8 @@ pub trait Forge: Send + Sync {
     /// merge is queued.
     fn recall_merge<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, ()>;
 
-    /// URL-aware variants allow multi-forge implementations (GitHub/GHE, GitLab,
-    /// Bitbucket, Forgejo/Gitea, Azure DevOps) to dispatch on the canonical URL
-    /// while keeping GitHub-only test doubles simple.
+    /// URL-aware variants let [`GhForge`] reach a GitHub Enterprise host named by
+    /// the canonical URL, while keeping test doubles simple.
     fn pr_for_url<'a>(&'a self, _url: &'a str, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
         self.pr(repo, pr)
     }
@@ -191,220 +190,13 @@ pub trait Forge: Send + Sync {
     }
 }
 
-/// Extracts a custom GitHub Enterprise hostname from a canonical GitHub URL,
-/// returning `None` for public `github.com` or non-GitHub URLs.
-fn ghe_host_for_url(url: &str) -> Option<String> {
-    let parsed = vapor_core::forge::parse_change_request_url(url, None).ok()?;
-    if parsed.forge == vapor_proto::ForgeKind::GitHub
-        && !parsed.host.eq_ignore_ascii_case("github.com")
-    {
-        Some(parsed.host)
-    } else {
-        None
-    }
-}
-
-/// Multi-forge landing implementation routing GitHub/GHE through [`GhForge`] and
-/// GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut, Gerrit,
-/// Phabricator/Phorge, Tangled, and AWS CodeCommit through [`crate::forge_client`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct MultiForgeLanding;
-
-impl Forge for MultiForgeLanding {
-    fn pr<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
-        GhForge.pr(repo, pr)
-    }
-    fn checks<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, Vec<Check>> {
-        GhForge.checks(repo, pr)
-    }
-    fn required<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, Vec<String>> {
-        GhForge.required(repo, pr)
-    }
-    fn run_head<'a>(&'a self, repo: &'a str, run: u64) -> ForgeFuture<'a, String> {
-        GhForge.run_head(repo, run)
-    }
-    fn failed_log<'a>(&'a self, repo: &'a str, job: u64) -> ForgeFuture<'a, String> {
-        GhForge.failed_log(repo, job)
-    }
-    fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> MergeFuture<'a> {
-        GhForge.queue_merge(repo, pr, sha)
-    }
-    fn recall_merge<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, ()> {
-        GhForge.recall_merge(repo, pr)
-    }
-
-    fn pr_for_url<'a>(&'a self, url: &'a str, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
-        if let Ok(parsed) = vapor_core::forge::parse_change_request_url(url, None) {
-            if parsed.forge != vapor_proto::ForgeKind::GitHub {
-                return Box::pin(async move {
-                    crate::forge_client::non_github_landing_pr(
-                        parsed.forge,
-                        &parsed.host,
-                        &parsed.repo,
-                        parsed.number,
-                    )
-                    .await
-                });
-            }
-            if !parsed.host.eq_ignore_ascii_case("github.com") {
-                return Box::pin(async move {
-                    GhForge::pr_on_host(Some(&parsed.host), &parsed.repo, parsed.number).await
-                });
-            }
-        }
-        GhForge.pr(repo, pr)
-    }
-
-    fn checks_for_url<'a>(
-        &'a self,
-        url: &'a str,
-        repo: &'a str,
-        pr: u64,
-    ) -> ForgeFuture<'a, Vec<Check>> {
-        if let Ok(parsed) = vapor_core::forge::parse_change_request_url(url, None) {
-            if parsed.forge != vapor_proto::ForgeKind::GitHub {
-                return Box::pin(async move {
-                    crate::forge_client::non_github_landing_checks(
-                        parsed.forge,
-                        &parsed.host,
-                        &parsed.repo,
-                        parsed.number,
-                    )
-                    .await
-                });
-            }
-            if !parsed.host.eq_ignore_ascii_case("github.com") {
-                return Box::pin(async move {
-                    GhForge::checks_on_host(Some(&parsed.host), &parsed.repo, parsed.number).await
-                });
-            }
-        }
-        GhForge.checks(repo, pr)
-    }
-
-    fn required_for_url<'a>(
-        &'a self,
-        url: &'a str,
-        repo: &'a str,
-        pr: u64,
-    ) -> ForgeFuture<'a, Vec<String>> {
-        if let Ok(parsed) = vapor_core::forge::parse_change_request_url(url, None) {
-            if parsed.forge != vapor_proto::ForgeKind::GitHub {
-                return Box::pin(async { Ok(Vec::new()) });
-            }
-            if !parsed.host.eq_ignore_ascii_case("github.com") {
-                return Box::pin(async move {
-                    GhForge::required_on_host(Some(&parsed.host), &parsed.repo, parsed.number).await
-                });
-            }
-        }
-        GhForge.required(repo, pr)
-    }
-
-    fn run_head_for_url<'a>(
-        &'a self,
-        url: &'a str,
-        repo: &'a str,
-        run: u64,
-    ) -> ForgeFuture<'a, String> {
-        if let Some(host) = ghe_host_for_url(url) {
-            let repo = repo.to_owned();
-            return Box::pin(
-                async move { GhForge::run_head_on_host(Some(&host), &repo, run).await },
-            );
-        }
-        GhForge.run_head(repo, run)
-    }
-
-    fn failed_log_for_url<'a>(
-        &'a self,
-        url: &'a str,
-        repo: &'a str,
-        job: u64,
-    ) -> ForgeFuture<'a, String> {
-        if let Some(host) = ghe_host_for_url(url) {
-            let repo = repo.to_owned();
-            return Box::pin(
-                async move { GhForge::failed_log_on_host(Some(&host), &repo, job).await },
-            );
-        }
-        GhForge.failed_log(repo, job)
-    }
-
-    fn queue_merge_for_url<'a>(
-        &'a self,
-        url: &'a str,
-        repo: &'a str,
-        pr: u64,
-        sha: &'a str,
-        method: MergeMethod,
-    ) -> MergeFuture<'a> {
-        if let Ok(parsed) = vapor_core::forge::parse_change_request_url(url, None) {
-            if parsed.forge != vapor_proto::ForgeKind::GitHub {
-                let sha = sha.to_owned();
-                return Box::pin(async move {
-                    crate::forge_client::non_github_queue_merge(
-                        parsed.forge,
-                        &parsed.host,
-                        &parsed.repo,
-                        parsed.number,
-                        &sha,
-                        method,
-                    )
-                    .await
-                    .map_err(|(refused, reason)| {
-                        if refused {
-                            MergeFailure::Refused(reason)
-                        } else {
-                            MergeFailure::Unanswered(reason)
-                        }
-                    })
-                });
-            }
-            if !parsed.host.eq_ignore_ascii_case("github.com") {
-                let sha = sha.to_owned();
-                return Box::pin(async move {
-                    GhForge::queue_merge_on_host(
-                        Some(&parsed.host),
-                        &parsed.repo,
-                        parsed.number,
-                        &sha,
-                        method,
-                    )
-                    .await
-                });
-            }
-        }
-        Box::pin(async move { GhForge::queue_merge_on_host(None, repo, pr, sha, method).await })
-    }
-
-    fn recall_merge_for_url<'a>(
-        &'a self,
-        url: &'a str,
-        repo: &'a str,
-        pr: u64,
-    ) -> ForgeFuture<'a, ()> {
-        if let Ok(parsed) = vapor_core::forge::parse_change_request_url(url, None) {
-            if parsed.forge != vapor_proto::ForgeKind::GitHub {
-                return Box::pin(async move {
-                    crate::forge_client::non_github_recall_merge(
-                        parsed.forge,
-                        &parsed.host,
-                        &parsed.repo,
-                        parsed.number,
-                    )
-                    .await
-                });
-            }
-            if !parsed.host.eq_ignore_ascii_case("github.com") {
-                return Box::pin(async move {
-                    GhForge::recall_merge_on_host(Some(&parsed.host), &parsed.repo, parsed.number)
-                        .await
-                });
-            }
-        }
-        GhForge.recall_merge(repo, pr)
-    }
+/// The GitHub Enterprise host of a landing's URL, or `None` for `github.com`.
+/// An error for a URL on a host Vapor does not watch, such as one stored by an
+/// earlier release, so that it is never read as a repository on `github.com`.
+fn ghe_host_for_url(url: &str) -> Result<Option<String>, String> {
+    let parsed = vapor_core::forge::parse_change_request_url(url, None)
+        .map_err(|_| "Vapor watches pull requests on GitHub only".to_owned())?;
+    Ok((!parsed.host.eq_ignore_ascii_case("github.com")).then_some(parsed.host))
 }
 
 /// GitHub, through the `gh` command the person is signed in to.
@@ -840,15 +632,85 @@ impl Forge for GhForge {
         })
     }
 
+    fn pr_for_url<'a>(&'a self, url: &'a str, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
+        Box::pin(async move {
+            let host = ghe_host_for_url(url)?;
+            Self::pr_on_host(host.as_deref(), repo, pr).await
+        })
+    }
+
+    fn checks_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, Vec<Check>> {
+        Box::pin(async move {
+            let host = ghe_host_for_url(url)?;
+            Self::checks_on_host(host.as_deref(), repo, pr).await
+        })
+    }
+
+    fn required_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, Vec<String>> {
+        Box::pin(async move {
+            let host = ghe_host_for_url(url)?;
+            Self::required_on_host(host.as_deref(), repo, pr).await
+        })
+    }
+
+    fn run_head_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        run: u64,
+    ) -> ForgeFuture<'a, String> {
+        Box::pin(async move {
+            let host = ghe_host_for_url(url)?;
+            Self::run_head_on_host(host.as_deref(), repo, run).await
+        })
+    }
+
+    fn failed_log_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        job: u64,
+    ) -> ForgeFuture<'a, String> {
+        Box::pin(async move {
+            let host = ghe_host_for_url(url)?;
+            Self::failed_log_on_host(host.as_deref(), repo, job).await
+        })
+    }
+
     fn queue_merge_for_url<'a>(
         &'a self,
-        _url: &'a str,
+        url: &'a str,
         repo: &'a str,
         pr: u64,
         sha: &'a str,
         method: MergeMethod,
     ) -> MergeFuture<'a> {
-        Box::pin(async move { Self::queue_merge_on_host(None, repo, pr, sha, method).await })
+        Box::pin(async move {
+            let host = ghe_host_for_url(url).map_err(MergeFailure::Refused)?;
+            Self::queue_merge_on_host(host.as_deref(), repo, pr, sha, method).await
+        })
+    }
+
+    fn recall_merge_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, ()> {
+        Box::pin(async move {
+            let host = ghe_host_for_url(url)?;
+            Self::recall_merge_on_host(host.as_deref(), repo, pr).await
+        })
     }
 
     fn recall_merge<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, ()> {
@@ -1006,7 +868,7 @@ impl LandingNotes {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-            .unwrap_or_else(|| Arc::new(MultiForgeLanding))
+            .unwrap_or_else(|| Arc::new(GhForge))
     }
 
     fn busy(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
@@ -2186,7 +2048,7 @@ impl DaemonState {
             let parsed = vapor_core::forge::parse_change_request_url(req.url.trim(), None)
                 .map_err(|_| {
                     LandError::Invalid(format!(
-                        "url must be a valid supported forge change-request URL: {}",
+                        "url must be a GitHub pull request URL: {}",
                         req.url
                     ))
                 })?;
@@ -2404,7 +2266,7 @@ impl DaemonState {
             let parsed = vapor_core::forge::parse_change_request_url(req.url.trim(), None)
                 .map_err(|_| {
                     LandError::Invalid(format!(
-                        "url must be a valid supported forge change-request URL: {}",
+                        "url must be a GitHub pull request URL: {}",
                         req.url
                     ))
                 })?;
