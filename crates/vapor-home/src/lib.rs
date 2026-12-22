@@ -30,6 +30,8 @@ pub mod paint;
 pub mod pictures;
 pub mod theme;
 
+pub mod sample;
+
 // The parts, from top to bottom.
 pub mod names;
 pub mod picker;
