@@ -97,6 +97,8 @@ USAGE:
   vapor harness unhold <harness-id>
   vapor harness rm <harness-id> [--force]
   vapor harness claim-reset <harness-id>
+  vapor harness login <claude|codex|antigravity|harness-id>
+                                          Add a login, or sign in to one again
   vapor harness renew <harness-id>
       Renew a Claude Code sign-in before it expires: Vapor runs `claude auth login`,
       opens the authorize page in the harness's Vapor Browser profile, and clicks

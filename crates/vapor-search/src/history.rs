@@ -242,7 +242,8 @@ impl SearchIndex {
             batch: crate::BATCH,
         })
     }
-    fn history_revision(&self) -> Result<u64, SearchError> {
+    /// Rises with every change to what is stored. It is 0 while nothing was ever written.
+    pub fn history_revision(&self) -> Result<u64, SearchError> {
         self.conn
             .query(
                 "SELECT CAST(value AS INTEGER) FROM meta WHERE key='prompt_history_revision'",
