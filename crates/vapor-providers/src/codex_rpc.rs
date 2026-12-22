@@ -492,8 +492,9 @@ pub struct OnboardingLogin {
 /// multiple local profiles, derive the comparison key from the same native method
 /// sequence. A missing rate limit or changed account can never establish an alias.
 ///
-/// `Ok(None)` is the helper's own answer that the profile has no usable login.
-/// `Err` means the helper did not start or answer in time, which says nothing
+/// `Ok(None)` means the helper answered and reported no usable login. An error
+/// reply counts as such an answer. `Err` means the helper did not start, or
+/// gave no reply before the deadline or before it exited, which says nothing
 /// about the login.
 pub fn onboarding_login(
     bin: &str,
@@ -503,11 +504,17 @@ pub fn onboarding_login(
 ) -> Result<Option<OnboardingLogin>, String> {
     let deadline = Instant::now() + timeout;
     // Respect the profile's credential-store setting and provider configuration.
-    let mut client = AppServerClient::spawn(bin, Some(profile), deadline, Some(profile))?;
+    let mut client = match AppServerClient::spawn(bin, Some(profile), deadline, Some(profile)) {
+        Ok(client) => client,
+        Err(error) => return answered(error).map(|()| None),
+    };
     let get = |client: &mut AppServerClient| {
         client.call("account/read", json!({"refreshToken":false}), deadline)
     };
-    let first = get(&mut client)?;
+    let first = match get(&mut client) {
+        Ok(first) => first,
+        Err(error) => return answered(error).map(|()| None),
+    };
     let Some((a, email)) = chatgpt_login(&first) else {
         return Ok(None);
     };
@@ -516,7 +523,10 @@ pub fn onboarding_login(
         let limits = client
             .call("account/rateLimits/read", json!({}), deadline)
             .ok();
-        let last = get(&mut client)?;
+        let last = match get(&mut client) {
+            Ok(last) => last,
+            Err(error) => return answered(error).map(|()| None),
+        };
         if last.get("account") != Some(a) {
             return Ok(None);
         }
@@ -565,6 +575,18 @@ pub fn onboarding_login(
         plan,
         identity: key,
     }))
+}
+
+/// Starts the error for a request the helper answered with a JSON-RPC error.
+const REFUSAL: &str = "codex app-server `";
+
+/// Sorts a failed request: `Ok` when the helper refused it, `Err` when no reply came.
+fn answered(error: String) -> Result<(), String> {
+    if error.starts_with(REFUSAL) {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 fn chatgpt_login(reply: &Value) -> Option<(&Value, &str)> {
@@ -1059,7 +1081,7 @@ impl AppServerClient {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown JSON-RPC error");
                 return Err(format!(
-                    "codex app-server `{method}` failed (code {code}): {message}"
+                    "{REFUSAL}{method}` failed (code {code}): {message}"
                 ));
             }
 
@@ -1732,6 +1754,33 @@ done
             Duration::from_secs(20),
         );
         assert!(matches!(answer, Ok(None)));
+
+        // An error reply is an answer too, whichever request the helper refuses.
+        for refused in ["initialize", "account/read"] {
+            let refusing = write_mock_codex(
+                &dir,
+                &format!("refusing-{}", refused.replace('/', "-")),
+                &r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    id=${id%%,*}
+    case "$line" in
+    *'"method":"REFUSED"'*) echo "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"no\"}}" ;;
+    *) echo "{\"id\":$id,\"result\":{}}" ;;
+    esac
+done
+"#
+                .replace("REFUSED", refused),
+            );
+            let answer = onboarding_login(
+                refusing.to_str().unwrap(),
+                &dir,
+                false,
+                Duration::from_secs(20),
+            );
+            assert!(matches!(answer, Ok(None)), "{refused}");
+        }
     }
 
     #[test]
