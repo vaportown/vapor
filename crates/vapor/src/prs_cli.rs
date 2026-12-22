@@ -1,9 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! `vapor prs`: follow reviews, checks, and post-merge work
-//! across GitHub, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps,
-//! SourceHut (`sr.ht`), Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit.
+//! `vapor prs`: follow reviews, checks, and post-merge work on GitHub pull
+//! requests.
 
 use crate::VaporClient;
 use std::env;
@@ -12,7 +11,7 @@ use vapor_core::forge::{
 };
 use vapor_proto::{
     ForgeKind, PrFollowupObligation, RegisterTrackedPrRequest, SweepTrackedPrsRequest,
-    TrackedPrKind,
+    TrackedPrKind, TrackedPrRecord,
 };
 
 const SUPPORTED_FORGES: &str =
@@ -22,11 +21,11 @@ const HELP: &str = "Follow an open change across sessions and remember work to d
 
   vapor prs list [--json]
   vapor prs forges [--json]
-  vapor prs track <url | owner/repo#number | group/project!number | ~owner/list#number>
+  vapor prs track <url | owner/repo#number>
                   [--forge <forge>] [--host <hostname>]
                   [--external] [--session <id>]
                   [--followup-repo <repo>] [--followup-goal <text>] [--followup-ref <ref>] [--json]
-  vapor prs untrack <id | owner/repo#number | group/project!number> [--json]
+  vapor prs untrack <id | owner/repo#number> [--json]
   vapor prs sweep [--forge <forge>] [--host <hostname>]
                   [--discover-owner <org>] [--discover-author <user>] [--stale-hours <hours>] [--json]
   vapor prs revivals [--json]
@@ -37,8 +36,7 @@ To request a reminder after a merge, supply both --followup-repo and
 --followup-goal. If the session ends, check revivals and use ack after
 you handle a reminder. Tracking a change leaves merging to you.
 
-Run `vapor prs forges` for discovery and merge support on each host.
-See docs/forge-coverage.md for credentials and URL examples.";
+Vapor watches pull requests on GitHub and GitHub Enterprise through `gh`.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
@@ -202,17 +200,7 @@ fn parse_track(args: &[String]) -> Result<Plan, String> {
                 let value = args
                     .get(i)
                     .ok_or_else(|| "--followup-repo requires a repository path".to_owned())?;
-                let valid = [
-                    ForgeKind::GitHub,
-                    ForgeKind::GitLab,
-                    ForgeKind::AzureDevOps,
-                    ForgeKind::SourceHut,
-                    ForgeKind::Gerrit,
-                    ForgeKind::Tangled,
-                    ForgeKind::CodeCommit,
-                ]
-                .into_iter()
-                .any(|f| valid_forge_repo(f, value));
+                let valid = valid_forge_repo(ForgeKind::GitHub, value);
                 if !valid {
                     return Err(format!("invalid --followup-repo `{value}`"));
                 }
@@ -404,6 +392,21 @@ fn current_session_id() -> Option<String> {
         })
 }
 
+/// One sentence for the stored rows on hosts Vapor does not watch.
+fn unwatched(records: &[TrackedPrRecord]) -> Option<String> {
+    let names: Vec<String> = records
+        .iter()
+        .filter(|r| !r.forge.is_github())
+        .map(|r| r.id.clone())
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "Vapor watches GitHub only, so it does not watch {}. Remove a row with `vapor prs untrack <id>`.",
+            names.join(", ")
+        )
+    })
+}
+
 pub async fn run(args: &[String]) -> Result<i32, String> {
     match parse(args)? {
         Plan::Help => {
@@ -493,6 +496,9 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                     "{:<16} {:<12} {pr_col:<28} {kind:<9} {:<8} {flags_str:<10} {action:<16} {followup}",
                     rec.id, forge_col, rec.state
                 );
+            }
+            if let Some(note) = unwatched(&records) {
+                println!("{note}");
             }
             Ok(0)
         }
@@ -648,60 +654,33 @@ mod tests {
     }
 
     #[test]
-    fn parses_multi_forge_urls_and_shorthands() {
-        let gl = parse(&vec_s(&[
-            "track",
+    fn refuses_other_hosts_and_names_their_stored_rows_in_one_sentence() {
+        for target in [
             "https://gitlab.com/acme/sub/api/-/merge_requests/42",
-            "--external",
-        ]))
-        .unwrap();
-        assert_eq!(
-            gl,
-            Plan::Track {
-                forge: ForgeKind::GitLab,
-                forge_host: String::new(),
-                repo: "acme/sub/api".into(),
-                pr: 42,
-                url: "https://gitlab.com/acme/sub/api/-/merge_requests/42".into(),
-                kind: TrackedPrKind::External,
-                origin_session: None,
-                followup: None,
-                json: false,
-            }
-        );
-
-        let fj = parse(&vec_s(&[
-            "track",
             "https://codeberg.org/alice/crate/pulls/7",
-        ]))
-        .unwrap();
-        assert!(matches!(
-            fj,
-            Plan::Track {
-                forge: ForgeKind::Forgejo,
-                pr: 7,
-                ..
-            }
-        ));
-
-        let ado = parse(&vec_s(&[
-            "track",
-            "https://dev.azure.com/contoso/web/_git/app/pullrequest/99",
-        ]))
-        .unwrap();
-        assert!(matches!(
-            ado,
-            Plan::Track {
-                forge: ForgeKind::AzureDevOps,
-                pr: 99,
-                ..
-            }
-        ));
-
+            "group/sub/api!4",
+        ] {
+            assert!(parse(&vec_s(&["track", target])).is_err(), "{target}");
+        }
         assert_eq!(
             parse(&vec_s(&["forges", "--json"])).unwrap(),
             Plan::Forges { json: true }
         );
+        let stored: TrackedPrRecord = serde_json::from_value(serde_json::json!({
+            "id": "pr-1", "forge": "gitlab", "repo": "acme/api", "pr": 7,
+            "url": "https://gitlab.com/acme/api/-/merge_requests/7", "kind": "internal",
+            "head_sha": "", "is_draft": false, "conflicting": false,
+            "checks_failed": false, "state": "open", "last_action": "none",
+            "created_at_secs": 1, "updated_at_secs": 1
+        }))
+        .unwrap();
+        let note = unwatched(std::slice::from_ref(&stored)).unwrap();
+        assert!(note.contains("does not watch pr-1"), "{note}");
+        let github = TrackedPrRecord {
+            forge: ForgeKind::GitHub,
+            ..stored
+        };
+        assert_eq!(unwatched(&[github]), None);
     }
 
     #[test]
