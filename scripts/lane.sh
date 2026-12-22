@@ -3,12 +3,15 @@
 set -euo pipefail
 out="${RUNNER_TEMP:?}/result.txt"
 # Code that waits for another lane is unused for a while. The full CI still reports it.
-skip=(--exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client)
+# These crates take longest to compile, so their tests get a job of their own.
+daemon=(vapord vapor-store)
 
 restore() { # part
-  local id base
-  id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=base-$1&per_page=20" \
-    --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first")][0].id // empty')
+  local id="" base name
+  for name in "base-$1" base-test; do
+    [[ -n "$id" ]] || id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=20" \
+      --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first")][0].id // empty')
+  done
   [[ -n "$id" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
   gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/base.zip"
   unzip -p "$RUNNER_TEMP/base.zip" base.tar.zst | zstd -dc | tar -xf - -C "$HOME"
@@ -52,14 +55,23 @@ case "$1" in
   lint)
     : > "$out"; failed=0
     step fmt cargo fmt --all -- --check || failed=1
-    step clippy cargo clippy --workspace "${skip[@]}" --all-targets --message-format=short -- -D warnings -A dead_code || failed=1
+    step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code || failed=1
     exit "$failed" ;;
   mac)
     : > "$out"
-    step clippy-mac cargo clippy --workspace "${skip[@]}" --all-targets --message-format=short -- -D warnings -A dead_code
-    step tests-mac cargo test --workspace "${skip[@]}" --no-fail-fast ;;
-  test)
+    step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code
+    step tests-mac cargo test --workspace --no-fail-fast ;;
+  test-daemon)
+    : > "$out"; which=("${daemon[@]/#/--package=}")
+    step build-daemon cargo test "${which[@]}" --no-run --message-format=short
+    step tests-daemon cargo test "${which[@]}" --no-fail-fast ;;
+  test-client)
+    : > "$out"; which=(--workspace "${daemon[@]/#/--exclude=}")
+    step build-client cargo test "${which[@]}" --no-run --message-format=short
+    step tests-client cargo test "${which[@]}" --no-fail-fast ;;
+  lean)
     : > "$out"
-    step build cargo test --workspace "${skip[@]}" --no-run --message-format=short
-    step tests cargo test --workspace "${skip[@]}" --no-fail-fast ;;
+    [[ -x "$HOME/.elan/bin/lake" ]] || curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+    export PATH="$HOME/.elan/bin:$PATH"
+    step proofs bash proofs/check.sh ;;
 esac

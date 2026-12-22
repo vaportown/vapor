@@ -5,8 +5,19 @@
 //!
 //! A part never draws. It returns [`Line`]s, and each piece of text says what it means with a
 //! [`Tone`]. `theme.rs` decides how a tone looks.
+//!
+//! What the loop does with the lines, so that no part has to:
+//!
+//! - It puts one blank row between parts, and takes blank rows out when a wide pane is short.
+//! - It draws the margins, the highlight's mark, the pills, and everything that moves.
+//! - It scrolls. A part returns every row it has, and the loop keeps the marked one in view.
+//! - It sends a tap to the part that owns the row, after giving that part the highlight.
+//! - It ignores a second Enter, and a tap on a row that has only just appeared or moved.
+//! - It cuts what doesn't fit and drops control characters, so any text is safe in a piece.
 
-use vapor_proto::home::{Home, HomeReply, HomeRequest, Secs};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs};
 
 /// What a piece of text means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,11 +30,13 @@ pub enum Tone {
     Dim,
     /// A word in the choice line that differs from the default.
     Changed,
-    /// The highlighted answer, model, or effort. Its padding is part of the pill.
+    /// The highlighted answer, model, or effort. Give every answer one space on each side,
+    /// highlighted or not: the padding is part of the pill, and the words never move.
     On,
     /// Text that matched a search.
     Match,
-    /// The mark or word of something running, waiting for you, or finished.
+    /// The mark or word of something running, waiting for you, or finished. A piece that is
+    /// only `●` in this tone breathes.
     Working,
     NeedsYou,
     Done,
@@ -43,8 +56,18 @@ pub enum Piece {
         tap: Option<Tap>,
     },
     /// A bar that shows this percentage left, this many cells wide.
-    Bar { left: u8, cells: u16 },
+    Bar {
+        left: u8,
+        cells: u16,
+        /// Marks the percentage that an even pace would leave, for a limit that has a reset.
+        pace: Option<u8>,
+    },
+    /// A client's mark, [`MARK`] cells wide.
+    Mark(Client),
 }
+
+/// Cells that [`Piece::Mark`] takes.
+pub const MARK: usize = 2;
 
 impl Piece {
     pub fn new(tone: Tone, text: impl Into<String>) -> Self {
@@ -66,28 +89,52 @@ impl Piece {
     /// Cells it takes on screen.
     pub fn width(&self) -> usize {
         match self {
-            Self::Text { text, .. } => unicode_width::UnicodeWidthStr::width(text.as_str()),
+            Self::Text { text, .. } => text.width(),
             Self::Bar { cells, .. } => usize::from(*cells),
+            Self::Mark(_) => MARK,
         }
     }
 }
 
+/// What a row does while the rows of an open part scroll.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Stick {
+    #[default]
+    No,
+    /// Stays at the top until the next heading takes its place, such as a group's name.
+    Heading,
+    /// Always stays at the top, such as the count and the search field.
+    Top,
+}
+
+/// The key of the choice line. [`Then::Say`] puts its words there.
+pub const CHOICE: &str = "choice";
+
 /// One row. The loop cuts `left` with an ellipsis before it touches `right`.
+///
+/// A row that begins with a padded piece starts one cell early, and one that ends with a
+/// padded piece ends one cell late, so that the words line up with the rows around it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Line {
     pub left: Vec<Piece>,
     pub right: Vec<Piece>,
     /// Cells of space before `left`.
     pub indent: u16,
-    /// This row has the highlight. The loop draws the orange mark before it.
+    /// This row has the highlight. The loop draws the orange mark before it, or `▸` while
+    /// another row has the text cursor.
     pub marked: bool,
     /// Where the text cursor stands, in cells from the start of `left`.
     pub cursor: Option<u16>,
     /// Clicking anywhere on the row does this, unless a piece has its own tap.
     pub tap: Option<Tap>,
-    /// Names the row from one frame to the next, such as a session ID. The loop uses it to
-    /// notice a row that moved, so that a tap never lands on the wrong one.
+    /// Names the item that the row belongs to from one frame to the next, such as a session
+    /// ID. Rows of one item share it. The loop uses it to notice an item that moved, so that
+    /// a tap never lands on the wrong one, and to scroll a whole item into view.
     pub key: String,
+    pub stick: Stick,
+    /// Drawn in the margin where the mark goes, such as the bracket that joins sessions in
+    /// one tab. The mark covers it.
+    pub edge: Option<char>,
 }
 
 impl Line {
@@ -118,6 +165,7 @@ impl Line {
                 .map(|p| match p {
                     Piece::Text { text, .. } => text.clone(),
                     Piece::Bar { left, .. } => format!("[{left}%]"),
+                    Piece::Mark(client) => format!("({})", client.name()),
                 })
                 .collect()
         };
@@ -135,7 +183,8 @@ impl Line {
 pub struct Cx {
     /// Cells between the margins.
     pub width: u16,
-    /// Rows this part may use. It scrolls when it needs more.
+    /// Rows on screen for this part, which is also how far Page Down goes. The prompt keeps
+    /// its text within them. Any other part may return more rows, and the loop scrolls.
     pub rows: u16,
     /// This part has the highlight or the text cursor.
     pub focused: bool,
@@ -145,9 +194,10 @@ pub struct Cx {
 }
 
 impl Cx {
-    /// A phone, or a narrow split.
+    /// A phone, or a narrow split: the pane has 50 columns or fewer. Rows need space for a
+    /// thumb. A tap on the blank row under a line counts as a tap on the line.
     pub const fn narrow(&self) -> bool {
-        self.width < 60
+        self.width < 48
     }
 }
 
@@ -215,16 +265,21 @@ pub enum Then {
     Focus(Which),
     /// Show these words in the choice line until the next key.
     Say(String),
-    /// Open the prompt in the person's editor.
-    Edit,
+    /// Open this text in the person's editor. The result comes back in [`Part::edited`].
+    Edit(String),
     Quit,
 }
 
 /// What a key or a tap did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Did {
-    /// This part has no use for the key. The loop tries the next owner: letters and pasted
-    /// text go to the prompt, and Up, Down, and Esc move the highlight.
+    /// This part has no use for the key. The loop tries the next owner. Up and Down move the
+    /// highlight to the part above or below. Everything else goes to the prompt: letters,
+    /// pasted text, Tab, and Shift+Tab. Esc moves the highlight there.
+    ///
+    /// Two keys always go to the same part first: Ctrl+F to the sessions, which open their
+    /// search, and Ctrl+C to the prompt. When an empty prompt passes on Ctrl+C, the loop asks
+    /// for a second press and quits.
     Pass,
     Done,
     And(Then),
@@ -247,17 +302,30 @@ pub trait Part {
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did;
 
+    /// The same tap with its place, in cells from the start of the row's `left`. A text field
+    /// uses it to put the cursor there.
+    fn tap_at(&mut self, tap: &Tap, _cell: u16, home: &Home, cx: &Cx) -> Did {
+        self.tap(tap, home, cx)
+    }
+
     fn paste(&mut self, _text: &str, _home: &Home, _cx: &Cx) -> Did {
         Did::Pass
     }
 
-    /// The highlight arrived.
+    /// The text that the person's editor saved, after [`Then::Edit`].
+    fn edited(&mut self, _text: String, _home: &Home, _cx: &Cx) -> Did {
+        Did::Done
+    }
+
+    /// The highlight arrived. A tap follows with [`Part::tap`].
     fn enter(&mut self, _from: From, _home: &Home, _cx: &Cx) {}
 
     /// The highlight left.
     fn leave(&mut self) {}
 
-    /// The part is open and wants the whole screen under the prompt.
+    /// The part is open and wants the whole screen under the prompt. The loop hides the other
+    /// parts. The board that belongs to the prompt doesn't count as open: it is more rows of
+    /// the prompt, and the parts below move down.
     fn open(&self) -> bool {
         false
     }
@@ -265,7 +333,8 @@ pub trait Part {
     /// The daemon's state changed. Keep the highlight on the same item if it is still there.
     fn changed(&mut self, _home: &Home, _cx: &Cx) {}
 
-    /// The answer to the last [`Then::Ask`] from this part.
+    /// The answer to a [`Then::Ask`] from this part. A search that a newer one replaced gets
+    /// no answer.
     fn reply(&mut self, _reply: HomeReply, _home: &Home, _cx: &Cx) -> Did {
         Did::Done
     }
@@ -276,4 +345,141 @@ pub trait Part {
     }
 
     fn restore(&mut self, _saved: serde_json::Value) {}
+}
+
+// ---- Words that several parts need ----
+
+/// How long ago, as short as it can be: `now`, `4m`, `3h`, or `2d`.
+pub fn age(now: Secs, since: Secs) -> String {
+    match now.saturating_sub(since) {
+        0..60 => "now".into(),
+        s @ 60..3600 => format!("{}m", s / 60),
+        s @ 3600..86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+/// The text in at most `width` cells, with an ellipsis when some of it is missing.
+pub fn cut(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.into();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for g in text.graphemes(true) {
+        if used + g.width() + 1 > width {
+            break;
+        }
+        used += g.width();
+        out.push_str(g);
+    }
+    if width > 0 {
+        out.truncate(out.trim_end().len());
+        out.push('…');
+    }
+    out
+}
+
+/// The whole text in rows of at most `width` cells. It breaks at spaces, and inside a word
+/// only when the word is longer than a row. A row that continues the one above starts with
+/// `hang` spaces, which shows that a command goes on.
+pub fn wrap(text: &str, width: usize, hang: usize) -> Vec<String> {
+    let width = width.max(1);
+    let hang = hang.min(width.saturating_sub(2));
+    let mut rows = Vec::new();
+    for paragraph in text.lines() {
+        let paragraph = paragraph.replace('\t', "    ");
+        let mut rest = paragraph.as_str();
+        let mut row = String::new();
+        let mut used = 0;
+        let mut words = false;
+        let mut gap = "";
+        while let Some(first) = rest.chars().next() {
+            let space = first.is_whitespace();
+            let end = rest.find(|c: char| c.is_whitespace() != space);
+            let (run, tail) = rest.split_at(end.unwrap_or(rest.len()));
+            rest = tail;
+            if space {
+                gap = run;
+                continue;
+            }
+            let fits_a_row = run.width() <= width - hang;
+            if words && fits_a_row && used + gap.width() + run.width() > width {
+                rows.push(std::mem::replace(&mut row, " ".repeat(hang)));
+                used = hang;
+                gap = "";
+            }
+            for g in gap.graphemes(true).chain(run.graphemes(true)) {
+                if used + g.width() > width && used > hang {
+                    rows.push(std::mem::replace(&mut row, " ".repeat(hang)));
+                    used = hang;
+                }
+                row.push_str(g);
+                used += g.width();
+            }
+            words = true;
+            gap = "";
+        }
+        rows.push(row);
+    }
+    if rows.is_empty() {
+        rows.push(String::new());
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn a_command_breaks_at_its_spaces_and_shows_that_it_goes_on() {
+        assert_eq!(
+            wrap("./scripts/rotate-keys.sh --env staging --dry-run", 34, 2),
+            ["./scripts/rotate-keys.sh --env", "  staging --dry-run"]
+        );
+        assert_eq!(wrap("a\n\n  b", 9, 0), ["a", "", "  b"]);
+        assert_eq!(wrap("say abcdefghij", 6, 0), ["say ab", "cdefgh", "ij"]);
+        assert_eq!(wrap("", 9, 0), [""]);
+    }
+
+    #[test]
+    fn text_is_cut_only_when_it_does_not_fit() {
+        assert_eq!(cut("Rotate the keys", 15), "Rotate the keys");
+        assert_eq!(cut("Rotate the keys", 11), "Rotate the…");
+        assert_eq!(cut("鍵を回す", 5), "鍵を…");
+        assert_eq!(cut("abc", 0), "");
+    }
+
+    #[test]
+    fn ages_are_short() {
+        let ages: Vec<_> = [0, 59, 60, 3599, 3600, 86_399, 86_400 * 3]
+            .into_iter()
+            .map(|s| age(1_000_000, 1_000_000 - s))
+            .collect();
+        assert_eq!(ages, ["now", "now", "1m", "59m", "1h", "23h", "3d"]);
+        assert_eq!(age(5, 9), "now", "a clock that went back");
+    }
+
+    proptest! {
+        #[test]
+        fn wrapping_keeps_every_letter_and_the_width(
+            text in r"[a-z./ \n鍵é👩‍🚀-]{0,120}",
+            width in 2usize..40,
+            hang in 0usize..4,
+        ) {
+            let rows = wrap(&text, width, hang);
+            let letters = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            prop_assert_eq!(letters(&rows.concat()), letters(&text));
+            for row in &rows {
+                prop_assert!(row.width() <= width, "{row:?} is wider than {width}");
+            }
+        }
+
+        #[test]
+        fn cut_text_fits(text in r"[a-z 鍵é👩‍🚀]{0,60}", width in 0usize..40) {
+            prop_assert!(cut(&text, width).width() <= width);
+        }
+    }
 }
