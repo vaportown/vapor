@@ -41,17 +41,9 @@ VAPORD_LONG_RUN=(
   missions::tests::lost_launch_claim_refunds_once_and_fences_a_late_wrapper
   missions::tests::mission_authority_checkpoint_and_incomplete_receipt_survive_recovery
   plugins::tests::cancelled_routing_hook_stops_its_owned_descendant
-  plugins::tests::capability_plugin_handles_claim_reset_and_diagnostic_stdout
   plugins::tests::hook_group_rejects_a_live_child_outside_its_owned_group
-  plugins::tests::invalid_action_diagnostics_do_not_echo_response_values
-  plugins::tests::max_concurrency_serializes_parallel_invocations
-  plugins::tests::observer_plugin_receives_exact_session_ended_json
-  plugins::tests::plugin_processes_do_not_inherit_daemon_auth_or_relay_tokens
   plugins::tests::routing_execution_deadline_kills_and_reaps_the_owned_child
   plugins::tests::routing_timeout_stops_descendant_after_its_parent_exits
-  plugins::tests::slow_plugin_is_killed_on_timeout
-  plugins::tests::test_plugin_runs_named_hook_and_returns_stdout_summary
-  plugins::tests::the_example_plugins_load_and_the_example_namer_answers
   probe::tests::a_global_agy_meter_cannot_be_copied_to_multiple_accounts
   probe::tests::probes_antigravity_via_agy_usage_json
   probe::tests::probes_multiple_accounts_concurrently

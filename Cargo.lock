@@ -3747,6 +3747,7 @@ dependencies = [
  "vapor-core",
  "vapor-events",
  "vapor-files",
+ "vapor-home",
  "vapor-notify",
  "vapor-os",
  "vapor-proto",
@@ -3919,7 +3920,6 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
- "vapor-view",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -3988,7 +3988,6 @@ dependencies = [
  "vapor-proto",
  "vapor-search",
  "vapor-store",
- "vapor-triggers",
  "vapor-tui",
  "vapor-vt",
 ]
