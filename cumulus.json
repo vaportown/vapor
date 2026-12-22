@@ -1910,7 +1910,7 @@
       "sources": [
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "let earned_reset_hint = active", "end": "limit.set_redeemed(router.enters() + active.enters_written.get());"}},
         {"path": "crates/vapor/src/command.rs", "line": ".block_on(reset_client.claim_reset(&account.id))"},
-        {"path": "crates/vapor-providers/src/codex_rpc.rs", "range": {"start": "let verify_val = client.call(\"account/rateLimits/read\", json!({}), deadline)?;", "end": "reason: Some(format!(\"reset confirmed ({outcome_str})\")),"}}
+        {"path": "crates/vapor-providers/src/codex_rpc.rs", "range": {"start": "let verified = read_usage_on(&mut client, observed_at_secs, deadline, false)?;", "end": "reason: Some(format!(\"reset confirmed ({outcome_str})\")),"}}
       ],
       "targets": [
         {"path": "README.md", "quote": "At a Codex limit, Vapor can try a banked reset", "context": "line"},
@@ -2803,20 +2803,22 @@
     },
     "reset.claude": {
       "maxAgeDays": 365,
-      "statement": "An explicit Claude request can use a reset. The built-in browser path checks the local sign-in email and requires a single eligible Reset for free control. After submission, verify usage.",
+      "statement": "An explicit Claude request can use a reset. The built-in browser path checks the local sign-in email and requires a single eligible Reset for free control and an exhausted window that offer covers. After submission, verify usage.",
       "sources": [
         {"path": "crates/vapor/src/command.rs", "line": "\"claim-reset\" | \"renew\" => {"},
         {"path": "crates/vapor/src/command.rs", "line": "let resp = client.claim_reset_by_person(&AccountId(account_id)).await?;"},
         {"path": "crates/vapord/src/state.rs", "line": "let capability = format!(\"claim_reset:{}\", account.provider.as_str());"},
         {"path": "crates/vapord/src/state.rs", "line": "if has_runnable_plugin"},
-        {"path": "crates/vapord/src/state.rs", "line": "let unique_local = crate::trail::local_enrollment(&account, self.host_id())"},
-        {"path": "crates/vapord/src/state.rs", "line": "let Some(payer) = payer else {"},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "async fn claude_reset_reading(", "end": "(before == after).then_some((before, reading.snapshot))"}},
+        {"path": "crates/vapord/src/state.rs", "line": "let Some((payer, usage)) = self.claude_reset_reading(&account).await else {"},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "vapor_providers::claude_reset::claim_claude_reset_via_browser(", "end": "Some(&payer.email),"}},
         {"path": "crates/vapord/src/state.rs", "line": "if outcome.status == ClaimResetStatus::Submitted {"},
         {"path": "crates/vapor-providers/src/claude_reset.rs", "line": "pub const DEFAULT_CLAUDE_USAGE_URL: &str = \"https://claude.ai/settings/usage\";"},
         {"path": "crates/vapor-providers/src/claude_reset.rs", "line": "pub const EXACT_OFFER_LABEL: &str = \"reset for free\";"},
         {"path": "crates/vapor-providers/src/claude_reset.rs", "range": {"start": "pub fn is_eligible_reset_control(candidate: &CandidateControl) -> bool {", "end": "normalized == EXACT_OFFER_LABEL"}},
         {"path": "crates/vapor-providers/src/claude_reset.rs", "range": {"start": "pub fn decide_action(", "end": "reason: format!(\"Ambiguous page state: found {n} 'Reset for free' controls\"),"}},
+        {"path": "crates/vapor-providers/src/claude_reset.js"},
+        {"path": "crates/vapor-providers/src/reset_eligibility.rs", "range": {"start": "pub fn from_native(usage: &UsageSnapshot, now: u64) -> Self {", "end": "included: weekly.max(valid_until(usage.five_hour.as_ref())),"}},
         {"path": "crates/vapor-providers/src/claude_reset.rs", "line": "status: ClaimResetStatus::Submitted,"}
       ],
       "terms": ["Claude reset", "claim-reset claude:", "Reset for free"],

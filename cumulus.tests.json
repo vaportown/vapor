@@ -9595,8 +9595,8 @@
     },
     "reset.confirmation": {
       "path": "crates/vapor-providers/src/codex_rpc.rs",
-      "before": "if verified.ordinary_usage_allowed {",
-      "after": "if !verified.ordinary_usage_allowed {",
+      "before": "if verified.ordinary_usage_allowed && !verified.rate_limit_reached {",
+      "after": "if !verified.ordinary_usage_allowed && !verified.rate_limit_reached {",
       "expect": ["rotation.reset"],
       "expectBroken": []
     },

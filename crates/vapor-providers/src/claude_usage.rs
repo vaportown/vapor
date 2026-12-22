@@ -329,6 +329,13 @@ pub fn is_weekly_reset_candidate(snapshot: &UsageSnapshot, observed_at_secs: u64
     })
 }
 
+/// Check the provider for a holiday offer in late December and early January.
+/// The date starts discovery. The signed-in Usage page must show the offer.
+pub fn holiday_reset_season(now_secs: u64) -> bool {
+    let (_, month, day) = civil_from_days((now_secs / 86_400) as i64);
+    (month == 12 && day >= 15) || (month == 1 && day <= 7)
+}
+
 /// Passively reads `<config_dir>/.claude.json` (bounded to <= 2 MiB) and returns
 /// `true` iff `cachedGrowthBookFeatures.tengu_cedar_ember.enabled == true`.
 pub fn limit_reset_offered(config_dir: &Path) -> bool {
@@ -1396,6 +1403,19 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+
+    #[test]
+    fn holiday_discovery_spans_the_new_year() {
+        let in_season = |year, month, day| {
+            holiday_reset_season(days_from_civil(year, month, day) as u64 * 86_400)
+        };
+        for year in [2026, 2027, 2028] {
+            assert!(!in_season(year, 12, 14));
+            assert!(in_season(year, 12, 15));
+            assert!(in_season(year + 1, 1, 7));
+            assert!(!in_season(year + 1, 1, 8));
+        }
+    }
 
     #[test]
     fn a_test_folder_is_new_and_goes_when_the_test_fails() {

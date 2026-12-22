@@ -703,24 +703,43 @@ pub fn claim_codex_reset_sync(
 
     let mut client = AppServerClient::spawn(codex_bin, config_dir, deadline, None)?;
 
-    let account_val = client.call("account/read", json!({ "refreshToken": false }), deadline)?;
-    let identity = parse_account_identity(&account_val);
-    verify_chatgpt_account(&identity)?;
+    let reading = read_usage_on(&mut client, observed_at_secs, deadline, false)?;
+    if !reading.verified_chatgpt || (reading.account_id.is_none() && reading.email.is_none()) {
+        return Err("Verify the Codex subscription sign-in before redeeming a reset.".into());
+    }
 
-    let limits_val = client.call("account/rateLimits/read", json!({}), deadline)?;
-    let reading = parse_rate_limits_response(&limits_val, observed_at_secs)?;
-
-    if reading.ordinary_usage_allowed && !reading.rate_limit_reached {
+    if reading.ordinary_usage_allowed {
         return Ok(CodexClaimOutcome {
             status: ClaimResetStatus::NotClaimed,
-            reason: Some("quota window already open".to_string()),
+            reason: Some(crate::reset_eligibility::KEEP_RESET_REASON.into()),
             reason_code: None,
             updated_usage: Some(reading.usage),
             idempotency_key: None,
         });
     }
 
-    let Some(credit) = reading.available_credits.first() else {
+    let pending = journal.entries.iter().rev().find(|entry| {
+        entry.account_id == account_id
+            && entry.status == "pending"
+            && observed_at_secs.saturating_sub(entry.updated_at_secs) < DEFAULT_WEEKLY_SECS
+    });
+    let credit = match pending {
+        Some(entry) => reading
+            .available_credits
+            .iter()
+            .find(|credit| credit.credit_id == entry.credit_id),
+        None => reading.available_credits.first(),
+    };
+    if pending.is_some() && credit.is_none() {
+        return Ok(CodexClaimOutcome {
+            status: ClaimResetStatus::NotClaimed,
+            reason: Some("A previous reset could have been redeemed. Check Codex Usage before spending another.".into()),
+            reason_code: None,
+            updated_usage: Some(reading.usage),
+            idempotency_key: None,
+        });
+    }
+    let Some(credit) = credit else {
         return Ok(CodexClaimOutcome {
             status: ClaimResetStatus::NotOffered,
             reason: Some("no reset credit available".to_string()),
@@ -730,17 +749,43 @@ pub fn claim_codex_reset_sync(
         });
     };
 
+    let now = observed_at_secs.saturating_add(started.elapsed().as_secs());
+    let eligible_until =
+        crate::reset_eligibility::ResetEligibility::from_native(&reading.usage, now)
+            .included_until();
+    if eligible_until <= now {
+        return Ok(CodexClaimOutcome {
+            status: ClaimResetStatus::NotClaimed,
+            reason: Some(crate::reset_eligibility::KEEP_RESET_REASON.into()),
+            reason_code: None,
+            updated_usage: Some(reading.usage),
+            idempotency_key: None,
+        });
+    }
+
+    let had_pending = pending.is_some();
     let credit_id = credit.credit_id.clone();
     let idempotency_key = journal.upsert_pending(account_id, &credit_id, observed_at_secs);
     journal.save_atomic(journal_path)?;
 
+    let consume_deadline =
+        deadline.min(started + Duration::from_secs(eligible_until - observed_at_secs));
+    if Instant::now() >= consume_deadline {
+        if !had_pending {
+            journal
+                .entries
+                .retain(|entry| entry.idempotency_key != idempotency_key);
+            journal.save_atomic(journal_path)?;
+        }
+        return Err(crate::reset_eligibility::KEEP_RESET_REASON.into());
+    }
     let consume_val = client.call(
         "account/rateLimitResetCredit/consume",
         json!({
             "idempotencyKey": idempotency_key,
             "creditId": credit_id,
         }),
-        deadline,
+        consume_deadline,
     )?;
 
     let outcome_str = consume_val
@@ -786,10 +831,15 @@ pub fn claim_codex_reset_sync(
             })
         }
         "reset" | "alreadyRedeemed" => {
-            let verify_val = client.call("account/rateLimits/read", json!({}), deadline)?;
-            let verified = parse_rate_limits_response(&verify_val, observed_at_secs)?;
+            let verified = read_usage_on(&mut client, observed_at_secs, deadline, false)?;
+            if !verified.verified_chatgpt
+                || reading.account_id != verified.account_id
+                || reading.email != verified.email
+            {
+                return Err("Codex redeemed a reset but the sign-in changed. Refresh usage before spending another.".into());
+            }
 
-            if verified.ordinary_usage_allowed {
+            if verified.ordinary_usage_allowed && !verified.rate_limit_reached {
                 journal.mark_outcome(
                     account_id,
                     &credit_id,
@@ -2125,7 +2175,7 @@ for line in sys.stdin:
     elif method == "initialized":
         continue
     elif method == "account/read":
-        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"account": {{"type": "chatgpt"}}}}}}
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"account": {{"type": "chatgpt", "email": "seat@example.org"}}}}}}
     elif method == "account/rateLimits/read":
         used = 0 if consumed else 100
         resp = {{"jsonrpc": "2.0", "id": rid, "result": {{
@@ -2161,6 +2211,46 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[test]
     fn an_unattended_claim_redeems_one_credit_per_window_however_often_it_is_asked() {
+        fn a_person_keeps_a_banked_reset_while_usage_is_open() {
+            let dir = test_dir();
+            let count = dir.join("count");
+            let journal = dir.join("journal.json");
+            let now = 1_764_870_000;
+            let bin = flapping_codex(&dir, &count, now + 3600, now + 3600, false);
+            let script = fs::read_to_string(&bin)
+                .unwrap()
+                .replace("0 if consumed else 100", "0 if consumed else 45")
+                .replace(
+                    "\"ordinaryUsageAllowed\": consumed",
+                    "\"ordinaryUsageAllowed\": True",
+                )
+                .replace("None if consumed else \"rate_limit_reached\"", "None");
+            fs::write(&bin, script).unwrap();
+            let claim = |requester| {
+                claim_codex_reset_sync(
+                    bin.to_str().unwrap(),
+                    None,
+                    "codex:fixture",
+                    &journal,
+                    now,
+                    Duration::from_secs(5),
+                    requester,
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                claim(ClaimRequester::Unattended).status,
+                ClaimResetStatus::NotClaimed
+            );
+            assert_eq!(consumes(&count), 0);
+            assert_eq!(
+                claim(ClaimRequester::Person).status,
+                ClaimResetStatus::NotClaimed
+            );
+            assert_eq!(consumes(&count), 0);
+        }
+
+        a_person_keeps_a_banked_reset_while_usage_is_open();
         let dir = test_dir();
         let journal = dir.join("codex-resets.json");
         let count = dir.join("consumed");
@@ -2208,7 +2298,15 @@ for line in sys.stdin:
             ClaimResetStatus::Restored
         );
         assert_eq!(consumes(&count), 2);
-        // Once the window has reset, a limit is a new one.
+        // The stale meter cannot spend a credit after its window refreshes.
+        assert_eq!(
+            claim(resets, ClaimRequester::Unattended).status,
+            ClaimResetStatus::NotClaimed
+        );
+        assert_eq!(consumes(&count), 2);
+
+        // A new exhausted window can spend a credit.
+        flapping_codex(&dir, &count, resets + 60, resets + 3_600, false);
         assert_eq!(
             claim(resets, ClaimRequester::Unattended).status,
             ClaimResetStatus::Restored
@@ -2428,7 +2526,7 @@ for line in sys.stdin:
     elif method == "initialized":
         continue
     elif method == "account/read":
-        resp = {"jsonrpc": "2.0", "id": rid, "result": {"account": {"type": "chatgpt"}}}
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"account": {"type": "chatgpt", "email": "seat@example.org"}}}
     elif method == "account/rateLimits/read":
         resp = {
             "jsonrpc": "2.0",
@@ -2503,7 +2601,7 @@ for line in sys.stdin:
     elif method == "initialized":
         continue
     elif method == "account/read":
-        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"account": {{"type": "chatgpt"}}}}}}
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"account": {{"type": "chatgpt", "email": "seat@example.org"}}}}}}
     elif method == "account/rateLimits/read":
         resp = {{
             "jsonrpc": "2.0",
@@ -2511,6 +2609,7 @@ for line in sys.stdin:
             "result": {{
                 "ordinaryUsageAllowed": consumed,
                 "rateLimitReachedType": None if consumed else "rate_limit_reached",
+                "rateLimits": {{"primary": {{"usedPercent": 0 if consumed else 100, "windowDurationMins": 300, "resetsAt": {credit_exp}}}}},
                 "rateLimitResetCredits": {{
                     "availableCount": 0 if consumed else 1,
                     "credits": [] if consumed else [

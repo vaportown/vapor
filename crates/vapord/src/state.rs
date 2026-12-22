@@ -6068,6 +6068,99 @@ impl DaemonState {
         }
     }
 
+    // spec[impl harness.identity.not-fungible]
+    async fn claude_reset_reading(
+        &self,
+        account: &AccountRecord,
+    ) -> Option<(crate::probe::ClaudeResetPayer, vapor_proto::UsageSnapshot)> {
+        let home = self.effective_home_dir();
+        let profile = match account.config_dir.as_deref() {
+            Some(profile) => PathBuf::from(profile),
+            None if vapor_providers::claude_auth::enrolled_default(account, &home) => {
+                vapor_providers::claude_auth::inherited_profile()
+                    .unwrap_or_else(|| home.join(".claude"))
+            }
+            None => return None,
+        };
+        if !profile.is_absolute()
+            || !profile.is_dir()
+            || !crate::trail::local_enrollment(account, self.host_id())
+        {
+            return None;
+        }
+        let unique_local = self
+            .inner
+            .ledger
+            .read()
+            .await
+            .accounts()
+            .filter(|other| {
+                other.provider == ProviderKind::Claude
+                    && other.config_dir == account.config_dir
+                    && crate::trail::local_enrollment(other, self.host_id())
+            })
+            .count()
+            == 1;
+        if !unique_local {
+            return None;
+        }
+        let bin = vapor_providers::claude_auth::bin();
+        let payer = |status: serde_json::Value| crate::probe::claude_reset_payer(&status, &profile);
+        let before = crate::trail::claude_status(&bin, &profile)
+            .await
+            .and_then(payer)?;
+        let reading = crate::probe::probe_claude_usage_native(
+            &bin,
+            account.config_dir.as_deref(),
+            Self::now_secs(),
+        )
+        .await?;
+        let after = crate::trail::claude_status(&bin, &profile)
+            .await
+            .and_then(payer)?;
+        (before == after).then_some((before, reading.snapshot))
+    }
+
+    async fn plugin_reset_usage(
+        &self,
+        account: &AccountRecord,
+    ) -> Option<vapor_proto::UsageSnapshot> {
+        if account.provider == ProviderKind::Claude {
+            return self
+                .claude_reset_reading(account)
+                .await
+                .map(|(_, usage)| usage);
+        }
+        let accounts: Vec<_> = self
+            .inner
+            .ledger
+            .read()
+            .await
+            .accounts()
+            .filter(|row| crate::trail::local_enrollment(row, self.host_id()))
+            .cloned()
+            .collect();
+        let targets = BTreeSet::from([account.id.clone()]);
+        let (readings, _) = crate::probe::probe_observations(
+            &accounts,
+            &self.effective_home_dir(),
+            Self::now_secs(),
+            &crate::probe::resolve_agy_bin(),
+            "claude",
+            "codex",
+            crate::probe::ProbeScope {
+                collect_identity: true,
+                rotation: Some(&targets),
+            },
+        )
+        .await;
+        readings
+            .into_iter()
+            .find(|reading| reading.native && reading.identity.is_some())?
+            .account
+            .usage
+    }
+
     /// Attempts to claim an earned reset for `account_id` via native Codex RPC or a
     /// configured capability plugin (`claim_reset:<provider>`).
     pub async fn claim_reset(
@@ -6124,19 +6217,50 @@ impl DaemonState {
         if has_runnable_plugin
             && let Some(manifest) = self.inner.plugins.capability_provider(&capability)
         {
+            use vapor_providers::reset_eligibility::{KEEP_RESET_REASON, ResetEligibility};
             let plugin_name = manifest.name.clone();
+            let usage = self.plugin_reset_usage(&account).await;
+            let now = Self::now_secs();
+            let deadline = usage.as_ref().map_or(0, |usage| {
+                ResetEligibility::from_native(usage, now).weekly_until()
+            });
+            if self.inner.ledger.read().await.account_revision(account_id) != Some(revision)
+                || deadline <= Self::now_secs()
+            {
+                return Ok(ClaimResetResponse {
+                    account_id: account.id,
+                    provider: account.provider,
+                    status: ClaimResetStatus::NotClaimed,
+                    reason: Some(KEEP_RESET_REASON.into()),
+                    reason_code: None,
+                    claim_url: None,
+                    source: format!("plugin:{plugin_name}"),
+                });
+            }
+            let reset_at = usage
+                .as_ref()
+                .and_then(|usage| usage.weekly.as_ref())
+                .and_then(|window| window.resets_at_secs)
+                .expect("verified weekly window");
             let request = PluginActionRequest::ClaimReset {
-                idempotency_key: format!("claim-{}-{}", account.id.0, Self::now_secs()),
-                account: account.clone(),
+                idempotency_key: format!("claim-{}-{reset_at}", account.id.0),
+                account: AccountRecord {
+                    usage,
+                    ..account.clone()
+                },
                 claim_url: None,
             };
 
-            match self
-                .inner
-                .plugins
-                .invoke_action(&capability, &request)
-                .await
-            {
+            let max_wait = Duration::from_secs(deadline.saturating_sub(Self::now_secs()));
+            let result = tokio::time::timeout(
+                max_wait,
+                self.inner.plugins.invoke_action(&capability, &request),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err("Reset outcome is uncertain. Refresh usage before asking again.".into())
+            });
+            match result {
                 Ok((resolved_name, resp)) => {
                     if resp.status == ClaimResetStatus::Submitted {
                         crate::probe::invalidate_claude_reset_cache(&account.id.0);
@@ -6186,36 +6310,14 @@ impl DaemonState {
                 .unwrap_or_else(|| default_home_dir().join(".config").join("vapor"));
             let journal_path = state_dir.join("claude-resets.json");
             let account_id_str = account.id.0.clone();
-            let profile = account.config_dir.as_deref().map(Path::new);
-            let unique_local = crate::trail::local_enrollment(&account, self.host_id())
-                && self
-                    .inner
-                    .ledger
-                    .read()
-                    .await
-                    .accounts()
-                    .filter(|other| {
-                        other.provider == ProviderKind::Claude
-                            && other.config_dir == account.config_dir
-                            && crate::trail::local_enrollment(other, self.host_id())
-                    })
-                    .count()
-                    == 1;
-            let payer = match profile {
-                Some(profile) if unique_local && profile.is_absolute() && profile.is_dir() => {
-                    crate::trail::claude_status(&vapor_providers::claude_auth::bin(), profile)
-                        .await
-                        .and_then(|status| crate::probe::claude_reset_payer(&status, profile))
-                }
-                _ => None,
-            };
-            let Some(payer) = payer else {
+            let Some((payer, usage)) = self.claude_reset_reading(&account).await else {
                 return Ok(ClaimResetResponse {
                     account_id: account.id,
                     provider: account.provider,
                     status: ClaimResetStatus::Unavailable,
                     reason: Some(
-                        "Verify this profile's Claude sign-in before claiming its reset.".into(),
+                        "Verify this profile’s Claude sign-in and usage before claiming its reset."
+                            .into(),
                     ),
                     reason_code: None,
                     claim_url: None,
@@ -6228,16 +6330,15 @@ impl DaemonState {
                     "Account changed during reset verification",
                 ));
             }
-            let now = Self::now_secs();
-            let window_key = account
-                .usage
+            let window_key = usage
+                .weekly
                 .as_ref()
-                .and_then(|u| u.weekly.as_ref())
-                .and_then(|w| w.resets_at_secs)
-                .map(|ts| ts.to_string())
-                .unwrap_or_else(|| (now / 86_400).to_string());
-
+                .and_then(|window| window.resets_at_secs)
+                .map_or_else(String::new, |at| at.to_string());
             let outcome = crate::blocking::run(move || {
+                let now = Self::now_secs();
+                let eligibility =
+                    vapor_providers::reset_eligibility::ResetEligibility::from_native(&usage, now);
                 vapor_providers::claude_reset::claim_claude_reset_via_browser(
                     &browser_url,
                     browser_token.as_deref(),
@@ -6247,6 +6348,8 @@ impl DaemonState {
                     &journal_path,
                     now,
                     Duration::from_secs(30),
+                    requester,
+                    eligibility,
                 )
             })
             .await
@@ -6273,6 +6376,18 @@ impl DaemonState {
                 reason_code: None,
                 claim_url: outcome.claim_url,
                 source: "native:claude-browser".to_string(),
+            });
+        }
+
+        if account.provider == ProviderKind::Antigravity {
+            return Ok(ClaimResetResponse {
+                account_id: account.id,
+                provider: account.provider,
+                status: ClaimResetStatus::Unavailable,
+                reason: Some("Antigravity refreshes usage on its quota schedule. Check `/usage` for the next refresh.".into()),
+                reason_code: None,
+                claim_url: None,
+                source: "none".into(),
             });
         }
 
