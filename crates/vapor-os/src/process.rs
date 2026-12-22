@@ -620,6 +620,24 @@ pub fn thread_cpu_time() -> Option<Duration> {
     }
 }
 
+/// Asks the system to run this thread before background work. A Mac that builds and tests in
+/// other windows otherwise answers a key press tens of milliseconds late. Linux already shares
+/// the processor fairly between terminal sessions, so nothing is asked there.
+pub fn raise_priority() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: the call takes two plain values and changes only the calling thread.
+        unsafe {
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
+                == 0
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// The resident set a Linux `/proc/<pid>/status` file reports, in bytes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn resident_bytes(status: &str) -> Option<u64> {
@@ -830,6 +848,13 @@ fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_mac_runs_a_thread_before_others() {
+        // On a thread of its own, so that the other tests keep theirs.
+        let raised = std::thread::spawn(raise_priority).join().unwrap();
+        assert_eq!(raised, cfg!(target_os = "macos"));
+    }
 
     #[cfg(unix)]
     #[test]
