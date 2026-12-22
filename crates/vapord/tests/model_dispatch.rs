@@ -14,12 +14,19 @@ use vapord::DaemonState;
 
 /// Asks as the person to start `prompt` with `choice` on `host`.
 async fn start(app: &Router, host: &str, choice: &str, prompt: &str) -> (u16, Value) {
-    let body = json!({
+    send(app, &body(host, choice, prompt)).await
+}
+
+fn body(host: &str, choice: &str, prompt: &str) -> Value {
+    json!({
         "host_id": host,
         "prompt": prompt,
         "cwd": std::env::var("HOME").unwrap(),
         "route": {"choice": choice, "ultra": false},
-    });
+    })
+}
+
+async fn send(app: &Router, body: &Value) -> (u16, Value) {
     let request = Request::post("/v2/dispatch")
         .header("content-type", "application/json")
         .header("authorization", "Bearer local-person")
@@ -71,6 +78,12 @@ fi
             output.status.success() && stdout.contains("1 passed"),
             "{stdout} {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        // The session that named an attached file said that it left the file out.
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            log.contains("the session starts without the attached file"),
+            "{log}"
         );
         return;
     };
@@ -187,7 +200,10 @@ esac
     assert!(state.list_tasks().is_empty());
     std::fs::remove_file(home.join("unreadable")).unwrap();
     std::fs::remove_file(home.join("withdrawn")).unwrap();
-    let (status, receipt) = start(&app, &host.0, "hydrogen", prompt).await;
+    // Vapor stores no files, so a start that names one opens without it.
+    let mut attached = body(&host.0, "hydrogen", prompt);
+    attached["capture"] = json!({"kind":"text","data":"YWJj"});
+    let (status, receipt) = send(&app, &attached).await;
     assert_eq!(status, 200, "{receipt}");
     let task = &receipt["task"];
     assert_eq!(task["rex_block"], "rex-b");
