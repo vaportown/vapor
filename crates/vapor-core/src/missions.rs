@@ -886,27 +886,33 @@ impl<'a> Work<'a> {
             self.step.manager.turn = None;
             self.step.manager.voided += 1;
         }
-        if self.active() {
+        if mission.status != Status::Archived {
             self.back();
         }
     }
 
-    /// The person resumed or reopened the mission. If its chat was closed with it, the chat
-    /// comes back too.
+    /// The person brought the mission back. If its chat was closed with it, the chat comes
+    /// back too. The chat of a paused mission opens only when the person wants to see it.
     fn back(&mut self) {
         let chat = self.seen(self.view.mission.chat.as_ref());
-        let closed = chat.is_some_and(|s| matches!(s.doing, Doing::Closed(_)));
+        let closed = chat.is_none_or(|s| matches!(s.doing, Doing::Closed(_)));
+        let active = self.active();
         let m = &mut self.step.manager;
-        // Vapor's own close is still under way.
-        if (!m.archived && m.group.is_none()) || (m.chat.closing && chat.is_some() && !closed) {
+        let back = m.archived || (active && m.group.is_some());
+        // Vapor's own close may still be under way.
+        if !back || (m.chat.closing && !closed) {
             return;
         }
         (m.archived, m.chat.closing) = (false, false);
+        m.chat.dealt = closed;
+        if !active {
+            return;
+        }
         if m.group.take() == Some(Group::Asked) {
             self.step.withdraw.push(GROUP.into());
         }
         if closed {
-            (m.chat.dealt, m.chat.tries) = (true, 0);
+            m.chat.tries = 0;
             self.open_chat();
         }
     }
@@ -982,7 +988,7 @@ impl<'a> Work<'a> {
             key: format!("{}-chat-{}", self.view.mission.id, chat.panes + 1),
             since: self.view.now,
             asked: false,
-            fresh: chat.tries == 2,
+            fresh: chat.tries == 2 || self.view.mission.chat.is_none(),
         });
     }
 
@@ -1776,6 +1782,7 @@ fn reasons(due: bool, waking: &[&Entry]) -> String {
         let reason = match entry.kind {
             EntryKind::Brief => "The brief changed.",
             EntryKind::Answer => "The person answered.",
+            EntryKind::Message if entry.author == Author::Person => "The person wrote.",
             EntryKind::Message => "Another mission wrote.",
             EntryKind::Problem => "Something went wrong.",
             EntryKind::Result => "A worker finished.",

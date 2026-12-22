@@ -876,6 +876,7 @@ fn only_the_person_brings_back_what_the_person_closed() {
     let mut bed = Bed::checked();
     bed.hire();
     bed.does(W1, Doing::Closed(How::Person));
+    bed.look();
     bed.wait(30);
     assert_eq!(bed.turn().why, "The person decided something.");
     bed.answer(bed.now + DAY, false, vec![tell("w1", "Go on.")]);
@@ -1093,6 +1094,35 @@ fn an_archived_mission_closes_and_a_reopened_one_gets_its_chat_back() {
     bed.wait(90);
     assert_eq!(bed.mission.status, Status::Active);
     assert!(bed.todo().is_empty());
+}
+
+#[test]
+fn looking_at_an_archived_mission_doesnt_archive_it_again() {
+    let mut bed = Bed::checked();
+    bed.set(Status::Archived);
+    bed.does(CHAT, Doing::Closed(How::Person));
+    bed.wait(DAY);
+    // The person opens it from the list, which pauses it. Its chat takes a moment.
+    bed.set(Status::Paused);
+    bed.wait(90);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert!(bed.todo().is_empty(), "the person opens this chat");
+    bed.does(CHAT, Doing::Idle { since: bed.now });
+    bed.look();
+    bed.does(CHAT, Doing::Closed(How::Person));
+    bed.look();
+    bed.wait(60);
+    assert_eq!(bed.mission.status, Status::Archived);
+}
+
+#[test]
+fn a_mission_without_a_chat_gets_one_when_it_is_reopened() {
+    let mut bed = Bed::checked();
+    bed.mission.chat = None;
+    bed.set(Status::Archived);
+    assert!(!bed.busy);
+    bed.set(Status::Active);
+    assert_eq!(bed.todo(), [open_chat("m-1-chat-2", None)]);
 }
 
 #[test]
