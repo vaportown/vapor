@@ -136,8 +136,10 @@ mod device {
             Ok(termios::tcsetattr(&self.tty, OptionalActions::Now, &mode)?)
         }
 
-        /// Puts the modes back that the terminal had before.
+        /// Puts the modes back that the terminal had before. Answers that the terminal sent
+        /// too late for this program would otherwise land in the shell's next command.
         pub fn restore(&self) -> io::Result<()> {
+            termios::tcflush(&self.tty, termios::QueueSelector::IFlush)?;
             Ok(termios::tcsetattr(
                 &self.tty,
                 OptionalActions::Now,
@@ -244,7 +246,7 @@ mod device {
     }
 
     impl Stop {
-        pub fn stop(mut self) {
+        pub fn stop(&mut self) {
             self.stopped.store(true, SeqCst);
             // The reader is gone when this fails, and then there is no wait to end.
             let _ = self.ring.write(b".");
@@ -252,6 +254,13 @@ mod device {
     }
 
     impl Ear {
+        /// Forgets Ctrl+C in another program that had this terminal for a while. The signal
+        /// goes to every program in the foreground, and it was meant for that one.
+        pub fn forget_interrupt(&mut self) {
+            let interrupt = SIGINT.unsigned_abs() as usize;
+            let _ = self.ended.compare_exchange(interrupt, 0, SeqCst, SeqCst);
+        }
+
         /// Sleeps until something happens, and puts input into `buffer`.
         pub fn wait(&mut self, buffer: &mut [u8]) -> Heard {
             loop {
@@ -268,7 +277,7 @@ mod device {
                 if !bell.is_empty() {
                     // One read takes every ring so far, so ten resizes are one event.
                     let _ = self.bell.read(&mut [0; 64]);
-                    if self.stopped.load(SeqCst) {
+                    if self.stopped.swap(false, SeqCst) {
                         return Heard::Stopped;
                     }
                     return match i32::try_from(self.ended.load(SeqCst)) {
@@ -346,12 +355,16 @@ mod device {
     }
 
     impl Stop {
-        pub fn stop(self) {
-            match self {}
+        pub fn stop(&mut self) {
+            match *self {}
         }
     }
 
     impl Ear {
+        pub fn forget_interrupt(&mut self) {
+            match *self {}
+        }
+
         pub fn wait(&mut self, _buffer: &mut [u8]) -> Heard {
             match *self {}
         }
@@ -405,7 +418,7 @@ mod tests {
         assert_eq!((size.cols, size.rows), (80, 24));
         assert_eq!((size.width, size.height), (800, 480));
         terminal.raw().unwrap();
-        let (mut ear, stop) = terminal.listen().unwrap();
+        let (mut ear, mut stop) = terminal.listen().unwrap();
         let mut buffer = [0; 8];
 
         let mut keys = pair.master.take_writer().unwrap();
@@ -416,12 +429,28 @@ mod tests {
         signal_hook::low_level::raise(signal_hook::consts::SIGWINCH).unwrap();
         assert_eq!(ear.wait(&mut buffer), Heard::Resized);
 
+        // An editor had the terminal for a while, and Ctrl+C was meant for it.
         stop.stop();
         assert_eq!(ear.wait(&mut buffer), Heard::Stopped);
+        signal_hook::low_level::raise(signal_hook::consts::SIGINT).unwrap();
+        ear.forget_interrupt();
+        assert_eq!(ear.wait(&mut buffer), Heard::Resized);
 
+        signal_hook::low_level::raise(signal_hook::consts::SIGTERM).unwrap();
+        let end = Heard::End(signal_hook::consts::SIGTERM);
+        assert_eq!(ear.wait(&mut buffer), end);
+
+        drop(ear);
         let (mut ear, _stop) = terminal.listen().unwrap();
         drop(keys);
         drop(pair);
-        assert_eq!(ear.wait(&mut buffer), Heard::HungUp);
+        // The writer sends an end of input when it closes, which may still arrive.
+        let last = loop {
+            match ear.wait(&mut buffer) {
+                Heard::Bytes(_) => {}
+                other => break other,
+            }
+        };
+        assert_eq!(last, Heard::HungUp);
     }
 }

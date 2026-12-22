@@ -382,7 +382,12 @@ mod tests {
 
     fn one(bytes: &[u8]) -> Input {
         let mut all = read(bytes);
-        assert_eq!(all.len(), 1, "{:?}: {all:?}", String::from_utf8_lossy(bytes));
+        assert_eq!(
+            all.len(),
+            1,
+            "{:?}: {all:?}",
+            String::from_utf8_lossy(bytes)
+        );
         all.remove(0)
     }
 
