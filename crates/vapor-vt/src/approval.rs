@@ -103,12 +103,19 @@ pub struct ApprovalRequest {
 
 /// A request as a person reads it away from the client. Together, the two hold every row
 /// that the client drew between the request's title and its question.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Shown {
     /// What the client wants to do, such as `Run cargo test`.
     pub text: String,
     /// The rows that `text` leaves out, as the client drew them.
     pub detail: Option<String>,
+}
+
+// The rows name threads, terminals, and files, which stay out of diagnostics.
+impl std::fmt::Debug for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shown").finish_non_exhaustive()
+    }
 }
 
 /// A display limit that kept Vapor from reading the request.
@@ -1538,15 +1545,25 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
     if summary.is_empty() {
         return None;
     }
+    let command_row = details
+        .iter()
+        .position(|row| row.trim().starts_with("$ "))
+        .unwrap_or(details.len());
+    // However the client pads its own labels, they read the same.
+    let drawn: Vec<String> = details
+        .iter()
+        .enumerate()
+        .map(|(at, row)| match field_label(row.trim()) {
+            Some((label @ ("Thread" | "Environment"), value)) if at < command_row => {
+                format!("{label}: {value}")
+            }
+            _ => row.to_string(),
+        })
+        .collect();
+    let drawn: Vec<&str> = drawn.iter().map(String::as_str).collect();
     let told = match kind {
         ApprovalKind::Command => match fields.iter().find(|(label, _)| label == "$") {
-            Some((_, command)) => {
-                let at = details
-                    .iter()
-                    .position(|row| row.trim().starts_with("$ "))
-                    .unwrap_or_default();
-                Some(told_command(command, &details[at..]))
-            }
+            Some((_, command)) => Some(told_command(command, &details[command_row..])),
             None => strip_prefix_ci(question, "Would you like to send input to ").map(|target| {
                 (
                     format!("Send input to {}", target.trim_end_matches('?')),
@@ -1579,7 +1596,7 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
         unclear,
         readings,
         shortcut: None,
-        shown: told.and_then(|told| shown(told, details, cols)),
+        shown: told.and_then(|told| shown(told, &drawn, cols)),
     })
 }
 
@@ -2616,7 +2633,8 @@ fn antigravity_command(
         unclear,
         readings,
         shortcut: None,
-        shown: shown(told, dialog, cols),
+        // With no rule above it, the dialog may have scrolled off the top.
+        shown: rule.and_then(|_| shown(told, dialog, cols)),
     })
 }
 

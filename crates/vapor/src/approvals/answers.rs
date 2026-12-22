@@ -291,10 +291,14 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq)]
     enum Screen {
-        Menu(ApprovalRequest),
+        Menu(Box<ApprovalRequest>),
         OtherDialog,
         Blank,
         Working,
+    }
+
+    fn asks(menu: ApprovalRequest) -> Screen {
+        Screen::Menu(Box::new(menu))
     }
 
     /// What goes wrong between reading the screen and writing a key.
@@ -371,7 +375,7 @@ mod tests {
         /// A world whose client asks for leave, read twice by the loop.
         fn asking(mode: ApprovalMode, menu: ApprovalRequest) -> Self {
             let mut world = Self::new(mode, 0);
-            world.draw(Screen::Menu(menu));
+            world.draw(asks(menu));
             world.pass(Glitch::None);
             world.pass(Glitch::None);
             world
@@ -569,7 +573,7 @@ mod tests {
             if self.pick(4) == 0 {
                 menu.selected = menu.choice_count - 1;
             }
-            Screen::Menu(menu)
+            asks(menu)
         }
 
         fn walk(&mut self) {
@@ -701,7 +705,7 @@ mod tests {
         // A mission's private reply can be part of the request.
         let mut world = World::new(ApprovalMode::Off, 0);
         world.facts.private_mailbox = true;
-        world.draw(Screen::Menu(whole));
+        world.draw(asks(whole));
         world.finish();
         assert_eq!(world.offer(), None);
     }
@@ -732,7 +736,7 @@ mod tests {
         let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
         let earlier = world.offer().unwrap();
         // The same command, asked for another reason.
-        world.draw(Screen::Menu(menu("cargo test", Some("Reason: Publish"), 3)));
+        world.draw(asks(menu("cargo test", Some("Reason: Publish"), 3)));
         world.pass(Glitch::None);
         world.pass(Glitch::None);
         let later = world.offer().unwrap();
