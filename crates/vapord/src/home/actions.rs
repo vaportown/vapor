@@ -11,7 +11,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use vapor_core::dispatch::check_direct_prompt;
-use vapor_core::naming::title_from_intent;
+use vapor_core::naming::{tidy_title, title_from_intent};
 pub(crate) use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Choice, Client, Effort, Family, HomeReply, Refusal, Role};
 use vapor_proto::missions::{self, mission_of};
@@ -93,31 +93,34 @@ pub(crate) async fn open(_state: &DaemonState, _session: String, _from: Option<S
 /// that nothing started and nothing will.
 pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String, No> {
     let state = state.clone();
-    // A start that Rex has goes on when the screen that asked for it is gone.
+    // A start goes on when the screen that asked for it is gone.
     let begun = crate::spawn_background(async move {
         let id = session_id(&new.key);
         let _turn = state.session_turn().lock().await;
-        let task = match state.get_task(&id) {
-            Some(task) if ran(&state, &task).await => return Ok(id),
-            Some(task) => {
-                let again = |task: &mut TaskRecord| task.state = TaskState::Launching;
-                state.change_session(&id, again).await;
-                task
-            }
-            None => {
-                let task = record(&state, id, new)?;
-                rex_link::ready(&state).await?;
-                state.add_session(task.clone()).await.map_err(|error| {
-                    eprintln!("vapord: could not write a session: {error}");
-                    No::new(Refusal::Failed, "Vapor couldn't save the new session.")
-                })?;
-                task
-            }
-        };
+        let known = state.get_task(&id);
+        if known.as_ref().is_some_and(TaskRecord::has_launch_evidence) {
+            return Ok(id);
+        }
+        let task = record(&state, id, new).await?;
+        rex_link::ready(&state).await?;
+        if known.is_some() {
+            // Rex refused the first try. The person may have changed the prompt since.
+            let again = |known: &mut TaskRecord| known.clone_from(&task);
+            state.change_session(&task.id, again).await;
+        } else if let Err(error) = state.add_session(task.clone()).await {
+            eprintln!("vapord: could not write a session: {error}");
+            let say = "Vapor couldn't save the new session.";
+            return Err(No::new(Refusal::Failed, say));
+        }
         launch(&state, &task).await?;
         Ok(task.id)
     });
-    let failed = |_| Err(No::new(Refusal::Failed, "Vapor couldn't start the session."));
+    let failed = |_| {
+        Err(No::new(
+            Refusal::Failed,
+            "Vapor couldn't start the session.",
+        ))
+    };
     begun.await.unwrap_or_else(failed)
 }
 
@@ -133,7 +136,7 @@ fn session_id(key: &str) -> String {
     format!("task-{digits}")
 }
 
-fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord, No> {
+async fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord, No> {
     let folder = Path::new(&new.folder);
     if !folder.is_absolute() || !folder.is_dir() {
         let say = format!("There is no folder {}.", new.folder);
@@ -146,7 +149,12 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     let project = folder.file_name().unwrap_or(folder.as_os_str());
     let project = project.to_string_lossy().into_owned();
     // Rex shows the title, and a prompt may begin with a key or a password.
-    let title = (new.title).or_else(|| title_from_intent(&scrub(&new.prompt)));
+    let words = scrub(new.title.as_ref().unwrap_or(&new.prompt));
+    let words = state.checked_name_text(words).await.unwrap_or_default();
+    let title = match new.title {
+        Some(_) => tidy_title(&words),
+        None => title_from_intent(&words),
+    };
     let started = Started {
         family: new.family,
         effort: new.effort,
@@ -191,19 +199,13 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     })
 }
 
-/// Whether a wrapper ever claimed this session. After a no, none will until the next
-/// [`launch`].
-async fn ran(state: &DaemonState, task: &TaskRecord) -> bool {
-    let (home, id) = (state.effective_home_dir(), task.id.clone());
-    let unclaimed = move || mission_receipts::fence(&home, &id);
-    task.has_launch_evidence() || !crate::blocking::run(unclaimed).await.unwrap_or(false)
-}
-
-/// Opens the pane of a session whose record is written.
+/// Opens the pane of a session whose record is written. Its key is the session's ID, so Rex
+/// opens one pane even when Vapor asks again after a lost answer.
 async fn launch(state: &DaemonState, task: &TaskRecord) -> Result<(), No> {
     let (home, id) = (state.effective_home_dir(), task.id.clone());
-    let free = crate::blocking::run(move || mission_receipts::allow(&home, &id)).await;
-    if matches!(free, Ok(Ok(false))) {
+    let allowed = crate::blocking::run(move || mission_receipts::allow(&home, &id)).await;
+    // Its wrapper is running.
+    if matches!(allowed, Ok(Ok(false))) {
         return Ok(());
     }
     let client = match Started::of(task) {
@@ -267,3 +269,7 @@ pub(crate) async fn reopen(
 pub(crate) async fn close(_state: &DaemonState, _session: &str) -> Result<(), No> {
     Err(No::not_built())
 }
+
+#[cfg(test)]
+#[path = "actions_tests.rs"]
+mod tests;

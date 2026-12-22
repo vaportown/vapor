@@ -103,7 +103,10 @@ impl OurGroup {
 /// What came of a new pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Opened {
-    Pane { group: String, block: String },
+    Pane {
+        group: String,
+        block: String,
+    },
     /// Rex got the request, and nobody knows what it did. The pane may still appear.
     Unsure,
 }
@@ -393,9 +396,6 @@ impl Marks {
     }
 
     fn write(&self, file: &Path) -> io::Result<()> {
-        if let Some(folder) = file.parent().filter(|folder| !folder.is_dir()) {
-            private_file::create_dir(folder, true)?;
-        }
         vapor_telemetry::fsutil::write_private_atomic(file, &serde_json::to_vec(self)?)
     }
 
@@ -514,9 +514,15 @@ struct Ended {
 /// Connects to Rex, and again whenever the connection ends, for as long as the daemon runs.
 pub(crate) fn keep_open(state: &DaemonState) {
     let (hurry, hurried) = sync_channel(1);
+    let marks = marks_file(&state.effective_home_dir());
+    if let Some(folder) = marks.parent().filter(|folder| !folder.is_dir())
+        && let Err(error) = private_file::create_dir(folder, true)
+    {
+        eprintln!("vapord: could not make {}: {error}", folder.display());
+    }
     {
         let mut now = state.rex_link().now();
-        now.marks = Marks::read(&marks_file(&state.effective_home_dir()));
+        now.marks = Marks::read(&marks);
         now.hurry = Some(hurry);
     }
     let find = state.weak();
@@ -592,14 +598,18 @@ impl Pause {
     /// Ends early when Rex appears, or when somebody asks for something. False: the daemon is
     /// gone.
     fn wait(&self, hurried: &Receiver<()>) -> bool {
-        let there = || self.socket.as_ref().is_some_and(|socket| socket.exists());
-        let (began, was_there) = (Instant::now(), there());
+        // A server that starts makes its socket anew.
+        let made = || fs::metadata(self.socket.as_ref()?).ok()?.modified().ok();
+        let (began, before) = (Instant::now(), made());
         while let Some(left) = self.next.checked_sub(began.elapsed()) {
             match hurried.recv_timeout(left.min(Duration::from_secs(2))) {
                 Ok(()) => return true,
                 Err(RecvTimeoutError::Disconnected) => return false,
-                Err(RecvTimeoutError::Timeout) if there() && !was_there => return true,
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    if made().is_some_and(|made| Some(made) != before) {
+                        return true;
+                    }
+                }
             }
         }
         true
@@ -676,11 +686,7 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
 
 /// A fresh named pipe that only this user can open.
 fn named_pipe(home: &Path) -> io::Result<PathBuf> {
-    let folder = home.join(".local/state/vapor");
-    if !folder.is_dir() {
-        private_file::create_dir(&folder, true)?;
-    }
-    let pipe = folder.join("rex.pipe");
+    let pipe = home.join(".local/state/vapor/rex.pipe");
     match fs::remove_file(&pipe) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}

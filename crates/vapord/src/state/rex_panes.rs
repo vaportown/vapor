@@ -186,6 +186,7 @@ impl DaemonState {
             tasks.refresh_synced(&record.id, Some(record.clone()));
         }
         self.publish_if_present(record);
+        crate::home::touch(self);
         Ok(())
     }
 
