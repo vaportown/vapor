@@ -316,6 +316,21 @@ pub struct Chapter {
     pub at: Secs,
 }
 
+/// Whether Vapor writes chapter summaries. A yes sends text from the sessions of every client
+/// to Claude Sonnet, which the person's Claude logins pay for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Summaries {
+    /// Nobody said yes or no.
+    NotAsked,
+    /// The person said no, or has no Claude login that could pay.
+    Off,
+    On,
+}
+
+/// The most that summaries use in a day. One fuel is one US cent at the price of the API.
+pub const SUMMARY_FUEL: u32 = 20;
+
 // ---- Needs you ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -440,8 +455,8 @@ pub struct Mission {
 
 // ---- Usage ----
 
-/// The one line above the logins. `vapor_core::usage_outlook` turns it into words,
-/// because the words depend on the reader's clock.
+/// The one line above the logins. The screen turns it into words, because they depend on
+/// the reader's clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "is", rename_all = "snake_case")]
 pub enum Outlook {
@@ -449,6 +464,8 @@ pub enum Outlook {
     NotSetUp,
     /// Every login is on hold or signed out.
     NoneUsable,
+    /// A login is ready, and no usage has been read from it so far.
+    NotRead,
     /// At the recent speed, every login is empty at `at` and stays so until `resets`.
     Depleted {
         at: Secs,
@@ -503,6 +520,9 @@ pub enum LoginState {
     },
     /// This client allows one signed-in login at a time, and another one is active.
     Parked,
+    /// A mission is active, and what is left is held for its manager. A session gets this
+    /// login only when a person allows it.
+    Kept,
     /// Never read.
     Unknown,
 }
@@ -573,6 +593,7 @@ pub struct Home {
     pub sessions: Vec<Session>,
     /// Every chapter of the sessions above.
     pub chapters: Vec<Chapter>,
+    pub summaries: Summaries,
     /// The queue, in the order to answer it.
     pub needs: Vec<Need>,
     pub missions: Vec<Mission>,
@@ -600,6 +621,8 @@ pub struct HomeChange {
     /// New or changed chapters.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub chapters: Vec<Chapter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summaries: Option<Summaries>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs: Option<Vec<Need>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -633,6 +656,7 @@ impl Home {
             groups: Vec::new(),
             sessions: Vec::new(),
             chapters: Vec::new(),
+            summaries: Summaries::Off,
             needs: Vec::new(),
             missions: Vec::new(),
             usage: Usage {
@@ -685,6 +709,7 @@ impl Home {
         }
         put(&mut self.rex, change.rex);
         put(&mut self.groups, change.groups);
+        put(&mut self.summaries, change.summaries);
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
         put(&mut self.usage, change.usage);
@@ -730,6 +755,7 @@ impl Home {
                 .filter(|c| read.get(&(c.session.as_str(), c.number)) != Some(c))
                 .cloned()
                 .collect(),
+            summaries: new(&self.summaries, &next.summaries),
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
             usage: new(&self.usage, &next.usage),
@@ -830,6 +856,10 @@ pub enum HomeRequest {
     FindClosed {
         words: String,
     },
+    /// The person's yes or no to chapter summaries.
+    Summaries {
+        on: bool,
+    },
 }
 
 /// Why nothing happened. `HomeReply::Refused` carries the words to show.
@@ -912,6 +942,7 @@ mod tests {
         old.chapters = vec![chapter("a", 1, "Start"), chapter("b", 1, "Start")];
         let mut next = old.clone();
         next.rex = Rex::Connected;
+        next.summaries = Summaries::On;
         next.sessions = vec![session("a", "Renamed"), session("c", "Three")];
         next.chapters = vec![chapter("a", 1, "Start"), chapter("a", 2, "More")];
 

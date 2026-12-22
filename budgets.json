@@ -89,12 +89,6 @@
       "goal": 80,
       "note": "Same updates and measurements as the durable event log in an in-memory database. Track mapping, envelope, and SQL work independently of filesystem latency. Keep this below the prior 180 us file-backed limit with synchronous NORMAL."
     },
-    "trigger_eval_us_p95": {
-      "max": 60,
-      "unit": "us",
-      "goal": 40,
-      "note": "p95 time to decide one recorded session.ended event against 1,000 triggers, the evaluator's pure work per event with no store reads (release), best of three runs of 400 events. A tenth of the triggers listen for the event's type, half of those with a data pattern. Measured 20.6 us on idle Apple silicon; the limit allows for the slowest hosted runner class."
-    },
     "search_index_turn_us_p95": {
       "max": 350,
       "unit": "us",

@@ -439,64 +439,6 @@ async fn a_write_naming_a_session_is_recorded_as_that_sessions() {
     );
 }
 
-// A built-in trigger keeps its name and definition: no route edits, renames, or
-// removes one, and no trigger takes a `core.` name.
-#[tokio::test]
-async fn built_in_triggers_cannot_be_edited_renamed_or_removed() {
-    let state = crate::refusing_state();
-    let addr = serve(state.clone()).await;
-    state.start_notifications().abort();
-    let definition = |name: &str| json!({"name": name, "on": [{"event": "session.ended"}], "do": [{"emit": "x"}]});
-    let command = |rid: &str, command: &str, target: Option<&str>, definition: Option<Value>| {
-        let mut body = json!({"request_id": rid, "command": command});
-        if let Some(target) = target {
-            body["trigger"] = json!(target);
-        }
-        if let Some(definition) = definition {
-            body["definition"] = definition;
-        }
-        body
-    };
-    let send = |body: Value| post_as(addr, TOKEN, "/v2/triggers/commands", body);
-    assert_eq!(
-        send(command("c1", "create", None, Some(definition("core.mine"))))
-            .await
-            .0,
-        403
-    );
-    assert_eq!(
-        send(command("c2", "create", None, Some(definition("mine"))))
-            .await
-            .0,
-        200
-    );
-    for (rid, cmd, target, def) in [
-        ("c3", "update", "mine", Some(definition("core.mine"))),
-        (
-            "c4",
-            "update",
-            "core.needs-you-here",
-            Some(definition("core.needs-you-here")),
-        ),
-        (
-            "c5",
-            "update",
-            "core.needs-you-here",
-            Some(definition("renamed")),
-        ),
-        ("c6", "remove", "core.problem", None),
-    ] {
-        let (status, body) = send(command(rid, cmd, Some(target), def)).await;
-        assert_eq!(status, 403, "{cmd} {target}: {body}");
-    }
-    assert_eq!(
-        send(command("c7", "disable", Some("core.problem"), None))
-            .await
-            .0,
-        200
-    );
-}
-
 // A refusal can finish the HTTP request without reaching the mock. In
 // that case Rex still owns the sender and waiting only for it hangs.
 async fn question_during_archive(

@@ -1,17 +1,16 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Desktop projection process. The daemon ships this executable beside vapord so the
-//! TypeScript compiler and JS interpreter stay outside the latency-sensitive daemon.
+//! Starting `vapor-plugin-host`, the program the daemon ships beside itself. Plugins
+//! and lenses are gone, so the daemon renders nothing through it. The functions that
+//! did are here, doing nothing, until their callers are removed. The request types
+//! stay for the program, which the old terminal still runs.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Stdio;
 use std::time::Duration;
 use vapor_proto::ViewNode;
 use vapor_store::{RegisteredPluginRecord, VaporStore};
-
-mod session_cache;
-pub use session_cache::{SessionHints, SessionSlotCache};
 
 static LOCAL_SOURCES: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
@@ -64,23 +63,30 @@ pub enum RenderAction {
         established: bool,
     },
 }
-pub fn session_slots(
-    db: &VaporStore,
-    slots: Vec<String>,
-    rows: Vec<(String, Value)>,
-) -> Result<Value, String> {
-    invoke(
-        db,
-        RenderAction::SessionSlots {
-            slots,
-            rows,
-            reuse: None,
-        },
-    )
+#[derive(Serialize, Deserialize)]
+pub struct SessionHints {
+    /// Opaque to the daemon. A replaced helper must confirm this version.
+    pub renderer: String,
+    /// Positions in this request after missing tasks have been removed.
+    pub unchanged: Vec<usize>,
 }
 
-pub fn workspace_pages(db: &VaporStore) -> Result<Vec<vapor_proto::WorkspacePage>, String> {
-    serde_json::from_value(invoke(db, RenderAction::WorkspacePages)?).map_err(|e| e.to_string())
+#[derive(Clone, Default)]
+pub struct SessionSlotCache {}
+
+impl SessionSlotCache {
+    pub fn render(
+        &self,
+        _db: &VaporStore,
+        _slots: Vec<String>,
+        _ids: Vec<String>,
+    ) -> Result<Value, String> {
+        Ok(Value::Object(Default::default()))
+    }
+}
+
+pub fn workspace_pages(_db: &VaporStore) -> Result<Vec<vapor_proto::WorkspacePage>, String> {
+    Ok(Vec::new())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,94 +105,40 @@ pub(crate) enum ProjectedPage {
     Found(Value),
 }
 
-pub fn workspace_page(
-    db: &VaporStore,
-    id: String,
-    owner: Option<String>,
-    project: &str,
-) -> Result<WorkspacePageLookup, String> {
-    workspace_page_result(db, id, owner, project)
-}
-
 pub(crate) fn workspace_page_result<T: serde::de::DeserializeOwned>(
-    db: &VaporStore,
-    id: String,
-    owner: Option<String>,
-    project: &str,
+    _db: &VaporStore,
+    _id: String,
+    _owner: Option<String>,
+    _project: &str,
 ) -> Result<T, String> {
-    let forum = if id == "forum" && owner.is_some() {
-        Some(Box::new(db.forum_snapshot(project)?))
-    } else {
-        None
-    };
-    serde_json::from_value(invoke(
-        db,
-        RenderAction::WorkspacePage { id, owner, forum },
-    )?)
-    .map_err(|e| e.to_string())
+    serde_json::from_value(Value::from("Missing")).map_err(|e| e.to_string())
 }
 
-pub fn plugin_page(db: &VaporStore, page: &str, state: Value) -> Result<ViewNode, String> {
-    serde_json::from_value(plugin_page_json(db, page, state)?).map_err(|e| e.to_string())
-}
-
-pub(crate) fn plugin_page_json(db: &VaporStore, page: &str, state: Value) -> Result<Value, String> {
-    invoke(
-        db,
-        RenderAction::Page {
-            page: page.into(),
-            state,
-        },
-    )
-}
-pub fn plugin_slots(
-    db: &VaporStore,
-    slot: &str,
-    rows: Vec<(Value, ViewNode)>,
-) -> Result<Vec<ViewNode>, String> {
-    plugin_slot_values(db, slot, rows)?
-        .into_iter()
-        .map(|node| serde_json::from_value(node).map_err(|e| e.to_string()))
-        .collect()
+pub(crate) fn plugin_page_json(
+    _db: &VaporStore,
+    _page: &str,
+    _state: Value,
+) -> Result<Value, String> {
+    Err("Plugins were removed from Vapor.".into())
 }
 
 pub(crate) fn plugin_slot_values(
-    db: &VaporStore,
-    slot: &str,
+    _db: &VaporStore,
+    _slot: &str,
     rows: Vec<(Value, ViewNode)>,
 ) -> Result<Vec<Value>, String> {
-    let count = rows.len();
-    if count > 128 {
-        return Err("maximum 128 rows per projection".into());
-    }
-    let value = invoke(
-        db,
-        RenderAction::Slots {
-            slot: slot.into(),
-            rows,
-        },
-    )?;
-    match value {
-        Value::Array(nodes) if nodes.len() == count => Ok(nodes),
-        _ => Err("plugin host returned an invalid slot batch".into()),
-    }
+    rows.into_iter()
+        .map(|(_, node)| serde_json::to_value(node).map_err(|e| e.to_string()))
+        .collect()
 }
+
 pub fn plugin_name(
-    db: &VaporStore,
-    context: Value,
-    established: bool,
+    _db: &VaporStore,
+    _context: Value,
+    _established: bool,
 ) -> Result<Option<vapor_proto::NameTaskOutput>, String> {
-    let (value, stderr) = invoke_reporting(
-        db,
-        RenderAction::Name {
-            context,
-            established,
-        },
-    )?;
-    for line in name_failures(&stderr) {
-        warn_once(line);
-    }
-    name_answer(value)
+    // No answer, so the daemon names the session with its own rules.
+    Ok(None)
 }
 
 /// How the helper starts each line about a `name_task` plugin it could not run.
@@ -272,205 +224,32 @@ pub(crate) fn name_fallback_message(established: bool) -> &'static str {
     }
 }
 
-/// Warn once per failure and naming outcome.
-pub(crate) fn warn_name_fallback(cause: &str, established: bool) -> Option<String> {
-    warn_once(format!(
-        "vapord: warning: the name_task plugins could not run ({}). {}",
-        log_safe(cause),
-        name_fallback_message(established)
-    ))
-}
-
-/// Distinct warning lines remembered; past this, one line says the rest are suppressed.
-const WARNING_CAP: usize = 256;
-
-#[derive(Default)]
-struct Warnings {
-    seen: std::collections::BTreeSet<String>,
-    full: bool,
-}
-
-impl Warnings {
-    /// What to print for `line`: the line the first time, nothing on a repeat, and once
-    /// the set is full, one line saying further warnings are suppressed, then nothing.
-    fn note(&mut self, line: String) -> Option<String> {
-        if self.seen.contains(&line) {
-            return None;
-        }
-        if self.seen.len() >= WARNING_CAP {
-            if self.full {
-                return None;
-            }
-            self.full = true;
-            return Some(format!(
-                "vapord: warning: {WARNING_CAP} different warnings seen; further warnings suppressed"
-            ));
-        }
-        self.seen.insert(line.clone());
-        Some(line)
-    }
-}
-
-/// Prints `line` to stderr the first time this process sees it, and returns what it
-/// printed. A warning about a cause that repeats on every rename is printed once.
-pub(crate) fn warn_once(line: String) -> Option<String> {
-    static SEEN: std::sync::Mutex<Warnings> = std::sync::Mutex::new(Warnings {
-        seen: std::collections::BTreeSet::new(),
-        full: false,
-    });
-    let printed = SEEN.lock().unwrap_or_else(|e| e.into_inner()).note(line);
-    if let Some(line) = &printed {
-        eprintln!("{line}");
-    }
-    printed
-}
-
-/// A naming plugin's answer, less any facet in the daemon's own `vapor.` namespace
-/// (`vapor.trigger`, `vapor.mission`, `vapor.routing`): those say what started a
-/// session and how it is counted, which only the daemon writes.
-fn name_answer(value: Value) -> Result<Option<vapor_proto::NameTaskOutput>, String> {
-    let mut answer: Option<vapor_proto::NameTaskOutput> =
-        serde_json::from_value(value).map_err(|e| e.to_string())?;
-    if let Some(answer) = &mut answer {
-        answer.facets.retain(|key, _| !key.starts_with("vapor."));
-    }
-    Ok(answer)
+pub(crate) fn warn_name_fallback(_cause: &str, _established: bool) -> Option<String> {
+    None
 }
 
 pub(crate) struct GeneratedArt {
     pub data: Vec<u8>,
     pub facet: Value,
 }
+
 impl GeneratedArt {
-    pub fn store(mut self, db: &VaporStore, previous: Option<&Value>) -> Result<Value, String> {
-        use sha2::{Digest, Sha256};
-        let previous_sha = previous.and_then(|facet| facet.get("icon_sha256")?.as_str());
-        let same = previous_sha.filter(|sha| *sha == format!("{:x}", Sha256::digest(&self.data)));
-        let sha = match same {
-            Some(sha) if db.get_blob(sha)?.is_some() => sha.to_owned(),
-            _ => db.put_blob("image/png", &self.data, crate::DaemonState::now_secs())?,
-        };
-        self.facet["icon_sha256"] = Value::String(sha);
+    pub fn store(self, _db: &VaporStore, _previous: Option<&Value>) -> Result<Value, String> {
         Ok(self.facet)
     }
 }
-pub fn procedural_icon(db: &VaporStore, seed: String) -> Result<Value, String> {
-    generate_procedural_art(db, seed, 128, None)?.store(db, None)
-}
+
 pub(crate) fn generate_procedural_art(
-    db: &VaporStore,
-    seed: String,
-    size_px: u32,
-    accent_hex: Option<String>,
+    _db: &VaporStore,
+    _seed: String,
+    _size_px: u32,
+    _accent_hex: Option<String>,
 ) -> Result<GeneratedArt, String> {
-    use base64::Engine;
-    let mut icon = invoke(
-        db,
-        RenderAction::Icon {
-            seed,
-            size_px: Some(size_px),
-            accent_hex,
-        },
-    )?;
-    let encoded = icon
-        .as_object_mut()
-        .and_then(|obj| obj.remove("png"))
-        .ok_or("missing procedural PNG")?;
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(encoded.as_str().ok_or("malformed PNG")?)
-        .map_err(|e| e.to_string())?;
-    Ok(GeneratedArt { data, facet: icon })
+    Err("Session icons were removed from Vapor.".into())
 }
 
-fn accepts_slot(plugin: &RegisteredPluginRecord, scopes: &[&str]) -> bool {
-    plugin.enabled
-        && !scopes.is_empty()
-        && plugin
-            .approved_permissions
-            .ui_slots
-            .iter()
-            .any(|slot| slot == "*" || scopes.contains(&slot.as_str()))
-}
-
-/// A person can replace the embedded namer by ejecting it or granting
-/// another extension its slot. Check both before skipping a name event.
-pub(crate) fn has_name_extension(db: &VaporStore) -> bool {
-    local_directory().is_some_and(|dir| dir.join("bonsai-namer/plugin.ts").is_file())
-        || db.list_registered_plugins().is_ok_and(|plugins| {
-            plugins
-                .iter()
-                .any(|plugin| accepts_slot(plugin, &["name_task"]))
-        })
-}
-
-fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
-    invoke_reporting(db, action).map(|(value, _)| value)
-}
-
-/// [`invoke`], with what the helper wrote to stderr.
-fn invoke_reporting(db: &VaporStore, action: RenderAction) -> Result<(Value, String), String> {
-    let background = matches!(
-        &action,
-        RenderAction::Name { .. } | RenderAction::Icon { .. }
-    );
-    let scopes: Vec<&str> = match &action {
-        RenderAction::Icon { .. } => vec![],
-        RenderAction::Name { .. } => vec!["name_task"],
-        RenderAction::WorkspacePages
-        | RenderAction::WorkspacePage { .. }
-        | RenderAction::Page { .. } => vec!["workspace.pages"],
-        RenderAction::Slots { slot, .. } => vec![slot.as_str()],
-        RenderAction::SessionSlots { slots, .. } => slots.iter().map(String::as_str).collect(),
-    };
-    let plugins = db
-        .list_registered_plugins()?
-        .into_iter()
-        .filter(|p| accepts_slot(p, &scopes))
-        .collect();
-    let mut request = RenderRequest { action, plugins };
-    let mut input = serde_json::to_string(&request).map_err(|e| e.to_string())?;
-    // Optional hints must never displace a valid request at the size limit.
-    if input.len() > 4 * 1024 * 1024
-        && let RenderAction::SessionSlots { reuse, .. } = &mut request.action
-        && reuse.take().is_some()
-    {
-        input = serde_json::to_string(&request).map_err(|e| e.to_string())?;
-    }
-    drop(request);
-    if input.len() > 4 * 1024 * 1024 {
-        return Err("projection input exceeds 4 MiB".into());
-    }
-    let (stdout, stderr) = wait_for_render(async move {
-        static UI_HOSTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-        static BACKGROUND_HOSTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-        let _permit = if background {
-            tokio::time::timeout(Duration::from_secs(5), BACKGROUND_HOSTS.acquire())
-                .await
-                .map_err(|_| "background plugin queue busy")?
-                .map_err(|_| "background plugin queue closed")?
-        } else {
-            UI_HOSTS.try_acquire().map_err(|_| "plugin hosts busy")?
-        };
-        run_helper_reporting(None, &input, Duration::from_secs(3), LOCAL_SOURCES.get()).await
-    })?;
-    Ok((
-        serde_json::from_str(&stdout).map_err(|e| e.to_string())?,
-        stderr,
-    ))
-}
-
-type RenderOutput = Result<(String, String), String>;
-
-/// The blocking caller can outlive Tokio's I/O and timer drivers. Give the
-/// runtime ownership of the child and its timeout so shutdown drops both
-/// together. The caller only polls the join handle.
-fn wait_for_render(work: impl Future<Output = RenderOutput> + Send + 'static) -> RenderOutput {
-    let runtime = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
-    match runtime.block_on(crate::spawn_background(work)) {
-        Ok(result) => result,
-        Err(error) if error.is_cancelled() => Err("plugin host stopped during shutdown".into()),
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
+pub(crate) fn has_name_extension(_db: &VaporStore) -> bool {
+    false
 }
 
 static PROTECTED: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
@@ -576,18 +355,6 @@ pub(crate) async fn run_helper(
     timeout: Duration,
     local_sources: Option<&std::path::PathBuf>,
 ) -> Result<String, String> {
-    run_helper_reporting(mode, input, timeout, local_sources)
-        .await
-        .map(|(stdout, _)| stdout)
-}
-
-/// [`run_helper`], with what the helper wrote to stderr.
-pub(crate) async fn run_helper_reporting(
-    mode: Option<&str>,
-    input: &str,
-    timeout: Duration,
-    local_sources: Option<&std::path::PathBuf>,
-) -> Result<(String, String), String> {
     let mut cmd = helper_command()?;
     if let Some(dir) = local_sources {
         cmd.env("VAPOR_LOCAL_PLUGIN_DIR", dir);
@@ -613,71 +380,12 @@ pub(crate) async fn run_helper_reporting(
     if !output.status.success() {
         return Err("workspace helper exited unsuccessfully".into());
     }
-    Ok((output.stdout, output.stderr))
+    Ok(output.stdout)
 }
 
 #[cfg(test)]
-mod art_tests {
+mod log_tests {
     use super::*;
-
-    // A blocking worker may outlive the clock that drives the helper's timeout.
-    #[test]
-    fn shutdown_cancels_a_pending_render_without_panicking_the_worker() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        let handle = runtime.handle().clone();
-        let (started, pending) = tokio::sync::oneshot::channel();
-        let worker = std::thread::spawn(move || {
-            let _guard = handle.enter();
-            wait_for_render(async move {
-                let mut timer = std::pin::pin!(tokio::time::timeout(
-                    Duration::from_secs(3),
-                    std::future::pending::<()>(),
-                ));
-                assert!(futures_util::poll!(&mut timer).is_pending());
-                started.send(()).unwrap();
-                let _ = timer.await;
-                Ok((String::new(), String::new()))
-            })
-        });
-        runtime.block_on(pending).unwrap();
-        drop(runtime);
-        assert!(worker.join().unwrap().is_err());
-    }
-
-    #[test]
-    fn a_late_render_cannot_start_a_helper_after_shutdown() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let handle = runtime.handle().clone();
-        drop(runtime);
-        let _guard = handle.enter();
-        let result = wait_for_render(async { panic!("late render started") });
-        assert!(result.is_err());
-    }
-
-    // A namer the helper could not run is logged once per plugin and cause, naming the
-    // limit, so a fallback to the built-in title shows up in a failure log.
-    #[test]
-    fn a_namer_the_helper_could_not_run_is_logged_once() {
-        let stderr = format!(
-            "{}\nother output\n",
-            name_failure_line("local/test-namer", "the step or CPU-time budget")
-        );
-        let lines = name_failures(&stderr);
-        assert_eq!(
-            lines,
-            vec![
-                "vapord: warning: name_task plugin local/test-namer stopped by the step or CPU-time budget"
-                    .to_string()
-            ]
-        );
-        assert_eq!(warn_once(lines[0].clone()), Some(lines[0].clone()));
-        assert_eq!(warn_once(lines[0].clone()), None, "a repeat is not printed");
-    }
 
     // A plugin id cannot start a second log line or make one unbounded.
     #[test]
@@ -707,81 +415,6 @@ mod art_tests {
         let long = name_failure_line(&"a".repeat(1000), "the memory cap");
         assert!(long.contains(&format!("{}... stopped by the memory cap", "a".repeat(128))));
         assert!(long.len() < 200);
-    }
-
-    // The fallback warning from `state.rs` is printed once, with its cause made safe.
-    #[test]
-    fn a_naming_failure_reports_the_correct_fallback_once() {
-        for (established, expected) in [
-            (false, "using the built-in namer for the first name"),
-            (true, "keeping the existing session name"),
-        ] {
-            let printed = warn_name_fallback("helper\nexited", established);
-            assert_eq!(
-                printed.unwrap(),
-                format!(
-                    "vapord: warning: the name_task plugins could not run (helper\\nexited). {expected}"
-                )
-            );
-            assert_eq!(warn_name_fallback("helper\nexited", established), None);
-        }
-    }
-
-    #[test]
-    fn warnings_past_the_cap_are_suppressed_with_one_line() {
-        let mut warnings = Warnings::default();
-        for i in 0..WARNING_CAP {
-            assert_eq!(warnings.note(format!("w{i}")), Some(format!("w{i}")));
-        }
-        assert_eq!(warnings.note("w0".into()), None);
-        let suppressed = warnings.note("new".into()).unwrap();
-        assert!(
-            suppressed.ends_with("further warnings suppressed"),
-            "{suppressed}"
-        );
-        assert_eq!(warnings.note("newer".into()), None);
-        assert_eq!(warnings.seen.len(), WARNING_CAP);
-    }
-
-    #[test]
-    fn refreshing_art_metadata_reuses_the_tasks_existing_blob_reference() {
-        let db = VaporStore::open_in_memory("art").unwrap();
-        let art = |label| GeneratedArt {
-            data: b"identical content".to_vec(),
-            facet: serde_json::json!({"fallback_glyph":label}),
-        };
-        let first = art("A").store(&db, None).unwrap();
-        let second = art("B").store(&db, Some(&first)).unwrap();
-        assert_eq!(second["fallback_glyph"], "B");
-        assert_eq!(second["icon_sha256"], first["icon_sha256"]);
-        let blob = db
-            .get_blob(first["icon_sha256"].as_str().unwrap())
-            .unwrap()
-            .unwrap();
-        assert_eq!(blob.ref_count, 1);
-    }
-
-    // A naming plugin may write its own facets, never the daemon's: a forged
-    // `vapor.trigger` would make a session count against a trigger, or lead its
-    // events back to a firing that never started it.
-    #[test]
-    fn a_naming_answer_never_carries_the_daemons_own_facets() {
-        let answer = name_answer(serde_json::json!({
-            "title": "Review",
-            "facets": {
-                "vapor.trigger": {"trigger": "t", "firing": "f", "cause": 1, "depth": 0},
-                "vapor.mission": {"id": "m"},
-                "vapor.routing": {"tier": "x"},
-                "session-art": {"fallback_glyph": "R"},
-            }
-        }))
-        .unwrap()
-        .unwrap();
-        assert_eq!(answer.title.as_deref(), Some("Review"));
-        assert_eq!(
-            answer.facets.keys().collect::<Vec<_>>(),
-            vec!["session-art"]
-        );
     }
 }
 
@@ -869,5 +502,60 @@ mod protected_folder_tests {
             None,
         );
         assert!(folders.iter().all(|f| f.is_absolute()), "{folders:?}");
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+    use vapor_core::{NameSignals, builtin_session_name};
+
+    // This test has no async runtime, so any attempt to start the helper fails,
+    // as it does when the helper file is missing.
+    #[test]
+    fn sessions_are_named_from_the_prompt_and_terminal_title_without_the_helper() {
+        let db = VaporStore::open_in_memory("titles").unwrap();
+        let cwd = "/Users/dev/src/vapor";
+        for (prompt, terminal_title, expected) in [
+            (
+                "Fix the router lint",
+                Some("Router lint cleanup"),
+                Some("Router lint cleanup"),
+            ),
+            (
+                "@vapor  Fix   the router\nRun the tests.",
+                None,
+                Some("Fix the router"),
+            ),
+            (
+                "Fix the router",
+                Some("Claude Code"),
+                Some("Fix the router"),
+            ),
+            (
+                "Fix the router",
+                Some("\u{2839} vapor"),
+                Some("Fix the router"),
+            ),
+            (
+                "a b c d e f g h i j k l m n",
+                None,
+                Some("a b c d e f g h i j k l"),
+            ),
+            ("", Some("\u{25d0} Ok reply"), Some("Ok reply")),
+            ("vapor", None, None),
+        ] {
+            let signals = NameSignals {
+                prompt: prompt.into(),
+                terminal_title: terminal_title.map(Into::into),
+                cwd: cwd.into(),
+                ..NameSignals::default()
+            };
+            let answer = plugin_name(&db, Value::Null, false)
+                .unwrap()
+                .unwrap_or_default();
+            let title = answer.title.or_else(|| builtin_session_name(&signals));
+            assert_eq!(title.as_deref(), expected, "{prompt:?} {terminal_title:?}");
+        }
     }
 }
