@@ -4,7 +4,7 @@
 //! The text cursor, words, and undo, for every field that takes text.
 //!
 //! Offer a key to [`Field::key`] first. It says whether the field used the key. Draw
-//! [`Field::lines`], and give each tap on them back to [`Field::tap`].
+//! [`Field::lines`], and give a tap on them to [`Field::tap`] from `Part::tap_at`.
 //!
 //! A long paste shows as a short label, while the text keeps every letter of it. The cursor
 //! stands only where a person would put it: never inside a letter made of several code
@@ -317,19 +317,22 @@ impl Field {
         Typed::Moved
     }
 
-    /// Puts the cursor where the person tapped, or shows a folded paste. False when the tap
-    /// was on something else.
-    pub fn tap(&mut self, tap: &Tap) -> bool {
-        let Some((what, at)) = tap.0.split_once(':') else {
+    /// Puts the cursor where the person tapped, or opens a folded paste. False when the tap
+    /// was on something else. `cell` counts from the start of the row.
+    pub fn tap(&mut self, tap: &Tap, cell: u16, cx: &Cx) -> bool {
+        let Some((what, n)) = tap.0.split_once(':') else {
             return false;
         };
-        let Ok(at) = at.parse::<usize>() else {
+        let Ok(n) = n.parse::<usize>() else {
             return false;
         };
         match what {
-            "at" => self.at = self.settle(at),
+            "row" => {
+                let rows = self.rows(room(cx));
+                self.at = self.nearest(&rows, n.min(rows.len() - 1), cell.into());
+            }
             "open" => {
-                if let Some(fold) = self.all.folds.iter().find(|f| f.start == at).cloned() {
+                if let Some(fold) = self.all.folds.iter().find(|f| f.start == n).cloned() {
                     let text = self.all.text[fold.clone()].to_owned();
                     self.change(fold, Bit::plain(text), false);
                 }
@@ -341,15 +344,8 @@ impl Field {
     }
 
     /// The rows to draw: at most `cx.rows` of them, around the cursor. An empty field shows
-    /// `hint`. `name` begins the key of each row.
+    /// `hint`. `name` is the key of the rows.
     pub fn lines(&self, name: &str, hint: &str, cx: &Cx) -> Vec<Line> {
-        if self.is_empty() {
-            let mut line = Line::new(format!("{name}:0"), vec![Piece::new(Tone::Dim, hint)]);
-            line.cursor = cx.focused.then_some(0);
-            line.marked = cx.focused;
-            line.tap = Some(Tap("at:0".into()));
-            return vec![line];
-        }
         let width = room(cx);
         let rows = self.rows(width);
         let (row, col) = self.place(&rows);
@@ -357,30 +353,33 @@ impl Field {
         let top = row.saturating_sub(show / 2).min(rows.len() - show);
         let line = |r: usize| {
             let mut left = Vec::new();
-            let mut cells = 0;
+            let (mut text, mut cells) = (String::new(), 0);
             for unit in &rows[r] {
-                let at = format!("at:{}", unit.at);
                 // Spaces may hang past the edge, where nothing is drawn.
                 let fits = unit.cells.min(width.saturating_sub(cells));
                 cells += unit.cells;
                 match unit.kind {
-                    Kind::Letter => left.push(Piece::tap(Tone::Text, &*unit.shown, at)),
-                    Kind::Space if fits > 0 => {
-                        left.push(Piece::tap(Tone::Text, " ".repeat(fits), at));
-                    }
+                    Kind::Letter => text.push_str(&unit.shown),
+                    Kind::Space => text.push_str(&" ".repeat(fits)),
+                    Kind::Break => {}
                     Kind::Fold => {
                         let open = format!("open:{}", unit.at);
+                        left.push(Piece::new(Tone::Text, mem::take(&mut text)));
                         left.push(Piece::tap(Tone::Dim, &*unit.shown, open));
                     }
-                    Kind::Space | Kind::Break => {}
                 }
             }
+            left.push(if self.is_empty() {
+                Piece::new(Tone::Dim, hint)
+            } else {
+                Piece::new(Tone::Text, text)
+            });
             let here = cx.focused && r == row;
             Line {
                 cursor: here.then_some(col.min(width) as u16),
                 marked: here,
-                tap: Some(Tap(format!("at:{}", self.nearest(&rows, r, usize::MAX)))),
-                ..Line::new(format!("{name}:{r}"), left)
+                tap: Some(Tap(format!("row:{r}"))),
+                ..Line::new(name, left)
             }
         };
         (top..top + show).map(line).collect()
@@ -915,7 +914,7 @@ mod tests {
         field.key(ctrl('z'), &CX);
         assert_eq!(drawn(&field, 60, 9).0, [row]);
 
-        assert!(field.tap(&Tap("open:11".into())));
+        assert!(field.tap(&Tap("open:11".into()), 0, &CX));
         assert_eq!(field.text(), whole);
         assert_eq!(drawn(&field, 60, 99).0.len(), 13);
 
@@ -958,16 +957,19 @@ mod tests {
 
     #[test]
     fn a_tap_puts_the_cursor_under_the_finger() {
-        let mut field = with("fix the test");
-        let line = field.lines("f", "", &CX).remove(0);
-        let Piece::Text { tap: Some(tap), .. } = &line.left[4] else {
-            panic!("each letter takes a tap")
-        };
-        assert!(field.tap(tap));
-        assert_eq!(shown(&field), "fix |the test");
-        assert!(field.tap(line.tap.as_ref().unwrap()));
-        assert_eq!(shown(&field), "fix the test|");
-        assert!(!field.tap(&Tap("model:opus".into())));
+        let mut field = with("fix the 修复 test\nnow");
+        for (row, cell, text) in [
+            (0, 4, "fix |the 修复 test\nnow"),
+            (0, 9, "fix the |修复 test\nnow"),
+            (0, 99, "fix the 修复 test|\nnow"),
+            (1, 1, "fix the 修复 test\nn|ow"),
+            (1, 99, "fix the 修复 test\nnow|"),
+        ] {
+            let tap = field.lines("f", "", &CX)[row].tap.clone().unwrap();
+            assert!(field.tap(&tap, cell, &CX));
+            assert_eq!(shown(&field), text);
+        }
+        assert!(!field.tap(&Tap("model:opus".into()), 0, &CX));
     }
 
     #[test]
@@ -1057,7 +1059,7 @@ mod tests {
                         8 => { field.set(&LETTERS[n].repeat(3)); }
                         9 => {
                             let fold = field.all.folds.first().map_or(0, |f| f.start);
-                            field.tap(&Tap(format!("open:{fold}")));
+                            field.tap(&Tap(format!("open:{fold}")), 0, &cx);
                         }
                         10 => { field.key(ctrl('z'), &cx); }
                         11 => { field.key(ctrl('y'), &cx); }
@@ -1074,7 +1076,8 @@ mod tests {
                     if field.undo.len() > known {
                         before.push(text);
                     } else if field.undo.len() < known {
-                        prop_assert_eq!(Some(field.text()), before.pop().as_deref());
+                        let earlier = before.pop();
+                        prop_assert_eq!(Some(field.text()), earlier.as_deref());
                     }
                     prop_assert_eq!(field.settle(field.at()), field.at());
                 }
