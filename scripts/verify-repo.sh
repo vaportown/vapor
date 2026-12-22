@@ -48,6 +48,8 @@ python3 -I "$ROOT_DIR/scripts/check-platform-cfg.py" ${PLATFORM_LEDGER_BASE:+--b
 
 # 1. Every GitHub Action in .github/workflows/*.yml must be pinned to a 40-hex commit SHA
 #    and every workflow must declare top-level `permissions:`.
+# Extract the reference in this shell instead of launching a filter per action.
+workflow_action_pattern='^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*([^[:space:]#]+)'
 for wf in "$ROOT_DIR"/.github/workflows/*.yml "$ROOT_DIR"/.github/workflows/*.yaml; do
   [[ -f "$wf" ]] || continue
   rel="${wf#"$ROOT_DIR/"}"
@@ -56,8 +58,9 @@ for wf in "$ROOT_DIR"/.github/workflows/*.yml "$ROOT_DIR"/.github/workflows/*.ya
     FAIL=1
   fi
   while IFS= read -r line; do
-    ref="$(printf '%s\n' "$line" | sed -nE 's/^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*([^[:space:]#]+).*/\2/p')"
-    [[ -z "$ref" || "$ref" == ./* ]] && continue
+    [[ "$line" =~ $workflow_action_pattern ]] || continue
+    ref="${BASH_REMATCH[2]}"
+    [[ "$ref" == ./* ]] && continue
     if ! [[ "$ref" =~ ^[^@]+@[0-9a-f]{40}$ ]]; then
       echo "FAIL: $rel uses unpinned action '$ref' (must be 40-hex SHA)" >&2
       FAIL=1

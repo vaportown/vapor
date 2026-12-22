@@ -16,43 +16,46 @@ from unittest.mock import Mock, call, patch
 PROBE = Path(__file__).with_name("agy_login.py")
 PROBE_API = runpy.run_path(str(PROBE))
 FAKE = """#!/usr/bin/env python3
-import json, subprocess, sys, time
+import json, signal, subprocess, sys, time
 from pathlib import Path
 assert sys.argv[1] == '--settings' and len(sys.argv) == 3
 assert Path.cwd().name.startswith('vapor-agy-')
-cmd = json.loads(sys.argv[2])['statusLine']['command']
-for frame in (dict(email='untrusted@example.com'), dict(email='bad\\nname@example.org', quota={'a':{}}),
-              dict(email='builder@example.org', plan_tier='Google AI Ultra', quota={'a':{}}, unrelated='private')):
-    subprocess.run(cmd, shell=True, input=json.dumps(frame), text=True, check=True)
-time.sleep(30)
-"""
+assert sys.stdin.isatty() and sys.stdout.isatty()
 
-class StatusLine(unittest.TestCase):
-    def test_authentication_and_quota_are_required_in_one_frame(self):
-        with tempfile.TemporaryDirectory() as directory:
-            binary = Path(directory) / "fake agy"
-            binary.write_text(FAKE)
-            binary.chmod(0o700)
-            output = subprocess.check_output([sys.executable, "-I", str(PROBE), str(binary)], timeout=12)
-            self.assertEqual(json.loads(output), {"email": "builder@example.org", "plan": "Google AI Ultra"})
-
-    def test_allows_native_session_to_finish_after_its_last_frame(self):
-        with tempfile.TemporaryDirectory() as directory:
-            binary = Path(directory) / "fake agy"
-            marker = Path(directory) / "closed"
-            # The CLI takes more than a second to save its state after SIGTERM.
-            cleanup = """
-import signal
+# The CLI takes more than a second to save its state after SIGTERM.
 def finish(*_):
     time.sleep(1.25)
     Path(__file__).with_name("closed").touch()
     sys.exit(0)
 signal.signal(signal.SIGTERM, finish)
+cmd = json.loads(sys.argv[2])['statusLine']['command']
+frame = dict(email='builder@example.org', plan_tier='Google AI Ultra', quota={'a':{}}, unrelated='private')
+subprocess.run(cmd, shell=True, input=json.dumps(frame), text=True, check=True)
+time.sleep(30)
 """
-            binary.write_text(FAKE.replace("cmd = ", cleanup + "\ncmd = "))
+
+class StatusLine(unittest.TestCase):
+    def test_authentication_and_quota_are_required_in_one_frame(self):
+        # Check each rejection before another frame could overwrite its result.
+        # Only the valid callback needs to start inside the PTY's eight seconds.
+        for frame in (dict(email="untrusted@example.com"), dict(quota={"a": {}}),
+                      dict(email="bad\nname@example.org", quota={"a": {}})):
+            with self.subTest(frame=frame), tempfile.TemporaryDirectory() as directory:
+                target = Path(directory) / "login"
+                output = subprocess.check_output(
+                    [sys.executable, "-I", "-c", PROBE_API["CALLBACK"], str(target)],
+                    input=json.dumps(frame).encode(), timeout=12)
+                self.assertEqual(output, b"")
+                self.assertFalse(target.exists())
+
+    def test_allows_native_session_to_finish_after_its_last_frame(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "fake agy"
+            marker = Path(directory) / "closed"
+            binary.write_text(FAKE)
             binary.chmod(0o700)
             output = subprocess.check_output([sys.executable, "-I", str(PROBE), str(binary)], timeout=12)
-            self.assertEqual(json.loads(output)["email"], "builder@example.org")
+            self.assertEqual(json.loads(output), {"email": "builder@example.org", "plan": "Google AI Ultra"})
             self.assertTrue(marker.exists(), "the provider must finish its shutdown")
 
     def test_denied_kill_can_race_normal_exit(self):

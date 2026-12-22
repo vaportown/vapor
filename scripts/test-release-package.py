@@ -120,6 +120,9 @@ def exercise(version, change="", digest=None, event="pull_request"):
         curl = scripts / "curl"
         curl.write_text('#!/bin/bash\nprintf %s "fixture helper" > "${!#}"\n')
         curl.chmod(0o755)
+        # A versioned interpreter may have no python3 beside it. Keep the
+        # workflow on this interpreter when it imports tomllib.
+        (scripts / "python3").symlink_to(sys.executable)
         build = root / "target" / TARGET / "release"
         build.mkdir(parents=True)
         for binary in ("vapor-runtime", "vapor-plugin-host"):
