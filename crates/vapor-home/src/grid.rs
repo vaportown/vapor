@@ -262,8 +262,9 @@ impl Pen {
     }
 }
 
-/// Starts from the terminal's own look each time, so nothing carries over.
-fn sgr(look: Look, out: &mut String) {
+/// The command that makes the terminal write like this. It starts from the terminal's own
+/// look each time, so nothing carries over.
+pub fn sgr(look: Look, out: &mut String) {
     out.push_str("\x1b[0");
     for (on, code) in [(look.bold, ";1"), (look.faint, ";2"), (look.swap, ";7")] {
         if on {
@@ -419,7 +420,8 @@ pub(crate) mod tests {
             grid.put(0, 0, &safe, Look::default());
             let mut bytes = String::new();
             grid.changes(&Grid::new(30, 1), &mut bytes);
-            prop_assert!(!bytes.contains(['\x07', '\u{9b}', '\u{9d}']));
+            let controls = bytes.contains(['\x07', '\u{9b}', '\u{9d}']);
+            prop_assert!(!controls);
         }
     }
 }

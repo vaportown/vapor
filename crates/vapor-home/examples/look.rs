@@ -12,13 +12,15 @@
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::Path;
-use vapor_home::grid::Grid;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+use vapor_home::grid::{Grid, sgr};
 use vapor_home::keys::Input;
 use vapor_home::paint::Canvas;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Screen};
-use vapor_home::theme::{Colors, Depth, Paint, Rgb, Theme};
+use vapor_home::theme::{Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{Code, Key};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--color]
@@ -26,7 +28,7 @@ const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--color]
      [--svg FILE]
 look --all FOLDER";
 
-struct Look {
+struct Shot {
     cols: u16,
     rows: u16,
     light: bool,
@@ -36,7 +38,7 @@ struct Look {
     keys: String,
 }
 
-impl Default for Look {
+impl Default for Shot {
     fn default() -> Self {
         Self {
             cols: 80,
@@ -51,33 +53,33 @@ impl Default for Look {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut look = Look::default();
+    let mut shot = Shot::default();
     let mut svg = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value.\n{HELP}"));
         match arg.as_str() {
-            "--width" => look.cols = value()?.parse()?,
-            "--height" => look.rows = value()?.parse()?,
-            "--dark" => look.light = false,
-            "--light" => look.light = true,
-            "--color" => look.color = true,
-            "--state" => look.state = value()?,
-            "--type" => look.text = Some(value()?),
-            "--keys" => look.keys = value()?,
+            "--width" => shot.cols = value()?.parse()?,
+            "--height" => shot.rows = value()?.parse()?,
+            "--dark" => shot.light = false,
+            "--light" => shot.light = true,
+            "--color" => shot.color = true,
+            "--state" => shot.state = value()?,
+            "--type" => shot.text = Some(value()?),
+            "--keys" => shot.keys = value()?,
             "--svg" => svg = Some(value()?),
             "--all" => return all(Path::new(&value()?)),
             _ => return Err(HELP.into()),
         }
     }
-    let (canvas, theme) = look.draw()?;
-    if look.color {
+    let (canvas, theme) = shot.draw()?;
+    if shot.color {
         print!("{}", in_color(&canvas));
     } else {
         print!("{}", canvas.grid.text());
     }
     if let Some(path) = svg {
-        std::fs::write(path, draw_svg(&canvas, &theme, &look))?;
+        std::fs::write(path, draw_svg(&canvas, &theme, &shot))?;
     }
     Ok(())
 }
@@ -97,17 +99,17 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let mut text = String::new();
     for (name, state, keys) in views {
         for (cols, rows) in [(30, 24), (40, 24), (60, 24), (80, 30), (80, 12), (160, 50)] {
-            let look = Look {
+            let shot = Shot {
                 cols,
                 rows,
                 light: cols == 60,
                 state: state.into(),
                 keys: keys.into(),
-                ..Look::default()
+                ..Shot::default()
             };
-            let (canvas, theme) = look.draw()?;
+            let (canvas, theme) = shot.draw()?;
             let file = folder.join(format!("{name}-{cols}x{rows}.svg"));
-            std::fs::write(file, draw_svg(&canvas, &theme, &look))?;
+            std::fs::write(file, draw_svg(&canvas, &theme, &shot))?;
             let edge = "─".repeat(usize::from(cols));
             let _ = writeln!(text, "{name}, {cols} by {rows}\n{edge}");
             let _ = writeln!(text, "{}{edge}\n", canvas.grid.text());
@@ -117,7 +119,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-impl Look {
+impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (home, text) = match self.state.as_str() {
             "busy" | "queue" => (sample::busy(), "Fix the flaky upload test"),
@@ -196,50 +198,26 @@ fn key(name: &str) -> Result<Key, String> {
     })
 }
 
-/// Rows of text with color codes, and the text cursor as a reversed cell.
+/// Rows of text with color codes, and the text cursor as a reversed cell. Nothing in it moves
+/// the cursor, so it can be printed anywhere.
 fn in_color(canvas: &Canvas) -> String {
     let mut out = String::new();
-    let cursor = canvas.cursor;
     for run in canvas.grid.runs() {
         if run.x == 0 && run.y > 0 {
             out.push('\n');
         }
-        out.push_str("\x1b[0");
-        for (on, code) in [
-            (run.look.bold, ";1"),
-            (run.look.faint, ";2"),
-            (run.look.swap, ";7"),
-        ] {
-            if on {
-                out.push_str(code);
+        let mut x = run.x;
+        for letter in run.text.graphemes(true) {
+            let here = canvas.cursor == Some((x, run.y));
+            if here || x == run.x || canvas.cursor == Some((x.wrapping_sub(1), run.y)) {
+                let look = Look {
+                    swap: run.look.swap || here,
+                    ..run.look
+                };
+                sgr(look, &mut out);
             }
-        }
-        for (paint, layer) in [(run.look.ink, 38), (run.look.paper, 48)] {
-            let _ = match paint {
-                Some(Paint::Rgb(Rgb([r, g, b]))) => write!(out, ";{layer};2;{r};{g};{b}"),
-                Some(Paint::Index(n)) => write!(out, ";{layer};5;{n}"),
-                None => Ok(()),
-            };
-        }
-        out.push('m');
-        match cursor {
-            Some((x, y)) if y == run.y && (run.x..run.x + run.width).contains(&x) => {
-                let at = usize::from(x - run.x);
-                let start = run
-                    .text
-                    .char_indices()
-                    .nth(at)
-                    .map_or(run.text.len(), |c| c.0);
-                let (before, rest) = run.text.split_at(start);
-                let end = rest.chars().next().map_or(0, char::len_utf8);
-                let _ = write!(
-                    out,
-                    "{before}\x1b[7m{}\x1b[27m{}",
-                    &rest[..end],
-                    &rest[end..]
-                );
-            }
-            _ => out.push_str(&run.text),
+            out.push_str(letter);
+            x += letter.width() as u16;
         }
     }
     out.push_str("\x1b[0m\n");
@@ -250,11 +228,11 @@ fn in_color(canvas: &Canvas) -> String {
 const CELL: (f32, f32) = (8.43, 18.0);
 const FONT: f32 = 14.0;
 
-fn draw_svg(canvas: &Canvas, theme: &Theme, look: &Look) -> String {
+fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
     let hex = |Rgb([r, g, b]): Rgb| format!("#{r:02x}{g:02x}{b:02x}");
     let colors = theme.colors.expect("the example sets its colors");
     let (ink, paper) = (hex(colors.ink), hex(colors.paper));
-    let (cols, rows) = (f32::from(look.cols), f32::from(look.rows));
+    let (cols, rows) = (f32::from(shot.cols), f32::from(shot.rows));
     let (width, height) = (cols * CELL.0, rows * CELL.1);
     let mut out = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" \
@@ -291,7 +269,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, look: &Look) -> String {
 fn draw_cells(
     out: &mut String,
     grid: &Grid,
-    colors: impl Fn(vapor_home::theme::Look) -> (String, String),
+    colors: impl Fn(Look) -> (String, String),
     paper: &str,
 ) {
     for run in grid.runs() {
@@ -331,7 +309,7 @@ fn draw_cells(
                     },
                 );
             }
-            at += vapor_home::grid::Safe::new(word).width();
+            at += word.width();
         }
     }
 }
