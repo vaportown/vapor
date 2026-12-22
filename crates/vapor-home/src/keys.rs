@@ -27,6 +27,8 @@ pub enum Input {
     Paper(Rgb),
     /// The terminal changed between light and dark. Its colors have to be asked for again.
     NewColors,
+    /// The terminal shows pictures.
+    Pictures,
 }
 
 /// Longer than any prompt that the daemon takes.
@@ -361,6 +363,8 @@ fn string(kind: u8, rest: &[u8]) -> Step {
             b']' => color("10;")
                 .map(Input::Ink)
                 .or_else(|| color("11;").map(Input::Paper)),
+            // The answer to a question about pictures: `Gi=1;OK`.
+            b'_' if text.starts_with('G') && text.ends_with(";OK") => Some(Input::Pictures),
             _ => None,
         };
         return Step::Took(took, input);

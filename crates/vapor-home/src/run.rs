@@ -11,6 +11,7 @@ use crate::guard::Tty;
 use crate::keys::{Input, Parser};
 use crate::link::{FromDaemon, Link};
 use crate::paint::Painter;
+use crate::pictures;
 use crate::saved::{self, Saved, SavedLook};
 use crate::screen::{self, Effect, Screen};
 use crate::theme::{Colors, Depth, Rgb, Theme};
@@ -39,8 +40,12 @@ pub struct Options {
     /// The Rex block that shows this screen.
     pub block: Option<String>,
     pub depth: Depth,
-    /// Names the terminal. What another one said about its colors doesn't count here.
+    /// Names the terminal. What another one said about itself doesn't count here.
     pub terminal: String,
+    /// The terminal may be asked whether it shows pictures.
+    pub pictures: bool,
+    /// Things may move by themselves.
+    pub motion: bool,
 }
 
 impl Default for Options {
@@ -50,6 +55,8 @@ impl Default for Options {
             block: None,
             depth: Depth::Full,
             terminal: String::new(),
+            pictures: true,
+            motion: true,
         }
     }
 }
@@ -66,10 +73,15 @@ impl Options {
         } else {
             Depth::Few
         };
+        // A program between this one and the terminal shows the question as a title, and the
+        // Mac's own terminal prints it.
+        let deaf = ["TMUX", "STY"].iter().any(|name| !var(name).is_empty());
         Self {
             saved: None,
             block: Some(block).filter(|b| !b.is_empty()),
             depth,
+            pictures: depth == Depth::Full && !deaf && program != "Apple_Terminal",
+            motion: var("VAPOR_REDUCE_MOTION").is_empty(),
             terminal: format!("{program} {term}"),
         }
     }
@@ -143,22 +155,23 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
     let mut own = Own {
         ink: look.as_ref().and_then(|l| l.colors).map(|c| c.ink),
         paper: look.as_ref().and_then(|l| l.colors).map(|c| c.paper),
+        pictures: options.pictures && look.is_some_and(|l| l.pictures),
     };
-    let mut painter = Painter::new(Theme {
-        colors: own.colors(),
-        depth: options.depth,
-    });
+    let mut painter = Painter::new(own.theme(options));
     let mut screen = Screen::new(screen::parts(), saved, options.block.clone());
-    let mut rows = resize(host, &mut screen)?;
+    let mut rows = resize(host, &mut screen, &mut painter)?;
     let (now, offset) = clock.wall();
     screen.clock(now, offset);
     // The first frame comes from the last run, before anything can answer.
-    if let Err(e) = host.write(painter.draw(screen.frame(), rows).as_bytes()) {
+    if let Err(e) = host.write(painter.draw(screen.frame(), rows, 0).as_bytes()) {
         return gone(e);
     }
 
     let (into, events) = channel();
     host.write(ASK_COLORS.as_bytes())?;
+    if options.pictures {
+        host.write(pictures::ASK.as_bytes())?;
+    }
     host.listen(into.clone());
     let mut feed = Feed {
         opened: Arc::default(),
@@ -193,7 +206,7 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
                         .waiting()
                         .then(|| ms + if parser.pasting() { PASTE } else { ESC });
                 }
-                Event::Resized => rows = resize(host, &mut screen)?,
+                Event::Resized => rows = resize(host, &mut screen, &mut painter)?,
                 Event::Daemon(opened, _) if opened != 0 && opened != feed.newest() => {}
                 Event::Daemon(_, from) => {
                     screen.daemon(from, ms);
@@ -208,13 +221,14 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
                     Input::Ink(color) => own.ink = Some(color),
                     Input::Paper(color) => own.paper = Some(color),
                     Input::NewColors => host.write(ASK_COLORS.as_bytes())?,
+                    Input::Pictures => own.pictures = options.pictures,
                     input => {
                         screen.input(input, ms);
                         keep_due = keep_due.or(Some(ms + KEEP));
                     }
                 }
-                painter.theme.colors = own.colors();
             }
+            painter.theme = own.theme(options);
             event = if ms < drawn_by {
                 events.try_recv().ok()
             } else {
@@ -236,6 +250,7 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
             minute = next_minute(now, ms);
         }
         screen.settle(ms);
+        let mut started = false;
         loop {
             let effects = screen.effects();
             if effects.is_empty() {
@@ -248,15 +263,18 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
                     Effect::Edit(part, text) => {
                         let text = host.edit(&text);
                         painter.forget();
-                        rows = resize(host, &mut screen)?;
+                        rows = resize(host, &mut screen, &mut painter)?;
                         screen.edited(part, text);
                     }
-                    Effect::Started => {}
+                    Effect::Started => started = true,
                     Effect::End(exit) => break 'ended Ended::Exit(exit),
                 }
             }
         }
-        let bytes = painter.draw(screen.frame(), rows);
+        let mut bytes = painter.draw(screen.frame(), rows, ms);
+        if started {
+            bytes += &painter.ripple(ms);
+        }
         if !bytes.is_empty()
             && let Err(e) = host.write(bytes.as_bytes())
         {
@@ -288,8 +306,9 @@ fn gone(error: io::Error) -> io::Result<Ended> {
 }
 
 /// Tells the screen its size, and returns the number of rows.
-fn resize(host: &dyn Host, screen: &mut Screen) -> io::Result<u16> {
+fn resize(host: &dyn Host, screen: &mut Screen, painter: &mut Painter) -> io::Result<u16> {
     let size = host.size()?;
+    painter.resize(size);
     // Some terminals report nothing until they have drawn their window.
     let (cols, rows) = match (size.cols, size.rows) {
         (0, _) | (_, 0) => (80, 24),
@@ -299,10 +318,11 @@ fn resize(host: &dyn Host, screen: &mut Screen) -> io::Result<u16> {
     Ok(rows)
 }
 
-/// The terminal's own colors, as it answers for one after the other.
+/// What the terminal said about itself. It answers one question after the other.
 struct Own {
     ink: Option<Rgb>,
     paper: Option<Rgb>,
+    pictures: bool,
 }
 
 impl Own {
@@ -311,11 +331,20 @@ impl Own {
         Some(Colors { ink, paper })
     }
 
+    fn theme(&self, options: &Options) -> Theme {
+        Theme {
+            colors: self.colors(),
+            depth: options.depth,
+            pictures: self.pictures,
+            motion: options.motion,
+        }
+    }
+
     fn look(&self, options: &Options) -> Option<SavedLook> {
         Some(SavedLook {
             terminal: options.terminal.clone(),
             colors: Some(self.colors()?),
-            pictures: false,
+            pictures: self.pictures,
         })
     }
 }

@@ -3,29 +3,37 @@
 
 //! Draws a frame: the cells, the pictures, and the text cursor.
 
+use crate::bar;
 use crate::grid::{Grid, Safe};
-use crate::layout::{Frame, What};
-use crate::theme::Theme;
+use crate::layout::{Frame, Spot, What, is_pill};
+use crate::motion::{self, Times};
+use crate::pictures::{self, Album, Picture, Shown};
+use crate::theme::{ACCENT, Depth, Look, Rgb, Theme};
 use crate::view::Tone;
 use std::fmt::Write;
+use vapor_os::terminal::Size;
 
 /// Everything on screen, before it becomes bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Canvas {
     pub grid: Grid,
+    pub pictures: Vec<Shown>,
     pub cursor: Option<(u16, u16)>,
 }
 
 impl Canvas {
     pub fn new(frame: &Frame, rows: u16, theme: &Theme) -> Self {
         let cols = frame.margins.cols;
-        let mut grid = Grid::new(cols, rows);
+        let mut canvas = Self {
+            grid: Grid::new(cols, rows),
+            pictures: Vec::new(),
+            cursor: None,
+        };
         let main = frame.main();
-        let mut cursor = None;
         for (i, row) in frame.rows.iter().enumerate() {
             let y = i as u16;
             let mark = if main == Some(i) {
-                cursor = row.cursor.map(|x| (x, y));
+                canvas.cursor = row.cursor.map(|x| (x, y));
                 Some(('▎', theme.mark()))
             } else if row.marked {
                 Some(('▸', theme.look(Tone::Text)))
@@ -33,21 +41,59 @@ impl Canvas {
                 row.edge.map(|c| (c, theme.line()))
             };
             if let Some((c, look)) = mark {
-                grid.put(frame.margins.mark(), y, &Safe::new(&c.to_string()), look);
+                let mark = Safe::new(&c.to_string());
+                canvas.grid.put(frame.margins.mark(), y, &mark, look);
             }
             for spot in &row.spots {
-                match &spot.what {
-                    What::Words(text, tone) => grid.put(spot.x, y, text, theme.look(*tone)),
-                    What::Bar { left, pace } => {
-                        for (x, text, look) in crate::bar::cells(*left, *pace, spot.width, theme) {
-                            grid.put(spot.x + x, y, &text, look);
-                        }
-                    }
-                    What::Mark(_) => {}
-                }
+                canvas.put(spot, y, theme);
             }
         }
-        Self { grid, cursor }
+        canvas
+    }
+
+    fn put(&mut self, spot: &Spot, y: u16, theme: &Theme) {
+        let art = theme.art();
+        let mut show = |x, picture| self.pictures.push(Shown { x, y, picture });
+        match (&spot.what, art) {
+            (What::Words(text, tone), art) => {
+                self.grid.put(spot.x, y, text, theme.look(*tone));
+                let Some(colors) = art else { return };
+                if *tone == Tone::On && is_pill(text) && spot.width > 2 {
+                    // Round ends take the place of the space on both sides.
+                    for (x, right) in [(spot.x, false), (spot.x + spot.width - 1, true)] {
+                        self.grid.put(x, y, &Safe::new(" "), Look::default());
+                        let color = colors.ink;
+                        show(x, Picture::Cap { right, color });
+                    }
+                }
+                let word = text.as_str().trim_start();
+                if *tone == Tone::Working && word.trim_end() == "●" && theme.motion {
+                    let dot = spot.x + (text.as_str().len() - word.len()) as u16;
+                    if let Some(x) = dot.checked_sub(1) {
+                        show(x, Picture::Glow { color: colors.ink });
+                    }
+                }
+            }
+            (What::Bar { left, pace }, Some(colors)) if spot.width > 0 => {
+                show(spot.x, bar::picture(*left, *pace, spot.width, colors));
+            }
+            (What::Bar { left, pace }, _) => {
+                for (x, text, look) in bar::cells(*left, *pace, spot.width, theme) {
+                    self.grid.put(spot.x + x, y, &text, look);
+                }
+            }
+            (What::Mark(client), Some(colors)) => {
+                let color = colors.ink;
+                show(
+                    spot.x,
+                    Picture::Mark {
+                        client: *client,
+                        color,
+                    },
+                );
+            }
+            (What::Mark(_), None) => {}
+        }
     }
 }
 
@@ -57,6 +103,11 @@ pub struct Painter {
     pub theme: Theme,
     shown: Option<Canvas>,
     size: (u16, u16),
+    /// Pixels in a cell, from left to right and from top to bottom.
+    cell: (u16, u16),
+    album: Album,
+    /// The picture of the last ripple, and when it has faded.
+    ripple: Option<(u32, u64)>,
 }
 
 impl Painter {
@@ -65,6 +116,20 @@ impl Painter {
             theme,
             shown: None,
             size: (0, 0),
+            cell: pictures::CELL,
+            album: Album::default(),
+            ripple: None,
+        }
+    }
+
+    /// Learns how large a cell is. Pictures of another size have to be drawn again.
+    pub fn resize(&mut self, size: Size) {
+        let pixels = |all: u16, cells: u16| all.checked_div(cells).filter(|n| *n > 1);
+        let cell = pixels(size.width, size.cols).zip(pixels(size.height, size.rows));
+        let cell = cell.unwrap_or(pictures::CELL);
+        if self.cell != cell {
+            self.cell = cell;
+            self.forget();
         }
     }
 
@@ -73,24 +138,73 @@ impl Painter {
         self.shown = None;
     }
 
+    /// An empty screen, and the bytes that make it one.
+    fn wipe(&mut self, (cols, rows): (u16, u16), out: &mut String) -> Canvas {
+        out.push_str("\x1b[0m\x1b[2J\x1b[?25l");
+        if self.theme.depth == Depth::Full {
+            let Rgb([r, g, b]) = ACCENT;
+            let _ = write!(out, "\x1b]12;#{r:02x}{g:02x}{b:02x}\x07");
+        }
+        if self.theme.pictures {
+            out.push_str(pictures::CLEAR);
+            self.album.forget();
+            self.ripple = None;
+        }
+        Canvas {
+            grid: Grid::new(cols, rows),
+            pictures: Vec::new(),
+            cursor: None,
+        }
+    }
+
+    /// A ring that leaves the text cursor, for a session that has just started. The terminal
+    /// plays it over the frame that was drawn last.
+    pub fn ripple(&mut self, ms: u64) -> String {
+        let mut out = String::new();
+        let canvas = self.shown.as_ref().filter(|_| self.theme.motion);
+        let (Some((x, y)), Some(_)) = (canvas.and_then(|c| c.cursor), self.theme.art()) else {
+            return out;
+        };
+        if let Some((id, _)) = self.ripple.take() {
+            pictures::drop_image(&mut out, id);
+        }
+        // A cell is about twice as high as it is wide.
+        let reach = (motion::REACH, motion::REACH / 2);
+        let from = (x.saturating_sub(reach.0), y.saturating_sub(reach.1));
+        let area = (
+            (x + reach.0).min(self.size.0) - from.0,
+            (y + reach.1).min(self.size.1) - from.1,
+        );
+        let film = motion::ripple(ACCENT, area, (x - from.0, y - from.1));
+        let (id, copy) = (self.album.number(), self.album.number());
+        motion::play(&mut out, id, Times::Once, &film);
+        pictures::place(&mut out, (id, copy), from, area);
+        self.ripple = Some((id, ms + u64::from(motion::RIPPLE)));
+        together(&format!("{out}\x1b[{};{}H", y + 1, x + 1))
+    }
+
     /// The bytes that turn what the terminal shows into this frame. There are none when
     /// nothing changed.
-    pub fn draw(&mut self, frame: &Frame, rows: u16) -> String {
+    pub fn draw(&mut self, frame: &Frame, rows: u16, ms: u64) -> String {
         let size = (frame.margins.cols, rows);
         let new = Canvas::new(frame, rows, &self.theme);
         let mut out = String::new();
-        let old = self
-            .shown
-            .take()
-            .filter(|_| self.size == size)
-            .unwrap_or_else(|| {
-                out.push_str("\x1b[0m\x1b[2J\x1b[?25l");
-                Canvas {
-                    grid: Grid::new(size.0, size.1),
-                    cursor: None,
-                }
-            });
+        let old = match self.shown.take() {
+            Some(old) if self.size == size => old,
+            _ => self.wipe(size, &mut out),
+        };
         new.grid.changes(&old.grid, &mut out);
+        if new.pictures != old.pictures {
+            self.album.changes(&new.pictures, self.cell, &mut out);
+        }
+        // A ripple that has faded can't be seen, so it goes when something else changes.
+        if let Some((id, end)) = self.ripple
+            && ms >= end
+            && !out.is_empty()
+        {
+            pictures::drop_image(&mut out, id);
+            self.ripple = None;
+        }
         match (old.cursor, new.cursor) {
             (Some(_), None) => out.push_str("\x1b[?25l"),
             // Every write moves the cursor, so it goes back after each of them.
@@ -107,17 +221,23 @@ impl Painter {
         if out.is_empty() {
             return out;
         }
-        // The terminal shows everything between these two at once.
-        format!("\x1b[?2026h{out}\x1b[?2026l")
+        together(&out)
     }
+}
+
+/// The terminal shows everything between these two at once.
+fn together(bytes: &str) -> String {
+    format!("\x1b[?2026h{bytes}\x1b[?2026l")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::layout::{Scroll, Stack};
-    use crate::theme::{Colors, Depth, Rgb};
+    use crate::pictures::tests::Wall;
+    use crate::theme::Colors;
     use crate::view::{Line, Piece, Which};
+    use vapor_proto::home::Client;
 
     fn theme() -> Theme {
         Theme {
@@ -125,7 +245,7 @@ mod tests {
                 ink: Rgb([20; 3]),
                 paper: Rgb([255; 3]),
             }),
-            depth: Depth::Full,
+            ..Theme::default()
         }
     }
 
@@ -150,10 +270,10 @@ mod tests {
     #[test]
     fn a_letter_costs_a_few_bytes_and_nothing_costs_none() {
         let mut painter = Painter::new(theme());
-        let first = painter.draw(&frame("Fix", true), 6);
+        let first = painter.draw(&frame("Fix", true), 6, 0);
         assert!(first.contains("\x1b[2J"));
-        assert_eq!(painter.draw(&frame("Fix", true), 6), "");
-        let next = painter.draw(&frame("Fixe", true), 6);
+        assert_eq!(painter.draw(&frame("Fix", true), 6, 0), "");
+        let next = painter.draw(&frame("Fixe", true), 6, 0);
         assert_eq!(next, "\x1b[?2026h\x1b[2;6He\x1b[2;6H\x1b[?2026l");
     }
 
@@ -174,10 +294,156 @@ mod tests {
     #[test]
     fn a_new_size_starts_over() {
         let mut painter = Painter::new(theme());
-        painter.draw(&frame("Fix", true), 6);
-        assert!(painter.draw(&frame("Fix", true), 7).contains("\x1b[2J"));
-        assert!(!painter.draw(&frame("Fix", true), 7).contains("\x1b[2J"));
+        painter.draw(&frame("Fix", true), 6, 0);
+        assert!(painter.draw(&frame("Fix", true), 7, 0).contains("\x1b[2J"));
+        assert!(!painter.draw(&frame("Fix", true), 7, 0).contains("\x1b[2J"));
         painter.forget();
-        assert!(painter.draw(&frame("Fix", true), 7).contains("\x1b[2J"));
+        assert!(painter.draw(&frame("Fix", true), 7, 0).contains("\x1b[2J"));
+    }
+
+    /// A row with everything that can be a picture.
+    fn drawn(gap: usize) -> Frame {
+        let row = Line::new(
+            "s",
+            vec![
+                Piece::Mark(Client::Claude),
+                Piece::new(Tone::Working, " ● "),
+                Piece::new(Tone::On, " Opus "),
+                Piece::new(Tone::Dim, " Fable "),
+            ],
+        )
+        .right(vec![Piece::Bar {
+            left: 40,
+            cells: 6,
+            pace: None,
+        }]);
+        let field = Line {
+            cursor: Some(0),
+            ..Line::new("prompt", vec![Piece::new(Tone::Text, "Fix")])
+        };
+        let mut head = vec![field];
+        head.extend((0..gap).map(|i| Line::new(i.to_string(), vec![Piece::new(Tone::Dim, "x")])));
+        Stack {
+            head,
+            parts: vec![(Which::Sessions, vec![row])],
+            ..Stack::default()
+        }
+        .place(40, 12, &mut Scroll::default())
+    }
+
+    fn with_pictures() -> Theme {
+        Theme {
+            pictures: true,
+            motion: true,
+            ..theme()
+        }
+    }
+
+    #[test]
+    fn shapes_are_pictures_where_the_terminal_shows_them_and_text_elsewhere() {
+        let row = |theme: Theme| {
+            let canvas = Canvas::new(&drawn(0), 12, &theme);
+            let shown: Vec<_> = canvas
+                .pictures
+                .iter()
+                .map(|s| (s.x, s.y, s.picture.cells()))
+                .collect();
+            let text = canvas.grid.text().lines().nth(3).unwrap().to_owned();
+            let on = canvas
+                .grid
+                .runs()
+                .into_iter()
+                .find(|r| r.look.paper.is_some());
+            (text, shown, on.unwrap().text)
+        };
+        // Columns:           0         1         2         3
+        //                    0123456789012345678901234567890123456789
+        let (text, shown, on) = row(theme());
+        assert_eq!(text, "     ●  Opus  Fable           ━━╸───");
+        assert_eq!((shown, on.as_str()), (vec![], " Opus "));
+
+        let (text, shown, on) = row(with_pictures());
+        assert_eq!(text, "     ●  Opus  Fable", "the words are the same");
+        assert_eq!(
+            on, "Opus",
+            "the ends are round, so the color stops before them"
+        );
+        // The mark, the glow around the dot, both ends of the pill, and the bar.
+        assert_eq!(
+            shown,
+            [(2, 3, 2), (4, 3, 3), (7, 3, 1), (12, 3, 1), (33, 3, 6)]
+        );
+
+        let still = Theme {
+            motion: false,
+            ..with_pictures()
+        };
+        assert_eq!(row(still).1.len(), 4);
+        let few = Theme {
+            depth: Depth::Few,
+            ..with_pictures()
+        };
+        assert_eq!(row(few).1, []);
+    }
+
+    #[test]
+    fn a_row_that_moves_takes_its_pictures_along() {
+        let (mut painter, mut wall) = (Painter::new(with_pictures()), Wall::default());
+        let mut show = |gap, ms| {
+            let bytes = painter.draw(&drawn(gap), 12, ms);
+            wall.play(&bytes);
+            let pictures = Canvas::new(&drawn(gap), 12, &with_pictures()).pictures;
+            let mut wanted: Vec<_> = pictures
+                .iter()
+                .map(|s| (s.x, s.y, s.picture.cells()))
+                .collect();
+            wanted.sort_unstable();
+            assert_eq!(wall.places(), wanted);
+            (bytes, wall.sent)
+        };
+        assert_eq!(show(0, 0).1, 5);
+        assert_eq!(show(0, 0).0, "");
+        let (bytes, sent) = show(2, 0);
+        assert_eq!(sent, 5, "nothing is sent again");
+        assert!(bytes.len() < 1_000, "{} bytes", bytes.len());
+        // Another font size needs other pictures.
+        painter.resize(Size {
+            cols: 40,
+            rows: 12,
+            width: 400,
+            height: 240,
+        });
+        let bytes = painter.draw(&drawn(2), 12, 0);
+        wall.play(&bytes);
+        assert_eq!((wall.sent, wall.places().len()), (10, 5));
+    }
+
+    #[test]
+    fn a_ripple_starts_at_the_text_cursor_and_goes_once_it_has_faded() {
+        let mut painter = Painter::new(with_pictures());
+        let mut wall = Wall::default();
+        assert_eq!(painter.ripple(0), "", "there is no frame yet");
+        wall.play(&painter.draw(&drawn(0), 12, 0));
+        let bytes = painter.ripple(1_000);
+        assert!(bytes.contains("v=2") && bytes.ends_with("\x1b[2;3H\x1b[?2026l"));
+        wall.play(&bytes);
+        assert_eq!(wall.places().len(), 6);
+        // The list may change while it plays.
+        wall.play(&painter.draw(&drawn(1), 12, 1_200));
+        assert_eq!(wall.places().len(), 6);
+        assert_eq!(
+            painter.draw(&drawn(1), 12, 9_000),
+            "",
+            "it isn't worth a wake"
+        );
+        wall.play(&painter.draw(&drawn(2), 12, 9_000));
+        assert_eq!(wall.places().len(), 5);
+
+        let mut still = Painter::new(Theme {
+            motion: false,
+            ..with_pictures()
+        });
+        still.draw(&drawn(0), 12, 0);
+        assert_eq!(still.ripple(0), "");
     }
 }
