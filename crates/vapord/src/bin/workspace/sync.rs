@@ -136,6 +136,6 @@ impl Transport {
     }
 }
 
-pub(super) fn execute(_input: &str) -> Result<(), String> {
+pub(super) fn execute(_input: &[u8]) -> Result<(), String> {
     Err("Cloud sync is no longer part of Vapor.".into())
 }

@@ -12,14 +12,21 @@ use tower::ServiceExt;
 use vapor_proto::{AccountId, AccountReadiness, ProviderKind};
 use vapord::DaemonState;
 
-/// Asks as the person to start `prompt` with `choice` on `host`.
-async fn start(app: &Router, host: &str, choice: &str, prompt: &str) -> (u16, Value) {
-    let body = json!({
+fn asked(host: &str, choice: &str, prompt: &str) -> Value {
+    json!({
         "host_id": host,
         "prompt": prompt,
         "cwd": std::env::var("HOME").unwrap(),
         "route": {"choice": choice, "ultra": false},
-    });
+    })
+}
+
+/// Asks as the person to start `prompt` with `choice` on `host`.
+async fn start(app: &Router, host: &str, choice: &str, prompt: &str) -> (u16, Value) {
+    send(app, asked(host, choice, prompt)).await
+}
+
+async fn send(app: &Router, body: Value) -> (u16, Value) {
     let request = Request::post("/v2/dispatch")
         .header("content-type", "application/json")
         .header("authorization", "Bearer local-person")
@@ -187,7 +194,9 @@ esac
     assert!(state.list_tasks().is_empty());
     std::fs::remove_file(home.join("unreadable")).unwrap();
     std::fs::remove_file(home.join("withdrawn")).unwrap();
-    let (status, receipt) = start(&app, &host.0, "hydrogen", prompt).await;
+    let mut keyed = asked(&host.0, "hydrogen", prompt);
+    keyed["receipt"] = json!({"id":"0123456789abcdef0123456789abcdef", "action":"start"});
+    let (status, receipt) = send(&app, keyed.clone()).await;
     assert_eq!(status, 200, "{receipt}");
     let task = &receipt["task"];
     assert_eq!(task["rex_block"], "rex-b");
@@ -204,5 +213,11 @@ esac
     assert_eq!(routing["choice"], "hydrogen");
     assert_eq!(routing["family_order"], json!(["hydrogen"]));
     assert!(task["facets"].get("vapor.initial_provider").is_none());
+    // The same key sent twice starts one session.
+    std::fs::remove_file(home.join("pane-argv")).unwrap();
+    let (status, again) = send(&app, keyed).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["task"]["id"], task["id"]);
+    assert!(!home.join("pane-argv").exists());
     assert_eq!(state.list_tasks().len(), 1);
 }
