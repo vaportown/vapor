@@ -456,6 +456,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 "{:<16} {:<12} {:<28} {:<9} {:<8} {:<10} {:<16} FOLLOWUP",
                 "ID", "FORGE", "PR", "KIND", "STATE", "FLAGS", "ACTION"
             );
+            let note = unwatched(&records);
             for rec in records {
                 let sep = if rec.forge == ForgeKind::GitLab {
                     '!'
@@ -497,7 +498,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                     rec.id, forge_col, rec.state
                 );
             }
-            if let Some(note) = unwatched(&records) {
+            if let Some(note) = note {
                 println!("{note}");
             }
             Ok(0)
