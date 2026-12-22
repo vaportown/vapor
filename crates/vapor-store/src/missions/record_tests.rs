@@ -370,11 +370,11 @@ fn the_list_has_the_newest_lines_of_each_log() {
         db.add_to_mission(&one.id, &line, NOW + 5).unwrap();
     }
     let lines = |of: &Listed| of.log.iter().map(|e| e.text.clone()).collect::<Vec<_>>();
-    let all = db.missions(None, 2).unwrap();
+    let all = db.list_missions(None, 2).unwrap();
     assert_eq!(all[0].mission.id, one.id, "it changed last");
     assert_eq!(lines(&all[0]), ["Second.", "Third."]);
     assert_eq!(all[0].manager, "{}");
-    let found = db.missions(Some(&two.id), 2).unwrap();
+    let found = db.list_missions(Some(&two.id), 2).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(lines(&found[0]), ["Ship the new version."]);
 }

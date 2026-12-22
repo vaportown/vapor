@@ -1792,8 +1792,6 @@ mod tests {
         }
     }
 
-    mod writing;
-
     async fn observe_legacy_dispatch(
         block: Result<Option<&'static str>, &'static str>,
     ) -> (
