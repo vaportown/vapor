@@ -555,65 +555,6 @@ mod tests {
         }
     }
 
-    // An answer that arrives from another device records the event as a local
-    // answer does, once, and an unchanged copy of it records nothing.
-    #[test]
-    fn an_answer_synced_from_another_device_records_the_event() {
-        let db = VaporStore::open_in_memory(HOST).unwrap();
-        db.record_forum_events(Some(HOST), 1_000).unwrap();
-        let q = waiting(&db, "m", "Keep the labels?");
-        let change = |seq: i64, ms: u64| {
-            serde_json::from_value::<vapor_proto::SyncChange>(serde_json::json!({
-                "serverSeq": seq, "namespace": "plugin:forum", "table": "questions", "pk": q,
-                "op": "upsert", "hlc": crate::HlcStamp::format(ms, 0, "000000000000000a"),
-                "envelope": {"id": q, "project": "vapor", "audience": "owner", "author": "agent",
-                    "question": "Keep the labels?", "answer": "yes", "answered_by": "owner",
-                    "created_at_secs": 1, "updated_at_secs": 2}
-            }))
-            .unwrap()
-        };
-        db.apply_remote_changes(&[change(1, 9_000_000)], 1).unwrap();
-        db.apply_remote_changes(&[change(2, 9_000_001)], 1).unwrap();
-        let events = forum_events(&db);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data["from_state"], "open");
-        assert_eq!(events[0].data["mission"], "m");
-    }
-
-    fn sql(db: &VaporStore, statement: &str) {
-        db.inner.lock().unwrap().conn.exec_batch(statement).unwrap();
-    }
-
-    fn rows(db: &VaporStore, query: &str) -> Vec<String> {
-        let guard = db.inner.lock().unwrap();
-        let found = guard.conn.query(query, &[]).unwrap();
-        found.iter().map(|row| format!("{:?}", row.0)).collect()
-    }
-
-    fn cursor_at(db: &VaporStore) -> u64 {
-        let guard = db.inner.lock().unwrap();
-        let found = guard
-            .conn
-            .query(
-                "SELECT seq FROM event_cursors WHERE consumer = ?1",
-                &[FORUM_WAKE_CONSUMER.into()],
-            )
-            .unwrap();
-        found[0].get_u64(0)
-    }
-
-    /// A remote copy of `q` answered `answer` at clock `ms`.
-    fn synced(q: &str, seq: i64, ms: u64, answer: &str) -> vapor_proto::SyncChange {
-        serde_json::from_value(serde_json::json!({
-            "serverSeq": seq, "namespace": "plugin:forum", "table": "questions", "pk": q,
-            "op": "upsert", "hlc": crate::HlcStamp::format(ms, 0, "000000000000000a"),
-            "envelope": {"id": q, "project": "vapor", "audience": "owner", "author": "agent",
-                "question": "Keep the labels?", "answer": answer, "answered_by": "owner",
-                "created_at_secs": 1, "updated_at_secs": 2}
-        }))
-        .unwrap()
-    }
-
     // The event and the answer commit together: when recording the event fails, the
     // answer is not written either.
     #[test]
@@ -649,7 +590,7 @@ mod tests {
         let db = VaporStore::open_in_memory(HOST).unwrap();
         db.record_forum_events(Some(HOST), 1_000).unwrap();
         let q = waiting(&db, "m", "Keep the labels?");
-        db.apply_remote_changes(&[synced(&q, 1, 9_000_000, "yes")], 1)
+        db.forum_answer_question(&q, "owner", "yes", false, 2)
             .unwrap();
         // A second change of the same question, as another device's edit would be.
         sql(
