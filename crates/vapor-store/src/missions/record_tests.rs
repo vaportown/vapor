@@ -1,0 +1,364 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::notifications::{ListQuery, Step};
+use vapor_notify::Given;
+use vapor_proto::missions::{FACET, facet};
+
+const HOST: &str = "host";
+const NOW: Secs = 1_800_000_000;
+
+fn store() -> VaporStore {
+    VaporStore::open_in_memory(HOST).unwrap()
+}
+
+fn start(db: &VaporStore, key: &str) -> MissionRecord {
+    let new = NewMission {
+        key: key.into(),
+        title: "Ship 0.8".into(),
+        brief: "Ship the new version.".into(),
+        folder: "/src/vapor".into(),
+        by: Author::Person,
+    };
+    db.create_mission(&new, NOW).unwrap().0
+}
+
+fn line(author: Author, kind: EntryKind, text: &str) -> NewEntry {
+    NewEntry {
+        author,
+        kind,
+        text: text.into(),
+        session: None,
+        key: None,
+    }
+}
+
+fn step(of: &MissionRecord) -> MissionStep {
+    MissionStep {
+        id: of.id.clone(),
+        revision: of.revision,
+        manager: "{}".into(),
+        busy: false,
+        status: of.status,
+        status_line: "On its way.".into(),
+        done: false,
+        check_at: of.check_at,
+        run_at: None,
+        read_to: of.last_line,
+        lines: Vec::new(),
+        messages: Vec::new(),
+        asks: Vec::new(),
+        withdraw: Vec::new(),
+    }
+}
+
+fn question(key: &str) -> NewQuestion {
+    NewQuestion {
+        key: key.into(),
+        question: "Which database?".into(),
+        choices: vec!["Postgres".into(), "SQLite".into()],
+    }
+}
+
+fn session(mission: &str, role: Role, id: &str) -> TaskRecord {
+    let mut task = crate::tests::sample_task(id, "Work", NOW);
+    task.facets.insert(FACET.into(), facet(mission, role));
+    task.host_id = Some(vapor_proto::HostId(HOST.into()));
+    task.state = TaskState::Launching;
+    task
+}
+
+fn open_questions(db: &VaporStore) -> Vec<NotificationRow> {
+    db.notifications(&ListQuery {
+        limit: 50,
+        ..ListQuery::default()
+    })
+    .unwrap()
+}
+
+fn texts(db: &VaporStore, id: &str) -> Vec<String> {
+    let log = db.mission_log(id, 50).unwrap();
+    log.into_iter().map(|e| e.text).collect()
+}
+
+#[test]
+fn the_database_refuses_an_active_mission_without_a_next_check() {
+    let db = store();
+    let mission = start(&db, "a");
+    let mut stuck = step(&mission);
+    stuck.check_at = None;
+    assert!(db.step_mission(HOST, &stuck, NOW).is_err());
+    assert_eq!(db.mission_record(&mission.id).unwrap(), Some(mission));
+}
+
+#[test]
+fn the_same_key_starts_one_mission() {
+    let db = store();
+    let first = start(&db, "a");
+    assert_eq!(first.check_at, Some(NOW + FIRST_CHECK_SECS));
+    assert_eq!(start(&db, "a").id, first.id);
+    assert_ne!(start(&db, "b").id, first.id);
+    assert_eq!(db.mission_records().unwrap().len(), 2);
+    assert_eq!(texts(&db, &first.id), ["Ship the new version."]);
+}
+
+#[test]
+fn a_session_is_claimed_once_and_only_while_its_mission_goes_on() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let claim = |role, name: &str| {
+        db.claim_mission_session(HOST, &session(&id, role, name))
+            .unwrap()
+    };
+    assert!(claim(Role::Worker, "m-w1"));
+    assert!(!claim(Role::Worker, "m-w1"));
+    db.set_mission(HOST, &id, MissionAct::Pause, NOW).unwrap();
+    assert!(!claim(Role::Worker, "m-w2"));
+    assert!(
+        claim(Role::Chat, "m-chat"),
+        "the person can still talk to it"
+    );
+    db.set_mission(HOST, &id, MissionAct::Archive, NOW).unwrap();
+    assert!(!claim(Role::Chat, "m-chat-2"));
+    let sessions = db.mission_sessions(&id).unwrap();
+    let found: Vec<_> = sessions.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(found, ["m-w1", "m-chat"]);
+}
+
+#[test]
+fn a_mission_talks_through_its_newest_chat() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let chat = || db.mission_record(&id).unwrap().unwrap().chat;
+    assert_eq!(chat(), None);
+    let mut first = session(&id, Role::Chat, "m-chat");
+    db.claim_mission_session(HOST, &first).unwrap();
+    // It is resumed under a new record, which takes the facet along.
+    db.upsert_task(&session(&id, Role::Chat, "m-chat-resume-1"))
+        .unwrap();
+    first.state = TaskState::Exited;
+    db.upsert_task(&first).unwrap();
+    assert_eq!(chat().as_deref(), Some("m-chat-resume-1"));
+}
+
+// Without this index, every look at the board reads the record of every session there is.
+#[test]
+fn the_sessions_of_a_mission_are_found_through_the_index() {
+    let db = store();
+    let guard = db.inner.lock().unwrap();
+    let plan = |sql: &str| {
+        let rows = guard
+            .conn
+            .query(&format!("EXPLAIN QUERY PLAN {sql}"), &[])
+            .unwrap();
+        rows.iter().map(|row| row.get_string(3)).collect::<String>()
+    };
+    let one = concat!(
+        "SELECT id FROM core_tasks WHERE ",
+        session!(mission),
+        "='m'"
+    );
+    assert!(plan(one).contains("core_tasks_mission"), "{}", plan(one));
+    let all = format!("SELECT {COLUMNS} FROM missions");
+    assert!(plan(&all).contains("core_tasks_mission"), "{}", plan(&all));
+}
+
+#[test]
+fn a_step_worked_out_before_somebody_wrote_changes_nothing() {
+    let db = store();
+    let old = start(&db, "a");
+    let mut late = step(&old);
+    late.lines = vec![line(Author::Manager, EntryKind::Decision, "Carry on.")];
+    db.add_to_mission(
+        &old.id,
+        &line(Author::Person, EntryKind::Note, "Stop that."),
+        NOW,
+    )
+    .unwrap();
+    assert!(!db.step_mission(HOST, &late, NOW).unwrap());
+    let seen = db.managed_mission(&old.id).unwrap().unwrap();
+    assert_eq!(seen.mission.status_line, "");
+    assert_eq!(seen.unread.last().unwrap().text, "Stop that.");
+
+    let mut fresh = step(&seen.mission);
+    fresh.lines = late.lines;
+    assert!(db.step_mission(HOST, &fresh, NOW).unwrap());
+    let after = db.managed_mission(&old.id).unwrap().unwrap();
+    assert_eq!(after.mission.status_line, "On its way.");
+    assert_eq!(after.unread.len(), 1, "its own line is new");
+}
+
+#[test]
+fn a_step_is_stored_whole_or_not_at_all() {
+    let db = store();
+    let (one, two) = (start(&db, "a"), start(&db, "b"));
+    let mut both = step(&one);
+    both.lines = vec![line(
+        Author::Manager,
+        EntryKind::Decision,
+        "Asked for help.",
+    )];
+    both.messages = vec![(two.id.clone(), "Please test it.".into())];
+    both.asks = vec![question("db")];
+    let mut bad = both.clone();
+    bad.asks.push(NewQuestion {
+        choices: vec!["Only one".into()],
+        ..question("other")
+    });
+    assert!(db.step_mission(HOST, &bad, NOW).is_err());
+    assert_eq!(db.mission_record(&one.id).unwrap().unwrap(), one);
+    assert_eq!(texts(&db, &two.id).len(), 1);
+    assert!(open_questions(&db).is_empty());
+
+    assert!(db.step_mission(HOST, &both, NOW).unwrap());
+    let sent = db.mission_log(&two.id, 1).unwrap();
+    assert_eq!(sent[0].author, Author::Mission(one.id.clone()));
+    assert_eq!(open_questions(&db).len(), 1);
+
+    // The same key changes the open question, and only its own mission can take it back.
+    let mut next = step(&db.mission_record(&one.id).unwrap().unwrap());
+    next.asks = vec![question("db")];
+    assert!(db.step_mission(HOST, &next, NOW).unwrap());
+    assert_eq!(open_questions(&db).len(), 1);
+    let mut other = step(&db.mission_record(&two.id).unwrap().unwrap());
+    other.withdraw = vec!["db".into()];
+    assert!(db.step_mission(HOST, &other, NOW).unwrap());
+    assert_eq!(open_questions(&db).len(), 1);
+    let mut back = step(&db.mission_record(&one.id).unwrap().unwrap());
+    back.withdraw = vec!["db".into()];
+    assert!(db.step_mission(HOST, &back, NOW).unwrap());
+    assert!(open_questions(&db).is_empty());
+}
+
+#[test]
+fn a_message_that_nobody_reads_comes_back() {
+    let db = store();
+    let (one, two) = (start(&db, "a"), start(&db, "b"));
+    db.set_mission(HOST, &two.id, MissionAct::Archive, NOW)
+        .unwrap();
+    let mut lost = step(&one);
+    lost.messages = vec![(two.id.clone(), "Please test it.".into())];
+    db.step_mission(HOST, &lost, NOW).unwrap();
+    let back = db.mission_log(&one.id, 1).unwrap().remove(0);
+    assert_eq!(
+        (back.author, back.kind),
+        (Author::Vapor, EntryKind::Problem)
+    );
+    assert!(back.text.contains("Please test it."));
+}
+
+#[test]
+fn a_new_brief_is_in_the_log_and_is_looked_at_at_once() {
+    let db = store();
+    let mission = start(&db, "a");
+    let edit = |edit: MissionEdit| {
+        db.edit_mission(&mission.id, &edit, Author::Chat, Some("m-chat"), NOW + 5)
+            .unwrap()
+    };
+    let same = edit(MissionEdit {
+        title: Some("Another name".into()),
+        brief: Some(mission.brief.clone()),
+        ..MissionEdit::default()
+    });
+    assert_eq!(same.brief_revision, mission.brief_revision);
+    assert_eq!(same.check_at, mission.check_at);
+
+    let new = edit(MissionEdit {
+        brief: Some("Ship it on Friday.".into()),
+        ..MissionEdit::default()
+    });
+    assert!(new.brief_revision > mission.brief_revision);
+    assert_eq!(new.check_at, Some(NOW + 5));
+    let entry = db.mission_log(&mission.id, 1).unwrap().remove(0);
+    assert_eq!((entry.author, entry.kind), (Author::Chat, EntryKind::Brief));
+    assert_eq!(entry.text, "Ship it on Friday.");
+    assert_eq!(entry.session.as_deref(), Some("m-chat"));
+}
+
+#[test]
+fn a_schedule_keeps_its_rhythm_through_checks_and_pauses() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let day = 86_400;
+    let edit = MissionEdit {
+        schedule: Some(Some((day, NOW + 10))),
+        ..MissionEdit::default()
+    };
+    let mission = db
+        .edit_mission(&id, &edit, Author::Person, None, NOW)
+        .unwrap();
+    assert_eq!(mission.check_at, Some(NOW + 10));
+
+    // A check may come earlier than the next start, never later.
+    let mut late = step(&mission);
+    late.check_at = Some(NOW + 5 * day);
+    db.step_mission(HOST, &late, NOW).unwrap();
+    let mission = db.mission_record(&id).unwrap().unwrap();
+    assert_eq!(
+        (mission.check_at, mission.run_at),
+        (Some(NOW + 10), Some(NOW + 10))
+    );
+
+    // Three missed days make one start, at the time of day it always had.
+    db.set_mission(HOST, &id, MissionAct::Pause, NOW).unwrap();
+    let back = NOW + 3 * day + 500;
+    let mission = db.set_mission(HOST, &id, MissionAct::Resume, back).unwrap();
+    assert_eq!(mission.run_at, Some(NOW + 10 + 4 * day));
+    assert_eq!(mission.check_at, Some(back));
+}
+
+#[test]
+fn a_paused_mission_waits_and_an_archived_one_takes_its_questions_back() {
+    let db = store();
+    let mission = start(&db, "a");
+    let id = mission.id.as_str();
+    let mut asks = step(&mission);
+    asks.busy = true;
+    asks.asks = vec![question("db")];
+    db.step_mission(HOST, &asks, NOW).unwrap();
+    let set = |act| db.set_mission(HOST, id, act, NOW + 60).unwrap();
+
+    let paused = set(MissionAct::Pause);
+    assert_eq!((paused.status, paused.check_at), (Status::Paused, None));
+    assert_eq!(set(MissionAct::Pause), paused, "twice is once");
+    assert_eq!(open_questions(&db).len(), 1);
+    assert_eq!(db.managed_missions().unwrap().len(), 1, "a worker is open");
+    assert_eq!(set(MissionAct::Resume).check_at, Some(NOW + 60));
+
+    set(MissionAct::Archive);
+    assert!(open_questions(&db).is_empty());
+    assert!(db.set_mission(HOST, id, MissionAct::Resume, NOW).is_err());
+    let mut quiet = step(&db.mission_record(id).unwrap().unwrap());
+    quiet.busy = false;
+    db.step_mission(HOST, &quiet, NOW).unwrap();
+    assert!(db.managed_missions().unwrap().is_empty());
+    assert_eq!(set(MissionAct::Reopen).status, Status::Active);
+}
+
+#[test]
+fn an_answer_reaches_the_log_with_the_question_that_it_closes() {
+    let db = store();
+    let mission = start(&db, "a");
+    let mut asks = step(&mission);
+    asks.asks = vec![question("db")];
+    db.step_mission(HOST, &asks, NOW).unwrap();
+    let row = open_questions(&db).remove(0);
+    let given = Given {
+        action: "choose".into(),
+        value: Some("SQLite".into()),
+        text: None,
+    };
+    let answer = Step::Answer { given, seen: None };
+    db.notification_step(by_vapor(HOST, NOW + 9), &row.id, &answer)
+        .unwrap()
+        .unwrap();
+    let seen = db.managed_mission(&mission.id).unwrap().unwrap();
+    let last = seen.unread.last().unwrap();
+    assert_eq!(
+        (&last.author, last.kind),
+        (&Author::Person, EntryKind::Answer)
+    );
+    assert_eq!(last.text, "Which database?\n\nAnswer: SQLite");
+    assert_eq!(last.at, NOW + 9);
+}
