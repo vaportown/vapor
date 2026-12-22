@@ -5,7 +5,7 @@
 
 use super::{
     api::{self, Router},
-    ask, benchmark_view, confirm, login,
+    ask, confirm, login,
     wallet::Wallet,
 };
 use std::io;
@@ -18,8 +18,7 @@ use vapor_providers::opencode::{
 };
 
 const CONNECT: &str = "Connect OpenRouter with vapor opencode login.";
-pub(super) const NO_AUTO: &str =
-    "No matching Auto models. Run vapor opencode models --all to check which IDs you can pin.";
+pub(super) const NONE_SUGGESTED: &str = "No suggested model is available. Run vapor opencode models --all to see which IDs you can name.";
 const NO_MODELS: &str = "No eligible open-weight models. Check OpenRouter access.";
 const STORE: &str = "Could not open the system password store. Unlock Keychain or install secret-tool and unlock Secret Service on Linux.";
 const BUDGET: &str = "Enter a positive USD amount with up to two decimal places, or type off.";
@@ -73,19 +72,14 @@ pub(super) fn choose_limit(current: Option<Usd>) -> Result<LimitChoice, String> 
     }
 }
 
-fn describe_benchmark(offer: &Offer) {
-    eprintln!("     {}", benchmark_view::summary(offer.terminal_bench()));
-}
-
 fn label(offer: &Offer) -> String {
-    offer.recommendation().map_or_else(
-        || offer.id.clone(),
-        |model| format!("{} · {:?}", model.name, model.tier),
-    )
+    offer
+        .reviewed()
+        .map_or_else(|| offer.id.clone(), |model| model.name.to_owned())
 }
 
-/// Keep the default ID stream in Auto order. An explicit listing can show
-/// other pins without widening the picker or changing Auto's permissions.
+/// The default list is the suggested models. `--all` shows every ID a person
+/// can name, without widening the picker or a model's permissions.
 pub(super) fn print_models(
     catalog: &Catalog,
     all: bool,
@@ -94,8 +88,8 @@ pub(super) fn print_models(
     if catalog.offers().next().is_none() {
         return Err(NO_MODELS);
     }
-    if !all && catalog.automatic().next().is_none() {
-        return Err(NO_AUTO);
+    if !all && catalog.reviewed().next().is_none() {
+        return Err(NONE_SUGGESTED);
     }
     match write_models(catalog, all, output) {
         Ok(()) => Ok(()),
@@ -106,7 +100,7 @@ pub(super) fn print_models(
 
 fn write_models(catalog: &Catalog, all: bool, output: &mut impl io::Write) -> io::Result<()> {
     if !all {
-        for offer in catalog.automatic() {
+        for offer in catalog.reviewed() {
             writeln!(output, "{}", offer.id)?;
         }
         return Ok(());
@@ -116,22 +110,17 @@ fn write_models(catalog: &Catalog, all: bool, output: &mut impl io::Write) -> io
         "OpenRouter · maximum steps per prompt and hold per request\n\
          Each step can cost money. Charges can exceed the hold.\n\
          You review tool requests in OpenCode.\n\
-         Run vapor opencode --model ID to pin one model.\n"
+         Run vapor opencode --model ID to start one.\n"
     )?;
     for offer in catalog.offers() {
-        let selection = if offer.recommendation().is_some() {
-            "Auto or pin"
-        } else {
-            "Pin only"
-        };
-        let review = catalog.review(Some(&offer.id));
+        let review = catalog.review(&offer.id);
         let tools = match review {
             Review::Supervised => "edits by approval",
             Review::ReadOnly => "read-only tools",
         };
         writeln!(
             output,
-            "{}\n  {selection} · {tools} · {} steps · {}",
+            "{}\n  {tools} · {} steps · {}",
             offer.id,
             review.steps(),
             offer.maximum.compact()
@@ -144,12 +133,12 @@ pub(super) fn choose_model(
     catalog: &Catalog,
     mut prompt: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Option<String>, String> {
-    let choices: Vec<_> = catalog.automatic().collect();
+    let choices: Vec<_> = catalog.reviewed().collect();
     if choices.is_empty() {
         return Err(if catalog.offers().next().is_none() {
             NO_MODELS
         } else {
-            NO_AUTO
+            NONE_SUGGESTED
         }
         .into());
     }
@@ -162,16 +151,11 @@ pub(super) fn choose_model(
                 label(offer),
                 offer.maximum.compact()
             );
-            describe_benchmark(offer);
         }
         if catalog.offers().nth(choices.len()).is_some() {
             eprintln!("For other IDs, cancel and run vapor opencode models --all.");
         }
-        let answer = prompt("Choose a number · v compares benchmarks · Enter cancels")?;
-        if answer == "v" {
-            eprint!("{}", benchmark_view::text());
-            continue;
-        }
+        let answer = prompt("Choose a number · Enter cancels")?;
         if answer.is_empty() {
             return Ok(None);
         }
@@ -195,35 +179,6 @@ pub(super) fn print_offer(offer: &Offer) {
         offer.output.per_million(),
         offer.maximum.compact()
     );
-    describe_benchmark(offer);
-}
-
-pub(super) fn preview(catalog: &Catalog, funds: Usd) {
-    use vapor_proto::missions::WorkClass;
-    let choices = [
-        (WorkClass::Routine, "Routine"),
-        (WorkClass::Complex, "Complex"),
-        (WorkClass::Taste, "Writing"),
-    ]
-    .map(|(kind, label)| (catalog.for_class(kind, funds), label));
-
-    eprintln!("\nAuto · maximum hold per request");
-    for offer in catalog.automatic() {
-        let tasks: Vec<_> = choices
-            .iter()
-            .filter_map(|&(chosen, label)| (chosen == Some(offer)).then_some(label))
-            .collect();
-        let task = match tasks.len() {
-            0 if offer.maximum > funds => "Over limit".into(),
-            0 => "Also eligible".into(),
-            3 => "All tasks".into(),
-            _ => tasks.join(" + "),
-        };
-        eprintln!("  {task} · {} · {}", label(offer), offer.maximum.compact());
-        describe_benchmark(offer);
-    }
-    eprintln!("See the test settings with vapor opencode benchmarks.");
-    eprintln!("Vapor rechecks the model, price, and funds each time.");
 }
 
 fn previous_week_pending(ledger: &Ledger) -> bool {
@@ -331,7 +286,7 @@ pub(super) fn print_usage(stats: Usage, balance: Option<Balance>, ledger: &Ledge
 /// a missing receipt, a provider cap, or the person's weekly allowance.
 #[derive(PartialEq, Eq, Debug)]
 pub(super) enum Next {
-    Auto,
+    Start,
     Fund,
     Review,
     Refresh,
@@ -348,7 +303,7 @@ impl Next {
         } else if balance.is_some_and(|b| b.purchased == Usd::ZERO) {
             Self::Fund
         } else {
-            Self::Auto
+            Self::Start
         }
     }
 }
@@ -549,7 +504,7 @@ mod tests {
             external_weekly: Usd::ZERO,
             remaining: None,
         };
-        assert_eq!(Next::suggest(&ledger, usage, None), Next::Auto);
+        assert_eq!(Next::suggest(&ledger, usage, None), Next::Start);
         assert_eq!(Next::suggest(&ledger, usage, empty), Next::Fund);
         usage.remaining = Some(Usd::ZERO);
         assert_eq!(Next::suggest(&ledger, usage, empty), Next::Refresh);

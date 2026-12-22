@@ -1,12 +1,11 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! OpenCode 2.6.4 permission observations and per-request routing.
+//! OpenCode 2.6.4 permission observations and per-request price limits.
 //! A permission lists resources, but the explanation lives on the assistant tool.
 //! Neither snapshot authorizes a response or proves which model served the call.
 
 pub mod allowance;
-pub mod benchmarks;
 pub mod local;
 pub mod request;
 pub mod routing;
