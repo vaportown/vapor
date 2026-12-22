@@ -363,7 +363,7 @@ mod tests {
                 .grid
                 .runs()
                 .into_iter()
-                .find(|r| r.look.paper.is_some());
+                .find(|r| r.look.paper.is_some() || r.look.swap);
             (text, shown, on.unwrap().text)
         };
         // Columns:           0         1         2         3

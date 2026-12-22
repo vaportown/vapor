@@ -197,7 +197,7 @@ impl Image {
     pub fn paint(size: (u32, u32), layers: impl Fn(f32, f32) -> Vec<(Rgb, f32)>) -> Self {
         let mut out = Self::empty(size);
         let width = out.size.0;
-        for (i, pixel) in (0_u32..).zip(out.bytes.chunks_exact_mut(4)) {
+        for (i, pixel) in (0_u32..).zip(out.bytes.as_chunks_mut::<4>().0) {
             let mut color = [0.0_f32; 3];
             let mut solid = 0.0_f32;
             for (Rgb(top), share) in layers((i % width) as f32 + 0.5, (i / width) as f32 + 0.5) {
@@ -213,7 +213,7 @@ impl Image {
             // Empty pixels have no color, so that they pack well.
             if solid > 0 {
                 let [r, g, b] = color.map(|c| c.round() as u8);
-                pixel.copy_from_slice(&[r, g, b, solid]);
+                *pixel = [r, g, b, solid];
             }
         }
         out
@@ -259,6 +259,8 @@ impl Image {
         let mut encoder = png::Encoder::new(&mut out, self.size.0, self.size.1);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        // The phone may be on a slow connection, and these are small.
+        encoder.set_compression(png::Compression::Best);
         let written = encoder
             .write_header()
             .and_then(|mut w| w.write_image_data(&self.bytes));
@@ -408,13 +410,14 @@ pub(crate) mod tests {
     /// The bar's middle line: `#` for what is left, `-` for the rest, and `.` for nothing.
     fn middle(picture: Picture) -> String {
         let image = picture.draw((5, 20));
-        let line = image.bytes.chunks_exact(image.size.0 as usize * 4).nth(10);
-        let glyph = |pixel: &[u8]| match (pixel[3], pixel[0]) {
+        let pixels = image.bytes.as_chunks::<4>().0;
+        let line = pixels.chunks_exact(image.size.0 as usize).nth(10);
+        let glyph = |pixel: &[u8; 4]| match (pixel[3], pixel[0]) {
             (0..=100, _) => '.',
             (_, 0..=120) => '#',
             _ => '-',
         };
-        line.unwrap().chunks_exact(4).map(glyph).collect()
+        line.unwrap().iter().map(glyph).collect()
     }
 
     #[test]
@@ -451,8 +454,9 @@ pub(crate) mod tests {
     fn every_client_but_one_has_a_mark() {
         for client in Client::ALL {
             let mark = Picture::Mark { client, color: INK }.draw((10, 20));
-            let pixels = mark.bytes.chunks_exact(4);
-            let (all, solid) = (pixels.len(), pixels.filter(|p| p[3] > 200).count());
+            let pixels = mark.bytes.as_chunks::<4>().0;
+            let all = pixels.len();
+            let solid = pixels.iter().filter(|p| p[3] > 200).count();
             if client == Client::OpenCode {
                 assert_eq!(solid, 0);
             } else {

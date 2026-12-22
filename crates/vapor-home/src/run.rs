@@ -206,7 +206,11 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
                         .waiting()
                         .then(|| ms + if parser.pasting() { PASTE } else { ESC });
                 }
-                Event::Resized => rows = resize(host, &mut screen, &mut painter)?,
+                Event::Resized => {
+                    rows = resize(host, &mut screen, &mut painter)?;
+                    // In Rex this may be another device that took over, with other colors.
+                    host.write(ASK_COLORS.as_bytes())?;
+                }
                 Event::Daemon(opened, _) if opened != 0 && opened != feed.newest() => {}
                 Event::Daemon(_, from) => {
                     screen.daemon(from, ms);
@@ -557,18 +561,12 @@ mod tests {
             ..Options::default()
         };
         let first = show(options.clone());
-        let feed = first.feeds.recv().unwrap();
+        first.feeds.recv().unwrap();
         let home = HomeEvent::All(Box::new(sample::busy()));
-        feed.send(FromDaemon::Event(home)).unwrap();
+        let home = Event::Daemon(1, FromDaemon::Event(home));
+        first.input.send(home).unwrap();
         let answers = "\x1b]10;rgb:11/22/33\x1b\\\x1b]11;rgb:f/f/f\x07\x1b_Gi=1;OK\x1b\\";
-        let input = first.input.clone();
-        input.send(Event::Bytes(answers.into())).unwrap();
-        // Ctrl+C is read after the answers, and shows that they were.
-        input.send(Event::Bytes(b"\x03".to_vec())).unwrap();
-        let mut terminal = vapor_vt::VtScreen::new(24, 80, 0);
-        while !terminal.visible_lines().concat().contains("quit.") {
-            terminal.feed(first.written.recv().unwrap().as_bytes());
-        }
+        first.input.send(Event::Bytes(answers.into())).unwrap();
         assert_eq!(first.end(Event::End(Some(15))).0, Ended::Signal(15));
 
         let look = |options: &Options| {

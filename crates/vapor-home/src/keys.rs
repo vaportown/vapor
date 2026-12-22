@@ -477,8 +477,9 @@ mod tests {
             ]
         );
         assert_eq!(read(b"\x1b[?997;2n"), [Input::NewColors]);
+        assert_eq!(read(b"\x1b_Gi=1;OK\x1b\\"), [Input::Pictures]);
         for reply in [
-            &b"\x1b_Gi=7;OK\x1b\\"[..],
+            &b"\x1b_Gi=1;ENOTSUPPORTED:no\x1b\\"[..],
             b"\x1b[?62;22c",
             b"\x1b[I\x1b[O",
             b"\x1bP1$r0m\x1b\\",
