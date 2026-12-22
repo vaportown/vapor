@@ -930,7 +930,7 @@ async fn claim_reset_dispatches_to_claude_capability_plugin() {
     let profile = dir.join(".claude");
     std::fs::create_dir_all(&profile).unwrap();
     vapor_test_support::write_executable(
-        &dir.join("fixture-claude"),
+        dir.join("fixture-claude"),
         r#"#!/bin/sh
 root=${0%/*}
 case "$*" in
@@ -938,12 +938,15 @@ case "$*" in
     [ "$CLAUDE_CONFIG_DIR" = "$root/.claude" ] || exit 1
     echo '{"loggedIn":true,"authMethod":"claude.ai","orgId":"org","email":"seat@example.org"}' ;;
   *"-p /usage")
-    used=25
+    session=25
+    weekly=25
+    [ ! -f "$root/weekly-only" ] || weekly=100
     if [ -f "$root/exhausted" ]; then
-      used=100
+      session=100
+      weekly=100
       rm "$root/exhausted"
     fi
-    printf '{"type":"result","num_turns":0,"total_cost_usd":0,"result":"Current session: 25%% used · resets 3pm (UTC)\nCurrent week (all models): %s%% used · resets Wed at 3pm (UTC)"}\n' "$used" ;;
+    printf '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"duration_api_ms":0,"total_cost_usd":0,"result":"Current session: %s%% used · resets 3pm (UTC)\nCurrent week (all models): %s%% used · resets Wed at 3pm (UTC)"}\n' "$session" "$weekly" ;;
   *) exit 1 ;;
 esac
 "#,

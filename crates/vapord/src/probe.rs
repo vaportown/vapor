@@ -58,6 +58,7 @@ struct CachedClaudeResetCheck {
 pub(crate) struct ClaudeResetPayer {
     pub key: String,
     pub email: String,
+    pub personal_plan: bool,
 }
 
 pub(crate) fn claude_reset_payer(status: &Value, profile: &Path) -> Option<ClaudeResetPayer> {
@@ -66,6 +67,10 @@ pub(crate) fn claude_reset_payer(status: &Value, profile: &Path) -> Option<Claud
     Some(ClaudeResetPayer {
         key: identity.key,
         email: email.to_ascii_lowercase(),
+        personal_plan: matches!(
+            status["subscriptionType"].as_str(),
+            Some("pro" | "max" | "ultra")
+        ),
     })
 }
 

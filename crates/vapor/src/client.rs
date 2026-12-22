@@ -108,6 +108,35 @@ pub(crate) use report::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const RESET_CLAIM_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn request_io_timeout(method: &str, path: &str) -> Duration {
+    let route = path.split('?').next().unwrap_or(path);
+    match (method, route) {
+        ("POST", "/v1/routing/preview") => ROUTING_PREVIEW_TIMEOUT,
+        ("POST", "/v1/dispatch") if path.contains("?beside=") => Duration::from_secs(60),
+        ("POST", route)
+            if route.starts_with("/v1/accounts/") && route.ends_with("/claim-reset") =>
+        {
+            RESET_CLAIM_TIMEOUT
+        }
+        _ => IO_TIMEOUT,
+    }
+}
+
+#[test]
+fn reset_claim_waits_for_the_provider_without_changing_other_response_deadlines() {
+    assert_eq!(
+        request_io_timeout("POST", "/v1/accounts/claude%3Awork/claim-reset?by=person"),
+        RESET_CLAIM_TIMEOUT
+    );
+    assert_eq!(
+        request_io_timeout("POST", "/v1/accounts/codex%3Awork/claim-reset"),
+        RESET_CLAIM_TIMEOUT
+    );
+    assert_eq!(request_io_timeout("GET", "/v1/snapshot"), IO_TIMEOUT);
+}
+
 // Discovery can use 20 seconds on the host. A paired relay waits 30 seconds.
 const ROUTING_PREVIEW_TIMEOUT: Duration = Duration::from_secs(35);
 
@@ -959,11 +988,7 @@ impl VaporClient {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, String> {
-        let io_timeout = match (method, path.split('?').next()) {
-            ("POST", Some("/v1/routing/preview")) => ROUTING_PREVIEW_TIMEOUT,
-            ("POST", Some("/v1/dispatch")) if path.contains("?beside=") => Duration::from_secs(60),
-            _ => IO_TIMEOUT,
-        };
+        let io_timeout = request_io_timeout(method, path);
         http_request_async_with_auth(
             ep,
             method,
@@ -1645,7 +1670,7 @@ impl VaporClient {
             Ok(resp) if (200..300).contains(&resp.status) => serde_json::from_slice(&resp.body)
                 .map_err(|e| format!("invalid claim-reset JSON from vapord: {e}")),
             Ok(resp) => Err(format!("vapord {path} returned HTTP {}", resp.status)),
-            Err(_) => Ok(self.unavailable_claim_reset(account_id)),
+            Err(error) => Ok(self.failed_claim_reply(account_id, &error)),
         }
     }
 
@@ -1662,7 +1687,7 @@ impl VaporClient {
             Ok(resp) if (200..300).contains(&resp.status) => serde_json::from_slice(&resp.body)
                 .map_err(|e| format!("invalid claim-reset JSON from vapord: {e}")),
             Ok(resp) => Err(format!("vapord {path} returned HTTP {}", resp.status)),
-            Err(_) => Ok(self.unavailable_claim_reset(account_id)),
+            Err(error) => Ok(self.failed_claim_reply(account_id, &error)),
         }
     }
 
@@ -3150,6 +3175,17 @@ impl VaporClient {
         }
     }
 
+    fn failed_claim_reply(&self, account_id: &AccountId, error: &str) -> ClaimResetResponse {
+        let mut response = self.unavailable_claim_reset(account_id);
+        if !error.contains("failed to connect") && !error.contains("Connection refused") {
+            response.reason = Some(
+                "Vapor did not receive the reset result. Check provider Usage before retrying."
+                    .into(),
+            );
+        }
+        response
+    }
+
     fn unavailable_claim_reset(&self, account_id: &AccountId) -> ClaimResetResponse {
         let provider = self
             .fallback
@@ -4224,6 +4260,7 @@ fn http_request_sync_with_auth(
     bearer_token: Option<&str>,
 ) -> Result<HttpResponse, String> {
     validate_http_request(method, path, bearer_token)?;
+    let io_timeout = request_io_timeout(method, path);
     let raw_req = build_http_request(endpoint, method, path, body, bearer_token, None);
 
     match endpoint {
@@ -4244,7 +4281,7 @@ fn http_request_sync_with_auth(
                                     endpoint,
                                     &raw_req,
                                     CONNECT_TIMEOUT,
-                                    IO_TIMEOUT,
+                                    io_timeout,
                                 ))
                         })
                         .join()
@@ -4253,8 +4290,8 @@ fn http_request_sync_with_auth(
             }
             let mut stream = StdTcpStream::connect((host.as_str(), *port))
                 .map_err(|e| format!("failed to connect to {host}:{port}: {e}"))?;
-            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+            let _ = stream.set_read_timeout(Some(io_timeout));
+            let _ = stream.set_write_timeout(Some(io_timeout));
             exchange_http_sync(&mut stream, &raw_req)
         }
         #[cfg(unix)]
@@ -4267,8 +4304,8 @@ fn http_request_sync_with_auth(
                     sock_path.display()
                 )
             })?;
-            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+            let _ = stream.set_read_timeout(Some(io_timeout));
+            let _ = stream.set_write_timeout(Some(io_timeout));
             exchange_http_sync(&mut stream, &raw_req)
         }
     }

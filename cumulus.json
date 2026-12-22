@@ -2809,7 +2809,7 @@
         {"path": "crates/vapor/src/command.rs", "line": "let resp = client.claim_reset_by_person(&AccountId(account_id)).await?;"},
         {"path": "crates/vapord/src/state.rs", "line": "let capability = format!(\"claim_reset:{}\", account.provider.as_str());"},
         {"path": "crates/vapord/src/state.rs", "line": "if has_runnable_plugin"},
-        {"path": "crates/vapord/src/state.rs", "range": {"start": "async fn claude_reset_reading(", "end": "(before == after).then_some((before, reading.snapshot))"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "async fn claude_reset_reading(", "end": "(before == after && reading.reset_meter_verified).then_some((before, reading.snapshot))"}},
         {"path": "crates/vapord/src/state.rs", "line": "let Some((payer, usage)) = self.claude_reset_reading(&account).await else {"},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "vapor_providers::claude_reset::claim_claude_reset_via_browser(", "end": "Some(&payer.email),"}},
         {"path": "crates/vapord/src/state.rs", "line": "if outcome.status == ClaimResetStatus::Submitted {"},
@@ -2818,7 +2818,7 @@
         {"path": "crates/vapor-providers/src/claude_reset.rs", "range": {"start": "pub fn is_eligible_reset_control(candidate: &CandidateControl) -> bool {", "end": "normalized == EXACT_OFFER_LABEL"}},
         {"path": "crates/vapor-providers/src/claude_reset.rs", "range": {"start": "pub fn decide_action(", "end": "reason: format!(\"Ambiguous page state: found {n} 'Reset for free' controls\"),"}},
         {"path": "crates/vapor-providers/src/claude_reset.js"},
-        {"path": "crates/vapor-providers/src/reset_eligibility.rs", "range": {"start": "pub fn from_native(usage: &UsageSnapshot, now: u64) -> Self {", "end": "included: weekly.max(valid_until(usage.five_hour.as_ref())),"}},
+        {"path": "crates/vapor-providers/src/reset_eligibility.rs", "range": {"start": "pub fn from_native(usage: &UsageSnapshot, now: u64) -> Self {", "end": "weekly: valid_until(usage.weekly.as_ref()),"}},
         {"path": "crates/vapor-providers/src/claude_reset.rs", "line": "status: ClaimResetStatus::Submitted,"}
       ],
       "terms": ["Claude reset", "claim-reset claude:", "Reset for free"],

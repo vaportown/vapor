@@ -492,7 +492,7 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
     let eligible_until = if holiday {
         eligibility.included_until()
     } else {
-        eligibility.weekly_until()
+        eligibility.both_base_windows_until()
     };
     let still_exhausted = || {
         observed_at_secs.saturating_add(client.now().saturating_duration_since(started).as_secs())
@@ -507,6 +507,9 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
         format!("{account_id}:{window_key}")
     };
     if journal.contains(&idempotency_key)
+        || journal.entries.iter().any(|entry| {
+            entry.account_id == account_id && entry.recorded_at_secs >= eligibility.observed_at()
+        })
         || (holiday
             && journal.entries.iter().any(|entry| {
                 entry.account_id == account_id
@@ -534,7 +537,7 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
         } else {
             "submitted"
         },
-        observed_at_secs,
+        observed_at_secs.saturating_add(client.now().saturating_duration_since(started).as_secs()),
     );
     if let Err(err) = journal.save_atomic(journal_path) {
         return ClaudeResetClaimOutcome {
@@ -862,6 +865,11 @@ mod tests {
         ResetEligibility::from_native(
             &vapor_proto::UsageSnapshot {
                 observed_at_secs: now,
+                five_hour: Some(vapor_proto::QuotaWindow {
+                    used: vapor_proto::BasisPoints::FULL,
+                    resets_at_secs: Some(now + 3600),
+                    window_secs: 18_000,
+                }),
                 weekly: Some(vapor_proto::QuotaWindow {
                     used: vapor_proto::BasisPoints::FULL,
                     resets_at_secs: Some(now + 3600),

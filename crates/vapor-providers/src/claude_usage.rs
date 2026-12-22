@@ -85,6 +85,9 @@ pub struct ClaudeUsageReport {
     /// can be displayed but cannot authorize a new summary before calibration.
     #[serde(skip)]
     pub summary_windows: Option<SummaryWindows>,
+    /// The base meters appeared once, with usage and reset time on the same native line.
+    #[serde(skip)]
+    pub reset_meter_verified: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +304,7 @@ pub fn parse_claude_usage_json(
     // `is_weekly_reset_candidate` is true.
     Ok(ClaudeUsageReport {
         summary_windows: summary_windows(&root, &candidates, &windows, observed_at_secs),
+        reset_meter_verified: reset_meter_verified(&root, &candidates, &windows, observed_at_secs),
         fable_weekly: windows
             .groups
             .iter()
@@ -922,6 +926,49 @@ fn parse_usage_text(text: &str, observed_at_secs: u64) -> ParsedUsageWindows {
     }
 }
 
+fn reset_meter_verified(
+    root: &Value,
+    candidates: &[String],
+    windows: &ParsedUsageWindows,
+    observed: u64,
+) -> bool {
+    if candidates.len() != 1
+        || root["type"] != "result"
+        || root["subtype"] != "success"
+        || root["is_error"] != false
+        || root["num_turns"].as_u64() != Some(0)
+        || root["duration_api_ms"].as_u64() != Some(0)
+        || root["total_cost_usd"].as_f64() != Some(0.0)
+    {
+        return false;
+    }
+    let Some(text) = root["result"].as_str() else {
+        return false;
+    };
+    let text = strip_ansi(text);
+    let check = |section, window: Option<&QuotaWindow>| {
+        let mut lines = text.lines().map(str::trim).filter_map(|line| {
+            let (header, body) = classify_section_header(line);
+            (header == Some(section)).then_some(body)
+        });
+        match (window, lines.next(), lines.next()) {
+            (None, None, None) => true,
+            (Some(window), Some(body), None) => {
+                let reset = extract_reset_label(body)
+                    .and_then(|label| parse_utc_reset_label(label, observed, window.window_secs));
+                parse_percent_used(body) == Some(window.used)
+                    && reset == window.resets_at_secs
+                    && reset.is_some_and(|at| {
+                        at > observed && at - observed <= window.window_secs.saturating_sub(60)
+                    })
+            }
+            _ => false,
+        }
+    };
+    check(UsageSection::FiveHour, windows.five_hour.as_ref())
+        && check(UsageSection::WeeklyAll, windows.weekly.as_ref())
+}
+
 // spec[impl session.rotation.at-limit]
 // spec[impl helper.headroom]
 // The display parser tolerates wrapped, partial, and duplicate readings.
@@ -1403,6 +1450,35 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+
+    #[test]
+    fn a_display_meter_cannot_authorize_a_reset_when_it_merges_two_readings() {
+        let observed = days_from_civil(2026, 12, 22) as u64 * 86_400 + 12 * 3600;
+        let read = |body| {
+            parse_claude_usage_json(
+                &json!({
+                    "type":"result", "subtype":"success", "is_error":false, "num_turns":0,
+                    "duration_api_ms":0, "total_cost_usd":0.0, "result":body,
+                })
+                .to_string(),
+                observed,
+            )
+            .unwrap()
+        };
+        assert!(
+            read("Current week (all models): 100% used · resets Wed at 3pm (UTC)")
+                .reset_meter_verified
+        );
+        let duplicate = read(
+            "Current week (all models): 100% used\nCurrent week (all models): 25% used · resets Wed at 3pm (UTC)",
+        );
+        assert_eq!(duplicate.snapshot.weekly.unwrap().used, BasisPoints::FULL);
+        assert!(!duplicate.reset_meter_verified);
+        assert!(
+            !read("Current week (all models): 100% used\nresets Wed at 3pm (UTC)")
+                .reset_meter_verified
+        );
+    }
 
     #[test]
     fn holiday_discovery_spans_the_new_year() {

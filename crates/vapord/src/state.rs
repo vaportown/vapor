@@ -498,6 +498,7 @@ struct RuntimeNotes {
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     reset_checks: Arc<reset_checks::Checks>,
+    browser_reset_lock: Mutex<()>,
     event_log: crate::events_v2::EventLogNotes,
     triggers: crate::triggers_v2::TriggerNotes,
     tokens: crate::tokens::TokenNotes,
@@ -591,6 +592,7 @@ impl Default for RuntimeNotes {
                 .is_some_and(|value| value == "1"),
             auto_claims: Mutex::default(),
             reset_checks: Arc::default(),
+            browser_reset_lock: Mutex::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
             triggers: crate::triggers_v2::TriggerNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
@@ -5939,9 +5941,9 @@ impl DaemonState {
             .unwrap_or_else(|| default_home_dir().join(".config").join("vapor"));
         let journal_path = state_dir.join("codex-resets.json");
         let account_id_str = account.id.0.clone();
-        let now = Self::now_secs();
 
         let outcome = crate::blocking::run(move || {
+            let now = Self::now_secs();
             vapor_providers::codex_rpc::claim_codex_reset_sync(
                 &codex_bin,
                 config_dir.as_deref(),
@@ -6118,7 +6120,7 @@ impl DaemonState {
         let after = crate::trail::claude_status(&bin, &profile)
             .await
             .and_then(payer)?;
-        (before == after).then_some((before, reading.snapshot))
+        (before == after && reading.reset_meter_verified).then_some((before, reading.snapshot))
     }
 
     async fn plugin_reset_usage(
@@ -6202,6 +6204,19 @@ impl DaemonState {
                 .await;
         }
 
+        let Ok(_claim) = self.inner.runtime.browser_reset_lock.try_lock() else {
+            return Ok(ClaimResetResponse {
+                account_id: account.id,
+                provider: account.provider,
+                status: ClaimResetStatus::NotClaimed,
+                reason: Some(
+                    "Another reset check is in progress. Refresh usage before asking again.".into(),
+                ),
+                reason_code: None,
+                claim_url: None,
+                source: "pool".into(),
+            });
+        };
         let capability = format!("claim_reset:{}", account.provider.as_str());
         let has_runnable_plugin = self
             .inner
@@ -6222,7 +6237,7 @@ impl DaemonState {
             let usage = self.plugin_reset_usage(&account).await;
             let now = Self::now_secs();
             let deadline = usage.as_ref().map_or(0, |usage| {
-                ResetEligibility::from_native(usage, now).weekly_until()
+                ResetEligibility::from_native(usage, now).both_base_windows_until()
             });
             if self.inner.ledger.read().await.account_revision(account_id) != Some(revision)
                 || deadline <= Self::now_secs()
@@ -6237,13 +6252,16 @@ impl DaemonState {
                     source: format!("plugin:{plugin_name}"),
                 });
             }
-            let reset_at = usage
-                .as_ref()
-                .and_then(|usage| usage.weekly.as_ref())
-                .and_then(|window| window.resets_at_secs)
-                .expect("verified weekly window");
+            let windows = usage.as_ref().expect("verified usage");
+            let reset_at = |window: Option<&vapor_proto::QuotaWindow>| {
+                window
+                    .and_then(|window| window.resets_at_secs)
+                    .expect("verified quota window")
+            };
+            let five_hour = reset_at(windows.five_hour.as_ref());
+            let weekly = reset_at(windows.weekly.as_ref());
             let request = PluginActionRequest::ClaimReset {
-                idempotency_key: format!("claim-{}-{reset_at}", account.id.0),
+                idempotency_key: format!("claim-{}-{five_hour}-{weekly}", account.id.0),
                 account: AccountRecord {
                     usage,
                     ..account.clone()
@@ -6324,6 +6342,17 @@ impl DaemonState {
                     source: "native:claude-browser".into(),
                 });
             };
+            if !payer.personal_plan {
+                return Ok(ClaimResetResponse {
+                    account_id: account.id,
+                    provider: account.provider,
+                    status: ClaimResetStatus::Unavailable,
+                    reason: Some("Vapor Browser must verify the same personal Claude plan to redeem a reset.".into()),
+                    reason_code: None,
+                    claim_url: None,
+                    source: "native:claude-browser".into(),
+                });
+            }
             if self.inner.ledger.read().await.account_revision(account_id) != Some(revision) {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,

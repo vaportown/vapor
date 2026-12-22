@@ -48,13 +48,18 @@
   const candidates = controls.map((el, index) => ({
     text: text(el), selector: String(index), tagName: 'button', testId: el.getAttribute('data-testid'),
   }));
+  const planLabels = [...document.querySelectorAll('[data-testid="user-menu-button"] bdi')]
+    .map(text).filter(label => /^(Pro|Max|Ultra)( plan)?$/i.test(label));
+  const personalPlan = planLabels.length === 1;
+  const workspaceSwitch = [...document.querySelectorAll('[role="menuitemradio"], [data-testid*="workspace-switch"], [data-testid*="organization-switch"]')].some(visible);
   if (action === 'inspect') {
-    return JSON.stringify({url: location.href, hydrated, usageDialog: Boolean(usageDialog), signedInEmail,
+    return JSON.stringify({url: location.href, hydrated, usageDialog: Boolean(usageDialog), signedInEmail, personalWorkspace: personalPlan && !workspaceSwitch,
       isLoginPage, isChallengePage: hasChallenge, confirmationOpen: confirmations.length > 0, candidates});
   }
   if (action === 'inspectConfirm') return JSON.stringify(candidates);
 
   if (!Number.isFinite(redeemBefore) || Date.now() >= redeemBefore * 1000) return false;
+  if (!personalPlan || workspaceSwitch) return false;
   if (!expectedEmail || signedInEmail?.toLowerCase() !== expectedEmail.trim().toLowerCase()) return false;
   const selected = candidates.filter(candidate => confirm || candidate.testId !== duplicateCard);
   if (selected.length !== 1 || selected[0].selector !== selector) return false;
