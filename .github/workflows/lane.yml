@@ -54,7 +54,9 @@ jobs:
         if: always()
         with:
           name: result-${{ matrix.part }}
-          path: ${{ runner.temp }}/result.txt
+          path: |
+            ${{ runner.temp }}/result.txt
+            ${{ runner.temp }}/look/
           retention-days: 3
       - name: Pack this build for the lanes
         if: always() && github.ref == 'refs/heads/rex-first'

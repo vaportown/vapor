@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::{AccountId, AccountRecord, BasisPoints, ModelTier, ProviderKind};
+use crate::{AccountId, AccountRecord, BasisPoints, ModelTier, ProviderKind, QuotaWindow};
 
 /// Facet key holding exclusive-slot metadata on a harness record.
 pub const EXCLUSIVE_SLOT_FACET: &str = "vapor-exclusive-slot";
@@ -263,6 +263,16 @@ pub struct SwitchSlotResponse {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// What the limits that every model of a login shares have read, for as long as they
+/// read the same. The speed and the forecast come from these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageReading {
+    pub from_secs: u64,
+    pub to_secs: u64,
+    pub weekly: QuotaWindow,
+    pub five_hour: Option<QuotaWindow>,
 }
 
 /// Which usage window of a harness a quota history row describes.
