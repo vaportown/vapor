@@ -11,8 +11,6 @@ const SESSION: &str = "disposable-local-capability";
 const GRANT: &str = "synthetic-upstream-credential";
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const MODEL: &str = "mistralai/mistral-5-flash";
-const WRITING: &str = "moonshotai/kimi-k3.1-pro";
-const COMPLEX: &str = "deepseek/deepseek-v4.1-flash-1214";
 
 fn models() -> Value {
     json!({"data":[{"id":MODEL,"canonical_slug":"mistralai/mistral-5-flash-20261217","is_open_weight":true,
@@ -39,7 +37,6 @@ fn ledger(root: &std::path::Path) -> Wallet {
 #[derive(Clone, Copy)]
 enum Outcome {
     Complete,
-    Auto,
     DirectBilling,
     Interrupted,
     Declined,
@@ -116,29 +113,6 @@ impl Fixture {
                             ),
                             "/api/v1/models/user" => {
                                 let mut catalog = models();
-                                if matches!(mode, Outcome::Auto) {
-                                    let mut second = catalog["data"][0].clone();
-                                    second["id"] = json!(COMPLEX);
-                                    second["canonical_slug"] =
-                                        json!("deepseek/deepseek-v4.1-flash-20261214");
-                                    second["pricing"]["overrides"] = json!([{
-                                        "utc_start":100,"utc_end":400,
-                                        "prompt":"0.0000075","completion":"0.0000005"
-                                    }]);
-                                    let mut third = catalog["data"][0].clone();
-                                    third["id"] = json!(WRITING);
-                                    third["canonical_slug"] =
-                                        json!("moonshotai/kimi-k3.1-pro-20261023");
-                                    third["pricing"]["prompt"] = json!("0.000002");
-                                    let mut other = third.clone();
-                                    other["id"] = json!("lab/unlisted");
-                                    other["canonical_slug"] = json!("lab/unlisted-1");
-                                    other["pricing"]["prompt"] = json!("0");
-                                    catalog["data"]
-                                        .as_array_mut()
-                                        .unwrap()
-                                        .extend([second, third, other]);
-                                }
                                 if matches!(mode, Outcome::Changed) {
                                     catalog["data"][0]["canonical_slug"] =
                                         json!("mistralai/unreviewed");
@@ -171,27 +145,10 @@ impl Fixture {
                                 )
                                 .unwrap();
                                 assert_eq!(body["model"], held.model);
-                                // Routine work and writing precede two investigations.
-                                // Only the first investigation can afford the DeepSeek
-                                // hold. Block the fifth prompt before sending it.
-                                let (expected, price, answer, charge) = match (mode, step) {
-                                    (Outcome::Auto, 1) => {
-                                        (WRITING, "2.000", "writing-reply", 0.003)
-                                    }
-                                    (Outcome::Auto, 2) => (COMPLEX, "7.500", "expert-reply", 0.976),
-                                    (Outcome::Auto, 3) => (MODEL, "0.100", "budget-reply", 0.003),
-                                    (Outcome::Auto, 4..) => {
-                                        panic!("request sent without enough funds")
-                                    }
-                                    _ => (MODEL, "0.100", "fixture-result", 0.003),
-                                };
+                                let (expected, price, answer, charge) =
+                                    (MODEL, "0.100", "fixture-result", 0.003);
                                 assert_eq!(body["model"], expected);
-                                let maximum = match expected {
-                                    COMPLEX => "$0.985088000",
-                                    WRITING => "$0.264192000",
-                                    _ => "$0.015155200",
-                                };
-                                assert_eq!(held.maximum.precise(), maximum);
+                                assert_eq!(held.maximum.precise(), "$0.015155200");
                                 assert_eq!(body["provider"]["max_price"]["prompt"], price);
                                 assert_eq!(body["provider"]["allow_fallbacks"], false);
                                 assert_eq!(body["max_tokens"], 4096);
@@ -264,7 +221,7 @@ impl Fixture {
             router: Router::Fixture(self.host),
             login: Login::new(ID, GRANT.as_bytes()).unwrap(),
             catalog: catalog(),
-            pin: None,
+            model: MODEL.into(),
         }
     }
 }
@@ -352,7 +309,7 @@ async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credenti
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     let reply = request(&s, &l, SESSION, "").await;
     assert!(
-        reply.contains("fixture-result") && reply.contains(AUTO) && reply.contains("[DONE]"),
+        reply.contains("fixture-result") && reply.contains(MODEL) && reply.contains("[DONE]"),
         "{reply}"
     );
     assert_eq!(wallet.read().unwrap().spent.precise(), "$0.003000000");
@@ -362,39 +319,6 @@ async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credenti
     for value in [GRANT, SESSION, "private synthetic prompt", "fixture-result"] {
         assert!(!file.contains(value));
     }
-}
-
-#[tokio::test]
-async fn benchmark_minimum_survives_refresh_and_cannot_spend_past_the_allowance() {
-    let root = tempfile::tempdir().unwrap();
-    let wallet = ledger(root.path());
-    let fixture = Fixture::serve(wallet.clone(), Outcome::Auto).await;
-    let mut cloud = fixture.cloud(wallet.clone());
-    cloud.catalog = cloud
-        .router
-        .catalog(&cloud.login)
-        .await
-        .unwrap()
-        .for_terminal_score(57)
-        .auto_pool(Usd::budget("1").unwrap());
-    let debit = cloud.reserve("fix spelling").await.unwrap();
-    assert_eq!(debit.offer.id, WRITING);
-    let number = debit.number;
-    drop(debit);
-    wallet
-        .update(|l| {
-            l.settle(number, Usd::ZERO, false)?;
-            l.limit = Usd::budget("0.02");
-            Ok(())
-        })
-        .unwrap();
-    // The refreshed list still has a cheaper Mistral, outside the confirmed set.
-    assert!(matches!(
-        cloud.reserve("fix spelling").await,
-        Err(EXHAUSTED)
-    ));
-    assert!(wallet.read().unwrap().pending.is_none());
-    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -476,7 +400,7 @@ async fn a_zero_credit_charge_can_exceed_the_hold_and_pause_routing() {
     assert!(state.pending.is_none());
     assert_eq!(state.spent, Usd::budget("0.03").unwrap());
     assert!(state.paused);
-    assert!(matches!(cloud.reserve("next").await, Err(PAUSED)));
+    assert!(matches!(cloud.reserve().await, Err(PAUSED)));
     check_review_before_checkout(&wallet, &fixture).await;
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
 }
@@ -494,20 +418,17 @@ async fn two_terminals_cannot_both_reserve_the_final_cents() {
     let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
     let left = fixture.cloud(wallet.clone());
     let right = fixture.cloud(wallet.clone());
-    let (a, b) = tokio::join!(left.reserve("one"), right.reserve("two"));
+    let (a, b) = tokio::join!(left.reserve(), right.reserve());
     assert_ne!(a.is_ok(), b.is_ok());
     let held = a.or(b).unwrap();
     assert_eq!(wallet.read().unwrap().pending.unwrap().number, held.number);
     let n = held.number;
     drop(held);
-    assert_eq!(
-        right.reserve("after interruption").await.err(),
-        Some(PENDING)
-    );
+    assert_eq!(right.reserve().await.err(), Some(PENDING));
     wallet
         .update(|l| l.settle(n, Usd::budget("0.01").unwrap(), false))
         .unwrap();
-    assert!(matches!(left.reserve("last cent").await, Err(EXHAUSTED)));
+    assert!(matches!(left.reserve().await, Err(EXHAUSTED)));
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -527,19 +448,15 @@ async fn truncated_answer_accounts_for_the_receipt_without_requesting_more_token
 }
 
 #[tokio::test]
-async fn reject_a_changed_model_before_sending_either_auto_or_a_pin() {
-    for pin in [None, Some(MODEL.to_owned())] {
-        let root = tempfile::tempdir().unwrap();
-        let wallet = ledger(root.path());
-        let fixture = Fixture::serve(wallet.clone(), Outcome::Changed).await;
-        let mut cloud = fixture.cloud(wallet.clone());
-        cloud.pin = pin;
-        let (s, l) = session(Target::Cloud(cloud)).await;
-        let reply = request(&s, &l, SESSION, "").await;
-        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
-        assert!(wallet.read().unwrap().pending.is_none());
-        assert!(reply.contains("Start OpenCode again"), "{reply}");
-    }
+async fn reject_a_changed_model_before_sending() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Changed).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    let reply = request(&s, &l, SESSION, "").await;
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    assert!(wallet.read().unwrap().pending.is_none());
+    assert!(reply.contains("Start OpenCode again"), "{reply}");
 }
 
 #[tokio::test]
@@ -624,22 +541,21 @@ fn listed(catalog: &Catalog, all: bool) -> Result<String, &'static str> {
 }
 
 #[test]
-fn no_auto_defaults_can_still_leave_a_read_only_pin() {
+fn an_unreviewed_release_can_still_be_named_read_only() {
     let mut data = models();
     data["data"][0]["canonical_slug"] = json!("mistralai/unreviewed");
     let catalog = Catalog::parse(&data).unwrap();
-    assert!(catalog.automatic().next().is_none());
-    assert!(catalog.choose(None, "test", Usd::MAX).is_none());
-    assert!(catalog.choose(Some(MODEL), "test", Usd::MAX).is_some());
-    assert_eq!(catalog.review(Some(MODEL)), Review::ReadOnly);
+    assert!(catalog.reviewed().next().is_none());
+    assert!(catalog.affordable(MODEL, Usd::MAX).is_some());
+    assert_eq!(catalog.review(MODEL), Review::ReadOnly);
 
-    let error = super::super::account::choose_model(&catalog, |_| panic!("Empty Auto chooser"))
-        .unwrap_err();
+    let error =
+        super::super::account::choose_model(&catalog, |_| panic!("Empty chooser")).unwrap_err();
     assert!(error.contains("vapor opencode models --all"), "{error}");
     assert_eq!(listed(&catalog, false).unwrap_err(), error);
     let pins = listed(&catalog, true).unwrap();
     assert!(pins.contains(&format!(
-        "\n{MODEL}\n  Pin only · read-only tools · 2 steps · $0.0151552"
+        "\n{MODEL}\n  read-only tools · 2 steps · $0.0151552"
     )));
     assert!(!pins.contains("unreviewed"));
     for all in [false, true] {
@@ -668,9 +584,9 @@ fn pin_list_excludes_invalid_duplicate_and_ineligible_entries() {
     let catalog = Catalog::parse(&data).unwrap();
     assert_eq!(listed(&catalog, false).unwrap(), format!("{MODEL}\n"));
     let all = listed(&catalog, true).unwrap();
-    assert!(all.contains("lab/new\n  Pin only · read-only tools · 2 steps · $0.0151552"));
+    assert!(all.contains("lab/new\n  read-only tools · 2 steps · $0.0151552"));
     assert!(all.contains(&format!(
-        "\n{MODEL}\n  Auto or pin · edits by approval · 8 steps · $0.0151552"
+        "\n{MODEL}\n  edits by approval · 8 steps · $0.0151552"
     )));
     assert_eq!(all.matches("lab/").count(), 1);
     assert!(!all.contains("revision"));
@@ -702,20 +618,9 @@ async fn the_picker_and_review_policy_require_the_same_exact_revisions() {
                 .unwrap();
         assert_eq!(selected, expected);
     }
-    // An empty or accidentally unfiltered selection must not inherit
-    // edit privileges from the Auto label.
-    for (selection, expected) in [
-        (Catalog::default(), Review::ReadOnly),
-        (catalog.clone(), Review::ReadOnly),
-        (catalog.clone().auto_pool(Usd::MAX), Review::Supervised),
-    ] {
-        let mut cloud = fixture.cloud(wallet.clone());
-        cloud.catalog = selection;
-        assert_eq!(Target::Cloud(cloud).review(), expected);
-    }
     for offer in catalog.offers() {
         let mut cloud = fixture.cloud(wallet.clone());
-        cloud.pin = Some(offer.id.clone());
+        cloud.model = offer.id.clone();
         cloud.catalog = catalog.clone();
         let review = Target::Cloud(cloud).review();
         assert_eq!(
@@ -770,7 +675,7 @@ async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
     assert!(!env.contains_key("OPENROUTER_API_KEY"));
     assert!(!env.values().any(|v| v.contains(GRANT)));
     let cfg: Value = serde_json::from_str(env["OPENCODE_CONFIG_CONTENT"]).unwrap();
-    assert_eq!(cfg["model"], "openrouter/vapor/auto");
+    assert_eq!(cfg["model"], format!("openrouter/{MODEL}"));
     assert_eq!(cfg["agents"]["build"]["model"], cfg["model"]);
     for name in ["title", "summary", "general", "explore"] {
         assert_eq!(cfg["agents"][name]["disabled"], true);
@@ -863,27 +768,24 @@ async fn standalone_openrouter() {
         .unwrap()
         .unwrap();
     let wallet = ledger(&root);
-    let fixture = Fixture::serve(wallet.clone(), Outcome::Auto).await;
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
     let account = super::super::Account {
         wallet: wallet.clone(),
         router: Router::Fixture(fixture.host),
     };
     let login = Login::new(ID, GRANT.as_bytes()).unwrap();
-    // List the account's exact IDs, then decline a read-only pin. Neither
+    // List the account's exact IDs, then decline a named model. Neither
     // inspecting the catalog nor previewing a model reserves a request.
     let original = wallet.read().unwrap();
     let catalog = account.router.catalog(&login).await.unwrap();
-    assert_eq!(
-        listed(&catalog, false).unwrap(),
-        format!("{WRITING}\n{COMPLEX}\n{MODEL}\n")
-    );
+    assert_eq!(listed(&catalog, false).unwrap(), format!("{MODEL}\n"));
     super::super::account::print_models(&catalog, true, &mut std::io::stdout().lock()).unwrap();
     assert!(
         super::super::start_cloud(
             &root,
             &account,
             Login::new(ID, GRANT.as_bytes()).unwrap(),
-            super::super::Selection::Pin("lab/unlisted".into()),
+            Some(MODEL.into()),
         )
         .await
         .unwrap()
@@ -891,50 +793,20 @@ async fn standalone_openrouter() {
     );
     assert_eq!(wallet.read().unwrap(), original);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
-    // The numbered picker still contains only the reviewed Auto choices.
+    // The numbered picker contains only the suggested models.
     fixture.credits.store(10, Ordering::SeqCst);
     assert!(
         super::super::start_cloud(
             &root,
             &account,
             Login::new(ID, GRANT.as_bytes()).unwrap(),
-            super::super::Selection::Choose,
+            None,
         )
         .await
         .unwrap()
         .is_none()
     );
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
-    assert!(
-        super::super::start_cloud(
-            &root,
-            &account,
-            Login::new(ID, GRANT.as_bytes()).unwrap(),
-            super::super::Selection::Auto(super::super::AutoSelection::TerminalScore(57)),
-        )
-        .await
-        .unwrap()
-        .is_none()
-    );
-    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
-    for (credits, state) in [(10, "ready"), (1, "empty")] {
-        fixture.credits.store(credits, Ordering::SeqCst);
-        eprintln!("Auto shortcut · {state}");
-        assert!(
-            super::super::connected(
-                &root,
-                &account,
-                Login::new(ID, GRANT.as_bytes()).unwrap(),
-                super::super::PaidStart::Auto,
-                || panic!("a blank answer opened checkout"),
-            )
-            .await
-            .unwrap()
-            .is_none()
-        );
-        assert_eq!(wallet.read().unwrap(), original);
-        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
-    }
     let mut attempts = 0;
     let open = || {
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
@@ -947,22 +819,15 @@ async fn standalone_openrouter() {
         Ok(())
     };
     timeout(Duration::from_secs(120), async {
-        let running = super::super::connected(
-            &root,
-            &account,
-            login,
-            super::super::PaidStart::Options,
-            open,
-        )
-        .await?;
+        let running = super::super::connected(&root, &account, login, open).await?;
         super::super::finish(running).await
     })
     .await
     .unwrap()
     .unwrap();
     assert_eq!(attempts, 2);
-    assert_eq!(fixture.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
     let final_state = wallet.read().unwrap();
     assert!(final_state.pending.is_none());
-    assert_eq!(final_state.spent.precise(), "$0.985000000");
+    assert_eq!(final_state.spent.precise(), "$0.003000000");
 }

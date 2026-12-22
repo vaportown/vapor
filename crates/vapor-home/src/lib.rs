@@ -10,16 +10,27 @@
 pub mod link;
 pub mod view;
 
-// The screen: loop, terminal, and drawing.
-pub mod bar;
+// The screen: what it shows, and what each key does.
 pub mod cursor;
+pub mod layout;
+pub mod screen;
+pub mod targets;
+
+// The terminal and the loop.
 pub mod guard;
-pub mod motion;
-pub mod pictures;
+pub mod keys;
 pub mod run;
 pub mod saved;
-pub mod targets;
+
+// The drawing.
+pub mod bar;
+pub mod grid;
+pub mod motion;
+pub mod paint;
+pub mod pictures;
 pub mod theme;
+
+pub mod sample;
 
 // The parts, from top to bottom.
 pub mod names;
