@@ -913,8 +913,7 @@ mod tests {
 
     #[test]
     fn the_board_looks_like_the_drawing_on_a_wide_pane() {
-        let want = "\
- Fix the flaky upload test
+        let want = " Fix the flaky upload test
 
  Codex  Astra  high                                gpt-6.3-astra   ~/src/api
 
@@ -935,8 +934,7 @@ mod tests {
 
     #[test]
     fn the_board_looks_like_the_drawing_on_a_split_pane() {
-        let want = "\
- Fix the flaky upload test
+        let want = " Fix the flaky upload test
 
  Codex  Astra  high                            ~/src/api
 
@@ -959,8 +957,7 @@ mod tests {
 
     #[test]
     fn the_board_leaves_room_for_a_thumb_on_a_phone() {
-        let want = "\
- Fix the flaky upload test
+        let want = " Fix the flaky upload test
  Codex  Astra  high                api
 
  Claude      Fable   Opus      Sonnet
@@ -1012,8 +1009,7 @@ mod tests {
         let mut t = Try::new();
         t.home.choices.folders.truncate(1);
         t.press("@s");
-        let want = "\
- Fix the flaky upload test @s
+        let want = " Fix the flaky upload test @s
 
  Codex  Sol  high                                                  ~/src/api
 

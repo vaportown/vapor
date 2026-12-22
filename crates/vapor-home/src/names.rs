@@ -145,26 +145,28 @@ pub(crate) fn split<'a>(
     at_start: bool,
     at_end: bool,
 ) -> (Vec<Word>, &'a str) {
-    let mut names = Vec::new();
-    let mut rest = text;
-    while at_start {
-        let from = rest.trim_start();
-        let word = from.split(char::is_whitespace).next().unwrap_or_default();
-        let Some(name) = exact(word, home) else {
-            break;
-        };
+    let first = |text: &'a str| {
+        let text = text.trim_start();
+        let word = text.split(char::is_whitespace).next()?;
+        Some((exact(word, home)?, text[word.len()..].trim_start()))
+    };
+    let last = |text: &'a str| {
+        let text = text.trim_end();
+        let word = text.rsplit(char::is_whitespace).next()?;
+        Some((
+            exact(word, home)?,
+            text[..text.len() - word.len()].trim_end(),
+        ))
+    };
+    let (mut names, mut rest) = (Vec::new(), text);
+    while let Some((name, after)) = first(rest).filter(|_| at_start) {
         names.push(name);
-        rest = from[word.len()..].trim_start();
+        rest = after;
     }
-    let first = names.len();
-    while at_end {
-        let from = rest.trim_end();
-        let word = from.rsplit(char::is_whitespace).next().unwrap_or_default();
-        let Some(name) = exact(word, home) else {
-            break;
-        };
-        names.insert(first, name);
-        rest = from[..from.len() - word.len()].trim_end();
+    let before = names.len();
+    while let Some((name, after)) = last(rest).filter(|_| at_end) {
+        names.insert(before, name);
+        rest = after;
     }
     (names, rest)
 }
