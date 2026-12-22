@@ -73,7 +73,7 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
         .partition(|m| m.mission.status == Status::Archived);
     open.into_iter()
         .chain(archived.into_iter().take(ARCHIVED))
-        .map(|listed| on_the_screen(listed, sessions, needs, &title))
+        .map(|listed| on_the_screen(listed, sessions, needs, title))
         .collect()
 }
 
