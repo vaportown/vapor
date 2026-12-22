@@ -12,6 +12,7 @@
 
 pub mod form;
 pub mod machine;
+pub mod menu;
 pub mod record;
 
 pub use machine::{Command, Effect, Lifecycle, Refusal, Resolution};
