@@ -192,6 +192,20 @@ pub fn stage_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
         ));
     }
 
+    stage_atomic_with(dst, |tmp_file| {
+        let mut reader = vapor_os::private_file::open_regular(src)?;
+        io::copy(&mut reader, tmp_file)?;
+        Ok(())
+    })
+}
+
+/// Writes to `dst` through a private sibling temp file and atomic rename.
+///
+/// Refuses an existing symlink at `dst`.
+pub(crate) fn stage_atomic_with<T>(
+    dst: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<T>,
+) -> io::Result<T> {
     if let Ok(dst_meta) = fs::symlink_metadata(dst)
         && dst_meta.file_type().is_symlink()
     {
@@ -213,25 +227,27 @@ pub fn stage_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(parent)?;
 
     let (tmp_path, mut tmp_file) = create_private_temp_file(parent, ".vapor-stage")?;
-    let copy_result = (|| -> io::Result<()> {
-        let mut reader = vapor_os::private_file::open_regular(src)?;
-        io::copy(&mut reader, &mut tmp_file)?;
+    let write_result = (|| -> io::Result<T> {
+        let out = write(&mut tmp_file)?;
         tmp_file.sync_all()?;
-        Ok(())
+        Ok(out)
     })();
 
     drop(tmp_file);
-    if let Err(err) = copy_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    let out = match write_result {
+        Ok(out) => out,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
 
     if let Err(err) = fs::rename(&tmp_path, dst) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
 
-    Ok(())
+    Ok(out)
 }
 
 /// Computes the canonical JSON file path for a handoff bundle inside `dir`.

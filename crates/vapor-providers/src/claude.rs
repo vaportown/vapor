@@ -5,10 +5,12 @@
 
 use crate::stage::{
     HandoffAction, HandoffHistory, HandoffSource, capture_watermark, generate_handoff_id,
-    handoff_json_path, stage_file_atomic,
+    handoff_json_path, stage_atomic_with, stage_file_atomic,
 };
 use serde_json::Value;
+use std::borrow::Cow;
 use std::fs;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use vapor_core::contracts::{ProviderAdapter, SpawnSpec};
@@ -673,59 +675,219 @@ pub fn place_conversation(
     })
 }
 
-/// Background work a Claude client started: a shell (`Bash` with `run_in_background`) or an
-/// agent (`Agent`), by the id the client gave it.
+/// Kind of background work a Claude client started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundWorkKind {
+    Shell,
+    Agent,
+    Workflow,
+    Monitor,
+}
+
+/// Background work a Claude client started: a shell (`Bash` with `run_in_background`),
+/// an agent (`Agent`/`Task`), a `Workflow`, or a `Monitor`, by the id the client gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundWork {
-    pub agent: bool,
+    pub kind: BackgroundWorkKind,
     pub id: String,
+    pub name: Option<String>,
+    pub run_id: Option<String>,
 }
 
 /// The most background work a handoff names.
 const MAX_BACKGROUND: usize = 20;
 
-/// Background shells and agents a Claude transcript started that had not finished by its
-/// end: each launch the client confirmed (`"status":"async_launched"`) with no later
-/// `<task-notification>` that says it completed, failed, or was stopped. The next
-/// client gets the IDs so it can check what happened before restarting or resuming.
-/// Reads only the tool calls' kind and ids.
-pub fn interrupted_background(jsonl: &str) -> Vec<BackgroundWork> {
-    let mut asked: std::collections::HashMap<String, bool> = Default::default();
-    let mut started: Vec<BackgroundWork> = Vec::new();
-    let mut ended: std::collections::HashSet<String> = Default::default();
-    for record in jsonl
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-    {
+/// Minimum length of a base64 media string replaced during handoff transcript reads and
+/// staging. Shorter strings are left verbatim.
+const MIN_STRIPPED_BASE64_LEN: usize = 256;
+
+/// Strips large base64 media payloads (such as `"source":{"data":"..."}` and
+/// `"toolUseResult":{"file":{"base64":"..."}}`) from a single Claude JSONL line while
+/// keeping valid JSON and all surrounding metadata (`media_type`, `filePath`, tool IDs,
+/// and text turns) intact.
+///
+/// Returns a borrowed slice without allocation when the line contains no base64 marker.
+pub fn strip_media_from_jsonl_line(line: &str) -> Cow<'_, str> {
+    if !line.contains("base64") {
+        return Cow::Borrowed(line);
+    }
+
+    let bytes = line.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied_up_to = 0usize;
+    let mut i = 0usize;
+    let mut last_key_is_media = false;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                let Some(end) = scan_json_string_end(bytes, start) else {
+                    // Malformed JSON string; leave the line untouched.
+                    return Cow::Borrowed(line);
+                };
+                let inner = &line[start + 1..end];
+                let mut next = end + 1;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                if next < bytes.len() && bytes[next] == b':' {
+                    last_key_is_media = matches!(inner, "data" | "base64");
+                    i = next + 1;
+                    continue;
+                }
+                if last_key_is_media && is_strip_worthy_base64(inner) {
+                    let buf =
+                        out.get_or_insert_with(|| String::with_capacity(line.len().min(4096)));
+                    buf.push_str(&line[copied_up_to..=start]);
+                    use std::fmt::Write as _;
+                    let _ = write!(buf, "[omitted media: {} base64 chars]", inner.len());
+                    buf.push('"');
+                    copied_up_to = end + 1;
+                }
+                last_key_is_media = false;
+                i = end + 1;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                i += 1;
+            }
+            _ => {
+                last_key_is_media = false;
+                i += 1;
+            }
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&line[copied_up_to..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(line),
+    }
+}
+
+/// Returns the byte index of the closing `"` for a JSON string starting at `open_quote`.
+fn scan_json_string_end(bytes: &[u8], open_quote: usize) -> Option<usize> {
+    let mut i = open_quote + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = i.checked_add(2)?,
+            b'"' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn is_strip_worthy_base64(inner: &str) -> bool {
+    let payload = if let Some(rest) = inner.strip_prefix("data:") {
+        let Some((_, data)) = rest.split_once(";base64,") else {
+            return false;
+        };
+        data
+    } else {
+        inner
+    };
+    payload.len() >= MIN_STRIPPED_BASE64_LEN
+        && payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
+/// Claude Code internal telemetry and bookkeeping record types that carry no user turns,
+/// assistant replies, pending forms, or background work notifications.
+fn is_handoff_telemetry_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "api-request"
+            | "api-request-blob"
+            | "api-request-shape"
+            | "api-request-route"
+            | "data-flow-records"
+            | "call-started"
+            | "file-history-snapshot"
+            | "file-history-delta"
+            | "session-owner"
+            | "last-prompt"
+            | "ai-title"
+            | "custom-title"
+            | "permission-mode"
+            | "agent-name"
+            | "mode"
+            | "atis-latch"
+            | "cost-state"
+            | "derived-from"
+            | "tools-used"
+            | "progress"
+    )
+}
+
+#[derive(Default)]
+struct BackgroundTracker {
+    asked: std::collections::HashMap<String, BackgroundWorkKind>,
+    started: Vec<BackgroundWork>,
+    ended: std::collections::HashSet<String>,
+}
+
+impl BackgroundTracker {
+    fn observe(&mut self, record: &Value) {
         let content = &record["message"]["content"];
         let mut texts: Vec<&str> = content.as_str().into_iter().collect();
+        if let Some(top_content) = record["content"].as_str() {
+            texts.push(top_content);
+        }
         for block in content.as_array().into_iter().flatten() {
             match block["type"].as_str() {
                 Some("tool_use") => {
                     let input = &block["input"];
                     let name = block["name"].as_str().unwrap_or_default();
-                    let agent = matches!(name, "Agent" | "Task");
-                    if (agent || (name == "Bash" && input["run_in_background"] == true))
-                        && let Some(id) = block["id"].as_str()
-                    {
-                        asked.insert(id.to_owned(), agent);
+                    let kind = match name {
+                        "Agent" | "Task" => Some(BackgroundWorkKind::Agent),
+                        "Workflow" => Some(BackgroundWorkKind::Workflow),
+                        "Monitor" => Some(BackgroundWorkKind::Monitor),
+                        "Bash" if input["run_in_background"] == true => {
+                            Some(BackgroundWorkKind::Shell)
+                        }
+                        _ => None,
+                    };
+                    if let (Some(kind), Some(id)) = (kind, block["id"].as_str()) {
+                        self.asked.insert(id.to_owned(), kind);
                     }
                 }
                 Some("tool_result") => {
                     let result = &record["toolUseResult"];
-                    let launched = result["agentId"]
+                    let Some(kind) = block["tool_use_id"]
                         .as_str()
-                        .filter(|_| result["status"] == "async_launched")
-                        .or_else(|| result["backgroundTaskId"].as_str());
-                    if let (Some(work), Some(call)) = (
-                        launched,
-                        block["tool_use_id"]
+                        .and_then(|call| self.asked.get(call))
+                        .copied()
+                    else {
+                        continue;
+                    };
+                    let launched = match kind {
+                        BackgroundWorkKind::Agent => result["agentId"]
                             .as_str()
-                            .and_then(|call| asked.get(call)),
-                    ) {
-                        started.push(BackgroundWork {
-                            agent: *call,
-                            id: work.to_owned(),
+                            .filter(|_| result["status"] == "async_launched"),
+                        BackgroundWorkKind::Shell => result["backgroundTaskId"].as_str(),
+                        BackgroundWorkKind::Workflow => result["taskId"]
+                            .as_str()
+                            .filter(|_| result["status"] == "async_launched"),
+                        BackgroundWorkKind::Monitor => result["taskId"].as_str(),
+                    };
+                    if let Some(work_id) = launched {
+                        let (name, run_id) = if kind == BackgroundWorkKind::Workflow {
+                            (
+                                result["workflowName"].as_str().map(str::to_owned),
+                                result["runId"].as_str().map(str::to_owned),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        self.started.push(BackgroundWork {
+                            kind,
+                            id: work_id.to_owned(),
+                            name,
+                            run_id,
                         });
                     }
                 }
@@ -740,38 +902,86 @@ pub fn interrupted_background(jsonl: &str) -> Vec<BackgroundWork> {
                         .and_then(|(_, rest)| rest.split_once(&format!("</{tag}>")))
                         .map(|(value, _)| value.trim())
                 };
-                if let (Some(id), Some(status)) = (field("task-id"), field("status"))
-                    && matches!(status, "completed" | "failed" | "killed" | "stopped")
-                {
-                    ended.insert(id.to_owned());
+                let Some(id) = field("task-id") else {
+                    continue;
+                };
+                let status_done = field("status").is_some_and(|status| {
+                    matches!(
+                        status,
+                        "completed" | "failed" | "killed" | "stopped" | "expired"
+                    )
+                });
+                let monitor_expired =
+                    field("event").is_some_and(|event| event.contains("Monitor expired"));
+                if status_done || monitor_expired {
+                    self.ended.insert(id.to_owned());
                 }
             }
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    started.retain(|work| !ended.contains(&work.id) && seen.insert(work.id.clone()));
-    let skip = started.len().saturating_sub(MAX_BACKGROUND);
-    started.drain(..skip);
-    started
+
+    fn finish(mut self) -> Vec<BackgroundWork> {
+        let mut seen = std::collections::HashSet::new();
+        self.started
+            .retain(|work| !self.ended.contains(&work.id) && seen.insert(work.id.clone()));
+        let skip = self.started.len().saturating_sub(MAX_BACKGROUND);
+        self.started.drain(..skip);
+        self.started
+    }
+}
+
+/// Background shells, agents, workflows, and monitors a Claude transcript started that had
+/// not finished by its end: each confirmed launch with no later `<task-notification>` that
+/// says it completed, failed, stopped, or expired. The next client gets the IDs so it can
+/// check what happened before restarting or resuming. Reads only the tool calls' kind and ids.
+pub fn interrupted_background(jsonl: &str) -> Vec<BackgroundWork> {
+    let mut tracker = BackgroundTracker::default();
+    for line in jsonl.lines() {
+        let stripped = strip_media_from_jsonl_line(line);
+        if let Ok(record) = serde_json::from_str::<Value>(&stripped) {
+            tracker.observe(&record);
+        }
+    }
+    tracker.finish()
+}
+
+fn is_safe_work_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 64
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// What the next client is told about background work the replaced one ran, if any ran.
 pub fn background_note(work: &[BackgroundWork]) -> Option<String> {
-    let list = |agent| {
+    let ids_for = |kind| {
         work.iter()
-            .filter(|w| {
-                w.agent == agent
-                    && !w.id.is_empty()
-                    && w.id.len() <= 64
-                    && w.id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            })
+            .filter(|w| w.kind == kind && is_safe_work_token(&w.id))
             .map(|w| format!("`{}`", w.id))
             .collect::<Vec<_>>()
     };
-    let (agents, shells) = (list(true), list(false));
-    if agents.is_empty() && shells.is_empty() {
+    let shells = ids_for(BackgroundWorkKind::Shell);
+    let agents = ids_for(BackgroundWorkKind::Agent);
+    let monitors = ids_for(BackgroundWorkKind::Monitor);
+    let workflows = work
+        .iter()
+        .filter(|w| w.kind == BackgroundWorkKind::Workflow)
+        .filter_map(|w| {
+            let name = w.name.as_deref().filter(|s| is_safe_work_token(s));
+            let run_id = w.run_id.as_deref().filter(|s| is_safe_work_token(s));
+            let id = is_safe_work_token(&w.id).then_some(w.id.as_str());
+            match (name, run_id, id) {
+                (Some(n), Some(r), _) => Some(format!("`{n}` (`{r}`)")),
+                (Some(n), None, Some(i)) => Some(format!("`{n}` (`{i}`)")),
+                (None, Some(r), _) => Some(format!("`{r}`")),
+                (None, None, Some(i)) => Some(format!("`{i}`")),
+                (Some(n), None, None) => Some(format!("`{n}`")),
+                (None, None, None) => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    if agents.is_empty() && shells.is_empty() && workflows.is_empty() && monitors.is_empty() {
         return None;
     }
     let mut note =
@@ -788,13 +998,25 @@ pub fn background_note(work: &[BackgroundWork]) -> Option<String> {
             agents.join(", ")
         ));
     }
+    if !workflows.is_empty() {
+        note.push_str(&format!(
+            " Background workflows: {}. Check each workflow's script and subagent transcripts under workflows/ and subagents/workflows/ before restarting it.",
+            workflows.join(", ")
+        ));
+    }
+    if !monitors.is_empty() {
+        note.push_str(&format!(
+            " Background monitors: {}. Check whether each watch still needs to be re-armed.",
+            monitors.join(", ")
+        ));
+    }
     Some(note)
 }
 
 /// The folders beside a conversation's transcript that the conversation refers to by
-/// name: its background agents' transcripts and the large tool outputs Claude Code kept
-/// out of the transcript.
-const CONVERSATION_FOLDERS: [&str; 2] = ["subagents", "tool-results"];
+/// name: its background agents' transcripts, the large tool outputs Claude Code kept out
+/// of the transcript, and its workflow scripts and state.
+const CONVERSATION_FOLDERS: [&str; 3] = ["subagents", "tool-results", "workflows"];
 
 /// How deep [`carry_conversation_files`] follows folders inside one of
 /// [`CONVERSATION_FOLDERS`].
@@ -928,36 +1150,61 @@ impl AssistantMessage {
     }
 }
 
-fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
-    let mut turns = HandoffHistory::new(max_turns);
-    let mut partial = AssistantMessage::default();
-    let mut forms = ClaudeForms::default();
-    let mut id = None;
-    for line in jsonl.lines() {
-        if line.trim().is_empty() {
-            continue;
+struct PublicHistoryTracker {
+    turns: HandoffHistory,
+    partial: AssistantMessage,
+    forms: ClaudeForms,
+    id: Option<String>,
+}
+
+impl PublicHistoryTracker {
+    fn new(max_turns: usize) -> Self {
+        Self {
+            turns: HandoffHistory::new(max_turns),
+            partial: AssistantMessage::default(),
+            forms: ClaudeForms::default(),
+            id: None,
         }
-        let val = serde_json::from_str::<Value>(line).unwrap_or(Value::Null);
-        if !main_record(&val) {
-            continue;
+    }
+
+    fn observe(&mut self, val: &Value) {
+        if !main_record(val) {
+            return;
         }
-        if !same_answer(id.as_deref(), &val) {
-            partial.flush(&mut turns);
-            id = val["message"]["id"]
+        if !same_answer(self.id.as_deref(), val) {
+            self.partial.flush(&mut self.turns);
+            self.id = val["message"]["id"]
                 .as_str()
                 .filter(|_| val["type"] == "assistant")
                 .map(str::to_owned);
         }
-        turns.add_replies(forms.observe(&val));
+        self.turns.add_replies(self.forms.observe(val));
         if val["type"] == "assistant" {
-            partial.append(&val);
-        } else if let Some(turn) = parse_claude_turn(&val) {
-            turns.push(turn, final_message(&val));
+            self.partial.append(val);
+        } else if let Some(turn) = parse_claude_turn(val) {
+            self.turns.push(turn, final_message(val));
         }
     }
-    partial.flush(&mut turns);
-    turns.add_replies(forms.replies.take());
-    turns
+
+    fn finish(mut self) -> (HandoffHistory, bool) {
+        self.partial.flush(&mut self.turns);
+        let pending = self.forms.pending();
+        self.turns.add_replies(self.forms.replies.take());
+        (self.turns, pending)
+    }
+}
+
+fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
+    let mut tracker = PublicHistoryTracker::new(max_turns);
+    for line in jsonl.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let stripped = strip_media_from_jsonl_line(line);
+        let val = serde_json::from_str::<Value>(&stripped).unwrap_or(Value::Null);
+        tracker.observe(&val);
+    }
+    tracker.finish().0
 }
 
 /// A legacy exchange may only say that the dialog closed. A structured
@@ -1341,6 +1588,107 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 }
 
+struct ScannedTranscript {
+    history: HandoffHistory,
+    pending_question: bool,
+    background: Option<String>,
+}
+
+/// Streams a Claude JSONL transcript once: strips base64 media payloads before JSON
+/// parsing, skips internal telemetry records, computes public turns / pending questions /
+/// unfinished background work, and optionally writes the media-free, slimmed transcript
+/// atomically to `staged_dst`.
+fn scan_and_stage_transcript(
+    src_transcript: &Path,
+    staged_dst: Option<&Path>,
+    max_turns: usize,
+) -> Result<ScannedTranscript, String> {
+    let src_meta = fs::symlink_metadata(src_transcript)
+        .map_err(|_| "Could not read the active Claude conversation.".to_owned())?;
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
+        return Err("Could not read the active Claude conversation.".to_owned());
+    }
+    let file = vapor_os::private_file::open_regular(src_transcript)
+        .map_err(|_| "Could not read the active Claude conversation.".to_owned())?;
+
+    let run =
+        |mut staged: Option<&mut BufWriter<&mut fs::File>>| -> Result<ScannedTranscript, String> {
+            let mut reader = BufReader::new(file);
+            let mut line = String::new();
+            let mut history = PublicHistoryTracker::new(max_turns);
+            let mut background = BackgroundTracker::default();
+            loop {
+                line.clear();
+                let read = reader
+                    .read_line(&mut line)
+                    .map_err(|_| "Could not read the active Claude conversation.".to_owned())?;
+                if read == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.trim().is_empty() {
+                    continue;
+                }
+                let stripped = strip_media_from_jsonl_line(trimmed);
+                let parsed = serde_json::from_str::<Value>(&stripped).ok();
+                if parsed
+                    .as_ref()
+                    .and_then(|v| v["type"].as_str())
+                    .is_some_and(is_handoff_telemetry_type)
+                {
+                    continue;
+                }
+                if let Some(writer) = staged.as_mut() {
+                    writer
+                        .write_all(stripped.as_bytes())
+                        .and_then(|()| writer.write_all(b"\n"))
+                        .map_err(|err| format!("failed to stage Claude transcript: {err}"))?;
+                }
+                if let Some(val) = parsed {
+                    history.observe(&val);
+                    background.observe(&val);
+                }
+            }
+            if let Some(writer) = staged.as_mut() {
+                writer
+                    .flush()
+                    .map_err(|err| format!("failed to stage Claude transcript: {err}"))?;
+            }
+            let (history, pending_question) = history.finish();
+            let background = background_note(&background.finish());
+            Ok(ScannedTranscript {
+                history,
+                pending_question,
+                background,
+            })
+        };
+
+    if let Some(dst) = staged_dst {
+        let mut scanned = None;
+        let mut scan_err = None;
+        let stage_res = stage_atomic_with(dst, |tmp_file| {
+            let mut writer = BufWriter::new(tmp_file);
+            match run(Some(&mut writer)) {
+                Ok(out) => {
+                    scanned = Some(out);
+                    Ok(())
+                }
+                Err(err) => {
+                    scan_err = Some(err);
+                    Err(std::io::Error::other("transcript scan failed"))
+                }
+            }
+        });
+        if let Some(err) = scan_err {
+            return Err(err);
+        }
+        stage_res.map_err(|err| format!("failed to stage Claude transcript: {err}"))?;
+        scanned.ok_or_else(|| "Could not read the active Claude conversation.".to_owned())
+    } else {
+        run(None)
+    }
+}
+
 impl ClaudeAdapter {
     /// Stage only the transcript identified by the live wrapper.
     pub fn build_session_handoff(
@@ -1365,22 +1713,21 @@ impl ClaudeAdapter {
                 .map_err(|err| format!("failed to capture Claude transcript watermark: {err}"))?;
             watermark = Some(wm);
 
-            let raw = fs::read_to_string(src_transcript)
-                .map_err(|_| "Could not read the active Claude conversation.".to_owned())?;
-            history = public_history(&raw, MAX_RECENT_TURNS);
-            if question_pending(&raw) {
-                source.action = HandoffAction::Recap;
-            }
-            background = background_note(&interrupted_background(&raw));
-
-            if let Some(file_name) = src_transcript.file_name() {
-                let staged_dst = handoff_dir
+            let staged_dst = src_transcript.file_name().map(|file_name| {
+                handoff_dir
                     .join("staged-transcripts")
                     .join(&handoff_id)
-                    .join(file_name);
-                stage_file_atomic(src_transcript, &staged_dst)
-                    .map_err(|err| format!("failed to stage Claude transcript: {err}"))?;
-                staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());
+                    .join(file_name)
+            });
+            let scanned =
+                scan_and_stage_transcript(src_transcript, staged_dst.as_deref(), MAX_RECENT_TURNS)?;
+            history = scanned.history;
+            if scanned.pending_question {
+                source.action = HandoffAction::Recap;
+            }
+            background = scanned.background;
+            if let Some(dst) = staged_dst {
+                staged_transcript_path = Some(dst.to_string_lossy().into_owned());
             }
         }
 
@@ -1506,12 +1853,16 @@ mod tests {
             work,
             [
                 BackgroundWork {
-                    agent: true,
+                    kind: BackgroundWorkKind::Agent,
                     id: "a1b2".into(),
+                    name: None,
+                    run_id: None,
                 },
                 BackgroundWork {
-                    agent: false,
+                    kind: BackgroundWorkKind::Shell,
                     id: "bash_9".into(),
+                    name: None,
+                    run_id: None,
                 },
             ]
         );
@@ -1523,14 +1874,254 @@ mod tests {
         assert!(note.contains("SendMessage"), "{note}");
         assert!(
             background_note(&[BackgroundWork {
-                agent: false,
+                kind: BackgroundWorkKind::Shell,
                 id: "bash_1\x1b[201~".into(),
+                name: None,
+                run_id: None,
             }])
             .is_none()
         );
         assert!(!note.contains("c3d4"), "{note}");
         assert_eq!(background_note(&[]), None);
         assert!(interrupted_background("").is_empty());
+    }
+
+    #[test]
+    fn workflows_and_monitors_are_tracked_and_completions_settled() {
+        // Regression: Claude Code 2.1.355 runs background Workflows and Monitors whose
+        // launches were invisible to interrupted_background, and completed tasks can sit
+        // in queue-operation rows or expire with `[Monitor expired ...]`.
+        let lines = [
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_wf1","name":"Workflow","input":{"script":"..."}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_wf1","content":"started"}]},"toolUseResult":{"status":"async_launched","taskId":"wt73xqlb8","workflowName":"earth-third-round","runId":"wf_e0442cb6-3ad"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_wf2","name":"Workflow","input":{"script":"..."}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_wf2","content":"started"}]},"toolUseResult":{"status":"async_launched","taskId":"w1k3td74l","workflowName":"earth-truth-round","runId":"wf_fa7277e3-e49"}}"#,
+            r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>w1k3td74l</task-id>\n<status>completed</status>\n</task-notification>"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_m1","name":"Monitor","input":{"command":"check.py","description":"watch","timeout_ms":1800000}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_m1","content":"started"}]},"toolUseResult":{"taskId":"bsnovbtsb","timeoutMs":1800000,"persistent":false}}"#,
+            r#"{"type":"user","message":{"content":"<task-notification>\n<task-id>bsnovbtsb</task-id>\n<event>[Monitor expired after 30m with 3 events delivered. Re-arm it if you still need the watch.]</event>\n</task-notification>"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_m2","name":"Monitor","input":{"command":"check.py","description":"watch","timeout_ms":1800000}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_m2","content":"started"}]},"toolUseResult":{"taskId":"btgmtjmz0","timeoutMs":1800000,"persistent":false}}"#,
+        ]
+        .join("\n");
+        let work = interrupted_background(&lines);
+        assert_eq!(
+            work,
+            [
+                BackgroundWork {
+                    kind: BackgroundWorkKind::Workflow,
+                    id: "wt73xqlb8".into(),
+                    name: Some("earth-third-round".into()),
+                    run_id: Some("wf_e0442cb6-3ad".into()),
+                },
+                BackgroundWork {
+                    kind: BackgroundWorkKind::Monitor,
+                    id: "btgmtjmz0".into(),
+                    name: None,
+                    run_id: None,
+                },
+            ]
+        );
+        let note = background_note(&work).unwrap();
+        assert!(
+            note.contains("`earth-third-round` (`wf_e0442cb6-3ad`)"),
+            "{note}"
+        );
+        assert!(note.contains("`btgmtjmz0`"), "{note}");
+        assert!(!note.contains("w1k3td74l"), "{note}");
+        assert!(!note.contains("bsnovbtsb"), "{note}");
+    }
+
+    #[test]
+    fn build_handoff_strips_base64_media_and_telemetry_from_staged_transcript() {
+        let dir = test_dir();
+        let src_cfg = dir.join("src-claude");
+        let handoff_dir = dir.join("handoffs");
+        let cwd = "/Users/dev/src/vapor";
+        let project_dir = src_cfg.join("projects").join(slug_for_cwd(cwd));
+        fs::create_dir_all(&project_dir).unwrap();
+
+        let big_b64 = "iVBORw0KGgoAAAANSUhEUg".repeat(40);
+        let transcript_path = project_dir.join("550e8400-e29b-41d4-a716-446655440099.jsonl");
+        let lines = [
+            r#"{"type":"user","message":{"role":"user","content":"Check the screenshot"}}"#.to_string(),
+            format!(
+                r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_img","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{big_b64}"}}}}]}}]}},"toolUseResult":{{"type":"image","file":{{"filePath":"/tmp/shot.png","base64":"{big_b64}"}}}}}}"#
+            ),
+            r#"{"type":"api-request-blob","sessionId":"s1","payload":"huge-telemetry"}"#.to_string(),
+            r#"{"type":"data-flow-records","records":[]}"#.to_string(),
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Reviewed shot.png."}]}}"#.to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(&transcript_path, &lines).unwrap();
+
+        let src_account = claude_account("claude:src", Some(&src_cfg));
+        let dst_account = claude_account("claude:dst", None);
+        let bundle = ClaudeAdapter::new()
+            .build_handoff(
+                &SessionId("sess-media".to_string()),
+                cwd,
+                &src_account,
+                &dst_account,
+                "limit",
+                &handoff_dir,
+            )
+            .unwrap();
+
+        // Original file is untouched and watermark matches its exact original size.
+        assert_eq!(
+            bundle.watermark.as_ref().unwrap().byte_len,
+            lines.len() as u64
+        );
+        assert_eq!(
+            bundle.active_prompt.as_deref(),
+            Some("Check the screenshot")
+        );
+        assert_eq!(bundle.recent_turns.len(), 2);
+
+        let staged = fs::read_to_string(bundle.staged_transcript_path.as_deref().unwrap()).unwrap();
+        assert!(!staged.contains(&big_b64), "raw base64 should be stripped");
+        assert!(staged.contains("[omitted media:"), "{staged}");
+        assert!(
+            staged.contains("/tmp/shot.png"),
+            "filePath metadata should remain"
+        );
+        assert!(
+            staged.contains("image/png"),
+            "media_type metadata should remain"
+        );
+        assert!(
+            !staged.contains("api-request-blob"),
+            "telemetry should be skipped"
+        );
+        assert!(
+            !staged.contains("data-flow-records"),
+            "telemetry should be skipped"
+        );
+        for row in staged.lines() {
+            serde_json::from_str::<Value>(row).expect("every staged line must remain valid JSON");
+        }
+    }
+
+    #[test]
+    fn strip_media_preserves_short_data_and_non_media_fields() {
+        let short = r#"{"type":"user","data":"abc123","base64":"short"}"#;
+        assert!(matches!(
+            strip_media_from_jsonl_line(short),
+            Cow::Borrowed(_)
+        ));
+        let non_b64 = format!(
+            r#"{{"type":"base64","data":"{}"}}"#,
+            "hello world with spaces! ".repeat(20)
+        );
+        assert!(matches!(
+            strip_media_from_jsonl_line(&non_b64),
+            Cow::Borrowed(_)
+        ));
+        let data_url = format!(
+            r#"{{"data":"data:image/png;base64,{}","keep":"ok"}}"#,
+            "ABCD1234".repeat(50)
+        );
+        let stripped = strip_media_from_jsonl_line(&data_url);
+        let parsed: Value = serde_json::from_str(&stripped).unwrap();
+        assert_eq!(parsed["keep"], "ok");
+        assert!(
+            parsed["data"]
+                .as_str()
+                .unwrap()
+                .starts_with("[omitted media:")
+        );
+    }
+
+    #[test]
+    fn carry_conversation_files_includes_workflows_folder() {
+        let dir = test_dir();
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        let cwd = "/Users/dev/src/vapor";
+        let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let wf_dir = src
+            .join("projects")
+            .join(slug_for_cwd(cwd))
+            .join(id)
+            .join("workflows")
+            .join("scripts");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::write(wf_dir.join("earth.js"), "export const meta = {};").unwrap();
+
+        let carried = carry_conversation_files(&src, &dst, cwd, id, id).unwrap();
+        assert_eq!(carried.copied, 1);
+        let copied = dst
+            .join("projects")
+            .join(slug_for_cwd(cwd))
+            .join(id)
+            .join("workflows")
+            .join("scripts")
+            .join("earth.js");
+        assert_eq!(
+            fs::read_to_string(copied).unwrap(),
+            "export const meta = {};"
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+
+        #[test]
+        fn strip_media_keeps_valid_json_and_strips_large_base64(
+            note in "[^\x00-\x1f\"\\\\]{0,40}",
+            path in "/[a-z0-9/_-]{1,30}\\.png",
+            b64_chunk in "[A-Za-z0-9+/]{32,64}",
+            repeats in 9usize..16,
+        ) {
+            let payload = b64_chunk.repeat(repeats);
+            let record = serde_json::json!({
+                "type": "user",
+                "note": note,
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": payload,
+                        }
+                    }]
+                },
+                "toolUseResult": {
+                    "file": {
+                        "filePath": path,
+                        "base64": payload,
+                    }
+                }
+            });
+            let line = serde_json::to_string(&record).unwrap();
+            let stripped = strip_media_from_jsonl_line(&line);
+            let parsed: Value = serde_json::from_str(&stripped).unwrap();
+            proptest::prop_assert_eq!(parsed["note"].as_str(), Some(note.as_str()));
+            proptest::prop_assert_eq!(
+                parsed["toolUseResult"]["file"]["filePath"].as_str(),
+                Some(path.as_str())
+            );
+            proptest::prop_assert!(
+                parsed["message"]["content"][0]["source"]["data"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("[omitted media:"))
+            );
+            proptest::prop_assert!(
+                parsed["toolUseResult"]["file"]["base64"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("[omitted media:"))
+            );
+            proptest::prop_assert!(!stripped.contains(&payload));
+        }
+
+        #[test]
+        fn strip_media_never_panics_on_arbitrary_input(raw in ".*") {
+            let _ = strip_media_from_jsonl_line(&raw);
+        }
     }
 
     #[test]

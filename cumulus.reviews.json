@@ -583,9 +583,9 @@
   },
   "rotation.handoff": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "Against dc95a95c, the oversized rollout and build_handoff tests passed, including staged transcript selection and the original watermark. Both Codex user record formats excluded refreshed instructions and preserved a prompt about AGENTS.md. The 20-message public history and 2 MiB public record cap are unchanged. Only the decision reader reduces tool data.",
-    "fingerprint": "b5a7bb6e7542cf43669311582cdcfd68d86e4e155643989e88f01dc43fe5446c"
+    "date": "2026-12-22",
+    "evidence": "Streaming single-pass Claude handoff reader preserves the 20-message public history, 80-line screen tail, original transcript path and exact original watermark, while stripping base64 media payloads and internal telemetry rows from reads and the staged copy; Claude build_handoff, strip_media proptests, workflow/monitor background tests, and Codex oversized rollout tests pass.",
+    "fingerprint": "0bb8ea77720e5fdbc1dec5e1d480c0c1c91300d6578d5ff10de3d4aafa9f1e39"
   },
   "rotation.opus": {
     "assessment": "supported",

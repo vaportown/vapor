@@ -2627,6 +2627,97 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
         );
     }
 
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_claude_limit_dialog_rotates_after_grace_while_quiet() {
+        // Regression: when Claude's limit dialog opened while a background task still
+        // held an active `state=working` record and the client then sat quiet waiting at
+        // the menu, the main loop never re-read `ScreenView` on `Timeout` after
+        // `limit_background_grace` elapsed, so the session stalled indefinitely.
+        let dir = unique_temp_dir("claude-grace-quiet");
+        let cfg_a = dir.join("cfg-a");
+        let cfg_b = dir.join("cfg-b");
+        let handoff_dir = dir.join("handoffs");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+
+        let script_a = dir.join("mock_claude_a.sh");
+        write_executable_script(
+            &script_a,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\n\
+                 printf '\\033]7501;state=working:id=bg_wf:app=claude-code\\007'\n\
+                 cat '{}'\n\
+                 printf '\\033]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\\007'\n\
+                 sleep 30\n",
+                frame_file(
+                    &dir,
+                    "limit",
+                    concat!(
+                        "\x1b[2J\x1b[H  ⎿  You've hit your weekly limit · resets Dec 28 at 1pm\r\n",
+                        "────────────────────────────────────────────────────────\r\n",
+                        " What do you want to do?\r\n\r\n ❯ 1. Stop and wait for limit to reset\r\n",
+                        "   2. Wait here, then continue automatically at Dec 28 at 1pm\r\n",
+                        "   3. Switch to usage credits\r\n\r\n",
+                        " enter to confirm · esc to cancel"
+                    )
+                ),
+            ),
+        );
+
+        let script_b = dir.join("mock_claude_b.sh");
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\n\
+                 stty -echo\n\
+                 cat '{}'\n\
+                 IFS= read -r line\n\
+                 printf '\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n' \"$line\"\n\
+                 exit 0\n",
+                frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
+            .unwrap();
+        store
+            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-grace-quiet-1".to_string());
+        config.pace = fast_pace();
+        config.pace.limit_background_grace = Duration::from_millis(120);
+        config.handoff_dir = handoff_dir;
+        config.admission_timeout = Duration::from_secs(10);
+
+        let script_a_str = script_a.to_string_lossy().into_owned();
+        let script_b_str = script_b.to_string_lossy().into_owned();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.id.0 == "claude:a" {
+                    script_a_str.clone()
+                } else {
+                    script_b_str.clone()
+                };
+                spec
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("PtySessionRunner should rotate after background grace while quiet");
+
+        let captured = host_out.as_string();
+        assert_eq!(outcome.exit_code, 0, "captured output:\n{captured}");
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert_eq!(outcome.active_account_id, AccountId("claude:b".to_string()));
+        assert!(
+            captured.contains("RECEIVED_HANDOFF:"),
+            "expected handoff on Account B:\n{captured}"
+        );
+    }
+
     fn real_pty_resizes_the_attached_replacement_for_a_full_redraw() {
         use std::process::{Command, Stdio};
         use vapor::host_tty::TermSize;
@@ -9911,6 +10002,7 @@ perl -0777 -e '
         real_pty_named_command_never_starts_another_provider,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
+        real_pty_claude_limit_dialog_rotates_after_grace_while_quiet,
     ];
 
     /// Tests the timed run leaves out, as libtest leaves out an ignored test. The first
