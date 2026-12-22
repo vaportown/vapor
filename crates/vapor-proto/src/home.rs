@@ -823,6 +823,7 @@ pub enum HomeRequest {
     },
     /// Brings a session's pane forward, or reopens a closed session.
     Open {
+        /// The ID of a session, or of a mission, which stands for its chat.
         session: String,
         /// The Rex block that shows this screen, so Rex switches the right window.
         #[serde(default, skip_serializing_if = "Option::is_none")]

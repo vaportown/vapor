@@ -51,6 +51,8 @@ pub(crate) fn touch(state: &DaemonState) {
 /// Reads every part. The feed sets the version.
 pub(crate) fn read(state: &DaemonState) -> Home {
     let (groups, sessions, chapters) = sessions::read(state);
+    let needs = needs::read(state);
+    let missions = missions::read(state, &sessions, &needs);
     let usage = usage::read(state);
     Home {
         version: 0,
@@ -59,8 +61,8 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         sessions,
         chapters,
         summaries: sessions::summaries(state, &usage),
-        needs: needs::read(state),
-        missions: missions::read(state),
+        needs,
+        missions,
         usage,
         models: models::read(state),
         choices: models::choices(state),
@@ -101,7 +103,10 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             Target::Model(family) => actions::start(state, key, prompt, family, choice).await,
             Target::Mission => missions::start(state, key, prompt, choice.folder).await,
         },
-        HomeRequest::Open { session, from } => actions::open(state, session, from).await,
+        HomeRequest::Open { session, from } => match missions::chat(state, session).await {
+            Ok(session) => actions::open(state, session, from).await,
+            Err(no) => Err(no),
+        },
         HomeRequest::Answer { need, seen, given } => needs::answer(state, need, seen, given).await,
         HomeRequest::Later { need } => needs::later(state, need).await,
         HomeRequest::SetDefault { choice } => models::set_default(state, choice).await,
