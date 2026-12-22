@@ -1077,7 +1077,7 @@ pub async fn run_from_env() -> ExitCode {
     if env::var_os(opencode::CHILD).is_some() {
         let result = match parse_args(args) {
             Ok(cmd @ (Command::Guide | Command::Help | Command::Version
-                | Command::OpenCode(opencode::Action::Help | opencode::Action::Benchmarks { .. }))) => run_command(cmd).await,
+                | Command::OpenCode(opencode::Action::Help))) => run_command(cmd).await,
             _ => Err("OpenCode tools have no Vapor session access. Run this command from a personal terminal.".into()),
         };
         return match result {
