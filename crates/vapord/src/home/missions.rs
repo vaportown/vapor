@@ -62,7 +62,7 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
     let missions = state
         .vapor_store()
         .map_err(|e| e.to_string())
-        .and_then(|db| db.missions(None, LINES))
+        .and_then(|db| db.list_missions(None, LINES))
         .unwrap_or_default();
     let title = |id: &str| {
         let other = missions.iter().find(|m| m.mission.id == id);
@@ -576,25 +576,28 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
     db(state, move |db, _| {
         let (_, sessions, _) = super::sessions::read(&reader);
         let needs = super::needs::read(&reader);
-        let missions = db.missions(id.as_deref(), log)?.into_iter().map(|listed| {
-            let manager = Manager::read(&listed.manager, 0).0;
-            let state = state_of(&listed.mission, &manager, &sessions, &needs);
-            let doing = |id: &String| sessions.iter().find(|s| s.id == *id).map(|s| s.state);
-            let workers = manager.workers.into_iter().map(|w| Worker {
-                state: w.session.as_ref().and_then(doing),
-                name: w.name,
-                model: w.model,
-                effort: w.effort,
-                brief: w.brief,
-                session: w.session,
+        let missions = db
+            .list_missions(id.as_deref(), log)?
+            .into_iter()
+            .map(|listed| {
+                let manager = Manager::read(&listed.manager, 0).0;
+                let state = state_of(&listed.mission, &manager, &sessions, &needs);
+                let doing = |id: &String| sessions.iter().find(|s| s.id == *id).map(|s| s.state);
+                let workers = manager.workers.into_iter().map(|w| Worker {
+                    state: w.session.as_ref().and_then(doing),
+                    name: w.name,
+                    model: w.model,
+                    effort: w.effort,
+                    brief: w.brief,
+                    session: w.session,
+                });
+                Shown {
+                    state,
+                    workers: workers.collect(),
+                    log: listed.log,
+                    mission: listed.mission,
+                }
             });
-            Shown {
-                state,
-                workers: workers.collect(),
-                log: listed.log,
-                mission: listed.mission,
-            }
-        });
         Ok(missions.collect())
     })
     .await

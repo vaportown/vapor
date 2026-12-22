@@ -569,7 +569,7 @@ impl VaporStore {
 
     /// One mission or every one, the one that changed last first, with the newest `lines` of
     /// each log.
-    pub fn missions(&self, id: Option<&str>, lines: usize) -> Result<Vec<Listed>, String> {
+    pub fn list_missions(&self, id: Option<&str>, lines: usize) -> Result<Vec<Listed>, String> {
         let lines = i64::try_from(lines).unwrap_or(i64::MAX);
         self.read_missions(|conn| {
             conn.query_cached(

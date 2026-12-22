@@ -1,9 +1,7 @@
 # Watch a pull request from a Vapor session
 
-<!-- watch[land.forges] -->
 After you push a branch, you can let the local Vapor service (`vapord`) follow its checks while you work on something else. Start inside `vapor claude`, `vapor codex`, or `vapor agy`. This example uses the GitHub pull request for the current branch and leaves the merge decision with you.
 
-<!-- watch[land.watch] -->
 ```sh
 vapor land --no-merge
 vapor land --list
@@ -41,26 +39,20 @@ vapor land --forges [--json]
 
 ### Wait for checks in the terminal
 
-<!-- watch[land.wait] -->
 If `vapor land --help` lists `--wait`, you can wait for checks outside a Vapor session. Use a matching version of `vapord`. For the current branch’s GitHub pull request, run this command.
 
-<!-- watch[land.wait,land.watch] -->
 ```sh
 vapor land --no-merge --wait
 ```
 
-<!-- claim[land.wait,land.watch] -->
 This command starts a watch without requesting a merge. Joining a running watch preserves its merge setting. A merge requested by another caller can proceed.
 
-<!-- claim[land.wait] -->
 Exit 0 means the required checks passed or the change merged. With `--merge --wait`, exit 0 confirms the merge. Vapor exits 1 on a failed check, conflict, blocked merge request, or cancellation. For a failed landing, `--wait` exits 1 on the same commit even if the check passes on a rerun. After pushing a fix, run the command again.
 
 ### What a cancel does to a queued merge
 
-<!-- claim[land.cancel] -->
 **Check the forge after cancelling.** Cancellation stops the watch and asks the forge to withdraw a pending merge Vapor requested, where supported. It cannot undo a completed merge, remove a GitHub merge queue entry, or cancel auto-merge that someone else enabled.
 
-<!-- watch[land.cancel] -->
 On GitHub, Vapor runs `gh pr merge --disable-auto <number> -R <owner/name>`. GitLab and Azure Repos have separate [withdrawal requests](forge-coverage.md#coverage-matrix). The daemon reads the change again to learn what happened. Even a successful request can race a merge.
 
 | Result | What to check |
@@ -71,13 +63,10 @@ On GitHub, Vapor runs `gh pr merge --disable-auto <number> -R <owner/name>`. Git
 | No recall result | A pending merge that Vapor did not request can remain active. |
 | `cancelling` | The request is pending. Run `vapor land --list` again. |
 
-<!-- claim[land.cancel] -->
 If `vapord` accepts the cancellation and the landing is running, `vapor land --cancel` polls for the result. The CLI checks a 45-second deadline before each poll. The last poll can finish later because it includes a 500 ms pause and a request to the daemon.
 
-<!-- claim[land.cancel] -->
 A cancellation can outlast the CLI. If the daemon reports `cancelling`, run `vapor land --list` later to see the outcome. The daemon stores pending cancellations and resumes them after a restart.
 
-<!-- watch[land.cancel] -->
 If a read is in progress, the daemon finishes it without requesting a merge. If a merge request is in flight, the daemon tries to withdraw it afterward. A landing with nothing to withdraw can end immediately.
 
 While cancellation is pending, the daemon refuses a new landing for the same change.
