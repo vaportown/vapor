@@ -218,6 +218,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::Path;
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_owned).collect()

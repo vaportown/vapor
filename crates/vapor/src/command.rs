@@ -25,7 +25,7 @@ use std::sync::{
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
-    ClaimResetStatus, DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
+    ClaimResetStatus, DispatchRequest, HostId, PluginInfo, ProviderKind,
 };
 use vapor_tui::{TuiAction, TuiConfig, app::workspace_read::Destination, run_tui_with_chooser};
 

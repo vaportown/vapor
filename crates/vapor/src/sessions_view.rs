@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Review a local Sessions view and open its read-only profile.
-use crate::client::{DEFAULT_DAEMON_URL, DaemonEndpoint, VaporClient};
+use crate::client::{DEFAULT_DAEMON_URL, DaemonEndpoint};
 pub(crate) use crate::shared::{person_view_bytes, person_view_request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
