@@ -876,6 +876,7 @@ fn only_the_person_brings_back_what_the_person_closed() {
     let mut bed = Bed::checked();
     bed.hire();
     bed.does(W1, Doing::Closed(How::Person));
+    bed.look();
     bed.wait(30);
     assert_eq!(bed.turn().why, "The person decided something.");
     bed.answer(bed.now + DAY, false, vec![tell("w1", "Go on.")]);
