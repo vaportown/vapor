@@ -26,6 +26,49 @@ def run_block(marker):
     return textwrap.dedent("\n".join(lines[:end]))
 
 
+class WorkflowPins(unittest.TestCase):
+    def test_workflow_tokens_without_a_filter_process_per_action(self):
+        script = (WORKFLOW.parents[2] / "scripts/verify-repo.sh").read_text()
+        block = script[script.index("# 1. Every GitHub Action"):script.index("# 2. Enforce zero-I/O")]
+        command = 'set -euo pipefail\nROOT_DIR=$PWD\nFAIL=0\n' + block + '\nexit "$FAIL"'
+        pin = "fa42" * 10
+        good = ("permissions: {}\n"
+                f"  - uses: actions/checkout@{pin} # pinned\n"
+                f"    uses:\torg/project/.github/workflows/release.yml@{pin}\r\n"
+                "  - uses: ./relative/path\n"
+                "  # uses: ignored/comment@v1\n"
+                "    args: uses: not/an/action\n"
+                "  - uses: # no token\n")
+        bad = ["actions/checkout@main", "org/action@" + pin[:-1], "org/action@" + pin.upper(),
+               "org/action@" + pin + "0", "org/action@" + pin[:-1] + "g", "org/unversioned"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workflows = root / ".github/workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "valid.yml").write_text(good)
+            # Reject the old per-reference sed pipeline even on a passing file.
+            stub = root / "sed"
+            stub.write_text("#!/bin/sh\nexit 73\n")
+            stub.chmod(0o700)
+
+            def check():
+                return subprocess.run(["bash", "-c", command], cwd=root,
+                                      env={"PATH": f"{root}:{os.environ['PATH']}"},
+                                      capture_output=True, text=True, timeout=10)
+
+            valid = check()
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            path = ".github/workflows/unpinned.yaml"
+            (root / path).write_text("  permissions: {}\n" + "\n".join(
+                f"\t- uses: {ref}#comment" for ref in bad))
+            failed = check()
+            self.assertEqual(failed.returncode, 1, failed.stderr)
+            self.assertEqual(failed.stderr.splitlines(), [
+                f"FAIL: {path} missing top-level 'permissions:' declaration",
+                *(f"FAIL: {path} uses unpinned action '{ref}' (must be 40-hex SHA)" for ref in bad),
+            ])
+
+
 class PreflightLedger(unittest.TestCase):
     def run_preflight(self, *, findings=(), spec="", checker=0):
         """Only exercise the spec check, with the other fast preflight tools stubbed."""

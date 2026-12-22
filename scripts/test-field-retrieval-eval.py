@@ -1,15 +1,20 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
+import io
 import json
 from pathlib import Path
 import runpy
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 
 EVAL = Path(__file__).with_name("eval-field-retrieval.py")
+EVALUATOR = runpy.run_path(str(EVAL))
+LIMIT = 8 * 1024 * 1024
 
 
 def fixture():
@@ -25,25 +30,91 @@ def fixture():
     }
 
 
+def invoke(args, source=b""):
+    # Keep the actual argument parser and binary stdin for every matrix case.
+    argv = [str(EVAL), *args]
+    out, err = io.StringIO(), io.StringIO()
+    with io.TextIOWrapper(io.BytesIO(source), encoding="utf-8") as stdin:
+        with patch.multiple(sys, argv=argv, stdin=stdin, stdout=out, stderr=err):
+            try:
+                code = EVALUATOR["main"]()
+            except SystemExit as error:
+                code = error.code
+    return subprocess.CompletedProcess(argv, code, out.getvalue().encode(), err.getvalue().encode())
+
+
+def real_pipe(args, source):
+    argv = [sys.executable, "-I", "-B", str(EVAL), *args]
+    if len(source) <= LIMIT:
+        return subprocess.run(argv, input=source, capture_output=True, timeout=5)
+
+    # On macOS communicate(input=...) schedules over 16,000 writes for 8 MiB.
+    # Keep stdin a blocking pipe but let cat stream the whole fixture.
+    with tempfile.TemporaryFile() as data:
+        data.write(source)
+        data.seek(0)
+        with subprocess.Popen(["/bin/cat"], stdin=data, stdout=subprocess.PIPE) as writer:
+            try:
+                with writer.stdout:
+                    result = subprocess.run(argv, stdin=writer.stdout, capture_output=True, timeout=10)
+                if writer.wait(timeout=5):
+                    raise AssertionError("The oversized fixture did not reach the reader")
+                return result
+            finally:
+                # Popen waits on context exit even if the reader timed out.
+                if writer.poll() is None:
+                    writer.kill()
+
+
 def call(action, data, digest=None):
-    args = [sys.executable, str(EVAL), action]
+    args = [action]
     if action == "score":
         if digest is None:
             clean = call("sample", {**data, "feedback": []})
             digest = json.loads(clean.stdout)["cohort_digest"] if clean.returncode == 0 else "0" * 64
         args.extend(["--cohort", digest])
-    return subprocess.run(args, input=json.dumps(data),
-                          capture_output=True, text=True, timeout=5)
+    return invoke(args, json.dumps(data).encode())
+
+
+def plan_args(passes, invited, usable):
+    return ["plan", "--passes", str(passes), "--previous-invited", str(invited), "--previous-usable", str(usable)]
 
 
 class Grades(unittest.TestCase):
+    def test_each_mode_matches_the_real_pipe_on_success_and_rejection(self):
+        data = fixture()
+        valid = json.dumps(data).encode()
+        digest = json.loads(invoke(["sample"], valid).stdout)["cohort_digest"]
+        score = ["score", "--cohort", digest]
+        data["receipts"][0]["query"] = "private text sentinel"
+        # Whitespace padding keeps the envelope valid right up to the cutoff.
+        self.assertEqual(invoke(["sample"], valid.ljust(LIMIT)).returncode, 0)
+        for args, source, code in (
+            (["sample"], valid, 0),
+            (["sample"], b"\xff", 2),
+            (["sample"], valid.ljust(LIMIT + 1), 2),
+            (score, valid, 0),
+            (score, json.dumps(data).encode(), 2),
+            (plan_args(100, 20, 14), b"", 0),
+            (plan_args(200, 3, 4), b"", 2),
+        ):
+            with self.subTest(mode=args[0], size=len(source), code=code):
+                pipe = real_pipe(args, source)
+                self.assertEqual(pipe.returncode, code)
+                self.assertNotIn(b"private text sentinel", pipe.stdout + pipe.stderr)
+                self.assertNotIn(b"Traceback", pipe.stderr)
+                self.assertEqual(pipe.stdout if code else pipe.stderr, b"")
+                result = invoke(args, source)
+                self.assertEqual(result.returncode, pipe.returncode)
+                self.assertEqual(result.stdout, pipe.stdout)
+                self.assertEqual(result.stderr, pipe.stderr)
+
     def test_portable_grade_schema_matches_the_envelope_vocabulary(self):
         schema = json.loads((EVAL.parents[1] / "docs/field-retrieval-feedback.schema.json").read_bytes())
-        evaluator = runpy.run_path(str(EVAL))
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(set(schema["required"]), {"id", "usefulness", "rank", "evidence"})
         for field in ("usefulness", "evidence"):
-            self.assertEqual(schema["properties"][field]["enum"], list(evaluator[field.upper()]))
+            self.assertEqual(schema["properties"][field]["enum"], list(EVALUATOR[field.upper()]))
 
     def test_sample_is_stable_without_replacement(self):
         data = fixture()
@@ -116,7 +187,7 @@ class Grades(unittest.TestCase):
         data["receipts"][0]["query"] = "private text sentinel"
         result = call("score", data)
         self.assertEqual(result.returncode, 2)
-        self.assertNotIn("private text sentinel", result.stderr + result.stdout)
+        self.assertNotIn(b"private text sentinel", result.stderr + result.stdout)
 
     def test_unchecked_evidence_cannot_claim_an_inspected_rank(self):
         data = fixture()
@@ -146,9 +217,8 @@ class Grades(unittest.TestCase):
 
     def test_malformed_duplicate_and_oversized_inputs_fail_without_echo(self):
         for payload in (b'{"seed":"private text sentinel","seed":0}', b"\xff",
-                        b"[" * 1500 + b"]" * 1500, b" " * (8 * 1024 * 1024 + 1)):
-            result = subprocess.run([sys.executable, str(EVAL), "sample"], input=payload,
-                                    capture_output=True, timeout=10)
+                        b"[" * 1500 + b"]" * 1500, b" " * (LIMIT + 1)):
+            result = invoke(["sample"], payload)
             self.assertEqual(result.returncode, 2)
             self.assertEqual(result.stdout, b"")
             self.assertNotIn(b"private text sentinel", result.stderr)
@@ -189,9 +259,7 @@ class Grades(unittest.TestCase):
 
     def test_planning_uses_usable_answers_and_flags_shortfall(self):
         def plan(passes, invited, usable):
-            return subprocess.run([sys.executable, str(EVAL), "plan", "--passes", str(passes),
-                                   "--previous-invited", str(invited), "--previous-usable", str(usable)],
-                                  capture_output=True, text=True, timeout=5)
+            return invoke(plan_args(passes, invited, usable))
         for passes, count, reachable in [(40, 40, False), (100, 72, True), (250, 72, True)]:
             result = json.loads(plan(passes, 20, 14).stdout)
             self.assertEqual(result["planned_invitations"], count)
