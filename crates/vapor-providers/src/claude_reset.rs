@@ -1,28 +1,31 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Built-in Claude weekly reset verifier and claimer driven via `vapor-browser`.
+//! Claude reset discovery and redemption through Vapor Browser.
 //!
 //! Talks to the local `vapor-browser` HTTP daemon (`VAPOR_BROWSER_URL`, default
 //! `http://127.0.0.1:7846`) using each Claude account's isolated `WKWebsiteDataStore`
-//! profile (`account_id`, e.g. `claude:benzguo`).
+//! profile (`account_id`, e.g. `claude:work`).
 //!
 //! Safety guarantees:
 //! - Read-only checks (`check_claude_reset_via_browser`) NEVER open a tab for profiles
-//!   that are not already persisted in `vapor-browser`, and NEVER click anything.
+//!   that are not already persisted in Vapor Browser. They can open the account
+//!   menu to identify the signed-in account.
 //! - Claims (`claim_claude_reset_via_browser`) acquire an exclusive lock, verify an
 //!   unambiguous `"Reset for free"` control (excluding `"upgrade"`, `"buy"`, `"billing"`,
 //!   and `"extra usage"`), persist a durable idempotency journal entry BEFORE clicking,
 //!   and always close the opened tab on exit.
 
 use crate::browser::{BrowserTransport, HttpBrowserClient, TabGuard};
+use crate::reset_eligibility::{KEEP_RESET_REASON, ResetEligibility};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+use vapor_os::private_file::{self, Create};
 use vapor_proto::ClaimResetStatus;
 
 /// Default URL of Claude's usage settings page where free weekly resets appear.
@@ -43,7 +46,10 @@ pub const EXACT_OFFER_LABEL: &str = "reset for free";
 /// Substrings that must NEVER be clicked under any circumstances.
 pub const EXCLUDED_KEYWORDS: [&str; 4] = ["upgrade", "buy", "billing", "extra usage"];
 
-const STALE_LOCK_AGE: Duration = Duration::from_secs(120);
+const HOLIDAY_CARD: &str = "cedar-ember-card-use";
+const HOLIDAY_DUPLICATE: &str = "ce2-use";
+const HOLIDAY_RETRY_GUARD_SECS: u64 = 31 * 86_400;
+
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_LOCK_WAIT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
@@ -73,12 +79,14 @@ pub fn resolve_browser_token() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// A visible interactive button or link discovered on the Claude usage page.
+/// A visible button discovered on the Claude usage page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateControl {
     pub text: String,
     pub selector: String,
+    #[serde(default)]
+    pub test_id: Option<String>,
     #[serde(default = "default_tag_name")]
     pub tag_name: String,
     #[serde(default)]
@@ -95,15 +103,17 @@ fn default_visible() -> bool {
     true
 }
 
-/// DOM snapshot returned by [`USAGE_PAGE_INSPECTION_JS`].
+/// DOM snapshot of the provider’s Usage page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageObservation {
     pub url: String,
-    #[serde(default = "default_ready_state")]
-    pub ready_state: String,
     #[serde(default)]
     pub hydrated: bool,
+    #[serde(default)]
+    pub usage_dialog: bool,
+    #[serde(default)]
+    pub confirmation_open: bool,
     #[serde(default)]
     pub signed_in_email: Option<String>,
     #[serde(default)]
@@ -112,18 +122,13 @@ pub struct PageObservation {
     pub is_challenge_page: bool,
     #[serde(default)]
     pub candidates: Vec<CandidateControl>,
-    #[serde(default)]
-    pub page_text_sample: Option<String>,
-}
-
-fn default_ready_state() -> String {
-    "complete".to_string()
 }
 
 /// Pure decision produced by [`decide_action`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InspectionDecision {
     Click { selector: String },
+    Holiday { selector: String },
     NotOffered { reason: String },
     NotClaimed { reason: String },
 }
@@ -132,21 +137,30 @@ pub enum InspectionDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeResetCheckOutcome {
     /// An unambiguous `"Reset for free"` control was observed on the hydrated page.
-    OfferReady { selector: String },
+    OfferReady {
+        selector: String,
+    },
+    HolidayOfferReady,
     /// Page hydrated while signed in, and no `"Reset for free"` control was present.
-    NotOffered { reason: String },
+    NotOffered {
+        reason: String,
+    },
     /// The profile exists in `vapor-browser` but its `claude.ai` session needs sign-in.
-    NeedsSignIn { reason: String },
+    NeedsSignIn {
+        reason: String,
+    },
     /// The account does not yet have a persisted profile in `vapor-browser`.
     NotConnected,
     /// `vapor-browser` was unreachable or the page could not be verified safely.
-    Unavailable { reason: String },
+    Unavailable {
+        reason: String,
+    },
 }
 
 impl ClaudeResetCheckOutcome {
     /// Returns `true` iff a real `"Reset for free"` offer was observed.
     pub fn is_offer_ready(&self) -> bool {
-        matches!(self, Self::OfferReady { .. })
+        matches!(self, Self::OfferReady { .. } | Self::HolidayOfferReady)
     }
 }
 
@@ -168,7 +182,7 @@ pub fn normalize_text(text: &str) -> String {
 
 /// Returns `true` iff `candidate` is an eligible, non-excluded exact `"Reset for free"` target.
 pub fn is_eligible_reset_control(candidate: &CandidateControl) -> bool {
-    if !candidate.visible || candidate.disabled {
+    if !candidate.visible || candidate.disabled || candidate.tag_name != "button" {
         return false;
     }
     let normalized = normalize_text(&candidate.text);
@@ -201,7 +215,9 @@ pub fn decide_action(
     }
 
     let page = observation.url.split(['?', '#']).next().unwrap_or_default();
-    if page.strip_suffix('/').unwrap_or(page) != DEFAULT_CLAUDE_USAGE_URL {
+    if page.strip_suffix('/').unwrap_or(page) != DEFAULT_CLAUDE_USAGE_URL
+        && !(page == "https://claude.ai/new" && observation.usage_dialog)
+    {
         return InspectionDecision::NotClaimed {
             reason: "Claude redirected away from the supported usage page".into(),
         };
@@ -225,24 +241,25 @@ pub fn decide_action(
         }
     }
 
+    if !observation.hydrated {
+        return InspectionDecision::NotClaimed {
+            reason: "Claude usage page did not finish loading".into(),
+        };
+    }
+
     let matches: Vec<&CandidateControl> = observation
         .candidates
         .iter()
-        .filter(|c| is_eligible_reset_control(c))
+        .filter(|c| is_eligible_reset_control(c) && c.test_id.as_deref() != Some(HOLIDAY_DUPLICATE))
         .collect();
 
     match matches.len() {
-        0 => {
-            if !observation.hydrated {
-                InspectionDecision::NotClaimed {
-                    reason: "Claude usage page did not finish loading".to_string(),
-                }
-            } else {
-                InspectionDecision::NotOffered {
-                    reason: "No 'Reset for free' offer found on usage page".to_string(),
-                }
-            }
-        }
+        0 => InspectionDecision::NotOffered {
+            reason: "No 'Reset for free' offer found on usage page".into(),
+        },
+        1 if matches[0].test_id.as_deref() == Some(HOLIDAY_CARD) => InspectionDecision::Holiday {
+            selector: matches[0].selector.clone(),
+        },
         1 => InspectionDecision::Click {
             selector: matches[0].selector.clone(),
         },
@@ -265,155 +282,22 @@ pub fn decide_confirm_action(candidates: &[CandidateControl]) -> Option<String> 
     }
 }
 
-/// JavaScript snippet evaluated on `https://claude.ai/settings/usage` to collect a
-/// JSON-serialized [`PageObservation`].
-pub const USAGE_PAGE_INSPECTION_JS: &str = r#"(() => {
-  const normalize = (s) => (s || '').replace(/\s+/g, ' ').trim();
-  const isVisible = (el) => {
-    if (!el) return false;
-    const style = window.getComputedStyle(el);
-    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-      return false;
-    }
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
+/// All reads and clicks use the same page, visibility, and account predicates.
+const RESET_PAGE_JS: &str = include_str!("claude_reset.js");
 
-  const url = window.location.href || '';
-  const pathname = (window.location.pathname || '').toLowerCase();
-  const bodyText = normalize(document.body ? document.body.innerText : '');
-  const hydrated = document.readyState !== 'loading' && bodyText.length > 20;
-
-  const hasPasswordOrEmailLogin =
-    Boolean(document.querySelector('input[type="email"], input[name="email"], input[type="password"]')) &&
-    !pathname.startsWith('/settings/usage');
-  const isLoginPath =
-    pathname.startsWith('/login') ||
-    pathname.startsWith('/signin') ||
-    pathname.startsWith('/auth');
-  const isLoginPage = isLoginPath || hasPasswordOrEmailLogin;
-
-  const lowerTitle = (document.title || '').toLowerCase();
-  const lowerBody = bodyText.toLowerCase();
-  const isChallengePage =
-    Boolean(document.querySelector('#challenge-running, #cf-challenge-running, iframe[src*="challenges.cloudflare.com"]')) ||
-    lowerTitle.includes('just a moment') ||
-    lowerTitle.includes('attention required') ||
-    lowerBody.includes('verify you are human') ||
-    lowerBody.includes('checking if the site connection is secure');
-
-  let signedInEmail = null;
-  const emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-  const emailsFound = new Set();
-  const emailMatches = bodyText.match(emailRegex);
-  if (emailMatches) {
-    for (const match of emailMatches) {
-      emailsFound.add(match.toLowerCase());
-    }
-  }
-  if (emailsFound.size === 1) {
-    signedInEmail = Array.from(emailsFound)[0];
-  }
-
-  const nodes = Array.from(document.querySelectorAll('button, a, [role="button"]'));
-  const candidates = [];
-  let index = 0;
-  for (const el of nodes) {
-    const text = normalize(el.innerText || el.textContent || el.getAttribute('aria-label') || '');
-    if (!text) continue;
-    const visible = isVisible(el);
-    const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
-    const marker = `vapor-reset-${index++}`;
-    el.setAttribute('data-vapor-reset-id', marker);
-    candidates.push({
-      text,
-      selector: `[data-vapor-reset-id="${marker}"]`,
-      tagName: (el.tagName || '').toLowerCase(),
-      disabled,
-      visible
-    });
-  }
-
-  return JSON.stringify({
-    url,
-    readyState: document.readyState || 'loading',
-    hydrated,
-    signedInEmail,
-    isLoginPage,
-    isChallengePage,
-    candidates,
-    pageTextSample: bodyText.slice(0, 240)
-  });
-})();"#;
-
-/// JavaScript snippet that inspects open modal dialogs for a confirmation button.
-pub const CONFIRM_DIALOG_INSPECTION_JS: &str = r#"(() => {
-  const normalize = (s) => (s || '').replace(/\s+/g, ' ').trim();
-  const isVisible = (el) => {
-    if (!el) return false;
-    const style = window.getComputedStyle(el);
-    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-      return false;
-    }
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-
-  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog'));
-  const candidates = [];
-  let index = 0;
-  for (const dialog of dialogs) {
-    if (!isVisible(dialog)) continue;
-    const nodes = Array.from(dialog.querySelectorAll('button, a, [role="button"]'));
-    for (const el of nodes) {
-      const text = normalize(el.innerText || el.textContent || el.getAttribute('aria-label') || '');
-      if (!text) continue;
-      const visible = isVisible(el);
-      const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
-      const marker = `vapor-reset-confirm-${index++}`;
-      el.setAttribute('data-vapor-reset-confirm-id', marker);
-      candidates.push({
-        text,
-        selector: `[data-vapor-reset-confirm-id="${marker}"]`,
-        tagName: (el.tagName || '').toLowerCase(),
-        disabled,
-        visible
-      });
-    }
-  }
-  return JSON.stringify(candidates);
-})();"#;
-
-/// Generates a safe JavaScript snippet that clicks the exact selector once if visible and enabled.
-pub fn click_control_js(selector: &str) -> String {
-    click_for_account_js(selector, None)
+fn reset_page_js(action: &str, selector: Option<&str>, expected_email: Option<&str>) -> String {
+    reset_click_js(action, selector, expected_email, None, None)
 }
 
-fn click_for_account_js(selector: &str, expected_email: Option<&str>) -> String {
-    let encoded = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
-    let email = serde_json::to_string(&expected_email).expect("optional string");
-    format!(
-        r#"(() => {{
-  const selector = {encoded};
-  if (location.origin !== 'https://claude.ai' || !['/settings/usage','/settings/usage/'].includes(location.pathname)) return false;
-  const expected = {email};
-  if (expected) {{
-    const emails = new Set((document.body?.innerText.match(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{{2,}}\b/g) || []).map(s => s.toLowerCase()));
-    if (emails.size !== 1 || !emails.has(expected.trim().toLowerCase())) return false;
-  }}
-  if (!selector) return false;
-  const el = document.querySelector(selector);
-  if (!el) return false;
-  if ((el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').toLowerCase() !== 'reset for free') return false;
-  if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
-  const style = window.getComputedStyle(el);
-  if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {{
-    return false;
-  }}
-  el.click();
-  return true;
-}})();"#
-    )
+fn reset_click_js(
+    action: &str,
+    selector: Option<&str>,
+    expected_email: Option<&str>,
+    expires: Option<u64>,
+    expected_plan: Option<&str>,
+) -> String {
+    let args = serde_json::json!([action, selector, expected_email, expires, expected_plan]);
+    format!("({RESET_PAGE_JS})(...{args})")
 }
 
 /// Checks whether a Claude account's `vapor-browser` profile currently shows an
@@ -457,6 +341,7 @@ fn check_claude_reset_with_transport<T: BrowserTransport>(
 
     match poll_for_decision(client, &tab_id, expected_email, deadline) {
         InspectionDecision::Click { selector } => ClaudeResetCheckOutcome::OfferReady { selector },
+        InspectionDecision::Holiday { .. } => ClaudeResetCheckOutcome::HolidayOfferReady,
         InspectionDecision::NotOffered { reason } => ClaudeResetCheckOutcome::NotOffered { reason },
         InspectionDecision::NotClaimed { reason } => {
             if is_sign_in_reason(&reason) {
@@ -480,6 +365,9 @@ pub fn claim_claude_reset_via_browser(
     journal_path: &Path,
     observed_at_secs: u64,
     timeout: Duration,
+    requester: crate::codex_rpc::ClaimRequester,
+    eligibility: ResetEligibility,
+    personal_plan: &str,
 ) -> ClaudeResetClaimOutcome {
     let client = HttpBrowserClient::new(browser_url, browser_token);
     claim_claude_reset_with_transport(
@@ -490,9 +378,13 @@ pub fn claim_claude_reset_via_browser(
         journal_path,
         observed_at_secs,
         timeout,
+        requester,
+        eligibility,
+        personal_plan,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn claim_claude_reset_with_transport<T: BrowserTransport>(
     client: &T,
     account_id: &str,
@@ -501,11 +393,23 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
     journal_path: &Path,
     observed_at_secs: u64,
     timeout: Duration,
+    requester: crate::codex_rpc::ClaimRequester,
+    eligibility: ResetEligibility,
+    personal_plan: &str,
 ) -> ClaudeResetClaimOutcome {
-    let deadline = client.now() + timeout;
+    let started = client.now();
+    let deadline = started + timeout;
     let claim_url = Some(DEFAULT_CLAUDE_USAGE_URL.to_string());
+    let keep = || ClaudeResetClaimOutcome {
+        status: ClaimResetStatus::NotClaimed,
+        reason: Some(KEEP_RESET_REASON.into()),
+        claim_url: claim_url.clone(),
+    };
+    if eligibility.included_until() <= observed_at_secs {
+        return keep();
+    }
 
-    let _lock = match JournalLockGuard::acquire(journal_path, deadline) {
+    let _lock = match lock_journal(journal_path, deadline) {
         Ok(lock) => lock,
         Err(err) => {
             return ClaudeResetClaimOutcome {
@@ -526,17 +430,6 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
             };
         }
     };
-
-    let idempotency_key = format!("{account_id}:{window_key}");
-    if journal.contains(&idempotency_key) {
-        return ClaudeResetClaimOutcome {
-            status: ClaimResetStatus::NotClaimed,
-            reason: Some(format!(
-                "Reset already submitted for this weekly window ({idempotency_key})"
-            )),
-            claim_url,
-        };
-    }
 
     let profiles = match client.list_connected_profiles(deadline) {
         Ok(p) => p,
@@ -571,8 +464,9 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
     };
     let _guard = TabGuard::new(client, tab_id.clone());
 
-    let selector = match poll_for_decision(client, &tab_id, expected_email, deadline) {
-        InspectionDecision::Click { selector } => selector,
+    let (selector, holiday) = match poll_for_decision(client, &tab_id, expected_email, deadline) {
+        InspectionDecision::Click { selector } => (selector, false),
+        InspectionDecision::Holiday { selector } => (selector, true),
         InspectionDecision::NotOffered { reason } => {
             return ClaudeResetClaimOutcome {
                 status: ClaimResetStatus::NotOffered,
@@ -589,13 +483,65 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
         }
     };
 
-    // Persist idempotency entry BEFORE clicking so a crash mid-click never double-claims.
+    if holiday && requester != crate::codex_rpc::ClaimRequester::Person {
+        return ClaudeResetClaimOutcome {
+            status: ClaimResetStatus::NotClaimed,
+            reason: Some(
+                "Redeem the holiday reset with `vapor harness claim-reset` in your own terminal."
+                    .into(),
+            ),
+            claim_url,
+        };
+    }
+    let eligible_until = if holiday {
+        eligibility.included_until()
+    } else {
+        eligibility.both_base_windows_until()
+    };
+    let still_exhausted = || {
+        observed_at_secs.saturating_add(client.now().saturating_duration_since(started).as_secs())
+            < eligible_until
+    };
+    if !still_exhausted() {
+        return keep();
+    }
+    let idempotency_key = if holiday {
+        format!("{account_id}:holiday:{observed_at_secs}")
+    } else {
+        format!("{account_id}:{window_key}")
+    };
+    if journal.contains(&idempotency_key)
+        || journal.entries.iter().any(|entry| {
+            entry.account_id == account_id && entry.recorded_at_secs >= eligibility.observed_at()
+        })
+        || (holiday
+            && journal.entries.iter().any(|entry| {
+                entry.account_id == account_id
+                    && entry.status == "holiday_submitted"
+                    && observed_at_secs.saturating_sub(entry.recorded_at_secs)
+                        < HOLIDAY_RETRY_GUARD_SECS
+            }))
+    {
+        return ClaudeResetClaimOutcome {
+            status: ClaimResetStatus::NotClaimed,
+            reason: Some(
+                "A reset was already submitted. Check Claude Usage for the result.".into(),
+            ),
+            claim_url,
+        };
+    }
+
+    // Record the attempt before a click that might reach Claude even if the reply is lost.
     journal.record(
         &idempotency_key,
         account_id,
         DEFAULT_CLAUDE_USAGE_URL,
-        "submitted",
-        observed_at_secs,
+        if holiday {
+            "holiday_submitted"
+        } else {
+            "submitted"
+        },
+        observed_at_secs.saturating_add(client.now().saturating_duration_since(started).as_secs()),
     );
     if let Err(err) = journal.save_atomic(journal_path) {
         return ClaudeResetClaimOutcome {
@@ -607,12 +553,28 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
         };
     }
 
-    let click_expr = click_for_account_js(&selector, expected_email);
-    let clicked = match client.eval_js(&tab_id, &click_expr, deadline) {
-        Ok(val) => val.as_bool() == Some(true),
-        Err(_) => false,
-    };
-    if !clicked {
+    let action = if holiday { "openHoliday" } else { "openReset" };
+    let click_expr = reset_click_js(
+        action,
+        Some(&selector),
+        expected_email,
+        Some(eligible_until),
+        Some(personal_plan),
+    );
+    let quota_expired = !still_exhausted();
+    let denied = quota_expired
+        || client
+            .eval_js(&tab_id, &click_expr, deadline)
+            .is_ok_and(|val| val.as_bool() == Some(false));
+    if denied {
+        // The browser rejected the exact click. A retry can inspect the page again.
+        journal
+            .entries
+            .retain(|entry| entry.idempotency_key != idempotency_key);
+        let _ = journal.save_atomic(journal_path);
+        if quota_expired {
+            return keep();
+        }
         return ClaudeResetClaimOutcome {
             status: ClaimResetStatus::NotClaimed,
             reason: Some("Failed to click 'Reset for free' button".to_string()),
@@ -620,22 +582,62 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
         };
     }
 
-    // Handle optional confirmation modal if one appears.
+    // Claude can redeem directly or show a separate confirmation.
     let confirm_deadline = deadline.min(client.now() + CONFIRM_WAIT);
+    let mut confirmed = false;
     while client.now() < confirm_deadline {
         let remaining = confirm_deadline.saturating_duration_since(client.now());
         client.sleep(CONFIRM_POLL.min(remaining));
-        if let Ok(val) = client.eval_js(&tab_id, CONFIRM_DIALOG_INSPECTION_JS, confirm_deadline)
-            && let Some(raw) = val.as_str()
+        if let Ok(val) = client.eval_js(
+            &tab_id,
+            &reset_page_js("inspectConfirm", None, None),
+            confirm_deadline,
+        ) && let Some(raw) = val.as_str()
             && let Ok(candidates) = serde_json::from_str::<Vec<CandidateControl>>(raw)
             && let Some(confirm_selector) = decide_confirm_action(&candidates)
         {
-            let _ = client.eval_js(
+            if !still_exhausted() {
+                return keep();
+            }
+            let result = client.eval_js(
                 &tab_id,
-                &click_for_account_js(&confirm_selector, expected_email),
+                &reset_click_js(
+                    "confirm",
+                    Some(&confirm_selector),
+                    expected_email,
+                    Some(eligible_until),
+                    Some(personal_plan),
+                ),
                 deadline,
             );
+            if result.is_ok_and(|val| val.as_bool() == Some(false)) {
+                return ClaudeResetClaimOutcome {
+                    status: ClaimResetStatus::NotClaimed,
+                    reason: Some(
+                        "Claude reset confirmation changed. Review it in Claude Usage.".into(),
+                    ),
+                    claim_url,
+                };
+            }
+            confirmed = true;
             break;
+        }
+    }
+
+    let mut reason = "Clicked 'Reset for free' on Claude Usage";
+    if holiday && !confirmed {
+        let observation = client
+            .eval_js(&tab_id, &reset_page_js("inspect", None, None), deadline)
+            .ok()
+            .and_then(|val| serde_json::from_str::<PageObservation>(val.as_str()?).ok());
+        let offer_gone = observation.is_some_and(|obs| {
+            matches!(
+                decide_action(&obs, expected_email),
+                InspectionDecision::NotOffered { .. }
+            ) && !obs.confirmation_open
+        });
+        if !offer_gone {
+            reason = "Claude reset outcome is uncertain. Check Usage before trying again.";
         }
     }
 
@@ -646,7 +648,7 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
 
     ClaudeResetClaimOutcome {
         status: ClaimResetStatus::Submitted,
-        reason: Some("Clicked 'Reset for free' on Claude usage page".to_string()),
+        reason: Some(reason.into()),
         claim_url,
     }
 }
@@ -666,12 +668,14 @@ fn poll_for_decision<T: BrowserTransport>(
     deadline: Instant,
 ) -> InspectionDecision {
     let mut first_hydrated_at: Option<Instant> = None;
+    let mut opened_account_menu = false;
+    let inspect = reset_page_js("inspect", None, None);
     let mut last_decision = InspectionDecision::NotClaimed {
         reason: "Timed out waiting for Claude usage page".to_string(),
     };
 
     while client.now() < deadline {
-        if let Ok(val) = client.eval_js(tab_id, USAGE_PAGE_INSPECTION_JS, deadline)
+        if let Ok(val) = client.eval_js(tab_id, &inspect, deadline)
             && let Some(raw) = val.as_str()
             && let Ok(obs) = serde_json::from_str::<PageObservation>(raw)
         {
@@ -679,10 +683,18 @@ fn poll_for_decision<T: BrowserTransport>(
             last_decision = decision.clone();
 
             match decision {
-                InspectionDecision::Click { .. } => return decision,
+                InspectionDecision::Click { .. } | InspectionDecision::Holiday { .. } => {
+                    return decision;
+                }
                 InspectionDecision::NotClaimed { ref reason } => {
-                    if (obs.is_login_page || obs.is_challenge_page) && obs.hydrated {
+                    if obs.is_login_page || obs.is_challenge_page {
                         return decision;
+                    }
+                    if obs.hydrated && obs.signed_in_email.is_none() && !opened_account_menu {
+                        let open = reset_page_js("openAccountMenu", None, None);
+                        opened_account_menu = client
+                            .eval_js(tab_id, &open, deadline)
+                            .is_ok_and(|val| val.as_bool() == Some(true));
                     }
                     if reason.starts_with("Signed-in account")
                         || reason.starts_with("Ambiguous page state")
@@ -711,84 +723,30 @@ fn poll_for_decision<T: BrowserTransport>(
     last_decision
 }
 
-struct JournalLockGuard {
-    lock_path: PathBuf,
-}
-
-impl JournalLockGuard {
-    fn acquire(journal_path: &Path, deadline: Instant) -> Result<Self, String> {
-        if let Some(parent) = journal_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "failed to create journal directory `{}`: {err}",
-                    parent.display()
-                )
-            })?;
-        }
-
-        let mut os = journal_path.as_os_str().to_os_string();
-        os.push(".lock");
-        let lock_path = PathBuf::from(os);
-        let wait_until = deadline.min(Instant::now() + MAX_LOCK_WAIT);
-
-        loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut file) => {
-                    let now_secs = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let _ = writeln!(file, "pid={} ts={}", std::process::id(), now_secs);
-                    let _ = file.sync_all();
-                    return Ok(Self { lock_path });
+fn lock_journal(journal_path: &Path, deadline: Instant) -> Result<File, String> {
+    if let Some(parent) = journal_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let mut lock_path = journal_path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let file = private_file::open(Path::new(&lock_path), Create::OpenOrCreate)
+        .map_err(|err| err.to_string())?;
+    let wait_until = deadline.min(Instant::now() + MAX_LOCK_WAIT);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.to_string()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let remaining = wait_until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(
+                        "Another Claude reset is in progress. Check Usage before trying again."
+                            .into(),
+                    );
                 }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    if is_stale_lock(&lock_path) {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    let remaining = wait_until.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(format!(
-                            "timed out acquiring claude reset journal lock `{}`",
-                            lock_path.display()
-                        ));
-                    }
-                    thread::sleep(LOCK_RETRY_INTERVAL.min(remaining));
-                }
-                Err(err) => {
-                    return Err(format!(
-                        "failed to acquire claude reset journal lock `{}`: {err}",
-                        lock_path.display()
-                    ));
-                }
+                thread::sleep(LOCK_RETRY_INTERVAL.min(remaining));
             }
         }
-    }
-}
-
-impl Drop for JournalLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
-    }
-}
-
-fn is_stale_lock(lock_path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(lock_path) else {
-        return false;
-    };
-    let Ok(modified) = meta.modified() else {
-        return false;
-    };
-    match SystemTime::now().duration_since(modified) {
-        Ok(age) => age > STALE_LOCK_AGE,
-        Err(_) => false,
     }
 }
 
@@ -871,7 +829,7 @@ impl ClaudeResetJournal {
         let seq = UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
         {
-            let mut f = File::create(&tmp_path).map_err(|err| {
+            let mut f = private_file::open(&tmp_path, Create::New).map_err(|err| {
                 format!(
                     "failed to create temp journal `{}`: {err}",
                     tmp_path.display()
@@ -892,7 +850,13 @@ impl ClaudeResetJournal {
                 "failed to replace claude reset journal `{}`: {err}",
                 path.display()
             )
-        })
+        })?;
+        private_file::sync_dir(
+            path.parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )
+        .map_err(|err| format!("failed to sync Claude reset journal directory: {err}"))
     }
 }
 
@@ -903,6 +867,26 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Instant;
 
+    fn exhausted_at(now: u64) -> ResetEligibility {
+        ResetEligibility::from_native(
+            &vapor_proto::UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(vapor_proto::QuotaWindow {
+                    used: vapor_proto::BasisPoints::FULL,
+                    resets_at_secs: Some(now + 3600),
+                    window_secs: 18_000,
+                }),
+                weekly: Some(vapor_proto::QuotaWindow {
+                    used: vapor_proto::BasisPoints::FULL,
+                    resets_at_secs: Some(now + 3600),
+                    window_secs: 604_800,
+                }),
+                ..Default::default()
+            },
+            now,
+        )
+    }
+
     struct MockBrowser {
         observation: Value,
         now: Mutex<Instant>,
@@ -910,6 +894,8 @@ mod tests {
         clicks: Mutex<usize>,
         opened: Mutex<usize>,
         profiles: Vec<String>,
+        confirm_holiday: bool,
+        confirmation_delay: Duration,
     }
 
     impl MockBrowser {
@@ -917,6 +903,8 @@ mod tests {
             Self {
                 now: Mutex::new(Instant::now()),
                 profiles: profiles.into_iter().map(str::to_string).collect(),
+                confirm_holiday: false,
+                confirmation_delay: Duration::ZERO,
                 observation,
                 opened: Mutex::new(0),
                 closed: Mutex::new(0),
@@ -953,14 +941,27 @@ mod tests {
             expression: &str,
             _deadline: Instant,
         ) -> Result<Value, String> {
-            if expression.contains("el.click()") {
+            if ["openReset", "openHoliday", "confirm"]
+                .iter()
+                .any(|action| expression.contains(&format!("(...[\"{action}\",")))
+            {
                 *self.clicks.lock().unwrap() += 1;
                 return Ok(Value::Bool(true));
             }
-            if expression.contains("vapor-reset-confirm") {
-                return Ok(Value::String("[]".to_string()));
+            if expression.contains("(...[\"inspectConfirm\",") {
+                self.sleep(self.confirmation_delay);
+                let controls = if self.confirm_holiday {
+                    json!([{"text":"Reset for free", "selector":"0"}])
+                } else {
+                    json!([])
+                };
+                return Ok(Value::String(controls.to_string()));
             }
-            Ok(Value::String(self.observation.to_string()))
+            let mut observation = self.observation.clone();
+            if observation["usageDialog"] == true && *self.clicks.lock().unwrap() != 0 {
+                observation["candidates"] = json!([]);
+            }
+            Ok(Value::String(observation.to_string()))
         }
 
         fn close_tab(&self, _tab_id: &str) {
@@ -982,8 +983,9 @@ mod tests {
     fn decide_action_enforces_exact_reset_for_free_and_excludes_paid_buttons() {
         let obs = PageObservation {
             url: DEFAULT_CLAUDE_USAGE_URL.to_string(),
-            ready_state: "complete".to_string(),
             hydrated: true,
+            usage_dialog: false,
+            confirmation_open: false,
             signed_in_email: Some("alice@example.com".to_string()),
             is_login_page: false,
             is_challenge_page: false,
@@ -991,6 +993,7 @@ mod tests {
                 CandidateControl {
                     text: "Upgrade plan".to_string(),
                     selector: "[data-vapor-reset-id=\"vapor-reset-0\"]".to_string(),
+                    test_id: None,
                     tag_name: "button".to_string(),
                     disabled: false,
                     visible: true,
@@ -998,12 +1001,12 @@ mod tests {
                 CandidateControl {
                     text: "Buy extra usage".to_string(),
                     selector: "[data-vapor-reset-id=\"vapor-reset-1\"]".to_string(),
+                    test_id: None,
                     tag_name: "button".to_string(),
                     disabled: false,
                     visible: true,
                 },
             ],
-            page_text_sample: None,
         };
         assert!(matches!(
             decide_action(&obs, Some("alice@example.com")),
@@ -1014,6 +1017,7 @@ mod tests {
         offer_obs.candidates.push(CandidateControl {
             text: "  Reset   for  Free ".to_string(),
             selector: "[data-vapor-reset-id=\"vapor-reset-2\"]".to_string(),
+            test_id: None,
             tag_name: "button".to_string(),
             disabled: false,
             visible: true,
@@ -1060,15 +1064,146 @@ mod tests {
         ));
     }
 
+    // spec[verify harness.identity.not-fungible]
+    #[test]
+    fn holiday_usage_dialog_on_chat_has_two_reset_buttons() {
+        let mut obs: PageObservation = serde_json::from_value(json!({
+            "url": "https://claude.ai/new",
+            "signedInEmail": "seat@example.org",
+            "hydrated": true,
+            "usageDialog": true,
+            "candidates": [
+                {"text":"Reset for free", "selector":"#holiday", "testId":"cedar-ember-card-use"},
+                {"text":"Reset for free", "selector":"#also-holiday", "testId":"ce2-use"},
+                {"text":"Buy usage credits", "selector":"#purchase"}
+            ]
+        }))
+        .unwrap();
+        let target = InspectionDecision::Holiday {
+            selector: "#holiday".into(),
+        };
+        assert_eq!(decide_action(&obs, Some("seat@example.org")), target);
+        assert!(matches!(
+            decide_action(&obs, Some("other@example.org")),
+            InspectionDecision::NotClaimed { .. }
+        ));
+        obs.hydrated = false;
+        assert!(matches!(
+            decide_action(&obs, Some("seat@example.org")),
+            InspectionDecision::NotClaimed { .. }
+        ));
+    }
+
+    #[test]
+    fn the_holiday_offer_can_redeem_directly_or_with_confirmation_once() {
+        use crate::codex_rpc::ClaimRequester;
+
+        let page = json!({
+            "url":"https://claude.ai/new", "usageDialog":true, "hydrated":true,
+            "signedInEmail":"seat@example.org",
+            "candidates":[{"text":"Reset for free","selector":"0","testId":HOLIDAY_CARD}]
+        });
+        for confirm in [false, true] {
+            let dir = crate::claude_usage::test_dir();
+            let journal = dir.join("claude-resets.json");
+            let mut first = MockBrowser::new(vec!["claude:fixture"], page.clone());
+            first.confirm_holiday = confirm;
+            let claim = |browser: &MockBrowser, key, now, requester| {
+                claim_claude_reset_with_transport(
+                    browser,
+                    "claude:fixture",
+                    Some("seat@example.org"),
+                    key,
+                    &journal,
+                    now,
+                    Duration::from_secs(10),
+                    requester,
+                    exhausted_at(now),
+                    "max",
+                )
+            };
+            let now = 1_798_000_000;
+            let too_early = claim_claude_reset_with_transport(
+                &first,
+                "claude:fixture",
+                Some("seat@example.org"),
+                "window-a",
+                &journal,
+                now,
+                Duration::from_secs(10),
+                ClaimRequester::Person,
+                ResetEligibility::default(),
+                "max",
+            );
+            assert_eq!(too_early.status, ClaimResetStatus::NotClaimed);
+            assert_eq!(*first.opened.lock().unwrap(), 0);
+            assert_eq!(
+                claim(&first, "window-a", now, ClaimRequester::Unattended).status,
+                ClaimResetStatus::NotClaimed
+            );
+            assert_eq!(*first.clicks.lock().unwrap(), 0);
+            assert_eq!(
+                claim(&first, "window-a", now, ClaimRequester::Person).status,
+                ClaimResetStatus::Submitted
+            );
+            assert_eq!(*first.clicks.lock().unwrap(), 1 + usize::from(confirm));
+
+            let retry = MockBrowser::new(vec!["claude:fixture"], page.clone());
+            assert_eq!(
+                claim(&retry, "window-b", now + 86_400, ClaimRequester::Person).status,
+                ClaimResetStatus::NotClaimed
+            );
+            assert_eq!(*retry.clicks.lock().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn a_natural_refresh_while_the_confirmation_opens_preserves_the_credit() {
+        let mut browser = MockBrowser::new(
+            vec!["claude:fixture"],
+            json!({
+                "url":"https://claude.ai/new", "usageDialog":true, "hydrated":true,
+                "signedInEmail":"seat@example.org",
+                "candidates":[{"text":"Reset for free","selector":"0","testId":HOLIDAY_CARD}]
+            }),
+        );
+        browser.confirm_holiday = true;
+        browser.confirmation_delay = Duration::from_secs(1);
+        let now = 1_798_000_000;
+        let eligibility = ResetEligibility::from_native(
+            &vapor_proto::UsageSnapshot {
+                observed_at_secs: now,
+                weekly: Some(vapor_proto::QuotaWindow {
+                    used: vapor_proto::BasisPoints::FULL,
+                    resets_at_secs: Some(now + 1),
+                    window_secs: 604_800,
+                }),
+                ..Default::default()
+            },
+            now,
+        );
+        let dir = crate::claude_usage::test_dir();
+        let response = claim_claude_reset_with_transport(
+            &browser,
+            "claude:fixture",
+            Some("seat@example.org"),
+            "current",
+            &dir.join("claude.json"),
+            now,
+            Duration::from_secs(5),
+            crate::codex_rpc::ClaimRequester::Person,
+            eligibility,
+            "max",
+        );
+        assert_eq!(response.status, ClaimResetStatus::NotClaimed);
+        assert_eq!(*browser.clicks.lock().unwrap(), 1);
+    }
+
     #[test]
     fn check_returns_not_connected_without_opening_tab() {
         let mock = MockBrowser::new(vec!["default"], json!({}));
-        let outcome = check_claude_reset_with_transport(
-            &mock,
-            "claude:benzguo",
-            None,
-            Duration::from_secs(3),
-        );
+        let outcome =
+            check_claude_reset_with_transport(&mock, "claude:work", None, Duration::from_secs(3));
         assert_eq!(outcome, ClaudeResetCheckOutcome::NotConnected);
         assert_eq!(*mock.opened.lock().unwrap(), 0);
     }
@@ -1136,11 +1271,8 @@ mod tests {
             ]
         });
 
-        let dir =
-            std::env::temp_dir().join(format!("vapor-claude-reset-test-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
+        let dir = crate::claude_usage::test_dir();
         let journal = dir.join("claude-resets.json");
-        let _ = fs::remove_file(&journal);
 
         for (url, email) in [
             (DEFAULT_CLAUDE_USAGE_URL, None),
@@ -1162,6 +1294,9 @@ mod tests {
                 &journal,
                 1_796_538_905,
                 Duration::from_secs(10),
+                crate::codex_rpc::ClaimRequester::Person,
+                exhausted_at(1_796_538_905),
+                "max",
             );
             assert_eq!(result.status, ClaimResetStatus::NotClaimed);
             assert_eq!(*browser.clicks.lock().unwrap(), 0);
@@ -1179,6 +1314,9 @@ mod tests {
             &journal,
             1_796_538_905,
             Duration::from_secs(10),
+            crate::codex_rpc::ClaimRequester::Person,
+            exhausted_at(1_796_538_910),
+            "max",
         );
         assert_eq!(first.status, ClaimResetStatus::Submitted);
         assert_eq!(
@@ -1197,10 +1335,11 @@ mod tests {
             &journal,
             1_796_538_910,
             Duration::from_secs(10),
+            crate::codex_rpc::ClaimRequester::Person,
+            exhausted_at(1_796_538_910),
+            "max",
         );
         assert_eq!(second.status, ClaimResetStatus::NotClaimed);
         assert_eq!(*mock.clicks.lock().unwrap(), 1);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

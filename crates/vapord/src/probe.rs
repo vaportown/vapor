@@ -34,7 +34,7 @@ use vapor_providers::claude_reset::{
     resolve_browser_url,
 };
 use vapor_providers::claude_usage::{
-    SummaryWindows, is_weekly_reset_candidate, probe_claude_usage_sync,
+    SummaryWindows, holiday_reset_season, is_weekly_reset_candidate, probe_claude_usage_sync,
 };
 use vapor_providers::codex_rpc::probe_codex_usage_sync;
 
@@ -58,6 +58,7 @@ struct CachedClaudeResetCheck {
 pub(crate) struct ClaudeResetPayer {
     pub key: String,
     pub email: String,
+    pub personal_plan: Option<&'static str>,
 }
 
 pub(crate) fn claude_reset_payer(status: &Value, profile: &Path) -> Option<ClaudeResetPayer> {
@@ -66,6 +67,13 @@ pub(crate) fn claude_reset_payer(status: &Value, profile: &Path) -> Option<Claud
     Some(ClaudeResetPayer {
         key: identity.key,
         email: email.to_ascii_lowercase(),
+        personal_plan: match status["subscriptionType"].as_str() {
+            Some("pro") => Some("pro"),
+            Some("max") if status["planTier"] == "max_20x" => Some("ultra"),
+            Some("max") => Some("max"),
+            Some("ultra") => Some("ultra"),
+            _ => None,
+        },
     })
 }
 
@@ -700,7 +708,7 @@ fn stale_codex_session_limit(
     matched
 }
 
-async fn probe_claude_usage_native(
+pub(crate) async fn probe_claude_usage_native(
     claude_bin: &str,
     config_dir: Option<&str>,
     now_secs: u64,
@@ -760,9 +768,10 @@ async fn verify_claude_reset_offer(
     bin: &str,
     payer: Option<&ClaudeResetPayer>,
 ) -> bool {
+    let weekly_candidate = is_weekly_reset_candidate(snapshot, now_secs);
     let Some((payer, path)) = payer
         .zip(account.config_dir.as_deref().map(Path::new))
-        .filter(|_| is_weekly_reset_candidate(snapshot, now_secs))
+        .filter(|_| weekly_candidate || holiday_reset_season(now_secs))
     else {
         invalidate_claude_reset_cache(&account.id.0);
         return false;
@@ -794,7 +803,11 @@ async fn verify_claude_reset_offer(
     });
 
     let (offer_ready, ttl_secs) = match outcome {
-        ClaudeResetCheckOutcome::OfferReady { .. } => (true, CLAUDE_RESET_CACHE_TTL_OFFER_SECS),
+        ClaudeResetCheckOutcome::HolidayOfferReady => (true, CLAUDE_RESET_CACHE_TTL_OFFER_SECS),
+        ClaudeResetCheckOutcome::OfferReady { .. } if weekly_candidate => {
+            (true, CLAUDE_RESET_CACHE_TTL_OFFER_SECS)
+        }
+        ClaudeResetCheckOutcome::OfferReady { .. } => (false, CLAUDE_RESET_CACHE_TTL_NEGATIVE_SECS),
         ClaudeResetCheckOutcome::NotOffered { .. }
         | ClaudeResetCheckOutcome::NeedsSignIn { .. } => {
             (false, CLAUDE_RESET_CACHE_TTL_NEGATIVE_SECS)

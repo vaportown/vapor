@@ -927,6 +927,44 @@ async fn claim_reset_dispatches_to_claude_capability_plugin() {
     else {
         return;
     };
+    let profile = dir.join(".claude");
+    std::fs::create_dir_all(&profile).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let session_reset = now + 2 * 3600;
+    let hour = (session_reset / 3600) % 24;
+    let minute = (session_reset / 60) % 60;
+    let meridiem = if hour < 12 { "am" } else { "pm" };
+    let clock = format!("{}:{minute:02}{meridiem} (UTC)", (hour + 11) % 12 + 1);
+    let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        [((session_reset / 86_400 + 6) % 7) as usize];
+    std::fs::write(dir.join("session-reset"), &clock).unwrap();
+    std::fs::write(dir.join("weekly-reset"), format!("{weekday} at {clock}")).unwrap();
+    vapor_test_support::write_executable(
+        dir.join("fixture-claude"),
+        r#"#!/bin/sh
+root=${0%/*}
+case "$*" in
+  "auth status --json")
+    [ "$CLAUDE_CONFIG_DIR" = "$root/.claude" ] || exit 1
+    echo '{"loggedIn":true,"authMethod":"claude.ai","orgId":"org","email":"seat@example.org"}' ;;
+  *"-p /usage")
+    session=25
+    weekly=25
+    [ ! -f "$root/weekly-only" ] || weekly=100
+    if [ -f "$root/exhausted" ]; then
+      session=100
+      weekly=100
+      rm "$root/exhausted"
+    fi
+    printf '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"duration_api_ms":0,"total_cost_usd":0,"result":"Current session: %s%% used · resets %s\\nCurrent week (all models): %s%% used · resets %s"}\n' "$session" "$(cat "$root/session-reset")" "$weekly" "$(cat "$root/weekly-reset")" ;;
+  *) exit 1 ;;
+esac
+"#,
+        0o700,
+    );
     let plugin_dir = dir.join("claude-reset");
     std::fs::create_dir_all(&plugin_dir).unwrap();
 
@@ -951,7 +989,8 @@ printf '{"status":"submitted","reason":"clicked claim","claim_url":"https://clau
     let mut events = state.subscribe();
     let (addr, handle) = spawn_test_server(state).await;
 
-    let acc = make_account("claude-work", ProviderKind::Claude);
+    let mut acc = make_account("claude-work", ProviderKind::Claude);
+    acc.config_dir = Some(profile.to_string_lossy().into_owned());
     let (status, _) = http_request(
         addr,
         "POST",
@@ -960,6 +999,23 @@ printf '{"status":"submitted","reason":"clicked claim","claim_url":"https://clau
     )
     .await;
     assert_eq!(status, 200);
+
+    std::fs::write(dir.join("weekly-only"), "").unwrap();
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/accounts/claude-work/claim-reset?by=person",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<ClaimResetResponse>(&body)
+            .unwrap()
+            .status,
+        ClaimResetStatus::NotClaimed
+    );
+    std::fs::write(dir.join("exhausted"), "").unwrap();
 
     let (status, body) =
         http_request(addr, "POST", "/v1/accounts/claude-work/claim-reset", None).await;

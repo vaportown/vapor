@@ -559,9 +559,9 @@
   },
   "reset.claude": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At b32b461 I traced the explicit CLI request, plugin precedence, and built-in browser path. Four offline Claude transport and control tests covered offer inspection, email and page mismatches, paid controls, and a journaled submission with duplicate prevention. The reset guide distinguishes submission from restored usage. The suite table lists the Mac route separately from Codex on Mac and Linux.",
-    "fingerprint": "5600d2ca939c40f9c65d3ccc806a11633c43b76f1023acbc7187d2eddc613806"
+    "date": "2026-12-22",
+    "evidence": "Traced the same native login and normalized personal plan through the provider Usage action and the Submitted follow-up. The shared meter grammar rejects split, duplicate, and conflicting usage bars. The quota deadline is checked at both the offer and confirmation. The state reads fresh usage before admitting the reset.",
+    "fingerprint": "e0cc218ff4cd14f472ed1631d363bbc8ce0c4392a141e23c4ff109c8338d232e"
   },
   "reset.window": {
     "assessment": "supported",
@@ -607,9 +607,9 @@
   },
   "rotation.reset": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "I traced the claim callback and the second account/rateLimits/read in codex_rpc.rs. A restored reset kept the original client. The PTY tests confirmed one claim per refused turn across split redraws, no second claim when the original log reopened, and no claim from another session or profile.",
-    "fingerprint": "6d141dee982ee0f74656a00a95f33f6e0bacf6dde958e2d48c907017b8bc534a"
+    "date": "2026-12-22",
+    "evidence": "Traced the session claim callback, native Codex reads before and after consume, and the in-place continuation on Restored. A consume requires current exhaustion and a dated window. A matching post-consume read still has to show ordinary usage allowed.",
+    "fingerprint": "b22a32c40ca97eb39d462f163e8271988d8592d79501c6bff541f5cb9b26b159"
   },
   "rotation.signals": {
     "assessment": "supported",
