@@ -4,6 +4,7 @@
 //! The pane under a terminal row can move or change owners between frames.
 
 use crate::client::VaporClient;
+pub(crate) use crate::shared::LaunchFailure;
 use tokio::{runtime::Handle, sync::oneshot};
 use vapor_proto::{DispatchRequest, TaskRecord};
 use vapor_tui::{TuiState, app::same_rex_target};
@@ -11,38 +12,6 @@ use vapor_tui::{TuiState, app::same_rex_target};
 struct Focus {
     target: Box<TaskRecord>,
     reply: oneshot::Receiver<Result<bool, ()>>,
-}
-
-pub(crate) enum LaunchFailure {
-    Rejected(String),
-    Unconfirmed(String),
-}
-
-impl LaunchFailure {
-    pub(crate) fn http(status: u16, body: &[u8]) -> Self {
-        let detail = String::from_utf8_lossy(body);
-        let detail = detail.trim();
-        if (400..500).contains(&status) && status != 408 {
-            let mut reason = format!("Send rejected (HTTP {status})");
-            if !detail.is_empty() {
-                reason.push_str(". ");
-                reason.push_str(detail);
-            }
-            return Self::Rejected(reason);
-        }
-        let mut reason = format!("vapord /v1/dispatch returned HTTP {status}");
-        if !detail.is_empty() {
-            reason.push_str(": ");
-            reason.push_str(detail);
-        }
-        Self::Unconfirmed(reason)
-    }
-
-    pub(crate) fn message(self) -> String {
-        match self {
-            Self::Rejected(reason) | Self::Unconfirmed(reason) => reason,
-        }
-    }
 }
 
 struct Launch {

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Shared client brain (`AppCoreStore`), Embedded TypeScript + pure-compute WASM sandbox,
-//! first-party `.ts` plugins (`@vapor/bonsai-namer`, `@vapor/forum`), procedural `128×128` icons,
-//! and C-ABI / Swift FFI surface for `vapor-tui`, `Vapor.app`, and `VaporIOS`.
+//! first-party `.ts` plugins (`@vapor/bonsai-namer`, `@vapor/forum`), and procedural `128×128`
+//! icons for `vapor-tui` and the plugin helper.
 
 #[cfg(feature = "surface")]
 uniffi::setup_scaffolding!();
@@ -11,7 +11,6 @@ uniffi::setup_scaffolding!();
 pub mod bindings;
 #[cfg(feature = "plugins")]
 pub mod builtin_plugins;
-pub mod ffi;
 #[cfg(feature = "plugins")]
 pub mod forum_page;
 pub mod icons;
@@ -26,31 +25,17 @@ pub use network_session::{
     SurfaceHttpReply, SurfaceRequestOptions, SurfaceSession, surface_request,
     surface_request_with_options,
 };
-#[cfg(feature = "surface")]
-pub mod mobile_replica;
 pub mod pool_projection;
 #[cfg(feature = "plugins")]
 mod presentation_limits;
 pub mod presenter;
 pub mod project_labels;
-#[cfg(feature = "sealed-files")]
-pub mod sealed_files;
-#[cfg(feature = "surface")]
-pub mod session_projection;
 #[cfg(feature = "plugins")]
 pub mod ts_runtime;
 #[cfg(feature = "plugins")]
 pub mod ts_strip;
-/// The remote view transport for the Mac and iPhone viewers. Off by default: the
-/// framework links it only when built with the `view` feature.
-#[cfg(feature = "view")]
-pub use vapor_view as view;
 #[cfg(feature = "plugins")]
 pub mod wasm_compute;
-#[cfg(feature = "view")]
-mod watch;
-#[cfg(feature = "view")]
-mod watch_ffi;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -88,8 +73,6 @@ pub use wasm_compute::WasmComputeInstance;
 
 struct CoreInner {
     live_tasks: Option<Vec<TaskRecord>>,
-    #[cfg(feature = "surface")]
-    projection: session_projection::Projection,
     snapshot: PoolSnapshot,
     projects: Vec<ProjectInfo>,
     browser: SessionBrowser,
@@ -97,7 +80,7 @@ struct CoreInner {
     ts_engine: TsPluginEngine,
 }
 
-/// Thread-safe unified client state store shared across `vapor-tui`, `Vapor.app`, and `VaporIOS`.
+/// Thread-safe unified client state store.
 #[derive(Clone)]
 pub struct AppCoreStore {
     db: VaporStore,
@@ -142,8 +125,6 @@ impl AppCoreStore {
                 snapshot: PoolSnapshot::default(),
                 projects: Vec::new(),
                 live_tasks: None,
-                #[cfg(feature = "surface")]
-                projection: session_projection::Projection::default(),
                 browser: SessionBrowser::new(),
                 #[cfg(feature = "plugins")]
                 ts_engine,
@@ -205,8 +186,6 @@ impl AppCoreStore {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if pool_projection::is_task_event(&event) {
             pool_projection::apply_tasks(self.live_tasks(&mut guard)?, event, host)?;
-            #[cfg(feature = "surface")]
-            guard.projection.invalidate();
         } else {
             pool_projection::apply(&mut guard.snapshot, event, host)?;
         }
@@ -224,8 +203,6 @@ impl AppCoreStore {
     pub fn replace_tasks(&self, tasks: Vec<TaskRecord>) -> Result<(), String> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.live_tasks = Some(tasks);
-        #[cfg(feature = "surface")]
-        state.projection.invalidate();
         Ok(())
     }
 
@@ -407,7 +384,6 @@ impl AppCoreStore {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use std::ffi::CString;
     #[cfg(feature = "plugins")]
     use std::time::Duration;
     use vapor_proto::{AttentionKind, ProviderKind, TaskAttention, TaskOrigin, TaskState};
@@ -719,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn session_browser_selection_stability_worktree_folding_keys_and_c_abi() {
+    fn session_browser_selection_stability_worktree_folding_and_keys() {
         let core = AppCoreStore::new_in_memory("ffi-dev").unwrap();
         let mut t1 = mk_task("t-1", "Fix auth", TaskState::Waiting, 100);
         t1.attention = Some(TaskAttention {
@@ -796,26 +772,5 @@ mod tests {
             }),
             KeyIntent::OpenSearch
         );
-
-        // C-ABI round-trip smoke check
-        unsafe {
-            let h = ffi::vapor_core_new(std::ptr::null(), std::ptr::null());
-            assert!(!h.is_null());
-            let c_pres = ffi::vapor_core_present_sessions_json(h, 800.0);
-            assert!(!c_pres.is_null());
-            ffi::vapor_core_string_free(c_pres);
-
-            let seed = CString::new("vapor:session-1").unwrap();
-            let mut png_len = 0usize;
-            let png_ptr = ffi::vapor_core_generate_procedural_icon_png(
-                seed.as_ptr(),
-                std::ptr::null(),
-                128,
-                &mut png_len,
-            );
-            assert!(!png_ptr.is_null() && png_len > 64);
-            ffi::vapor_core_bytes_free(png_ptr, png_len);
-            ffi::vapor_core_free(h);
-        }
     }
 }

@@ -151,7 +151,7 @@ fn missing(status: u16, body: &[u8]) -> bool {
 fn refusal(status: u16, body: &[u8]) -> String {
     let message = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
-        .and_then(|v| v["error"].as_str().map(crate::trigger_cli::terminal_safe))
+        .and_then(|v| v["error"].as_str().map(crate::shared::terminal_safe))
         .unwrap_or_else(|| format!("status {status}"));
     format!("The daemon refused the attention request: {message}.")
 }
