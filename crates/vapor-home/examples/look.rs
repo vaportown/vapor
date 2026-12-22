@@ -24,6 +24,7 @@ use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{Code, Key};
+use vapor_proto::home::Home;
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|quiet|first-run|queue] [--type TEXT] [--keys \"tab right ctrl+f\"]
@@ -138,6 +139,20 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
             std::fs::write(folder.join(format!("{name}.ansi")), in_color(&canvas))?;
         }
     }
+    // The start page of vapor.town shows these two, each as tall as what is in it.
+    for cols in [80, 40] {
+        let mut shot = Shot {
+            cols,
+            rows: 99,
+            plain: true,
+            state: "site".into(),
+            ..Shot::default()
+        };
+        let words = shot.draw()?.0.grid.text();
+        shot.rows = words.trim_end().lines().count() as u16 + 1;
+        let frame = in_color(&shot.draw()?.0);
+        std::fs::write(folder.join(format!("site-{cols}.ansi")), frame)?;
+    }
     std::fs::write(folder.join("all.txt"), text)?;
     std::fs::write(folder.join("index.html"), page)?;
     Ok(())
@@ -151,6 +166,7 @@ impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (home, text) = match self.state.as_str() {
             "busy" | "queue" => (sample::busy(), "Fix the flaky upload test"),
+            "site" => (site(), "Fix the flaky upload test"),
             "quiet" => (sample::quiet(), ""),
             "first-run" => (sample::first_run(), ""),
             other => return Err(format!("There is no state {other}.\n{HELP}").into()),
@@ -191,6 +207,23 @@ impl Shot {
         };
         Ok((Canvas::new(screen.frame(), self.rows, &theme), theme))
     }
+}
+
+/// A busy day with four logins, named the way people name them.
+fn site() -> Home {
+    let mut home = sample::busy();
+    home.usage.logins.retain_mut(|login| {
+        let name = match login.name.as_str() {
+            "Codex A" => "Codex team",
+            "Claude B" => "Claude work",
+            "Claude A" => "Claude personal",
+            "Antigravity A" => "Antigravity personal",
+            _ => return false,
+        };
+        login.name = name.into();
+        true
+    });
+    home
 }
 
 /// `tab`, `ctrl+f`, or a letter.
