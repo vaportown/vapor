@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use vapor_os::process::raise_priority;
 use vapor_os::terminal::{self, Size};
 
 /// How the screen ended. The terminal is as it was before.
@@ -134,7 +135,7 @@ const KEEP: u64 = 2_000;
 
 /// Runs the screen on any host.
 pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Result<Ended> {
-    terminal::raise_priority();
+    raise_priority();
     let clock = Clock(Instant::now());
     let saved = options.saved.as_deref().and_then(Saved::read);
     let look = saved.as_ref().and_then(|s| s.look.clone());
@@ -379,7 +380,7 @@ fn forward(
     newest: Option<Arc<AtomicU64>>,
 ) {
     thread::spawn(move || {
-        terminal::raise_priority();
+        raise_priority();
         for message in from {
             let old = newest.as_ref().is_some_and(|n| n.load(SeqCst) != number);
             if old || into.send(Event::Daemon(number, message)).is_err() {

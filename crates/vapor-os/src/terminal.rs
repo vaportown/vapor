@@ -34,24 +34,6 @@ pub enum Heard {
     Stopped,
 }
 
-/// Asks the system to run this thread before background work. A Mac that builds and tests in
-/// other windows otherwise shows a key press tens of milliseconds late. Linux already shares
-/// the processor fairly between terminal sessions, so nothing is asked there.
-pub fn raise_priority() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        // SAFETY: the call takes two plain values and changes only the calling thread.
-        unsafe {
-            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
-                == 0
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
-}
-
 /// Seconds to add to this Unix time for the time on the wall here.
 pub fn utc_offset(at: u64) -> Option<i32> {
     #[cfg(unix)]
@@ -383,12 +365,6 @@ mod tests {
         let offset = super::utc_offset(1_797_940_800).unwrap();
         assert_eq!(offset % 900, 0);
         assert!(offset.abs() <= 14 * 3600);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_thread_can_ask_to_run_first() {
-        assert!(std::thread::spawn(super::raise_priority).join().unwrap());
     }
 
     #[cfg(all(feature = "terminal", feature = "pty-handover"))]

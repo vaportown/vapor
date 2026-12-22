@@ -13,8 +13,7 @@
 //!   descendant it is.
 //! - `presence` (feature `presence`): whether the person at the console is away, typing,
 //!   on a call, sharing the screen, or watching video, as raw readings.
-//! - [`terminal`]: the terminal a full-screen program draws in, the time on the wall, and a
-//!   drawing thread's priority.
+//! - [`terminal`]: the terminal a full-screen program draws in, and the time on the wall.
 //! - [`terminal_input`]: waiting for keys and detecting a terminal hangup.
 //! - [`private_file`]: files and folders only the person running Vapor can read.
 //! - [`process`]: whether a process is alive and how old it is, process groups, waiting

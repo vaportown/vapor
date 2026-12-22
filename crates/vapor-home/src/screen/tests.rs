@@ -549,10 +549,7 @@ fn someone_new_starts_at_the_button_and_ends_at_the_prompt() {
     let mut new = Home::empty();
     new.version = 1;
     stage.event(HomeEvent::All(Box::new(new)), 10);
-    assert_eq!(
-        stage.text()[1..4],
-        ["   text", "", " ▎ Add Claude Code"]
-    );
+    assert_eq!(stage.text()[1..4], ["   text", "", " ▎ Add Claude Code"]);
 
     stage.event(HomeEvent::All(Box::new(home())), 20);
     assert_eq!(stage.screen.focus, Which::Prompt);

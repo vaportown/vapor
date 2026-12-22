@@ -13,7 +13,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use vapor_os::private_file;
-use vapor_os::terminal::{self, Ear, Heard, Size, Stop, Terminal};
+use vapor_os::process::raise_priority;
+use vapor_os::terminal::{Ear, Heard, Size, Stop, Terminal};
 
 /// A second screen, no wrapping, clicks and the wheel, pasted text in brackets, a word when
 /// the terminal turns light or dark, keys that can be told apart, a thin cursor, and a title.
@@ -110,7 +111,7 @@ impl Tty {
             return;
         };
         self.listener = Some(thread::spawn(move || {
-            terminal::raise_priority();
+            raise_priority();
             let mut buffer = vec![0; 64 * 1024];
             loop {
                 let event = match ear.wait(&mut buffer) {
