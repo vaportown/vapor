@@ -13,8 +13,6 @@ description = "Local Vapor daemon for coding-agent session supervision, quota ro
 mission-limit-preview = []
 # The shared runtime requests this capability. Standalone hosts default to off.
 paired-session-input = []
-# Empty: the preview code is gone, and other files still name the feature.
-paired-file-preview = []
 
 [dependencies]
 aho-corasick = { version = "1", default-features = false, features = ["std"] }

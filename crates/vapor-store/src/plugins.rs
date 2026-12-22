@@ -225,7 +225,8 @@ fn canonical_signing_message(
         .map_err(|e| e.to_string())
 }
 
-pub const FIRST_PARTY_PUBLISHER: &str = include_str!("../../../registry/publisher.pub");
+pub const FIRST_PARTY_PUBLISHER: &str =
+    "d8b47631f9c92db4dd6e2e67386e7ed83e6d9819e5ff6592ea66cb60388604e7";
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct RegistryPreview {

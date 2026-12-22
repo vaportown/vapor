@@ -2,27 +2,23 @@
 
 Which invoices make up the October total? A Mission can read two open pages in Vapor Browser and return the matching invoice IDs alongside the sum. The [local example](#run-the-invoice-fixture) reads four rows and finds two matches.
 
-<!-- watch[mission.table] -->
 ```text
 october: 2 matches, 700 cents
 reordered: 1 matches, 360 cents
 empty: 0 matches, 0 cents
 ```
 
-<!-- claim[mission.table] -->
 The third line is a useful control. A month with no invoices should return zero. A missing second page should fail the request, because the browser cannot prove it saw the whole list.
 
 ## Run the invoice fixture
 
 On a Mac, build `vapor`, `vapord`, and Vapor Browser. From the Vapor checkout, give the [test script](../scripts/test-browser-mission.py) the paths to the binaries. It serves the billing pages on loopback and uses a disposable browser profile and host.
 
-<!-- watch[mission.table] -->
 ```sh
 python3 scripts/test-browser-mission.py --bin-dir target/debug \
   --browser ../vapor-browser/.build/debug/vapor-browser
 ```
 
-<!-- watch[mission.table] -->
 | Page | Invoice | Month | Cents | Counts toward October |
 | --- | --- | --- | ---: | --- |
 | 1 | INV-011 | 2026-10 | 500 | Yes |
@@ -30,10 +26,8 @@ python3 scripts/test-browser-mission.py --bin-dir target/debug \
 | 2 | INV-013 | 2026-10 | 200 | Yes |
 | 2 | INV-014 | 2026-11 | 360 | No |
 
-<!-- claim[mission.table] -->
 The test queries October, then November and August on an archive with the rows and columns rearranged. It compares both readers against the expected IDs and totals. One browser call per page takes six calls for these three questions. `table.sum@1` takes three. Both read six pages. This count excludes opening the tabs.
 
-<!-- claim[mission.table] -->
 The test also drops a successful reply and restarts both daemons. It recovers the original 700 cents after the tabs have closed and checks that the browser executed the read once.
 
 ## Submit a read on your host
@@ -65,10 +59,8 @@ Wait for both tables to load. Leave the tabs open. Each `sessionId` identifies o
 
 ### 2. Ask for October invoices
 
-<!-- claim[mission.table] -->
 The command pins the browser function revision, profile, origin, and tab sessions. Supply the pages in the order of the site’s Next links. The browser reads each page in turn. Balances can change between reads.
 
-<!-- watch[mission.table] -->
 ```sh
 jq -n --arg origin "$origin" --arg profile "$profile" \
   --arg first "$first" --arg first_path "$first_path" \
@@ -82,15 +74,12 @@ jq -n --arg origin "$origin" --arg profile "$profile" \
 
 ### 3. Read the receipt
 
-<!-- watch[mission.table] -->
 ```sh
 vapor mission request "$mission" october-invoices | jq .effect
 ```
 
-<!-- claim[mission.table] -->
 Repeat that lookup while the read is pending. For `state: "ok"`, inspect `result`. The rows count covers all inspected rows. The matches are sorted by ID. The total uses the same units as the amount column.
 
-<!-- watch[mission.table] -->
 ```json
 {
   "function": "table.sum@1",
@@ -130,7 +119,6 @@ Read `state` before `reason`. A failed request and an unknown outcome can both m
 | `failed` with `not_built` or `grant` | Check the browser version or the listener’s authentication requirement, respectively. |
 | `failed` with `interrupted` | Recovery stopped an unfinished read from publishing a result. Start a new observation if you need one. |
 
-<!-- claim[mission.table] -->
 Vapor records the request before contacting the browser. The browser claims the key and saves its result in SQLite before replying. On recovery, the host asks what happened to that key. Reusing a request ID with different arguments causes a conflict. Choose a fresh ID for a new observation.
 
 The browser can remove receipts older than 31 days when admitting another read. If 4,096 entries remain, it refuses a new read. The host keeps its copy under the Mission journal’s retention policy.
