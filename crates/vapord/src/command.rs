@@ -795,7 +795,7 @@ pub async fn run_from_env() -> ExitCode {
         crate::update::forget_start();
     }
     match outcome {
-        Ok(false) => ExitCode::SUCCESS,
+        Ok(false) => crate::update::stopped_by_signal(),
         Ok(true) => crate::update::restart_process(),
         Err(err) => {
             eprintln!("vapord: {err}");
