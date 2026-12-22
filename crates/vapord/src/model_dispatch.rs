@@ -73,10 +73,9 @@ async fn dispatch(
     writer: Option<Extension<crate::tokens::Writer>>,
     peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
     headers: HeaderMap,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
     Json(input): Json<Input>,
 ) -> Result<Json<RoutedDispatchResponse>, (StatusCode, Json<Value>)> {
-    let (mut req, capture) = match input {
+    let (req, capture) = match input {
         Input::Prompt(request) => (request, None),
         Input::WithCapture {
             prompt,
@@ -148,60 +147,12 @@ async fn dispatch(
             "This host has no qualified Ultra launch mode. Turn off Ultra or select another host.",
         ));
     }
-    let person = capture.is_none()
-        && rule != HostRule::Remote
-        && !matches!(
-            req.receipt.as_ref().map(|r| r.action),
-            Some(vapor_proto::dispatch::ReceiptAction::Check)
-        )
-        && crate::writing_links::attributed(
-            &state,
-            req.host_id.as_ref(),
-            query.as_deref(),
-            &headers,
-        );
-    let writing = crate::writing_links::prompt(&state, &req.prompt, person).await;
-    let mut attached_file = None;
     if let Some(capture) = capture {
-        if rule != HostRule::Relay {
-            return Err(refused(
-                StatusCode::FORBIDDEN,
-                "Attach files from a paired device.",
-            ));
-        }
-        // The generated file instruction must never stand in for the person's prompt.
-        if vapor_core::dispatch::extract_at_project(&req.prompt)
-            .1
-            .is_empty()
-        {
-            return Err(refused(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Write a prompt before attaching a file.",
-            ));
-        }
-        // Reserve the reference before importing. No mobile path or original
-        // file name enters the prompt, task, or event log.
-        let reference = |id: &str| {
-            format!("\n\nRead the attached file on this host with `vapor files cat {id}`.")
-        };
-        if req.prompt.len() + reference("f_00000000000000000000000000").len()
-            > vapor_core::dispatch::MAX_DIRECT_PROMPT_BYTES
-        {
-            return Err(refused(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Shorten the prompt to fit the file reference.",
-            ));
-        }
-        let id = capture.import(state.clone()).await?;
-        req.prompt.push_str(&reference(id.as_str()));
-        attached_file = Some(id);
+        capture.leave_out();
     }
     let receipt = req.receipt.clone();
     let result = crate::spawn_background(async move {
-        let (response, fresh) = state.dispatch_routed(req, attached_file).await?;
-        if fresh && let Some(writing) = writing {
-            writing.confirm(&state, &response.task).await;
-        }
+        let (response, _) = state.dispatch_routed(req, None).await?;
         Ok(state.presented_dispatch(response))
     })
     .await
