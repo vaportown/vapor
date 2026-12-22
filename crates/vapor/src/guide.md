@@ -11,7 +11,7 @@ Vapor started this session. It wraps the client you run in, moves the session to
 - `vapor notification ls` lists what needs the person on this host.
 - Outside a Mission, `vapor ask --permission "<one action and its target>?"` asks for permission. Only **Allow once** exits 0. Check that the printed receipt has the same title, host, and session, with `resolution.action` of `allow_once`. Stop on anything else. The command changes nothing by itself.
 
-Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Check `vapor presence` first. While the person is away, keep working where you can and ask your questions together. Before you show a window, take a turn with `vapor attention take --for window`, show it the way the answer says, then run `vapor attention release <id>`.
+Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.
 
 ## Message another session
 
