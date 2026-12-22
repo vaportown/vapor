@@ -14,8 +14,10 @@ use vapor_notify::{
     Answer, AnswerKind, AnswerPath, Content, How, Kind, Need, Origin, Reason, Refs, Request,
     RequestAction, Resolution, Urgency,
 };
-use vapor_proto::home::{Family, MissionAct, Role, Secs};
-use vapor_proto::missions::{Author, Entry, EntryKind, MissionRecord, Status, mission_of};
+use vapor_proto::home::{MissionAct, Role, Secs};
+use vapor_proto::missions::{
+    Author, Edit, Entry, EntryKind, MissionRecord, Schedule, Status, mission_of,
+};
 use vapor_proto::{TaskRecord, TaskState};
 
 /// The chat can improve the brief before the manager looks at it for the first time.
@@ -59,19 +61,6 @@ pub struct NewMission {
     /// An absolute path.
     pub folder: String,
     pub by: Author,
-}
-
-/// What to change about a mission. Absent means unchanged.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MissionEdit {
-    pub title: Option<String>,
-    pub brief: Option<String>,
-    pub folder: Option<String>,
-    /// How often a worker starts with the brief, and when the next one does. `Some(None)`
-    /// takes the mission off its schedule.
-    pub schedule: Option<Option<(u64, Secs)>>,
-    pub max_workers: Option<u32>,
-    pub models: Option<Vec<Family>>,
 }
 
 /// An entry to add to a log.
@@ -600,7 +589,7 @@ impl VaporStore {
     pub fn edit_mission(
         &self,
         id: &str,
-        edit: &MissionEdit,
+        edit: &Edit,
         by: Author,
         session: Option<&str>,
         now: Secs,
@@ -611,8 +600,8 @@ impl VaporStore {
         if edit.max_workers.is_some_and(|n| !(1..=16).contains(&n)) {
             return Err("A mission has 1 to 16 workers.".into());
         }
-        if let Some(Some((every, next))) = edit.schedule
-            && (!(60..=366 * 86_400).contains(&every) || next <= now)
+        if let Some(Schedule::Every { secs, next }) = edit.schedule
+            && (!(60..=366 * 86_400).contains(&secs) || next <= now)
         {
             return Err(
                 "A schedule repeats every minute to every year, from a time to come.".into(),
@@ -636,8 +625,8 @@ impl VaporStore {
                 )?;
             }
             let (every, run_at) = match edit.schedule {
-                Some(Some((every, next))) => (Some(every), Some(next)),
-                Some(None) => (None, None),
+                Some(Schedule::Every { secs, next }) => (Some(secs), Some(next)),
+                Some(Schedule::Off) => (None, None),
                 None => (old.every_secs, old.run_at),
             };
             let check_at = old.check_at.map(|at| {

@@ -252,21 +252,21 @@ fn a_message_that_nobody_reads_comes_back() {
 fn a_new_brief_is_in_the_log_and_is_looked_at_at_once() {
     let db = store();
     let mission = start(&db, "a");
-    let edit = |edit: MissionEdit| {
+    let edit = |edit: Edit| {
         db.edit_mission(&mission.id, &edit, Author::Chat, Some("m-chat"), NOW + 5)
             .unwrap()
     };
-    let same = edit(MissionEdit {
+    let same = edit(Edit {
         title: Some("Another name".into()),
         brief: Some(mission.brief.clone()),
-        ..MissionEdit::default()
+        ..Edit::default()
     });
     assert_eq!(same.brief_revision, mission.brief_revision);
     assert_eq!(same.check_at, mission.check_at);
 
-    let new = edit(MissionEdit {
+    let new = edit(Edit {
         brief: Some("Ship it on Friday.".into()),
-        ..MissionEdit::default()
+        ..Edit::default()
     });
     assert!(new.brief_revision > mission.brief_revision);
     assert_eq!(new.check_at, Some(NOW + 5));
@@ -281,9 +281,12 @@ fn a_schedule_keeps_its_rhythm_through_checks_and_pauses() {
     let db = store();
     let id = start(&db, "a").id;
     let day = 86_400;
-    let edit = MissionEdit {
-        schedule: Some(Some((day, NOW + 10))),
-        ..MissionEdit::default()
+    let edit = Edit {
+        schedule: Some(Schedule::Every {
+            secs: day,
+            next: NOW + 10,
+        }),
+        ..Edit::default()
     };
     let mission = db
         .edit_mission(&id, &edit, Author::Person, None, NOW)
