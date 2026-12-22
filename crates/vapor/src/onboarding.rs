@@ -17,9 +17,6 @@ use vapor_proto::{AccountReadiness, PoolSnapshot, ProviderKind};
 use vapor_tui::onboarding::{Action, Step, SummarySetup};
 
 pub(crate) mod logins;
-// `command.rs` takes this line over once it reads `vapor harness login`.
-#[path = "command/harness_login.rs"]
-mod harness_login;
 
 pub(crate) fn eligible(client: &VaporClient, personal: bool, daemon: &str) -> bool {
     personal
