@@ -57,8 +57,8 @@ fn quote_arg(raw: &str) -> String {
 }
 
 /// The unit file. `Restart=on-failure` brings `vapord` back after a crash, and exit status
-/// 75 (how `vapord` restarts into an update) counts as a clean exit that is always
-/// restarted; `systemctl --user stop` leaves it stopped. `KillMode=process` stops only
+/// 75 (how `vapord` restarts into an update, and how it ends after a stop signal) counts
+/// as a clean exit that is always restarted; `systemctl --user stop` leaves it stopped. `KillMode=process` stops only
 /// `vapord` itself, so programs it started keep running across a restart.
 pub fn render_unit(cfg: &UnitConfig) -> String {
     let mut exec = vec![

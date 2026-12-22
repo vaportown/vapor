@@ -28,7 +28,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICK: Duration = Duration::from_secs(15);
 const IDLE_BEFORE_RESTART: Duration = Duration::from_secs(60);
 /// The exit status that tells launchd (`KeepAlive` on a failed exit) and systemd
-/// (`Restart=on-failure`) to start the daemon again: `EX_TEMPFAIL`.
+/// (`RestartForceExitStatus`) to start the daemon again: `EX_TEMPFAIL`.
 pub const RESTART_EXIT: u8 = 75;
 
 /// The command the daemon was started as, and the program it led to then.
@@ -258,6 +258,42 @@ pub fn spawn(
 /// the daemon knows a supervisor restarts it.
 pub const SUPERVISOR_ENV: &str = "VAPOR_SUPERVISOR";
 
+/// The variable launchd sets to a job's label in the job and in every process the job
+/// starts.
+const LAUNCHD_JOB_ENV: &str = "XPC_SERVICE_NAME";
+
+/// Whether a service manager started this daemon and decides what follows its exit:
+/// the property list or unit names it in [`SUPERVISOR_ENV`], or launchd runs the process
+/// as the Vapor job itself. A launch agent installed before the property list set
+/// [`SUPERVISOR_ENV`] is told apart from a process the daemon started, which inherits
+/// the label, by its parent: launchd is the parent of a job.
+fn supervised(var: impl Fn(&str) -> Option<String>, parent: Option<u32>) -> bool {
+    var(SUPERVISOR_ENV).is_some_and(|s| matches!(s.as_str(), "launchd" | "systemd"))
+        || (parent == Some(1)
+            && var(LAUNCHD_JOB_ENV).as_deref() == Some(vapor_os::service::LAUNCH_AGENT_LABEL))
+}
+
+/// The exit status after a stop signal. Under a service manager it is [`RESTART_EXIT`]:
+/// `vapor daemon stop`, `launchctl bootout`, and `systemctl stop` keep the service down
+/// whatever the status, so the only daemon it brings back is one a stray signal ended
+/// (a `pkill` whose pattern matched it), which would otherwise stay down until someone
+/// noticed. A daemon started by hand ends with success.
+fn stop_status(supervised: bool) -> u8 {
+    if supervised { RESTART_EXIT } else { 0 }
+}
+
+/// Ends this daemon after a stop signal, with the status from [`stop_status`].
+pub fn stopped_by_signal() -> ExitCode {
+    let parent = vapor_os::peer::parent_pid(std::process::id());
+    let status = stop_status(supervised(|key| std::env::var(key).ok(), parent));
+    if status != 0 {
+        eprintln!(
+            "vapord: a signal stopped this daemon; its service starts it again unless the service was stopped"
+        );
+    }
+    ExitCode::from(status)
+}
+
 /// Ends this daemon so the new release starts: under the launchd or systemd service
 /// `vapor daemon install` writes, by exiting with [`RESTART_EXIT`], which both restart;
 /// otherwise by replacing this process with the command it was started as, with the
@@ -286,6 +322,31 @@ pub fn restart_process() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop signal that reaches a daemon under its service ends it with the status
+    /// the service restarts on; a daemon somebody started by hand ends with success.
+    #[test]
+    fn a_stop_signal_under_a_service_asks_for_a_restart() {
+        let none = |_: &str| None;
+        assert_eq!(stop_status(supervised(none, Some(1))), 0);
+        for name in ["launchd", "systemd"] {
+            let named = |key: &str| (key == SUPERVISOR_ENV).then(|| name.to_string());
+            assert_eq!(stop_status(supervised(named, Some(4321))), RESTART_EXIT);
+        }
+        let other = |key: &str| (key == SUPERVISOR_ENV).then(|| "tmux".to_string());
+        assert_eq!(stop_status(supervised(other, Some(1))), 0);
+        // A launch agent installed before the property list named its supervisor:
+        // launchd gives the job its label and is its parent.
+        let job = |key: &str| {
+            (key == LAUNCHD_JOB_ENV).then(|| vapor_os::service::LAUNCH_AGENT_LABEL.to_string())
+        };
+        assert_eq!(stop_status(supervised(job, Some(1))), RESTART_EXIT);
+        // A process the daemon started inherits the label, and is not the job.
+        assert_eq!(stop_status(supervised(job, Some(4321))), 0);
+        assert_eq!(stop_status(supervised(job, None)), 0);
+        let app = |key: &str| (key == LAUNCHD_JOB_ENV).then(|| "application.example".to_string());
+        assert_eq!(stop_status(supervised(app, Some(1))), 0);
+    }
 
     #[test]
     fn jitter_stays_in_range() {
