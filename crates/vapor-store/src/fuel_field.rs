@@ -4,9 +4,7 @@
 //! Field citations are gone. These are the wire types the command line still names.
 pub mod wire;
 
-use super::forum_quotes::{
-    FieldKind, QuoteSurface, valid_field_id, valid_project, valid_request_id,
-};
+use super::forum_quotes::{QuoteSurface, valid_field_id, valid_project, valid_request_id};
 use super::scrub_text_secrets;
 use serde::{Deserialize, Serialize};
 use vapor_proto::fuel_views::{FuelMark, FuelMarkReference};

@@ -4,7 +4,6 @@
 //! Device-local review of signed packages delivered through the user's workspace.
 //! Transport never copies a grant, enabled flag, or executable registry row.
 use super::*;
-use serde_json::json;
 
 pub const MAX_PACKAGE_BYTES: usize = 512 * 1024;
 
