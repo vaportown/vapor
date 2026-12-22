@@ -1,0 +1,701 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Which models each login offers, and at which effort levels.
+//!
+//! Only a login's own client knows, and it takes seconds to answer. So the daemon asks in the
+//! background and keeps the answers in a file. The picker and every start read that file and
+//! never wait. Asking starts no turn, so it uses nothing.
+
+use crate::host_identity::{load_host_id, local_hostname};
+use crate::mission_routing::{capture, claude_catalog, executable, local_catalogs};
+use crate::opencode::routing::DEFAULTS;
+use crate::stage::stage_atomic_with;
+use crate::{antigravity, codex_rpc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+use vapor_core::choice::{self, release};
+use vapor_os::private_file;
+use vapor_proto::home::{Client, Effort, Family, Secs};
+use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
+
+/// How long an answer holds.
+const FRESH: Secs = 6 * 3_600;
+/// How long to leave a login alone that gave no answer.
+const RETRY: Secs = 30 * 60;
+/// Nobody waits for the answer, and a busy Mac starts a client slowly.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The newest release of a family, as one login offers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offer {
+    pub login: AccountId,
+    pub family: Family,
+    /// What the client calls it, such as `claude-opus-5-6`.
+    pub release: String,
+    /// From least to most. Empty when the model sets its own.
+    pub efforts: Vec<Effort>,
+}
+
+impl Offer {
+    /// The client's options for this model. A level that the model lacks becomes the next
+    /// lower one. Without a level, the client uses its own.
+    pub fn args(&self, effort: Option<Effort>) -> Vec<String> {
+        let level = effort.and_then(|want| choice::fit(&self.efforts, want));
+        let model = |id: &str| vec!["--model".to_owned(), id.to_owned()];
+        let mut args = model(&self.release);
+        match (self.family.client(), level) {
+            // OpenCode asks which local model to use when there are several.
+            _ if self.family == Family::Local => args = vec!["--local".into()],
+            (Client::Claude, Some(level)) => {
+                args.extend(["--effort", level.name()].map(String::from));
+            }
+            (Client::Codex, Some(level)) => {
+                args.push("-c".into());
+                args.push(format!("model_reasoning_effort=\"{}\"", level.name()));
+            }
+            (Client::Antigravity, _) => {
+                // Each level is a model of its own here, so one has to be named.
+                let level = level.or_else(|| choice::fit(&self.efforts, choice::USUAL));
+                if let Some(level) = level.map(Effort::name) {
+                    args = model(&format!("{}-{level}", self.release));
+                    args.extend(["--effort", level].map(String::from));
+                }
+            }
+            _ => {}
+        }
+        args
+    }
+}
+
+/// How this login's client names a family. It answers at once from the saved lists, so it is
+/// a guess until the login has answered. Nothing when the login doesn't offer the family.
+pub fn offer(home: &Path, login: &AccountId, family: Family) -> Option<Offer> {
+    Lists::read(home).offer(login, family)
+}
+
+/// OpenCode's models, once the person has set it up.
+pub fn opencode(home: &Path) -> Vec<Family> {
+    let own = home.join(".local/share/vapor-opencode");
+    let ledger = std::fs::read(own.join("allowance.json")).unwrap_or_default();
+    let ledger: Value = serde_json::from_slice(&ledger).unwrap_or_default();
+    let mut families = Vec::new();
+    if !ledger["connection"].is_null() {
+        families.extend([Family::Kimi, Family::DeepSeek, Family::Mistral]);
+    }
+    let set_up = !families.is_empty() || own.join("managed/ollama").is_dir();
+    let installed = std::fs::read_dir(home.join(".ollama/models/manifests"));
+    if set_up && installed.is_ok_and(|mut models| models.next().is_some()) {
+        families.push(Family::Local);
+    }
+    families
+}
+
+/// What each login answered.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Lists(BTreeMap<AccountId, Answer>);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Answer {
+    /// The login's folder and the client's program. After a change of either, the login may
+    /// offer something else.
+    folder: String,
+    program: String,
+    asked: Secs,
+    /// Older than `asked` while the login hasn't answered.
+    read: Secs,
+    offers: Vec<Offer>,
+}
+
+fn file(home: &Path) -> PathBuf {
+    home.join(".cache/vapor/models.json")
+}
+
+impl Lists {
+    /// The saved lists. A missing or damaged file is no answer from anyone.
+    pub fn read(home: &Path) -> Self {
+        let bytes = std::fs::read(file(home)).unwrap_or_default();
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    /// Changes the file while nobody else does.
+    fn update<T>(home: &Path, change: impl FnOnce(&mut Self) -> T) -> io::Result<T> {
+        let file = file(home);
+        if let Some(folder) = file.parent().filter(|f| !f.is_dir()) {
+            private_file::create_dir(folder, true)?;
+        }
+        let _lock = private_file::lock(&file.with_extension("lock"))?;
+        let mut lists = Self::read(home);
+        let out = change(&mut lists);
+        let bytes = serde_json::to_vec(&lists)?;
+        stage_atomic_with(&file, |file| file.write_all(&bytes))?;
+        Ok(out)
+    }
+
+    /// See [`offer`].
+    pub fn offer(&self, login: &AccountId, family: Family) -> Option<Offer> {
+        if !belongs(login, family.client()) {
+            return None;
+        }
+        let answered = self.0.get(login).filter(|a| a.read > 0);
+        if let Some(answer) = answered {
+            return answer.offers.iter().find(|o| o.family == family).cloned();
+        }
+        let guess = || {
+            let (release, efforts) = guess(family);
+            Offer {
+                login: login.clone(),
+                family,
+                release: release.into(),
+                efforts: efforts.into(),
+            }
+        };
+        Some(self.newest(family).map_or_else(guess, |other| Offer {
+            login: login.clone(),
+            ..other.clone()
+        }))
+    }
+
+    /// The newest release of a family that some login is known to offer.
+    pub fn newest(&self, family: Family) -> Option<&Offer> {
+        let offers = self.0.values().flat_map(|a| &a.offers);
+        offers
+            .filter(|o| o.family == family)
+            .max_by_key(|o| version(&o.release))
+    }
+}
+
+fn version(id: &str) -> Option<Vec<u32>> {
+    release(id).map(|(_, version)| version)
+}
+
+/// A login's ID begins with the name of its client.
+fn belongs(login: &AccountId, client: Client) -> bool {
+    let mut words = login.0.split(|c: char| !c.is_ascii_alphanumeric());
+    let first = words.next().unwrap_or_default();
+    let mut clients = Client::ALL.into_iter();
+    clients
+        .find(|c| c.name().eq_ignore_ascii_case(first))
+        .is_none_or(|named| named == client)
+}
+
+/// What to start until a login has answered. If it is wrong, the client says so.
+const fn guess(family: Family) -> (&'static str, &'static [Effort]) {
+    use Effort::{High, Low, Max, Medium, Ultra, Xhigh};
+    const CLAUDE: &[Effort] = &[Low, Medium, High, Xhigh, Max];
+    const CODEX: &[Effort] = &[Low, Medium, High, Xhigh, Max, Ultra];
+    const GEMINI: &[Effort] = &[Low, Medium, High, Xhigh];
+    match family {
+        // Claude Code takes these names for the newest release.
+        Family::Fable => ("fable", CLAUDE),
+        Family::Opus => ("opus", CLAUDE),
+        Family::Sonnet => ("sonnet", CLAUDE),
+        Family::Astra => ("gpt-6.3-astra", &Effort::ALL),
+        Family::Sol => ("gpt-6.2-sol", CODEX),
+        Family::Terra => ("gpt-6.1-terra", CODEX),
+        Family::Carbon => ("gemini-4-carbon", &[Low, Medium, High]),
+        Family::Neon => ("gemini-4-neon", GEMINI),
+        Family::Helium => ("gemini-helium", GEMINI),
+        Family::Kimi => (DEFAULTS[0].id, &[]),
+        Family::DeepSeek => (DEFAULTS[1].id, &[]),
+        Family::Mistral => (DEFAULTS[2].id, &[]),
+        Family::Local => ("", &[]),
+    }
+}
+
+// ---- Asking ----
+
+/// One login to ask.
+struct Job<'a> {
+    login: &'a AccountRecord,
+    folder: String,
+    program: PathBuf,
+    mark: String,
+}
+
+/// Whether [`refresh`] would ask some login.
+pub fn due(home: &Path, logins: &[AccountRecord], now: Secs) -> bool {
+    !jobs(&Lists::read(home), home, logins, now, &executable).is_empty()
+}
+
+/// Asks every login whose answer is old, one after another. True when a list changed. A
+/// login that doesn't answer keeps its last list.
+pub fn refresh(home: &Path, logins: &[AccountRecord], now: Secs) -> bool {
+    refresh_with(home, logins, now, &executable)
+}
+
+type Find<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
+
+fn refresh_with(home: &Path, logins: &[AccountRecord], now: Secs, find: Find<'_>) -> bool {
+    // Each login is noted as asked before the first one is, so that a second refresh leaves
+    // them alone.
+    let jobs = Lists::update(home, |lists| {
+        lists.0.retain(|id, _| logins.iter().any(|l| l.id == *id));
+        let jobs = jobs(lists, home, logins, now, find);
+        for job in &jobs {
+            let answer = lists.0.entry(job.login.id.clone()).or_default();
+            if answer.folder != job.folder {
+                // Another sign-in took this name.
+                *answer = Answer::default();
+            }
+            answer.folder.clone_from(&job.folder);
+            answer.program.clone_from(&job.mark);
+            answer.asked = now;
+        }
+        jobs
+    });
+    let mut changed = false;
+    for job in jobs.unwrap_or_default() {
+        let offers = match ask(&job, home) {
+            Ok(models) => newest(&job.login.id, client(job.login.provider), models),
+            Err(_) => continue,
+        };
+        // No client offers nothing. It has changed how it answers.
+        if offers.is_empty() {
+            continue;
+        }
+        let saved = Lists::update(home, |lists| {
+            let answer = lists.0.entry(job.login.id.clone()).or_default();
+            let new = answer.offers != offers;
+            answer.offers = offers;
+            answer.read = now;
+            new
+        });
+        changed |= saved.unwrap_or(false);
+    }
+    changed
+}
+
+fn jobs<'a>(
+    lists: &Lists,
+    home: &Path,
+    logins: &'a [AccountRecord],
+    now: Secs,
+    find: Find<'_>,
+) -> Vec<Job<'a>> {
+    let host = load_host_id(home);
+    let logins = local_catalogs(logins, host.as_ref(), &local_hostname());
+    let job = |login: &'a AccountRecord| {
+        // A login that is signed out or on hold keeps its last list.
+        let usable = matches!(
+            login.readiness,
+            AccountReadiness::Ready | AccountReadiness::Limited { .. }
+        );
+        let folder = login.config_dir.clone().filter(|_| usable)?;
+        let program = find(match login.provider {
+            ProviderKind::Claude => "claude",
+            ProviderKind::Codex => "codex",
+            ProviderKind::Antigravity => "agy",
+        })?;
+        let mark = mark(&program)?;
+        let fresh = lists.0.get(&login.id).is_some_and(|a| {
+            let wait = if a.read >= a.asked { FRESH } else { RETRY };
+            let recent = now.checked_sub(a.asked).is_some_and(|age| age < wait);
+            recent && a.folder == folder && a.program == mark
+        });
+        (!fresh).then_some(Job {
+            login,
+            folder,
+            program,
+            mark,
+        })
+    };
+    logins.into_iter().filter_map(job).collect()
+}
+
+/// Changes when the client is updated.
+fn mark(program: &Path) -> Option<String> {
+    let path = program.canonicalize().ok()?;
+    let version = vapor_os::process::program_version(&path.metadata().ok()?)?;
+    Some(format!("{} {version:?}", path.display()))
+}
+
+const fn client(kind: ProviderKind) -> Client {
+    match kind {
+        ProviderKind::Claude => Client::Claude,
+        ProviderKind::Codex => Client::Codex,
+        ProviderKind::Antigravity => Client::Antigravity,
+    }
+}
+
+/// The exact name of a release, and its levels.
+type Listed = (String, Vec<Effort>);
+
+fn ask(job: &Job<'_>, home: &Path) -> Result<Vec<Listed>, String> {
+    let deadline = Instant::now() + PATIENCE;
+    let folder = Path::new(&job.folder);
+    // No project's settings apply in Vapor's own folder.
+    let place = file(home).with_file_name("");
+    let mut command = Command::new(&job.program);
+    command.current_dir(&place);
+    Ok(match job.login.provider {
+        ProviderKind::Claude => {
+            command.env("CLAUDE_CONFIG_DIR", folder);
+            claude(&claude_catalog(&mut command, deadline)?)
+        }
+        ProviderKind::Codex => {
+            let program = job.program.to_str().ok_or("Invalid path of Codex")?;
+            codex(&codex_rpc::mission_models(
+                program, folder, &place, deadline,
+            )?)
+        }
+        ProviderKind::Antigravity => {
+            command
+                .arg("models")
+                .env("HOME", home)
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+            agy(&capture(&mut command, None, deadline)?)
+        }
+    })
+}
+
+fn levels<'a>(names: impl Iterator<Item = &'a str>) -> Vec<Effort> {
+    let names: Vec<_> = names.collect();
+    let mut all = Effort::ALL.to_vec();
+    all.retain(|e| names.contains(&e.name()));
+    all
+}
+
+fn list(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+/// Only the rows that Claude Code names after a family. The others are earlier releases, and
+/// larger contexts that may cost more.
+fn claude(reply: &Value) -> Vec<Listed> {
+    list(&reply["response"]["response"]["models"])
+        .filter(|m| matches!(m["value"].as_str(), Some("fable" | "opus" | "sonnet")))
+        .filter_map(|m| {
+            let id = m["resolvedModel"].as_str()?;
+            let id = id.strip_suffix("[1m]").unwrap_or(id);
+            let names = list(&m["supportedEffortLevels"]).filter_map(Value::as_str);
+            Some((id.to_owned(), levels(names)))
+        })
+        .collect()
+}
+
+fn codex(rows: &[Value]) -> Vec<Listed> {
+    rows.iter()
+        .filter(|m| m["hidden"].is_null() || m["hidden"] == false)
+        .filter_map(|m| {
+            let id = m["model"].as_str().or(m["id"].as_str())?;
+            let names = list(&m["supportedReasoningEfforts"]);
+            let names = names.filter_map(|e| e["reasoningEffort"].as_str());
+            Some((id.to_owned(), levels(names)))
+        })
+        .collect()
+}
+
+/// Antigravity lists `gemini-helium-low`, `gemini-helium-high`, and so on.
+fn agy(rows: &str) -> Vec<Listed> {
+    let mut found = BTreeMap::<String, Vec<&str>>::new();
+    let rows = antigravity::parse_agy_models(rows);
+    for (id, level) in rows.iter().filter_map(|m| m.id.rsplit_once('-')) {
+        found.entry(id.into()).or_default().push(level);
+    }
+    let one = |(id, names): (String, Vec<&str>)| (id, levels(names.into_iter()));
+    // A name that ends in something else is another kind of model.
+    let mut found: Vec<_> = found.into_iter().map(one).collect();
+    found.retain(|(_, levels)| !levels.is_empty());
+    found
+}
+
+fn newest(login: &AccountId, client: Client, listed: Vec<Listed>) -> Vec<Offer> {
+    let mut best = BTreeMap::<Family, (Vec<u32>, Offer)>::new();
+    for (id, efforts) in listed {
+        let Some((family, version)) = release(&id).filter(|(f, _)| f.client() == client) else {
+            continue;
+        };
+        if best.get(&family).is_none_or(|(old, _)| version > *old) {
+            let offer = Offer {
+                login: login.clone(),
+                family,
+                release: id,
+                efforts,
+            };
+            best.insert(family, (version, offer));
+        }
+    }
+    best.into_values().map(|(_, offer)| offer).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+    use vapor_test_support::write_executable;
+
+    fn id(name: &str) -> AccountId {
+        AccountId(name.into())
+    }
+
+    fn found(client: Client, listed: Vec<Listed>) -> Vec<(Family, String, usize)> {
+        let offers = newest(&id("x"), client, listed).into_iter();
+        offers
+            .map(|o| (o.family, o.release, o.efforts.len()))
+            .collect()
+    }
+
+    #[test]
+    fn each_family_is_the_newest_release_with_the_levels_it_offers() {
+        let listed = claude(&json!({"response": {"response": {"models": [
+            {"value": "default", "resolvedModel": "claude-opus-9", "supportedEffortLevels": ["low"]},
+            {"value": "opus", "resolvedModel": "claude-opus-5-6[1m]",
+             "supportedEffortLevels": ["max", "low", "medium", "high", "xhigh", "later"]},
+            {"value": "sonnet", "resolvedModel": "claude-sonnet-5-2"},
+        ]}}}));
+        assert_eq!(
+            found(Client::Claude, listed),
+            [
+                (Family::Opus, "claude-opus-5-6".into(), 5),
+                (Family::Sonnet, "claude-sonnet-5-2".into(), 0),
+            ]
+        );
+
+        let row = |id: &str, hidden: bool, names: &[&str]| {
+            let names: Vec<_> = names
+                .iter()
+                .map(|n| json!({"reasoningEffort": n}))
+                .collect();
+            json!({"model": id, "hidden": hidden, "supportedReasoningEfforts": names})
+        };
+        let listed = codex(&[
+            row("gpt-6.1-sol", false, &["low"]),
+            row("gpt-6.2-sol", false, &["low", "ultra", "high"]),
+            row("gpt-6.4-sol", true, &["low"]),
+            row("gpt-6.5-sol-mini", false, &["low"]),
+        ]);
+        assert_eq!(listed[1].1, [Effort::Low, Effort::High, Effort::Ultra]);
+        assert_eq!(
+            found(Client::Codex, listed),
+            [(Family::Sol, "gpt-6.2-sol".into(), 3)]
+        );
+    }
+
+    #[test]
+    fn helium_is_the_model_that_antigravity_calls_helium() {
+        let listed = agy("Available models\n\
+             gemini-4-neon-low\tNeon (Low)\n\
+             gemini-4-neon-high\tNeon (High)\n\
+             gemini-4-hydrogen-low\tHydrogen (Low)\n\
+             gemini-helium-high\tHelium (High)\n\
+             gemini-helium-low\tHelium (Low)\n\
+             gemini-4-carbon-preview\tCarbon\n");
+        assert_eq!(
+            found(Client::Antigravity, listed),
+            [
+                (Family::Neon, "gemini-4-neon".into(), 2),
+                (Family::Helium, "gemini-helium".into(), 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_client_gets_the_model_and_the_effort_in_its_own_words() {
+        let args = |family, effort| {
+            let offer = Lists::default().offer(&id("x"), family).unwrap();
+            offer.args(effort).join(" ")
+        };
+        let high = Some(Effort::High);
+        assert_eq!(args(Family::Opus, high), "--model opus --effort high");
+        assert_eq!(
+            args(Family::Sol, high),
+            "--model gpt-6.2-sol -c model_reasoning_effort=\"high\""
+        );
+        assert_eq!(
+            args(Family::Helium, high),
+            "--model gemini-helium-high --effort high"
+        );
+        // A level that the model lacks, and none at all.
+        assert_eq!(
+            args(Family::Opus, Some(Effort::Ultra)),
+            "--model opus --effort max"
+        );
+        assert_eq!(args(Family::Sol, None), "--model gpt-6.2-sol");
+        assert_eq!(
+            args(Family::Neon, None),
+            "--model gemini-4-neon-high --effort high"
+        );
+        assert_eq!(
+            args(Family::DeepSeek, high),
+            "--model deepseek/deepseek-v4.1-flash-1214"
+        );
+        assert_eq!(args(Family::Local, None), "--local");
+        for (family, name) in [
+            (Family::Kimi, "Kimi"),
+            (Family::DeepSeek, "DeepSeek"),
+            (Family::Mistral, "Mistral"),
+        ] {
+            let model = DEFAULTS.iter().find(|m| m.id == guess(family).0).unwrap();
+            assert!(model.name.starts_with(name), "{}", model.name);
+        }
+    }
+
+    /// A home folder with a client that answers from a file in the login's folder and notes
+    /// that it was asked.
+    struct Place(PathBuf);
+
+    impl Drop for Place {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Place {
+        fn new() -> Self {
+            let name = format!("vapor-models-{:032x}", rand::random::<u128>());
+            let place = Self(std::env::temp_dir().join(name));
+            fs::create_dir(&place.0).unwrap();
+            place.install("");
+            place
+        }
+
+        fn install(&self, extra: &str) {
+            let script = format!(
+                "#!/bin/sh\n{extra}\necho >> \"$CLAUDE_CONFIG_DIR/asked\"\nread -r _\nexec cat \"$CLAUDE_CONFIG_DIR/models\"\n"
+            );
+            write_executable(self.0.join("claude"), script, 0o700);
+        }
+
+        fn login(&self, name: &str) -> AccountRecord {
+            let folder = self.0.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            AccountRecord {
+                facets: BTreeMap::new(),
+                id: id(&format!("claude:{name}")),
+                label: name.into(),
+                provider: ProviderKind::Claude,
+                host_id: None,
+                pinned_host: None,
+                config_dir: Some(folder.to_string_lossy().into_owned()),
+                readiness: AccountReadiness::Ready,
+                usage: None,
+                active_sessions: 0,
+                active_frontier_sessions: 0,
+                supports_images: true,
+            }
+        }
+
+        fn offers(&self, login: &str, models: &[(&str, &str)]) {
+            let models: Vec<_> = models
+                .iter()
+                .map(|(name, id)| {
+                    json!({"value": name, "resolvedModel": id, "supportedEffortLevels": ["high"]})
+                })
+                .collect();
+            let reply = json!({"type": "control_response", "response": {
+                "request_id": "vapor-models", "response": {"models": models}}});
+            fs::write(self.0.join(login).join("models"), format!("{reply}\n")).unwrap();
+        }
+
+        fn refresh(&self, logins: &[AccountRecord], now: Secs) -> bool {
+            refresh_with(&self.0, logins, now, &|name| Some(self.0.join(name)))
+        }
+
+        fn asked(&self, login: &str) -> usize {
+            let asked = fs::read(self.0.join(login).join("asked"));
+            asked.unwrap_or_default().len()
+        }
+
+        fn opus(&self, login: &str) -> Option<String> {
+            let login = id(&format!("claude:{login}"));
+            offer(&self.0, &login, Family::Opus).map(|o| o.release)
+        }
+    }
+
+    #[test]
+    fn a_start_never_waits_and_uses_the_best_name_known_so_far() {
+        let place = Place::new();
+        let (one, two) = (place.login("one"), place.login("two"));
+        assert_eq!(
+            place.opus("one").as_deref(),
+            Some("opus"),
+            "nobody answered"
+        );
+
+        place.offers("one", &[("opus", "claude-opus-5-6")]);
+        assert!(place.refresh(&[one, two], 1_000));
+        assert_eq!(place.opus("one").as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(
+            place.opus("two").as_deref(),
+            Some("claude-opus-5-6"),
+            "two hasn't answered, and one has"
+        );
+        let fable = |login| offer(&place.0, &id(login), Family::Fable).map(|o| o.release);
+        assert_eq!(fable("claude:one"), None, "one is known to lack it");
+        assert_eq!(fable("claude:two").as_deref(), Some("fable"));
+        assert_eq!(fable("codex:one"), None, "another client");
+
+        fs::write(file(&place.0), "{").unwrap();
+        assert_eq!(place.opus("one").as_deref(), Some("opus"));
+    }
+
+    #[test]
+    fn a_login_is_asked_again_only_when_its_answer_may_have_changed() {
+        let place = Place::new();
+        let login = [place.login("one")];
+        place.offers("one", &[("opus", "claude-opus-5-5")]);
+        assert!(place.refresh(&login, 1_000));
+        assert!(!place.refresh(&login, 1_000 + FRESH - 1));
+        assert_eq!(place.asked("one"), 1);
+
+        // A login that doesn't answer keeps its list, and gets half an hour.
+        fs::remove_file(place.0.join("one/models")).unwrap();
+        let later = 1_000 + FRESH;
+        assert!(!place.refresh(&login, later));
+        assert!(!place.refresh(&login, later + RETRY - 1));
+        assert_eq!(place.asked("one"), 2);
+        assert_eq!(place.opus("one").as_deref(), Some("claude-opus-5-5"));
+
+        // An update of the client brings new models.
+        place.offers("one", &[("opus", "claude-opus-5-6")]);
+        place.install("# newer");
+        assert!(place.refresh(&login, later + 1));
+        assert_eq!(place.asked("one"), 3);
+        assert_eq!(place.opus("one").as_deref(), Some("claude-opus-5-6"));
+
+        // Another sign-in under the same name shares nothing with the old one.
+        let mut other = place.login("other");
+        other.id = login[0].id.clone();
+        assert!(!place.refresh(&[other], later + 2));
+        assert_eq!(place.opus("one").as_deref(), Some("opus"));
+
+        // A signed-out login isn't asked.
+        let mut out = login.clone();
+        out[0].readiness = AccountReadiness::SignedOut;
+        assert!(!place.refresh(&out, later + 3));
+        assert_eq!(place.asked("one"), 3);
+    }
+
+    #[test]
+    fn opencode_shows_only_after_it_is_set_up() {
+        let place = Place::new();
+        assert!(opencode(&place.0).is_empty());
+        let own = place.0.join(".local/share/vapor-opencode");
+        fs::create_dir_all(place.0.join(".ollama/models/manifests/registry")).unwrap();
+        assert!(
+            opencode(&place.0).is_empty(),
+            "Ollama alone sets up nothing"
+        );
+        fs::create_dir_all(own.join("managed/ollama")).unwrap();
+        assert_eq!(opencode(&place.0), [Family::Local]);
+        fs::write(own.join("allowance.json"), r#"{"connection": null}"#).unwrap();
+        assert_eq!(opencode(&place.0), [Family::Local]);
+        fs::write(own.join("allowance.json"), r#"{"connection": "x"}"#).unwrap();
+        assert_eq!(
+            opencode(&place.0),
+            [
+                Family::Kimi,
+                Family::DeepSeek,
+                Family::Mistral,
+                Family::Local
+            ]
+        );
+    }
+}

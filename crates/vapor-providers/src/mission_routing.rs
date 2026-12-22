@@ -216,7 +216,7 @@ fn write_preferences(
     result.map(|_| true).map_err(|e| e.to_string())
 }
 
-fn executable(name: &str) -> Option<PathBuf> {
+pub(crate) fn executable(name: &str) -> Option<PathBuf> {
     let path = Path::new(name);
     let usable = |p: &Path| {
         p.is_absolute()
@@ -458,6 +458,28 @@ fn agy_offers(raw: &str) -> Vec<Offer> {
         .collect()
 }
 
+/// Asks Claude Code which models it offers. The request starts no turn, so it uses nothing.
+pub(crate) fn claude_catalog(command: &mut Command, deadline: Instant) -> Result<Value, String> {
+    let raw = capture(
+        command.args(claude_usage::CLAUDE_USAGE_FLAGS).args([
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+            "--max-turns",
+            "0",
+        ]),
+        Some(
+            r#"{"type":"control_request","request_id":"vapor-models","request":{"subtype":"initialize"}}"#,
+        ),
+        deadline,
+    )?;
+    serde_json::from_str(&raw).map_err(|_| "Invalid Claude catalog".into())
+}
+
 fn probe(
     program: &Path,
     home: &Path,
@@ -525,28 +547,12 @@ fn probe(
                 })
             };
             let before = identity()?;
-            let raw = capture(
-                command().args(claude_usage::CLAUDE_USAGE_FLAGS).args([
-                    "-p",
-                    "--input-format",
-                    "stream-json",
-                    "--output-format",
-                    "stream-json",
-                    "--verbose",
-                    "--no-session-persistence",
-                    "--max-turns",
-                    "0",
-                ]),
-                Some(
-                    r#"{"type":"control_request","request_id":"vapor-models","request":{"subtype":"initialize"}}"#,
-                ),
-                deadline,
-            )?;
+            let catalog = claude_catalog(&mut command(), deadline)?;
             if before != identity()? {
                 return Err("Claude account changed during model discovery".into());
             }
             claude_meter = Some(before);
-            claude_offers(&serde_json::from_str(&raw).map_err(|_| "Invalid Claude catalog")?)
+            claude_offers(&catalog)
         }
         ProviderKind::Antigravity => {
             if profile.canonicalize().ok()
