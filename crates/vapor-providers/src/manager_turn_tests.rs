@@ -1,0 +1,678 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! No test here runs a real client. A shell prints what the client would print.
+
+use super::*;
+use crate::claude_usage::test_dir;
+use std::collections::BTreeMap;
+use vapor_core::missions::{Doing, Folder, Manager, Question, Room, Seen, SeenSession, Worker};
+use vapor_proto::home::{Client, Family, Login, LoginState, Mission, MissionState, ModelRow};
+use vapor_proto::home::{Model, Room as ModelRoom, Session, SessionState, Window};
+use vapor_proto::missions::{Act, Author, Entry, EntryKind, MissionRecord, Status};
+
+const NOW: Secs = 1_000_000;
+const CONVERSATION: &str = "0a1b2c3d-0000-4000-8000-000000000001";
+const CLIENTS: [ProviderKind; 3] = [
+    ProviderKind::Claude,
+    ProviderKind::Codex,
+    ProviderKind::Antigravity,
+];
+
+fn login(provider: ProviderKind, folder: Option<&Path>) -> AccountRecord {
+    serde_json::from_value(json!({
+        "id": format!("{}:1", provider.as_str()), "label": "sam@example.com",
+        "provider": provider, "pinned_host": null,
+        "config_dir": folder.map(|f| f.to_string_lossy()), "readiness": "ready",
+        "usage": null, "active_sessions": 0, "active_frontier_sessions": 0,
+        "supports_images": true
+    }))
+    .unwrap()
+}
+
+struct Bench {
+    mission: MissionRecord,
+    manager: Manager,
+    seen: Seen,
+    log: Vec<Entry>,
+    models: Vec<ModelRow>,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let worker = |name: &str, session: &str| -> Worker {
+            serde_json::from_value(json!({
+                "name": name, "model": "sol", "effort": "high", "stage": "open",
+                "brief": format!("Do the part of {name}."), "session": session
+            }))
+            .unwrap()
+        };
+        let mission = MissionRecord {
+            id: "m-1".into(),
+            title: "Ship the parser".into(),
+            brief: "Replace the parser. Every test passes.".into(),
+            folder: "/work/app".into(),
+            status: Status::Active,
+            status_line: String::new(),
+            done: false,
+            check_at: Some(NOW),
+            every_secs: None,
+            run_at: None,
+            chat: None,
+            max_workers: 4,
+            models: Vec::new(),
+            read_to: 2,
+            last_line: 3,
+            revision: 9,
+            brief_revision: 1,
+            created: 0,
+            updated: NOW,
+        };
+        let mut manager = Manager {
+            workers: vec![worker("w1", "m-1-w1"), worker("w2", "m-1-w2")],
+            ..Manager::default()
+        };
+        manager.turn = Some(vapor_core::missions::Turn {
+            id: 4,
+            since: NOW,
+            login: vapor_proto::AccountId("claude:1".into()),
+            model: Family::Opus,
+            reserve: false,
+            read: 3,
+            brief: 1,
+            why: "A worker finished.".into(),
+            repair: false,
+        });
+        let session = |doing, turn: Option<(&str, &str)>| SeenSession {
+            doing,
+            turn: turn.map(|(id, answer)| (id.into(), answer.into())),
+            silent: 0,
+            landing: None,
+        };
+        let idle = Doing::Idle { since: NOW - 60 };
+        let done = Some(("t1", "All tests pass."));
+        let seen = Seen {
+            sessions: BTreeMap::from([
+                ("m-1-w1".to_owned(), session(idle, done)),
+                ("m-1-w2".to_owned(), session(Doing::Working, None)),
+            ]),
+            turn: Some(4),
+            room: Room::Empty { until: None },
+            rex: true,
+            folder: Folder::Own,
+            usual: Family::Opus,
+        };
+        let entry = |seq, author, kind, text: &str, session: Option<&str>| Entry {
+            seq,
+            at: NOW - 100 + seq,
+            author,
+            kind,
+            text: text.into(),
+            session: session.map(str::to_owned),
+            key: None,
+        };
+        let log = vec![
+            entry(1, Author::Person, EntryKind::Brief, "The brief.", None),
+            entry(
+                2,
+                Author::Manager,
+                EntryKind::Decision,
+                "w1 starts with Sol.",
+                None,
+            ),
+            entry(
+                3,
+                Author::Worker,
+                EntryKind::Result,
+                "The parser is in.",
+                Some("m-1-w1"),
+            ),
+        ];
+        let model = |family, room| Model {
+            family,
+            release: None,
+            efforts: Vec::new(),
+            room,
+        };
+        let models = vec![
+            ModelRow {
+                client: Client::Claude,
+                models: vec![model(Family::Opus, ModelRoom::Ready)],
+            },
+            ModelRow {
+                client: Client::Codex,
+                models: vec![
+                    model(Family::Sol, ModelRoom::UsedUp { until: Some(NOW) }),
+                    model(Family::Terra, ModelRoom::NoLogin),
+                ],
+            },
+        ];
+        Self {
+            mission,
+            manager,
+            seen,
+            log,
+            models,
+        }
+    }
+
+    fn with<T>(&self, use_it: impl FnOnce(&Facts<'_>) -> T) -> T {
+        let places = BTreeMap::from([("w2".to_owned(), "/work/copies/w2".to_owned())]);
+        let open = [Question {
+            key: "release".into(),
+            question: "Release before the holiday?".into(),
+            choices: vec!["Yes".into(), "No".into()],
+        }];
+        let other = |id: &str, state| Mission {
+            id: id.into(),
+            title: "Write the docs".into(),
+            brief: String::new(),
+            folder: "/work/app".into(),
+            state,
+            status: "Two pages are left.".into(),
+            next_check: None,
+            chat: None,
+            workers: Vec::new(),
+            log: Vec::new(),
+            updated: 0,
+        };
+        let missions = [
+            other("m-1", MissionState::Working),
+            other("m-2", MissionState::Resting),
+            other("m-3", MissionState::Archived),
+        ];
+        let sessions = [Session {
+            id: "s".into(),
+            title: "Fix the login page".into(),
+            client: Client::Claude,
+            family: None,
+            effort: None,
+            folder: "/work/app".into(),
+            state: SessionState::Working,
+            place: vapor_proto::home::Place::Elsewhere,
+            started: 0,
+            updated: 0,
+            summary: "Changed the form.".into(),
+            mission: None,
+            role: None,
+        }];
+        let logins = [Login {
+            id: "claude:sam@example.com".into(),
+            client: Client::Claude,
+            name: "sam@example.com".into(),
+            plan: None,
+            state: LoginState::Ready,
+            windows: vec![Window {
+                name: "Week".into(),
+                left: 34,
+                resets: Some(NOW + 60),
+                only: None,
+            }],
+            speed: None,
+            usual_speed: None,
+            sessions: 0,
+            read: None,
+            trouble: None,
+            to_claim: 0,
+            claim_by: None,
+            claims_itself: false,
+            sign_in_expires: None,
+        }];
+        use_it(&Facts {
+            mission: &self.mission,
+            manager: &self.manager,
+            seen: &self.seen,
+            log: &self.log,
+            open: &open,
+            chapters: &[],
+            places: &places,
+            repository: "On branch main.",
+            missions: &missions,
+            sessions: &sessions,
+            models: &self.models,
+            logins: &logins,
+            now: NOW,
+            clock: |at| format!("T{at}"),
+        })
+    }
+
+    fn prompt(&self) -> String {
+        let dir = test_dir();
+        self.with(|facts| facts.write(&dir).unwrap())
+    }
+}
+
+#[test]
+fn the_prompt_holds_what_the_next_decision_needs() {
+    let prompt = Bench::new().prompt();
+    for words in [
+        "Mission: Ship the parser (m-1)",
+        "Why now: A worker finished.",
+        "Replace the parser. Every test passes.",
+        "## w1, Sol at high effort: open, and idle since T999940",
+        "Its last answer: All tests pass.",
+        "## w2, Sol at high effort: works",
+        "Works in /work/copies/w2",
+        "Open question `release`",
+        "NEW 3, T999903, w1, result:\nThe parser is in.",
+        "\n2, T999902, you, decision:\nw1 starts with Sol.",
+        "On branch main.",
+        "m-2, \"Write the docs\", in /work/app, rests until its next check. Two pages are left.",
+        "\"Fix the login page\", Claude, in /work/app, works. Changed the form.",
+        "- claude opus: has room.",
+        "- codex sol: is used up until T1000000.",
+        "- Claude, ready: Week 34% until T1000060",
+        "Git gives every worker a worktree",
+    ] {
+        assert!(prompt.contains(words), "{words:?} is missing in:\n{prompt}");
+    }
+    for words in ["sam@example.com", "m-3", "terra", "The last try"] {
+        assert!(!prompt.contains(words), "{words:?} is in:\n{prompt}");
+    }
+}
+
+#[test]
+fn a_refused_answer_and_a_schedule_change_the_prompt() {
+    let mut bench = Bench::new();
+    bench.manager.trouble.failed = 1;
+    bench.manager.trouble.why = "The status is empty.".into();
+    bench.mission.every_secs = Some(86_400);
+    bench.mission.run_at = Some(NOW + 500);
+    bench.seen.folder = Folder::Shared { taken: false };
+    let prompt = bench.prompt();
+    for words in [
+        "The reason: The status is empty.",
+        "every 24 hours, next at T1000500",
+        "from 5 minutes to 7 days from now",
+        "one worker at a time work in it",
+    ] {
+        assert!(prompt.contains(words), "{words:?} is missing in:\n{prompt}");
+    }
+}
+
+#[test]
+fn a_long_file_is_whole_in_the_folder_and_cut_in_the_prompt() {
+    let mut bench = Bench::new();
+    bench.mission.brief = format!("Start {} the end", "ä ".repeat(20_000));
+    let dir = test_dir();
+    let prompt = bench.with(|facts| facts.write(&dir).unwrap());
+    assert!(!prompt.contains("the end") && prompt.contains("more bytes)"));
+    assert!(prompt.contains(&*dir.to_string_lossy()));
+    let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
+    assert!(brief.ends_with("the end"));
+}
+
+/// Every action that the prompt explains is one that Vapor reads, and the shape allows it.
+#[test]
+fn the_prompt_the_shape_and_the_types_agree() {
+    let bench = Bench::new();
+    let prompt = bench.prompt();
+    let shape = bench.with(|facts| facts.shape());
+    let acts = &shape["properties"]["actions"]["items"]["anyOf"];
+    let acts = acts.as_array().unwrap();
+    let mut told = 0;
+    for line in prompt.lines().filter(|l| l.starts_with(r#"{"do":"#)) {
+        let mut values = serde_json::Deserializer::from_str(line).into_iter::<Value>();
+        let example = values.next().unwrap().unwrap();
+        serde_json::from_value::<Act>(example.clone()).unwrap();
+        let act = acts
+            .iter()
+            .find(|act| act["properties"]["do"]["enum"][0] == example["do"])
+            .unwrap();
+        let required = act["required"].as_array().unwrap();
+        let mut required: Vec<_> = required.iter().filter_map(Value::as_str).collect();
+        let mut names: Vec<_> = example.as_object().unwrap().keys().collect();
+        required.sort_unstable();
+        names.sort_unstable();
+        assert_eq!(names, required, "{line}");
+        told += 1;
+    }
+    assert_eq!(told, acts.len());
+    let example = prompt.lines().find(|l| l.starts_with(r#"{"status""#));
+    let example: Value = serde_json::from_str(example.unwrap()).unwrap();
+    let required = shape["required"].as_array().unwrap();
+    assert_eq!(example.as_object().unwrap().len(), required.len());
+
+    // A model without a login can't be chosen, and a limit by the person counts.
+    let models = |bench: &Bench| {
+        let shape = bench.with(|facts| facts.shape());
+        shape["properties"]["actions"]["items"]["anyOf"][0]["properties"]["model"]["enum"].clone()
+    };
+    assert_eq!(models(&bench), json!(["opus", "sol"]));
+    let mut bench = bench;
+    bench.mission.models = vec![Family::Fable];
+    assert_eq!(models(&bench), json!(["fable"]));
+}
+
+/// Codex refuses a shape in which a property is optional or something else is allowed.
+#[test]
+fn every_object_of_the_shape_is_closed() {
+    fn check(shape: &Value) {
+        if shape["type"] == "object" {
+            assert_eq!(shape["additionalProperties"], false);
+            assert_eq!(
+                shape["properties"].as_object().unwrap().len(),
+                shape["required"].as_array().unwrap().len()
+            );
+        }
+        match shape {
+            Value::Object(fields) => fields.values().for_each(check),
+            Value::Array(items) => items.iter().for_each(check),
+            _ => {}
+        }
+    }
+    check(&Bench::new().with(|facts| facts.shape()));
+}
+
+fn call(provider: ProviderKind, dir: &Path, folder: &Path) -> Call {
+    let model = ["--model".to_owned(), "the-model".to_owned()];
+    Job {
+        login: &login(provider, None),
+        model: &model,
+        dir,
+        folder,
+        prompt: "Decide.",
+        shape: &json!({"type": "object"}),
+        home: dir,
+    }
+    .call_with(Path::new("/bin/true"), Vec::new())
+    .unwrap()
+}
+
+#[test]
+fn clients_get_tools_that_read_and_nothing_else() {
+    let (dir, folder) = (test_dir(), test_dir());
+    for provider in CLIENTS {
+        let call = call(provider, &dir, &folder);
+        let args: Vec<String> = call
+            .command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let has = |words: &[&str]| args.windows(words.len()).any(|w| w == words);
+        assert!(has(&["--model", "the-model"]), "{args:?}");
+        assert_eq!(call.command.get_current_dir(), Some(&*dir));
+        // Everyone on this computer can read the arguments of a process.
+        assert!(args.iter().all(|arg| !arg.contains("Decide.")), "{args:?}");
+        assert!(args.iter().all(|arg| !arg.contains("danger")), "{args:?}");
+        assert!(call.input.contains("Decide."));
+        let reads = folder.to_string_lossy();
+        match provider {
+            ProviderKind::Claude => {
+                assert!(has(&["--tools", "Read,Glob,Grep"]) && has(&["--restricted"]));
+                assert!(has(&["--strict-mcp-config"]) && has(&["--permission-prompts", "none"]));
+                assert!(has(&["--no-session-persistence"]) && has(&["--add-dir", &reads]));
+                assert!(has(&["--json-schema", r#"{"type":"object"}"#]));
+            }
+            ProviderKind::Codex => {
+                assert!(has(&["exec", "--sandbox", "read-only", "--ephemeral"]));
+                assert!(has(&["--disable", "computer_use"]) && has(&["-c", "mcp_servers={}"]));
+                let shape = dir.join("answer.json");
+                assert!(has(&["--output-schema", &shape.to_string_lossy()]));
+                assert_eq!(args.last().unwrap(), "-");
+                assert_eq!(std::fs::read(shape).unwrap(), br#"{"type":"object"}"#);
+            }
+            ProviderKind::Antigravity => {
+                let at = args.iter().position(|arg| arg == "--settings").unwrap();
+                let settings: Value = serde_json::from_str(&args[at + 1]).unwrap();
+                assert_eq!(settings["toolPermission"], "strict");
+                assert_eq!(settings["permissions"]["allow"], json!(["read_file(*)"]));
+                let denied = settings["permissions"]["deny"].as_array().unwrap();
+                assert!(denied.contains(&json!("command(*)")));
+                assert!(denied.contains(&json!("write_file(*)")));
+                assert!(has(&["--sandbox"]) && has(&["--add-dir", &reads]));
+                assert_eq!(call.input.lines().count(), 1);
+            }
+        }
+    }
+    let gone = call(ProviderKind::Claude, &dir, Path::new("/gone/for/good"));
+    assert!(gone.command.get_args().all(|arg| arg != "--add-dir"));
+}
+
+#[test]
+fn a_client_gets_no_secret_of_the_daemon() {
+    // Cargo's own variables stand in for whatever a daemon may have.
+    assert!(std::env::vars().any(|(name, _)| name.starts_with("CARGO")));
+    let mut command = Command::new("/usr/bin/env");
+    clean(&mut command, vec![("OWN".into(), "yes".into())]);
+    let out = String::from_utf8(command.output().unwrap().stdout).unwrap();
+    assert!(out.contains("OWN=yes") && out.contains("PATH="), "{out}");
+    for (name, _) in out.lines().filter_map(|line| line.split_once('=')) {
+        assert!(KEPT.contains(&name) || name == "OWN", "{name} reaches it");
+    }
+}
+
+const ANSWER: &str = r#"{"status":"Fine.","next_check":"2026-12-23T09:00:00-05:00","done":false,"actions":[{"do":"start","client":"codex","model":"sol","effort":null,"brief":"Go on."}]}"#;
+const PLENTY: Duration = Duration::from_secs(60);
+
+fn shell(provider: ProviderKind, script: &str, args: Vec<String>) -> Call {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", script, "sh"]).args(args);
+    Call {
+        command,
+        input: "Decide.\n".into(),
+        provider,
+        brain: None,
+    }
+}
+
+/// Runs a stand-in that reads its input and prints these lines.
+fn hear(provider: ProviderKind, lines: Vec<String>) -> Outcome {
+    run(shell(
+        provider,
+        r#"cat >/dev/null; printf '%s\n' "$@""#,
+        lines,
+    ))
+}
+
+fn run(call: Call) -> Outcome {
+    call.run(PLENTY, &|| false).unwrap()
+}
+
+/// What each client prints when its turn ends with `message`.
+fn said(provider: ProviderKind, message: &str) -> Vec<String> {
+    let frames = match provider {
+        ProviderKind::Claude => vec![
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": message}),
+        ],
+        ProviderKind::Codex => vec![
+            json!({"type": "thread.started"}),
+            json!({"type": "item.completed", "item": {"type": "command_execution"}}),
+            json!({"type": "item.completed", "item": {"type": "agent_message", "text": message}}),
+            json!({"type": "turn.completed", "usage": {}}),
+        ],
+        ProviderKind::Antigravity => vec![
+            json!({"event": "init", "session_id": CONVERSATION}),
+            json!({"event": "step_update", "step_update": {"state": "DONE"}}),
+            json!({"event": "result", "result": {"status": "SUCCESS", "response": message}}),
+        ],
+    };
+    frames.iter().map(Value::to_string).collect()
+}
+
+#[test]
+fn every_client_can_answer() {
+    for provider in CLIENTS {
+        for message in [
+            ANSWER.to_owned(),
+            format!("Here it is:\n```\n{ANSWER}\n```"),
+        ] {
+            let outcome = hear(provider, said(provider, &message));
+            let Outcome::Answer(answer, next_check) = outcome else {
+                panic!("{provider:?}: {outcome:?}");
+            };
+            assert_eq!(answer.status, "Fine.");
+            assert_eq!(answer.actions.len(), 1);
+            assert_eq!(next_check, 1_798_034_400);
+        }
+    }
+    // Claude Code puts a shaped answer into a field of its own. One object may span lines,
+    // and a warning may come first.
+    let answer: Value = serde_json::from_str(ANSWER).unwrap();
+    let frame = json!({"type": "result", "subtype": "success", "is_error": false,
+        "result": "Done.", "structured_output": answer});
+    let outcome = hear(ProviderKind::Claude, vec![format!("Warning.\n{frame:#}")]);
+    assert!(matches!(outcome, Outcome::Answer(..)), "{outcome:?}");
+}
+
+#[test]
+fn the_prompt_reaches_the_client() {
+    let script =
+        r#"read -r line; printf '{"type":"result","subtype":"success","result":%s}' "$line""#;
+    let mut call = shell(ProviderKind::Claude, script, Vec::new());
+    call.input = format!("{}\n", json!(ANSWER));
+    let outcome = run(call);
+    assert!(matches!(outcome, Outcome::Answer(..)), "{outcome:?}");
+}
+
+#[test]
+fn an_answer_that_doesnt_fit_says_why() {
+    for (message, words) in [
+        ("".to_owned(), "It gave no answer"),
+        (ANSWER[..60].to_owned(), "It gave no answer"),
+        (ANSWER.replace("start", "destroy"), "unknown variant"),
+        (ANSWER.replace("\"done\"", "\"finished\""), "unknown field"),
+        (ANSWER.replace("2026-12-23T", "tomorrow"), "next_check"),
+        ("I'd rather not.".to_owned(), "I'd rather not."),
+    ] {
+        for provider in CLIENTS {
+            let outcome = hear(provider, said(provider, &message));
+            let Outcome::Failed(why) = outcome else {
+                panic!("{message}: {outcome:?}");
+            };
+            assert!(why.contains(words), "{why}");
+        }
+    }
+    // These never came to the end of their turn.
+    let codex = said(ProviderKind::Codex, ANSWER)[..3].to_vec();
+    let failed = json!({"event": "result", "result": {"status": "FAILED", "response": ANSWER}});
+    for outcome in [
+        hear(ProviderKind::Codex, codex),
+        hear(ProviderKind::Antigravity, vec![failed.to_string()]),
+    ] {
+        assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+    }
+}
+
+#[test]
+fn a_limit_is_told_from_a_failure() {
+    let of = |provider, frame: Value| hear(provider, vec![frame.to_string()]);
+    let codex = |message: &str| {
+        of(
+            ProviderKind::Codex,
+            json!({"type": "turn.failed", "error": {"message": message}}),
+        )
+    };
+    let words = "You've hit your limit · resets 3pm";
+    let claude = json!({"type": "result", "subtype": "success", "is_error": true, "result": words});
+    let words = "Individual quota reached.";
+    let antigravity = json!({"event": "result", "result": {"status": "ERROR", "error": words}});
+    let script = "echo 'ERROR: You have hit your usage limit.' >&2; exit 1";
+    for outcome in [
+        of(ProviderKind::Claude, claude),
+        codex("You've hit your usage limit. Try again at 3 PM."),
+        of(ProviderKind::Antigravity, antigravity),
+        run(shell(ProviderKind::Codex, script, Vec::new())),
+    ] {
+        assert_eq!(outcome, Outcome::Limit);
+    }
+    // An answer may speak of a limit.
+    let answer = ANSWER.replace("Fine.", "w1 hit your usage limit.");
+    let outcome = hear(ProviderKind::Codex, said(ProviderKind::Codex, &answer));
+    assert!(matches!(outcome, Outcome::Answer(..)), "{outcome:?}");
+    assert_eq!(
+        codex("The model gpt-9 does not exist."),
+        Outcome::Failed("The client said: The model gpt-9 does not exist.".into())
+    );
+    assert_eq!(
+        codex("Not logged in. Run codex login."),
+        Outcome::Failed("Its login has to sign in again".into())
+    );
+}
+
+/// The stand-in would run for hours. The turn ends it at once.
+#[test]
+fn a_turn_ends_its_client_when_it_runs_out_of_time_or_has_to_stop() {
+    let endless = || {
+        let script = "sleep 9999 & sleep 9999";
+        shell(ProviderKind::Codex, script, Vec::new())
+    };
+    assert_eq!(
+        endless().run(Duration::ZERO, &|| false),
+        Some(Outcome::Failed("It ran out of time".into()))
+    );
+    assert_eq!(endless().run(PLENTY, &|| true), None);
+}
+
+#[test]
+fn what_a_client_leaves_running_doesnt_hold_the_turn() {
+    let script = r#"cat >/dev/null; sleep 9999 & printf '%s\n' "$@""#;
+    let lines = said(ProviderKind::Codex, ANSWER);
+    let outcome = run(shell(ProviderKind::Codex, script, lines));
+    assert!(matches!(outcome, Outcome::Answer(..)), "{outcome:?}");
+}
+
+#[test]
+fn a_huge_line_is_left_out() {
+    let mut text = vec![b'x'; 3 * LINE];
+    text.extend(b"\nshort\nlast");
+    let (send, heard) = mpsc::channel();
+    lines(&text[..], &send);
+    drop(send);
+    let heard = heard.iter().map(|heard| match heard {
+        Heard::Line(line) => String::from_utf8(line).unwrap(),
+        Heard::Noise(_) => panic!("there is no noise here"),
+    });
+    assert_eq!(heard.collect::<Vec<_>>(), ["short\n", "last"]);
+}
+
+#[test]
+fn the_conversation_that_antigravity_keeps_goes_with_the_turn() {
+    let brain = test_dir();
+    let own = brain.join(CONVERSATION);
+    let theirs = brain.join("0a1b2c3d-0000-4000-8000-000000000002");
+    std::fs::create_dir(&theirs).unwrap();
+    // The client makes the folder while it runs.
+    let script = r#"mkdir "$1"; shift; cat >/dev/null; printf '%s\n' "$@""#;
+    let mut args = vec![own.to_string_lossy().into_owned()];
+    args.extend(said(ProviderKind::Antigravity, ANSWER));
+    let mut call = shell(ProviderKind::Antigravity, script, args);
+    call.brain = Some(brain.to_path_buf());
+    assert!(matches!(run(call), Outcome::Answer(..)));
+    assert!(!own.exists() && theirs.exists());
+    // A folder from before this turn is somebody else's.
+    forget(&theirs, SystemTime::now() + Duration::from_secs(60));
+    assert!(theirs.exists());
+}
+
+#[test]
+fn a_conversation_is_found_by_its_id() {
+    let home = test_dir();
+    let make = |path: String| {
+        let path = home.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{}\n").unwrap();
+        path
+    };
+    let (id, slug) = (CONVERSATION, slug_for_cwd("/work/app"));
+    let paths = [
+        format!(".claude/projects/{slug}/{id}.jsonl"),
+        format!(".codex/sessions/2026/12/22/rollout-2026-12-22T10-00-00-{id}.jsonl"),
+        format!(".gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl"),
+    ];
+    for (provider, path) in CLIENTS.into_iter().zip(paths.map(make)) {
+        let login = login(provider, None);
+        // The folder that a session started in may have another name now.
+        for cwd in ["/work/app", "/work/elsewhere"] {
+            assert_eq!(transcript(&login, &home, cwd, id), Some(path.clone()));
+        }
+        assert_eq!(transcript(&login, &home, "/work/app", "../../secret"), None);
+        let other = id.replace('a', "b");
+        assert_eq!(transcript(&login, &home, "/work/app", &other), None);
+    }
+    // A login with a folder of its own keeps its conversations there.
+    let id = "0a1b2c3d-0000-4000-8000-000000000003";
+    let path = make(format!("own/projects/x/{id}.jsonl"));
+    let login = login(ProviderKind::Claude, Some(&home.join("own")));
+    assert_eq!(transcript(&login, &home, "/work", id), Some(path));
+}
