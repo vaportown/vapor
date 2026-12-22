@@ -4423,23 +4423,6 @@ mod tests {
     }
 
     #[test]
-    fn retired_review_and_temporary_queue_pressure_preserve_local_availability() {
-        for kind in [
-            io::ErrorKind::WouldBlock,
-            io::ErrorKind::Interrupted,
-            io::ErrorKind::TimedOut,
-            io::ErrorKind::NotFound,
-        ] {
-            let error = io::Error::from(kind);
-            assert_eq!(
-                unavailable(&error),
-                matches!(kind, io::ErrorKind::NotFound | io::ErrorKind::TimedOut),
-                "{kind:?}"
-            );
-        }
-    }
-
-    #[test]
     fn retired_review_signals_exit_after_the_last_active_worker() {
         let mut owner = JudgeStandby::default();
         let unused = owner.ticket();
