@@ -132,8 +132,11 @@ fn expand_browser_tab_and_recover_from_a_changed_page() {
 fn rechecking_a_preview_never_recaptures_and_withdrawal_clears_the_picture() {
     let (mut state, now, task, _) = pinned();
     preview(&mut state, now, &task);
+    // Each successful reply stamps the visit when it arrives. Start the
+    // next interval there, even if decoding took longer than a recheck.
+    let interval = Duration::from_secs(2);
+    let due = Instant::now() + interval;
     let visible = screen(&state, 96, 28);
-    let due = now + Duration::from_millis(2500);
     let check = state.panel_request(due, true).unwrap();
     let Request::Browser(q) = &*check else {
         panic!()
@@ -144,10 +147,9 @@ fn rechecking_a_preview_never_recaptures_and_withdrawal_clears_the_picture() {
     assert!(q.command(&page).is_none());
     let answer = q.finish(page, None).unwrap();
     state.finish_panel(&check, Some(Answer::Browser(Box::new(answer))));
+    let next = due.max(Instant::now()) + interval;
     assert_eq!(screen(&state, 96, 28), visible);
-    let check = state
-        .panel_request(now + Duration::from_secs(4), true)
-        .unwrap();
+    let check = state.panel_request(next, true).unwrap();
     let Request::Browser(q) = &*check else {
         panic!()
     };
@@ -167,7 +169,7 @@ fn rechecking_a_preview_never_recaptures_and_withdrawal_clears_the_picture() {
 fn delayed_preview_cannot_return_after_the_person_has_left() {
     let (mut state, now, task, _) = pinned();
     let read = begin(&mut state, now, 'e');
-    let _ = state.panel_request(now + Duration::from_secs(31), true);
+    let _ = state.panel_request(Instant::now() + Duration::from_secs(31), true);
     assert!(!state.pending_browser(&read));
     finish_preview(&mut state, read, &task);
     let text = screen(&state, 96, 28);
@@ -231,7 +233,7 @@ fn browser_visit_releases_the_graphics_overlay_on_expiry_and_dismissal() {
         let crop = ui::render_kitty_overlay(&state, area).unwrap();
         assert!(crop.contains(",x=") && crop.contains(",w=") && !crop.contains(",x=0,"));
         if expired {
-            let at = now + Duration::from_secs(31);
+            let at = Instant::now() + Duration::from_secs(31);
             let read = state.panel_request(at, true).unwrap();
             state.finish_panel(&read, Some(Answer::Panel(panel)));
             let text = screen(&state, 96, 28);
