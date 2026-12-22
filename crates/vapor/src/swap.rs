@@ -1016,6 +1016,9 @@ pub struct RunnerConfig {
     pub initial_prompt: Option<String>,
     /// Resume this conversation at the first launch (Claude only).
     pub resume: Option<ResumeConversation>,
+    /// The model the session was started with, and the home folder that lists what
+    /// each login offers. Each launch names it for the login it got.
+    pub started: Option<(PathBuf, vapor_proto::dispatch::Started)>,
     pub handoff_dir: PathBuf,
     pub rows: u16,
     pub cols: u16,
@@ -1105,6 +1108,7 @@ impl RunnerConfig {
             extra_args: Vec::new(),
             initial_prompt: None,
             resume: None,
+            started: None,
             handoff_dir,
             rows: 24,
             cols: 80,
@@ -7294,6 +7298,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<Option<vapor_proto::Lease>, String> {
         use vapor_providers::claude_usage::{account_limit, model_limit};
 
+        // A login that doesn't offer the session's model can't take the session.
+        if let Some((home, started)) = &self.config.started {
+            req.exclude_accounts.extend(
+                accounts
+                    .iter()
+                    .filter(|a| {
+                        vapor_providers::model_cache::offer(home, &a.id, started.family).is_none()
+                    })
+                    .map(|a| a.id.clone()),
+            );
+        }
+
         // A Claude login whose all-model meter is full cannot take the session, whatever
         // the command line says. When the session leaves the choice of model to the client
         // (resuming a conversation by id, or falling back cross-provider to Claude), a login
@@ -7763,6 +7779,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 _ => "--conversation",
             };
             extra.extend([command.into(), resume.id.clone()]);
+        }
+        if let Some((home, started)) = &self.config.started {
+            let offer = vapor_providers::model_cache::offer(home, &account.id, started.family)
+                .ok_or("This harness doesn't offer the session's model.")?;
+            extra.splice(0..0, offer.args(started.effort));
         }
         if include_initial_prompt
             && let Some(prompt) = self
@@ -14340,6 +14361,36 @@ mod tests {
         assert_eq!(fs::read_to_string(carried).unwrap(), "agent\n");
         assert!(source.exists(), "the original stays where it was");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_launch_names_the_model_the_session_was_started_with() {
+        use vapor_proto::{dispatch::Started, home::Family};
+        let dir = tempfile::tempdir().unwrap();
+        let account = codex_account("codex:a", "A", dir.path(), false);
+        let started = |family| {
+            let mut config = RunnerConfig::new(ProviderKind::Codex, "/fixture");
+            config.started = Some((
+                dir.path().to_path_buf(),
+                Started {
+                    family,
+                    effort: None,
+                },
+            ));
+            PtySessionRunner::new(config, LocalPoolStore::in_memory())
+        };
+        for initial in [true, false] {
+            let argv = started(Family::Terra)
+                .build_spawn_spec(&account, initial)
+                .unwrap()
+                .argv;
+            assert!(argv.iter().any(|a| a == "--model"), "{argv:?}");
+        }
+        assert!(
+            started(Family::Opus)
+                .build_spawn_spec(&account, true)
+                .is_err()
+        );
     }
 
     #[test]
