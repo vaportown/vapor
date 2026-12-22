@@ -5,8 +5,8 @@
 //! triggers. Lifecycle plugins are gone: the registry below finds and runs nothing,
 //! and is here until its callers are removed.
 
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -90,15 +90,15 @@ pub fn default_plugins_dir(home_dir: &Path) -> PathBuf {
 
 /// An empty registry.
 #[derive(Debug, Clone, Default)]
-pub struct PluginRegistry;
+pub struct PluginRegistry {}
 
 impl PluginRegistry {
     pub fn load_from_dir(_plugins_dir: &Path) -> Self {
-        Self
+        Self {}
     }
 
     pub fn from_manifests(_manifests: Vec<PluginManifest>) -> Self {
-        Self
+        Self {}
     }
 
     pub fn set_daemon_url(&self, _url: impl Into<String>) {}

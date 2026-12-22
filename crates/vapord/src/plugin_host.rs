@@ -72,7 +72,7 @@ pub struct SessionHints {
 }
 
 #[derive(Clone, Default)]
-pub struct SessionSlotCache;
+pub struct SessionSlotCache {}
 
 impl SessionSlotCache {
     pub fn render(
