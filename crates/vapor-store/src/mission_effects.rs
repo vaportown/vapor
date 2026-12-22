@@ -39,21 +39,6 @@ impl VaporStore {
         Ok(())
     }
 
-    pub fn mission_limit_edits_enabled(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mission_limit_edits_enabled
-    }
-
-    pub fn prune_mission_journal_until(
-        &self,
-        _at: u64,
-        _stop: &dyn Fn() -> bool,
-    ) -> Result<u64, String> {
-        Ok(0)
-    }
-
     pub fn mission_launch_definition(&self, _max_bytes: usize) -> Result<LaunchDefinition, String> {
         Ok(LaunchDefinition::Missing)
     }
@@ -101,10 +86,6 @@ pub mod digest;
 mod executor;
 pub mod summary_policy;
 pub use executor::MissionEffect;
-
-pub mod limits {
-    pub const FEATURE: &str = "local-mission-limit-preview-v1";
-}
 
 /// The removed definition store's answer. Only `Missing` is ever returned.
 pub enum LaunchDefinition {
