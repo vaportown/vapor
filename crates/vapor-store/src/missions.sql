@@ -1,3 +1,49 @@
+-- A mission is a brief, a log, one chat, and some workers. See missions/record.rs.
+CREATE TABLE IF NOT EXISTS missions (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    brief TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('active','paused','archived')),
+    status_line TEXT NOT NULL DEFAULT '',
+    done INTEGER NOT NULL DEFAULT 0 CHECK(done IN (0,1)),
+    check_at INTEGER,
+    every_secs INTEGER CHECK(every_secs > 0),
+    run_at INTEGER,
+    max_workers INTEGER NOT NULL CHECK(max_workers > 0),
+    models TEXT NOT NULL DEFAULT '[]',
+    read_to INTEGER NOT NULL DEFAULT 0,
+    -- What the manager keeps for itself, and whether that still has an open worker.
+    manager TEXT NOT NULL DEFAULT '{}',
+    busy INTEGER NOT NULL DEFAULT 0 CHECK(busy IN (0,1)),
+    revision INTEGER NOT NULL DEFAULT 1,
+    brief_revision INTEGER NOT NULL DEFAULT 1,
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL,
+    -- The next check is what keeps a mission from stopping.
+    CHECK(status <> 'active' OR check_at IS NOT NULL),
+    CHECK((every_secs IS NULL) = (run_at IS NULL)),
+    CHECK(check_at IS NULL OR run_at IS NULL OR check_at <= run_at)
+);
+CREATE TABLE IF NOT EXISTS mission_log (
+    mission_id TEXT NOT NULL REFERENCES missions(id),
+    seq INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    author TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    session_id TEXT,
+    request_id TEXT,
+    PRIMARY KEY(mission_id, seq)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS mission_log_request ON mission_log(request_id, mission_id)
+WHERE request_id IS NOT NULL;
+-- A session names its mission in its own record.
+CREATE INDEX IF NOT EXISTS core_tasks_mission ON core_tasks(
+    CASE WHEN json_valid(facets_json) THEN json_extract(facets_json,'$."vapor.mission".mission_id') END,
+    CASE WHEN json_valid(facets_json) THEN json_extract(facets_json,'$."vapor.mission".role') END
+);
+
 -- This host is the sole writer of scheduling and accounting state. None of these
 -- tables feed the replication outbox. Paired clients send conditional commands.
 CREATE TABLE IF NOT EXISTS mission_records (
