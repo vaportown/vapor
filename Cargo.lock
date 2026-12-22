@@ -3987,7 +3987,6 @@ dependencies = [
  "vapor-proto",
  "vapor-search",
  "vapor-store",
- "vapor-triggers",
  "vapor-tui",
  "vapor-vt",
 ]

@@ -3802,7 +3802,6 @@ mod tests {
         drop((migrated_file, copied_file, daemon_file));
         let _ = std::fs::remove_dir_all(&dir);
     }
-    use std::time::Duration;
     use vapor_proto::{ProviderKind, TaskOrigin, TaskState};
 
     pub(super) fn sample_task(id: &str, title: &str, updated_at: u64) -> TaskRecord {
