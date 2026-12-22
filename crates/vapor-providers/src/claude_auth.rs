@@ -147,6 +147,11 @@ pub fn inherited_profile() -> Option<PathBuf> {
 /// Whether native status can qualify a harness enrolled with no directory. Only the
 /// current user's profile counts, and only once the client has created it, so asking
 /// never creates one.
+///
+/// The answer describes the calling process's environment, as the meter read for such
+/// a harness does. A session started from a shell that names another profile, or that
+/// signs in through its own variables, can differ; enroll that profile by its directory
+/// to have it checked as itself.
 pub fn enrolled_default(row: &AccountRecord, home: &Path) -> bool {
     row.provider == ProviderKind::Claude
         && row.config_dir.is_none()
