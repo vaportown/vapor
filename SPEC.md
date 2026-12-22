@@ -1,0 +1,90 @@
+# What Vapor does
+
+Vapor is one terminal screen that runs in [Rex](https://www.superlogical.com/rex). You start coding agents from it, answer them, find them again, and see how much usage you have left.
+
+Each sentence below has a name. A test that proves one names it in a comment, such as `// [queue.answer-once]`, or in its own name, such as `queue_answer_once_after_a_lost_reply`. `python3 scripts/spec.py` lists the sentences without a test. A change that makes a sentence false changes the sentence too.
+
+A **client** is the program that runs an agent: Claude Code, Codex, Antigravity, or OpenCode. A **login** is one AI subscription set up on this machine. A **mission** is work that goes on until you stop it. Its **manager** is a small program that wakes a model when something needs judgment.
+
+## The screen
+
+- The screen shows the prompt, what needs you, sessions, missions, and usage, in that order, and leaves out a row that has nothing to say. `[screen.rows]`
+- Letters and pasted text go to the text cursor, which starts in the prompt. `[screen.letters]`
+- A click or a tap can do everything that a key can do on a row. `[screen.tap]`
+- A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
+- The prompt, the choice under it, and the answers fit at 40, 60, and 80 columns. `[screen.widths]`
+- The first frame appears within 50 ms, and a key press shows within 8 ms. `[screen.fast]`
+- While nothing changes, the screen writes nothing. `[screen.idle]`
+- After a restart, the unsent prompt and the choice are back. `[screen.restart]`
+- A session that asks for something only a person may do is refused. `[screen.person-only]`
+
+## Prompt
+
+- The line under the prompt names the client, model, effort, and folder that Enter will use. `[prompt.choice]`
+- Enter starts a session in the background and puts the choice back to the default. `[prompt.start]`
+- One Enter starts one session, even when the reply is lost. `[prompt.start-once]`
+- Tab opens a board of every client, model, and effort level. `[prompt.board]`
+- A known name after `@` sets the model, effort, folder, or mission, and any other text after `@` stays in the prompt. `[prompt.names]`
+- A model's name means its newest release. `[prompt.newest]`
+- The default is Claude's Opus until you save another. `[prompt.default]`
+- Vapor runs the model you picked, and never chooses one from the words in the prompt. `[prompt.your-model]`
+- Enter on a model that is used up says when it returns and starts nothing. `[prompt.used-up]`
+- A prompt can start a mission, and its text becomes the brief. `[prompt.mission]`
+
+## Needs you
+
+- The first item shows who asks, the whole request, and its answers. `[queue.first]`
+- After an answer, the next item takes its place, and the rows are gone when nobody waits. `[queue.next]`
+- The count under it opens the list of everything that needs you. `[queue.list]`
+- Only Enter or a tap sends an answer, and a new item never takes the text cursor. `[queue.person-answers]`
+- An answer reaches the prompt it was given for, and reaches it once. `[queue.answer-once]`
+- When the prompt has changed or someone answered first, Vapor sends nothing and says why. `[queue.changed]`
+- The answers to a long command or a change to files appear after all of it was on screen. `[queue.show-all]`
+- A prompt that Vapor can't read with certainty offers no answers and opens in its pane. `[queue.unsure]`
+
+## Sessions
+
+- The row counts the agent sessions in open Rex panes as working or done, and leaves out those of a mission. `[sessions.count]`
+- The list shows Rex's groups, tabs, and panes in Rex's order, and follows when they move. `[sessions.rex-order]`
+- Vapor moves nothing in Rex, makes at most two groups, and renames only those two. `[sessions.rex-untouched]`
+- Every session has a title, and every part of its work has a chapter with a summary. `[sessions.chapters]`
+- The list shows all, working, done, or closed sessions, in Rex's order or by last update. `[sessions.filter]`
+- Search covers titles and every chapter, puts the best match first, and answers a letter within 8 ms over 1,500 chapters. `[sessions.search]`
+- Opening a session brings its pane forward, and Rex answers within 20 ms. `[sessions.open]`
+- A closed session stays in the list, and opening it brings the conversation back. `[sessions.reopen]`
+
+## Missions
+
+- The row counts active missions and opens a list of each one's brief, state, sessions, and log. `[missions.list]`
+- The list can pause, resume, archive, and reopen a mission, and you change anything else in its chat. `[missions.chat]`
+- An active mission always has a time for its next check. `[missions.next-check]`
+- When a session of a mission fails or goes silent, the manager tries again or tries another way without you. `[missions.recover]`
+- A manager's turn takes effect whole or not at all, and never when the brief or the log changed meanwhile. `[missions.turn]`
+- One start opens one pane, even after a crash. `[missions.start-once]`
+- A mission's sessions and its manager can run on any client. `[missions.any-client]`
+- The last login with room keeps 10% for managers. `[missions.reserve]`
+- When every login is empty, missions wait and go on at the first reset. `[missions.wait]`
+- A paused or archived mission starts nothing. `[missions.stop]`
+
+## Usage
+
+- One line says when every login will be empty and what resets next, or how much will expire unused. `[usage.line]`
+- The forecast counts only resets that are scheduled or that Vapor claims by itself. `[usage.forecast]`
+- Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. `[usage.order]`
+- Each login shows what is left, when it resets, and its speed over three hours, or why it can't be used. `[usage.login]`
+- Opening a login offers to sign in, hold, claim a reset, make it active, or remove it. `[usage.actions]`
+- With no login set up, the steps to add one take the place of these rows, and the prompt keeps its text. `[usage.first-run]`
+
+## Behind the screen
+
+- At a usage limit, a session goes on in the same pane with another login of its client that has room. `[limit.switch]`
+- The old process stops only after the new one is ready and the limit is confirmed again. `[limit.safe]`
+- Text you typed and didn't send survives the switch. `[limit.draft]`
+- With no login left, the session waits for the first reset. `[limit.wait]`
+- Output from an agent can't crash the terminal reader or make it read outside its memory. `[terminal.safe]`
+- `vapor land` merges a pull request only at the commit whose checks passed. `[land.commit]`
+- Vapor installs only a release with a valid signature, and leaves one that was withdrawn. `[update.signed]`
+
+## Left out on purpose
+
+Vapor has no Mac or phone app, no sync between machines, no shared views, no plugins, no voice input, and no forum. It never arranges panes. To use another machine, run Rex and Vapor on it.
