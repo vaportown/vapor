@@ -146,6 +146,13 @@ local function process(group, block)
   return rex.call("block.method", { session_id = group, block_id = block, method = "process" }) or {}
 end
 
+-- An empty group. Its tabs come one by one, so that a repeated key can't bring back a tab that
+-- belongs to another session.
+function run.group(ask)
+  local made, why = rex.call("session.create", { label = ask.name, idempotency_key = ask.key })
+  return made and { group = made.session_id }, why
+end
+
 function run.open(ask)
   local layout = { block = {
     flavor = "com.superlogical.terminal.shell",
@@ -166,18 +173,11 @@ function run.open(ask)
       return { group = old.group, block = made.block_ids[1] }
     end
   end
-  if ask.group then
-    local made, why = rex.call("session.new_window", {
-      session_id = ask.group, window_label = ask.title, layout = layout, focus = false,
-      idempotency_key = ask.key,
-    })
-    return made and { group = ask.group, block = made.block_ids[1] }, why
-  end
-  local made, why = rex.call("session.create", {
-    label = ask.name, idempotency_key = ask.key,
-    initial_windows = { { window_label = ask.title, layout = layout } },
+  local made, why = rex.call("session.new_window", {
+    session_id = ask.group, window_label = ask.title, layout = layout, focus = false,
+    idempotency_key = ask.key,
   })
-  return made and { group = made.session_id, block = made.initial_windows[1].block_ids[1] }, why
+  return made and { group = ask.group, block = made.block_ids[1] }, why
 end
 
 function run.close(ask)
