@@ -14,6 +14,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use vapor_app_core::presenter::trail_session_id;
+use vapor_core::find::{Found, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{
     Chapter, Client, Family, Group, HomeReply, LoginState, ModelRow, Place, Refusal, Room,
@@ -67,8 +68,8 @@ fn open(state: &DaemonState, layout: Option<&Layout>) -> (Vec<Group>, Vec<Sessio
     (groups, sessions, chapters)
 }
 
-/// Closed sessions that can be reopened, newest first. The screen ranks what it gets, so this
-/// only has to find everything that could match.
+/// Closed sessions that can be reopened: the best matches for these words, or the newest ones
+/// without any words.
 pub(crate) async fn find_closed(state: &DaemonState, words: String) -> Reply {
     let state = state.clone();
     crate::blocking::run(move || closed(&state, &words))
@@ -78,7 +79,7 @@ pub(crate) async fn find_closed(state: &DaemonState, words: String) -> Reply {
 }
 
 fn closed(state: &DaemonState, words: &str) -> (Vec<Session>, Vec<Chapter>) {
-    let words: Vec<_> = words.split_whitespace().map(str::to_lowercase).collect();
+    let query = Query::new(words);
     let panes = Panes::of(None);
     let (mut rows, mut seen) = (Vec::new(), HashSet::new());
     state.with_tasks(|tasks| {
@@ -97,32 +98,30 @@ fn closed(state: &DaemonState, words: &str) -> (Vec<Session>, Vec<Chapter>) {
     // A conversation may have a record for each time it was resumed. The newest stands for all.
     rows.retain(|(_, id)| seen.insert(id.clone()));
 
-    let (mut found, mut loose) = (Vec::new(), Vec::new());
-    let mut rows = rows.into_iter().peekable();
-    while found.len() < CLOSED && rows.peek().is_some() {
-        // A few at a time, so that a feed never waits until all of them are read.
-        let some: Vec<_> = rows.by_ref().take(16).collect();
+    let mut found = Vec::new();
+    // A few at a time, so that a feed never waits until all of them are read.
+    for some in rows.chunks(16) {
         let ids: Vec<_> = some.iter().map(|(_, id)| id.as_str()).collect();
         let lanes = state.home_kept().lanes(state, &ids);
-        for ((session, _), lane) in some.into_iter().zip(lanes) {
-            match lane.matches(&session.title, &words) {
-                Some(Letters::Together) => found.push((session, lane)),
-                Some(Letters::Apart) => loose.push((session, lane)),
-                None => {}
+        for ((session, _), lane) in some.iter().zip(lanes) {
+            if let Some(hit) = lane.find(&query, &session.title) {
+                found.push((hit.rank(), session, lane));
             }
         }
+        if query.is_empty() && found.len() >= CLOSED {
+            break;
+        }
     }
+    // Of two equal ones, the newer session stays first.
+    found.sort_by_key(|(rank, ..)| *rank);
     let mut chapters = Vec::new();
-    let sessions = found
-        .into_iter()
-        .chain(loose)
-        .take(CLOSED)
-        .map(|(mut session, lane)| {
-            lane.fill(&mut session, &mut chapters);
-            session
-        })
-        .collect();
-    (sessions, chapters)
+    let best = found.into_iter().take(CLOSED);
+    let sessions = best.map(|(_, session, lane)| {
+        let mut session = session.clone();
+        lane.fill(&mut session, &mut chapters);
+        session
+    });
+    (sessions.collect(), chapters)
 }
 
 /// Every chapter of these sessions, closed ones too.
@@ -313,12 +312,6 @@ struct Written {
     at: Secs,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Letters {
-    Together,
-    Apart,
-}
-
 /// Vapor writes a note where a summary would be when a turn failed or was too long.
 fn is_written(text: &str) -> bool {
     !text.is_empty() && !text.starts_with("Summary unavailable")
@@ -366,34 +359,10 @@ impl Lane {
         })
     }
 
-    /// Whether every word is in the title or in a chapter. In a title, the letters of a word
-    /// may stand apart.
-    fn matches(&self, title: &str, words: &[String]) -> Option<Letters> {
-        let titles: Vec<_> = std::iter::once(title)
-            .chain(self.chapters.iter().map(|chapter| chapter.title.as_str()))
-            .map(str::to_lowercase)
-            .collect();
-        let summaries: Vec<_> = self
-            .chapters
-            .iter()
-            .map(|chapter| chapter.summary.to_lowercase())
-            .collect();
-        let apart = |word: &str, text: &str| {
-            let mut letters = text.chars();
-            word.chars().all(|c| letters.any(|letter| letter == c))
-        };
-        let mut found = Letters::Together;
-        for word in words {
-            let mut texts = titles.iter().chain(&summaries);
-            if texts.any(|text| text.contains(word.as_str())) {
-                continue;
-            }
-            if !titles.iter().any(|text| apart(word, text)) {
-                return None;
-            }
-            found = Letters::Apart;
-        }
-        Some(found)
+    fn find(&self, query: &Query, title: &str) -> Option<Found> {
+        let chapters = self.chapters.iter().rev();
+        let chapters = chapters.map(|chapter| (&*chapter.title, &*chapter.summary));
+        query.find(title, chapters, &self.newest)
     }
 }
 
