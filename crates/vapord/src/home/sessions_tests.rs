@@ -2,8 +2,508 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use serde_json::{Value, json};
 use vapor_core::RoutingPolicy;
-use vapor_proto::home::{Home, Login};
+use vapor_proto::TaskAttention;
+use vapor_proto::home::{Effort, Home, Login, Model, Role};
+use vapor_proto::missions;
+use vapor_search::history::{ChapterText, DigestCommit, DigestSource, DigestState, DigestText};
+
+/// A session that works in a terminal outside Rex.
+pub(crate) fn task(id: &str) -> TaskRecord {
+    TaskRecord {
+        id: id.into(),
+        prompt: "Fix the upload test".into(),
+        title: id.into(),
+        provider: ProviderKind::Claude,
+        cwd: "/work/api".into(),
+        project: "api".into(),
+        rex_session: String::new(),
+        rex_window: None,
+        rex_block: None,
+        account_id: None,
+        session_id: None,
+        pid: None,
+        state: TaskState::Working,
+        headline: String::new(),
+        created_at_secs: 10,
+        updated_at_secs: 20,
+        host_id: None,
+        tier: None,
+        model: None,
+        attention: None,
+        origin: Default::default(),
+        facets: Default::default(),
+    }
+}
+
+pub(crate) fn shown(id: &str) -> Session {
+    session(&task(id), &Panes::of(None))
+}
+
+fn daemon() -> DaemonState {
+    DaemonState::new(RoutingPolicy::default(), None, None)
+}
+
+fn put(state: &DaemonState, task: &TaskRecord) {
+    state.hold_tasks().upsert(task.clone());
+}
+
+// ---- Places and states ----
+
+fn layout() -> Layout {
+    let group = |id: &str| Group {
+        id: id.into(),
+        name: id.to_uppercase(),
+        ours: false,
+    };
+    let pane = |block: &str, group: &str, tab: Option<&str>, order| Pane {
+        block: block.into(),
+        group: group.into(),
+        tab: tab.map(Into::into),
+        order,
+        named: None,
+    };
+    Layout {
+        groups: ["web", "api", "notes"].map(group).into(),
+        panes: vec![
+            pane("b1", "api", Some("t1"), 0),
+            pane("b2", "api", None, 1),
+            pane("b3", "web", Some("t2"), 0),
+        ],
+    }
+}
+
+fn in_block(id: &str, block: &str) -> TaskRecord {
+    let mut task = task(id);
+    task.rex_block = Some(block.into());
+    task
+}
+
+#[test]
+fn a_session_stands_where_rex_shows_its_pane() {
+    let layout = layout();
+    let tab = |group: &str, tab: &str, order| Place::Rex {
+        group: group.into(),
+        tab: tab.into(),
+        order,
+    };
+    let detached = Place::Detached {
+        group: "api".into(),
+    };
+    for (layout, block, place) in [
+        (Some(&layout), Some("b1"), tab("api", "t1", 0)),
+        (Some(&layout), Some("b2"), detached),
+        // Another Rex server shows it, or it runs in a terminal without Rex.
+        (Some(&layout), Some("b9"), Place::Elsewhere),
+        (Some(&layout), None, Place::Elsewhere),
+        (None, None, Place::Elsewhere),
+        // Rex hasn't reported anything so far.
+        (None, Some("b1"), tab(SOMEWHERE, "b1", u32::MAX)),
+    ] {
+        let mut task = task("a");
+        task.rex_block = block.map(Into::into);
+        assert_eq!(Panes::of(layout).place(&task), place, "{block:?}");
+    }
+}
+
+#[test]
+fn only_groups_with_a_session_are_listed_in_rexs_order() {
+    let state = daemon();
+    put(&state, &in_block("a", "b1"));
+    put(&state, &in_block("b", "b3"));
+    let names = |layout: Option<&Layout>| -> Vec<_> {
+        let (groups, ..) = open(&state, layout);
+        groups.into_iter().map(|group| group.name).collect()
+    };
+    assert_eq!(names(Some(&layout())), ["WEB", "API"]);
+    assert_eq!(names(None), ["Rex"]);
+}
+
+#[test]
+fn what_a_session_does_decides_where_it_counts() {
+    use {AttentionKind as Asks, SessionState as Is, TaskState as Was};
+    for (was, asks, is) in [
+        (Was::Launching, None, Is::Working),
+        (Was::Working, None, Is::Working),
+        (Was::Idle, None, Is::Done),
+        (Was::Waiting, None, Is::NeedsYou),
+        (Was::Working, Some(Asks::Permission), Is::NeedsYou),
+        (Was::Idle, Some(Asks::Question), Is::NeedsYou),
+        (Was::Working, Some(Asks::Limit), WAITS),
+        (Was::Exited, Some(Asks::Permission), Is::Closed),
+        (Was::Failed, None, Is::Closed),
+    ] {
+        let mut task = task("a");
+        task.state = was;
+        task.attention = asks.map(|kind| TaskAttention {
+            kind,
+            message: String::new(),
+            since_secs: 1,
+        });
+        assert_eq!(state_of(&task), is, "{was:?}, {asks:?}");
+    }
+    // Rex can bring a closed pane back for a minute, and its program runs on until then.
+    let mut closed = task("a");
+    closed.facets.insert("vapor.ended".into(), json!("closed"));
+    assert_eq!(state_of(&closed), Is::Closed);
+    let state = daemon();
+    put(&state, &closed);
+    assert!(open(&state, None).1.is_empty());
+}
+
+#[test]
+fn the_time_moves_only_when_the_state_does() {
+    let state = daemon();
+    let report = |doing: TaskState, at: Secs| {
+        let mut task = task("a");
+        (task.state, task.updated_at_secs) = (doing, at);
+        put(&state, &task);
+        note(&state, &task);
+        open(&state, None).1[0].updated
+    };
+    assert_eq!(report(TaskState::Working, 100), 100);
+    assert_eq!(report(TaskState::Working, 160), 100);
+    assert_eq!(report(TaskState::Idle, 200), 200);
+    assert_eq!(report(TaskState::Idle, 900), 200);
+    assert_eq!(report(TaskState::Working, 950), 950);
+}
+
+#[test]
+fn a_session_names_the_model_it_runs() {
+    let runs = |provider, model: &str, choice: Value| {
+        let mut task = task("a");
+        task.provider = provider;
+        task.model = Some(model.into());
+        task.facets.insert("vapor.choice".into(), choice);
+        let session = session(&task, &Panes::of(None));
+        (session.client, session.family, session.effort)
+    };
+    let choice = |family, effort| serde_json::to_value(Started { family, effort }).unwrap();
+    let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
+    assert_eq!(
+        runs(claude, "claude-opus-5-6", Value::Null),
+        (Client::Claude, Some(Family::Opus), None)
+    );
+    assert_eq!(
+        runs(claude, "", choice(Family::Sonnet, Some(Effort::High))),
+        (Client::Claude, Some(Family::Sonnet), Some(Effort::High))
+    );
+    // The record of an OpenCode session names the client that Vapor wraps it as.
+    assert_eq!(
+        runs(claude, "", choice(Family::DeepSeek, None)),
+        (Client::OpenCode, Some(Family::DeepSeek), None)
+    );
+    // It ran out of usage on Claude and carried on with Codex.
+    assert_eq!(
+        runs(codex, "", choice(Family::Opus, Some(Effort::High))),
+        (Client::Codex, None, None)
+    );
+}
+
+#[test]
+fn a_session_that_waits_says_when_usage_returns() {
+    let model = |family, room| Model {
+        family,
+        release: None,
+        efforts: Vec::new(),
+        room,
+    };
+    let rows = [
+        ModelRow {
+            client: Client::Codex,
+            models: vec![model(Family::Sol, Room::UsedUp { until: Some(100) })],
+        },
+        ModelRow {
+            client: Client::Claude,
+            models: vec![
+                model(Family::Opus, Room::UsedUp { until: Some(500) }),
+                model(Family::Sonnet, Room::Ready),
+            ],
+        },
+    ];
+    let until = |state, family| {
+        let mut sessions = [shown("a")];
+        (sessions[0].state, sessions[0].family) = (state, family);
+        say_until(&rows, &mut sessions);
+        sessions[0].state
+    };
+    let at = |until| SessionState::WaitingForUsage { until };
+    assert_eq!(until(WAITS, Some(Family::Opus)), at(Some(500)));
+    assert_eq!(until(WAITS, Some(Family::Sonnet)), at(None));
+    assert_eq!(until(WAITS, None), at(Some(500)));
+    assert_eq!(
+        until(SessionState::Done, Some(Family::Opus)),
+        SessionState::Done
+    );
+}
+
+// ---- Chapters ----
+
+/// A daemon whose conversations have summaries.
+struct Book {
+    state: DaemonState,
+    index: SearchIndex,
+    _dir: tempfile::TempDir,
+}
+
+impl Book {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = dir.path().join("pool.json");
+        let state = DaemonState::new(RoutingPolicy::default(), Some(pool), None);
+        let path = history::path(&state.database_path().unwrap());
+        Self {
+            index: SearchIndex::open_history(&path, true).unwrap(),
+            state,
+            _dir: dir,
+        }
+    }
+
+    /// Adds a session and returns the ID of its conversation.
+    fn talk(&self, task: &mut TaskRecord, number: u32) -> String {
+        let native = format!("{number:08}-1111-1111-1111-111111111111");
+        let facet = json!({"provider": "claude", "id": native});
+        task.facets.insert(NATIVE_SESSION_FACET.into(), facet);
+        put(&self.state, task);
+        conversation(task).unwrap()
+    }
+
+    /// Writes the summary of a conversation's next turn. `ends` gives the chapter before this
+    /// turn its last title, and starts a new one.
+    fn write(&self, conversation: &str, turn: u64, title: &str, ends: Option<&str>) {
+        let host = &self.state.host_id().0;
+        let exchange = |turn: u64| format!("e_{turn:024x}");
+        let source = DigestSource {
+            session_id: conversation.into(),
+            exchange_id: exchange(turn),
+            source_revision: format!("{turn:064x}"),
+            turn,
+            previous_exchange_id: (turn > 1).then(|| exchange(turn - 1)),
+            member_exchange_ids: vec![exchange(turn)],
+            local_status: None,
+            started_at_secs: turn,
+            project: None,
+        };
+        let DigestState::Ready {
+            generation,
+            expected_previous_revision,
+            ..
+        } = self.index.prepare_digest(host, &source).unwrap()
+        else {
+            panic!("turn {turn} isn't the next one");
+        };
+        let text = |title: &str| ChapterText {
+            title: title.into(),
+            summary: format!("{title}, in full."),
+        };
+        let digest = DigestText {
+            short_turn: format!("Turn {turn} ended."),
+            chapter: text(title),
+            finalized: ends.map(text),
+        };
+        let done = self
+            .index
+            .commit_digest(
+                host,
+                &source,
+                generation,
+                expected_previous_revision,
+                digest,
+            )
+            .unwrap();
+        assert!(matches!(done, DigestCommit::Applied { .. }));
+    }
+
+    fn chapters(&self) -> Vec<(String, u32, String)> {
+        let (.., chapters) = open(&self.state, None);
+        let named = chapters.into_iter().map(|c| (c.session, c.number, c.title));
+        let mut chapters: Vec<_> = named.collect();
+        chapters.sort();
+        chapters
+    }
+}
+
+#[test]
+fn a_chapter_is_read_from_the_database_once() {
+    let book = Book::new();
+    let first = book.talk(&mut task("a"), 1);
+    let second = book.talk(&mut task("b"), 2);
+    book.write(&first, 1, "Find the race", None);
+    book.write(&second, 1, "Name the page", None);
+    let reads = || lock(&book.state.home_kept().shelf).reads;
+    for _ in 0..10 {
+        assert_eq!(book.chapters().len(), 2);
+    }
+    assert_eq!(reads(), 2);
+    // Only the conversation that changed is read again.
+    book.write(&first, 2, "Fix the race", None);
+    for _ in 0..10 {
+        assert_eq!(book.chapters()[0].2, "Fix the race");
+    }
+    assert_eq!(reads(), 3);
+}
+
+#[test]
+fn a_chapter_shows_what_was_written_last() {
+    let book = Book::new();
+    let mut task = task("a");
+    task.headline = "Reads the queue code.".into();
+    let id = book.talk(&mut task, 1);
+    assert_eq!(
+        open(&book.state, None).1[0].summary,
+        "Reads the queue code."
+    );
+
+    book.write(&id, 1, "Find the race", None);
+    book.write(&id, 2, "Fix the race", None);
+    book.write(&id, 3, "Release it", Some("Fixed the race"));
+    let (_, sessions, chapters) = open(&book.state, None);
+    assert_eq!(sessions[0].summary, "Turn 3 ended.");
+    let chapter = |number, title: &str, at| Chapter {
+        session: "a".into(),
+        number,
+        title: title.into(),
+        summary: format!("{title}, in full."),
+        at,
+    };
+    assert_eq!(
+        chapters,
+        [chapter(1, "Fixed the race", 2), chapter(2, "Release it", 3)]
+    );
+}
+
+#[test]
+fn withdrawn_text_is_gone_at_the_next_read() {
+    let book = Book::new();
+    let id = book.talk(&mut task("a"), 1);
+    book.write(&id, 1, "Private", None);
+    assert_eq!(book.chapters().len(), 1);
+    let host = &book.state.host_id().0;
+    book.index.history_forget(host, &id).unwrap();
+    let (_, sessions, chapters) = open(&book.state, None);
+    assert!(chapters.is_empty());
+    assert_eq!(sessions[0].summary, "");
+}
+
+// ---- Closed sessions ----
+
+#[test]
+fn closed_sessions_are_found_by_title_and_chapter() {
+    let book = Book::new();
+    let add = |id: &str, title: &str, talk: u32, at: Secs, doing: TaskState| {
+        let mut task = task(id);
+        (task.title, task.updated_at_secs, task.state) = (title.into(), at, doing);
+        book.talk(&mut task, talk)
+    };
+    let gone = TaskState::Exited;
+    add("uploads", "Make uploads resumable", 1, 100, gone);
+    add("uploads before", "Make uploads resumable", 1, 50, gone);
+    let pager = add("pager", "Tune the pager", 2, 200, gone);
+    book.write(&pager, 1, "Locking", None);
+    // Its conversation carries on in another session.
+    add("moved", "Name the page", 3, 300, gone);
+    add("moved here", "Name the page", 3, 10, TaskState::Idle);
+    // Vapor doesn't know its conversation, so it can't reopen it.
+    let mut lost = task("lost");
+    lost.state = gone;
+    put(&book.state, &lost);
+    // A mission lists its own sessions.
+    let mut worker = task("worker");
+    worker.state = gone;
+    let mission = missions::facet("one", Role::Worker);
+    worker.facets.insert(missions::FACET.into(), mission);
+    book.talk(&mut worker, 4);
+
+    let find = |words: &str| -> Vec<_> {
+        let (sessions, _) = closed(&book.state, words);
+        sessions.into_iter().map(|session| session.id).collect()
+    };
+    assert_eq!(find(""), ["pager", "uploads"]);
+    assert_eq!(find("RESUM"), ["uploads"]);
+    assert_eq!(find("full lock"), ["pager"]);
+    assert_eq!(find("full uploads"), [""; 0]);
+    // The letters stand together in one title and apart in the other, which is newer.
+    assert_eq!(find("up"), ["uploads", "pager"]);
+    let (sessions, chapters) = closed(&book.state, "pager");
+    assert_eq!(sessions[0].place, Place::Nowhere);
+    assert_eq!(chapters[0].title, "Locking");
+}
+
+#[test]
+fn a_search_returns_the_newest_fifty() {
+    let book = Book::new();
+    for number in 0..80 {
+        let mut task = task(&format!("session {number}"));
+        task.state = TaskState::Exited;
+        task.updated_at_secs = number.into();
+        book.talk(&mut task, number);
+    }
+    let (sessions, _) = closed(&book.state, "session");
+    assert_eq!(sessions.len(), CLOSED);
+    assert_eq!(sessions[0].id, "session 79");
+    assert_eq!(sessions[CLOSED - 1].id, "session 30");
+}
+
+// ---- Titles ----
+
+#[tokio::test]
+async fn the_first_chapter_names_a_session() {
+    let book = Book::new();
+    let id = book.talk(&mut task("a"), 1);
+    let title = async || {
+        summarized(&book.state, "a", &id).await;
+        book.state.get_task("a").unwrap().title
+    };
+    assert_eq!(title().await, "a");
+    book.write(&id, 1, "Summary unavailable", None);
+    assert_eq!(title().await, "a");
+    book.write(&id, 2, "Find the race", None);
+    assert_eq!(title().await, "Find the race");
+    // It follows the first chapter until a second one starts.
+    book.write(&id, 3, "Fix the race", None);
+    assert_eq!(title().await, "Fix the race");
+    book.write(&id, 4, "Release it", Some("Fixed the upload race"));
+    assert_eq!(title().await, "Fix the race");
+}
+
+#[test]
+fn a_name_from_a_person_or_a_mission_stays() {
+    let book = Book::new();
+    let mut task = in_block("a", "b1");
+    let id = book.talk(&mut task, 1);
+    book.write(&id, 1, "Find the race", None);
+    let mut layout = layout();
+    let better = |layout: &Layout| better_title(&book.state, Some(layout), "a", &id);
+    let found = Some(("a".to_owned(), "Find the race".to_owned()));
+    assert_eq!(better(&layout), found);
+    // An empty label is no name.
+    layout.panes[0].named = Some(" ".into());
+    assert_eq!(better(&layout), found);
+    layout.panes[0].named = Some("My upload fix".into());
+    assert_eq!(better(&layout), None);
+    assert_eq!(Panes::of(Some(&layout)).title(&task), "My upload fix");
+
+    layout.panes[0].named = None;
+    let mission = missions::facet("one", Role::Worker);
+    task.facets.insert(missions::FACET.into(), mission);
+    put(&book.state, &task);
+    assert_eq!(better(&layout), None);
+}
+
+#[tokio::test]
+async fn a_title_that_changed_meanwhile_stays() {
+    let state = daemon();
+    put(&state, &task("a"));
+    assert!(!state.retitle("a", "An older title", "New".into()).await);
+    assert!(!state.retitle("gone", "a", "New".into()).await);
+    assert_eq!(state.get_task("a").unwrap().title, "a");
+    assert!(state.retitle("a", "a", "New".into()).await);
+    let task = state.get_task("a").unwrap();
+    assert_eq!((task.title.as_str(), task.updated_at_secs), ("New", 20));
+}
+
+// ---- The question about summaries ----
 
 fn login(client: Client, state: LoginState) -> Usage {
     let mut usage = Home::empty().usage;
@@ -29,7 +529,7 @@ fn login(client: Client, state: LoginState) -> Usage {
 
 #[tokio::test]
 async fn people_are_asked_about_summaries_until_they_answer() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = daemon();
     let claude = login(Client::Claude, LoginState::Ready);
 
     // Without a Claude login there is nobody to ask.
@@ -63,7 +563,7 @@ async fn people_are_asked_about_summaries_until_they_answer() {
 
 #[tokio::test]
 async fn a_second_yes_keeps_the_limits_a_person_chose() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state = daemon();
     let db = state.vapor_store().unwrap();
     let host = &state.host_id().0;
     let own = db.set_auto_summary(host, "claude", 50, 5, 1).unwrap();

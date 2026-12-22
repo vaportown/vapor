@@ -459,6 +459,7 @@ fn lifecycle_transitions(
 struct RuntimeNotes {
     /// Wakes the feed of every open screen.
     home: crate::home::Signal,
+    home_kept: crate::home::sessions::Kept,
     health: health::Health,
     file_upload_slots: Arc<tokio::sync::Semaphore>,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
@@ -554,6 +555,7 @@ impl Default for RuntimeNotes {
     fn default() -> Self {
         Self {
             home: crate::home::Signal::default(),
+            home_kept: crate::home::sessions::Kept::default(),
             health: health::Health::default(),
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
@@ -1301,6 +1303,10 @@ impl DaemonState {
         &self.inner.runtime.home
     }
 
+    pub(crate) fn home_kept(&self) -> &crate::home::sessions::Kept {
+        &self.inner.runtime.home_kept
+    }
+
     /// Broadcasts `event` on the live event channel, updates any linked task record,
     /// and fans it out to subscribed plugins.
     pub fn emit_event(&self, event: PoolEvent) {
@@ -1636,7 +1642,10 @@ impl DaemonState {
         let seq =
             crate::events_v2::record_with(self, &event, origin, session, id, resolve, deadline);
         match &event {
-            PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
+            PoolEvent::TaskUpdated(task) => {
+                crate::home::sessions::note(self, task);
+                self.note_lifecycle(task);
+            }
             PoolEvent::TaskRemoved { task_id } => {
                 if let Ok(mut seen) = self.inner.runtime.seen.lock() {
                     seen.remove(task_id);
@@ -2162,6 +2171,24 @@ impl DaemonState {
         }
         self.after_rename(renamed, generate_art, title_changed)
             .await;
+    }
+
+    /// Gives a session a new title, unless its title changed after `old` was read.
+    pub(crate) async fn retitle(&self, id: &str, old: &str, title: String) -> bool {
+        let task = {
+            let Ok(mut tasks) = self.inner.tasks.write() else {
+                return false;
+            };
+            let Some(mut task) = tasks.get(id).filter(|task| task.title == old) else {
+                return false;
+            };
+            task.title = title;
+            tasks.upsert(task.clone());
+            task
+        };
+        self.publish_if_present(task.clone());
+        self.after_rename(task, false, true).await;
+        true
     }
 
     /// Persists a renamed task, relabels its Rex pane and refreshes requested art.
@@ -3354,6 +3381,11 @@ impl DaemonState {
             .ok()?
             .newest_for_wrapper(wrapper, include)
             .cloned()
+    }
+
+    /// Reads the session table without copying it. `read` must not lock the table again.
+    pub(crate) fn with_tasks<T>(&self, read: impl FnOnce(&TaskStore) -> T) -> Option<T> {
+        self.inner.tasks.read().ok().map(|tasks| read(&tasks))
     }
 
     pub(crate) fn count_tasks(&self, include: impl Fn(&TaskRecord) -> bool) -> usize {

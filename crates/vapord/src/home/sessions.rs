@@ -2,19 +2,556 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Sessions in Rex's order, with their chapters.
+//!
+//! The feed reads all of this again after every change. So the records and Rex's layout come
+//! from memory, and a chapter is read from the database once.
 
+use super::actions::{self, Started};
 use super::{No, Reply};
+use crate::rex_link::{self, Layout, Pane};
 use crate::state::DaemonState;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use vapor_app_core::presenter::trail_session_id;
+use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{
-    Chapter, Client, Group, HomeReply, LoginState, Refusal, SUMMARY_FUEL, Session, Summaries, Usage,
+    Chapter, Client, Family, Group, HomeReply, LoginState, ModelRow, Place, Refusal, Room,
+    SUMMARY_FUEL, Secs, Session, SessionState, Summaries, Usage,
 };
+use vapor_proto::missions::mission_of;
+use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, ProviderKind, TaskRecord, TaskState};
+use vapor_search::SearchIndex;
+use vapor_search::history::{self, DigestTurn};
 
-pub(crate) fn read(_state: &DaemonState) -> (Vec<Group>, Vec<Session>, Vec<Chapter>) {
-    (Vec::new(), Vec::new(), Vec::new())
+/// The most closed sessions that one search returns. The screen knows this number too.
+const CLOSED: usize = 50;
+
+/// The group of every session in Rex until Rex reports its layout.
+const SOMEWHERE: &str = "";
+
+const WAITS: SessionState = SessionState::WaitingForUsage { until: None };
+
+/// The open sessions and every chapter they have.
+pub(crate) fn read(state: &DaemonState) -> (Vec<Group>, Vec<Session>, Vec<Chapter>) {
+    open(state, rex_link::layout(state).as_deref())
 }
 
-pub(crate) async fn find_closed(_state: &DaemonState, _words: String) -> Reply {
-    Err(No::not_built())
+fn open(state: &DaemonState, layout: Option<&Layout>) -> (Vec<Group>, Vec<Session>, Vec<Chapter>) {
+    let panes = Panes::of(layout);
+    let (mut sessions, conversations): (Vec<_>, Vec<_>) = state
+        .with_tasks(|tasks| {
+            tasks
+                .records()
+                .filter(|task| is_here(state, task) && state_of(task) != SessionState::Closed)
+                .map(|task| (session(task, &panes), conversation(task)))
+                .unzip()
+        })
+        .unwrap_or_default();
+
+    let kept = state.home_kept();
+    let ids: Vec<_> = conversations.iter().flatten().map(String::as_str).collect();
+    let mut lanes = kept.lanes(state, &ids).into_iter();
+    let mut chapters = Vec::new();
+    for (session, conversation) in sessions.iter_mut().zip(&conversations) {
+        session.updated = kept.since(&session.id, session.state, session.updated);
+        if let Some(lane) = conversation.as_ref().and_then(|_| lanes.next()) {
+            lane.fill(session, &mut chapters);
+        }
+    }
+    // Reading the models costs something, and a session rarely waits for usage.
+    if sessions.iter().any(|session| session.state == WAITS) {
+        say_until(&super::models::read(state), &mut sessions);
+    }
+    let groups = groups(layout, &sessions);
+    (groups, sessions, chapters)
+}
+
+/// Closed sessions that can be reopened, newest first. The screen ranks what it gets, so this
+/// only has to find everything that could match.
+pub(crate) async fn find_closed(state: &DaemonState, words: String) -> Reply {
+    let state = state.clone();
+    crate::blocking::run(move || closed(&state, &words))
+        .await
+        .map(|(sessions, chapters)| HomeReply::Found { sessions, chapters })
+        .map_err(|_| No::new(Refusal::Failed, "Vapor couldn't read the closed sessions."))
+}
+
+fn closed(state: &DaemonState, words: &str) -> (Vec<Session>, Vec<Chapter>) {
+    let words: Vec<_> = words.split_whitespace().map(str::to_lowercase).collect();
+    let panes = Panes::of(None);
+    let (mut rows, mut seen) = (Vec::new(), HashSet::new());
+    state.with_tasks(|tasks| {
+        for task in tasks.records().filter(|task| is_here(state, task)) {
+            let Some(id) = conversation(task) else {
+                continue;
+            };
+            if state_of(task) != SessionState::Closed {
+                seen.insert(id);
+            } else if mission_of(task).is_none() {
+                rows.push((session(task, &panes), id));
+            }
+        }
+    });
+    rows.sort_by_key(|(session, _)| Reverse(session.updated));
+    // A conversation may have a record for each time it was resumed. The newest stands for all.
+    rows.retain(|(_, id)| seen.insert(id.clone()));
+
+    let (mut found, mut loose) = (Vec::new(), Vec::new());
+    let mut rows = rows.into_iter().peekable();
+    while found.len() < CLOSED && rows.peek().is_some() {
+        // A few at a time, so that a feed never waits until all of them are read.
+        let some: Vec<_> = rows.by_ref().take(16).collect();
+        let ids: Vec<_> = some.iter().map(|(_, id)| id.as_str()).collect();
+        let lanes = state.home_kept().lanes(state, &ids);
+        for ((session, _), lane) in some.into_iter().zip(lanes) {
+            match lane.matches(&session.title, &words) {
+                Some(Letters::Together) => found.push((session, lane)),
+                Some(Letters::Apart) => loose.push((session, lane)),
+                None => {}
+            }
+        }
+    }
+    let mut chapters = Vec::new();
+    let sessions = found
+        .into_iter()
+        .chain(loose)
+        .take(CLOSED)
+        .map(|(mut session, lane)| {
+            lane.fill(&mut session, &mut chapters);
+            session
+        })
+        .collect();
+    (sessions, chapters)
+}
+
+/// The title that people read for this session, wherever it appears.
+pub(crate) fn title(state: &DaemonState, task: &TaskRecord) -> String {
+    Panes::of(rex_link::layout(state).as_deref()).title(task)
+}
+
+/// A summary of this conversation was written. Its first chapter gives the session a better
+/// title than its prompt did.
+pub(crate) async fn summarized(state: &DaemonState, id: &str, conversation: &str) {
+    super::touch(state);
+    let reader = state.clone();
+    let (id, conversation) = (id.to_owned(), conversation.to_owned());
+    let titles = crate::blocking::run(move || {
+        let layout = rex_link::layout(&reader);
+        let (old, new) = better_title(&reader, layout.as_deref(), &id, &conversation)?;
+        Some((id, old, new))
+    });
+    if let Ok(Some((id, old, new))) = titles.await {
+        state.retitle(&id, &old, new).await;
+    }
+}
+
+/// The title a session has, and the one that its first chapter gives it. The title follows the
+/// first chapter until a second one starts. Then it stays, so that people can find it again.
+fn better_title(
+    state: &DaemonState,
+    layout: Option<&Layout>,
+    id: &str,
+    conversation: &str,
+) -> Option<(String, String)> {
+    let task = state.get_task(id)?;
+    // A mission names its own sessions, and a person may name a pane in Rex.
+    if mission_of(&task).is_some() || Panes::of(layout).named(&task).is_some() {
+        return None;
+    }
+    let lane = state.home_kept().lanes(state, &[conversation]).pop()?;
+    let mut titles = lane
+        .chapters
+        .iter()
+        .map(|chapter| &chapter.title)
+        .filter(|title| is_written(title));
+    let first = titles.next()?;
+    let better = titles.next().is_none() && *first != task.title;
+    better.then(|| (task.title, first.clone()))
+}
+
+/// Remembers when a session began to work, to wait, or to rest.
+pub(crate) fn note(state: &DaemonState, task: &TaskRecord) {
+    let kept = state.home_kept();
+    match state_of(task) {
+        SessionState::Closed => {
+            lock(&kept.since).remove(&task.id);
+        }
+        now => {
+            kept.since(&task.id, now, task.updated_at_secs);
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the feed would otherwise work out again after every change.
+#[derive(Default)]
+pub(crate) struct Kept {
+    since: Mutex<HashMap<String, (SessionState, Secs)>>,
+    shelf: Mutex<Shelf>,
+}
+
+impl Kept {
+    /// When the session came to this state. Its record's own time moves with every line that
+    /// the client reports, and a list sorted by that would never hold still.
+    fn since(&self, id: &str, state: SessionState, at: Secs) -> Secs {
+        let mut since = lock(&self.since);
+        match since.get(id) {
+            Some((same, since)) if *same == state => *since,
+            _ => {
+                since.insert(id.to_owned(), (state, at));
+                at
+            }
+        }
+    }
+
+    /// What was written about each of these conversations.
+    fn lanes(&self, state: &DaemonState, ids: &[&str]) -> Vec<Arc<Lane>> {
+        let mut shelf = lock(&self.shelf);
+        shelf.check(state);
+        let host = &state.host_id().0;
+        ids.iter().map(|id| shelf.lane(host, id)).collect()
+    }
+}
+
+/// The chapters read so far. The index stays open, because opening it costs more than reading.
+#[derive(Default)]
+struct Shelf {
+    index: Option<SearchIndex>,
+    /// Rises with every change to the index.
+    revision: u64,
+    lanes: HashMap<String, Shelved>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+#[derive(Default)]
+struct Shelved {
+    /// The index's revision when this lane was last compared with it.
+    checked: u64,
+    /// Names the lane's newest turn. It is absent when nothing may be shown.
+    tip: Option<u64>,
+    lane: Arc<Lane>,
+}
+
+impl Shelf {
+    fn check(&mut self, state: &DaemonState) {
+        let path = state.database_path().map(|db| history::path(&db));
+        let Some(path) = path.filter(|path| path.exists()) else {
+            *self = Self::default();
+            return;
+        };
+        if self.index.is_none() {
+            self.index = SearchIndex::open_history(&path, false).ok();
+        }
+        match self.index.as_ref().map(SearchIndex::history_revision) {
+            Some(Ok(revision)) => self.revision = revision,
+            // It can't be read now. Show what is known, and open it again next time.
+            _ => self.index = None,
+        }
+    }
+
+    fn lane(&mut self, host: &str, id: &str) -> Arc<Lane> {
+        let Some(index) = &self.index else {
+            let known = self.lanes.get(id).map(|known| known.lane.clone());
+            return known.unwrap_or_default();
+        };
+        let known = self.lanes.entry(id.to_owned()).or_default();
+        if known.checked == self.revision {
+            return known.lane.clone();
+        }
+        // What can't be read stays as it was, and is read again next time.
+        let Ok(tip) = index.digest_tip(host, id) else {
+            return known.lane.clone();
+        };
+        if tip.is_none() {
+            // Forgotten, withdrawn, or never written.
+            known.lane = Arc::default();
+        } else if tip != known.tip {
+            #[cfg(test)]
+            {
+                self.reads += 1;
+            }
+            let Ok(turns) = index.digest_lane(host, id) else {
+                return known.lane.clone();
+            };
+            known.lane = Arc::new(Lane::of(turns.unwrap_or_default()));
+        }
+        known.tip = tip;
+        known.checked = self.revision;
+        known.lane.clone()
+    }
+}
+
+/// What was written about one conversation.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Lane {
+    chapters: Vec<Written>,
+    /// The newest turn, in one line.
+    newest: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Written {
+    title: String,
+    summary: String,
+    at: Secs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Letters {
+    Together,
+    Apart,
+}
+
+/// Vapor writes a note where a summary would be when a turn failed or was too long.
+fn is_written(text: &str) -> bool {
+    !text.is_empty() && !text.starts_with("Summary unavailable")
+}
+
+impl Lane {
+    fn of(turns: Vec<DigestTurn>) -> Self {
+        let mut lane = Self::default();
+        for turn in turns {
+            let title = turn.chapter_title;
+            let chapter = Written {
+                title: title
+                    .or_else(|| title_from_intent(&turn.chapter_so_far))
+                    .unwrap_or_default(),
+                summary: turn.chapter_so_far,
+                at: turn.started_at_secs,
+            };
+            match lane.chapters.last_mut() {
+                // The last turn of a chapter has its title and its summary.
+                Some(last) if !turn.starts_chapter => *last = chapter,
+                _ => lane.chapters.push(chapter),
+            }
+            if is_written(&turn.short_turn) {
+                lane.newest = turn.short_turn;
+            }
+        }
+        lane
+    }
+
+    fn fill(&self, session: &mut Session, chapters: &mut Vec<Chapter>) {
+        if !self.newest.is_empty() {
+            session.summary = self.newest.clone();
+        }
+        let numbered = self.chapters.iter().zip(1..);
+        chapters.extend(numbered.map(|(chapter, number)| Chapter {
+            session: session.id.clone(),
+            number,
+            title: chapter.title.clone(),
+            summary: chapter.summary.clone(),
+            at: chapter.at,
+        }));
+    }
+
+    /// Whether every word is in the title or in a chapter. In a title, the letters of a word
+    /// may stand apart.
+    fn matches(&self, title: &str, words: &[String]) -> Option<Letters> {
+        let titles: Vec<_> = std::iter::once(title)
+            .chain(self.chapters.iter().map(|chapter| chapter.title.as_str()))
+            .map(str::to_lowercase)
+            .collect();
+        let summaries: Vec<_> = self
+            .chapters
+            .iter()
+            .map(|chapter| chapter.summary.to_lowercase())
+            .collect();
+        let apart = |word: &str, text: &str| {
+            let mut letters = text.chars();
+            word.chars().all(|c| letters.any(|letter| letter == c))
+        };
+        let mut found = Letters::Together;
+        for word in words {
+            let mut texts = titles.iter().chain(&summaries);
+            if texts.any(|text| text.contains(word.as_str())) {
+                continue;
+            }
+            if !titles.iter().any(|text| apart(word, text)) {
+                return None;
+            }
+            found = Letters::Apart;
+        }
+        Some(found)
+    }
+}
+
+/// Where Rex shows each pane, by its block. It is absent before Rex's first report.
+struct Panes<'a>(Option<HashMap<&'a str, &'a Pane>>);
+
+impl<'a> Panes<'a> {
+    fn of(layout: Option<&'a Layout>) -> Self {
+        Self(layout.map(|layout| {
+            let panes = layout.panes.iter();
+            panes.map(|pane| (pane.block.as_str(), pane)).collect()
+        }))
+    }
+
+    fn pane(&self, task: &TaskRecord) -> Option<&'a Pane> {
+        let block = task.rex_block.as_deref()?;
+        self.0.as_ref()?.get(block).copied()
+    }
+
+    /// The name that a person gave the session in Rex.
+    fn named(&self, task: &TaskRecord) -> Option<&'a str> {
+        let name = self.pane(task)?.named.as_deref()?.trim();
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn title(&self, task: &TaskRecord) -> String {
+        let named = self.named(task).unwrap_or_default();
+        [named, &task.title, &task.project]
+            .into_iter()
+            .map(str::trim)
+            .find(|name| !name.is_empty())
+            .unwrap_or("Untitled session")
+            .to_owned()
+    }
+
+    fn place(&self, task: &TaskRecord) -> Place {
+        let Some(block) = &task.rex_block else {
+            return Place::Elsewhere;
+        };
+        match self.pane(task) {
+            Some(pane) => match &pane.tab {
+                Some(tab) => Place::Rex {
+                    group: pane.group.clone(),
+                    tab: tab.clone(),
+                    order: pane.order,
+                },
+                None => Place::Detached {
+                    group: pane.group.clone(),
+                },
+            },
+            None if self.0.is_none() => Place::Rex {
+                group: SOMEWHERE.into(),
+                tab: task.rex_window.as_ref().unwrap_or(block).clone(),
+                order: u32::MAX,
+            },
+            // Another Rex server shows it.
+            None => Place::Elsewhere,
+        }
+    }
+}
+
+/// The groups that hold a session, in Rex's order.
+fn groups(layout: Option<&Layout>, sessions: &[Session]) -> Vec<Group> {
+    let used: HashSet<_> = sessions
+        .iter()
+        .filter_map(|session| match &session.place {
+            Place::Rex { group, .. } | Place::Detached { group } => Some(group.as_str()),
+            Place::Elsewhere | Place::Nowhere => None,
+        })
+        .collect();
+    let somewhere = used.contains(SOMEWHERE).then(|| Group {
+        id: SOMEWHERE.into(),
+        name: "Rex".into(),
+        ours: false,
+    });
+    layout
+        .into_iter()
+        .flat_map(|layout| &layout.groups)
+        .filter(|group| used.contains(group.id.as_str()))
+        .cloned()
+        .chain(somewhere)
+        .collect()
+}
+
+/// The table may hold records of another machine.
+fn is_here(state: &DaemonState, task: &TaskRecord) -> bool {
+    task.host_id
+        .as_ref()
+        .is_none_or(|host| host == state.host_id())
+}
+
+fn state_of(task: &TaskRecord) -> SessionState {
+    // The program in a closed pane runs on for a minute, so that Rex can bring the pane back.
+    if actions::ended(task).is_some() {
+        return SessionState::Closed;
+    }
+    match (task.state, task.attention.as_ref().map(|a| a.kind)) {
+        (TaskState::Exited | TaskState::Failed, _) => SessionState::Closed,
+        (_, Some(AttentionKind::Limit)) => WAITS,
+        (_, Some(_)) | (TaskState::Waiting, None) => SessionState::NeedsYou,
+        (TaskState::Launching | TaskState::Working, None) => SessionState::Working,
+        (TaskState::Idle, None) => SessionState::Done,
+    }
+}
+
+/// The ID that a session's chapters are stored under. It names the conversation, because one
+/// conversation can run in several sessions.
+fn conversation(task: &TaskRecord) -> Option<String> {
+    let native = task.facets.get(NATIVE_SESSION_FACET)?;
+    trail_session_id(native["provider"].as_str()?, native["id"].as_str()?)
+}
+
+fn session(task: &TaskRecord, panes: &Panes) -> Session {
+    let runs = match task.provider {
+        ProviderKind::Claude => Client::Claude,
+        ProviderKind::Codex => Client::Codex,
+        ProviderKind::Antigravity => Client::Antigravity,
+    };
+    // A session that moved to another client doesn't run the model it started with.
+    let started = Started::of(task)
+        .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()));
+    let client = started
+        .as_ref()
+        .map_or(runs, |started| started.family.client());
+    let state = state_of(task);
+    let (mission, role) = mission_of(task).unzip();
+    Session {
+        id: task.id.clone(),
+        title: panes.title(task),
+        client,
+        family: match &started {
+            Some(started) => Some(started.family),
+            None => family(task.model.as_deref().unwrap_or_default(), client),
+        },
+        effort: started.and_then(|started| started.effort),
+        folder: task.cwd.clone(),
+        state,
+        place: match state {
+            SessionState::Closed => Place::Nowhere,
+            _ => panes.place(task),
+        },
+        started: task.created_at_secs,
+        updated: task.updated_at_secs,
+        summary: task.headline.clone(),
+        mission: mission.map(str::to_owned),
+        role,
+    }
+}
+
+/// The family that a model's name mentions, such as `claude-opus-5-6`.
+fn family(model: &str, client: Client) -> Option<Family> {
+    Family::ALL.into_iter().find(|family| {
+        family.client() == client
+            && model
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word.eq_ignore_ascii_case(family.name()))
+    })
+}
+
+/// Says when usage returns, for the sessions that wait for it.
+fn say_until(rows: &[ModelRow], sessions: &mut [Session]) {
+    let waiting = sessions.iter_mut().filter(|session| session.state == WAITS);
+    for session in waiting {
+        let until = rows
+            .iter()
+            .filter(|row| row.client == session.client)
+            .flat_map(|row| &row.models)
+            .filter(|model| session.family.is_none_or(|family| family == model.family))
+            .find_map(|model| match model.room {
+                Room::UsedUp { until } => until,
+                Room::Ready | Room::NoLogin => None,
+            });
+        session.state = SessionState::WaitingForUsage { until };
+    }
 }
 
 /// Nobody is asked before one of their logins could pay.
