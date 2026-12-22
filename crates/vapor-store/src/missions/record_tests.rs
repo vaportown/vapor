@@ -351,7 +351,11 @@ fn a_mission_that_comes_back_from_the_archive_to_be_read_stays_paused() {
     assert_eq!((read.status, read.check_at), (Status::Paused, None));
     assert_eq!(read.status_line, RESUME);
     assert!(db.managed_missions().unwrap().is_empty());
-    assert_eq!(set(MissionAct::Pause), read, "looking twice is looking once");
+    assert_eq!(
+        set(MissionAct::Pause),
+        read,
+        "looking twice is looking once"
+    );
     let on = set(MissionAct::Resume);
     assert_eq!((on.status, on.check_at), (Status::Active, Some(NOW)));
     assert_eq!(on.status_line, "");

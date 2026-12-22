@@ -249,6 +249,7 @@ fn scoped_router(
             .merge(crate::events_v2::guarded_read(
                 crate::prompt_history::routes()
                     .merge(crate::home::routes())
+                    .merge(crate::home::missions::routes())
                     .merge(crate::routing_preview::review_routes())
                     .merge(crate::state::rex_panes::routes())
                     .merge(crate::panel::routes())
