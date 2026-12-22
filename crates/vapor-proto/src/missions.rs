@@ -7,7 +7,7 @@
 //! a next check, and that is what keeps it from stopping. Times are Unix seconds.
 
 use crate::TaskRecord;
-use crate::home::{Client, Effort, Family, Role, Secs};
+use crate::home::{Client, Effort, Family, MissionAct, MissionState, Role, Secs, SessionState};
 use serde::{Deserialize, Serialize};
 
 pub mod edit;
@@ -87,6 +87,16 @@ pub fn mission_of(session: &TaskRecord) -> Option<(&str, Role)> {
         _ => Role::Worker,
     };
     Some((facet["mission_id"].as_str()?, role))
+}
+
+/// A session's short name within its mission: `w2`, or `chat`. A session that is opened again
+/// keeps it. Sessions from before 0.8 have none.
+pub fn short_name<'a>(mission: &str, session: &'a str) -> Option<&'a str> {
+    session
+        .strip_prefix(mission)?
+        .strip_prefix('-')?
+        .split('-')
+        .next()
 }
 
 /// Who wrote a log entry. Stored and sent as `person`, `manager`, `vapor`, `chat`, `worker`,
@@ -222,6 +232,138 @@ pub struct ManagerAnswer {
     pub done: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Act>,
+}
+
+/// How often a mission starts a worker with its brief.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Schedule {
+    Off,
+    /// `next` sets the time of day that every later start keeps.
+    Every {
+        secs: u64,
+        next: Secs,
+    },
+}
+
+/// What to change about a mission. Absent means unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Edit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Schedule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_workers: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<Family>>,
+}
+
+// ---- The commands ----
+
+/// Where `vapor mission` sends a [`Request`].
+pub const ROUTE: &str = "/v1/mission";
+
+/// What a `vapor mission` command asks for. `mission` is an ID, or a title that only one
+/// mission has. Absent, it is the mission of the session that asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Request {
+    List {
+        /// Archived missions too.
+        all: bool,
+    },
+    Show {
+        mission: Option<String>,
+        /// How many of the newest log entries to show.
+        log: u32,
+    },
+    /// Writes to the log of the mission that asks, or to that of another one.
+    Log {
+        to: Option<String>,
+        kind: EntryKind,
+        text: String,
+        /// Sending the same key again writes nothing.
+        key: String,
+    },
+    Edit {
+        mission: Option<String>,
+        edit: Edit,
+    },
+    Set {
+        mission: Option<String>,
+        act: MissionAct,
+    },
+    StartWorker {
+        mission: Option<String>,
+        brief: String,
+        /// Absent, Vapor takes the first model that the mission may use.
+        model: Option<Family>,
+        effort: Option<Effort>,
+    },
+    TellWorker {
+        mission: Option<String>,
+        worker: String,
+        text: String,
+    },
+    StopWorker {
+        mission: Option<String>,
+        worker: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum Reply {
+    Missions {
+        missions: Vec<Shown>,
+    },
+    Mission {
+        mission: Box<Shown>,
+    },
+    /// The number of the new log entry.
+    Logged {
+        seq: u64,
+    },
+    /// The worker's short name.
+    Worker {
+        name: String,
+    },
+    Refused {
+        say: String,
+    },
+}
+
+/// A mission as the commands print it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    #[serde(flatten)]
+    pub mission: MissionRecord,
+    pub state: MissionState,
+    pub workers: Vec<Worker>,
+    /// The newest entries, in the order they were written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<Entry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worker {
+    /// Such as `w2`.
+    pub name: String,
+    pub model: Family,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    pub brief: String,
+    /// Absent while it waits for a place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<SessionState>,
 }
 
 // ---- The Missions before 0.8. They go once the move is in place. ----
