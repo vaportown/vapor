@@ -252,21 +252,21 @@ fn a_message_that_nobody_reads_comes_back() {
 fn a_new_brief_is_in_the_log_and_is_looked_at_at_once() {
     let db = store();
     let mission = start(&db, "a");
-    let edit = |edit: MissionEdit| {
+    let edit = |edit: Edit| {
         db.edit_mission(&mission.id, &edit, Author::Chat, Some("m-chat"), NOW + 5)
             .unwrap()
     };
-    let same = edit(MissionEdit {
+    let same = edit(Edit {
         title: Some("Another name".into()),
         brief: Some(mission.brief.clone()),
-        ..MissionEdit::default()
+        ..Edit::default()
     });
     assert_eq!(same.brief_revision, mission.brief_revision);
     assert_eq!(same.check_at, mission.check_at);
 
-    let new = edit(MissionEdit {
+    let new = edit(Edit {
         brief: Some("Ship it on Friday.".into()),
-        ..MissionEdit::default()
+        ..Edit::default()
     });
     assert!(new.brief_revision > mission.brief_revision);
     assert_eq!(new.check_at, Some(NOW + 5));
@@ -281,9 +281,12 @@ fn a_schedule_keeps_its_rhythm_through_checks_and_pauses() {
     let db = store();
     let id = start(&db, "a").id;
     let day = 86_400;
-    let edit = MissionEdit {
-        schedule: Some(Some((day, NOW + 10))),
-        ..MissionEdit::default()
+    let edit = Edit {
+        schedule: Some(Schedule::Every {
+            secs: day,
+            next: NOW + 10,
+        }),
+        ..Edit::default()
     };
     let mission = db
         .edit_mission(&id, &edit, Author::Person, None, NOW)
@@ -328,12 +331,64 @@ fn a_paused_mission_waits_and_an_archived_one_takes_its_questions_back() {
 
     set(MissionAct::Archive);
     assert!(open_questions(&db).is_empty());
-    assert!(db.set_mission(HOST, id, MissionAct::Resume, NOW).is_err());
     let mut quiet = step(&db.mission_record(id).unwrap().unwrap());
     quiet.busy = false;
     db.step_mission(HOST, &quiet, NOW).unwrap();
     assert!(db.managed_missions().unwrap().is_empty());
-    assert_eq!(set(MissionAct::Reopen).status, Status::Active);
+    let reopened = set(MissionAct::Reopen);
+    assert_eq!(reopened.status, Status::Active);
+    assert_eq!(reopened.check_at, Some(NOW + 60 + FIRST_CHECK_SECS));
+}
+
+// Looking at an old mission must not start anything.
+#[test]
+fn a_mission_that_comes_back_from_the_archive_to_be_read_stays_paused() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let set = |act| db.set_mission(HOST, &id, act, NOW).unwrap();
+    set(MissionAct::Archive);
+    let read = set(MissionAct::Pause);
+    assert_eq!((read.status, read.check_at), (Status::Paused, None));
+    assert_eq!(read.status_line, RESUME);
+    assert!(db.managed_missions().unwrap().is_empty());
+    assert_eq!(
+        set(MissionAct::Pause),
+        read,
+        "looking twice is looking once"
+    );
+    let on = set(MissionAct::Resume);
+    assert_eq!((on.status, on.check_at), (Status::Active, Some(NOW)));
+    assert_eq!(on.status_line, "");
+}
+
+#[test]
+fn the_list_has_the_newest_lines_of_each_log() {
+    let db = store();
+    let (one, two) = (start(&db, "a"), start(&db, "b"));
+    for text in ["First.", "Second.", "Third."] {
+        let line = line(Author::Person, EntryKind::Note, text);
+        db.add_to_mission(&one.id, &line, NOW + 5).unwrap();
+    }
+    let lines = |of: &Listed| of.log.iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+    let all = db.list_missions(None, 2).unwrap();
+    assert_eq!(all[0].mission.id, one.id, "it changed last");
+    assert_eq!(lines(&all[0]), ["Second.", "Third."]);
+    assert_eq!(all[0].manager, "{}");
+    let found = db.list_missions(Some(&two.id), 2).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(lines(&found[0]), ["Ship the new version."]);
+}
+
+fn answer(db: &VaporStore, row: &NotificationRow, action: &str, value: Option<&str>) {
+    let given = Given {
+        action: action.into(),
+        value: value.map(Into::into),
+        text: None,
+    };
+    let answer = Step::Answer { given, seen: None };
+    db.notification_step(by_vapor(HOST, NOW + 9), &row.id, &answer)
+        .unwrap()
+        .unwrap();
 }
 
 #[test]
@@ -341,24 +396,66 @@ fn an_answer_reaches_the_log_with_the_question_that_it_closes() {
     let db = store();
     let mission = start(&db, "a");
     let mut asks = step(&mission);
-    asks.asks = vec![question("db")];
+    asks.asks = vec![question("db"), question("again")];
     db.step_mission(HOST, &asks, NOW).unwrap();
-    let row = open_questions(&db).remove(0);
-    let given = Given {
-        action: "choose".into(),
-        value: Some("SQLite".into()),
-        text: None,
-    };
-    let answer = Step::Answer { given, seen: None };
-    db.notification_step(by_vapor(HOST, NOW + 9), &row.id, &answer)
-        .unwrap()
-        .unwrap();
+    let rows = open_questions(&db);
+    answer(&db, &rows[0], "choose", Some("SQLite"));
+    answer(&db, &rows[1], "dismiss", None);
     let seen = db.managed_mission(&mission.id).unwrap().unwrap();
-    let last = seen.unread.last().unwrap();
+    let [.., first, second] = seen.unread.as_slice() else {
+        panic!("{:?}", seen.unread)
+    };
     assert_eq!(
-        (&last.author, last.kind),
+        (&first.author, first.kind),
         (&Author::Person, EntryKind::Answer)
     );
-    assert_eq!(last.text, "Which database?\n\nAnswer: SQLite");
-    assert_eq!(last.at, NOW + 9);
+    assert_eq!(first.text, "Which database?\n\nAnswer: SQLite");
+    assert_eq!(first.at, NOW + 9);
+    assert!(second.text.ends_with("without an answer."));
+}
+
+// The hook runs in the transaction that keeps the person's answer, so it may never fail.
+#[test]
+fn an_answer_is_kept_when_there_is_no_mission_to_tell() {
+    let db = store();
+    for (key, mission) in [("a", None), ("b", Some("gone"))] {
+        let mut content = question("db").content("m");
+        content.refs.mission = mission.map(Into::into);
+        db.open_notification(by_vapor(HOST, NOW), &format!("ntf_{key}"), key, content)
+            .unwrap()
+            .unwrap();
+    }
+    for row in open_questions(&db) {
+        answer(&db, &row, "choose", Some("SQLite"));
+    }
+    assert!(open_questions(&db).is_empty());
+}
+
+#[test]
+fn a_question_outlives_the_session_that_asked_it() {
+    let db = store();
+    let id = start(&db, "a").id;
+    for (name, facet) in [("m-w1", true), ("other", false)] {
+        let mut task = session(&id, Role::Worker, name);
+        if !facet {
+            task.facets.clear();
+        }
+        db.upsert_task(&task).unwrap();
+        let mut content = question("db").content("m");
+        content.refs = Refs {
+            session: Some(name.into()),
+            ..Refs::default()
+        };
+        let key = format!("session/{name}/ask/db");
+        db.open_notification(by_vapor(HOST, NOW), &format!("ntf_{name}"), &key, content)
+            .unwrap()
+            .unwrap();
+        db.sync_session_needs(by_vapor(HOST, NOW), name, None, true)
+            .unwrap();
+    }
+    let open = open_questions(&db);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].content.refs.mission, Some(id.clone()));
+    db.set_mission(HOST, &id, MissionAct::Archive, NOW).unwrap();
+    assert!(open_questions(&db).is_empty());
 }

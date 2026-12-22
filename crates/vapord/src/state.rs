@@ -3853,15 +3853,19 @@ impl DaemonState {
                 Ok(true)
             })
         };
+        // The conversation goes with the new record, so a resume that never starts can itself
+        // be resumed. So does its mission, or the mission would lose its chat.
+        let mission = vapor_proto::missions::FACET;
+        let facets = [
+            Some((vapor_proto::RESUME_FACET.to_owned(), resume)),
+            Some((vapor_proto::NATIVE_SESSION_FACET.to_owned(), native)),
+            lost.facets
+                .get(mission)
+                .map(|facet| (mission.to_owned(), facet.clone())),
+        ];
         let keyed = Keyed {
             id: new_id.clone(),
-            // The conversation goes with the new record, so a resume that never starts
-            // can itself be resumed.
-            facets: [
-                (vapor_proto::RESUME_FACET.to_owned(), resume),
-                (vapor_proto::NATIVE_SESSION_FACET.to_owned(), native),
-            ]
-            .into(),
+            facets: facets.into_iter().flatten().collect(),
             record,
             fixed_route: true,
         };
