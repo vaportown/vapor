@@ -2,9 +2,9 @@
 
 Vapor is one terminal screen that runs in [Rex](https://www.superlogical.com/rex). You start coding agents from it, answer them, find them again, and see how much usage you have left.
 
-Each sentence below has a name. A test that proves one names it in a comment, such as `// [queue.answer-once]`, or in its own name, such as `queue_answer_once_after_a_lost_reply`. `python3 scripts/spec.py` lists the sentences without a test. A change that makes a sentence false changes the sentence too.
+Each sentence below has a name. A test that proves one names it in a comment, such as `// [queue.answer-once]`, or starts its own name with it, such as `queue_answer_once_after_a_lost_reply`. `python3 scripts/spec.py` lists the sentences without a test. A change that makes a sentence false changes the sentence too.
 
-A **client** is the program that runs an agent: Claude Code, Codex, Antigravity, or OpenCode. A **login** is one AI subscription set up on this machine. A **mission** is work that goes on until you stop it. Its **manager** is a small program that wakes a model when something needs judgment.
+A **client** is the program that runs an agent: Claude Code, Codex, Antigravity, or OpenCode. A **login** is one AI subscription set up on this machine. OpenCode uses none, so Vapor never moves its sessions or answers their permission requests. A **judge** is a model, on another of your logins if one is ready, that says whether one request is safe. A **mission** is work that goes on until you stop it. Its **manager** is a small program that wakes a model when something needs judgment.
 
 ## The screen
 
@@ -13,8 +13,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - A click or a tap can do everything that a key can do on a row. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
 - The prompt, the choice under it, and the answers fit at 40, 60, and 80 columns. `[screen.widths]`
-- The first frame appears within 50 ms, and a key press shows within 8 ms. `[screen.fast]`
-- While nothing changes, the screen writes nothing. `[screen.idle]`
+- The first frame appears within 50 ms, a key press shows within 8 ms, and an unchanged screen writes nothing. `[screen.fast]`
 - After a restart, the unsent prompt and the choice are back. `[screen.restart]`
 - A session that asks for something only a person may do is refused. `[screen.person-only]`
 
@@ -34,13 +33,15 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 ## Needs you
 
 - The first item shows who asks, the whole request, and its answers. `[queue.first]`
-- After an answer, the next item takes its place, and the rows are gone when nobody waits. `[queue.next]`
-- The count under it opens the list of everything that needs you. `[queue.list]`
+- After an answer, the next item takes its place, and the count under it opens the list of them all. `[queue.next]`
 - Only Enter or a tap sends an answer, and a new item never takes the text cursor. `[queue.person-answers]`
 - An answer reaches the prompt it was given for, and reaches it once. `[queue.answer-once]`
 - When the prompt has changed or someone answered first, Vapor sends nothing and says why. `[queue.changed]`
 - The answers to a long command or a change to files appear after all of it was on screen. `[queue.show-all]`
 - A prompt that Vapor can't read with certainty offers no answers and opens in its pane. `[queue.unsure]`
+- In a new session, the client's own review, a fixed rule, or a judge can allow a permission request once, without you. `[approvals.judge]`
+- Vapor never refuses a request: the rest waits here for you, and fixed rules keep money, secrets, and big deletes from the judge. `[approvals.person]`
+- `--approvals off` or `approvals.json` turns this off, and then every request waits here for you. `[approvals.off]`
 
 ## Sessions
 
@@ -78,9 +79,10 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 ## Behind the screen
 
 - At a usage limit, a session goes on in the same pane with another login of its client that has room. `[limit.switch]`
+- When no login of its client has room, the session goes on in another client, unless you reopened it. `[limit.other-client]`
+- When no login is left to move to, the session waits until one has room, at the first reset or sooner. `[limit.wait]`
 - The old process stops only after the new one is ready and the limit is confirmed again. `[limit.safe]`
 - Text you typed and didn't send survives the switch. `[limit.draft]`
-- With no login left, the session waits for the first reset. `[limit.wait]`
 - Output from an agent can't crash the terminal reader or make it read outside its memory. `[terminal.safe]`
 - `vapor land` merges a pull request only at the commit whose checks passed. `[land.commit]`
 - Vapor installs only a release with a valid signature, and leaves one that was withdrawn. `[update.signed]`
