@@ -331,8 +331,8 @@ impl Screen {
                 self.scroll.free = true;
                 self.scroll.offset = self.scroll.offset.saturating_add_signed(isize::from(by));
             }
-            // The painter reads these.
-            Input::Ink(_) | Input::Paper(_) | Input::NewColors => {}
+            // What the terminal says about itself is for the painter.
+            Input::Ink(_) | Input::Paper(_) | Input::NewColors | Input::Pictures => {}
         }
     }
 

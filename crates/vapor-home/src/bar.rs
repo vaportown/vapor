@@ -4,11 +4,27 @@
 //! Usage bars.
 
 use crate::grid::Safe;
-use crate::theme::{Look, Theme};
+use crate::pictures::Picture;
+use crate::theme::{Colors, Look, Theme};
 use crate::view::Tone;
 
 /// A bar with this little left is drawn as a warning.
 const LITTLE: u8 = 10;
+
+/// The bar as a picture.
+pub fn picture(left: u8, pace: Option<u8>, width: u16, colors: Colors) -> Picture {
+    Picture::Bar {
+        cells: width,
+        left,
+        pace,
+        fill: if left <= LITTLE {
+            colors.alarm()
+        } else {
+            colors.shade(0.82)
+        },
+        rest: colors.shade(0.15),
+    }
+}
 
 /// The bar as a thin line: heavy for what is left, light for what is used. Each cell shows
 /// two halves. Every run of cells has its place, its text, and its look.
@@ -53,14 +69,9 @@ pub fn cells(left: u8, pace: Option<u8>, width: u16, theme: &Theme) -> Vec<(u16,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::Depth;
 
     fn drawn(left: u8, pace: Option<u8>, width: u16) -> String {
-        let theme = Theme {
-            colors: None,
-            depth: Depth::Full,
-        };
-        cells(left, pace, width, &theme)
+        cells(left, pace, width, &Theme::default())
             .iter()
             .map(|(_, text, _)| text.as_str())
             .collect()
