@@ -2132,9 +2132,6 @@ impl DaemonState {
 }
 
 #[cfg(test)]
-pub(crate) use tests::FakeRex;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tokens::Writer;

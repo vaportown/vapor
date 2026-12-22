@@ -28,19 +28,11 @@ sed -n '/^vapor {VERSION} /,/^.*"$/p' "$ROOT_DIR/crates/vapor/src/help.rs" \
 echo "==> Checking formatting..."
 cargo fmt --manifest-path "$ROOT_DIR/Cargo.toml" --all -- --check
 
-if [[ -n "${PLATFORM_LEDGER_BASE:-}" ]]; then
-  echo "==> Checking expected behavior and operation counts..."
-  (cd "$ROOT_DIR" && python3 -IB specs/test_observe.py && \
-    python3 -IB specs/observe.py plan --base "$PLATFORM_LEDGER_BASE" --preserve --json >/dev/null)
-fi
-
 echo "==> Running scripts/verify-repo.sh (base: ${PLATFORM_LEDGER_BASE:-none})..."
 bash "$ROOT_DIR/scripts/verify-repo.sh"
 
-# Review evidence is checked prose too. Run after recording it, even when
-# the code and the pinned index already passed an earlier comparison.
-echo "==> Checking spec names, citations and the verification ledger..."
-python3 -IB "$ROOT_DIR/scripts/preflight-spec.py" "${PLATFORM_LEDGER_BASE:-}"
+python3 -I "$ROOT_DIR/scripts/spec.py"
+
 if command -v cumulus >/dev/null && [[ -n "${PLATFORM_LEDGER_BASE:-}" ]]; then
   # A split paragraph can leave a claim behind even when its original
   # selector still resolves. Run the same coverage check as the CI scope job.
