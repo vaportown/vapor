@@ -131,7 +131,6 @@ pub(crate) async fn apply(
             }
         }
         receipt.overlapping_tasks = visible;
-        state.sync_wake().notify_one();
         Ok(receipt)
     })
     .await

@@ -17,7 +17,6 @@ use std::path::Path;
 const LONG_RUN: &[&str] = &[
     "account_fixture_rejects_an_external_home_before_writing",
     "import_accounts_is_insert_only_and_preserves_existing_state",
-    "reviewed_sessions::packaged_reader_finds_a_moved_row_and_withholds_a_retired_revision",
     "the_first_terminal_topic_names_the_session_and_its_pane",
 ];
 
