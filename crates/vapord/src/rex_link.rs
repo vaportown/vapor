@@ -3,11 +3,41 @@
 
 //! One open connection to Rex. It always holds the current layout, and it brings a pane
 //! forward without starting a program.
+//!
+//! The script `rex_link.lua` runs under `rex do` for as long as the daemon does. It prints the
+//! layout after each change, and carries out the commands that it reads from a named pipe. One
+//! thread starts the script, reads what it prints, and starts it again after it ends.
 
 use crate::home::No;
 use crate::state::DaemonState;
-use std::sync::Arc;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, watch};
+use vapor_os::private_file;
 use vapor_proto::home::{Group, Refusal, Rex};
+
+const SCRIPT: &str = include_str!("rex_link.lua");
+
+/// The API revision of the oldest Rex that has everything the script calls.
+const OLDEST: u32 = 26;
+
+/// How long a jump may take before Vapor says that Rex didn't answer.
+const JUMP: Duration = Duration::from_secs(6);
+/// Rex starts a login shell for a new pane, which can be slow.
+const OPEN: Duration = Duration::from_secs(20);
+/// How long a request waits for a connection that is on its way.
+const SOON: Duration = Duration::from_secs(3);
+/// The most commands that Rex may still owe an answer. A named pipe holds more than this, so
+/// writing to it never blocks.
+const OWED: usize = 16;
 
 /// A pane that Rex reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,9 +60,24 @@ pub(crate) struct Layout {
     pub(crate) panes: Vec<Pane>,
 }
 
+impl Layout {
+    pub(crate) fn pane(&self, block: &str) -> Option<&Pane> {
+        self.panes.iter().find(|pane| pane.block == block)
+    }
+
+    fn name(&self, group: &str) -> &str {
+        let mut groups = self.groups.iter();
+        groups
+            .find(|known| known.id == group)
+            .map_or("", |known| known.name.as_str())
+    }
+}
+
 /// What to run in a new pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NewPane {
+    /// The same key never opens two panes.
+    pub(crate) key: String,
     pub(crate) group: OurGroup,
     pub(crate) title: String,
     pub(crate) folder: String,
@@ -46,25 +91,614 @@ pub(crate) enum OurGroup {
     Missions,
 }
 
-pub(crate) fn status(_state: &DaemonState) -> Rex {
-    Rex::NotRunning
+impl OurGroup {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Sessions => "Vapor",
+            Self::Missions => "Missions",
+        }
+    }
+}
+
+/// What came of a new pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Opened {
+    Pane { group: String, block: String },
+    /// Rex got the request, and nobody knows what it did. The pane may still appear.
+    Unsure,
+}
+
+pub(crate) fn status(state: &DaemonState) -> Rex {
+    *state.rex_link().rex.borrow()
 }
 
 /// The layout that Rex reported last, or none before the first report.
-pub(crate) fn layout(_state: &DaemonState) -> Option<Arc<Layout>> {
-    None
+pub(crate) fn layout(state: &DaemonState) -> Option<Arc<Layout>> {
+    state.rex_link().now().layout.clone()
+}
+
+/// Refuses in words when Rex can't take a request.
+pub(crate) async fn ready(state: &DaemonState) -> Result<(), No> {
+    let link = state.rex_link();
+    let mut rex = link.rex.subscribe();
+    if *rex.borrow() != Rex::Connected
+        && let Some(hurry) = &link.now().hurry
+    {
+        // It may be full, and then the thread is awake.
+        let _ = hurry.try_send(());
+    }
+    let settled = rex.wait_for(|rex| *rex != Rex::Connecting);
+    let rex = match tokio::time::timeout(SOON, settled).await {
+        Ok(Ok(rex)) => *rex,
+        _ => Rex::Connecting,
+    };
+    let say = match rex {
+        Rex::Connected => return Ok(()),
+        Rex::Connecting => return Err(silent()),
+        Rex::NotRunning => "Rex isn't running. Open Rex, then try again.",
+        Rex::NotInstalled => {
+            "Rex isn't installed. Get it from superlogical.com/rex, then try again."
+        }
+        Rex::TooOld => "This Rex is too old for Vapor. Update Rex, then try again.",
+    };
+    Err(No::new(Refusal::Rex, say))
 }
 
 /// Brings a pane forward. `from` is the block that shows Vapor's screen.
-pub(crate) async fn focus(
-    _state: &DaemonState,
-    _block: &str,
-    _from: Option<&str>,
-) -> Result<(), No> {
-    Err(No::new(Refusal::Rex, "Vapor isn't connected to Rex."))
+pub(crate) async fn focus(state: &DaemonState, block: &str, from: Option<&str>) -> Result<(), No> {
+    ready(state).await?;
+    let link = state.rex_link();
+    let gone = || No::new(Refusal::Gone, "That session's pane is closed.");
+    let layout = layout(state).unwrap_or_default();
+    let pane = layout.pane(block).ok_or_else(gone)?;
+    // Within a group, Rex's app follows by itself.
+    let here = from
+        .and_then(|from| layout.pane(from))
+        .is_some_and(|from| from.group == pane.group);
+    let ask = json!({"group": pane.group, "block": block, "tab": pane.tab, "show": !here});
+    let done = match link.ask(JUMP, "focus", ask).await {
+        Ok(done) => done,
+        Err(Miss::No(why)) if missing(&why) => return Err(gone()),
+        Err(Miss::No(why)) => {
+            eprintln!("vapord: Rex didn't focus a pane: {why}");
+            return Err(No::new(
+                Refusal::Rex,
+                "Rex couldn't bring that pane forward.",
+            ));
+        }
+        Err(Miss::Unsent | Miss::Lost) => return Err(silent()),
+    };
+    if here || done["shown"] == true {
+        return Ok(());
+    }
+    let name = layout.name(&pane.group);
+    let why = done["why"].as_str().unwrap_or_default();
+    if why.contains("code=refused") {
+        return Err(No::new(
+            Refusal::RemoteControl,
+            format!(
+                "The session is in the group \"{name}\". To let Vapor switch groups, turn on \
+                 Remote Control in Rex under Settings > General > Client Info."
+            ),
+        ));
+    }
+    if !why.is_empty() {
+        eprintln!("vapord: Rex didn't switch groups: {why}");
+    }
+    Err(No::new(
+        Refusal::Rex,
+        format!("Rex didn't switch groups. The session is in the group \"{name}\"."),
+    ))
 }
 
-/// Opens a pane in the background and returns its block.
-pub(crate) async fn open(_state: &DaemonState, _pane: NewPane) -> Result<String, No> {
-    Err(No::new(Refusal::Rex, "Vapor isn't connected to Rex."))
+/// Opens a pane in the background, in a tab of its own. An error means that nothing opened and
+/// nothing will. Hold [`DaemonState::session_turn`] around it.
+pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, No> {
+    ready(state).await?;
+    let link = state.rex_link();
+    let file = marks_file(&state.effective_home_dir());
+    // The person may have closed the group a moment ago. Then Vapor makes another.
+    for _ in 0..3 {
+        let group = link.our_group(&file, pane.group).await.map_err(unopened)?;
+        let ask = json!({
+            "group": group, "key": pane.key, "title": label(&pane.title), "folder": pane.folder,
+            "command": pane.command,
+        });
+        match link.ask(OPEN, "open", ask).await {
+            Ok(done) => {
+                let block = done["block"].as_str().map(str::to_owned);
+                return Ok(block.map_or(Opened::Unsure, |block| Opened::Pane { group, block }));
+            }
+            Err(Miss::No(why)) if missing(&why) => link.mark(&file, pane.group, Made::default()),
+            Err(Miss::Lost) => return Ok(Opened::Unsure),
+            Err(miss) => return Err(unopened(miss)),
+        }
+    }
+    Err(unopened(Miss::No("each new group was gone again".into())))
 }
+
+fn unopened(miss: Miss) -> No {
+    let Miss::No(why) = miss else {
+        return silent();
+    };
+    eprintln!("vapord: Rex didn't open a pane: {why}");
+    No::new(Refusal::Rex, "Rex couldn't open a pane for this session.")
+}
+
+fn silent() -> No {
+    No::new(Refusal::Rex, "Rex didn't answer. Try again.")
+}
+
+/// Whether Rex said that the pane, or the group around it, is gone.
+fn missing(why: &str) -> bool {
+    why.contains("code=not_found") || why.contains("code=session_not_found")
+}
+
+/// Rex refuses control characters, and labels of more than 128.
+fn label(title: &str) -> String {
+    let words: Vec<_> = title
+        .split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.join(" ").chars().take(128).collect()
+}
+
+/// Why a command didn't work.
+#[derive(Debug, PartialEq, Eq)]
+enum Miss {
+    /// Rex said no, in its own words.
+    No(String),
+    /// Rex never got it.
+    Unsent,
+    /// Rex got it. Nobody knows what it did.
+    Lost,
+}
+
+pub(crate) struct Link {
+    rex: watch::Sender<Rex>,
+    now: Mutex<Now>,
+}
+
+#[derive(Default)]
+struct Now {
+    layout: Option<Arc<Layout>>,
+    /// The script's commands go in here. Dropping it ends the script.
+    commands: Option<File>,
+    asked: u64,
+    waiting: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
+    marks: Marks,
+    /// Ends the thread's wait for the next try. Dropping it ends the thread.
+    hurry: Option<SyncSender<()>>,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self {
+            rex: watch::Sender::new(Rex::Connecting),
+            now: Mutex::default(),
+        }
+    }
+}
+
+impl Link {
+    fn now(&self) -> MutexGuard<'_, Now> {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn ask(&self, limit: Duration, run: &str, mut ask: Value) -> Result<Value, Miss> {
+        let answer = {
+            let now = &mut *self.now();
+            if now.waiting.len() >= OWED {
+                return Err(Miss::Unsent);
+            }
+            let commands = now.commands.as_mut().ok_or(Miss::Unsent)?;
+            now.asked += 1;
+            ask["id"] = now.asked.into();
+            ask["run"] = run.into();
+            let line = format!("{ask}\n");
+            commands.write_all(line.as_bytes()).or(Err(Miss::Lost))?;
+            let (tell, answer) = oneshot::channel();
+            now.waiting.insert(now.asked, tell);
+            answer
+        };
+        match tokio::time::timeout(limit, answer).await {
+            Ok(Ok(answer)) => answer.map_err(Miss::No),
+            Ok(Err(_)) | Err(_) => Err(Miss::Lost),
+        }
+    }
+
+    /// The group that Vapor opens in. It makes one when it has none.
+    async fn our_group(&self, file: &Path, kind: OurGroup) -> Result<String, Miss> {
+        let (made, layout) = {
+            let mut now = self.now();
+            let made = now.marks.of(kind).clone();
+            (made, now.layout.clone().unwrap_or_default())
+        };
+        if let Some(id) = made.id {
+            return Ok(id);
+        }
+        let asked = made.asked.unwrap_or_else(|| Asked {
+            key: random(),
+            before: layout.groups.iter().map(|g| g.id.clone()).collect(),
+        });
+        // Rex may have made it without Vapor hearing so, and it forgets a key within minutes.
+        let mut groups = layout.groups.iter();
+        let found = groups.find(|g| g.name == kind.name() && !asked.before.contains(&g.id));
+        let id = if let Some(group) = found {
+            group.id.clone()
+        } else {
+            let ask = json!({"name": kind.name(), "key": asked.key});
+            let asked = Some(asked);
+            self.mark(file, kind, Made { id: None, asked });
+            let done = self.ask(OPEN, "group", ask).await;
+            if matches!(done, Err(Miss::No(_))) {
+                self.mark(file, kind, Made::default());
+            }
+            done?["group"].as_str().ok_or(Miss::Lost)?.to_owned()
+        };
+        let made = Made {
+            id: Some(id.clone()),
+            asked: None,
+        };
+        self.mark(file, kind, made);
+        Ok(id)
+    }
+
+    fn mark(&self, file: &Path, kind: OurGroup, made: Made) {
+        let mut now = self.now();
+        *now.marks.of(kind) = made;
+        if let Err(error) = now.marks.write(file) {
+            eprintln!("vapord: could not remember Vapor's groups in Rex: {error}");
+        }
+    }
+}
+
+fn random() -> String {
+    let mut bytes = [0; 16];
+    // Without randomness, the time still sets this key apart from every other.
+    if vapor_os::secrets::fill_random(&mut bytes).is_err() {
+        bytes[..8].copy_from_slice(&DaemonState::now_secs().to_le_bytes());
+    }
+    format!("{:032x}", u128::from_le_bytes(bytes))
+}
+
+/// Rex keeps nothing of ours with a group, and the person may rename it or have one with the
+/// same name. So Vapor writes down the IDs of the groups it made.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Marks {
+    sessions: Made,
+    missions: Made,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Made {
+    id: Option<String>,
+    /// Present while Rex's answer is due. If it is lost, a group with the right name that
+    /// wasn't there `before` is the one.
+    asked: Option<Asked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Asked {
+    key: String,
+    before: Vec<String>,
+}
+
+impl Marks {
+    fn read(file: &Path) -> Self {
+        let bytes = fs::read(file).unwrap_or_default();
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    fn write(&self, file: &Path) -> io::Result<()> {
+        if let Some(folder) = file.parent().filter(|folder| !folder.is_dir()) {
+            private_file::create_dir(folder, true)?;
+        }
+        vapor_telemetry::fsutil::write_private_atomic(file, &serde_json::to_vec(self)?)
+    }
+
+    fn of(&mut self, kind: OurGroup) -> &mut Made {
+        match kind {
+            OurGroup::Sessions => &mut self.sessions,
+            OurGroup::Missions => &mut self.missions,
+        }
+    }
+
+    fn ours(&self, group: &str) -> bool {
+        let made = [&self.sessions, &self.missions];
+        made.iter().any(|made| made.id.as_deref() == Some(group))
+    }
+}
+
+fn marks_file(home: &Path) -> PathBuf {
+    home.join(".local/state/vapor/rex-groups.json")
+}
+
+// ---- What the script prints ----
+
+/// One line. Rex's own errors arrive between them and aren't JSON.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Said {
+    up: Option<Up>,
+    too_old: bool,
+    layout: Option<Seen>,
+    /// The command that `done` or `no` answers.
+    to: Option<u64>,
+    done: Option<Value>,
+    no: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Up {
+    socket: Option<PathBuf>,
+}
+
+/// Every group, tab, and pane. An empty list is left out.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Seen {
+    groups: Vec<SeenGroup>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SeenGroup {
+    id: String,
+    name: String,
+    tabs: Vec<SeenTab>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SeenTab {
+    id: String,
+    panes: Vec<SeenPane>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SeenPane {
+    block: String,
+    layer: u32,
+    x: f64,
+    y: f64,
+}
+
+fn arrange(seen: &Seen, ours: impl Fn(&str) -> bool) -> Layout {
+    let mut layout = Layout::default();
+    for group in &seen.groups {
+        layout.groups.push(Group {
+            id: group.id.clone(),
+            name: group.name.clone(),
+            ours: ours(&group.id),
+        });
+        let mut order = 0;
+        for tab in &group.tabs {
+            let mut panes: Vec<_> = tab.panes.iter().collect();
+            panes.sort_by(|a, b| {
+                (a.layer.cmp(&b.layer))
+                    .then(a.y.total_cmp(&b.y))
+                    .then(a.x.total_cmp(&b.x))
+            });
+            for pane in panes {
+                layout.panes.push(Pane {
+                    block: pane.block.clone(),
+                    group: group.id.clone(),
+                    tab: Some(tab.id.clone()),
+                    order,
+                    named: None,
+                });
+                order += 1;
+            }
+        }
+    }
+    layout
+}
+
+// ---- The thread ----
+
+/// How a connection ended.
+#[derive(Debug, Default)]
+struct Ended {
+    /// It worked for a while.
+    was_up: bool,
+    too_old: bool,
+    socket: Option<PathBuf>,
+    /// The last line that wasn't the script's.
+    words: String,
+}
+
+/// Connects to Rex, and again whenever the connection ends, for as long as the daemon runs.
+pub(crate) fn keep_open(state: &DaemonState) {
+    let (hurry, hurried) = sync_channel(1);
+    {
+        let mut now = state.rex_link().now();
+        now.marks = Marks::read(&marks_file(&state.effective_home_dir()));
+        now.hurry = Some(hurry);
+    }
+    let find = state.weak();
+    // What the daemon publishes from this thread may start a task.
+    let runtime = tokio::runtime::Handle::current();
+    let spawned = std::thread::Builder::new()
+        .name("rex-link".into())
+        .spawn(move || {
+            let _runtime = runtime.enter();
+            // A person waits for this thread when they jump to a session.
+            vapor_os::process::raise_priority();
+            let mut pause = Pause::default();
+            while let Some(state) = find() {
+                let rex = pause.after(connect(state, &find));
+                let Some(state) = find() else { return };
+                let link = state.rex_link();
+                {
+                    let mut now = link.now();
+                    now.commands = None;
+                    now.waiting.clear();
+                }
+                if link.rex.send_replace(rex) != rex {
+                    crate::home::touch(&state);
+                }
+                drop(state);
+                if !pause.wait(&hurried) {
+                    return;
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("vapord: could not start the connection to Rex: {error}");
+    }
+}
+
+/// How long to wait before the next try.
+#[derive(Debug, Default)]
+struct Pause {
+    next: Duration,
+    /// Where Rex listens.
+    socket: Option<PathBuf>,
+}
+
+impl Pause {
+    /// Returns what to tell the person in the meantime.
+    fn after(&mut self, ended: io::Result<Ended>) -> Rex {
+        let rest = (self.next * 2).clamp(Duration::from_millis(250), Duration::from_secs(30));
+        let ended = match ended {
+            Ok(ended) => ended,
+            Err(error) => {
+                self.next = rest;
+                if error.kind() == io::ErrorKind::NotFound {
+                    return Rex::NotInstalled;
+                }
+                eprintln!("vapord: could not connect to Rex: {error}");
+                return Rex::NotRunning;
+            }
+        };
+        self.socket = ended.socket.or(self.socket.take());
+        if ended.was_up {
+            self.next = Duration::ZERO;
+            return Rex::Connecting;
+        }
+        self.next = rest;
+        // An old program refuses the options that it doesn't know.
+        let unknown = ["unexpected argument", "unrecognized subcommand"];
+        if ended.too_old || unknown.iter().any(|words| ended.words.contains(words)) {
+            return Rex::TooOld;
+        }
+        Rex::NotRunning
+    }
+
+    /// Ends early when Rex appears, or when somebody asks for something. False: the daemon is
+    /// gone.
+    fn wait(&self, hurried: &Receiver<()>) -> bool {
+        let there = || self.socket.as_ref().is_some_and(|socket| socket.exists());
+        let (began, was_there) = (Instant::now(), there());
+        while let Some(left) = self.next.checked_sub(began.elapsed()) {
+            match hurried.recv_timeout(left.min(Duration::from_secs(2))) {
+                Ok(()) => return true,
+                Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout) if there() && !was_there => return true,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        true
+    }
+}
+
+/// Runs the script once and reads what it prints until it ends.
+fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::Result<Ended> {
+    let program = state.rex_client().program();
+    let program = program.ok_or(io::ErrorKind::NotFound)?;
+    let pipe = named_pipe(&state.effective_home_dir())?;
+    // Opened for reading too, so that this doesn't wait for the script.
+    let commands = OpenOptions::new().read(true).write(true).open(&pipe)?;
+    let (lines, out) = io::pipe()?;
+    let mut script = Command::new(program)
+        .args(["--autostart=false", "do", "-e", SCRIPT, "--all", "--args"])
+        .arg(json!({"pipe": pipe, "oldest": OLDEST}).to_string())
+        // A daemon that was started from a Rex pane must not act as that pane.
+        .env_remove("REX_BLOCK")
+        .env_remove("REX_SESSION")
+        .env_remove("REX_WINDOW")
+        .stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out)
+        .spawn()?;
+    state.rex_link().now().commands = Some(commands);
+    // The daemon has to be free to end while this waits for a line.
+    drop(state);
+    let mut ended = Ended::default();
+    for line in BufReader::new(lines).lines() {
+        let (Ok(line), Some(state)) = (line, find()) else {
+            break;
+        };
+        match serde_json::from_str(&line) {
+            Ok(said) => heard(&state, said, &mut ended),
+            Err(_) => ended.words = line,
+        }
+    }
+    let _ = script.kill();
+    let _ = script.wait();
+    if ended.socket.is_none() {
+        ended.socket = socket_in(&ended.words);
+    }
+    Ok(ended)
+}
+
+fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
+    let link = state.rex_link();
+    if let Some(id) = said.to {
+        let waiting = link.now().waiting.remove(&id);
+        if let Some(waiting) = waiting {
+            // Nobody listens any more after the time limit.
+            let _ = waiting.send(match said.no {
+                Some(why) => Err(why),
+                None => Ok(said.done.unwrap_or_default()),
+            });
+        }
+    }
+    if let Some(up) = said.up {
+        ended.socket = up.socket;
+    }
+    ended.too_old |= said.too_old;
+    if let Some(seen) = said.layout {
+        {
+            let mut now = link.now();
+            let layout = arrange(&seen, |group| now.marks.ours(group));
+            now.layout = Some(Arc::new(layout));
+        }
+        ended.was_up = true;
+        link.rex.send_replace(Rex::Connected);
+        crate::home::touch(state);
+    }
+}
+
+/// A fresh named pipe that only this user can open.
+fn named_pipe(home: &Path) -> io::Result<PathBuf> {
+    let folder = home.join(".local/state/vapor");
+    if !folder.is_dir() {
+        private_file::create_dir(&folder, true)?;
+    }
+    let pipe = folder.join("rex.pipe");
+    match fs::remove_file(&pipe) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let made = Command::new("mkfifo").arg("-m600").arg(&pipe).status()?;
+    if !made.success() {
+        return Err(io::Error::other("mkfifo failed"));
+    }
+    Ok(pipe)
+}
+
+/// The path in "no Rex server is running at PATH, and autostart is disabled".
+fn socket_in(words: &str) -> Option<PathBuf> {
+    let (_, rest) = words.split_once("no Rex server is running at ")?;
+    let (path, _) = rest.split_once(", and ")?;
+    Some(path.trim_start_matches("unix://").into())
+}
+
+#[cfg(test)]
+#[path = "rex_link_tests.rs"]
+pub(crate) mod tests;
