@@ -713,6 +713,98 @@ done
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_login_check_without_an_answer_keeps_a_ready_harness_and_an_answer_decides() {
+    use std::{env, fs, path::PathBuf, process::Command};
+    use vapor_providers::onboarding::EnrollmentScan;
+
+    const CHILD: &str = "VAPOR_FIXTURE_CODEX_UNANSWERED";
+    let Some(home) = env::var_os(CHILD).map(PathBuf::from) else {
+        let home = env::temp_dir().join(format!(
+            "vapor-codex-unanswered-{:032x}",
+            rand::random::<u128>()
+        ));
+        let dir = home.join(".codex");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), "").unwrap();
+        fs::write(dir.join("auth.json"), "{}").unwrap();
+        // The helper starts in its profile. It leaves before reading when
+        // `unanswered` is there, and reports a missing login for `signed-out`.
+        let bin = home.join("mock-codex");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+[ -f unanswered ] && exit 0
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    id=${id%%,*}
+    case "$line" in
+    *'"method":"initialize"'*) out='{}' ;;
+    *'"method":"account/read","params":{"refreshToken":false}}')
+        out='{"account":{"type":"chatgpt","email":"test@example.test","accountId":"seat"}}'
+        [ -f signed-out ] && out='{"account":null,"requiresOpenaiAuth":true}' ;;
+    *) exit 1 ;;
+    esac
+    echo "{\"id\":$id,\"result\":$out}"
+done
+"#,
+            0o700,
+        );
+        let result = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_login_check_without_an_answer_keeps_a_ready_harness_and_an_answer_decides",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env(CHILD, &home)
+            .env("VAPOR_CODEX_BIN", bin)
+            .status()
+            .unwrap();
+        fs::remove_dir_all(home).unwrap();
+        assert!(result.success());
+        return;
+    };
+    let dir = home.join(".codex");
+    let scan =
+        |ledger: &mut PoolLedger| EnrollmentScan::new(ledger).discover(&home).apply(ledger, 0);
+    let unavailable = AccountReadiness::Limited {
+        reason: "Local login unavailable".into(),
+        resets_at_secs: None,
+    };
+    let mut ledger = PoolLedger::new();
+    let row = scan(&mut ledger).response.imported.pop().unwrap();
+    assert_eq!(row.readiness, AccountReadiness::Ready);
+
+    fs::write(dir.join("unanswered"), "").unwrap();
+    let kept = scan(&mut ledger);
+    assert!(kept.changed.is_empty());
+    assert_eq!(ledger.get_account(&row.id), Some(&row));
+    assert_eq!(kept.response.inventory[0].reason, None);
+
+    // No earlier answer vouches for a harness first seen this way.
+    let mut first = PoolLedger::new();
+    let unseen = scan(&mut first).response.imported.pop().unwrap();
+    assert_eq!(unseen.readiness, unavailable);
+
+    // Signing out removes the credential file, which needs no helper to see.
+    fs::rename(dir.join("auth.json"), dir.join("auth.away")).unwrap();
+    assert_eq!(scan(&mut ledger).changed.len(), 1);
+    assert_eq!(ledger.get_account(&row.id).unwrap().readiness, unavailable);
+    fs::rename(dir.join("auth.away"), dir.join("auth.json")).unwrap();
+    assert!(scan(&mut ledger).changed.is_empty());
+
+    fs::remove_file(dir.join("unanswered")).unwrap();
+    assert_eq!(scan(&mut ledger).changed, std::slice::from_ref(&row));
+    fs::write(dir.join("signed-out"), "").unwrap();
+    assert_eq!(scan(&mut ledger).changed.len(), 1);
+    assert_eq!(ledger.get_account(&row.id).unwrap().readiness, unavailable);
+}
+
 // spec[verify harness.identity.not-fungible]
 #[cfg(unix)]
 #[test]

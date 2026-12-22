@@ -93,6 +93,19 @@ struct Candidate {
     identity: Option<String>,
     source: ImportSource,
     login: Option<String>,
+    /// The helper gave no answer while the credential file was in place, so an
+    /// earlier ready reading stands.
+    unanswered: bool,
+}
+
+#[derive(Clone, Default)]
+enum LoginAnswer {
+    SignedIn(crate::codex_rpc::OnboardingLogin),
+    /// The helper reported no usable login, or the scan covers another user's home.
+    #[default]
+    Absent,
+    /// The helper gave no answer in time, which says nothing about the login.
+    Unanswered,
 }
 
 #[derive(Copy, Clone)]
@@ -218,10 +231,7 @@ fn probe_codex_logins(
     bin: &str,
     same_user: bool,
     compare: bool,
-) -> Vec<(
-    Option<ProfileStamp>,
-    Option<crate::codex_rpc::OnboardingLogin>,
-)> {
+) -> Vec<(Option<ProfileStamp>, LoginAnswer)> {
     let mut stamps: Vec<Option<ProfileStamp>> = vec![None; accounts.len()];
     let mut unique_paths: Vec<(&Path, Vec<usize>)> = Vec::new();
     // Import checks for conflicts more broadly. A native observation belongs
@@ -245,44 +255,43 @@ fn probe_codex_logins(
         }
     }
 
-    let mut logins: Vec<Option<crate::codex_rpc::OnboardingLogin>> =
-        (0..accounts.len()).map(|_| None).collect();
+    let mut logins = vec![LoginAnswer::Absent; accounts.len()];
     if !unique_paths.is_empty() {
         let deadline = Instant::now() + Duration::from_secs(12);
         let next = AtomicUsize::new(0);
         let workers = unique_paths.len().min(4);
-        let worker_results: Vec<Vec<(usize, Option<crate::codex_rpc::OnboardingLogin>)>> =
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            let mut local = Vec::new();
-                            loop {
-                                let pos = next.fetch_add(1, Ordering::Relaxed);
-                                let Some((path, _)) = unique_paths.get(pos) else {
-                                    break;
-                                };
-                                let remaining = deadline
-                                    .saturating_duration_since(Instant::now())
-                                    .min(Duration::from_secs(5));
-                                let login = (!remaining.is_zero())
-                                    .then(|| {
-                                        crate::codex_rpc::onboarding_login(
-                                            bin, path, compare, remaining,
-                                        )
-                                    })
-                                    .flatten();
-                                local.push((pos, login));
-                            }
-                            local
-                        })
+        let worker_results: Vec<Vec<(usize, LoginAnswer)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let pos = next.fetch_add(1, Ordering::Relaxed);
+                            let Some((path, _)) = unique_paths.get(pos) else {
+                                break;
+                            };
+                            let remaining = deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_secs(5));
+                            // A profile whose turn comes after the deadline was not asked.
+                            let login = match (!remaining.is_zero()).then(|| {
+                                crate::codex_rpc::onboarding_login(bin, path, compare, remaining)
+                            }) {
+                                Some(Ok(Some(login))) => LoginAnswer::SignedIn(login),
+                                Some(Ok(None)) => LoginAnswer::Absent,
+                                Some(Err(_)) | None => LoginAnswer::Unanswered,
+                            };
+                            local.push((pos, login));
+                        }
+                        local
                     })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_default())
-                    .collect()
-            });
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
         for chunk in worker_results {
             for (pos, login) in chunk {
                 for &idx in &unique_paths[pos].1 {
@@ -307,7 +316,10 @@ pub fn codex_displays(
     rows.iter()
         .zip(results)
         .filter_map(|(row, (stamp, login))| {
-            NativeCodexDisplay::capture(row, stamp?, &login?, now, compare)
+            let LoginAnswer::SignedIn(login) = login else {
+                return None;
+            };
+            NativeCodexDisplay::capture(row, stamp?, &login, now, compare)
         })
         .collect()
 }
@@ -407,6 +419,7 @@ fn discover_local_inventory_for_host(
         };
         let mut key = None;
         let mut login_hint = None;
+        let mut unanswered = false;
         if record.provider == ProviderKind::Claude
             && let Some(path) = path
         {
@@ -427,7 +440,9 @@ fn discover_local_inventory_for_host(
             // Native helpers consult the OS user's keychain. When inspecting another home,
             // report the candidate without attributing the current user's login to it.
             let (stamp, login) = std::mem::take(&mut codex_results[idx]);
-            if let Some(login) = login {
+            // Signing out removes the credential file. A slow helper cannot hide that.
+            unanswered = matches!(login, LoginAnswer::Unanswered) && stamp.is_some();
+            if let LoginAnswer::SignedIn(login) = login {
                 key = login.identity.clone();
                 login_hint = Some(login.email.to_lowercase());
                 use_address(&mut record, &login.email);
@@ -453,7 +468,7 @@ fn discover_local_inventory_for_host(
                 };
             }
         }
-        out.add_native_with_login(record, key, managed_by_vapor, login_hint);
+        out.add_candidate(record, key, managed_by_vapor, login_hint, unanswered);
     }
     out
 }
@@ -553,6 +568,17 @@ impl LocalAccountInventory {
         vapor_profile: bool,
         login: Option<String>,
     ) {
+        self.add_candidate(record, identity, vapor_profile, login, false);
+    }
+
+    fn add_candidate(
+        &mut self,
+        record: AccountRecord,
+        identity: Option<String>,
+        vapor_profile: bool,
+        login: Option<String>,
+        unanswered: bool,
+    ) {
         let reason = match &record.readiness {
             AccountReadiness::SignedOut if record.provider == ProviderKind::Claude => {
                 Some("signed_out".into())
@@ -575,6 +601,7 @@ impl LocalAccountInventory {
             identity: identity.filter(|s| digest(s)),
             login,
             reason,
+            unanswered,
         });
     }
 
@@ -727,6 +754,7 @@ impl LocalAccountInventory {
                 identity,
                 mut reason,
                 login,
+                unanswered,
             } = candidate;
             let provider = record.provider;
             let mut id = known.clone().unwrap_or_else(|| record.id.clone());
@@ -849,7 +877,14 @@ impl LocalAccountInventory {
                             && (recovered
                                 || *readiness == AccountReadiness::Ready
                                 || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == "Local login unavailable"));
+                        // An unanswered check is no evidence that a ready login left.
+                        // The next check that the helper answers decides.
+                        let kept = unanswered && *readiness == AccountReadiness::Ready;
+                        if kept {
+                            reason = None;
+                        }
                         if refresh_native
+                            && !kept
                             && *readiness != record.readiness
                             && let Some(updated) =
                                 ledger.observe_account_readiness(&id, record.readiness)
