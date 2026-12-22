@@ -383,7 +383,7 @@ async fn the_page_guard_holds_on_every_v2_route() {
         "/v2/meta",
         "/v2/events",
         "/v2/events/stream",
-        "/v2/triggers",
+        "/v2/notifications",
     ] {
         for extra in [
             "\r\nOrigin: https://evil.example",
