@@ -1,0 +1,771 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The permission menu that the person can answer from Vapor's own screen.
+//!
+//! The session loop offers the menu it reads. A task passes the offer to the daemon, and
+//! brings back the person's answer. The loop then moves the pointer one key at a time, and
+//! presses Enter once.
+//!
+//! - A menu is offered only while all of it is on screen and nobody has used it there.
+//! - Every key needs that same menu on screen, whole, at the time of the key. Enter needs
+//!   the pointer on the chosen answer too.
+//! - A menu gets one attempt. When that fails, the request stays in the terminal.
+
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+use vapor_notify::menu::{Answer, MAX_TEXT, Menu, Took};
+use vapor_vt::{ApprovalRequest, FolderStep};
+
+/// How long the loop tries to press an answer. The person waits for it, and the daemon
+/// waits a little longer.
+const PRESS_FOR: Duration = Duration::from_secs(3);
+
+/// What the session loop and the task that talks to the daemon share.
+#[derive(Clone)]
+pub(crate) struct Answers(watch::Sender<Exchange>);
+
+#[derive(Default)]
+pub(crate) struct Exchange {
+    /// The menu on screen, while the person can answer it.
+    pub(crate) menu: Option<Arc<Menu>>,
+    /// Their answer, until the loop takes it.
+    answer: Option<Answer>,
+    /// What came of the last answer, until the daemon knows.
+    pub(crate) took: Option<Took>,
+    /// Counts every menu of this process, so that an answer can't meet a later one.
+    last_id: u64,
+}
+
+impl Default for Answers {
+    fn default() -> Self {
+        Self(watch::Sender::new(Exchange::default()))
+    }
+}
+
+// The exchange holds the words of a request.
+impl std::fmt::Debug for Answers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answers").finish_non_exhaustive()
+    }
+}
+
+impl Answers {
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Exchange> {
+        self.0.subscribe()
+    }
+
+    /// The person's answer. One to a menu that has left the screen is refused at once.
+    pub(crate) fn give(&self, answer: Answer) {
+        self.0.send_modify(|now| {
+            if now.menu.as_ref().is_some_and(|menu| menu.id == answer.id) {
+                now.answer = Some(answer);
+            } else {
+                now.took = Some(Took {
+                    id: answer.id,
+                    pressed: false,
+                });
+            }
+        });
+    }
+
+    /// The daemon knows what came of an answer.
+    pub(crate) fn told(&self, took: Took) {
+        self.0.send_if_modified(|now| {
+            now.took.take_if(|unsent| *unsent == took);
+            false
+        });
+    }
+}
+
+/// What the screen shows of a menu on one pass of the session loop.
+pub(super) enum Seen<'a> {
+    /// This request, whole and settled, and nobody has used its menu.
+    Menu(&'a ApprovalRequest),
+    /// The screen is being drawn. The menu may still be there.
+    Unsure,
+    /// Nothing that the person can answer from outside the terminal.
+    Gone,
+}
+
+/// The loop's side: the menu it offers, and how far it got with the answer.
+#[derive(Debug, Default)]
+pub(super) struct Offers {
+    answers: Answers,
+    offered: Option<(u64, ApprovalRequest)>,
+    press: Option<Press>,
+    /// The menu that had its attempt.
+    spent: Option<ApprovalRequest>,
+}
+
+#[derive(Debug)]
+struct Press {
+    allow: bool,
+    since: Instant,
+    /// The key that the caller is writing, and how far the pointer is from the answer.
+    key: Option<(FolderStep, usize)>,
+    /// How far it was before the last arrow that reached the client. The next key waits
+    /// until the pointer is drawn nearer.
+    moved_from: Option<usize>,
+}
+
+impl Offers {
+    pub(super) fn new(answers: Answers) -> Self {
+        Self {
+            answers,
+            ..Self::default()
+        }
+    }
+
+    /// One pass. It offers the menu on screen, withdraws one that is gone, and returns the
+    /// next key of an answer. The caller reports with [`Self::written`] what came of a key.
+    pub(super) fn step(&mut self, now: Instant, seen: Seen<'_>) -> Option<FolderStep> {
+        if self
+            .press
+            .as_ref()
+            .is_some_and(|press| now.saturating_duration_since(press.since) >= PRESS_FOR)
+        {
+            self.close(false);
+        }
+        let menu = match seen {
+            Seen::Menu(menu) => menu,
+            Seen::Unsure => return None,
+            Seen::Gone => {
+                self.withdraw();
+                return None;
+            }
+        };
+        let Some((_, offered)) = &self.offered else {
+            self.offer(menu);
+            return None;
+        };
+        if !offered.same_menu(menu) {
+            self.close(false);
+            self.offer(menu);
+            return None;
+        }
+        if self.press.is_none() {
+            // Look without marking the exchange as changed.
+            let allow = self.answers.0.borrow().answer?.allow;
+            self.press = Some(Press {
+                allow,
+                since: now,
+                key: None,
+                moved_from: None,
+            });
+        }
+        let press = self.press.as_mut()?;
+        let choice = if press.allow {
+            menu.approve_once
+        } else {
+            menu.reject()
+        };
+        let distance = menu.selected.abs_diff(choice);
+        if press.moved_from.is_some_and(|before| distance >= before) {
+            return None;
+        }
+        let key = menu.step_to(choice);
+        press.key = Some((key, distance));
+        Some(key)
+    }
+
+    /// What came of the key that [`Self::step`] returned. `true` once the answer itself was
+    /// pressed.
+    pub(super) fn written(&mut self, written: io::Result<bool>) -> bool {
+        let Some(press) = &mut self.press else {
+            return false;
+        };
+        let Some((key, distance)) = press.key.take() else {
+            return false;
+        };
+        match written {
+            // Nothing was written. The next pass reads the screen again.
+            Ok(false) => false,
+            Ok(true) if key == FolderStep::Confirm => {
+                self.close(true);
+                true
+            }
+            Ok(true) => {
+                press.moved_from = Some(distance);
+                false
+            }
+            // The key may have reached the client, so another one could do harm.
+            Err(_) => {
+                self.close(false);
+                false
+            }
+        }
+    }
+
+    /// The menu left the screen. When the client asks again, that is another menu.
+    pub(super) fn withdraw(&mut self) {
+        self.close(false);
+        self.spent = None;
+    }
+
+    fn offer(&mut self, menu: &ApprovalRequest) {
+        if self.spent.as_ref().is_some_and(|had| had.same_menu(menu)) {
+            return;
+        }
+        self.spent = None;
+        let Some(shown) = menu.shown.as_ref().filter(|shown| {
+            let detail = shown.detail.as_deref().map_or(0, str::len);
+            menu.choice_count > 1 && shown.text.len() + detail <= MAX_TEXT
+        }) else {
+            return;
+        };
+        self.answers.0.send_modify(|now| {
+            now.last_id += 1;
+            now.menu = Some(Arc::new(Menu {
+                id: now.last_id,
+                text: shown.text.clone(),
+                detail: shown.detail.clone(),
+            }));
+            self.offered = Some((now.last_id, menu.clone()));
+        });
+    }
+
+    fn close(&mut self, pressed: bool) {
+        let press = self.press.take();
+        let Some((id, menu)) = self.offered.take() else {
+            return;
+        };
+        self.answers.0.send_modify(|now| {
+            now.menu = None;
+            if now.answer.take().is_some() {
+                now.took = Some(Took { id, pressed });
+            }
+        });
+        if press.is_some() {
+            self.spent = Some(menu);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ApprovalFrame, ApprovalMode, Approver, MenuInput, SessionFacts};
+    use super::*;
+    use crate::autopilot::{Pace, TermModes};
+    use std::collections::{BTreeMap, BTreeSet};
+    use vapor_core::approval::Verdict;
+    use vapor_proto::{AccountId, ApprovalJudge, ApprovalRecord, ApprovalState};
+    use vapor_proto::{ProviderKind, SessionId};
+    use vapor_vt::ApprovalKind;
+    use vapor_vt::approval::Shown;
+
+    const ENTER: &[u8] = b"\r";
+    const UP: &[u8] = b"\x1b[A";
+    const DOWN: &[u8] = b"\x1b[B";
+
+    fn menu(command: &str, detail: Option<&str>, choice_count: usize) -> ApprovalRequest {
+        ApprovalRequest {
+            provider: vapor_vt::ProviderKind::ClaudeCode,
+            codex_context: None,
+            kind: ApprovalKind::Command,
+            summary: command.into(),
+            reason: None,
+            selected: 0,
+            approve_once: 0,
+            choice_count,
+            unclear: None,
+            readings: Vec::new(),
+            shortcut: None,
+            shown: Some(Shown {
+                text: format!("Run {command}"),
+                detail: detail.map(str::to_owned),
+            }),
+        }
+    }
+
+    /// The same menu, whichever choice its pointer is on.
+    fn unpointed(menu: &ApprovalRequest) -> ApprovalRequest {
+        ApprovalRequest {
+            selected: 0,
+            ..menu.clone()
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Screen {
+        Menu(ApprovalRequest),
+        OtherDialog,
+        Blank,
+        Working,
+    }
+
+    /// What goes wrong between reading the screen and writing a key.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Glitch {
+        None,
+        /// The loop caught the client half-way through a drawing.
+        HalfDrawn,
+        /// The person typed in the terminal.
+        Typed,
+        /// The client drew something else.
+        Drew(Screen),
+        /// The write failed. The key may have arrived all the same.
+        Failed {
+            arrived: bool,
+        },
+    }
+
+    /// A client that asks for leave, a person at its terminal, and a person at Vapor's own
+    /// screen. Every key that Vapor sends is judged in [`World::send`].
+    struct World {
+        seed: u64,
+        random: u64,
+        start: Instant,
+        ms: u64,
+        approver: Approver,
+        answers: Answers,
+        facts: SessionFacts,
+        records: Vec<ApprovalRecord>,
+        screen: Screen,
+        /// The person used the menu on screen, in the terminal.
+        used: bool,
+        /// How much they have typed there.
+        typed: u64,
+        /// The screen that the loop read last, and since when it looks like that.
+        read: (Screen, u64),
+        /// The key that the client has yet to take.
+        sent: Option<&'static [u8]>,
+        /// The menu that each ID stood for, the answers to them, and what became of those.
+        offered: BTreeMap<u64, ApprovalRequest>,
+        given: BTreeMap<u64, bool>,
+        entered: BTreeSet<u64>,
+        failed: BTreeSet<u64>,
+        heard: BTreeMap<u64, bool>,
+    }
+
+    impl World {
+        fn new(mode: ApprovalMode, seed: u64) -> Self {
+            let answers = Answers::default();
+            let approver = Approver::new(mode, SessionId("s".into()), Pace::default())
+                .with_answers(answers.clone());
+            Self {
+                seed,
+                random: seed,
+                start: Instant::now(),
+                ms: 0,
+                approver,
+                answers,
+                facts: SessionFacts::default(),
+                records: Vec::new(),
+                screen: Screen::Working,
+                used: false,
+                typed: 0,
+                read: (Screen::Working, 0),
+                sent: None,
+                offered: BTreeMap::new(),
+                given: BTreeMap::new(),
+                entered: BTreeSet::new(),
+                failed: BTreeSet::new(),
+                heard: BTreeMap::new(),
+            }
+        }
+
+        /// A world whose client asks for leave, read twice by the loop.
+        fn asking(mode: ApprovalMode, menu: ApprovalRequest) -> Self {
+            let mut world = Self::new(mode, 0);
+            world.draw(Screen::Menu(menu));
+            world.pass(Glitch::None);
+            world.pass(Glitch::None);
+            world
+        }
+
+        fn offer(&self) -> Option<u64> {
+            Some(self.answers.0.borrow().menu.as_ref()?.id)
+        }
+
+        /// The client shows something else, after the key that was on its way.
+        fn draw(&mut self, screen: Screen) {
+            self.take_key(Screen::Working);
+            self.screen = screen;
+            self.used = false;
+        }
+
+        fn take_key(&mut self, next: Screen) {
+            let Some(key) = self.sent.take() else { return };
+            let Screen::Menu(menu) = &mut self.screen else {
+                unreachable!("only a menu gets a key")
+            };
+            match key {
+                UP => menu.selected -= 1,
+                DOWN => menu.selected += 1,
+                _ => self.draw(next),
+            }
+        }
+
+        fn type_in_terminal(&mut self) {
+            self.take_key(Screen::Working);
+            self.typed += 1;
+            self.used = true;
+            if let Screen::Menu(menu) = &mut self.screen {
+                menu.selected = (menu.selected + 1) % menu.choice_count;
+            }
+        }
+
+        /// The person answers at Vapor's own screen, which may show a menu that is gone.
+        fn answer(&mut self, id: u64, allow: bool) {
+            assert_eq!(self.given.insert(id, allow), None);
+            self.answers.give(Answer { id, allow });
+            self.hear();
+        }
+
+        /// The daemon hears what came of an answer.
+        fn hear(&mut self) {
+            let Some(took) = self.answers.0.borrow().took else {
+                return;
+            };
+            let entered = self.entered.contains(&took.id) && !self.failed.contains(&took.id);
+            assert_eq!(took.pressed, entered, "seed {}", self.seed);
+            assert_eq!(self.heard.insert(took.id, took.pressed), None);
+            self.answers.told(took);
+            assert_eq!(self.answers.0.borrow().took, None);
+        }
+
+        /// The one place where Vapor's keys reach the client.
+        fn send(&mut self, key: &'static [u8]) {
+            let seed = self.seed;
+            let id = self.offer().expect("a key belongs to the menu on offer");
+            let allow = self.given[&id];
+            let Screen::Menu(menu) = &self.screen else {
+                panic!("seed {seed}: a key with no menu on screen")
+            };
+            assert_eq!(unpointed(menu), self.offered[&id], "seed {seed}");
+            assert!(!self.used, "seed {seed}: the person used this menu");
+            assert_eq!(self.sent, None, "seed {seed}: the last key isn't drawn yet");
+            if key == ENTER {
+                let choice = if allow { 0 } else { menu.choice_count - 1 };
+                assert_eq!(menu.selected, choice, "seed {seed}");
+                assert!(self.entered.insert(id), "seed {seed}: a second Enter");
+            }
+            self.sent = Some(key);
+        }
+
+        /// One pass of the session loop, 20 ms after the last.
+        fn pass(&mut self, glitch: Glitch) {
+            self.ms += 20;
+            let now = self.start + Duration::from_millis(self.ms);
+            let secs = 1_000 + self.ms / 1_000;
+            let modes = TermModes::default();
+            let screen = self.screen.clone();
+            if self.read.0 != screen {
+                self.read = (screen.clone(), self.ms);
+            }
+            let age = Duration::from_millis(self.ms - self.read.1);
+            let typed = self.typed;
+            if screen != Screen::Working {
+                let menu = matches!(screen, Screen::Menu(_));
+                self.approver.begin_menu_input(typed, menu.then_some(now));
+            }
+            let menu_start = self.approver.menu_input_start().unwrap_or(typed);
+            self.approver.input_before_display(now, typed);
+            let frame = match &screen {
+                _ if glitch == Glitch::HalfDrawn => ApprovalFrame::Incomplete,
+                Screen::Menu(menu) => ApprovalFrame::Visible(menu, age),
+                Screen::OtherDialog => ApprovalFrame::OtherDialog,
+                Screen::Blank => ApprovalFrame::Missing(Duration::ZERO),
+                Screen::Working if age.is_zero() => ApprovalFrame::SettlingProgress(age),
+                Screen::Working => ApprovalFrame::Progress,
+            };
+            let mut step = self.approver.observe_before_input(
+                now,
+                secs,
+                frame,
+                None,
+                ProviderKind::Claude,
+                &AccountId("claude:work".into()),
+                &self.facts,
+                String::new,
+                &modes,
+            );
+            if matches!(frame, ApprovalFrame::Visible(..)) {
+                let input = MenuInput {
+                    menu_start,
+                    before_display: typed,
+                    current: typed,
+                };
+                self.approver.keep_selection(now, secs, input, &mut step);
+            }
+            self.records.append(&mut step.records);
+
+            let untouched = menu_start == typed;
+            let key = self
+                .approver
+                .person_key(now, frame, untouched, &self.facts, &modes);
+            if let Some(menu) = self.answers.0.borrow().menu.as_deref()
+                && !self.offered.contains_key(&menu.id)
+            {
+                let Screen::Menu(drawn) = &screen else {
+                    panic!("seed {}: an offer with no menu on screen", self.seed)
+                };
+                assert!(!self.used, "seed {}", self.seed);
+                let shown = drawn.shown.as_ref().unwrap();
+                assert_eq!((&menu.text, &menu.detail), (&shown.text, &shown.detail));
+                self.offered.insert(menu.id, unpointed(drawn));
+            }
+            if let Some(key) = key {
+                match &glitch {
+                    Glitch::Typed => self.type_in_terminal(),
+                    Glitch::Drew(other) => self.draw(other.clone()),
+                    _ => {}
+                }
+                // The loop checks both again while it holds the writer.
+                let written = if self.typed != menu_start || self.screen != screen {
+                    Ok(false)
+                } else if let Glitch::Failed { arrived } = glitch {
+                    self.failed.extend(self.offer());
+                    if arrived {
+                        self.send(key);
+                    }
+                    Err(io::Error::other("the pipe broke"))
+                } else {
+                    self.send(key);
+                    Ok(true)
+                };
+                self.approver.person_key_written(written);
+            }
+            self.hear();
+        }
+
+        /// Passes until the client is at work again, and the keys that this took.
+        fn finish(&mut self) -> Vec<&'static [u8]> {
+            let mut keys = Vec::new();
+            for _ in 0..12 {
+                self.pass(Glitch::None);
+                keys.extend(self.sent);
+                self.take_key(Screen::Working);
+            }
+            keys
+        }
+
+        /// SplitMix64, so that a failure names the seed that repeats it.
+        fn pick(&mut self, below: u64) -> u64 {
+            self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.random;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % below
+        }
+
+        /// The menus differ a little from each other. Work comes often, because it is what lets
+        /// Vapor trust the next menu after the person typed.
+        fn any_screen(&mut self) -> Screen {
+            let mut menu = match self.pick(12) {
+                0 => return Screen::OtherDialog,
+                1 => return Screen::Blank,
+                2..=5 => return Screen::Working,
+                6 => menu("cargo test", Some("Reason: Check the fix"), 3),
+                7 => menu("cargo test", Some("Reason: Check the fix."), 3),
+                8 => menu("cargo test", None, 2),
+                9 => menu("cargo test --release", None, 3),
+                _ => menu("cargo test", None, 3),
+            };
+            if self.pick(4) == 0 {
+                menu.selected = menu.choice_count - 1;
+            }
+            Screen::Menu(menu)
+        }
+
+        fn walk(&mut self) {
+            for _ in 0..200 {
+                match self.pick(30) {
+                    0 | 1 => {
+                        let next = self.any_screen();
+                        self.draw(next);
+                    }
+                    2 => self.type_in_terminal(),
+                    3 => {
+                        let earlier: Vec<u64> = self.offered.keys().copied().collect();
+                        if !earlier.is_empty() {
+                            let id = earlier[self.pick(earlier.len() as u64) as usize];
+                            if !self.given.contains_key(&id) {
+                                let allow = self.pick(2) == 0;
+                                self.answer(id, allow);
+                            }
+                        }
+                    }
+                    4..=11 => {
+                        if let Some(id) = self.offer()
+                            && !self.given.contains_key(&id)
+                        {
+                            let allow = self.pick(2) == 0;
+                            self.answer(id, allow);
+                        }
+                    }
+                    _ => {}
+                }
+                match self.pick(8) {
+                    // The client is slow, or drops the key.
+                    0 | 1 => {}
+                    2 => self.sent = None,
+                    _ => {
+                        let next = self.any_screen();
+                        self.take_key(next);
+                    }
+                }
+                let glitch = match self.pick(20) {
+                    0 | 1 => Glitch::HalfDrawn,
+                    2 => Glitch::Typed,
+                    3 => Glitch::Drew(self.any_screen()),
+                    4 => Glitch::Failed {
+                        arrived: self.pick(2) == 0,
+                    },
+                    _ => Glitch::None,
+                };
+                self.pass(glitch);
+            }
+        }
+    }
+
+    /// `send` checks each key: that the menu on screen is the one the person answered, that
+    /// nobody typed on it, that Enter falls on their choice, and that it does so once.
+    #[test]
+    fn no_key_reaches_a_menu_other_than_the_one_the_person_answered() {
+        let (mut allowed, mut rejected, mut refused) = (0, 0, 0);
+        for seed in 0..80 {
+            let mut world = World::new(ApprovalMode::Off, seed);
+            world.walk();
+            for (id, pressed) in &world.heard {
+                match (pressed, world.given[id]) {
+                    (true, true) => allowed += 1,
+                    (true, false) => rejected += 1,
+                    (false, _) => refused += 1,
+                }
+            }
+        }
+        // The walk gets far enough to prove something.
+        assert!(
+            allowed > 20 && rejected > 20 && refused > 20,
+            "{allowed} allowed, {rejected} rejected, {refused} refused"
+        );
+    }
+
+    #[test]
+    fn an_answer_is_pressed_once_on_the_choice_it_names() {
+        for (allow, at, keys) in [
+            (true, 0, vec![ENTER]),
+            (true, 2, vec![UP, UP, ENTER]),
+            (false, 0, vec![DOWN, DOWN, ENTER]),
+        ] {
+            let asked = ApprovalRequest {
+                selected: at,
+                ..menu("cargo test", None, 3)
+            };
+            let mut world = World::asking(ApprovalMode::Off, asked);
+            let id = world.offer().unwrap();
+            assert!(world.finish().is_empty(), "nobody has answered yet");
+            world.answer(id, allow);
+            assert_eq!(world.finish(), keys);
+            assert_eq!(world.heard, BTreeMap::from([(id, true)]));
+            assert_eq!(world.offer(), None);
+            let last = world.records.last().unwrap();
+            assert_eq!(last.state, ApprovalState::Answered);
+        }
+    }
+
+    #[test]
+    fn a_menu_is_offered_only_while_the_person_can_answer_all_of_it() {
+        let whole = menu("cargo test", None, 3);
+        let part = ApprovalRequest {
+            shown: None,
+            ..whole.clone()
+        };
+        assert_eq!(World::asking(ApprovalMode::Off, part).offer(), None);
+        let long = "x".repeat(MAX_TEXT);
+        let long = menu("cat", Some(&long), 3);
+        assert_eq!(World::asking(ApprovalMode::Off, long).offer(), None);
+        // A single choice can't be both.
+        let alone = menu("cargo test", None, 1);
+        assert_eq!(World::asking(ApprovalMode::Off, alone).offer(), None);
+
+        let mut world = World::asking(ApprovalMode::Off, whole.clone());
+        let first = world.offer();
+        assert!(first.is_some());
+        world.pass(Glitch::HalfDrawn);
+        assert_eq!(world.offer(), first, "a half-drawn screen proves nothing");
+        world.type_in_terminal();
+        world.pass(Glitch::None);
+        assert_eq!(world.offer(), None, "the person is at the terminal");
+
+        let mut world = World::asking(ApprovalMode::Off, whole.clone());
+        world.draw(Screen::OtherDialog);
+        world.pass(Glitch::None);
+        assert_eq!(world.offer(), None);
+
+        // A mission's private reply can be part of the request.
+        let mut world = World::new(ApprovalMode::Off, 0);
+        world.facts.private_mailbox = true;
+        world.draw(Screen::Menu(whole));
+        world.finish();
+        assert_eq!(world.offer(), None);
+    }
+
+    #[test]
+    fn a_menu_that_vapor_reviews_is_offered_once_vapor_leaves_it_to_the_person() {
+        let mut world = World::asking(ApprovalMode::Auto, menu("cargo test", None, 3));
+        assert_eq!(world.offer(), None);
+        let id = world.approver.current_record().unwrap().approval_id.clone();
+        let judge = ApprovalJudge {
+            provider: ProviderKind::Claude,
+            model: "opus".into(),
+            account_id: AccountId("claude:home".into()),
+        };
+        let verdict = Verdict::Escalate {
+            rationale: "Ask first.".into(),
+        };
+        world
+            .approver
+            .judged(&id, Ok((verdict, judge)), 1_001)
+            .unwrap();
+        world.pass(Glitch::None);
+        assert!(world.offer().is_some());
+    }
+
+    #[test]
+    fn an_answer_to_an_earlier_menu_presses_nothing() {
+        let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
+        let earlier = world.offer().unwrap();
+        // The same command, asked for another reason.
+        world.draw(Screen::Menu(menu("cargo test", Some("Reason: Publish"), 3)));
+        world.pass(Glitch::None);
+        world.pass(Glitch::None);
+        let later = world.offer().unwrap();
+        assert_ne!(earlier, later);
+        world.answer(earlier, true);
+        assert_eq!(world.heard, BTreeMap::from([(earlier, false)]));
+        assert!(world.finish().is_empty());
+        assert_eq!(world.offer(), Some(later), "it still waits for an answer");
+    }
+
+    #[test]
+    fn an_answer_gets_one_attempt() {
+        // The write fails.
+        let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
+        let id = world.offer().unwrap();
+        world.answer(id, true);
+        world.pass(Glitch::Failed { arrived: false });
+        assert_eq!(world.heard, BTreeMap::from([(id, false)]));
+        assert!(world.finish().is_empty());
+        assert_eq!(world.offer(), None);
+
+        // The client never moves its pointer.
+        let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
+        let id = world.offer().unwrap();
+        world.answer(id, false);
+        world.pass(Glitch::None);
+        assert_eq!(world.sent.take(), Some(DOWN));
+        while world.heard.is_empty() {
+            world.pass(Glitch::None);
+            assert_eq!(world.sent, None, "a second arrow could overshoot");
+            assert!(world.ms < 10_000);
+        }
+        assert_eq!(world.heard, BTreeMap::from([(id, false)]));
+        assert_eq!(world.offer(), None);
+    }
+}

@@ -10,9 +10,9 @@
 //!
 //! The rules it keeps:
 //!
-//! - Only the choice that allows a request once is ever pressed, and Enter only while the
-//!   pointer is drawn on it. Vapor never refuses a request and never picks a choice that
-//!   would allow it again later.
+//! - On its own, Vapor presses only the choice that allows a request once, and Enter only
+//!   while the pointer is drawn on it. It never picks a choice that would allow a request
+//!   again later. It refuses one only when the person says so ([`answers`]).
 //! - A request on the fixed floor ([`vapor_core::approval::hard_floor`]) is never judged.
 //! - Enter is pressed only while the same request has stood unchanged, the client has
 //!   been quiet, and nobody has typed since the request was drawn. Once a person types,
@@ -20,8 +20,10 @@
 //! - While a request is being judged or answered, the session does not need a person. Once
 //!   Vapor leaves it to the person, it does.
 
+pub(crate) mod answers;
 mod readings;
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -466,6 +468,8 @@ pub struct Approver {
     oversight: OversightLevel,
     /// Only the terminal route may judge a menu or send approval keys.
     route: ReviewRoute,
+    /// Menus left to the person, who can answer them from Vapor's own screen.
+    offers: answers::Offers,
 }
 
 impl Approver {
@@ -484,7 +488,15 @@ impl Approver {
             fast_allow: false,
             oversight: OversightLevel::Fast,
             route: ReviewRoute::Terminal,
+            offers: answers::Offers::default(),
         }
+    }
+
+    /// Lets the person answer a menu from outside the terminal.
+    #[must_use]
+    pub(crate) fn with_answers(mut self, answers: answers::Answers) -> Self {
+        self.offers = answers::Offers::new(answers);
+        self
     }
 
     /// Whether no permission request is being judged or answered.
@@ -781,6 +793,47 @@ impl Approver {
         }
     }
 
+    /// The next key of an answer that the person gave from Vapor's own screen. Call it on
+    /// every pass, after the observation: it also offers the menu that is left to them, and
+    /// withdraws it. `untouched` says that nobody has used the menu in the terminal.
+    pub(crate) fn person_key(
+        &mut self,
+        now: Instant,
+        frame: ApprovalFrame<'_>,
+        untouched: bool,
+        facts: &SessionFacts,
+        modes: &TermModes,
+    ) -> Option<&'static [u8]> {
+        use answers::Seen;
+        let waiting = self.current.as_ref().filter(|pending| {
+            pending.phase == Phase::Escalated && untouched && !facts.private_mailbox
+        });
+        let seen = match (waiting, frame) {
+            (None, _) | (_, ApprovalFrame::OtherDialog | ApprovalFrame::Progress) => Seen::Gone,
+            (Some(pending), ApprovalFrame::Visible(shown, _))
+                if !pending.request.same_request(shown) =>
+            {
+                Seen::Gone
+            }
+            (_, ApprovalFrame::Visible(shown, age)) if age >= APPROVAL_REDRAW_SETTLE => {
+                Seen::Menu(shown)
+            }
+            _ => Seen::Unsure,
+        };
+        let step = self.offers.step(now, seen)?;
+        Some(modes.key_for(step))
+    }
+
+    /// What came of the key that [`Self::person_key`] returned. From the Enter on, the
+    /// request counts as answered by the person, as if they had used the terminal.
+    pub(crate) fn person_key_written(&mut self, written: io::Result<bool>) {
+        if self.offers.written(written)
+            && let Some(pending) = self.current.as_mut()
+        {
+            pending.phase = Phase::EscalatedAfterInput;
+        }
+    }
+
     /// An unfinished redraw cannot establish either a request or an answer.
     /// Keep the same deadlines while the client owes us a complete frame.
     pub(crate) fn incomplete(&mut self, now: Instant, now_secs: u64) -> Option<ApprovalRecord> {
@@ -883,6 +936,7 @@ impl Approver {
 
     fn finish(&mut self, end: End, now_secs: u64) -> Option<ApprovalRecord> {
         self.menu.frame = None;
+        self.offers.withdraw();
         let mut done = self.current.take()?;
         if matches!(end, End::Missing | End::OtherDialog)
             && (done.request.unclear.is_none() || self.menu.cleared.is_none())
@@ -1910,6 +1964,7 @@ mod tests {
             unclear: None,
             readings: Vec::new(),
             shortcut: None,
+            shown: None,
         }
     }
 
