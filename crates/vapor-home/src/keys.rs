@@ -1,0 +1,523 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What a terminal sends: keys, pasted text, taps, the wheel, and its own colors.
+//!
+//! Bytes may arrive in any pieces. The parser never fails: what it doesn't know, it drops,
+//! so a reply from the terminal never ends up in the prompt.
+
+use crate::theme::Rgb;
+use crate::view::{Code, Key};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    Key(Key),
+    /// Pasted text, with `\n` between its lines and no other control characters but tabs.
+    Paste(String),
+    /// A click or a tap, in cells from the top left corner.
+    Tap {
+        col: u16,
+        row: u16,
+    },
+    /// The wheel or a finger moved the rows by one. Down is positive.
+    Wheel(i16),
+    /// The terminal's own color for text.
+    Ink(Rgb),
+    /// The terminal's own background.
+    Paper(Rgb),
+    /// The terminal changed between light and dark. Its colors have to be asked for again.
+    NewColors,
+}
+
+/// Longer than any prompt that the daemon takes.
+const LONGEST_PASTE: usize = 8 * 1024 * 1024;
+/// Longer than any sequence a terminal sends. Beyond this, the end was lost.
+const LONGEST_SEQUENCE: usize = 64 * 1024;
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+#[derive(Debug, Default)]
+pub struct Parser {
+    /// The start of a sequence that hasn't ended.
+    part: Vec<u8>,
+    paste: Option<Vec<u8>>,
+}
+
+/// What the start of the bytes turned out to be.
+enum Step {
+    /// The sequence goes on in bytes that haven't arrived.
+    More,
+    /// This many bytes, and what they mean, if anything.
+    Took(usize, Option<Input>),
+    /// Pasted text begins after this many bytes.
+    Paste(usize),
+}
+
+impl Parser {
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Input>) {
+        let mut bytes = std::mem::take(&mut self.part)
+            .into_iter()
+            .chain(bytes.iter().copied())
+            .collect::<Vec<_>>();
+        loop {
+            if let Some(paste) = &mut self.paste {
+                // The end may have been cut in two by the last read.
+                let from = paste.len().saturating_sub(PASTE_END.len() - 1);
+                paste.append(&mut bytes);
+                let Some(at) = find(&paste[from..], PASTE_END) else {
+                    return;
+                };
+                bytes = paste.split_off(from + at + PASTE_END.len());
+                paste.truncate(from + at);
+                self.end_paste(out);
+            }
+            let mut at = 0;
+            loop {
+                if at == bytes.len() {
+                    return;
+                }
+                match step(&bytes[at..]) {
+                    Step::More => {
+                        if bytes.len() - at <= LONGEST_SEQUENCE {
+                            self.part = bytes.split_off(at);
+                        }
+                        return;
+                    }
+                    Step::Took(n, input) => {
+                        at += n;
+                        out.extend(input);
+                    }
+                    Step::Paste(n) => {
+                        bytes.drain(..at + n);
+                        self.paste = Some(Vec::new());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Something began that hasn't ended. Call [`Parser::settle`] when nothing follows.
+    pub fn waiting(&self) -> bool {
+        !self.part.is_empty() || self.paste.is_some()
+    }
+
+    /// Pasted text is still arriving, which may take longer than one key.
+    pub fn pasting(&self) -> bool {
+        self.paste.is_some()
+    }
+
+    /// Nothing more came. An Esc on its own was the Esc key, and Esc with one letter was that
+    /// letter with Alt.
+    pub fn settle(&mut self, out: &mut Vec<Input>) {
+        self.end_paste(out);
+        match std::mem::take(&mut self.part).as_slice() {
+            [0x1b] => out.push(Input::Key(Key::plain(Code::Esc))),
+            [0x1b, c @ 0x20..=0x7e] => out.push(Input::Key(Key {
+                alt: true,
+                ..Key::plain(Code::Char(char::from(*c)))
+            })),
+            _ => {}
+        }
+    }
+
+    fn end_paste(&mut self, out: &mut Vec<Input>) {
+        if let Some(mut bytes) = self.paste.take() {
+            bytes.truncate(LONGEST_PASTE);
+            out.push(Input::Paste(clean(&String::from_utf8_lossy(&bytes))));
+        }
+    }
+}
+
+/// Terminals send a pasted line end as a carriage return, and a paste may hold anything.
+fn clean(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
+    bytes.windows(what.len()).position(|w| w == what)
+}
+
+fn step(bytes: &[u8]) -> Step {
+    match bytes {
+        [0x1b] => Step::More,
+        [0x1b, b'[', rest @ ..] => csi(rest),
+        [0x1b, b'O', rest @ ..] => match rest.first() {
+            None => Step::More,
+            Some(b'M') => Step::Took(3, key(Code::Enter, 0)),
+            Some(c) => Step::Took(3, arrow(*c, 0)),
+        },
+        [0x1b, b']' | b'_' | b'P' | b'^' | b'X', rest @ ..] => string(bytes[1], rest),
+        // Esc twice is two presses of Esc, or Esc and then a sequence.
+        [0x1b, 0x1b, ..] => Step::Took(1, key(Code::Esc, 0)),
+        [0x1b, rest @ ..] => match plain(rest) {
+            Step::Took(n, Some(Input::Key(k))) => {
+                Step::Took(n + 1, Some(Input::Key(Key { alt: true, ..k })))
+            }
+            Step::Took(n, input) => Step::Took(n + 1, input),
+            other => other,
+        },
+        _ => plain(bytes),
+    }
+}
+
+const SHIFT: u16 = 1;
+const ALT: u16 = 2;
+const CTRL: u16 = 4;
+/// Command, hyper, and meta. No key of ours uses them.
+const OTHERS: u16 = 8 | 16 | 32;
+
+fn key(code: Code, mods: u16) -> Option<Input> {
+    (mods & OTHERS == 0).then_some(Input::Key(Key {
+        code,
+        ctrl: mods & CTRL != 0,
+        alt: mods & ALT != 0,
+        shift: mods & SHIFT != 0,
+    }))
+}
+
+/// One letter or control byte.
+fn plain(bytes: &[u8]) -> Step {
+    let first = bytes[0];
+    let code = match first {
+        b'\r' => key(Code::Enter, 0),
+        b'\t' => key(Code::Tab, 0),
+        0x08 | 0x7f => key(Code::Backspace, 0),
+        1..=26 => key(Code::Char(char::from(first - 1 + b'a')), CTRL),
+        0..=0x1f => None,
+        0x20..=0x7e => key(Code::Char(char::from(first)), 0),
+        0x80.. => {
+            let length = match first {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return Step::Took(1, None),
+            };
+            let letter = &bytes[..length.min(bytes.len())];
+            return match std::str::from_utf8(letter) {
+                Ok(text) => {
+                    let letter = text.chars().next().filter(|c| !c.is_control());
+                    Step::Took(length, letter.and_then(|c| key(Code::Char(c), 0)))
+                }
+                // `error_len` is absent when the letter could still be completed.
+                Err(e) if e.error_len().is_none() && bytes.len() < length => Step::More,
+                Err(e) => Step::Took(e.error_len().unwrap_or(1).max(1), None),
+            };
+        }
+    };
+    Step::Took(1, code)
+}
+
+fn arrow(last: u8, mods: u16) -> Option<Input> {
+    let code = match last {
+        b'A' => Code::Up,
+        b'B' => Code::Down,
+        b'C' => Code::Right,
+        b'D' => Code::Left,
+        b'H' => Code::Home,
+        b'F' => Code::End,
+        _ => return None,
+    };
+    key(code, mods)
+}
+
+/// `Esc [`, numbers, and a last letter.
+fn csi(rest: &[u8]) -> Step {
+    let Some(end) = rest.iter().position(|b| !(0x20..=0x3f).contains(b)) else {
+        return Step::More;
+    };
+    let (numbers, last) = (&rest[..end], rest[end]);
+    let took = end + 3;
+    if !(0x40..=0x7e).contains(&last) {
+        // A new sequence or a control byte came before this one ended.
+        return Step::Took(took - 1, None);
+    }
+    if last == b'M' && numbers.is_empty() {
+        // The old form of a click has three more bytes, and nobody asked for it.
+        return if rest.len() < end + 4 {
+            Step::More
+        } else {
+            Step::Took(took + 3, None)
+        };
+    }
+    let text = std::str::from_utf8(numbers).unwrap_or_default();
+    // Each field may hold more numbers after a colon.
+    let field = |i: usize, sub: usize| -> Option<u32> {
+        text.trim_start_matches(['<', '?', '>', '='])
+            .split(';')
+            .nth(i)?
+            .split(':')
+            .nth(sub)?
+            .parse()
+            .ok()
+    };
+    // One more than the bits, or absent. Caps Lock and Num Lock are the two highest.
+    let mods = u16::try_from(field(1, 0).unwrap_or(1).saturating_sub(1)).unwrap_or(OTHERS);
+    let released = field(1, 1) == Some(3);
+    let input = match last {
+        b'M' if text.starts_with('<') => click(field(0, 0), field(1, 0), field(2, 0)),
+        b'n' if text == "?997;1" || text == "?997;2" => Some(Input::NewColors),
+        _ if released || text.starts_with(['<', '?', '>', '=']) => None,
+        b'Z' => key(Code::Tab, SHIFT),
+        b'u' => named(
+            field(0, 0).unwrap_or(0),
+            field(0, 1),
+            field(0, 2),
+            mods & 0x3f,
+        ),
+        b'~' => match field(0, 0) {
+            Some(200) => return Step::Paste(took),
+            Some(1 | 7) => key(Code::Home, mods & 0x3f),
+            Some(4 | 8) => key(Code::End, mods & 0x3f),
+            Some(3) => key(Code::Delete, mods & 0x3f),
+            Some(5) => key(Code::PageUp, mods & 0x3f),
+            Some(6) => key(Code::PageDown, mods & 0x3f),
+            // Another way to send a key with its modifiers.
+            Some(27) => named(field(2, 0).unwrap_or(0), None, None, mods & 0x3f),
+            _ => None,
+        },
+        _ => arrow(last, mods & 0x3f),
+    };
+    Step::Took(took, input)
+}
+
+/// A key by its number, as the Kitty keyboard protocol sends it. `base` is the key at the
+/// same place on a Latin keyboard, so Ctrl+C works on a Cyrillic one.
+fn named(code: u32, shifted: Option<u32>, base: Option<u32>, mods: u16) -> Option<Input> {
+    let code = match code {
+        27 => Code::Esc,
+        13 | 57414 => Code::Enter,
+        9 => Code::Tab,
+        8 | 127 => Code::Backspace,
+        // The number pad.
+        57399..=57408 => Code::Char(char::from_digit(code - 57399, 10)?),
+        57409 => Code::Char('.'),
+        57410 => Code::Char('/'),
+        57411 => Code::Char('*'),
+        57412 => Code::Char('-'),
+        57413 => Code::Char('+'),
+        57415 => Code::Char('='),
+        57416 => Code::Char(','),
+        57417 => Code::Left,
+        57418 => Code::Right,
+        57419 => Code::Up,
+        57420 => Code::Down,
+        57421 => Code::PageUp,
+        57422 => Code::PageDown,
+        57423 => Code::Home,
+        57424 => Code::End,
+        57426 => Code::Delete,
+        // Keys that only change other keys, and keys for sound and light.
+        57344..=63743 => return None,
+        _ => {
+            let command = mods & (CTRL | ALT) != 0;
+            let letter = if command && code > 0x7f {
+                base.unwrap_or(code)
+            } else if !command && mods & SHIFT != 0 {
+                shifted.unwrap_or(code)
+            } else {
+                code
+            };
+            let letter = char::from_u32(letter).filter(|c| !c.is_control())?;
+            // Shift is already in the letter that it makes.
+            let mods = if command { mods } else { mods & !SHIFT };
+            return key(Code::Char(letter), mods);
+        }
+    };
+    key(code, mods)
+}
+
+fn click(button: Option<u32>, col: Option<u32>, row: Option<u32>) -> Option<Input> {
+    let cell = |n: Option<u32>| u16::try_from(n?.checked_sub(1)?).ok();
+    // The bits for Shift, Alt, and Ctrl. Those clicks belong to the terminal.
+    match button? {
+        0 => Some(Input::Tap {
+            col: cell(col)?,
+            row: cell(row)?,
+        }),
+        b if b & !0b1_1100 == 64 => Some(Input::Wheel(-1)),
+        b if b & !0b1_1100 == 65 => Some(Input::Wheel(1)),
+        _ => None,
+    }
+}
+
+/// A reply that ends with a bell or with `Esc \`.
+fn string(kind: u8, rest: &[u8]) -> Step {
+    for (i, &b) in rest.iter().enumerate() {
+        let took = match (b, rest.get(i + 1)) {
+            (0x07, _) if kind == b']' => i + 3,
+            (0x1b, Some(b'\\')) => i + 4,
+            (0x1b, None) => return Step::More,
+            // The end was lost, and something new began.
+            (0x1b, Some(_)) => return Step::Took(i + 2, None),
+            _ => continue,
+        };
+        let text = std::str::from_utf8(&rest[..i]).unwrap_or_default();
+        let color = |at: &str| text.strip_prefix(at).and_then(Rgb::parse);
+        let input = match kind {
+            b']' => color("10;")
+                .map(Input::Ink)
+                .or_else(|| color("11;").map(Input::Paper)),
+            _ => None,
+        };
+        return Step::Took(took, input);
+    }
+    Step::More
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn read(bytes: &[u8]) -> Vec<Input> {
+        let (mut parser, mut out) = (Parser::default(), Vec::new());
+        parser.feed(bytes, &mut out);
+        parser.settle(&mut out);
+        out
+    }
+
+    fn one(bytes: &[u8]) -> Input {
+        let mut all = read(bytes);
+        assert_eq!(all.len(), 1, "{:?}: {all:?}", String::from_utf8_lossy(bytes));
+        all.remove(0)
+    }
+
+    fn pressed(code: Code, mods: u16) -> Input {
+        key(code, mods).unwrap()
+    }
+
+    #[test]
+    fn keys_mean_the_same_in_the_old_and_the_new_form() {
+        use Code::*;
+        for (old, new, code, mods) in [
+            (&b"\x1b"[..], &b"\x1b[27u"[..], Esc, 0),
+            (b"\r", b"\x1b[13u", Enter, 0),
+            (b"\x1b\r", b"\x1b[13;3u", Enter, ALT),
+            (b"\t", b"\x1b[57346;1u\t", Tab, 0),
+            (b"\x1b[Z", b"\x1b[9;2u", Tab, SHIFT),
+            (b"\x7f", b"\x1b[127u", Backspace, 0),
+            (b"\x1b\x7f", b"\x1b[127;3u", Backspace, ALT),
+            (b"\x06", b"\x1b[102;5u", Char('f'), CTRL),
+            (b"\x1bb", b"\x1b[98;3u", Char('b'), ALT),
+            (b"\x1b[A", b"\x1bOA", Up, 0),
+            (b"\x1b[1;5D", b"\x1b[57417;5u", Left, CTRL),
+            (b"\x1b[H", b"\x1b[7~", Home, 0),
+            (b"\x1b[5~", b"\x1b[57421u", PageUp, 0),
+            (b"@", b"\x1b[50:64;2u", Char('@'), 0),
+            // Num Lock and Caps Lock are not part of a key.
+            (b"\x1b[B", b"\x1b[1;193B", Down, 0),
+        ] {
+            assert_eq!(one(old), pressed(code, mods), "{old:?}");
+            assert_eq!(one(new), pressed(code, mods), "{new:?}");
+        }
+        assert_eq!(one(b"\x1b[13;2u"), pressed(Enter, SHIFT));
+        assert_eq!(one("é".as_bytes()), pressed(Char('é'), 0));
+        // The key that types с on a Cyrillic keyboard is C on a Latin one.
+        assert_eq!(one(b"\x1b[1089::99;5u"), pressed(Char('c'), CTRL));
+    }
+
+    #[test]
+    fn command_keys_and_released_keys_do_nothing() {
+        for bytes in [
+            &b"\x1b[97;9u"[..],
+            b"\x1b[97;1:3u",
+            b"\x1b[1;9A",
+            b"\x1b[57441;2u",
+        ] {
+            assert_eq!(read(bytes), [], "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn a_tap_is_a_plain_press_of_the_left_button() {
+        assert_eq!(one(b"\x1b[<0;12;3M"), Input::Tap { col: 11, row: 2 });
+        assert_eq!(one(b"\x1b[<64;1;1M"), Input::Wheel(-1));
+        assert_eq!(one(b"\x1b[<65;1;1M"), Input::Wheel(1));
+        // Let go, the right button, with Shift, a drag, and outside the pane.
+        for bytes in ["<0;12;3m", "<2;1;1M", "<4;1;1M", "<32;1;1M", "<0;0;0M"] {
+            assert_eq!(read(format!("\x1b[{bytes}").as_bytes()), [], "{bytes}");
+        }
+        assert_eq!(read(b"\x1b[M !!x"), [pressed(Code::Char('x'), 0)]);
+    }
+
+    #[test]
+    fn a_paste_is_text_whatever_it_holds() {
+        let paste = b"\x1b[200~one\r\ntwo\rthree\x1b[31m\x07\tfour\x1b[201~x";
+        assert_eq!(
+            read(paste),
+            [
+                Input::Paste("one\ntwo\nthree[31m\tfour".into()),
+                pressed(Code::Char('x'), 0)
+            ]
+        );
+        // The end never came.
+        assert_eq!(one(b"\x1b[200~lost"), Input::Paste("lost".into()));
+    }
+
+    #[test]
+    fn replies_from_the_terminal_never_become_letters() {
+        assert_eq!(
+            read(b"\x1b]11;rgb:1414/1414/1414\x1b\\\x1b]10;rgb:ff/80/00\x07"),
+            [
+                Input::Paper(Rgb([0x14, 0x14, 0x14])),
+                Input::Ink(Rgb([0xff, 0x80, 0]))
+            ]
+        );
+        assert_eq!(read(b"\x1b[?997;2n"), [Input::NewColors]);
+        for reply in [
+            &b"\x1b_Gi=7;OK\x1b\\"[..],
+            b"\x1b[?62;22c",
+            b"\x1b[I\x1b[O",
+            b"\x1bP1$r0m\x1b\\",
+            b"\x1b]52;c;aGk=\x07",
+            b"\x1b[6;20;10t",
+        ] {
+            assert_eq!(read(reply), [], "{reply:?}");
+        }
+    }
+
+    /// Pieces that a terminal or a hostile program could send.
+    fn bytes() -> impl Strategy<Value = Vec<u8>> {
+        let piece = prop_oneof![
+            proptest::collection::vec(any::<u8>(), 0..6),
+            r"[ -~é鍵👩]{0,6}".prop_map(String::into_bytes),
+            r"\x1b\[[0-9;:<?]{0,8}[A-Za-z~]".prop_map(String::into_bytes),
+            r"\x1b[\]_PO][ -~]{0,8}".prop_map(String::into_bytes),
+            Just(b"\x1b\\".to_vec()),
+            Just(b"\x1b[200~".to_vec()),
+            Just(b"\x1b[201~".to_vec()),
+        ];
+        proptest::collection::vec(piece, 0..12).prop_map(|p| p.concat())
+    }
+
+    proptest! {
+        #[test]
+        fn it_reads_the_same_whatever_the_pieces(
+            bytes in bytes(),
+            cuts in proptest::collection::vec(0usize..80, 0..6),
+        ) {
+            let (mut parser, mut out) = (Parser::default(), Vec::new());
+            let mut cuts: Vec<_> = cuts.into_iter().map(|c| c.min(bytes.len())).collect();
+            cuts.extend([0, bytes.len()]);
+            cuts.sort_unstable();
+            for pair in cuts.windows(2) {
+                parser.feed(&bytes[pair[0]..pair[1]], &mut out);
+            }
+            parser.settle(&mut out);
+            prop_assert_eq!(&out, &read(&bytes));
+            for input in out {
+                match input {
+                    Input::Key(Key { code: Code::Char(c), .. }) => prop_assert!(!c.is_control()),
+                    Input::Paste(text) => prop_assert!(
+                        text.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                    ),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
