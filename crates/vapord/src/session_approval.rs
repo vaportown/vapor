@@ -171,7 +171,7 @@ pub(crate) fn live_wrapper_pid(
     subject: &Subject,
 ) -> Option<u32> {
     let (bound, pid) = binding(state, task).ok()?;
-    if bound != *subject || task.facets.contains_key("vapor.mission") {
+    if bound != *subject || task.id.starts_with("mission-") {
         return None;
     }
     let birth = vapor_os::peer::process_birth(pid)?;

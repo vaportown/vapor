@@ -109,7 +109,6 @@ Vapor starts the program in its plugin directory. Stdin carries one line of JSON
 
 Vapor strips null characters from session text fields in the environment and truncates them at a UTF-8 boundary within 4,096 bytes. Read stdin when you need the full prompt.
 
-<!-- claim[plugin.output] -->
 A plugin can receive prompts, folders, and harness names. Treat its logs as you would a session transcript. Each output stream has a 1 MiB limit. On timeout Vapor stops the invocation and its process group on macOS and Linux.
 
 ## Events

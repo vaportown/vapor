@@ -87,16 +87,12 @@ With a 0.7.4 or later host, `vapor mission list` and `vapor mission show guide` 
 
 ## Set the pace with fuel
 
-<!-- claim[trail.record] -->
 One fuel represents one US cent of API-equivalent usage at Trail's reference rates. Your provider's subscription and quota windows govern harness availability. [How Trail measures fuel](https://github.com/vaportown/vapor-trail#fuel-budgets-and-subscription-value)
 
-<!-- claim[mission.fuel] -->
 The example starts with 90 fuel. Its allowance refills continuously at 60 fuel per day, up to 90. Before a pass starts, Vapor sets aside 30 fuel. The pass can use more than 30 while the Mission has fuel left.
 
-<!-- claim[mission.fuel] -->
 Vapor stops a running session when Trail reports that the pass has spent more than the available balance, including the amount set aside. Spending exactly the balance does not trigger a stop. Trail can count usage while a turn is open. An incomplete record, a missing worker transcript, or a missing price can delay the report until after the session ends.
 
-<!-- claim[mission.fuel] -->
 If a pass begins with 30 fuel and uses 42, its balance falls to −12 before refill. At 60 per day, it takes about 16 hours and 48 minutes to reach 30 again.
 
 | Funding choice | How to use it |
@@ -126,10 +122,8 @@ On Mac, select a Mission and choose **Discuss routing** under **Routing**. The i
 
 Run `vapor routing preview taste` in the project to see models for creative work, or use `vapor routing preview complex` for engineering. The `routes` list shows eligible models. The `waiting` list shows models the host found behind a usage limit. For example, a Claude harness can list Opus under `routes` and Fable under `waiting`. Each waiting entry gives the next retry time in Unix seconds as `retry_at_secs`, or `null` when unknown. Held and signed-out harnesses appear in neither list. At launch, Vapor asks eligible harnesses which models they offer. From those models, it selects the newest supported release in the first available family. A new goal can use a different work class. When Vapor switches harnesses, it follows your family order.
 
-<!-- claim[mission.effort] -->
 For Astra, Vapor requests `persistent` whenever Codex offers it, even alongside `max` or `ultra`. If Astra lacks `persistent`, Vapor follows the same rule as for other models. It requests the highest effort level it recognizes in the model’s advertised list.
 
-<!-- claim[mission.refresh] -->
 Before a Mission launch, Vapor checks managed CLIs for updates. The next check can run after six hours if the check succeeded or one minute if it failed. Both intervals start when the check begins. Package-manager installations follow their own update channel.
 
 On supervised Claude launches, Vapor accepts the initial workflow-use notice by default. Set `skipWorkflowUsageWarning` in the harness's Claude settings or the project settings to choose how that notice behaves. Claude applies your tool permissions throughout the session.
@@ -142,7 +136,6 @@ VAPOR_HOST_ID="$host_id" vapor routing preview taste --project synth --cwd "$pro
 
 ## Change a Mission in progress
 
-<!-- claim[mission.idle] -->
 **A pass appears in Needs You as idle.** Check the session for a pending review, a running command, or a question before resuming it. After two hours, Vapor flags a pass whose client has been idle for at least five minutes. A saved checkpoint can trigger the warning after 30 minutes of idle time. The warning leaves the session running. Work can resume and a checkpoint can finish in the same session.
 
 **Why is the Mission quiet?** Run `vapor mission show guide --json` and read `brief.wake` for the wake condition. Run `vapor mission passes guide` for the latest pass. A Mission can wait indefinitely for a question, event, or manual wake. Pending work can also be waiting for fuel, Rex, a routable harness, or confirmed launch evidence. Its execution host needs to be online to start work.
@@ -175,45 +168,34 @@ If the command you sent included a Mission ID **before** `--json-stdin`, you’r
 
 ### Check whether the agent recorded a checkpoint
 
-<!-- watch[mission.checkpoint] -->
 Suppose the agent fixed the first exercise and returned to an empty prompt. The host needs a checkpoint to learn what should happen next. Read `vapor mission passes guide` before starting another pass. You can check whether the installed wrapper describes [checkpoint reminders](../crates/vapor/src/checkpoint_reminder.rs) with this command.
 
-<!-- watch[mission.checkpoint] -->
 ```sh
 vapor guide | grep VAPOR_MISSION_CHECKPOINT_REMINDERS
 ```
 
-<!-- claim[mission.checkpoint] -->
 On builds with that option, reminders are off by default. A person can start `vapord` with `VAPOR_MISSION_CHECKPOINT_REMINDERS=1` to allow one extra turn per pass. With Vapor Approve and automatic continuation enabled, a successful turn that leaves an empty editor can prompt the same session for the missing checkpoint.
 
-<!-- claim[mission.checkpoint] -->
 Pausing or editing the Mission or asking a person cancels the reminder up to the host’s final approval. A later pause cannot recall that approval. The wrapper checks for human input, Vapor Approve, and a host request less than ten seconds old before typing and before submitting.
 
-<!-- claim[mission.checkpoint] -->
 A `checkpoint_reminder` value of `submitted` confirms submission of the reminder. With `delivery_unconfirmed`, inspect the session before sending anything. Neither value tells you whether the agent recorded a checkpoint.
 
-<!-- claim[mission.result] -->
 Read `checkpoint.result` in the pass history. When a session exits without an agent checkpoint, the host records `The session exited before recording its checkpoint.` If Vapor requested a fuel stop, the host starts the result with the reason. The host sets a manual wake unless you edited the brief during the pass.
 
-<!-- claim[mission.result] -->
 Look for `fuel_stop_requested` in the same pass. A value of `true` means Vapor recorded a request to stop after the pass crossed the Mission’s available fuel. A request can arrive after the agent saves a checkpoint. Check the session and fuel balance before waking the Mission again.
 
-<!-- claim[mission.result] -->
 Older hosts omit this field. An updated host can show **Fuel stop requested** for an older pass with a surviving record, leaving its original result intact. A value of `false` means the host found no evidence of a request. The pass can still show `measured` if Trail priced it.
 
 ### Coordinate a work item in Vapor Forum
 
-<!-- claim[forum.claim] -->
 Run `vapor mission forum-claim-id <host-id> <work-key>` on the host that owns the item. Replace `claim.0123456789abcdef.review` in both examples with the ID it prints. Send the JSON to `vapor mission forum-claim --json-stdin` on that host. For a personal claim, use the default local connection. A running Mission uses its current pass credential.
 
-<!-- watch[forum.claim] -->
 ```json
 {"request_id":"start-review","project":"demo","work_item_id":"claim.0123456789abcdef.review","expected_fence":0,"operation":{"kind":"claim","title":"Review import support","advisory_paths":["src/import"],"lease_secs":300}}
 ```
 
 Keep the receipt's fence and event sequence. Retry the same request ID and body after a lost response. The receipt describes that change. To read the current holder, fence, status, and deadline, run this command on the same host, even if the claim has left the recent list.
 
-<!-- watch[forum.claim] -->
 ```bash
 vapor mission forum-claim-show demo claim.0123456789abcdef.review
 ```
@@ -222,10 +204,8 @@ The fence is the host’s version number for this work item. Use the latest fenc
 
 ### Renew a claim
 
-<!-- claim[forum.renew] -->
 A duration runs from the host’s time **when it applies the request**. A renewal must move the deadline later. For example, suppose the host accepts a five-minute claim at 10:00:00.
 
-<!-- watch[forum.renew] -->
 | Request at 10:00:05 | Proposed deadline | Result |
 | --- | --- | --- |
 | Renew for 60 seconds | 10:01:05 | Refused. The claim already lasts until 10:05:00. |
@@ -235,7 +215,6 @@ A renewal or takeover accepts one second to one day. At the deadline the item le
 
 ### Read an overlap warning
 
-<!-- claim[forum.overlap] -->
 If one session claims `db/` and another claims `db/rollback.sql`, the second receipt can list the first work item’s ID. A nearby path such as `db-old/rollback.sql` is outside that directory. The host returns up to 32 overlapping IDs in the same project.
 
 Either session can edit the file. Agree on who will write it before proceeding. A claim grants no permission to launch a Mission, spend fuel, read private evidence, or approve an effect.

@@ -1,0 +1,568 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! A made-up day, for the `look` example and for tests. Nothing in it is real.
+
+use vapor_proto::home::{
+    Answer, Chapter, Choice, Client, Effort, Family, Group, Home, LogKind, LogLine, Login,
+    LoginState, Mission, MissionState, Model, ModelRow, Need, NeedKind, Outlook, Place, Reply, Rex,
+    Role, Room, Secs, Session, SessionState, Target, Window,
+};
+
+/// Thursday, 24 December 2026, 3:20pm UTC.
+pub const NOW: Secs = MIDNIGHT + 15 * HOUR + 20 * MINUTE;
+const MIDNIGHT: Secs = 1_798_070_400;
+const MINUTE: Secs = 60;
+const HOUR: Secs = 60 * MINUTE;
+const DAY: Secs = 24 * HOUR;
+
+/// Days after this Thursday, at this hour.
+const fn on(day: Secs, hour: Secs) -> Secs {
+    MIDNIGHT + day * DAY + hour * HOUR
+}
+
+/// Everything at once: four questions, twelve sessions, five missions, and eight logins.
+pub fn busy() -> Home {
+    let (sessions, chapters) = sessions();
+    let missions = missions();
+    Home {
+        version: 1,
+        rex: Rex::Connected,
+        groups: [
+            ("vapor", "Vapor"),
+            ("api", "api"),
+            ("site", "site"),
+            ("m", "Missions"),
+        ]
+        .into_iter()
+        .map(|(id, name)| Group {
+            id: id.into(),
+            name: name.into(),
+            ours: matches!(id, "vapor" | "m"),
+        })
+        .collect(),
+        sessions,
+        chapters,
+        needs: needs(),
+        missions,
+        ..quiet()
+    }
+}
+
+/// A day on which nothing runs and there is usage to spare.
+pub fn quiet() -> Home {
+    let mut home = Home::empty();
+    home.version = 1;
+    home.rex = Rex::Connected;
+    home.usage.logins = logins();
+    home.usage.outlook = Outlook::Depleted {
+        at: on(2, 22),
+        resets: Some(on(3, 5)),
+        to_claim: 0,
+    };
+    home.models = models();
+    home.choices.default.folder = Some("/src/api".into());
+    home.choices.folders = vec!["/src/api".into(), "/src/site".into()];
+    home.choices.recent = [
+        (Family::Sol, Effort::Xhigh),
+        (Family::Fable, Effort::Max),
+        (Family::Terra, Effort::Low),
+    ]
+    .into_iter()
+    .map(|(family, effort)| Choice {
+        target: Target::Model(family),
+        effort: Some(effort),
+        folder: None,
+    })
+    .collect();
+    home
+}
+
+/// Vapor was installed a moment ago.
+pub fn first_run() -> Home {
+    Home {
+        version: 1,
+        rex: Rex::Connected,
+        ..Home::empty()
+    }
+}
+
+fn sessions() -> (Vec<Session>, Vec<Chapter>) {
+    use Family::{Astra, Fable, Neon, Opus, Sol, Sonnet, Terra};
+    use SessionState::{Closed, Done, NeedsYou, Working};
+    let rows = [
+        (
+            "Fix the flaky upload test",
+            (Opus, Effort::High, Working, "vapor", 0, 2),
+            "Found the race: the retry starts before the lock is released.",
+        ),
+        (
+            "Rotate the signing keys",
+            (Sol, Effort::High, NeedsYou, "vapor", 1, 4),
+            "Wants to run ./scripts/rotate-keys.sh --env staging --dry-run",
+        ),
+        (
+            "Add rate limits to the public API",
+            (Opus, Effort::High, NeedsYou, "vapor", 2, 3),
+            "Asks which store should hold the counters.",
+        ),
+        (
+            "Name the new settings page",
+            (Sonnet, Effort::High, NeedsYou, "vapor", 3, 2),
+            "Asks what the page should be called.",
+        ),
+        (
+            "Compare the two map libraries",
+            (Neon, Effort::High, NeedsYou, "vapor", 4, 1),
+            "Signed out. The comparison table is half done.",
+        ),
+        (
+            "Draft the 2.4 release notes",
+            (Sonnet, Effort::High, Done, "vapor", 5, 14),
+            "Lists the new upload lock and nine fixes.",
+        ),
+        (
+            "Trim the install script",
+            (Terra, Effort::Low, Done, "vapor", 6, 62),
+            "Removed two checks that the package does itself.",
+        ),
+        (
+            "Split billing into its own service",
+            (Fable, Effort::Max, Working, "api", 0, 1),
+            "Moving the invoices table. Two of four steps are done.",
+        ),
+        (
+            "Write the billing migration",
+            (Opus, Effort::Xhigh, Working, "api", 0, 3),
+            "Checks the row counts before it drops the old columns.",
+        ),
+        (
+            "Port the search filters",
+            (Astra, Effort::High, Working, "api", 1, 5),
+            "Filters pass. Sorting is next.",
+        ),
+        (
+            "Cut the cold start time",
+            (Sol, Effort::Xhigh, Working, "api", 2, 6),
+            "Measured 410 ms. Trying a smaller image.",
+        ),
+        (
+            "Fix the pricing table on phones",
+            (Sonnet, Effort::High, Done, "site", 0, 130),
+            "The columns wrap below 400 pixels.",
+        ),
+        (
+            "Check the backup job",
+            (Opus, Effort::Medium, Working, "", 0, 9),
+            "Reads last night's log.",
+        ),
+        (
+            "Make uploads resumable",
+            (Opus, Effort::High, Closed, "", 1, 30_000),
+            "Uploads carry on after the connection drops.",
+        ),
+        (
+            "Try the new date picker",
+            (Terra, Effort::Medium, Closed, "", 2, 34_000),
+            "It has no week numbers, so the old one stays.",
+        ),
+    ];
+    let mut sessions: Vec<Session> = rows
+        .into_iter()
+        .enumerate()
+        .map(
+            |(i, (title, (family, effort, state, group, tab, minutes), summary))| {
+                let place = match (group, state) {
+                    ("", Closed) => Place::Nowhere,
+                    ("", _) => Place::Elsewhere,
+                    (group, _) => Place::Rex {
+                        group: group.into(),
+                        tab: format!("{group}-{tab}"),
+                        order: i as u32,
+                    },
+                };
+                let updated = NOW - minutes * MINUTE;
+                Session {
+                    id: format!("s{i}"),
+                    title: title.into(),
+                    client: family.client(),
+                    family: Some(family),
+                    effort: Some(effort),
+                    folder: format!("/src/{}", if group.is_empty() { "ops" } else { group }),
+                    state,
+                    place,
+                    started: updated - 2 * HOUR,
+                    updated,
+                    summary: summary.into(),
+                    mission: None,
+                    role: None,
+                }
+            },
+        )
+        .collect();
+    for (i, mission) in missions().iter().enumerate() {
+        let chat = mission.chat.iter().map(|id| (id, Role::Chat));
+        let workers = mission.workers.iter().map(|id| (id, Role::Worker));
+        for (id, role) in chat.chain(workers) {
+            let working = mission.state == MissionState::Working && role == Role::Worker;
+            sessions.push(Session {
+                id: id.clone(),
+                title: mission.title.clone(),
+                client: Client::Claude,
+                family: Some(Opus),
+                effort: Some(Effort::High),
+                folder: mission.folder.clone(),
+                state: if working { Working } else { Done },
+                place: Place::Rex {
+                    group: "m".into(),
+                    tab: format!("m-{i}"),
+                    order: i as u32,
+                },
+                started: mission.updated - DAY,
+                updated: mission.updated,
+                summary: mission.status.clone(),
+                mission: Some(mission.id.clone()),
+                role: Some(role),
+            });
+        }
+    }
+    let chapter = |session: &str, number: u32, title: &str, summary: &str| Chapter {
+        session: session.into(),
+        number,
+        title: title.into(),
+        summary: summary.into(),
+        at: NOW - 2 * HOUR + Secs::from(number) * 20 * MINUTE,
+    };
+    let chapters = vec![
+        chapter(
+            "s0",
+            1,
+            "Set up the branch",
+            "Tests pass on a fresh checkout.",
+        ),
+        chapter(
+            "s0",
+            2,
+            "Read the queue code",
+            "One worker owns the lock, two can retry.",
+        ),
+        chapter(
+            "s0",
+            3,
+            "Reproduce it",
+            "Fails 3 times in 50 with two uploads.",
+        ),
+        chapter(
+            "s0",
+            4,
+            "Fix the race",
+            "The retry starts before the lock is released.",
+        ),
+        chapter(
+            "s5",
+            1,
+            "Read the last notes",
+            "Short sentences, one line for each fix.",
+        ),
+        chapter("s5", 2, "Collect the fixes", "Notes the new upload lock."),
+        chapter("s13", 5, "Locking", "One writer for each file."),
+    ];
+    (sessions, chapters)
+}
+
+fn needs() -> Vec<Need> {
+    let answers = |labels: &[(&str, Option<&str>)]| {
+        labels
+            .iter()
+            .map(|(label, covers)| Answer {
+                id: label.to_lowercase(),
+                label: (*label).into(),
+                covers: covers.map(str::to_owned),
+            })
+            .collect()
+    };
+    let rows = [
+        (
+            "s1",
+            NeedKind::Permission,
+            "Run ./scripts/rotate-keys.sh --env staging --dry-run",
+            Reply::One {
+                answers: answers(&[
+                    ("Allow once", None),
+                    ("Always allow", Some("./scripts/rotate-keys.sh")),
+                    ("Reject", None),
+                ]),
+            },
+        ),
+        (
+            "s2",
+            NeedKind::Question,
+            "Which store should hold the counters?",
+            Reply::One {
+                answers: answers(&[("Redis", None), ("Postgres", None), ("In memory", None)]),
+            },
+        ),
+        (
+            "s3",
+            NeedKind::Question,
+            "What should the page be called?",
+            Reply::Text,
+        ),
+        (
+            "s4",
+            NeedKind::SignIn,
+            "Signed out. Sign in to continue.",
+            Reply::Pane,
+        ),
+    ];
+    let (sessions, _) = sessions();
+    rows.into_iter()
+        .filter_map(|(id, kind, text, reply)| {
+            let session = sessions.iter().find(|s| s.id == id)?;
+            Some(Need {
+                id: format!("need-{id}"),
+                kind,
+                from: session.title.clone(),
+                client: Some(session.client),
+                session: Some(id.into()),
+                mission: None,
+                text: text.into(),
+                detail: None,
+                reply,
+                since: session.updated,
+                seen: "1".into(),
+            })
+        })
+        .collect()
+}
+
+fn missions() -> Vec<Mission> {
+    let rows = [
+        (
+            "Keep the test suite green",
+            MissionState::Working,
+            "One worker is fixing two screen tests.",
+            4,
+            2,
+        ),
+        (
+            "Move billing to its own service",
+            MissionState::Working,
+            "The tables are copied. Reads move next.",
+            11,
+            1,
+        ),
+        (
+            "Answer new issues each morning",
+            MissionState::Resting,
+            "Six answered today, none left.",
+            380,
+            0,
+        ),
+        (
+            "Update the packages every week",
+            MissionState::Resting,
+            "Eleven updates merged on Monday.",
+            4_300,
+            0,
+        ),
+        (
+            "Translate the help pages",
+            MissionState::WaitingForUsage {
+                until: Some(on(3, 5)),
+            },
+            "Spanish is done. French waits for usage.",
+            95,
+            1,
+        ),
+    ];
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, (title, state, status, minutes, workers))| {
+            let updated = NOW - minutes * MINUTE;
+            Mission {
+                id: format!("m{i}"),
+                title: title.into(),
+                brief: format!("{title}. Ask before you change anything that customers see."),
+                folder: "/src/api".into(),
+                state,
+                status: status.into(),
+                next_check: Some(if state == MissionState::Resting {
+                    on(1, 9)
+                } else {
+                    NOW + 20 * MINUTE
+                }),
+                chat: Some(format!("m{i}-chat")),
+                workers: (0..workers).map(|w| format!("m{i}-w{w}")).collect(),
+                log: vec![
+                    LogLine {
+                        at: updated,
+                        kind: LogKind::Result,
+                        by: "Manager".into(),
+                        text: status.into(),
+                    },
+                    LogLine {
+                        at: updated - 2 * DAY,
+                        kind: LogKind::Brief,
+                        by: "You".into(),
+                        text: format!("{title}."),
+                    },
+                ],
+                updated,
+            }
+        })
+        .collect()
+}
+
+fn logins() -> Vec<Login> {
+    use Client::{Antigravity, Claude, Codex};
+    let rows = [
+        (
+            Codex,
+            "Codex A",
+            LoginState::Ready,
+            59,
+            on(3, 5),
+            Some(40),
+            4,
+        ),
+        (
+            Codex,
+            "Codex B",
+            LoginState::Ready,
+            39,
+            on(3, 10),
+            Some(10),
+            1,
+        ),
+        (
+            Codex,
+            "Codex C",
+            LoginState::SignedOut,
+            88,
+            on(3, 10),
+            None,
+            0,
+        ),
+        (Codex, "Codex D", LoginState::Empty, 0, on(3, 13), None, 0),
+        (
+            Claude,
+            "Claude B",
+            LoginState::Ready,
+            43,
+            on(4, 13),
+            Some(30),
+            5,
+        ),
+        (
+            Claude,
+            "Claude A",
+            LoginState::Ready,
+            71,
+            on(4, 19),
+            Some(4),
+            1,
+        ),
+        (Claude, "Claude C", LoginState::Empty, 0, on(5, 23), None, 0),
+        (
+            Antigravity,
+            "Antigravity A",
+            LoginState::Parked,
+            87,
+            on(6, 9),
+            None,
+            0,
+        ),
+    ];
+    rows.into_iter()
+        .map(|(client, name, state, left, resets, speed, sessions)| {
+            let window = |name: &str, left, only| Window {
+                name: name.into(),
+                left,
+                resets: Some(resets),
+                only,
+            };
+            let mut windows = vec![window("Week", left, None)];
+            if name == "Claude B" {
+                windows.push(window("Fable week", 0, Some(Family::Fable)));
+            }
+            Login {
+                id: name.to_lowercase().replace(' ', "-"),
+                client,
+                name: name.into(),
+                plan: Some("Max".into()),
+                state,
+                windows,
+                speed,
+                usual_speed: speed.map(|s| s / 2),
+                sessions,
+                read: Some(NOW - 2 * MINUTE),
+                trouble: None,
+                to_claim: 0,
+                claim_by: None,
+                claims_itself: false,
+                sign_in_expires: None,
+            }
+        })
+        .collect()
+}
+
+fn models() -> Vec<ModelRow> {
+    use Effort::{High, Low, Max, Medium, Persistent, Ultra, Xhigh};
+    let release = |family| match family {
+        Family::Opus => Some("claude-opus-5-6".to_owned()),
+        Family::Astra => Some("gpt-6.3-astra".to_owned()),
+        _ => None,
+    };
+    Client::ALL
+        .into_iter()
+        .map(|client| ModelRow {
+            client,
+            models: Family::ALL
+                .into_iter()
+                .filter(|f| f.client() == client && *f != Family::Local)
+                .map(|family| Model {
+                    family,
+                    release: release(family),
+                    efforts: match (client, family) {
+                        (Client::OpenCode, _) => Vec::new(),
+                        (_, Family::Astra) => {
+                            vec![Low, Medium, High, Xhigh, Persistent, Max, Ultra]
+                        }
+                        _ => vec![Low, Medium, High, Xhigh, Max],
+                    },
+                    room: if client == Client::Antigravity {
+                        Room::UsedUp {
+                            until: Some(on(0, 18)),
+                        }
+                    } else {
+                        Room::Ready
+                    },
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_busy_day_has_the_counts_of_the_drawings() {
+        let home = busy();
+        let own: Vec<_> = home
+            .sessions
+            .iter()
+            .filter(|s| s.mission.is_none() && matches!(s.place, Place::Rex { .. }))
+            .collect();
+        let working = own.iter().filter(|s| s.state.counts_as_working()).count();
+        assert_eq!((working, own.len() - working), (9, 3));
+        assert_eq!(home.needs.len(), 4);
+        assert_eq!(home.missions.len(), 5);
+        for need in &home.needs {
+            assert!(home.session(need.session.as_ref().unwrap()).is_some());
+        }
+        assert_eq!(first_run().usage.outlook, Outlook::NotSetUp);
+    }
+}

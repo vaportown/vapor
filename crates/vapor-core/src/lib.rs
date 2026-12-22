@@ -15,7 +15,6 @@ pub mod landing;
 pub mod lease;
 pub mod messaging;
 pub mod mission_routing;
-pub mod mission_row;
 pub mod naming;
 pub mod quota_history;
 pub mod ranking;
@@ -24,6 +23,7 @@ pub mod routing_config;
 pub mod settings;
 pub mod shepherd;
 pub mod typed_input;
+pub mod usage_outlook;
 
 pub use contracts::*;
 pub use dispatch::{

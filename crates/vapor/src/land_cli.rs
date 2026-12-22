@@ -19,7 +19,6 @@ const HELP: &str = "Watch a pushed change from a Vapor session or wait for its o
   vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge | --merge] [--method <squash|merge|rebase>] [--wait]
   vapor land --list
   vapor land --cancel [<number> | <url>] [--repo <owner/name>]
-  vapor land --forges [--json]
 
 Use vapor land --no-merge to watch without requesting a merge. Add --wait in a
 spawned subagent or outside a session to wait until checks finish or the change
@@ -27,30 +26,28 @@ merges. On a new
 landing, omitting --no-merge requests a merge. After approval, run
 vapor land --merge <url> with the full HTTPS URL of the reviewed change.
 Without a target, gh pr view finds the pull request for this branch.
-If two forges have the same repository path and change number, manage
-those changes on the forges. They can share one local watch.
+Vapor lands GitHub and GitHub Enterprise pull requests.
 
 vapord reports failures and follows new commits on the same branch. A draft
-or hold label reported by the forge prevents Vapor from requesting a merge.
-The default method is squash. Run vapor land --forges to see which hosts
-support merging. SourceHut, Phabricator, Phorge, and Tangled allow watch only.
+or hold label on GitHub prevents Vapor from requesting a merge.
+The default method is squash.
 
 On GitHub, Vapor can merge the passing head directly when auto-merge is
 disabled or the pull request is ready for a direct merge. --list shows this
-host's landings. --cancel stops the watch and asks the forge to withdraw
-Vapor's queued auto-merge where supported. Check the forge for the outcome and
-any separate merge queue entry. See docs/landing.md and docs/forge-coverage.md.";
+host's landings. --cancel stops the watch and asks GitHub to withdraw
+Vapor's queued auto-merge. Check GitHub for the outcome and any separate merge
+queue entry.";
 
 const USE: &str = "Run `vapor land --help` for the forms.";
-const FALLBACK: &str = "Check the change on the forge. On GitHub, run `gh pr checks --watch`.";
-const OUTSIDE: &str = "Run `vapor land` inside a Vapor session (`vapor claude`, `vapor codex`, or `vapor agy`) so vapord can send updates. Outside a session, check the forge directly. On GitHub, run `gh pr checks --watch`.";
+const FALLBACK: &str = "Check the change on GitHub with `gh pr checks --watch`.";
+const OUTSIDE: &str = "Run `vapor land` inside a Vapor session (`vapor claude`, `vapor codex`, or `vapor agy`) so vapord can send updates. Outside a session, check GitHub with `gh pr checks --watch`.";
 
 /// The pull request an argument names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
     /// A number, in the repository `--repo` names or the one in this folder.
     Number(u64),
-    /// A pull/merge request URL on any supported forge.
+    /// A pull request URL.
     Url { repo: String, pr: u64, url: String },
 }
 
@@ -75,8 +72,7 @@ enum Plan {
     },
 }
 
-/// The repository, number, and canonical URL for a change request on any
-/// supported forge.
+/// The repository, number, and canonical URL of a pull request.
 fn parse_any_url(url: &str) -> Option<(String, u64, String)> {
     let parsed = parse_change_request_url(url, None).ok()?;
     Some((parsed.repo, parsed.number, parsed.url))
@@ -144,7 +140,7 @@ fn parse(args: &[String]) -> Result<Plan, String> {
                     (None, Some((repo, pr, url))) => Target::Url { repo, pr, url },
                     (None, None) => {
                         return Err(format!(
-                            "{text:?} is not a pull/merge request number or supported forge URL. {USE}"
+                            "{text:?} is not a pull/merge request number or GitHub pull request URL. {USE}"
                         ));
                     }
                 });
@@ -377,7 +373,7 @@ async fn exchange_with_token(
     let token = match (method, override_token) {
         ("GET", _) => client.bearer_token().map(str::to_owned),
         (_, Some(tok)) => Some(tok.to_owned()),
-        _ => Some(crate::trigger_cli::token(client)?),
+        _ => Some(crate::shared::token(client)?),
     };
     let body = body.map(Value::to_string);
     // A registration waits for the daemon's own read of the pull request.
@@ -526,15 +522,15 @@ fn cancelled(left: &Value, merging: bool) -> String {
         let pr = left["pr"].as_u64().unwrap_or(0);
         format!("run `gh pr merge --disable-auto {pr} -R {repo}`")
     } else {
-        "open the change on the forge and check its merge settings".to_owned()
+        "open the pull request on GitHub and check its merge settings".to_owned()
     };
     if running(left) {
         // Only a daemon that says it stored the cancel is said to have: one
         // from before that keeps it in memory and recalls no merge.
         let how = if left["cancelling"] == true {
-            "The cancel is stored. vapord ends the landing when its call to the forge ends or when it next starts. Check the forge for a pending merge."
+            "The cancel is stored. vapord ends the landing when its call to GitHub ends or when it next starts. Check GitHub for a pending merge."
         } else {
-            "vapord ends the landing when its call to the forge ends."
+            "vapord ends the landing when its call to GitHub ends."
         };
         return format!(
             "vapord has not finished cancelling: {}\n{how} `vapor land --list` shows the result. To withdraw a queued merge yourself, {by_hand}.",
@@ -544,7 +540,7 @@ fn cancelled(left: &Value, merging: bool) -> String {
     let stopped = format!("Stopped watching: {}", line(left));
     match left["merge_recall"].as_str() {
         Some("recalled") => format!(
-            "{stopped}\nVapor found no pending auto-merge. Check the forge for a separate merge queue entry."
+            "{stopped}\nVapor found no pending auto-merge. Check GitHub for a separate merge queue entry."
         ),
         Some("merged") => {
             format!("{stopped}\nThe pull request merged before the queued merge could be recalled.")
@@ -567,15 +563,7 @@ fn registered(reply: &Value) -> String {
     let forge = parse_change_request_url(&url, None)
         .ok()
         .map(|target| target.forge);
-    use vapor_proto::ForgeKind;
-    let first = if matches!(
-        forge,
-        Some(ForgeKind::SourceHut | ForgeKind::Phabricator | ForgeKind::Tangled)
-    ) {
-        format!(
-            "vapord is following {url} (watch only). A maintainer must land the change outside Vapor."
-        )
-    } else if landing["merge"] == false {
+    let first = if landing["merge"] == false {
         if reply["created"] == false && forge.is_some() {
             format!(
                 "vapord is watching {url}. It queues no merge. After approval, use `vapor land --merge <url>` with the full URL of the reviewed change."
@@ -583,17 +571,6 @@ fn registered(reply: &Value) -> String {
         } else {
             format!("vapord is watching {url}. It queues no merge.")
         }
-    } else if matches!(
-        forge,
-        Some(ForgeKind::Bitbucket | ForgeKind::Forgejo | ForgeKind::CodeCommit | ForgeKind::Gerrit)
-    ) {
-        format!(
-            "vapord is watching {url}. When checks pass, Vapor can submit the change directly. Cancellation cannot undo it."
-        )
-    } else if matches!(forge, Some(ForgeKind::GitLab | ForgeKind::AzureDevOps)) {
-        format!(
-            "vapord is watching {url}. When checks pass, Vapor can request automatic merging on the forge."
-        )
     } else {
         match landing["merge_method"].as_str() {
             Some("merge") => format!(
@@ -610,18 +587,13 @@ fn registered(reply: &Value) -> String {
     if landing["cannot_message"] == true {
         if !github_dot_com(landing) {
             return format!(
-                "{first}\nThis session cannot receive updates. Check the change on the forge."
+                "{first}\nThis session cannot receive updates. Check the change on GitHub."
             );
         }
         let repo = terminal_safe(landing["repo"].as_str().unwrap_or(""));
         let pr = landing["pr"].as_u64().unwrap_or(0);
         return format!(
             "{first}\nThis session cannot be messaged: its wrapper has not asked vapord for a line, and a wrapper started before Vapor 0.7.8 never does. Watch the checks yourself with `gh pr checks {pr} -R {repo} --watch --required --fail-fast`. A session started again receives the lines."
-        );
-    }
-    if forge == Some(ForgeKind::SourceHut) {
-        return format!(
-            "{first}\nA patchset has no build checks here. Use `vapor prs track <url>` to follow its status."
         );
     }
     format!("{first}\nEnd your turn. Vapor reports a failed check or a merge in this session.")
@@ -1224,7 +1196,10 @@ mod tests {
             row["phase"] = phase.into();
             let text = cancelled(&row, true);
             assert!(!text.contains("gh pr merge"), "{text}");
-            assert!(text.contains("forge"), "{text}");
+            assert!(
+                text.contains("check its merge settings") || text.contains("GitHub"),
+                "{text}"
+            );
         }
         let github = json!({
             "url": "https://github.com/team/api/pull/12", "pr": 12, "repo": "team/api",
@@ -1249,7 +1224,7 @@ mod tests {
         assert_eq!(
             cancelled(&left(Some("recalled"), "cancelled; merge recalled"), true),
             format!(
-                "{stopped}; merge recalled\nVapor found no pending auto-merge. Check the forge for a separate merge queue entry."
+                "{stopped}; merge recalled\nVapor found no pending auto-merge. Check GitHub for a separate merge queue entry."
             )
         );
         assert_eq!(
@@ -1292,7 +1267,7 @@ mod tests {
         let said = cancelled(&older, true);
         assert!(
             said.starts_with(
-                "vapord has not finished cancelling: a/b#1  merging  0/0 checks\nvapord ends the landing when its call to the forge ends. `vapor land --list`"
+                "vapord has not finished cancelling: a/b#1  merging  0/0 checks\nvapord ends the landing when its call to GitHub ends. `vapor land --list`"
             ),
             "{said}"
         );

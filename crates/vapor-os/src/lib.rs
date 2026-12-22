@@ -13,6 +13,7 @@
 //!   descendant it is.
 //! - `presence` (feature `presence`): whether the person at the console is away, typing,
 //!   on a call, sharing the screen, or watching video, as raw readings.
+//! - [`terminal`]: the terminal a full-screen program draws in, and the time on the wall.
 //! - [`terminal_input`]: waiting for keys and detecting a terminal hangup.
 //! - [`private_file`]: files and folders only the person running Vapor can read.
 //! - [`process`]: whether a process is alive and how old it is, process groups, waiting
@@ -82,11 +83,10 @@ pub mod sandbox;
 #[cfg(any(test, feature = "secrets"))]
 pub mod secrets;
 pub mod service;
+pub mod terminal;
 pub mod terminal_input;
 pub mod unix_http;
 pub mod update;
-#[cfg(feature = "vapor-view")]
-pub mod watch;
 
 /// Runs a descriptor ownership fixture without other tests forking while it owns
 /// a socket or a lock. A child can inherit both until exec closes its descriptors.

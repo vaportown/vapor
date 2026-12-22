@@ -88,12 +88,8 @@ const PROVIDER_FLAGS: &[&str] = &[
     "--help",
 ];
 
-// Keep output flags off the launch command. In particular, --a should complete to --auto.
-const OPENCODE_OUTPUT_FLAGS: &[(&str, &str)] = &[
-    ("models", "all"),
-    ("status", "json"),
-    ("benchmarks", "json"),
-];
+// Keep output flags off the launch command.
+const OPENCODE_OUTPUT_FLAGS: &[(&str, &str)] = &[("models", "all"), ("status", "json")];
 
 const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -124,33 +120,10 @@ const COMMANDS: &[CommandSpec] = &[
         name: "opencode",
         description: "Start OpenCode with OpenRouter or local Ollama models",
         subcommands: &[
-            "install",
-            "setup",
-            "status",
-            "login",
-            "logout",
-            "models",
-            "usage",
-            "credits",
-            "budget",
-            "resolve",
-            "benchmarks",
+            "install", "setup", "status", "login", "logout", "models", "usage", "credits",
+            "budget", "resolve",
         ],
-        flags: &[
-            "--auto",
-            "--choice",
-            "--min-terminal-score",
-            "--model",
-            "--local",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
-        name: "agent",
-        description: "Answer one app request on the selected provider",
-        subcommands: &["claude", "codex", "agy"],
-        flags: &["--stdio"],
+        flags: &["--model", "--local", "-h", "--help"],
     },
     CommandSpec {
         name: "dispatch",
@@ -179,66 +152,11 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &["-h", "--help"],
     },
     CommandSpec {
-        name: "field",
-        description: "Manage Field apps, quotes, memory, selections, and fuel marks",
-        subcommands: &[
-            "app",
-            "quotes",
-            "memory",
-            "selection",
-            "fuel-marks",
-            "feedback",
-        ],
-        flags: &["--stdin", "--markdown", "--app", "--digest", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "notes",
-        description: "Manage private meeting transcripts",
-        subcommands: &["save", "read", "list", "library", "forget"],
-        flags: &["--json-stdin", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "links",
-        description: "Find and save articles and PDF readings",
-        subcommands: &[
-            "save",
-            "import-pdf",
-            "read",
-            "list",
-            "search",
-            "choices",
-            "edit",
-            "keep",
-            "forget",
-            "status",
-            "on",
-            "off",
-        ],
-        flags: &["--json-stdin", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "panel",
-        description: "Read or arrange tabs in a conversation",
-        subcommands: &["read", "set"],
-        flags: &["--json-stdin", "-h", "--help"],
-    },
-    CommandSpec {
         name: "history",
-        description: "Search and manage local prompt history and chapters",
-        subcommands: &[
-            "prompts",
-            "import",
-            "embed",
-            "chapters",
-            "turn",
-            "attachment",
-            "session-summaries",
-            "auto-summaries",
-        ],
+        description: "Read chapters and manage summaries of local sessions",
+        subcommands: &["chapters", "session-summaries", "auto-summaries", "forget"],
         flags: &[
             "--query-stdin",
-            "--after",
-            "--next-batch",
             "--source",
             "--daily-fuel",
             "--turn-fuel",
@@ -252,28 +170,9 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
-        name: "routing",
-        description: "Choose models for your work",
-        subcommands: &["show", "review", "preview", "setup", "set"],
-        flags: &[
-            "--json-stdin",
-            "--if-unchanged-stdin",
-            "--project",
-            "--cwd",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
         name: "mission",
         description: "Create and steer a project Mission",
-        subcommands: &[
-            "list",
-            "show",
-            "forum-claim-id",
-            "forum-claim",
-            "forum-claim-show",
-        ],
+        subcommands: &["list", "show"],
         flags: &["--json-stdin", "-h", "--help"],
     },
     CommandSpec {
@@ -283,81 +182,16 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &["--type", "--json", "-h", "--help"],
     },
     CommandSpec {
-        name: "backup",
-        description: "Back up, verify, and recover local data",
-        subcommands: &["create", "verify", "restore"],
-        flags: &["--from", "--to", "--key-file", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "files",
-        description: "Add, read, and restore local files",
-        subcommands: &[
-            "add", "ls", "meta", "cat", "path", "pin", "unpin", "rm", "restore", "trash", "status",
-            "export",
-        ],
-        flags: &[
-            "--kind",
-            "--held-by",
-            "--json",
-            "--after",
-            "--to",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
-        name: "trigger",
-        description: "Run actions when events happen on this host",
-        subcommands: &["ls", "show"],
-        flags: &["--json", "-h", "--help"],
-    },
-    CommandSpec {
         name: "notification",
         description: "Read and answer what needs you on this host",
-        subcommands: &["ls", "form", "paired"],
+        subcommands: &["ls"],
         flags: &["--stdin", "--json", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "presence",
-        description: "Check whether the person is free before you interrupt",
-        subcommands: &["wait"],
-        flags: &["--until", "--timeout", "--json", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "attention",
-        description: "Wait for your turn to interrupt the person",
-        subcommands: &["take", "release", "status"],
-        flags: &[
-            "--for",
-            "--urgent",
-            "--now",
-            "--hold",
-            "--timeout",
-            "--pid",
-            "--json",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
-        name: "connection",
-        description: "Inspect and manage host connections",
-        subcommands: &[],
-        flags: &["-h", "--help"],
     },
     CommandSpec {
         name: "ask",
         description: "Ask the person and wait for the answer",
         subcommands: &[],
-        flags: &[
-            "--choice",
-            "--many",
-            "--key",
-            "--no-wait",
-            "--forum",
-            "-h",
-            "--help",
-        ],
+        flags: &["--choice", "--many", "--key", "--no-wait", "-h", "--help"],
     },
     CommandSpec {
         name: "report",
@@ -373,7 +207,6 @@ const COMMANDS: &[CommandSpec] = &[
             "--no-merge",
             "--merge",
             "--method",
-            "--forges",
             "--list",
             "--cancel",
             "-h",
@@ -399,12 +232,6 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
-        name: "forum",
-        description: "Publish from this session, read a Forum post or start a session from it",
-        subcommands: &["post", "show", "start"],
-        flags: &["--json", "--location-json", "--json-stdin", "-h", "--help"],
-    },
-    CommandSpec {
         name: "trail",
         description: "Run Vapor Trail on this machine",
         subcommands: &["status", "list", "show", "fuel", "forecast", "advise"],
@@ -419,21 +246,9 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "sessions",
-        description: "List, view, approve, or resume sessions",
-        subcommands: &["view", "approve", "resume"],
+        description: "List, approve, or resume sessions",
+        subcommands: &["approve", "resume"],
         flags: &["--all", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "fuel",
-        description: "Review and read a host Fuel chart",
-        subcommands: &["view"],
-        flags: &["-h", "--help"],
-    },
-    CommandSpec {
-        name: "workflow",
-        description: "List bundled workflows and their pinned links",
-        subcommands: &["list"],
-        flags: &["-h", "--help"],
     },
     CommandSpec {
         name: "harness",
@@ -492,56 +307,6 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
-        name: "login",
-        description: "Sign in to Vapor Cloud",
-        subcommands: &[],
-        flags: &["--url", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "logout",
-        description: "Sign out of Vapor Cloud",
-        subcommands: &[],
-        flags: &["-h", "--help"],
-    },
-    CommandSpec {
-        name: "sync",
-        description: "Inspect the local sync queue and recover edits",
-        subcommands: &["status", "retry", "export", "answers", "select-answer"],
-        flags: &[
-            "--json",
-            "--to",
-            "--after",
-            "--questions-after",
-            "--project",
-            "--expected",
-            "--version",
-            "--choose",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
-        name: "cloud",
-        description: "Inspect or link Vapor Cloud credentials",
-        subcommands: &["status", "link", "unlink"],
-        flags: &["--json-stdin", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "plugin",
-        description: "Manage plugins and built-in extensions",
-        subcommands: &[
-            "ls", "test", "reload", "new", "inspect", "registry", "install", "eject",
-        ],
-        flags: &[
-            "--capability",
-            "--events",
-            "--force",
-            "--approve",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
         name: "rex",
         description: "Check Rex status and configure session recovery",
         subcommands: &["status", "recovery"],
@@ -549,48 +314,9 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "search",
-        description: "Search Forum posts, session records, and indexed media",
+        description: "Search session titles and summaries",
         subcommands: &[],
         flags: &["--project", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "index-media",
-        description: "Index a PNG, JPEG, or WAV file for search",
-        subcommands: &[],
-        flags: &["--project", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "describe",
-        description: "List local fact kinds and their evidence",
-        subcommands: &["fact"],
-        flags: &["--json", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "facts",
-        description: "Find setup commands on this machine",
-        subcommands: &[],
-        flags: &["--json", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "health",
-        description: "Inspect local performance and interruptions",
-        subcommands: &["development"],
-        flags: &[
-            "--json",
-            "--session",
-            "--mission",
-            "--harness",
-            "--model",
-            "--client",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
-        name: "host",
-        description: "Sample local host health",
-        subcommands: &["health"],
-        flags: &["--json", "--count", "--every-ms", "-h", "--help"],
     },
     CommandSpec {
         name: "doctor",
@@ -879,7 +605,6 @@ mod tests {
         "codex",
         "agy",
         "opencode",
-        "agent",
         "dispatch",
         "guide",
         "harness",
@@ -893,11 +618,7 @@ mod tests {
         "report",
         "msg",
         "event",
-        "trigger",
         "notification",
-        "presence",
-        "attention",
-        "plugin",
         "doctor",
         "update",
         "completions",
@@ -942,9 +663,6 @@ mod tests {
         let script = generate(Shell::Bash);
         assert!(script.contains("_vapor_completions()"));
         assert!(script.contains("complete -o default -F _vapor_completions vapor"));
-        assert!(
-            script.contains(r#"compgen -W "app quotes memory selection fuel-marks feedback --stdin --markdown --app --digest"#)
-        );
         for cmd in MAJOR_SUBCOMMANDS {
             assert!(
                 script.contains(cmd),
@@ -959,9 +677,6 @@ mod tests {
         assert!(script.starts_with("#compdef vapor\n"));
         assert!(script.contains("_vapor()"));
         assert!(script.contains("compdef _vapor vapor"));
-        assert!(script.contains(
-            "_values 'field options' 'app' 'quotes' 'memory' 'selection' 'fuel-marks' 'feedback' '--stdin' '--markdown' '--app' '--digest'"
-        ));
         for cmd in MAJOR_SUBCOMMANDS {
             assert!(
                 script.contains(&format!("'{cmd}:")),
@@ -974,12 +689,6 @@ mod tests {
     fn fish_completion_contains_major_subcommands_and_structure() {
         let script = generate(Shell::Fish);
         assert!(script.contains("complete -c vapor -f"));
-        assert!(script.contains(
-            "__fish_seen_subcommand_from field' -a 'app quotes memory selection fuel-marks feedback'"
-        ));
-        for option in ["app", "digest"] {
-            assert!(script.contains(&format!("__fish_seen_subcommand_from field' -l {option}")));
-        }
         for cmd in MAJOR_SUBCOMMANDS {
             assert!(
                 script.contains(&format!("-a '{cmd}'")),
@@ -1012,15 +721,7 @@ mod tests {
         let bash = generate(Shell::Bash);
         let zsh = generate(Shell::Zsh);
         let fish = generate(Shell::Fish);
-        assert!(launch.flags.contains(&"--auto"));
-        assert!(
-            fish.contains("and not __fish_seen_subcommand_from models status benchmarks' -l auto")
-        );
-        for (name, flag) in [
-            ("models", "all"),
-            ("status", "json"),
-            ("benchmarks", "json"),
-        ] {
+        for &(name, flag) in OPENCODE_OUTPUT_FLAGS {
             assert!(launch.subcommands.contains(&name));
             assert!(!launch.flags.contains(&format!("--{flag}").as_str()));
             let arm = bash
