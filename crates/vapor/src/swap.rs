@@ -2385,12 +2385,12 @@ impl LivePty {
                 }
             })
         } else if self.limit_menu_outlasted_background(cls) {
-            // Codex keeps reporting work for sub-agents and background terminals after it
-            // refuses the turn. Once the notice has stood for the grace period, only a
-            // request for the person holds the session.
+            // Non-modal limit notices (`ClientResetWait` or Codex's usage-limit notice)
+            // outlast background work after the grace period, but any `NeedsYou` block
+            // (including Claude's `"dialog open"` modal report) still holds the session.
             self.reported
                 .as_ref()
-                .is_none_or(|reports| reports.allows_limit_dialog_beside_work())
+                .is_none_or(|reports| reports.allows_limit_notice_beside_work())
         } else {
             self.native_activity() == SessionActivity::Idle
         }
@@ -3765,6 +3765,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut agy_limit = AntigravityLimit::default();
         let mut pending_handoff: Option<PendingHandoff> = None;
         let mut last_work_input = router.input_generation();
+        let mut grace_reread_at: Option<(u64, u64)> = None;
         let mut seen_conversation_resets = router.conversation_resets(active.provider);
         let mut warned_reset = None;
         let mut seen_conversation_enters = router.enters();
@@ -3992,6 +3993,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     context.titles.feed(&chunk);
 
                     view = ScreenView::read(&active);
+                    grace_reread_at = None;
                     let cls = view.classification;
                     view.track_menu_input(&mut approver, before_selection.generation);
                     if let Some(first) = limit_input.as_mut()
@@ -4130,10 +4132,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                     // When a limit dialog or notice first arrived alongside background
                     // work, `ScreenView::read` started `limit_menu_since` and returned
-                    // `Unknown`. Re-read once the grace period elapses even if the client
-                    // prints no further output while waiting at the limit.
-                    if is_limit_state(view.classification).is_none() && active.limit_grace_elapsed()
+                    // `Unknown`. Re-read once per `(screen_epoch, report_epoch)` after
+                    // the grace period elapses so quiet clients still rotate without
+                    // spinning on non-grace blocks.
+                    let epochs = (active.screen.screen_epoch(), active.report_epoch);
+                    if is_limit_state(view.classification).is_none()
+                        && active.limit_grace_elapsed()
+                        && grace_reread_at != Some(epochs)
                     {
+                        grace_reread_at = Some(epochs);
                         view = ScreenView::read(&active);
                         let cls = view.classification;
                         let limit_reason = is_limit_state(cls);
@@ -4151,18 +4158,28 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 approver.emit(record);
                             }
                             router.set_at_limit(true);
-                            if let LimitHold::Keep(reason) =
-                                limit.read(cls, router.enters() + active.enters_written.get())
-                                && tracker.hold_kind().is_none()
-                            {
-                                tracker.set_hold(Some(Status::needs_you(
-                                    AttentionKind::Limit,
-                                    rotation_failed_headline(
-                                        reason,
-                                        claude_limited_model(&active.screen).as_ref(),
-                                        &self.switch_misses.borrow(),
-                                    ),
-                                )));
+                            match limit.read(cls, router.enters() + active.enters_written.get()) {
+                                LimitHold::Release => {
+                                    park = None;
+                                    parked_transcript_failure = None;
+                                    suppressed_limit_epoch = None;
+                                    if tracker.hold_kind() == Some(AttentionKind::Limit) {
+                                        tracker.set_hold(None);
+                                    }
+                                }
+                                LimitHold::Keep(reason) => {
+                                    if tracker.hold_kind().is_none() {
+                                        tracker.set_hold(Some(Status::needs_you(
+                                            AttentionKind::Limit,
+                                            rotation_failed_headline(
+                                                reason,
+                                                claude_limited_model(&active.screen).as_ref(),
+                                                &self.switch_misses.borrow(),
+                                            ),
+                                        )));
+                                    }
+                                }
+                                LimitHold::Leave => {}
                             }
                         }
                     }
@@ -13504,14 +13521,24 @@ mod tests {
         assert_eq!(ScreenView::read(&pty).classification, wait);
         assert!(pty.limit_activity_allows(wait));
 
-        // A permission or question request still holds the session.
-        let (mut pty, _tx, _, _) = idle_handoff_client();
-        pty.draw(vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes());
-        pty.draw(b"\x1b]7501;state=blocked:app=claude-code:kind=permission\x07");
-        let _ = ScreenView::read(&pty);
-        pty.limit_menu_since
-            .set(Instant::now().checked_sub(pty.limit_background_grace));
-        assert!(is_limit_state(ScreenView::read(&pty).classification).is_none());
+        // A permission, question, or generic modal `"dialog open"` report still holds
+        // `ClientResetWait` even after the grace period and even after a frame redraw
+        // advances `screen_epoch` past `native_dialog_progress`.
+        for blocked in [
+            b"\x1b]7501;state=blocked:app=claude-code:kind=permission\x07".as_slice(),
+            b"\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07".as_slice(),
+        ] {
+            let (mut pty, _tx, _, _) = idle_handoff_client();
+            pty.draw(blocked);
+            pty.draw(vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes());
+            let _ = ScreenView::read(&pty);
+            pty.limit_menu_since
+                .set(Instant::now().checked_sub(pty.limit_background_grace));
+            assert!(
+                is_limit_state(ScreenView::read(&pty).classification).is_none(),
+                "{blocked:?}"
+            );
+        }
     }
 
     #[test]

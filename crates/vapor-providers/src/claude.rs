@@ -897,6 +897,9 @@ impl BackgroundTracker {
         }
         for text in texts {
             for note in text.split("<task-notification>").skip(1) {
+                let note = note
+                    .split_once("</task-notification>")
+                    .map_or(note, |(body, _)| body);
                 let field = |tag: &str| {
                     note.split_once(&format!("<{tag}>"))
                         .and_then(|(_, rest)| rest.split_once(&format!("</{tag}>")))
@@ -1611,6 +1614,12 @@ fn scan_and_stage_transcript(
     let file = vapor_os::private_file::open_regular(src_transcript)
         .map_err(|_| "Could not read the active Claude conversation.".to_owned())?;
 
+    #[derive(serde::Deserialize)]
+    struct RowType<'a> {
+        #[serde(rename = "type")]
+        ty: Option<&'a str>,
+    }
+
     let run =
         |mut staged: Option<&mut BufWriter<&mut fs::File>>| -> Result<ScannedTranscript, String> {
             let mut reader = BufReader::new(file);
@@ -1629,15 +1638,15 @@ fn scan_and_stage_transcript(
                 if trimmed.trim().is_empty() {
                     continue;
                 }
-                let stripped = strip_media_from_jsonl_line(trimmed);
-                let parsed = serde_json::from_str::<Value>(&stripped).ok();
-                if parsed
-                    .as_ref()
-                    .and_then(|v| v["type"].as_str())
+                if serde_json::from_str::<RowType<'_>>(trimmed)
+                    .ok()
+                    .and_then(|row| row.ty)
                     .is_some_and(is_handoff_telemetry_type)
                 {
                     continue;
                 }
+                let stripped = strip_media_from_jsonl_line(trimmed);
+                let parsed = serde_json::from_str::<Value>(&stripped).ok();
                 if let Some(writer) = staged.as_mut() {
                     writer
                         .write_all(stripped.as_bytes())
@@ -1664,15 +1673,11 @@ fn scan_and_stage_transcript(
         };
 
     if let Some(dst) = staged_dst {
-        let mut scanned = None;
         let mut scan_err = None;
         let stage_res = stage_atomic_with(dst, |tmp_file| {
             let mut writer = BufWriter::new(tmp_file);
             match run(Some(&mut writer)) {
-                Ok(out) => {
-                    scanned = Some(out);
-                    Ok(())
-                }
+                Ok(out) => Ok(out),
                 Err(err) => {
                     scan_err = Some(err);
                     Err(std::io::Error::other("transcript scan failed"))
@@ -1682,8 +1687,7 @@ fn scan_and_stage_transcript(
         if let Some(err) = scan_err {
             return Err(err);
         }
-        stage_res.map_err(|err| format!("failed to stage Claude transcript: {err}"))?;
-        scanned.ok_or_else(|| "Could not read the active Claude conversation.".to_owned())
+        stage_res.map_err(|err| format!("failed to stage Claude transcript: {err}"))
     } else {
         run(None)
     }
@@ -1893,15 +1897,15 @@ mod tests {
         // in queue-operation rows or expire with `[Monitor expired ...]`.
         let lines = [
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_wf1","name":"Workflow","input":{"script":"..."}}]}}"#,
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_wf1","content":"started"}]},"toolUseResult":{"status":"async_launched","taskId":"wt73xqlb8","workflowName":"earth-third-round","runId":"wf_e0442cb6-3ad"}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_wf1","content":"started"}]},"toolUseResult":{"status":"async_launched","taskId":"wf_task_1","workflowName":"review-pass","runId":"wf_run_001"}}"#,
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_wf2","name":"Workflow","input":{"script":"..."}}]}}"#,
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_wf2","content":"started"}]},"toolUseResult":{"status":"async_launched","taskId":"w1k3td74l","workflowName":"earth-truth-round","runId":"wf_fa7277e3-e49"}}"#,
-            r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>w1k3td74l</task-id>\n<status>completed</status>\n</task-notification>"}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_wf2","content":"started"}]},"toolUseResult":{"status":"async_launched","taskId":"wf_task_2","workflowName":"build-check","runId":"wf_run_002"}}"#,
+            r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>wf_task_2</task-id>\n<status>completed</status>\n</task-notification>"}"#,
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_m1","name":"Monitor","input":{"command":"check.py","description":"watch","timeout_ms":1800000}}]}}"#,
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_m1","content":"started"}]},"toolUseResult":{"taskId":"bsnovbtsb","timeoutMs":1800000,"persistent":false}}"#,
-            r#"{"type":"user","message":{"content":"<task-notification>\n<task-id>bsnovbtsb</task-id>\n<event>[Monitor expired after 30m with 3 events delivered. Re-arm it if you still need the watch.]</event>\n</task-notification>"}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_m1","content":"started"}]},"toolUseResult":{"taskId":"mon_1","timeoutMs":1800000,"persistent":false}}"#,
+            r#"{"type":"user","message":{"content":"<task-notification>\n<task-id>mon_1</task-id>\n<event>[Monitor expired after 30m with 3 events delivered. Re-arm it if you still need the watch.]</event>\n</task-notification>"}}"#,
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_m2","name":"Monitor","input":{"command":"check.py","description":"watch","timeout_ms":1800000}}]}}"#,
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_m2","content":"started"}]},"toolUseResult":{"taskId":"btgmtjmz0","timeoutMs":1800000,"persistent":false}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_m2","content":"started"}]},"toolUseResult":{"taskId":"mon_2","timeoutMs":1800000,"persistent":false}}"#,
         ]
         .join("\n");
         let work = interrupted_background(&lines);
@@ -1910,26 +1914,23 @@ mod tests {
             [
                 BackgroundWork {
                     kind: BackgroundWorkKind::Workflow,
-                    id: "wt73xqlb8".into(),
-                    name: Some("earth-third-round".into()),
-                    run_id: Some("wf_e0442cb6-3ad".into()),
+                    id: "wf_task_1".into(),
+                    name: Some("review-pass".into()),
+                    run_id: Some("wf_run_001".into()),
                 },
                 BackgroundWork {
                     kind: BackgroundWorkKind::Monitor,
-                    id: "btgmtjmz0".into(),
+                    id: "mon_2".into(),
                     name: None,
                     run_id: None,
                 },
             ]
         );
         let note = background_note(&work).unwrap();
-        assert!(
-            note.contains("`earth-third-round` (`wf_e0442cb6-3ad`)"),
-            "{note}"
-        );
-        assert!(note.contains("`btgmtjmz0`"), "{note}");
-        assert!(!note.contains("w1k3td74l"), "{note}");
-        assert!(!note.contains("bsnovbtsb"), "{note}");
+        assert!(note.contains("`review-pass` (`wf_run_001`)"), "{note}");
+        assert!(note.contains("`mon_2`"), "{note}");
+        assert!(!note.contains("wf_task_2"), "{note}");
+        assert!(!note.contains("mon_1"), "{note}");
     }
 
     #[test]
@@ -2048,7 +2049,7 @@ mod tests {
             .join("workflows")
             .join("scripts");
         fs::create_dir_all(&wf_dir).unwrap();
-        fs::write(wf_dir.join("earth.js"), "export const meta = {};").unwrap();
+        fs::write(wf_dir.join("check.js"), "export const meta = {};").unwrap();
 
         let carried = carry_conversation_files(&src, &dst, cwd, id, id).unwrap();
         assert_eq!(carried.copied, 1);
@@ -2058,7 +2059,7 @@ mod tests {
             .join(id)
             .join("workflows")
             .join("scripts")
-            .join("earth.js");
+            .join("check.js");
         assert_eq!(
             fs::read_to_string(copied).unwrap(),
             "export const meta = {};"
