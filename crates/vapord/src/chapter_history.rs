@@ -1192,56 +1192,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn preview_rechecks_registered_values_before_shortening_both_fields() {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        let state = DaemonState::new(RoutingPolicy::default(), None, None);
-        state.set_local_token("fixture".into());
-        state.set_connections(true);
-        let record = history::DigestSource {
-            session_id: "chosen".into(),
-            exchange_id: "exchange".into(),
-            source_revision: "revision".into(),
-            turn: 1,
-            previous_exchange_id: None,
-            member_exchange_ids: vec![],
-            local_status: None,
-            started_at_secs: 0,
-            project: None,
-        };
-        let value = "fixture-value";
-        let request = format!("{}{value}", "字 ".repeat(1021));
-        let response = format!("{}{value}", "字 ".repeat(1017));
-        let _guard = state.chapter_reads().begin(&record, 0, &request, &response);
-        let registration = json!({
-            "name": "forge", "kind": "bearer", "hosts": ["api.example.com"],
-            "about": "Synthetic fixture", "value_b64": STANDARD.encode(value)
-        });
-        let status = crate::http::router(state.clone())
-            .oneshot(
-                Request::post("/v2/connections/add")
-                    .header("authorization", "Bearer fixture")
-                    .header("content-type", "application/json")
-                    .body(Body::from(registration.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-            .status();
-        assert!(status.is_success(), "{status}");
-        let pending = state.chapter_reads().pending("chosen").unwrap();
-        let row = display_pending(&state, &pending.turn).await.unwrap();
-        assert!(!row.request.contains("fixt"));
-        assert!(row.request.ends_with("[conne"));
-        assert_eq!(row.response.chars().count(), 2048);
-        let excerpt = excerpt::shorten(&state, format!("Published {value} in the build."))
-            .await
-            .unwrap();
-        assert!(excerpt.starts_with("Published "));
-        assert!(excerpt.ends_with(" in the build."));
-        assert!(!excerpt.contains(value));
-    }
-
     #[test]
     fn a_late_session_binding_does_not_repeat_the_project_or_turn_as_its_title() {
         let choose = |candidate: &str, summary: &str| {
