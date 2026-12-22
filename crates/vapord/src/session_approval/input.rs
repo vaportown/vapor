@@ -141,7 +141,7 @@ impl Sessions {
     ) -> Option<IdlePrompt> {
         if task.state != TaskState::Idle
             || task.attention.is_some()
-            || task.facets.contains_key("vapor.mission")
+            || task.id.starts_with("mission-")
         {
             return None;
         }
