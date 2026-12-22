@@ -7,6 +7,7 @@ use super::{No, Reply};
 use crate::state::DaemonState;
 use serde::{Deserialize, Serialize};
 use vapor_proto::TaskRecord;
+pub(crate) use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Choice, Effort, Family, Role};
 
 /// A session to start in the background.
@@ -23,22 +24,6 @@ pub(crate) struct NewSession {
     pub(crate) folder: String,
     /// The mission it works for. It opens in the Missions group.
     pub(crate) mission: Option<(String, Role)>,
-}
-
-/// The model a session was started with. A session that a person started in a terminal has none.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Started {
-    pub(crate) family: Family,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) effort: Option<Effort>,
-}
-
-impl Started {
-    const FACET: &str = "vapor.choice";
-
-    pub(crate) fn of(task: &TaskRecord) -> Option<Self> {
-        serde_json::from_value(task.facets.get(Self::FACET)?.clone()).ok()
-    }
 }
 
 /// Whether the client of a start ran.
