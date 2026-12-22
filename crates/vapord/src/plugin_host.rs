@@ -900,9 +900,9 @@ mod title_tests {
                 Some("Fix the router"),
             ),
             (
-                "one two three four five six seven eight nine ten eleven twelve thirteen",
+                "a b c d e f g h i j k l m n",
                 None,
-                Some("one two three four five six seven eight nine ten eleven twelve"),
+                Some("a b c d e f g h i j k l"),
             ),
             ("", Some("\u{25d0} Ok reply"), Some("Ok reply")),
             ("vapor", None, None),
