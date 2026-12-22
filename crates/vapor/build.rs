@@ -29,11 +29,6 @@ fn main() {
         pack(&format!("{name}.z"), &text);
         fs::write(out.join(format!("{name}.len")), text.len().to_string()).unwrap();
     }
-    for (source, asset) in [
-        ("src/guide.md", "guide.z"),
-        ("../../scripts/backfill-prompt-history.py", "import.z"),
-    ] {
-        println!("cargo:rerun-if-changed={source}");
-        pack(asset, &fs::read_to_string(source).unwrap());
-    }
+    println!("cargo:rerun-if-changed=src/guide.md");
+    pack("guide.z", &fs::read_to_string("src/guide.md").unwrap());
 }

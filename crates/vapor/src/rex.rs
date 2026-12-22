@@ -11,37 +11,6 @@ use std::time::Duration;
 
 pub(crate) mod recovery;
 
-/// The desktop sends only the exact local registrations in reading order.
-pub(crate) async fn arrange() -> Result<i32, String> {
-    use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
-    use std::io::Read;
-    use vapor_proto::rex_grid::{Grid, MAX_BYTES, PATH};
-    let home = crate::client::local_history_home("Rex pane order")?;
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "Could not read the session order.")?;
-    if bytes.len() > MAX_BYTES
-        || !serde_json::from_slice::<Grid>(&bytes).is_ok_and(|grid| grid.valid())
-    {
-        return Err("The session order is invalid.".into());
-    }
-    VaporClient::new(DEFAULT_DAEMON_URL, None)?
-        .actor_response(
-            "POST",
-            PATH,
-            Some(&bytes),
-            None,
-            None,
-            Box::new(|| crate::shared::write_token(true, None, None, Some(&home))),
-        )
-        .await
-        .map_err(|_| "Could not apply the order. Refresh Sessions on this Mac and try again.")?;
-    Ok(0)
-}
-
 /// Default macOS Rex.app helper binary path.
 pub const MACOS_REX_APP_BINARY: &str =
     "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";

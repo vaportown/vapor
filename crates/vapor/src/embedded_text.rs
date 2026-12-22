@@ -39,11 +39,6 @@ pub(crate) fn guide() -> Result<String, String> {
     decode(include_bytes!(concat!(env!("OUT_DIR"), "/guide.z")), SIZE)
 }
 
-pub(crate) fn importer() -> Result<String, String> {
-    const SIZE: usize = include_bytes!("../../../scripts/backfill-prompt-history.py").len();
-    decode(include_bytes!(concat!(env!("OUT_DIR"), "/import.z")), SIZE)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,18 +54,14 @@ mod tests {
     }
 
     #[test]
-    fn embedded_text_matches_its_sources_byte_for_byte() {
+    fn the_embedded_guide_matches_its_source_byte_for_byte() {
         assert_eq!(guide().unwrap(), include_str!("guide.md"));
-        assert_eq!(
-            importer().unwrap(),
-            include_str!("../../../scripts/backfill-prompt-history.py")
-        );
     }
 
     #[test]
     fn reject_truncation_invalid_utf8_and_either_size_mismatch() {
-        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/import.z"));
-        let size = include_bytes!("../../../scripts/backfill-prompt-history.py").len();
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/guide.z"));
+        let size = include_bytes!("guide.md").len();
         assert!(decode(&bytes[..bytes.len() - 1], size).is_err());
         assert!(decode(bytes, size + 1).is_err());
         assert!(decode(bytes, size - 1).is_err());

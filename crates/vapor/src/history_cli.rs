@@ -19,69 +19,6 @@ fn input(cap: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-const IMPORT_HELP: &str = "usage: vapor history import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply]";
-
-fn import_options(args: &[&str]) -> Result<(), String> {
-    let mut flags = args.iter().copied();
-    let mut after = None;
-    let mut before = None;
-    let mut apply = false;
-    let mut refresh = false;
-    while let Some(flag) = flags.next() {
-        match flag {
-            "--after" | "--before" => {
-                let timestamp = flags
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .filter(|s| *s <= 253402300799)
-                    .ok_or(IMPORT_HELP)?;
-                let slot = if flag == "--after" {
-                    &mut after
-                } else {
-                    &mut before
-                };
-                if slot.replace(timestamp).is_some() {
-                    return Err(IMPORT_HELP.into());
-                }
-            }
-            "--apply" if !apply => apply = true,
-            "--refresh-changed-sources" if !refresh => refresh = true,
-            _ => return Err(IMPORT_HELP.into()),
-        }
-    }
-    if after.is_none() || after.zip(before).is_some_and(|(a, b)| a >= b) {
-        return Err(IMPORT_HELP.into());
-    }
-    Ok(())
-}
-
-fn run_import(args: &[&str]) -> Result<i32, String> {
-    import_options(args)?;
-    let vapor = std::env::current_exe().map_err(|_| "Cannot locate this Vapor executable")?;
-    let trail = vapor_providers::trail::executable_path().map_err(|e| e.to_string())?;
-    // The launcher supplies the sibling executable and the published pin. User
-    // arguments only select a time window, a metadata refresh, and mutation intent.
-    let target =
-        vapor_os::update::release_target().ok_or("No published Trail reader for this platform")?;
-    let asset = format!("trail-{target}");
-    let digest = include_str!("../../../scripts/trail-release.sha256")
-        .lines()
-        .filter_map(|line| line.split_once("  "))
-        .find_map(|(hash, name)| (name == asset).then_some(hash))
-        .ok_or("No published Trail checksum for this platform")?;
-    let exit = std::process::Command::new("python3")
-        .args(["-I", "-c", &crate::embedded_text::importer()?, "--trail"])
-        .arg(trail)
-        .arg("--vapor")
-        .arg(vapor)
-        .arg("--trail-sha256")
-        .arg(digest)
-        .args(args)
-        .status()
-        .map_err(|_| "Python 3 is required for the local history importer")?;
-    Ok(exit.code().unwrap_or(1))
-}
-
 pub(crate) async fn read(
     client: &VaporClient,
     home: &std::path::Path,
@@ -306,7 +243,7 @@ async fn session_check() -> Result<String, String> {
 }
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]]) | (prompts|chapters|session-summaries|turn|attachment) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
+    let usage = "usage: vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]]) | (chapters|session-summaries) --query-stdin | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     if args.as_slice() == ["chapters", "--help"] {
         println!(
@@ -314,18 +251,11 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         );
         return Ok(0);
     }
-    if args.as_slice() == ["import", "--help"] {
-        println!("{IMPORT_HELP}");
-        return Ok(0);
-    }
     if args.as_slice() == ["auto-summaries", "check"] {
         println!("{}", session_check().await?);
         return Ok(0);
     }
     let home = crate::client::local_history_home("Prompt history")?;
-    if let ["import", options @ ..] = args.as_slice() {
-        return run_import(options);
-    }
     let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
     let person = || crate::shared::write_token(true, None, None, Some(&home));
     let answer = match args.as_slice() {
@@ -340,31 +270,10 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
             serde_json::to_value(client.session_summaries(&query, &home).await?)
                 .map_err(|_| "Invalid session summaries")?
         }
-        [
-            mode @ ("prompts" | "chapters" | "turn" | "attachment"),
-            "--query-stdin",
-        ] => {
+        ["chapters", "--query-stdin"] => {
             let request: serde_json::Value =
                 serde_json::from_slice(&input(8192)?).map_err(|_| "Invalid history query")?;
-            read(&client, &home, mode, request).await?
-        }
-        ["embed", "--next-batch"] => {
-            client
-                .actor_request("POST", "/v1/history/embed", None, None, None, person)
-                .await?
-        }
-        [mode @ ("apply" | "plan"), "--batch-stdin"] => {
-            let body = input(5 * 1024 * 1024)?;
-            client
-                .actor_request(
-                    "POST",
-                    &format!("/v1/history/{mode}"),
-                    Some(&body),
-                    None,
-                    None,
-                    person,
-                )
-                .await?
+            read(&client, &home, "chapters", request).await?
         }
         ["forget", session] if history::valid_session(session) => {
             let body = serde_json::to_vec(&serde_json::json!({"session_id":session}))
@@ -575,30 +484,5 @@ mod tests {
             ])
             .is_none()
         );
-    }
-
-    #[test]
-    fn packaged_import_only_accepts_its_documented_bounded_source_options() {
-        assert!(
-            import_options(&[
-                "--after",
-                "9",
-                "--before",
-                "21",
-                "--apply",
-                "--refresh-changed-sources"
-            ])
-            .is_ok()
-        );
-        for invalid in [
-            &[][..],
-            &["--after", "20", "--before", "19"],
-            &["--after", "x"],
-            &["--after", "9", "--after", "8"],
-            &["--after", "9", "--trail", "unverified"],
-            &["--after", "9", "--source-counts-only"],
-        ] {
-            assert!(import_options(invalid).is_err());
-        }
     }
 }

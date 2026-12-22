@@ -421,4 +421,44 @@ mod tests {
         assert!(fallback.contains("Repair bot"));
         assert!(table(&[], Some(&scheduled), None).contains("Check installers"));
     }
+
+    #[test]
+    fn the_local_token_goes_only_to_this_machine() {
+        let home = std::env::temp_dir().join(format!("vapor-trigger-home-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".local/share/vapor")).unwrap();
+        std::fs::write(
+            home.join(".local/share/vapor/local-token"),
+            "local-secret\n",
+        )
+        .unwrap();
+        let refused = write_token(false, None, None, Some(&home)).unwrap_err();
+        assert!(refused.contains("never leaves"), "{refused}");
+        assert!(write_token(false, None, Some("chosen".into()), Some(&home)).is_err());
+        assert!(write_token(false, Some("session".into()), None, Some(&home)).is_err());
+        assert_eq!(
+            write_token(true, None, None, Some(&home)).unwrap(),
+            "local-secret"
+        );
+        assert_eq!(
+            write_token(true, None, Some("chosen".into()), Some(&home)).unwrap(),
+            "chosen"
+        );
+        // Inside a session the session token goes, never the local one, even with no
+        // home folder to read it from.
+        assert_eq!(
+            write_token(
+                true,
+                Some("session".into()),
+                Some("chosen".into()),
+                Some(&home)
+            )
+            .unwrap(),
+            "session"
+        );
+        assert_eq!(
+            write_token(true, Some("session".into()), None, None).unwrap(),
+            "session"
+        );
+        let _ = std::fs::remove_dir_all(home);
+    }
 }
