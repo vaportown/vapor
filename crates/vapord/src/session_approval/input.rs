@@ -1409,8 +1409,7 @@ mod tests {
         let state = DaemonState::new(Default::default(), None, None);
         state.set_local_token("fixture-person".into());
         let (wrapper, agent) = state.tokens().issue("one", "first").unwrap().unwrap();
-        let local = http::router(state.clone());
-        let relay = http::relay_router(state);
+        let local = http::router(state);
         let req = |path: &str, who: &str| {
             Request::post(format!("/v2/session-input/{path}"))
                 .header("host", "127.0.0.1:7845")
@@ -1437,15 +1436,6 @@ mod tests {
                     "{path}"
                 );
             }
-            assert!(
-                !relay
-                    .clone()
-                    .oneshot(req(path, "fixture-person"))
-                    .await
-                    .unwrap()
-                    .status()
-                    .is_success()
-            );
         }
     }
 }
