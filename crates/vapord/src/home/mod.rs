@@ -51,15 +51,17 @@ pub(crate) fn touch(state: &DaemonState) {
 /// Reads every part. The feed sets the version.
 pub(crate) fn read(state: &DaemonState) -> Home {
     let (groups, sessions, chapters) = sessions::read(state);
+    let usage = usage::read(state);
     Home {
         version: 0,
         rex: crate::rex_link::status(state),
         groups,
         sessions,
         chapters,
+        summaries: sessions::summaries(state, &usage),
         needs: needs::read(state),
         missions: missions::read(state),
-        usage: usage::read(state),
+        usage,
         models: models::read(state),
         choices: models::choices(state),
     }
@@ -107,6 +109,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::Login { id, act } => usage::act(state, id, act).await,
         HomeRequest::AddLogin { client } => usage::add(state, client).await,
         HomeRequest::FindClosed { words } => sessions::find_closed(state, words).await,
+        HomeRequest::Summaries { on } => sessions::set_summaries(state, on).await,
     };
     result.unwrap_or_else(|no| HomeReply::Refused {
         why: no.0,
