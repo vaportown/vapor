@@ -74,9 +74,6 @@ USAGE:
   vapor history import --after SECONDS    Preview local prompt history imports
   vapor history embed --next-batch        Prepare local prompts for search by meaning
   vapor notes save|read|list|library|forget --json-stdin  Manage private notes and transcripts
-  vapor links save|read|list|search|choices|edit|keep|forget --json-stdin
-  vapor links import-pdf --json-stdin               Extract local PDF pages with pdftotext
-  vapor links status|on|off [--json-stdin]           Manage saving from replies or your writing
   vapor panel read [--json-stdin] | set --json-stdin   Read or arrange conversation tabs
   vapor panel context                                  Read this session's panel, project and title
   vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]])
@@ -90,7 +87,6 @@ USAGE:
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
   vapor backup --help                     Back up, verify, and recover local data
-  vapor files --help                      Add, read, and restore local files
   vapor sync --help                       Inspect the local queue and recover edits
   vapor trigger --help                    Run actions when events happen on this host
   vapor notification --help               Read and answer what needs you on this host
@@ -101,9 +97,6 @@ USAGE:
   vapor land [<number|url>] [--no-merge] [--wait]  Watch checks. Use --no-merge to skip merging, or --wait to wait.
   vapor msg send|reply --help             Ask a question or reply to another session on this host
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
-  vapor forum post --json-stdin           Publish in this session’s project. Reuse request_id on retry
-  vapor forum show post/<id>              Read an attributed Forum post on its host
-  vapor forum start post/<id> --json-stdin  Start a session in the confirmed Forum project
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions                                 List sessions and local Missions
@@ -148,8 +141,8 @@ USAGE:
       macOS LaunchAgent, or a systemd user service on Linux. Restart needs --force if
       sessions or jobs are active or the managed service cannot confirm it is idle.
       On a linked host the service shares status through Cloud Relay. --relay-content
-      also lets the relay read live prompts and paths, which remote dispatch, Forum
-      answers, and Mission steering need. --no-relay-content returns to status only.
+      also lets the relay read live prompts and paths, which remote dispatch and
+      Mission steering need. --no-relay-content returns to status only.
       A reinstall keeps content sharing only for the same Vapor sign-in, relay, and host.
   vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback
       Install the newest signed release beside this one and switch to it (alias: self-update)
@@ -158,18 +151,6 @@ USAGE:
   vapor cloud status
   vapor cloud link --json-stdin
   vapor cloud unlink --json-stdin
-  vapor plugin ls                         Plugins and built-ins, with each one's last error
-  vapor plugin test <name>
-  vapor plugin reload                     Reread the plugins folder now
-  vapor plugin new <name> [--capability name_task | --events a,b] [--force]
-  vapor plugin inspect <file.vpkg> <publisher-public-key>
-  vapor plugin registry list
-  vapor plugin registry preview <id> <version> <sha256>
-  vapor plugin registry install <id> <version> <sha256> <approval-token> --approve
-  vapor plugin install <file.vpkg> <publisher-public-key> [--approve]
-  vapor plugin eject session-namer [--force]
-      Write an editable copy of the built-in session namer into
-      ~/.config/vapor/plugins/session-namer/. See docs/extensions.md.
   vapor rex status
   vapor rex arrange --stdin
       Apply the local Sessions grid order to verified panes in each Rex window.

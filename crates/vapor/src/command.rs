@@ -86,7 +86,6 @@ enum Command {
     Event(Vec<String>),
     Trigger(Vec<String>),
     Backup(Vec<String>),
-    Files(Vec<String>),
     Directory,
     Notification(Vec<String>),
     Presence(Vec<String>),
@@ -98,12 +97,6 @@ enum Command {
     Msg(Vec<String>),
     Prs(Vec<String>),
     ApproveHook(Vec<String>),
-    ForumShow {
-        id: String,
-        location_only: bool,
-    },
-    ForumStart(String),
-    ForumPost,
     /// `vapor guide`: the reference for an agent working in a Vapor session.
     Guide,
     Mission(Vec<String>),
@@ -252,6 +245,9 @@ enum Command {
     Update(Vec<String>),
 }
 
+/// Running sessions and old prompts still name Forum and Files, so say what replaced them.
+const GONE: &str = "Forum and Files are gone: use `vapor ask` for a question, and a Markdown file in the project for a report.";
+
 fn parse_args<I>(args: I) -> Result<Command, String>
 where
     I: IntoIterator<Item = String>,
@@ -289,51 +285,28 @@ where
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
         "backup" => Ok(Command::Backup(iter.collect())),
-        "files" => Ok(Command::Files(iter.collect())),
         "trigger" | "triggers" => Ok(Command::Trigger(iter.collect())),
         "notification" | "notifications" => Ok(Command::Notification(iter.collect())),
         "presence" => Ok(Command::Presence(iter.collect())),
         "attention" => Ok(Command::Attention(iter.collect())),
         "connection" | "connections" => Ok(Command::Connection(iter.collect())),
-        "ask" => Ok(Command::Ask(iter.collect())),
+        "ask" => {
+            let args: Vec<String> = iter.collect();
+            if args
+                .iter()
+                .take_while(|a| *a != "--")
+                .any(|a| a == "--forum")
+            {
+                return Err(GONE.into());
+            }
+            Ok(Command::Ask(args))
+        }
         "report" => Ok(Command::Report(iter.collect())),
         "land" => Ok(Command::Land(iter.collect())),
         "msg" | "message" => Ok(Command::Msg(iter.collect())),
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
         "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
-        "forum" => {
-            let usage = "usage: vapor forum post --json-stdin, vapor forum show post/<id> [--json | --location-json] or vapor forum start post/<id> --json-stdin";
-            let action = iter.next().ok_or(usage)?;
-            let reference = iter.next().ok_or(usage)?;
-            if action == "post" && reference == "--json-stdin" && iter.next().is_none() {
-                return Ok(Command::ForumPost);
-            }
-            let id = reference
-                .strip_prefix("post/")
-                .filter(|id| vapor_proto::valid_forum_post_id(id))
-                .ok_or(usage)?;
-            if action == "start"
-                && iter.next().as_deref() == Some("--json-stdin")
-                && iter.next().is_none()
-            {
-                return Ok(Command::ForumStart(id.to_owned()));
-            }
-            if action != "show" {
-                return Err(usage.into());
-            }
-            let location_only = match iter.next().as_deref() {
-                None | Some("--json") => false,
-                Some("--location-json") => true,
-                _ => return Err(usage.into()),
-            };
-            if iter.next().is_some() {
-                return Err(usage.into());
-            }
-            Ok(Command::ForumShow {
-                id: id.to_owned(),
-                location_only,
-            })
-        }
+        "forum" | "files" => Err(GONE.into()),
         "guide" => match iter.next().as_deref() {
             None => Ok(Command::Guide),
             Some("-h" | "--help") => Ok(Command::Help),
@@ -1664,7 +1637,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Backup(args) => crate::backup_cli::run(&args),
-        Command::Files(args) => crate::file_cli::run(&args).await,
         Command::Directory => crate::file_cli::directory::terminal().await,
         Command::Trigger(args) => crate::trigger_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
@@ -1677,23 +1649,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Msg(args) => crate::msg_cli::run(&args).await,
         Command::Prs(args) => crate::prs_cli::run(&args).await,
         Command::ApproveHook(args) => crate::approve_hook::run(&args).await,
-        Command::ForumPost => crate::panel::post_forum().await,
-        Command::ForumStart(id) => {
-            let result = crate::client::start_forum_session(&id).await?;
-            println!(
-                "{}",
-                serde_json::to_string(&result).map_err(|e| e.to_string())?
-            );
-            Ok(0)
-        }
-        Command::ForumShow { id, location_only } => {
-            let result = crate::client::read_forum_post(&id, location_only).await?;
-            println!(
-                "{}",
-                serde_json::to_string(&result).map_err(|e| e.to_string())?
-            );
-            Ok(0)
-        }
         Command::Guide => {
             print!("{}", crate::embedded_text::guide()?);
             Ok(0)
@@ -4901,43 +4856,16 @@ mod tests {
     }
 
     #[test]
-    fn forum_post_accepts_one_explicit_stdin_document() {
-        assert_eq!(
-            parse_args(vec_s(&["forum", "post", "--json-stdin"])).unwrap(),
-            Command::ForumPost
-        );
+    fn forum_and_files_say_what_to_use_now() {
         for args in [
-            vec!["forum", "post"],
-            vec!["forum", "post", "message"],
-            vec!["forum", "post", "--json-stdin", "--author", "Owner"],
+            &["forum"][..],
+            &["forum", "show", "post/p_123"],
+            &["files", "add", "report.md"],
+            &["ask", "--forum", "Which one?"],
         ] {
-            assert!(parse_args(vec_s(&args)).is_err());
+            assert_eq!(parse_args(vec_s(args)).unwrap_err(), GONE, "{args:?}");
         }
-    }
-
-    #[test]
-    fn forum_show_accepts_one_post_reference_and_an_optional_projection() {
-        for (args, location_only) in [
-            (vec!["forum", "show", "post/p_123"], false),
-            (vec!["forum", "show", "post/p_123", "--json"], false),
-            (vec!["forum", "show", "post/p_123", "--location-json"], true),
-        ] {
-            assert_eq!(
-                parse_args(vec_s(&args)).unwrap(),
-                Command::ForumShow {
-                    id: "p_123".into(),
-                    location_only
-                }
-            );
-        }
-        for args in [
-            vec!["forum", "show", "p_123"],
-            vec!["forum", "show", "post/"],
-            vec!["forum", "show", "post/nested/id"],
-            vec!["forum", "show", "post/p_123", "--json", "extra"],
-        ] {
-            assert!(parse_args(vec_s(&args)).is_err());
-        }
+        assert!(parse_args(vec_s(&["ask", "--", "--forum"])).is_ok());
     }
 
     #[test]
@@ -6120,7 +6048,9 @@ mod tests {
         let guide = crate::embedded_text::guide().unwrap();
         assert!(guide.starts_with("# Working in a Vapor session"));
         assert!(guide.contains("vapor land --no-merge"));
-        assert!(guide.contains("vapor mission forum-claim-show <project> <work-item-id>"));
+        assert!(guide.contains("vapor ask \"<question>\""));
+        assert!(guide.contains("vapor msg send"));
+        assert!(!guide.contains("Forum") && !guide.contains("vapor files"));
         assert!(guide.contains("--no-primer"));
         assert!(!guide.contains('\u{2014}'), "no em dashes");
     }

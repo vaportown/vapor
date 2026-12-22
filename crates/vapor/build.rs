@@ -34,12 +34,6 @@ fn main() {
         ("../../scripts/backfill-prompt-history.py", "import.z"),
     ] {
         println!("cargo:rerun-if-changed={source}");
-        let mut text = fs::read_to_string(source).unwrap();
-        if source == "src/guide.md" {
-            println!("cargo:rerun-if-changed=src/guide-supervision.md");
-            text.push('\n');
-            text.push_str(include_str!("src/guide-supervision.md"));
-        }
-        pack(asset, &text);
+        pack(asset, &fs::read_to_string(source).unwrap());
     }
 }

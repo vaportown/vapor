@@ -198,25 +198,6 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &["--json-stdin", "-h", "--help"],
     },
     CommandSpec {
-        name: "links",
-        description: "Find and save articles and PDF readings",
-        subcommands: &[
-            "save",
-            "import-pdf",
-            "read",
-            "list",
-            "search",
-            "choices",
-            "edit",
-            "keep",
-            "forget",
-            "status",
-            "on",
-            "off",
-        ],
-        flags: &["--json-stdin", "-h", "--help"],
-    },
-    CommandSpec {
         name: "panel",
         description: "Read or arrange tabs in a conversation",
         subcommands: &["read", "set"],
@@ -267,13 +248,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "mission",
         description: "Create and steer a project Mission",
-        subcommands: &[
-            "list",
-            "show",
-            "forum-claim-id",
-            "forum-claim",
-            "forum-claim-show",
-        ],
+        subcommands: &["list", "show"],
         flags: &["--json-stdin", "-h", "--help"],
     },
     CommandSpec {
@@ -287,23 +262,6 @@ const COMMANDS: &[CommandSpec] = &[
         description: "Back up, verify, and recover local data",
         subcommands: &["create", "verify", "restore"],
         flags: &["--from", "--to", "--key-file", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "files",
-        description: "Add, read, and restore local files",
-        subcommands: &[
-            "add", "ls", "meta", "cat", "path", "pin", "unpin", "rm", "restore", "trash", "status",
-            "export",
-        ],
-        flags: &[
-            "--kind",
-            "--held-by",
-            "--json",
-            "--after",
-            "--to",
-            "-h",
-            "--help",
-        ],
     },
     CommandSpec {
         name: "trigger",
@@ -349,15 +307,7 @@ const COMMANDS: &[CommandSpec] = &[
         name: "ask",
         description: "Ask the person and wait for the answer",
         subcommands: &[],
-        flags: &[
-            "--choice",
-            "--many",
-            "--key",
-            "--no-wait",
-            "--forum",
-            "-h",
-            "--help",
-        ],
+        flags: &["--choice", "--many", "--key", "--no-wait", "-h", "--help"],
     },
     CommandSpec {
         name: "report",
@@ -397,12 +347,6 @@ const COMMANDS: &[CommandSpec] = &[
             "-h",
             "--help",
         ],
-    },
-    CommandSpec {
-        name: "forum",
-        description: "Publish from this session, read a Forum post or start a session from it",
-        subcommands: &["post", "show", "start"],
-        flags: &["--json", "--location-json", "--json-stdin", "-h", "--help"],
     },
     CommandSpec {
         name: "trail",
@@ -527,21 +471,6 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &["--json-stdin", "-h", "--help"],
     },
     CommandSpec {
-        name: "plugin",
-        description: "Manage plugins and built-in extensions",
-        subcommands: &[
-            "ls", "test", "reload", "new", "inspect", "registry", "install", "eject",
-        ],
-        flags: &[
-            "--capability",
-            "--events",
-            "--force",
-            "--approve",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
         name: "rex",
         description: "Check Rex status and configure session recovery",
         subcommands: &["status", "recovery"],
@@ -549,7 +478,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "search",
-        description: "Search Forum posts, session records, and indexed media",
+        description: "Search session titles and summaries",
         subcommands: &[],
         flags: &["--project", "-h", "--help"],
     },
@@ -897,7 +826,6 @@ mod tests {
         "notification",
         "presence",
         "attention",
-        "plugin",
         "doctor",
         "update",
         "completions",
