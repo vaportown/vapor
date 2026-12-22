@@ -23,6 +23,7 @@ pub mod routing_config;
 pub mod settings;
 pub mod shepherd;
 pub mod typed_input;
+pub mod usage_outlook;
 
 pub use contracts::*;
 pub use dispatch::{
