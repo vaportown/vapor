@@ -440,8 +440,8 @@ pub struct Mission {
 
 // ---- Usage ----
 
-/// The one line above the logins. `vapor_core::usage_outlook` turns it into words,
-/// because the words depend on the reader's clock.
+/// The one line above the logins. The screen turns it into words, because they depend on
+/// the reader's clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "is", rename_all = "snake_case")]
 pub enum Outlook {
@@ -449,6 +449,8 @@ pub enum Outlook {
     NotSetUp,
     /// Every login is on hold or signed out.
     NoneUsable,
+    /// A login is ready, and no usage has been read from it so far.
+    NotRead,
     /// At the recent speed, every login is empty at `at` and stays so until `resets`.
     Depleted {
         at: Secs,
@@ -503,6 +505,9 @@ pub enum LoginState {
     },
     /// This client allows one signed-in login at a time, and another one is active.
     Parked,
+    /// A mission is active, and what is left is held for its manager. A session gets this
+    /// login only when a person allows it.
+    Kept,
     /// Never read.
     Unknown,
 }
