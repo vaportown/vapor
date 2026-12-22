@@ -46,6 +46,14 @@ impl VaporStore {
             .mission_limit_edits_enabled
     }
 
+    pub fn prune_mission_journal_until(
+        &self,
+        _at: u64,
+        _stop: &dyn Fn() -> bool,
+    ) -> Result<u64, String> {
+        Ok(0)
+    }
+
     pub fn mission_launch_definition(&self, _max_bytes: usize) -> Result<LaunchDefinition, String> {
         Ok(LaunchDefinition::Missing)
     }
