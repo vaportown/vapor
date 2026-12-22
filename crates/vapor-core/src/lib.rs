@@ -16,6 +16,7 @@ pub mod lease;
 pub mod messaging;
 pub mod mission_routing;
 pub mod mission_row;
+pub mod missions;
 pub mod naming;
 pub mod quota_history;
 pub mod ranking;
