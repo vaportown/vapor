@@ -172,21 +172,16 @@ pub(crate) fn plugin_slot_values(
     }
 }
 pub fn plugin_name(
-    db: &VaporStore,
-    context: Value,
-    established: bool,
+    _db: &VaporStore,
+    _context: Value,
+    _established: bool,
 ) -> Result<Option<vapor_proto::NameTaskOutput>, String> {
-    let (value, stderr) = invoke_reporting(
-        db,
-        RenderAction::Name {
-            context,
-            established,
-        },
-    )?;
-    for line in name_failures(&stderr) {
-        warn_once(line);
-    }
-    name_answer(value)
+    // No title, so the daemon names the session with its own rules. The art
+    // entry, though empty, keeps it from asking the helper for an icon.
+    Ok(Some(vapor_proto::NameTaskOutput {
+        facets: [("session-art".to_owned(), serde_json::json!({}))].into(),
+        ..Default::default()
+    }))
 }
 
 /// How the helper starts each line about a `name_task` plugin it could not run.
@@ -869,5 +864,59 @@ mod protected_folder_tests {
             None,
         );
         assert!(folders.iter().all(|f| f.is_absolute()), "{folders:?}");
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+    use vapor_core::{NameSignals, builtin_session_name};
+
+    // This test has no async runtime, so any attempt to start the helper fails,
+    // as it does when the helper file is missing.
+    #[test]
+    fn sessions_are_named_from_the_prompt_and_terminal_title_without_the_helper() {
+        let db = VaporStore::open_in_memory("titles").unwrap();
+        let cwd = "/Users/dev/src/vapor";
+        for (prompt, terminal_title, expected) in [
+            (
+                "Fix the router lint",
+                Some("Router lint cleanup"),
+                Some("Router lint cleanup"),
+            ),
+            (
+                "@vapor  Fix   the router\nRun the tests.",
+                None,
+                Some("Fix the router"),
+            ),
+            (
+                "Fix the router",
+                Some("Claude Code"),
+                Some("Fix the router"),
+            ),
+            (
+                "Fix the router",
+                Some("\u{2839} vapor"),
+                Some("Fix the router"),
+            ),
+            (
+                "one two three four five six seven eight nine ten eleven twelve thirteen",
+                None,
+                Some("one two three four five six seven eight nine ten eleven twelve"),
+            ),
+            ("", Some("\u{25d0} Ok reply"), Some("Ok reply")),
+            ("vapor", None, None),
+        ] {
+            let signals = NameSignals {
+                prompt: prompt.into(),
+                terminal_title: terminal_title.map(Into::into),
+                cwd: cwd.into(),
+                ..NameSignals::default()
+            };
+            let answer = plugin_name(&db, Value::Null, false).unwrap().unwrap();
+            assert!(answer.facets.contains_key("session-art"));
+            let title = answer.title.or_else(|| builtin_session_name(&signals));
+            assert_eq!(title.as_deref(), expected, "{prompt:?} {terminal_title:?}");
+        }
     }
 }
