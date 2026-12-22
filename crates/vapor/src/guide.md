@@ -49,6 +49,7 @@ A Mission is standing work that outlives one session.
 - `vapor harness ls` lists harnesses and whether each is ready. `vapor harness health` compares them. `vapor harness resets` lists past resets and limits.
 - One fuel is $0.01 at standard API rates. `vapor trail fuel` reports priced usage, and `vapor trail forecast --account <name> --fuel <n>` tests whether work fits before a quota resets.
 - `vapor trail list --project <name>` and `vapor trail show <id>` read the records of past sessions. Text from `--include-text` is private. Never commit it.
+- `vapor harness login <claude|codex|antigravity>` adds a login, and `vapor harness login <id>` signs one in again. The person signs in, so ask them first.
 - With the person's approval, `vapor harness add --provider <claude|codex|agy> --email <email>` adds a harness. Check `vapor sessions` before you remove one, and let its sessions finish unless the person says otherwise.
 - `vapor harness hold <id>` keeps new sessions off a harness, `unhold` lifts it, and `renew` renews a Claude Code sign-in.
 
