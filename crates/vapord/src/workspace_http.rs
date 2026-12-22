@@ -55,8 +55,7 @@ pub(crate) fn person_dispatch_actions(
 ) -> Router<DaemonState> {
     let action = Router::new()
         .route("/v1/forum/posts/{id}/dispatch", post(dispatch_post))
-        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
-        .merge(crate::model_dispatch::routes());
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024));
     if rule == crate::events_v2::HostRule::Relay {
         // Only the host's authenticated device channel builds this router. The
         // allowlist grants precisely this action and no other event-store writes.
@@ -1304,20 +1303,6 @@ mod tests {
             call(&app, &path, Some(confirmed)).await.0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
-        assert!(state.list_tasks().is_empty());
-    }
-
-    #[tokio::test]
-    async fn unsupported_ultra_refuses_before_creating_a_session() {
-        let state = DaemonState::new(RoutingPolicy::default(), None, None);
-        let app = crate::http::router_with_auth(state.clone(), Some("local-test".into()));
-        let (status, _) = call(
-            &app,
-            "/v2/dispatch",
-            Some(json!({"prompt":"work","route":{"choice":"auto","ultra":true}})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(state.list_tasks().is_empty());
     }
 
