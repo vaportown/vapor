@@ -321,35 +321,6 @@ impl DaemonEndpoint {
         }
     }
 
-    /// Returns the WebSocket URL for `/v1/events` (`ws://` for HTTP, `wss://` for HTTPS).
-    /// Returns `None` for Unix domain sockets.
-    pub fn events_ws_url(&self) -> Option<String> {
-        match self {
-            Self::Tcp {
-                host,
-                port,
-                base_path,
-                tls,
-            } => {
-                let scheme = if *tls { "wss" } else { "ws" };
-                let default_port = if *tls { 443 } else { 80 };
-                let host_fmt = if host.contains(':') {
-                    format!("[{host}]")
-                } else {
-                    host.clone()
-                };
-                let authority = if *port == default_port {
-                    host_fmt
-                } else {
-                    format!("{host_fmt}:{port}")
-                };
-                Some(format!("{scheme}://{authority}{base_path}/v1/events"))
-            }
-            #[cfg(unix)]
-            Self::Unix { .. } => None,
-        }
-    }
-
     /// Returns `true` if this endpoint uses HTTPS/TLS.
     pub fn is_tls(&self) -> bool {
         matches!(self, Self::Tcp { tls: true, .. })
@@ -1674,23 +1645,6 @@ impl VaporClient {
         }
     }
 
-    /// Synchronous wrapper for `claim_reset` (used by blocking PTY loops without a Tokio runtime).
-    pub fn claim_reset_sync(&self, account_id: &AccountId) -> Result<ClaimResetResponse, String> {
-        let Some(ep) = &self.endpoint else {
-            return Ok(self.unavailable_claim_reset(account_id));
-        };
-        let path = format!(
-            "/v1/accounts/{}/claim-reset",
-            encode_path_segment(&account_id.0)
-        );
-        match self.req_sync(ep, "POST", &path, None) {
-            Ok(resp) if (200..300).contains(&resp.status) => serde_json::from_slice(&resp.body)
-                .map_err(|e| format!("invalid claim-reset JSON from vapord: {e}")),
-            Ok(resp) => Err(format!("vapord {path} returned HTTP {}", resp.status)),
-            Err(error) => Ok(self.failed_claim_reply(account_id, &error)),
-        }
-    }
-
     /// Lists discovered lifecycle plugins (`GET /v1/plugins`).
     ///
     /// Returns an empty list if `vapord` is unreachable or not configured.
@@ -2445,14 +2399,6 @@ impl VaporClient {
         serde_json::from_slice(&bytes).map_err(|_| "Invalid Forum search response".into())
     }
 
-    pub async fn forum_page(
-        &self,
-        project: &str,
-        thread: Option<&str>,
-    ) -> Result<vapor_proto::ViewNode, String> {
-        self.forum_page_at(project, thread, None).await
-    }
-
     pub async fn forum_page_at(
         &self,
         project: &str,
@@ -2480,13 +2426,6 @@ impl VaporClient {
             return Err("The host could not open this page. Press Esc to return to Forum.".into());
         }
         Ok(page)
-    }
-
-    pub async fn session_slots(
-        &self,
-        ids: &[String],
-    ) -> Result<BTreeMap<String, BTreeMap<String, vapor_proto::ViewNode>>, String> {
-        self.session_slots_for(None, ids).await
     }
 
     pub(crate) async fn session_slots_for(
@@ -2765,27 +2704,6 @@ impl VaporClient {
         }
         serde_json::from_slice(&resp.body)
             .map_err(|e| format!("invalid adopt session JSON from vapord: {e}"))
-    }
-
-    /// Claims the next message the daemon holds for wrapper session `session`
-    /// (`GET /v1/sessions/{id}/inbox`). `None` when nothing waits, or when the daemon is
-    /// not on this machine. A daemon without the route answers 404, which is an error
-    /// here like any other, for the caller to pass over.
-    pub async fn session_inbox(
-        &self,
-        session: &str,
-    ) -> Result<Option<vapor_proto::InboxMessage>, String> {
-        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
-            return Ok(None);
-        };
-        let resp = self
-            .req_async(ep, "GET", &inbox_path(session, None), None)
-            .await?;
-        if resp.status != 200 {
-            return Err(format!("vapord inbox returned HTTP {}", resp.status));
-        }
-        serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid inbox JSON from vapord: {e}"))
     }
 
     /// Claims the next inbox message that fits the wrapper's current delivery readiness
@@ -3145,26 +3063,6 @@ impl VaporClient {
             .req_async(ep, "POST", "/v1/events/emit", Some(&body))
             .await
         {
-            Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
-            Ok(resp) => Err(format!(
-                "vapord /v1/events/emit returned HTTP {}",
-                resp.status
-            )),
-            Err(_) => Ok(()),
-        }
-    }
-
-    /// Synchronous best-effort wrapper for `emit_event`.
-    pub fn emit_event_sync(&self, event: &PoolEvent) -> Result<(), String> {
-        let Some(ep) = &self.endpoint else {
-            return Ok(());
-        };
-        let payload = EmitEventRequest {
-            event: event.clone(),
-        };
-        let body = serde_json::to_vec(&payload)
-            .map_err(|e| format!("failed to serialize pool event: {e}"))?;
-        match self.req_sync(ep, "POST", "/v1/events/emit", Some(&body)) {
             Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
             Ok(resp) => Err(format!(
                 "vapord /v1/events/emit returned HTTP {}",
@@ -4936,10 +4834,6 @@ exit 1
                 tls: false,
             }
         );
-        assert_eq!(
-            http_ep.events_ws_url().as_deref(),
-            Some("ws://127.0.0.1:7845/v1/events")
-        );
 
         let ipv6_ep = DaemonEndpoint::parse("http://[::1]:8080/api/").unwrap();
         assert_eq!(
@@ -4961,10 +4855,6 @@ exit 1
                 base_path: "/relay".to_string(),
                 tls: true,
             }
-        );
-        assert_eq!(
-            https_ep.events_ws_url().as_deref(),
-            Some("wss://vapor.town/relay/v1/events")
         );
         assert_eq!(https_ep.host_header(), "vapor.town");
 
@@ -5999,34 +5889,43 @@ exit 1
         });
 
         let client = VaporClient::new(&format!("http://{addr}"), None).unwrap();
-        let message = client.session_inbox("wrap-1").await.unwrap().unwrap();
+        let claim = |client: &VaporClient| {
+            let client = client.clone();
+            async move {
+                client
+                    .session_inbox_with_readiness(
+                        "wrap-1",
+                        vapor_proto::SessionDeliveryState::ActivelyWorking,
+                        true,
+                    )
+                    .await
+            }
+        };
+        let message = claim(&client).await.unwrap().unwrap();
         assert_eq!(message.id, "landing/7/failed/abc/1");
         assert_eq!(message.text, "Check lint failed.");
-        assert_eq!(client.session_inbox("wrap-1").await.unwrap(), None);
+        assert_eq!(claim(&client).await.unwrap(), None);
         client
             .settle_inbox("wrap-1", &message.id, vapor_proto::InboxSettle::SENT)
             .await
             .unwrap();
-        assert!(client.session_inbox("wrap-1").await.is_err());
+        assert!(claim(&client).await.is_err());
         assert!(
             client
                 .settle_inbox("wrap-1", "gone", vapor_proto::InboxSettle::SENT)
                 .await
                 .is_err()
         );
-        let next = || {
-            client.session_inbox_with_readiness(
-                "wrap-1",
-                vapor_proto::SessionDeliveryState::ActivelyWorking,
-                true,
-            )
-        };
+        let next = || claim(&client);
         let legacy = next().await.unwrap().unwrap();
         assert!(legacy.expires_at_secs.is_some());
         assert_eq!(next().await.unwrap().unwrap().expires_at_secs, Some(7));
 
         let seen = join_bounded(server).await;
-        assert_eq!(seen[0].0, "GET /v1/sessions/wrap-1/inbox HTTP/1.1");
+        assert_eq!(
+            seen[0].0,
+            "GET /v1/sessions/wrap-1/inbox?readiness=actively_working&supports_btw=true HTTP/1.1"
+        );
         assert_eq!(
             seen[2],
             (
@@ -6037,7 +5936,7 @@ exit 1
 
         // No daemon on this machine: there is no inbox to ask, and that is not an error.
         let standalone = VaporClient::standalone(LocalPoolStore::in_memory());
-        assert_eq!(standalone.session_inbox("wrap-1").await.unwrap(), None);
+        assert_eq!(claim(&standalone).await.unwrap(), None);
         standalone
             .settle_inbox("wrap-1", "m", "sent")
             .await
