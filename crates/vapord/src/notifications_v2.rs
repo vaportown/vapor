@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Notification records on the daemon: records from what sessions report, the
-//! `/v2/notifications` routes and who may use each, the clock that ends snoozes,
-//! sends reminders, and expires requests, the built-in triggers that deliver
-//! records, and their `deliver` action.
+//! `/v2/notifications` routes and who may use each, and the clock that ends snoozes,
+//! sends reminders, and expires requests.
 //!
 //! | Route | The person's token | A session's token | A wrapper's token |
 //! | --- | --- | --- | --- |
@@ -42,7 +41,6 @@ use vapor_notify::{
 use vapor_proto::{AttentionKind, TaskRecord, TaskState};
 use vapor_store::VaporStore;
 use vapor_store::notifications::{ListQuery, NotificationRow, Step, Write, fresh_id};
-use vapor_store::triggers::FiringRow;
 
 use crate::events_v2::HostRule;
 use crate::state::DaemonState;
@@ -290,7 +288,7 @@ pub(crate) fn note_written(state: &DaemonState, db: &VaporStore) {
     wake_readers(state, db);
 }
 
-/// Tells log readers, the trigger evaluator among them, that the log grew.
+/// Tells log readers that the log grew.
 pub(crate) fn wake_readers(state: &DaemonState, db: &VaporStore) {
     if let Ok(head) = db.event_head() {
         state.event_log().note_head(head);
@@ -332,48 +330,6 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
     Ok(changed)
 }
 
-/// Writes each built-in trigger that delivers records with owner `core` when it is
-/// missing, at every start. A person can disable one, which is kept; no route
-/// renames, edits, or removes one.
-pub(crate) fn seed_built_in_triggers(state: &DaemonState) -> Result<usize, String> {
-    use vapor_store::triggers::{CORE, TriggerChange, TriggerCommand};
-    let db = state.vapor_store().map_err(|e| e.to_string())?;
-    let mut written = 0;
-    for spec in vapor_notify::built_in_triggers() {
-        let name = spec["name"].as_str().unwrap_or_default().to_owned();
-        match db.trigger(&name)? {
-            Some(row) if row.owner == CORE => continue,
-            Some(_) => {
-                eprintln!(
-                    "vapord: a trigger that is not built in holds the name {name}; the built-in trigger was not written"
-                );
-                continue;
-            }
-            None => {}
-        }
-        let cmd = TriggerCommand {
-            request_id: format!("built-in/{name}/{}", now().millis()),
-            owner: CORE.into(),
-            target: None,
-            expected_revision: None,
-            change: TriggerChange::Create {
-                name: name.clone(),
-                spec: spec.clone(),
-                enabled: true,
-            },
-            body: spec.to_string(),
-        };
-        let done = db
-            .trigger_command(&state.host_id().0, &cmd, now())
-            .map_err(|e| format!("built-in trigger {name}: {e:?}"))?;
-        if let Some(seq) = done.head {
-            state.event_log().note_head(seq);
-        }
-        written += 1;
-    }
-    Ok(written)
-}
-
 /// Brings every session's records up to date with the session table at start, and
 /// withdraws records of sessions the table no longer holds.
 pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
@@ -412,12 +368,9 @@ pub(crate) fn prune_text(db: &VaporStore, at: u64, stop: &dyn Fn() -> bool) -> R
 }
 
 impl DaemonState {
-    /// Starts the notification records: the built-in triggers, records brought up to
-    /// date with the session table, and the clock, until shutdown.
+    /// Starts the notification records: brings them up to date with the session table,
+    /// then runs the clock until shutdown.
     pub fn start_notifications(&self) -> tokio::task::JoinHandle<()> {
-        if let Err(err) = seed_built_in_triggers(self) {
-            eprintln!("vapord: the built-in notification triggers were not written: {err}");
-        }
         if let Err(err) = reconcile_at_start(self) {
             eprintln!("vapord: notification records were not brought up to date: {err}");
         }
@@ -446,96 +399,14 @@ impl DaemonState {
     }
 }
 
-/// Runs a `deliver` action of a firing: one delivery row per surface for the round
-/// of the record the firing's event is about. Writing it again writes nothing.
-/// Nothing shows these rows yet: the surfaces that read them come later.
+/// Nothing shows deliveries any more. The name stays until the triggers that call it go.
 pub(crate) fn deliver(
-    state: &DaemonState,
-    db: &VaporStore,
-    firing: &FiringRow,
-    surfaces: &[String],
+    _state: &DaemonState,
+    _db: &VaporStore,
+    _firing: &vapor_store::triggers::FiringRow,
+    _surfaces: &[String],
 ) -> Result<Value, String> {
-    let surfaces: Vec<&'static str> = surfaces
-        .iter()
-        .filter_map(|s| {
-            vapor_triggers::definition::SURFACES
-                .iter()
-                .copied()
-                .find(|k| k == s)
-        })
-        .collect();
-    let event = match firing.first_event {
-        Some(seq) => db
-            .events_after(
-                &state.host_id().0,
-                seq.saturating_sub(1),
-                1,
-                &vapor_store::EventFilter::default(),
-            )?
-            .events
-            .into_iter()
-            .find(|e| e.seq == seq),
-        None => None,
-    };
-    let Some(event) = event.filter(|e| e.subject.kind() == "notification") else {
-        return Ok(json!({ "deliver": surfaces, "written": 0 }));
-    };
-    let round = u32::try_from(event.data["round"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
-    let asker = asker_session(event.subject.id(), db);
-    let busy = state.attention().lock().busy_for(asker.as_deref());
-    let routes = route_by_presence(&surfaces, state.presence().follow().borrow().state, busy);
-    let written = db.deliver_notification(
-        &state.host_id().0,
-        &firing.id,
-        event.subject.id(),
-        round,
-        &routes,
-        now(),
-    )?;
-    if written > 0 {
-        wake_readers(state, db);
-    }
-    Ok(json!({ "deliver": surfaces, "round": round, "written": written }))
-}
-
-/// Resolves `present`, wherever the person is, by the presence reading: the phone
-/// while the person is away, and this host marked `quiet` during a call or a screen
-/// share, so no window or sound appears on a screen others may see. Only the choice
-/// of the phone says anything about presence, and it stays in this host's log until
-/// a phone surface reads it.
-/// The session that opened a record, from its key (`session/<id>/...`), or `None`
-/// for the person's own programs.
-fn asker_session(id: &str, db: &VaporStore) -> Option<String> {
-    let key = db.notification(id).ok().flatten()?.key;
-    key.strip_prefix("session/")?
-        .split('/')
-        .next()
-        .map(str::to_owned)
-}
-
-/// Where a delivery goes. `present` follows the person: away sends it to the phone,
-/// and a call, a share, or another program holding the person's attention (`busy`)
-/// keeps it on the host without sound or focus. Only the surface and the word
-/// `quiet` are recorded, never the presence state.
-pub(crate) fn route_by_presence(
-    surfaces: &[&'static str],
-    presence: vapor_events::presence::State,
-    busy: bool,
-) -> Vec<(&'static str, Option<&'static str>)> {
-    use vapor_events::presence::State as P;
-    let mut routes: Vec<(&'static str, Option<&'static str>)> = Vec::new();
-    for &surface in surfaces {
-        let route = match (surface, presence) {
-            ("present", P::Away) => ("ios", None),
-            ("present", P::OnCall | P::Sharing) => ("present", Some("quiet")),
-            ("present", _) if busy => ("present", Some("quiet")),
-            (surface, _) => (surface, None),
-        };
-        if !routes.iter().any(|(s, _)| *s == route.0) {
-            routes.push(route);
-        }
-    }
-    routes
+    Ok(json!({}))
 }
 
 pub(crate) fn routes() -> Router<DaemonState> {
@@ -673,29 +544,8 @@ fn found(db: &VaporStore, id: &str) -> Result<NotificationRow, Refused> {
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such notification"))
 }
 
-async fn show(
-    State(state): State<DaemonState>,
-    rule: Option<Extension<HostRule>>,
-    Path(id): Path<String>,
-) -> Response {
-    let local = rule.is_some_and(|Extension(rule)| on_this_host(rule).is_ok());
-    on_pool(state, move |_, db| {
-        let row = found(db, &id)?;
-        let mut shown = row.to_json();
-        let mut deliveries = db.notification_deliveries(&id).map_err(unavailable)?;
-        // A quiet delivery says the person is on a call, sharing, or busy with another
-        // program. That stays on this host.
-        if !local {
-            for delivery in &mut deliveries {
-                if delivery["reason"] == "quiet" {
-                    delivery["reason"] = Value::Null;
-                }
-            }
-        }
-        shown["deliveries"] = json!(deliveries);
-        Ok(shown)
-    })
-    .await
+async fn show(State(state): State<DaemonState>, Path(id): Path<String>) -> Response {
+    on_pool(state, move |_, db| Ok(found(db, &id)?.to_json())).await
 }
 
 /// `GET /v2/notifications/<id>/answer?wait=<secs>`: the asker's long poll. Answers
@@ -1271,177 +1121,6 @@ mod tests {
         id
     }
 
-    fn deliveries(db: &VaporStore, id: &str) -> Vec<(u64, String)> {
-        db.notification_deliveries(id)
-            .unwrap()
-            .iter()
-            .map(|d| {
-                assert_eq!(d["surface"], "present");
-                (
-                    d["round"].as_u64().unwrap(),
-                    d["state"].as_str().unwrap().to_owned(),
-                )
-            })
-            .collect()
-    }
-
-    fn rounds(pairs: &[(u64, &str)]) -> Vec<(u64, String)> {
-        pairs.iter().map(|(r, s)| (*r, (*s).to_owned())).collect()
-    }
-
-    // The delivery rules are built-in triggers a person can list and disable. A
-    // declared request is delivered where the person is; a detected one is listed and
-    // counted and delivers nothing. A reminder, a snooze that ends, and a rise in
-    // urgency each deliver it again, acknowledged or not, until it resolves.
-    #[tokio::test]
-    async fn built_in_triggers_deliver_declared_records_and_their_reminders() {
-        let (state, task) = adopted("s1").await;
-        assert_eq!(seed_built_in_triggers(&state).unwrap(), 3);
-        assert_eq!(seed_built_in_triggers(&state).unwrap(), 0, "written once");
-        state.run_triggers().await.unwrap();
-        let db = state.vapor_store().unwrap();
-        let listed = db.triggers().unwrap().1;
-        assert!(
-            listed
-                .iter()
-                .filter(|t| t.name.starts_with("core."))
-                .all(|t| t.owner == "core" && t.enabled)
-        );
-
-        status(&state, "s1", Some((AttentionKind::Question, "Pick one")));
-        let asked = declared(&db, &state, "session/x/ask/q1", Urgency::Active);
-        state.run_triggers().await.unwrap();
-        let detected = rows(&state, false)
-            .into_iter()
-            .find(|r| r.key.starts_with(&format!("session/{task}/pause/")))
-            .unwrap();
-        assert!(
-            deliveries(&db, &detected.id).is_empty(),
-            "a detected record never interrupts"
-        );
-        assert_eq!(deliveries(&db, &asked), rounds(&[(0, "pending")]));
-        // Running the evaluator again delivers nothing twice.
-        state.run_triggers().await.unwrap();
-        assert_eq!(deliveries(&db, &asked).len(), 1);
-
-        let w = |at: Timestamp| Write {
-            now: at,
-            ..write(&state, None, "", Trust::Internal)
-        };
-        let at = |ms: u64| Timestamp::from_millis(now().millis() + ms);
-        // Acknowledged, it is still reminded: the first reminder is due five minutes on.
-        db.notification_step(w(at(0)), &asked, &Step::Acknowledge)
-            .unwrap()
-            .unwrap();
-        assert!(tick(&state, at(vapor_notify::machine::REMIND_FIRST_MS)).unwrap() >= 1);
-        state.run_triggers().await.unwrap();
-        // Snoozed, it is silent, and it comes back when the snooze ends.
-        let snooze_at = at(vapor_notify::machine::REMIND_FIRST_MS + 1);
-        let until = at(vapor_notify::machine::REMIND_FIRST_MS + 1000);
-        db.notification_step(w(snooze_at), &asked, &Step::Snooze(until))
-            .unwrap()
-            .unwrap();
-        tick(&state, until).unwrap();
-        state.run_triggers().await.unwrap();
-        assert_eq!(
-            deliveries(&db, &asked),
-            rounds(&[(0, "pending"), (1, "pending"), (2, "pending")]),
-            "the reminder of an acknowledged record and the snooze's end each deliver"
-        );
-
-        // A passive request that turns active is delivered for the rise.
-        let quiet = declared(&db, &state, "session/x/ask/q2", Urgency::Passive);
-        state.run_triggers().await.unwrap();
-        assert_eq!(deliveries(&db, &quiet), rounds(&[(0, "suppressed")]));
-        declared(&db, &state, "session/x/ask/q2", Urgency::Active);
-        state.run_triggers().await.unwrap();
-        assert_eq!(
-            deliveries(&db, &quiet),
-            rounds(&[(0, "suppressed"), (1, "pending")])
-        );
-
-        // A person disables the reminder rule: no more deliveries for reminders.
-        let other = declared(&db, &state, "session/x/ask/q3", Urgency::Active);
-        state.run_triggers().await.unwrap();
-        assert_eq!(deliveries(&db, &other).len(), 1);
-        let reminder = db.trigger("core.needs-you-remind").unwrap().unwrap();
-        db.trigger_command(
-            &state.host_id().0,
-            &vapor_store::triggers::TriggerCommand {
-                request_id: "off".into(),
-                owner: vapor_store::triggers::PERSON.into(),
-                target: Some(reminder.id.clone()),
-                expected_revision: None,
-                change: vapor_store::triggers::TriggerChange::Disable,
-                body: "off".into(),
-            },
-            now(),
-        )
-        .unwrap();
-        tick(&state, at(vapor_notify::machine::REMIND_MAX_MS * 3)).unwrap();
-        state.run_triggers().await.unwrap();
-        assert_eq!(deliveries(&db, &other).len(), 1);
-        // A disabled built-in stays as the person left it after a restart's seed.
-        assert_eq!(seed_built_in_triggers(&state).unwrap(), 0);
-        assert!(
-            !db.trigger("core.needs-you-remind")
-                .unwrap()
-                .unwrap()
-                .enabled
-        );
-    }
-
-    // A person's trigger that took a built-in name on a daemon that allowed it is
-    // never replaced: the seed leaves it, and once the person removes it, the
-    // next start writes the built-in trigger.
-    #[tokio::test]
-    async fn a_persons_trigger_with_a_built_in_name_is_kept_until_removed() {
-        use vapor_store::triggers::{PERSON, TriggerChange, TriggerCommand};
-        let (state, _) = adopted("s1").await;
-        let db = state.vapor_store().unwrap();
-        let spec = json!({"name": "core.problem", "on": [{"event": "session.ended"}],
-                          "do": [{"emit": "mine"}]});
-        db.trigger_command(
-            &state.host_id().0,
-            &TriggerCommand {
-                request_id: "old".into(),
-                owner: PERSON.into(),
-                target: None,
-                expected_revision: None,
-                change: TriggerChange::Create {
-                    name: "core.problem".into(),
-                    spec: spec.clone(),
-                    enabled: true,
-                },
-                body: spec.to_string(),
-            },
-            now(),
-        )
-        .unwrap();
-        assert_eq!(seed_built_in_triggers(&state).unwrap(), 2);
-        let mine = db.trigger("core.problem").unwrap().unwrap();
-        assert_eq!(mine.owner, PERSON, "never silently replaced");
-        let edit = json!({"request_id": "e1", "command": "update", "trigger": "core.problem",
-                          "definition": spec});
-        let refused =
-            crate::triggers_v2::command(&state, &db, &Writer::Person, &edit.to_string().into());
-        assert!(refused.is_err(), "still not edited under a built-in name");
-        let remove = json!({"request_id": "r1", "command": "remove", "trigger": "core.problem"});
-        assert!(
-            crate::triggers_v2::command(&state, &db, &Writer::Person, &remove.to_string().into())
-                .is_ok(),
-            "a person's trigger under a built-in name is removed"
-        );
-        assert_eq!(seed_built_in_triggers(&state).unwrap(), 1);
-        assert_eq!(db.trigger("core.problem").unwrap().unwrap().owner, "core");
-        let built_in = json!({"request_id": "r2", "command": "remove", "trigger": "core.problem"});
-        assert!(
-            crate::triggers_v2::command(&state, &db, &Writer::Person, &built_in.to_string().into())
-                .is_err(),
-            "the built-in trigger is not removed"
-        );
-    }
-
     #[tokio::test]
     async fn an_ended_session_withdraws_its_records_and_a_restart_withdraws_unknown_ones() {
         let (state, task) = adopted("s1").await;
@@ -1531,110 +1210,11 @@ mod tests {
     async fn tests_reach_no_real_path() {
         let (state, _) = adopted("s1").await;
         assert!(state.state_path().is_none());
-        seed_built_in_triggers(&state).unwrap();
         tick(&state, now()).unwrap();
         assert!(
             state.state_path().is_none(),
             "nothing opened a database file"
         );
-    }
-
-    // A question delivered to wherever the person is follows presence: to the phone
-    // while the person is away, and quiet on this host during a call or a share.
-    #[tokio::test]
-    async fn present_deliveries_follow_presence() {
-        use vapor_events::presence::{Reading, State as P};
-        assert_eq!(
-            route_by_presence(&["present", "ios"], P::Away, false),
-            [("ios", None)],
-            "one phone delivery, and the surface alone says away"
-        );
-        assert_eq!(route_by_presence(&["mac"], P::Away, false), [("mac", None)]);
-        assert_eq!(
-            route_by_presence(&["present"], P::Available, true),
-            [("present", Some("quiet"))],
-            "another program holds the turn"
-        );
-        assert_eq!(
-            route_by_presence(&["present"], P::Away, true),
-            [("ios", None)]
-        );
-        let (state, _) = adopted("s1").await;
-        seed_built_in_triggers(&state).unwrap();
-        // The first run starts the evaluator after the events already written.
-        state.run_triggers().await.unwrap();
-        let db = state.vapor_store().unwrap();
-        for (presence, key, surface, reason) in [
-            (P::Away, "ask/away", "ios", None),
-            (P::OnCall, "ask/call", "present", Some("quiet")),
-            (P::Sharing, "ask/share", "present", Some("quiet")),
-            (P::Available, "ask/here", "present", None),
-            (P::Typing, "ask/typing", "present", None),
-        ] {
-            state.presence().publish(Reading {
-                state: presence,
-                since: now(),
-                sampled_at: now(),
-                unread: vec![],
-            });
-            let id = declared(&db, &state, key, Urgency::Active);
-            state.run_triggers().await.unwrap();
-            let shown = db.notification_deliveries(&id).unwrap();
-            assert_eq!(shown.len(), 1, "{presence}");
-            assert_eq!(shown[0]["surface"], surface, "{presence}");
-            assert_eq!(shown[0]["state"], "pending", "{presence}");
-            assert_eq!(shown[0]["reason"].as_str(), reason, "{presence}");
-        }
-
-        // While another program holds the person's attention, a question from someone
-        // else opens quietly; the holder's own question does not.
-        state.presence().publish(Reading {
-            state: P::Available,
-            since: now(),
-            sampled_at: now(),
-            unread: vec![],
-        });
-        let holder = crate::attention::Holder {
-            pid: None,
-            session: Some("task-x".into()),
-        };
-        state
-            .attention()
-            .lock()
-            .ask(
-                &vapor_events::attention::Ask {
-                    purpose: Some(vapor_events::attention::Purpose::Window),
-                    ..Default::default()
-                },
-                holder,
-                || "att_busy".into(),
-                0,
-            )
-            .unwrap();
-        state.attention().lock().step(0, P::Available, &|_| true);
-        let other = declared(&db, &state, "ask/other", Urgency::Active);
-        let own = declared(&db, &state, "session/task-x/ask/own", Urgency::Active);
-        state.run_triggers().await.unwrap();
-        let reason = |id: &str| db.notification_deliveries(id).unwrap()[0]["reason"].clone();
-        assert_eq!(reason(&other), "quiet");
-        assert_eq!(reason(&own), Value::Null);
-
-        // The word stays on this host.
-        let read = |rule: Option<HostRule>| {
-            let state = state.clone();
-            let other = other.clone();
-            async move {
-                let response = show(State(state), rule.map(Extension), Path(other)).await;
-                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-                    .await
-                    .unwrap();
-                serde_json::from_slice::<Value>(&bytes).unwrap()["deliveries"][0]["reason"].clone()
-            }
-        };
-        assert_eq!(read(Some(HostRule::Socket)).await, "quiet");
-        assert_eq!(read(Some(HostRule::Loopback(7845))).await, "quiet");
-        assert_eq!(read(Some(HostRule::Remote)).await, Value::Null);
-        assert_eq!(read(None).await, Value::Null);
     }
 
     mod parsers {
