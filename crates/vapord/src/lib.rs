@@ -23,7 +23,6 @@ mod home;
 pub mod http;
 pub mod inbox;
 pub mod landing;
-mod mission_commands;
 mod mission_shadow;
 mod missions;
 mod panel;

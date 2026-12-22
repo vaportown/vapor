@@ -3,15 +3,9 @@
 
 //! The removed mission actor's worker. Chapter summaries are still declared below it.
 
-use crate::state::DaemonState;
-
 #[path = "mission_executor.rs"]
 mod executor;
 pub(crate) use executor::digest::generate;
-
-pub(crate) fn start(_: &DaemonState) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
-    Ok(None)
-}
 
 /// The removed actor's files still hold the summary chain. This runs its stored half
 /// with the actor off: a finished turn is queued, paid for, and given a chapter.

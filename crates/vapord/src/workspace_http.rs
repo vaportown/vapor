@@ -315,7 +315,6 @@ async fn patch_facet(
         )
     })
     .await?;
-    state.sync_wake().notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 

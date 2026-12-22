@@ -4,7 +4,6 @@ members = [
     "crates/vapor-proto",
     "crates/vapor-events",
     "crates/vapor-triggers",
-    "crates/vapor-kernel",
     "crates/vapor-notify",
     "crates/vapor-core",
     "crates/vapor-vt",
@@ -38,7 +37,6 @@ repository = "https://github.com/vaportown/vapor"
 vapor-proto = { version = "0.7.84", path = "crates/vapor-proto" }
 vapor-events = { version = "0.7.84", path = "crates/vapor-events" }
 vapor-triggers = { version = "0.7.84", path = "crates/vapor-triggers" }
-vapor-kernel = { version = "0.7.84", path = "crates/vapor-kernel" }
 vapor-notify = { version = "0.7.84", path = "crates/vapor-notify" }
 vapor-core = { version = "0.7.84", path = "crates/vapor-core" }
 vapor-library = { version = "0.7.84", path = "crates/vapor-library" }
@@ -110,12 +108,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.vapor-sim]
-opt-level = 2
-
-# The mission actor's mutation check runs every scenario once per rule turned off, and
-# the kernel simulation in vapor-sim drives the same transactions; unoptimized, the
-# crate's map and JSON work dominated both. Debug assertions and overflow checks stay.
-[profile.dev.package.vapor-kernel]
 opt-level = 2
 
 [profile.dev.package.ring]

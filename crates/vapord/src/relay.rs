@@ -1,67 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The cloud relay is gone. An installed service still starts with `--relay`, so
-//! the names its launch uses stay until the command line drops them.
-use std::path::{Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
-
-use crate::state::DaemonState;
-
-/// Default Cloud Relay base URL when `--relay` is enabled without `--relay-url`.
-pub const DEFAULT_RELAY_URL: &str = "https://vapor.town";
-
-/// On-disk cloud credentials persisted by `vapor login` at `~/.config/vapor/cloud.json`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudConfig {
-    pub relay_url: String,
-    pub token: String,
-    #[serde(default)]
-    pub device_id: Option<String>,
-    #[serde(default)]
-    pub host_id: Option<String>,
-    #[serde(default)]
-    pub email: Option<String>,
-    /// The opaque vapor.town user ID. A file from before `vapor login` stored it has none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
-}
-
-/// Returns `<home>/.config/vapor/cloud.json`.
-pub fn cloud_config_path(home: &Path) -> PathBuf {
-    home.join(".config").join("vapor").join("cloud.json")
-}
-
-/// Loads `~/.config/vapor/cloud.json` if present and valid.
-pub fn load_cloud_config(home: &Path) -> Option<CloudConfig> {
-    let path = cloud_config_path(home);
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<CloudConfig>(&raw).ok()
-}
-
-pub use vapor_providers::host_identity::load_or_create_host_id;
-
-/// What a `--relay` launch names. Nothing connects to it.
-#[derive(Clone, PartialEq, Eq)]
-pub struct RelayConfig {
-    pub token: String,
-    pub host_id: String,
-    pub relay_url: String,
-    pub host_name: String,
-}
-
-impl std::fmt::Debug for RelayConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RelayConfig")
-            .field("relay_url", &self.relay_url)
-            .field("token", &"[redacted]")
-            .field("host_id", &self.host_id)
-            .field("host_name", &self.host_name)
-            .finish()
-    }
-}
+//! The cloud relay is gone. The TLS helper that the client still starts checks
+//! its origin here.
 
 /// Converts an `http://`, `https://`, `ws://`, or `wss://` base URL into a WebSocket origin
 /// without trailing slashes.
@@ -109,14 +50,6 @@ pub fn http_to_ws_origin(raw: &str) -> Result<String, String> {
 // without adding a C/C++ toolchain dependency.
 pub fn install_tls_provider() {
     vapor_tls::install_default_provider();
-}
-
-pub async fn run_relay_agent(
-    _cfg: RelayConfig,
-    _state: DaemonState,
-    _shutdown_rx: watch::Receiver<bool>,
-    _cloud_json: Option<PathBuf>,
-) {
 }
 
 pub(crate) mod paired {
