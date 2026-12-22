@@ -89,6 +89,16 @@ impl ReportedStatuses {
         })
     }
 
+    /// For non-modal limit notices (`ClientResetWait` or Codex's usage-limit notice) once
+    /// the grace period elapses: running background work no longer holds the session, but
+    /// any `NeedsYou` block (including Claude's generic `"dialog open"` modal report)
+    /// still does.
+    pub(super) fn allows_limit_notice_beside_work(&self) -> bool {
+        self.records
+            .iter()
+            .all(|record| record.status.activity != SessionActivity::NeedsYou)
+    }
+
     // spec[impl notification.needs-you.detected]
     pub(super) fn current(&self) -> Status {
         // Present an actionable record before active work, then idle. At equal priority use

@@ -1504,7 +1504,7 @@
       "statement": "The JSON handoff can include up to 20 recent user and assistant messages in total, the original path, and up to 80 terminal lines. The Codex reader skips records over 2 MiB. Switching from Codex to Claude Code skips staging the native log. An Antigravity terminal session passes screen output and keeps the native transcript on its original harness.",
       "sources": [
         {"path": "crates/vapor-providers/src/claude.rs", "line": "const MAX_RECENT_TURNS: usize = 20;"},
-        {"path": "crates/vapor-providers/src/claude.rs", "line": "history = public_history(&raw, MAX_RECENT_TURNS);"},
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "scan_and_stage_transcript(src_transcript, staged_dst.as_deref(), MAX_RECENT_TURNS)?;"},
         {"path": "crates/vapor-providers/src/claude.rs", "range": {"start": "pub(crate) fn final_message(row: &Value) -> bool {", "end": "fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {"}},
         {"path": "crates/vapor-core/src/typed_input.rs", "contains": "pub const MAX_CANONICAL_TEXT_BYTES: usize = 1024 -"},
         {"path": "crates/vapor-providers/src/claude.rs", "range": {"start": "fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {", "end": "fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {"}},
@@ -2541,7 +2541,7 @@
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 29.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 24.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 32.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 19.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 20.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 26.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 17.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 23.25},
