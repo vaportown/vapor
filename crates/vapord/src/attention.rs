@@ -18,7 +18,7 @@ use vapor_events::presence::State as Presence;
 use crate::state::DaemonState;
 
 #[derive(Debug, Default)]
-pub(crate) struct AttentionNotes;
+pub(crate) struct AttentionNotes {}
 
 /// Kept for the tests of Needs you, until their owner drops them.
 #[cfg(test)]

@@ -34,7 +34,7 @@ impl DaemonState {
 /// A Rex client for other modules' tests. It opens nothing.
 #[cfg(test)]
 #[derive(Default)]
-pub(crate) struct FakeRex;
+pub(crate) struct FakeRex {}
 
 #[cfg(test)]
 impl FakeRex {
