@@ -6,8 +6,8 @@
 //! The daemon checks every definition and answers in JSON; the CLI builds one
 //! request, prints the answer, and leaves the checking to the daemon.
 use crate::VaporClient;
+pub(crate) use crate::shared::{answer, request_id, terminal_safe, token, write_token};
 use serde_json::{Value, json};
-use std::path::Path;
 use std::time::Duration;
 
 const HELP: &str = "Run actions when events happen on this host.
@@ -172,65 +172,6 @@ fn add(name: &str, flags: &[(&str, &str)]) -> Result<Value, String> {
     Ok(json!({"name": name, "on": [source], "do": actions}))
 }
 
-/// A request id the daemon has not seen: 16 random bytes in hex.
-pub(crate) fn request_id() -> String {
-    use std::io::Read;
-    let mut bytes = [0u8; 16];
-    let random = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
-    if random.is_err() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        bytes.copy_from_slice(&(nanos ^ u128::from(std::process::id())).to_le_bytes());
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The token for a trigger write. Writes go only to a daemon on this machine: the
-/// person's local token never leaves it, and a cloud token is never sent to it.
-/// Inside a session, the token is the session's own (`VAPOR_SESSION_TOKEN` or
-/// `VAPOR_SESSION_CREDENTIAL`), and the local token is never read or sent.
-/// Otherwise it is `VAPOR_AUTH_TOKEN` when set (the daemon's `--auth-token`),
-/// else the local token the daemon writes beside its database at each start.
-pub(crate) fn write_token(
-    local: bool,
-    session: Option<String>,
-    auth: Option<String>,
-    home: Option<&Path>,
-) -> Result<String, String> {
-    if !local {
-        return Err("Triggers are written only on their own host, and the local token never leaves it. Unset VAPOR_DAEMON_URL, or run this command on that host.".into());
-    }
-    if let Some(token) = session {
-        return Ok(token);
-    }
-    if let Some(token) = auth.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) {
-        return Ok(token);
-    }
-    let home = home.ok_or("Set HOME so the CLI can find the daemon's local token.")?;
-    let path = crate::client::local_token_path(home);
-    crate::client::read_token(&path)
-        .ok_or_else(|| {
-            format!(
-                "Could not read the daemon's local token at {}. Start the daemon with `vapor daemon start`.",
-                path.display()
-            )
-        })
-}
-
-pub(crate) fn token(client: &VaporClient) -> Result<String, String> {
-    let local = client.endpoint().is_some_and(|e| e.is_local());
-    let home = vapor_os::paths::local_client_home();
-    let session = crate::client::session_token_from_env_strict()?;
-    write_token(
-        local,
-        session,
-        std::env::var("VAPOR_AUTH_TOKEN").ok(),
-        home.as_deref(),
-    )
-}
-
 /// Checks that the daemon serves triggers, then sends one request: a write with
 /// the person's token when there is a body, a read otherwise. Returns the answer.
 async fn exchange(client: &VaporClient, path: &str, body: Option<Value>) -> Result<String, String> {
@@ -260,29 +201,6 @@ async fn exchange(client: &VaporClient, path: &str, body: Option<Value>) -> Resu
         None => client.v2_get(path, wait).await?,
     };
     answer(status, &reply)
-}
-
-/// What `vapor trigger` prints for the daemon's answer: the body on success, the
-/// refusal's reason otherwise, both through [`terminal_safe`].
-pub(crate) fn answer(status: u16, reply: &[u8]) -> Result<String, String> {
-    if (200..300).contains(&status) {
-        return Ok(terminal_safe(&String::from_utf8_lossy(reply)));
-    }
-    let value = serde_json::from_slice::<Value>(reply).unwrap_or(Value::Null);
-    let message = value["error"]
-        .as_str()
-        .map_or_else(|| format!("status {status}"), terminal_safe);
-    Err(format!("The daemon refused the request: {message}."))
-}
-
-/// Text the daemon sent, made safe to print: newlines and tabs stay, and every
-/// other C0 and C1 control character, ESC and DEL included, is dropped. Firings
-/// carry a command's output, and nothing a daemon or a command sends may drive the
-/// terminal.
-pub(crate) fn terminal_safe(text: &str) -> String {
-    text.chars()
-        .filter(|&c| c == '\n' || c == '\t' || !(c.is_control()))
-        .collect()
 }
 
 /// Runs `vapor trigger ...` and returns the exit code.

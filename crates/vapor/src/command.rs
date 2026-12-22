@@ -44,6 +44,7 @@ mod conversation;
 mod opencode;
 mod session_marks;
 mod work_list;
+use crate::shared::{account_runway, format_task_state, session_table_header};
 
 #[derive(Debug)]
 struct FileLock(fs::File);
@@ -2344,7 +2345,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 println!(
                     "  {} · {}{note}",
                     account.display_name(),
-                    vapor_tui::ui::account_runway(account)
+                    account_runway(account)
                 );
             }
             Ok(0)
@@ -2636,7 +2637,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             }
             Ok(i32::from(failed > 0))
         }
-        Command::Tasks => work_list::print(&VaporClient::from_env()?).await,
+        Command::Tasks => {
+            crate::shared::print_sessions(&VaporClient::from_env()?, personal_workspace()).await
+        }
         Command::DescribeFact | Command::LocalFacts => {
             let value = if cmd == Command::DescribeFact {
                 crate::host_facts::catalog()
@@ -3685,14 +3688,6 @@ fn harness_notes(account: &AccountRecord, now: u64) -> String {
     }
 }
 
-/// Column names of `vapor sessions`.
-fn session_table_header() -> String {
-    format!(
-        "{:<20} {:<10} {:<14} {:<10} {:<24} HEADLINE",
-        "ID", "STATE", "PROJECT", "PROVIDER", "TITLE"
-    )
-}
-
 /// Column names of `vapor plugin ls`.
 fn plugin_table_header() -> String {
     format!(
@@ -3745,17 +3740,6 @@ fn format_claim_reset_status(status: ClaimResetStatus) -> &'static str {
         ClaimResetStatus::NotClaimed => "not_claimed",
         ClaimResetStatus::NotOffered => "not_offered",
         ClaimResetStatus::Unavailable => "unavailable",
-    }
-}
-
-fn format_task_state(state: TaskState) -> &'static str {
-    match state {
-        TaskState::Launching => "launching",
-        TaskState::Working => "working",
-        TaskState::Waiting => "waiting",
-        TaskState::Idle => "idle",
-        TaskState::Exited => "exited",
-        TaskState::Failed => "failed",
     }
 }
 

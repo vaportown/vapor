@@ -3,6 +3,7 @@
 
 //! Review a local Sessions view and open its read-only profile.
 use crate::client::{DEFAULT_DAEMON_URL, DaemonEndpoint, VaporClient};
+pub(crate) use crate::shared::{person_view_bytes, person_view_request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -104,27 +105,6 @@ pub(super) fn read_profile(path: &Path) -> Result<ProfileFile, String> {
 
 async fn person(op: &str, body: &Value) -> Result<Vec<u8>, String> {
     person_view_request(&format!("/v2/session-views/{op}"), body).await
-}
-
-pub(super) async fn person_view_request(path: &str, body: &Value) -> Result<Vec<u8>, String> {
-    let bytes = serde_json::to_vec(body).map_err(|_| "Invalid view request")?;
-    person_view_bytes(path, &bytes).await
-}
-
-pub(super) async fn person_view_bytes(path: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let home = crate::client::local_person_home("View management")?;
-    let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
-    let answer = client
-        .actor_response(
-            "POST",
-            path,
-            Some(bytes),
-            None,
-            None,
-            Box::new(|| crate::trigger_cli::write_token(true, None, None, Some(&home))),
-        )
-        .await;
-    answer.map_err(|_| "The host could not complete the view request.".into())
 }
 
 async fn create(path: &Path) -> Result<(), String> {

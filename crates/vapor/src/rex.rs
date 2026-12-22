@@ -35,7 +35,7 @@ pub(crate) async fn arrange() -> Result<i32, String> {
             Some(&bytes),
             None,
             None,
-            Box::new(|| crate::trigger_cli::write_token(true, None, None, Some(&home))),
+            Box::new(|| crate::shared::write_token(true, None, None, Some(&home))),
         )
         .await
         .map_err(|_| "Could not apply the order. Refresh Sessions on this Mac and try again.")?;
