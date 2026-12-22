@@ -117,6 +117,8 @@ enum Command {
     },
     Help,
     Version,
+    /// The one screen. Unlisted until it replaces the terminal interface.
+    Home,
     Tui {
         override_graphics: Option<bool>,
         first_run: bool,
@@ -265,6 +267,10 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
+        "home" => match iter.next() {
+            None => Ok(Command::Home),
+            Some(_) => Err("usage: vapor home".into()),
+        },
         "opencode" => opencode::parse(iter.collect()).map(Command::OpenCode),
         "agent" => match (iter.next().as_deref(), iter.next().as_deref(), iter.next()) {
             (Some(name @ ("claude" | "codex" | "agy")), Some("--stdio"), None) => {
@@ -1701,6 +1707,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("vapor {VERSION}");
             Ok(0)
         }
+        Command::Home => crate::home_link::run().map(|()| 0),
         Command::Telemetry(args) => crate::telemetry::run(&args),
         Command::Completions(crate::completions::Action::Generate(shell)) => {
             print!("{}", crate::embedded_text::completion(shell)?);

@@ -32,6 +32,7 @@ mod followup;
 mod fuel_view;
 mod health;
 mod history_cli;
+mod home_link;
 mod host_facts;
 mod host_health;
 pub mod host_tty;

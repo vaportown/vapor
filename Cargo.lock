@@ -4376,6 +4376,7 @@ dependencies = [
  "vapor-core",
  "vapor-events",
  "vapor-files",
+ "vapor-home",
  "vapor-notify",
  "vapor-os",
  "vapor-proto",
