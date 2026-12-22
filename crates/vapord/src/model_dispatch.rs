@@ -61,7 +61,7 @@ async fn dispatch(
     headers: HeaderMap,
     Json(input): Json<Input>,
 ) -> Result<Json<RoutedDispatchResponse>, (StatusCode, Json<Value>)> {
-    let (mut req, capture) = match input {
+    let (req, capture) = match input {
         Input::Prompt(request) => (request, None),
         Input::WithCapture {
             prompt,
