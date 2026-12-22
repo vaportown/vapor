@@ -219,20 +219,11 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: MissionAct) -> Rep
     Ok(HomeReply::Done)
 }
 
+/// The program in `crate::missions` opens and closes the panes that this asks for.
 async fn set(state: &DaemonState, id: String, act: MissionAct) -> Result<(), No> {
     let host = state.host_id().0.clone();
-    let mission = db(state, move |db, now| db.set_mission(&host, &id, act, now)).await?;
+    db(state, move |db, now| db.set_mission(&host, &id, act, now)).await?;
     changed(state);
-    if act == MissionAct::Reopen {
-        // The mission goes on without its chat, so a chat that doesn't open is no refusal.
-        let _ = match &mission.chat {
-            Some(chat) => {
-                let key = format!("{}-chat-{}", mission.id, mission.revision);
-                actions::reopen(state, chat, &key, None).await
-            }
-            None => open_chat(state, &mission).await,
-        };
-    }
     Ok(())
 }
 
