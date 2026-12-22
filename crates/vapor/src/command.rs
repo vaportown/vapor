@@ -13,7 +13,7 @@ use crate::swap::{PtySessionRunner, RunnerConfig};
 use crate::terminal_reads::RexLink;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{
     Arc,
@@ -3195,6 +3195,7 @@ fn format_claim_reset_status(status: ClaimResetStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn arguments_that_name_another_session_are_found_in_any_spelling() {

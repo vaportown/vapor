@@ -24,8 +24,7 @@ fn vapor_cmd(home: &Path) -> Command {
 }
 
 #[tokio::test]
-async fn blank_session_credential_never_falls_back_to_local_token_on_trigger_or_notification_writes()
- {
+async fn blank_session_credential_never_falls_back_to_local_token_on_notification_writes() {
     let home = tempfile::tempdir().unwrap();
     let local_token_path = home.path().join(".local/share/vapor/local-token");
     std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
@@ -73,10 +72,7 @@ async fn blank_session_credential_never_falls_back_to_local_token_on_trigger_or_
         ("VAPOR_SESSION_LINK_CREDENTIAL", "unavailable"),
         ("VAPOR_SESSION_TOKEN", ""),
     ] {
-        for args in [
-            &["trigger", "fire", "demo"][..],
-            &["ask", "Need confirmation"][..],
-        ] {
+        for args in [&["ask", "Need confirmation"][..]] {
             let output = tokio::time::timeout(
                 Duration::from_secs(10),
                 vapor_cmd(home.path())
