@@ -40,56 +40,54 @@ impl ModelFamily {
     /// Recognize complete release IDs. A provider's reserve, preview, or mini variant
     /// can contain the family name without offering that family's production model.
     pub fn release(id: &str) -> Option<(Self, Vec<u32>)> {
-        if !id.is_ascii() || id.len() > 100 {
-            return None;
-        }
-        // Some catalogs publish a dated snapshot as the only exact release ID.
-        // Compare major, minor, and patch before any snapshot date.
-        let (id, stamp) = undate(id);
-        let (family, version) = if let Some(rest) = id.strip_prefix("claude-") {
-            let (name, version) = rest.split_once('-')?;
-            (
-                match name {
-                    "fable" => Self::Fable,
-                    "opus" => Self::Opus,
-                    "sonnet" => Self::Sonnet,
-                    _ => return None,
-                },
-                version,
-            )
-        } else {
-            let (prefix, rest) = id.split_once('-')?;
-            let (version, name) = rest.split_once('-')?;
-            (
-                match (prefix, name) {
-                    ("gpt", "astra") => Self::Astra,
-                    ("gpt", "sol") => Self::Sol,
-                    ("gpt", "terra") => Self::Terra,
-                    ("gemini", "neon") => Self::Neon,
-                    ("gemini", "hydrogen") => Self::Hydrogen,
-                    ("gemini", "carbon") => Self::Carbon,
-                    _ => return None,
-                },
-                version,
-            )
+        let (maker, name, version) = release_parts(id)?;
+        let family = match (maker, name) {
+            ("claude", "fable") => Self::Fable,
+            ("claude", "opus") => Self::Opus,
+            ("claude", "sonnet") => Self::Sonnet,
+            ("gpt", "astra") => Self::Astra,
+            ("gpt", "sol") => Self::Sol,
+            ("gpt", "terra") => Self::Terra,
+            ("gemini", "neon") => Self::Neon,
+            ("gemini", "hydrogen") => Self::Hydrogen,
+            ("gemini", "carbon") => Self::Carbon,
+            _ => return None,
         };
-        let mut parts = version
-            .split(['.', '-'])
-            .map(|p| {
-                // Invalid or repeated calendar stamps must not outrank a numeric release.
-                if p.is_empty() || p.len() >= 8 || !p.bytes().all(|c| c.is_ascii_digit()) {
-                    return None;
-                }
-                p.parse().ok()
-            })
-            .collect::<Option<Vec<_>>>()?;
-        if parts.is_empty() || parts.len() > 3 {
-            return None;
-        }
-        parts.resize(3, 0);
-        parts.push(stamp);
-        Some((family, parts))
+        (!version.is_empty()).then_some((family, version))
     }
+}
+
+/// The maker, the family's name, and the version in a model's ID. A release without a
+/// number, such as `gemini-helium`, has an empty version.
+pub(crate) fn release_parts(id: &str) -> Option<(&str, &str, Vec<u32>)> {
+    if !id.is_ascii() || id.len() > 100 {
+        return None;
+    }
+    // Some catalogs publish a dated snapshot as the only exact release ID.
+    // Compare major, minor, and patch before any snapshot date.
+    let (id, stamp) = undate(id);
+    let (maker, rest) = id.split_once('-')?;
+    let (name, version) = match rest.split_once('-') {
+        None => return Some((maker, rest, Vec::new())),
+        Some((name, version)) if maker == "claude" => (name, version),
+        Some((version, name)) => (name, version),
+    };
+    let mut parts = version
+        .split(['.', '-'])
+        .map(|p| {
+            // Invalid or repeated calendar stamps must not outrank a numeric release.
+            if p.is_empty() || p.len() >= 8 || !p.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            p.parse().ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if parts.len() > 3 {
+        return None;
+    }
+    parts.resize(3, 0);
+    parts.push(stamp);
+    Some((maker, name, parts))
 }
 
 fn undate(id: &str) -> (&str, u32) {

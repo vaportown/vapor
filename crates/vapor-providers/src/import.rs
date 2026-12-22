@@ -12,8 +12,10 @@
 
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use std::{fs, io};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, HostId, ProviderKind};
 
 /// Discovers existing local accounts under `home_dir` without mutating any files.
@@ -356,6 +358,27 @@ fn extract_claude_label(config_dir: &Path, home_dir: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// The address Antigravity is signed in as on this computer, or nothing when it says that
+/// nobody is. `agy login --status` needs no terminal and changes nothing.
+pub fn antigravity_email(bin: &str, timeout: Duration) -> io::Result<Option<String>> {
+    let mut command = Command::new(bin);
+    command
+        .args(["login", "--status"])
+        // A question about the login must not start an update of the client.
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .current_dir(std::env::temp_dir());
+    let (exit, answer) = crate::native_output::read(command, timeout, 4096)?;
+    if exit.code() == Some(1) {
+        return Ok(None);
+    }
+    String::from_utf8_lossy(&answer)
+        .split_once("Signed in as ")
+        .filter(|_| exit.success())
+        .and_then(|(_, rest)| vapor_proto::login_address(rest.split_whitespace().next()?))
+        .map(|email| Some(email.to_owned()))
+        .ok_or_else(|| io::Error::other("Antigravity named no account"))
 }
 
 /// Hostname used for legacy local profile pins.
