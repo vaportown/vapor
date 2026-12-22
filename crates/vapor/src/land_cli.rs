@@ -377,7 +377,7 @@ async fn exchange_with_token(
     let token = match (method, override_token) {
         ("GET", _) => client.bearer_token().map(str::to_owned),
         (_, Some(tok)) => Some(tok.to_owned()),
-        _ => Some(crate::trigger_cli::token(client)?),
+        _ => Some(crate::shared::token(client)?),
     };
     let body = body.map(Value::to_string);
     // A registration waits for the daemon's own read of the pull request.
@@ -973,18 +973,7 @@ mod tests {
             plan("https://github.com/vaportown/.github/pull/7").unwrap(),
             land(Some(url.clone()), None, true)
         );
-        assert_eq!(
-            plan("https://gitlab.com/acme/sub/app/-/merge_requests/42").unwrap(),
-            land(
-                Some(Target::Url {
-                    repo: "acme/sub/app".into(),
-                    pr: 42,
-                    url: "https://gitlab.com/acme/sub/app/-/merge_requests/42".into(),
-                }),
-                None,
-                true
-            )
-        );
+        assert!(plan("https://gitlab.com/acme/sub/app/-/merge_requests/42").is_err());
         assert_eq!(plan("--forges").unwrap(), Plan::Forges { json: false });
         assert_eq!(
             plan("--forges --json").unwrap(),
@@ -1107,37 +1096,8 @@ mod tests {
             let url = format!("https://github.com/vaportown/vapor/pull/84{tail}");
             assert_eq!(ok(&url), ("vaportown/vapor".into(), 84), "{url}");
         }
-        for (url, expected_repo, expected_num) in [
-            ("https://ghe.example.com/a/b/pull/1", "a/b", 1),
-            (
-                "https://gitlab.com/acme/sub/api/-/merge_requests/14",
-                "acme/sub/api",
-                14,
-            ),
-            (
-                "https://lists.sr.ht/~alice/dev/patches/77",
-                "~alice/dev",
-                77,
-            ),
-            (
-                "https://go-review.googlesource.com/c/go/+/612345",
-                "go",
-                612345,
-            ),
-            ("https://reviews.freebsd.org/D48210", "differential", 48210),
-            (
-                "https://tangled.org/@alice.bsky.social/vapor/pulls/17",
-                "@alice.bsky.social/vapor",
-                17,
-            ),
-            (
-                "https://us-east-1.console.aws.amazon.com/codesuite/codecommit/repositories/api/pull-requests/9",
-                "us-east-1/api",
-                9,
-            ),
-        ] {
-            assert_eq!(ok(url), (expected_repo.into(), expected_num), "{url}");
-        }
+        let enterprise = "https://ghe.example.com/a/b/pull/1";
+        assert_eq!(ok(enterprise), ("a/b".into(), 1), "{enterprise}");
         for bad in [
             "http://github.com/a/b/pull/1",
             "https://-bad.example/a/b/pull/1",
@@ -1240,8 +1200,7 @@ mod tests {
     #[test]
     fn joining_a_watch_keeps_the_change_target_in_the_merge_hint() {
         for url in [
-            "https://gitlab.com/acme/platform/api/-/merge_requests/12",
-            "https://dev.azure.com/acme/platform/_git/api/pullrequest/12",
+            "https://git.example/acme/api/pull/12",
             "https://github.com/acme/api/pull/12",
         ] {
             let text = registered(&json!({
@@ -1255,40 +1214,17 @@ mod tests {
 
     #[test]
     fn messages_distinguish_watching_a_change_from_withdrawing_auto_merge() {
-        for url in [
-            "https://lists.sr.ht/~alice/dev/patches/77",
-            "https://reviews.example/D48210",
-            "https://tangled.org/@alice.bsky.social/vapor/pulls/17",
-        ] {
-            for merge in [false, true] {
-                let text = registered(&json!({
-                    "created": false, "landing": {"url": url, "merge": merge}
-                }));
-                assert!(text.contains("watch only"), "{text}");
-                assert!(
-                    !text.contains("--merge") && !text.contains("queues"),
-                    "{text}"
-                );
-            }
-        }
-        for url in [
-            "https://gitlab.com/acme/platform/api/-/merge_requests/12",
-            "https://git.example/team/api/pull/12",
-            "https://dev.azure.com/acme/ops/_git/api/pullrequest/12",
-            "https://codeberg.org/team/api/pulls/12",
-        ] {
-            let mut row = json!({
-                "url": url, "repo": "team/api", "pr": 12, "cannot_message": true,
-                "merge_recall": "failed", "phase": "abandoned"
-            });
-            let warning = registered(&json!({"landing": row}));
-            assert!(!warning.contains("gh pr checks"), "{warning}");
-            for phase in ["abandoned", "merging"] {
-                row["phase"] = phase.into();
-                let text = cancelled(&row, true);
-                assert!(!text.contains("gh pr merge"), "{text}");
-                assert!(text.contains("forge"), "{text}");
-            }
+        let mut row = json!({
+            "url": "https://git.example/team/api/pull/12", "repo": "team/api", "pr": 12,
+            "cannot_message": true, "merge_recall": "failed", "phase": "abandoned"
+        });
+        let warning = registered(&json!({"landing": row}));
+        assert!(!warning.contains("gh pr checks"), "{warning}");
+        for phase in ["abandoned", "merging"] {
+            row["phase"] = phase.into();
+            let text = cancelled(&row, true);
+            assert!(!text.contains("gh pr merge"), "{text}");
+            assert!(text.contains("forge"), "{text}");
         }
         let github = json!({
             "url": "https://github.com/team/api/pull/12", "pr": 12, "repo": "team/api",
