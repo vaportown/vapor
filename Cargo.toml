@@ -5,8 +5,6 @@ members = [
     "crates/vapor-events",
     "crates/vapor-triggers",
     "crates/vapor-kernel",
-    "crates/vapor-vocab",
-    "crates/vapor-client",
     "crates/vapor-notify",
     "crates/vapor-core",
     "crates/vapor-vt",
@@ -23,14 +21,11 @@ members = [
     "crates/vapor-sim",
     "crates/vapor-runtime",
     "crates/vapor-view",
-    "crates/vapor-view-peers",
     "crates/vapor-os",
     "crates/vapor-device",
-    "crates/vapor-relay-verifier",
     "crates/vapor-tls",
     "crates/vapor-telemetry",
     "crates/vapor-update",
-    "crates/vapor-program",
     "crates/vapor-test-support",
 ]
 
@@ -38,7 +33,7 @@ members = [
 version = "0.7.84"
 edition = "2024"
 license = "FSL-1.1-MIT"
-homepage = "https://vapor.town/harness"
+homepage = "https://vapor.town"
 repository = "https://github.com/vaportown/vapor"
 
 [workspace.dependencies]
@@ -137,8 +132,7 @@ opt-level = 2
 
 # QuickJS-NG's C sources build with the same flags in every profile, the release
 # image's own: how deep a program can recurse within its C stack limit depends on the
-# optimisation level, and debug info would also add frame pointers. vapor-program
-# reports the level in its build id (ENGINE_OPT_LEVEL). Unoptimized, a 256 KiB stack
+# optimisation level, and debug info would also add frame pointers. Unoptimized, a 256 KiB stack
 # held only about twenty levels of recursion. The engine's assertions stay compiled in.
 [profile.dev.package.rquickjs-sys]
 opt-level = "z"

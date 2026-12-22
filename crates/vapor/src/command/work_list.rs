@@ -3,17 +3,11 @@
 
 //! Scheduled and kept Missions are separate read projections. Neither one
 //! may delay session input or acquire the other one's write authority.
-use super::{VaporClient, conversation, format_task_state, session_table_header};
-use std::{fmt::Write, time::Duration};
+use super::{VaporClient, conversation};
+use std::time::Duration;
 use tokio::{runtime::Handle, sync::oneshot, time::timeout};
-use vapor_proto::{
-    TaskRecord,
-    missions::{MissionList, local::KeptPage},
-};
-use vapor_tui::{
-    TuiState,
-    app::work_list::{Read, Row, label},
-};
+use vapor_proto::missions::{MissionList, local::KeptPage};
+use vapor_tui::{TuiState, app::work_list::Read};
 
 const WAIT: Duration = Duration::from_secs(3);
 
@@ -106,88 +100,6 @@ impl Reader {
     }
 }
 
-fn table(tasks: &[TaskRecord], page: &Page) -> String {
-    let missions = page
-        .kept
-        .iter()
-        .flat_map(|p| p.missions.iter().map(|m| Row::Kept(&p.host_id, m)))
-        .chain(
-            page.scheduled
-                .iter()
-                .flat_map(|p| p.missions.iter().map(Row::Scheduled)),
-        );
-    let mut result = String::new();
-    for row in missions {
-        let id = format!(
-            "{}/{}",
-            if matches!(row, Row::Kept(..)) {
-                "kept"
-            } else {
-                "mission"
-            },
-            label(row.id())
-        );
-        writeln!(
-            result,
-            "{:<20} {:<10} {:<14} {:<10} {:<24} Host {}",
-            id,
-            label(row.status()),
-            label(row.project()),
-            "-",
-            label(row.title()),
-            label(row.host())
-        )
-        .unwrap();
-    }
-    for t in tasks {
-        writeln!(
-            result,
-            "{:<20} {:<10} {:<14} {:<10} {:<24} {}",
-            label(&t.id),
-            format_task_state(t.state),
-            label(&t.project),
-            t.provider.as_str(),
-            label(&t.title),
-            label(&t.headline)
-        )
-        .unwrap();
-    }
-    if result.is_empty() {
-        return "No sessions yet. Run `vapor dispatch <prompt...>` to start one.\n".into();
-    }
-    if let Some(next) = page.scheduled.as_ref().and_then(|p| p.next_cursor.as_ref())
-        && next.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && next
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    {
-        writeln!(
-            result,
-            "Run `vapor mission list --after {next}` for more Missions."
-        )
-        .unwrap();
-    }
-    if let Some(next) = page.kept.as_ref().and_then(|p| p.next.as_ref()) {
-        writeln!(
-            result,
-            "Run `vapor mission kept --after {next}` for more kept Missions."
-        )
-        .unwrap();
-    }
-    format!("{}\n{result}", session_table_header())
-}
-
-pub(super) async fn print(client: &VaporClient) -> Result<i32, String> {
-    let tasks = client.list_tasks().await?;
-    let page = if crate::mission_panel::can_create(client, super::personal_workspace()) {
-        page(client, &Read::default()).await
-    } else {
-        Page::default()
-    };
-    print!("{}", table(&tasks, &page));
-    Ok(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,43 +134,6 @@ mod tests {
                 }],
             }),
         }
-    }
-
-    #[test]
-    fn one_table_distinguishes_kept_scheduled_and_live_rows_and_scrubs_control_text() {
-        let t: TaskRecord = serde_json::from_value(serde_json::json!({
-            "id":"a","title":"Repair bot","state":"working","provider":"codex","project":"Terminal",
-            "prompt":"PRIVATE","cwd":"/private","rex_session":"demo","headline":"Review","created_at_secs":12,"updated_at_secs":20
-        })).unwrap();
-        let table_text = table(std::slice::from_ref(&t), &page());
-        let lines = table_text.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 5, "{table_text}");
-        assert!(lines[1].starts_with("kept/m_") && lines[1].contains("Release notes"));
-        assert!(
-            lines[1..=2]
-                .iter()
-                .all(|line| line.ends_with("Host studio"))
-        );
-        assert!(
-            lines[2].starts_with("mission/a ")
-                && lines[2].contains("paused")
-                && lines[2].contains("Check installers")
-        );
-        assert!(
-            lines[3].starts_with("a ")
-                && lines[3].contains("working")
-                && lines[3].contains("Repair bot")
-        );
-        assert!(lines[4].contains("vapor mission list --after a"));
-        assert!(
-            !table_text.contains(['\u{1b}', '\u{202e}'])
-                && !table_text.contains("PRIVATE")
-                && !table_text.contains("/private")
-        );
-        let fallback = table(&[t], &Page::default());
-        assert_eq!(fallback.lines().count(), 2);
-        assert!(fallback.contains("Repair bot"));
-        assert!(table(&[], &page()).contains("Check installers"));
     }
 
     fn request() -> Reader {

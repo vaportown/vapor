@@ -1869,7 +1869,6 @@ mod tests {
     use super::*;
 
     use vapor_proto::ApprovalJudge;
-    use vapor_providers::judge::{JudgeChoice, JudgeConfig};
     use vapor_vt::ProviderKind as VtProvider;
 
     #[test]
@@ -5304,115 +5303,6 @@ mod tests {
         }
     }
 
-    /// What the scoped settings seeded from an approvals file resolve to, in this
-    /// reader's terms: the mode, the judges, the judge's deadline, and how many problems
-    /// with the file the seeding reported (its note on a clamped deadline aside, since
-    /// this reader clamps without a problem).
-    fn seeded(file: Result<&str, String>) -> (ApprovalMode, Vec<JudgeChoice>, Duration, usize) {
-        use vapor_core::settings::{Layers, TodayApprovals, TodayConfig, from_today, resolve};
-        let parsed = file.clone().and_then(|text| {
-            serde_json::from_str::<TodayApprovals>(text).map_err(|e| e.to_string())
-        });
-        let input = match &parsed {
-            Ok(f) => Ok(f),
-            Err(e) => Err(e.as_str()),
-        };
-        let seeded = from_today(&TodayConfig {
-            approvals: Some(input),
-            ..TodayConfig::default()
-        });
-        let r = resolve(&Layers {
-            global: Some(&seeded.settings),
-            ..Layers::default()
-        });
-        assert!(r.problems.is_empty(), "{file:?}: {:?}", r.problems);
-        let mode =
-            ApprovalMode::parse(r.value("/approvals/mode").unwrap().as_str().unwrap()).unwrap();
-        let judge = r.value("/approvals/judge").unwrap();
-        let defaults = JudgeConfig::default();
-        let judges = judge.get("judges").map_or(defaults.judges, |j| {
-            serde_json::from_value(j.clone()).unwrap()
-        });
-        let timeout = judge.get("timeout_secs").map_or(defaults.timeout, |t| {
-            Duration::from_secs(t.as_u64().unwrap())
-        });
-        let problems = seeded
-            .notes
-            .iter()
-            .filter(|n| n.field != "timeout_secs")
-            .count();
-        (mode, judges, timeout, problems)
-    }
-
-    // The settings seeding copies this reader's mode words, judge shape, and clamp; it
-    // must read every approvals file exactly as this reader does.
-    #[test]
-    fn seeded_settings_read_approvals_files_as_this_reader_does() {
-        let modes = [
-            None,
-            Some(r#""auto""#),
-            Some(r#"" AUTO ""#),
-            Some(r#""on""#),
-            Some(r#""review""#),
-            Some(r#""log""#),
-            Some(r#""Log-Only""#),
-            Some(r#""off""#),
-            Some(r#""ask""#),
-            Some(r#""none""#),
-            Some(r#""maybe""#),
-            Some(r#""""#),
-            Some("1"),
-        ];
-        let judges = [
-            None,
-            Some("[]"),
-            Some(r#"[{"provider":"claude","model":"sonnet"}]"#),
-            Some(r#"[{"provider":"codex","model":"m"},{"provider":"antigravity","model":"n"}]"#),
-            Some(r#"[{"provider":"claude","model":"opus","effort":"max"}]"#),
-            Some(r#"[{"provider":"nope","model":"x"}]"#),
-            Some(r#"{"provider":"claude"}"#),
-        ];
-        let timeouts = [
-            None,
-            Some("0"),
-            Some("5"),
-            Some("20"),
-            Some("601"),
-            Some("-1"),
-            Some(r#""9""#),
-        ];
-        let mut files: Vec<Result<String, String>> = vec![
-            Ok("{".into()),
-            Ok(String::new()),
-            Ok("null".into()),
-            Ok("[]".into()),
-            Ok(r#"{"mode":"auto","judge":[]}"#.into()),
-            Err("permission denied".into()),
-        ];
-        for mode in modes {
-            for judge in judges {
-                for timeout in timeouts {
-                    let fields: Vec<String> =
-                        [("mode", mode), ("judges", judge), ("timeout_secs", timeout)]
-                            .into_iter()
-                            .filter_map(|(k, v)| v.map(|v| format!("\"{k}\":{v}")))
-                            .collect();
-                    files.push(Ok(format!("{{{}}}", fields.join(","))));
-                }
-            }
-        }
-        for file in files {
-            let (today, today_problems) =
-                ApprovalSettings::resolve(Some(file.as_deref().map_err(Clone::clone)), None);
-            let (mode, judges, timeout, problems) = seeded(file.as_deref().map_err(Clone::clone));
-            assert_eq!(mode, today.mode, "{file:?}");
-            assert_eq!(judges, today.judges.judges, "{file:?}");
-            assert_eq!(timeout, today.judges.timeout, "{file:?}");
-            // An alias missing from the copy would read as unknown: off, with a problem.
-            assert_eq!(problems, today_problems.len(), "{file:?}");
-        }
-    }
-
     #[test]
     fn enter_that_the_client_ignores_goes_to_the_person() {
         let mut rig = Rig::new(ApprovalMode::Auto);
@@ -5498,39 +5388,6 @@ mod tests {
         let esc = danger_rig.at(0, Some(&danger), None);
         assert!(esc.judge.is_none());
         assert_eq!(esc.records[1].state, ApprovalState::Escalated);
-    }
-
-    #[test]
-    fn approvals_extra_fields_are_honored_and_noted_by_seeding() {
-        use vapor_core::settings::{TodayApprovals, TodayConfig, from_today};
-        let json = r#"{
-            "mode": "auto",
-            "fast_allow": false,
-            "local_ml": false,
-            "auto_followup": false,
-            "max_auto_followups": 3,
-            "elevated_judges": [{"provider": "claude", "model": "opus"}]
-        }"#;
-        let (settings, problems) = ApprovalSettings::resolve(Some(Ok(json)), None);
-        assert!(problems.is_empty(), "{problems:?}");
-        assert!(!settings.fast_allow);
-        assert!(!settings.judges.local_ml);
-        assert!(!settings.auto_followup);
-        assert_eq!(settings.max_auto_followups, 3);
-        assert_eq!(settings.judges.elevated_judges.len(), 1);
-        assert_eq!(settings.judges.elevated_judges[0].model, "opus");
-
-        let parsed: TodayApprovals = serde_json::from_str(json).unwrap();
-        let seeded = from_today(&TodayConfig {
-            approvals: Some(Ok(&parsed)),
-            ..TodayConfig::default()
-        });
-        let fields: Vec<&str> = seeded.notes.iter().map(|n| n.field.as_str()).collect();
-        assert!(fields.contains(&"fast_allow"), "{fields:?}");
-        assert!(fields.contains(&"local_ml"), "{fields:?}");
-        assert!(fields.contains(&"auto_followup"), "{fields:?}");
-        assert!(fields.contains(&"max_auto_followups"), "{fields:?}");
-        assert!(fields.contains(&"elevated_judges"), "{fields:?}");
     }
 
     #[test]

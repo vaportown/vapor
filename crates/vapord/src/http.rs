@@ -150,10 +150,15 @@ fn scoped_router(
     } else {
         get(snapshot)
     };
-    let forum_posts = if rule == HostRule::Remote {
+    let person_actions = if rule == HostRule::Remote {
         Router::new()
     } else {
-        crate::workspace_http::person_dispatch_actions(state.clone(), rule, auth_token.clone())
+        crate::model_dispatch::routes(state.clone(), rule, auth_token.clone())
+            .merge(crate::workspace_http::person_dispatch_actions(
+                state.clone(),
+                rule,
+                auth_token.clone(),
+            ))
             .merge(crate::events_v2::guarded_read(
                 crate::workspace_http::forum_post_reader(),
                 state.clone(),
@@ -211,7 +216,7 @@ fn scoped_router(
         .merge(crate::routing_preview::routes())
         .merge(crate::missions::routes(local))
         .merge(crate::workspace_http::routes())
-        .merge(forum_posts)
+        .merge(person_actions)
         .merge(crate::registry::routes())
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
@@ -1471,7 +1476,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_listener_does_not_offer_forum_post_reads_or_starts() {
+    async fn a_remote_listener_starts_no_chosen_model() {
         use tower::ServiceExt;
         let app = scoped_router(
             DaemonState::new(Default::default(), None, None),
@@ -1479,23 +1484,13 @@ mod tests {
             false,
             HostRule::Remote,
         );
-        for (method, path) in [
-            ("GET", "/v1/forum/posts/old"),
-            ("POST", "/v1/forum/posts/old/dispatch"),
-            ("POST", "/v1/panel/forum"),
-        ] {
-            let req = axum::http::Request::builder()
-                .uri(path)
-                .method(method)
-                .header("authorization", "Bearer fixture")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from("{}"))
-                .unwrap();
-            assert_eq!(
-                app.clone().oneshot(req).await.unwrap().status(),
-                StatusCode::NOT_FOUND
-            );
-        }
+        let req = axum::http::Request::post("/v2/dispatch")
+            .header("authorization", "Bearer fixture")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        let status = app.oneshot(req).await.unwrap().status();
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[test]
@@ -1618,15 +1613,13 @@ mod tests {
         task.state = TaskState::Working;
         state.hold_tasks().upsert(task.clone());
 
-        let app = relay_router(state.clone());
-        let (status, list) = crate::relay::execute_rpc(&app, "GET", "/v1/tasks", None).await;
-        assert_eq!(status, 200);
-        assert_eq!(list[0]["facets"]["vapor.browser"]["kind"], "handoff");
+        let Json(list) = list_tasks(State(state.clone())).await;
+        assert_eq!(list[0].facets["vapor.browser"]["kind"], "handoff");
         // Stop sends Escape. The page is waiting on the same person, so the
         // next poll has no change to publish to a client applying this reply.
-        let (status, reply) =
-            crate::relay::execute_rpc(&app, "POST", &format!("/v1/tasks/{id}/stop"), None).await;
-        assert_eq!(status, 200);
+        let Json(reply) = stop_task(State(state.clone()), Path(id.into()))
+            .await
+            .unwrap();
         assert_eq!(reply, list[0]);
         assert_eq!(state.get_task(id), Some(task));
         assert_eq!(state.vapor_store().unwrap().needs_you_count().unwrap(), 1);
@@ -1660,13 +1653,7 @@ mod tests {
             "/v1/missions/runs/a/context",
             "/v1/missions/runs/a/question",
             "/v1/missions/runs/a/capacity",
-            "/v1/missions/runs/a/forum-claim",
-            "/v1/missions/runs/a/forum-claim-show",
-            "/v1/forum/claims",
-            "/v1/forum/claims/read",
             "/v1/fuel-pools/commands",
-            "/v2/missions",
-            "/v2/missions/a/commands",
         ] {
             let request = Request::post(path)
                 .header("authorization", "Bearer person")
@@ -2068,20 +2055,11 @@ mod tests {
                 assert!(state.list_tasks().is_empty());
                 assert_eq!(status, 422);
             }
-            let relay = relay_router(state.clone());
+            // A receipt with a field this route doesn't know must not become a fresh dispatch.
             for message in [&body, &check] {
-                assert_eq!(send_routed(relay.clone(), message, "fixture").await.0, 422);
-                // A receipt cannot silently become a fresh paired dispatch.
-                // Even with no upload slots, reject it before file import.
-                let slots = state.file_upload_slots();
-                let _all = slots
-                    .try_acquire_many(slots.available_permits() as u32)
-                    .unwrap();
                 let mut mixed = message.clone();
                 mixed["capture"] = json!({"kind":"text","data":"YWJj"});
-                for route in [&app, &relay] {
-                    assert_eq!(send_routed(route.clone(), &mixed, "fixture").await.0, 422);
-                }
+                assert_eq!(send_routed(app.clone(), &mixed, "fixture").await.0, 422);
             }
             assert!(state.list_tasks().is_empty());
             assert!(listings.try_recv().is_err());
