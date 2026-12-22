@@ -33,8 +33,8 @@ def exercise(directory):
             assert (p.returncode == 0) == success, (args[0], p.returncode, p.stderr.decode())
             return p.stdout
 
-        def start():
-            process = subprocess.Popen(args, env=env, cwd=root, stdin=subprocess.DEVNULL,
+        def start(extra=None):
+            process = subprocess.Popen(args, env={**env, **(extra or {})}, cwd=root, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 until = time.monotonic() + 10
@@ -47,10 +47,10 @@ def exercise(directory):
                 stop(process)
                 raise
 
-        def stop(process):
+        def stop(process, status=0):
             if process.poll() is None:
                 process.terminate()
-            assert process.wait(timeout=10) == 0
+            assert process.wait(timeout=10) == status
 
         daemon = start()
         try:
@@ -97,7 +97,12 @@ def exercise(directory):
             assert json.loads(cli("status"))
         finally:
             stop(daemon)
-    print("Packaged file commands passed import, identity, permissions, trash, export, and restart.")
+        # A stop signal ends a unit's main process with the status its service restarts
+        # on. A daemon that only inherited the unit's environment ends with success.
+        unit = {"VAPOR_SUPERVISOR": "systemd"}
+        stop(start(unit), 75)
+        stop(start({**unit, "SYSTEMD_EXEC_PID": "1"}))
+    print("Packaged file commands passed import, identity, permissions, trash, export, restart, and stop status.")
 
 
 if __name__ == "__main__":
