@@ -14367,8 +14367,7 @@ mod tests {
                 id: id.into(),
                 account: account.id.clone(),
             });
-            let store = LocalPoolStore::open(dir.path().join("pool.json")).expect("a fixture pool");
-            let runner = SwapRunner::new(store, config);
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             let missing = runner.build_spawn_spec(&account, true).unwrap_err();
             assert!(missing.contains("no saved conversation"), "{missing}");
 
