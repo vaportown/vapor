@@ -369,3 +369,44 @@ async fn opencode_tools_without_a_vapor_session_can_read_help_but_never_act_as_t
         }
     }
 }
+
+#[tokio::test]
+async fn the_one_screen_never_takes_the_person_token_inside_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    let local_token_path = home.path().join(".local/share/vapor/local-token");
+    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
+    std::fs::write(&local_token_path, "person-local-secret\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+
+    for marker in [
+        "VAPOR_SESSION_ID",
+        "VAPOR_SESSION_TOKEN",
+        "VAPOR_SESSION_CREDENTIAL",
+        "VAPOR_SESSION_LINK_CREDENTIAL",
+        "VAPOR_TASK_ID",
+    ] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            vapor_cmd(home.path())
+                .env("VAPOR_DAEMON_URL", &url)
+                .env(marker, "session-fixture")
+                .arg("home")
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!output.status.success(), "{marker}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("outside an agent session"),
+            "{marker}: {error}"
+        );
+    }
+    let asked = tokio::time::timeout(Duration::from_millis(1), listener.accept()).await;
+    assert!(
+        asked.is_err(),
+        "the screen reached the daemon from a session"
+    );
+}
