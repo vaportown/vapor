@@ -788,6 +788,35 @@ impl VaporStore {
         })
     }
 
+    /// The open questions that the manager asked for this mission, the oldest first. The ones
+    /// that a session asked itself aren't here, because the manager can't take them back.
+    pub fn mission_questions(&self, id: &str) -> Result<Vec<NewQuestion>, String> {
+        let prefix = question_key(id, "");
+        self.read_missions(|conn| {
+            conn.query_cached(
+                "SELECT key,coalesce(body,title),json_extract(request,'$.answer.options')
+                 FROM notifications
+                 WHERE mission=?1 AND state<>'resolved' AND substr(key,1,length(?2))=?2
+                 ORDER BY opened,id",
+                &[id.into(), prefix.as_str().into()],
+            )?
+            .iter()
+            .map(|row| {
+                Ok(NewQuestion {
+                    key: row.text(0)[prefix.len()..].into(),
+                    question: row.get_string(1),
+                    choices: match row.get_opt_string(2) {
+                        Some(choices) => {
+                            serde_json::from_str(&choices).map_err(|e| e.to_string())?
+                        }
+                        None => Vec::new(),
+                    },
+                })
+            })
+            .collect()
+        })
+    }
+
     /// Writes all of a manager's step, or nothing and answers false because somebody changed
     /// the mission or its log after the manager read it.
     pub fn step_mission(&self, host: &str, step: &MissionStep, now: Secs) -> Result<bool, String> {

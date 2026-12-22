@@ -362,6 +362,37 @@ fn a_mission_that_comes_back_from_the_archive_to_be_read_stays_paused() {
 }
 
 #[test]
+fn the_manager_reads_its_open_questions_as_it_asked_them() {
+    let db = store();
+    let mission = start(&db, "a");
+    let mut asks = step(&mission);
+    let mut long = question("long");
+    long.question = "Why\nnot? ".repeat(60);
+    long.choices.clear();
+    asks.asks = vec![question("db"), long.clone(), question("old")];
+    db.step_mission(HOST, &asks, NOW).unwrap();
+    let mut content = question("own").content(&mission.id);
+    content.refs.session = Some("m-w1".into());
+    db.open_notification(
+        by_vapor(HOST, NOW),
+        "ntf_1",
+        "session/m-w1/ask/own",
+        content,
+    )
+    .unwrap()
+    .unwrap();
+    let mut next = step(&db.mission_record(&mission.id).unwrap().unwrap());
+    next.withdraw = vec!["old".into()];
+    db.step_mission(HOST, &next, NOW).unwrap();
+
+    let mut open = db.mission_questions(&mission.id).unwrap();
+    open.sort_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(open, [question("db"), long]);
+    let other = start(&db, "b");
+    assert!(db.mission_questions(&other.id).unwrap().is_empty());
+}
+
+#[test]
 fn the_list_has_the_newest_lines_of_each_log() {
     let db = store();
     let (one, two) = (start(&db, "a"), start(&db, "b"));
