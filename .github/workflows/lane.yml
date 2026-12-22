@@ -11,9 +11,10 @@ permissions:
   actions: read
   contents: read
 
+# A lane's newer push replaces its older run. Pushes to rex-first run side by side.
 concurrency:
-  group: lane-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/rex-first' }}
+  group: lane-${{ github.ref == 'refs/heads/rex-first' && github.sha || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -30,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, test]
+        part: [lint, test-daemon, test-client]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -99,4 +100,33 @@ jobs:
           name: base-mac
           path: ${{ runner.temp }}/base.tar.zst
           compression-level: 0
+          retention-days: 3
+
+  lean:
+    name: Lane lean
+    if: contains(github.event.head_commit.message, '[lean]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: llvm-tools-preview
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            proofs/.lake
+            ~/.elan
+          key: ${{ runner.os }}-lean-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.*') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-
+      - name: Check the proofs
+        run: bash scripts/lane.sh lean
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: result-lean
+          path: ${{ runner.temp }}/result.txt
           retention-days: 3
