@@ -1,0 +1,1823 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What a mission does next.
+//!
+//! The daemon reads a mission and what its sessions do, as a [`View`], and asks what changes:
+//! [`View::look`] every half minute and after every event, [`View::opened`] when it knows what
+//! became of a pane, [`View::ended`] when a turn of the manager is over, and [`View::act`]
+//! when the chat or the person asks for something. It stores the [`Step`] in one transaction.
+//! Then it carries out what [`View::todo`] reads from the stored record. So a daemon that
+//! stops in between carries on where it was, and doing a thing twice changes nothing.
+//!
+//! Nothing here reads a clock, a file, or the network.
+//!
+//! Two rules matter most.
+//!
+//! 1. An active mission always has a next check. Every step gets one in [`Work::finish`].
+//! 2. A worker never runs twice. An opening is stored before a pane is asked for. A pane that
+//!    doesn't come is stopped for good before there is another opening.
+
+use crate::messaging::max_inbox_text_chars;
+use crate::typed_input::typed_line;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use vapor_proto::home::{Client, Effort, Family, MissionState, Secs, SessionState};
+use vapor_proto::missions::{Act, Author, Entry, EntryKind, ManagerAnswer, MissionRecord, Status};
+use vapor_proto::{AccountId, MessageDeliveryMode};
+
+const MINUTE: Secs = 60;
+const HOUR: Secs = 60 * MINUTE;
+const DAY: Secs = 24 * HOUR;
+
+/// How long a pane may take to open.
+const OPENING: Secs = 2 * MINUTE;
+/// How long typed text may take to start a turn.
+const TYPED: Secs = 2 * MINUTE;
+/// A worker is silent when it shows no sign of life for this long in the middle of a turn.
+const SILENT: Secs = 20 * MINUTE;
+/// Rex can bring a closed pane back for about this long.
+const UNDO: Secs = MINUTE;
+/// A client can start its next turn by itself, so a worker is done after this long.
+const REST: Secs = 20;
+/// The person or the chat may still be writing.
+const WRITING: Secs = 30;
+/// How long one turn of the manager may take.
+pub const TURN: Secs = 10 * MINUTE;
+const TURNS_AN_HOUR: usize = 6;
+/// How often one mission may use the usage that is held back for managers.
+const RESERVE: Secs = 6 * HOUR;
+/// After this many failures in a row, the person gets an item and the next try waits.
+const FAILURES: u32 = 3;
+/// How many turns in a row the workers' own lines may void.
+const VOIDED: u32 = 2;
+/// When the manager looks again after it found the brief met, in days.
+const DONE: [u64; 4] = [1, 2, 4, 7];
+/// A check later than this was set while the clock was wrong.
+const FURTHEST: Secs = 8 * DAY;
+
+const MAX_ACTIONS: usize = 12;
+const MAX_QUEUED: usize = 8;
+const MAX_BRIEF: usize = 20_000;
+const MAX_TOLD: usize = 8_000;
+/// How much of a worker's last answer goes into the log. A turn gets all of it in a file.
+const RESULT: usize = 2_000;
+const HEADLINE: usize = 240;
+/// Ended workers that stay in the record.
+const REMEMBERED: usize = 12;
+
+/// The key of the question that says that the manager fails. Its answer starts another try.
+const FAILING: &str = "manager";
+const PAUSE: &str = "Pause the mission";
+/// The key of the question that follows when the person closes the whole group.
+const GROUP: &str = "group";
+const RESUME_ALL: &str = "Resume all";
+const LEAVE_THEM: &str = "Leave them paused";
+const CARRY_ON: &str = "This session ended in the middle of its work, and Vapor opened it again. Look at what is \
+     done already, then carry on.";
+
+/// What the program remembers about a mission. The store keeps it as JSON.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Manager {
+    pub workers: Vec<Worker>,
+    /// How many workers there were, so that a name is never used twice.
+    pub hired: u32,
+    pub chat: Chat,
+    /// The turn that runs.
+    pub turn: Option<Turn>,
+    /// How many turns there were.
+    pub turns: u64,
+    /// When the turns of the last hour began.
+    pub began: Vec<Secs>,
+    /// When a turn last used the reserve.
+    pub reserve_at: Option<Secs>,
+    /// How many turns in a row ran because something went wrong.
+    pub repairs: u32,
+    /// How many turns in a row were void because the log changed.
+    pub voided: u32,
+    pub trouble: Trouble,
+    /// When the manager wants to look again.
+    pub look_at: Option<Secs>,
+    /// The next check that was stored last. Somebody else set any other one.
+    pub check_at: Option<Secs>,
+    /// How many checks in a row found the brief met.
+    pub done: u32,
+    /// Since when a turn waits for usage, and when the first login resets.
+    pub empty: Option<Empty>,
+    /// How many texts were typed into workers.
+    pub told: u32,
+    /// The person closed the whole Rex group, which paused the mission.
+    pub group: Option<Group>,
+    /// The newest answer that the program itself acted on.
+    pub heard: u64,
+    /// The sessions of an archived mission were told to close.
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Empty {
+    pub since: Secs,
+    pub until: Option<Secs>,
+}
+
+/// What came of the group that the person closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Group {
+    Closed,
+    /// The person was asked, once for all missions, whether they go on.
+    Asked,
+}
+
+/// A session for one piece of work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worker {
+    /// Such as `w2`.
+    pub name: String,
+    pub model: Family,
+    #[serde(default)]
+    pub effort: Option<Effort>,
+    pub brief: String,
+    /// The schedule started it. Its result needs no turn of the manager.
+    #[serde(default)]
+    pub scheduled: bool,
+    pub stage: Stage,
+    /// The key of its last opening.
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub panes: u32,
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Its client ran, so its next pane continues a conversation.
+    #[serde(default)]
+    pub ran: bool,
+    /// What its next pane starts with. Without this, that is the brief.
+    #[serde(default)]
+    pub say: Option<String>,
+    #[serde(default)]
+    pub tell: Option<Tell>,
+    /// It was given work and has not finished a turn since.
+    #[serde(default)]
+    pub owes: bool,
+    /// How often it failed since it last finished a turn.
+    #[serde(default)]
+    pub failed: u32,
+    /// Its newest turn that is in the log.
+    #[serde(default)]
+    pub reported: Option<String>,
+    /// The log says that it is silent.
+    #[serde(default)]
+    pub silent: bool,
+    /// The newest failed check or merge that is in the log.
+    #[serde(default)]
+    pub landing: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// Waits for a place, for its folder, or for Rex.
+    Queued,
+    /// Its pane opens.
+    Opening {
+        since: Secs,
+        /// Rex has the request, so what the session does from here on belongs to this pane.
+        asked: bool,
+    },
+    Open,
+    Ended {
+        why: Why,
+        /// Its pane may still be open and has to close.
+        closing: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Why {
+    /// The manager, the chat, or the person stopped it.
+    Stopped,
+    /// The person closed its pane. Its work is cancelled.
+    Closed,
+    /// The person closed the whole group.
+    Group,
+    /// Its client ended by itself and reported no error.
+    Finished,
+    Failed,
+    /// Another worker needed its place.
+    MadeRoom,
+    Archived,
+    /// It opens again as soon as its pane is closed.
+    Again,
+}
+
+/// Text for a worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tell {
+    pub text: String,
+    /// When it was typed.
+    #[serde(default)]
+    pub at: Option<Secs>,
+    /// The key under which it was typed.
+    #[serde(default)]
+    pub key: String,
+    /// The worker's newest finished turn at that time.
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+/// What the program does about the mission's chat. The mission carries on without it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Chat {
+    pub opening: Option<ChatPane>,
+    pub panes: u32,
+    /// How often it was opened again since it last finished a turn.
+    pub tries: u32,
+    /// Its newest finished turn when it last failed.
+    pub turn: Option<String>,
+    /// Since when its pane is closed.
+    pub closed: Option<Secs>,
+    /// The program has dealt with that.
+    pub dealt: bool,
+    /// The mission was archived, so its pane has to close.
+    pub closing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPane {
+    pub key: String,
+    pub since: Secs,
+    pub asked: bool,
+    /// A new conversation instead of the old one.
+    pub fresh: bool,
+}
+
+/// One short run of a model, which ends with a [`ManagerAnswer`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    pub id: u64,
+    pub since: Secs,
+    pub login: AccountId,
+    pub model: Family,
+    pub reserve: bool,
+    /// The newest log entry that it was given.
+    pub read: u64,
+    /// The brief that it was given, by its revision.
+    pub brief: u64,
+    /// What woke the manager.
+    pub why: String,
+    pub repair: bool,
+}
+
+/// Failed turns in a row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Trouble {
+    pub failed: u32,
+    /// The logins they ran on.
+    pub logins: Vec<AccountId>,
+    /// Why the last one failed. The next one reads this.
+    pub why: String,
+    pub retry_at: Option<Secs>,
+    /// The newest log entry when the last one failed.
+    pub read: u64,
+}
+
+/// A mission as the daemon read it, and what it sees around it.
+#[derive(Debug, Clone, Copy)]
+pub struct View<'a> {
+    pub mission: &'a MissionRecord,
+    pub manager: &'a Manager,
+    /// The entries that the manager has not read, the oldest first.
+    pub unread: &'a [Entry],
+    pub seen: &'a Seen,
+    pub now: Secs,
+}
+
+/// What the daemon sees outside the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    /// The chat and the workers, by session.
+    pub sessions: BTreeMap<String, SeenSession>,
+    /// The turn of this mission that runs in this daemon.
+    pub turn: Option<u64>,
+    pub room: Room,
+    /// Rex takes requests.
+    pub rex: bool,
+    pub folder: Folder,
+    /// The model of a worker that the schedule starts.
+    pub usual: Family,
+}
+
+/// Where the next turn of the manager could run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Room {
+    Free(Login),
+    /// Only the usage that is held back for managers is left, and this login has it.
+    Reserve(Login),
+    /// Every login is empty. The first one resets at this time.
+    Empty {
+        until: Option<Secs>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Login {
+    pub id: AccountId,
+    pub client: Client,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Folder {
+    /// Git gives every worker a copy of its own.
+    Own,
+    /// One worker at a time works in it.
+    Shared {
+        /// A worker of another mission is in it.
+        taken: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenSession {
+    pub doing: Doing,
+    /// Its newest finished turn, and what it answered.
+    pub turn: Option<(String, String)>,
+    /// How long it has shown no sign of life. Time in which the computer sleeps doesn't count.
+    pub silent: Secs,
+    /// Its newest failed check or merge: a name for this failure, and what to write.
+    pub landing: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Doing {
+    /// Its pane opens, and no client has answered yet.
+    Opening,
+    Working,
+    /// A question is on its screen.
+    Asking,
+    WaitingForUsage,
+    /// The turn ended, and the pane is open.
+    Idle {
+        since: Secs,
+    },
+    Closed(How),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum How {
+    /// The person closed its pane.
+    Person,
+    /// The person closed the whole group.
+    Group,
+    /// The client ended and reported no error.
+    Quit,
+    Crashed(String),
+    /// The pane went away with its Rex server.
+    Lost,
+}
+
+impl SeenSession {
+    fn open(&self) -> bool {
+        !matches!(self.doing, Doing::Opening | Doing::Closed(_))
+    }
+}
+
+/// What became of the request for a pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pane {
+    /// Rex has the request, and this is the session.
+    Asked(String),
+    /// A wrapper runs in it.
+    Started(String),
+    /// Nothing started and nothing will, and why.
+    Never(String),
+}
+
+/// How a turn of the manager ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Its answer, and the time of the next check in it.
+    Answer(ManagerAnswer, Secs),
+    /// It has no answer that fits, and why.
+    Failed(String),
+    /// Its login has nothing left.
+    Limit,
+}
+
+/// What to do outside the store. Doing it again changes nothing, because each has a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Do {
+    /// Opens a pane for a worker.
+    Open {
+        key: String,
+        worker: String,
+        /// Its session, unless this is its first pane.
+        session: Option<String>,
+    },
+    /// Opens the chat again, or a new one when there is no session.
+    OpenChat {
+        key: String,
+        session: Option<String>,
+    },
+    /// The pane for this key is late. Finds out whether it runs, and otherwise stops it.
+    Settle {
+        key: String,
+    },
+    Close {
+        session: String,
+    },
+    Type {
+        session: String,
+        key: String,
+        text: String,
+    },
+}
+
+/// A line for the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub author: Author,
+    pub kind: EntryKind,
+    pub text: String,
+    pub session: Option<String>,
+    pub key: Option<String>,
+}
+
+/// A question to the person. Asking again with the same key changes the open question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    pub key: String,
+    pub question: String,
+    pub choices: Vec<String>,
+}
+
+/// What changes in a mission in one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub manager: Manager,
+    pub status: Status,
+    pub status_line: String,
+    pub done: bool,
+    pub check_at: Option<Secs>,
+    pub run_at: Option<Secs>,
+    pub read_to: u64,
+    pub lines: Vec<Line>,
+    /// The ID of another mission, and what to tell it.
+    pub messages: Vec<(String, String)>,
+    pub asks: Vec<Question>,
+    pub withdraw: Vec<String>,
+}
+
+impl Step {
+    /// The program still has to look at this mission. Only an archived one whose panes are
+    /// closed needs nothing more.
+    pub fn busy(&self) -> bool {
+        self.status != Status::Archived
+            || !self.manager.archived
+            || self.manager.chat.closing
+            || self.manager.workers.iter().any(Worker::holds_place)
+    }
+}
+
+impl Worker {
+    /// It has a pane, or will have one in a moment.
+    pub fn holds_place(&self) -> bool {
+        match self.stage {
+            Stage::Opening { .. } | Stage::Open => true,
+            Stage::Queued => false,
+            Stage::Ended { closing, .. } => closing,
+        }
+    }
+
+    fn ended(&self) -> bool {
+        matches!(self.stage, Stage::Ended { why, .. } if why != Why::Again)
+    }
+
+    /// Keeps what it was told for its next pane.
+    fn keep_words(&mut self) {
+        let told = self.tell.take().map(|t| t.text);
+        if self.ran {
+            let words: Vec<String> = self.say.take().into_iter().chain(told).collect();
+            self.say = Some(if words.is_empty() {
+                CARRY_ON.into()
+            } else {
+                words.join("\n\n")
+            });
+        } else if let Some(told) = told {
+            self.brief = format!("{}\n\n{told}", self.brief);
+        }
+    }
+}
+
+impl Manager {
+    /// Reads what the store kept. If that can't be read, the program starts over and tells the
+    /// manager. `sessions` is how many sessions the mission had, so that no name comes back.
+    pub fn read(json: &str, sessions: u32) -> (Self, Option<Line>) {
+        match serde_json::from_str(json) {
+            Ok(manager) => (manager, None),
+            Err(_) => (
+                Self {
+                    hired: sessions,
+                    ..Self::default()
+                },
+                Some(Line {
+                    author: Author::Vapor,
+                    kind: EntryKind::Problem,
+                    text: "Vapor couldn't read what it knew about this mission's workers. Check \
+                           which of them still work, and start what is missing."
+                        .into(),
+                    session: None,
+                    key: None,
+                }),
+            ),
+        }
+    }
+
+    pub fn json(&self) -> String {
+        serde_json::to_string(self).expect("a manager is plain data")
+    }
+
+    /// The logins to use only when nothing else has room.
+    pub fn avoid(&self) -> &[AccountId] {
+        &self.trouble.logins
+    }
+}
+
+/// The model for a turn of the manager. After two repairs that didn't hold, it moves up one.
+pub fn manager_model(client: Client, repairs: u32) -> Option<Family> {
+    let up = repairs >= 2;
+    match client {
+        Client::Claude if up => Some(Family::Fable),
+        Client::Claude => Some(Family::Opus),
+        Client::Codex if up => Some(Family::Astra),
+        Client::Codex => Some(Family::Sol),
+        Client::Antigravity if up => Some(Family::Carbon),
+        Client::Antigravity => Some(Family::Neon),
+        Client::OpenCode => None,
+    }
+}
+
+/// What the list shows. `asked` says whether a question of this mission is open.
+pub fn shown(
+    mission: &MissionRecord,
+    manager: &Manager,
+    asked: bool,
+    session: impl Fn(&str) -> Option<SessionState>,
+) -> MissionState {
+    match mission.status {
+        Status::Paused => return MissionState::Paused,
+        Status::Archived => return MissionState::Archived,
+        Status::Active => {}
+    }
+    let live = manager.workers.iter().filter(|w| w.holds_place());
+    let states: Vec<SessionState> = live
+        .filter_map(|w| w.session.as_deref())
+        .chain(mission.chat.as_deref())
+        .filter_map(session)
+        .collect();
+    let opens = |w: &Worker| matches!(w.stage, Stage::Opening { asked: true, .. });
+    let waits = states.iter().find_map(|state| match state {
+        SessionState::WaitingForUsage { until } => Some(*until),
+        _ => None,
+    });
+    if asked || states.contains(&SessionState::NeedsYou) {
+        MissionState::NeedsYou
+    } else if manager.turn.is_some()
+        || states.contains(&SessionState::Working)
+        || manager.workers.iter().any(opens)
+    {
+        MissionState::Working
+    } else if let Some(until) = manager.empty.as_ref().map(|e| e.until).or(waits) {
+        MissionState::WaitingForUsage { until }
+    } else if mission.done {
+        MissionState::Done
+    } else {
+        MissionState::Resting
+    }
+}
+
+impl<'a> View<'a> {
+    /// Time passed, or something happened. Nothing means that nothing changes.
+    pub fn look(self) -> Option<Step> {
+        let mut work = Work::new(self);
+        work.tidy();
+        work.chat();
+        for i in 0..work.step.manager.workers.len() {
+            work.worker(i);
+        }
+        work.answer();
+        if work.active() {
+            work.schedule();
+            work.start_workers();
+            work.ask();
+        }
+        work.finish()
+    }
+
+    /// What became of the pane that was asked for under `key`.
+    pub fn opened(self, key: &str, pane: Pane) -> Option<Step> {
+        let mut work = Work::new(self);
+        let chat = &mut work.step.manager.chat;
+        if let Some(opening) = chat.opening.as_mut().filter(|o| o.key == key) {
+            match pane {
+                Pane::Asked(_) => {
+                    (opening.asked, opening.since) = (true, self.now);
+                    // If its pane is closed after this, that is news.
+                    (chat.closed, chat.dealt) = (None, false);
+                }
+                Pane::Started(_) => chat.opening = None,
+                Pane::Never(_) => {
+                    chat.opening = None;
+                    chat.tries += 1;
+                    if work.active() {
+                        work.open_chat();
+                    }
+                }
+            }
+            return work.finish();
+        }
+        let workers = &mut work.step.manager.workers;
+        let i = workers.iter().position(|w| w.key == key)?;
+        let worker = &mut workers[i];
+        match (pane, &mut worker.stage) {
+            (Pane::Asked(session), Stage::Opening { since, asked }) => {
+                (*asked, *since) = (true, self.now);
+                worker.session = Some(session);
+            }
+            (Pane::Started(session), Stage::Opening { .. }) => {
+                worker.stage = Stage::Open;
+                worker.session = Some(session);
+            }
+            (Pane::Never(why), Stage::Opening { .. }) => work.failed(i, &why),
+            // It was stopped while its pane opened. That pane has to close.
+            (Pane::Asked(session) | Pane::Started(session), Stage::Ended { .. }) => {
+                worker.session = Some(session);
+            }
+            (Pane::Never(_), Stage::Ended { why, closing }) => {
+                *closing = false;
+                if *why == Why::Again {
+                    worker.stage = Stage::Queued;
+                }
+            }
+            _ => {}
+        }
+        work.finish()
+    }
+
+    /// A turn of the manager is over. An answer counts as a whole or not at all.
+    pub fn ended(self, id: u64, outcome: Outcome) -> Option<Step> {
+        let turn = self.manager.turn.as_ref().filter(|t| t.id == id)?;
+        let mut work = Work::new(self);
+        work.step.manager.turn = None;
+        if work.active() {
+            match outcome {
+                Outcome::Limit => {}
+                Outcome::Failed(why) => work.trouble(turn, why),
+                Outcome::Answer(..) if work.void(turn) => work.step.manager.voided += 1,
+                Outcome::Answer(answer, next) => {
+                    if let Err(why) = work.apply(turn, &answer, next) {
+                        work = Work::new(self);
+                        work.step.manager.turn = None;
+                        work.trouble(turn, why);
+                    }
+                }
+            }
+        }
+        work.finish()
+    }
+
+    /// The chat or the person asks for something. Returns the name of a worker that starts.
+    pub fn act(self, by: &Author, act: &Act) -> Result<(Step, Option<String>), String> {
+        let mut work = Work::new(self);
+        let name = work.act(by, act)?;
+        let step = work.finish().ok_or("That changes nothing.")?;
+        Ok((step, name))
+    }
+
+    /// What the stored record asks for outside the store.
+    pub fn todo(self) -> Vec<Do> {
+        let View {
+            mission,
+            manager,
+            now,
+            ..
+        } = self;
+        let may_open = mission.status == Status::Active && self.seen.rex;
+        let mut todo = Vec::new();
+        if let Some(pane) = &manager.chat.opening {
+            let key = pane.key.clone();
+            if pane.asked && passed(now, pane.since, OPENING) {
+                todo.push(Do::Settle { key });
+            } else if !pane.asked && may_open {
+                let session = mission.chat.clone().filter(|_| !pane.fresh);
+                todo.push(Do::OpenChat { key, session });
+            }
+        }
+        if manager.chat.closing
+            && let Some(chat) = &mission.chat
+        {
+            todo.push(Do::Close {
+                session: chat.clone(),
+            });
+        }
+        for worker in &manager.workers {
+            let key = worker.key.clone();
+            match &worker.stage {
+                Stage::Opening { asked: false, .. } if may_open => todo.push(Do::Open {
+                    key,
+                    worker: worker.name.clone(),
+                    session: worker.session.clone(),
+                }),
+                Stage::Opening { since, asked: true } if passed(now, *since, OPENING) => {
+                    todo.push(Do::Settle { key });
+                }
+                Stage::Ended { closing: true, .. } => todo.push(match &worker.session {
+                    Some(session) => Do::Close {
+                        session: session.clone(),
+                    },
+                    // It was stopped before Rex answered.
+                    None => Do::Settle { key },
+                }),
+                Stage::Open => {
+                    if let (Some(session), Some(tell)) = (&worker.session, &worker.tell)
+                        && tell.at.is_some()
+                    {
+                        todo.push(Do::Type {
+                            session: session.clone(),
+                            key: tell.key.clone(),
+                            text: tell.text.clone(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        todo
+    }
+}
+
+/// The person closed the whole Rex group. Every mission pauses, and one of them asks for all
+/// of them whether they go on. Returns the steps to store. Call it again until there are none.
+pub fn group(missions: &[View<'_>]) -> Vec<(String, Step)> {
+    let any = |group| missions.iter().any(|v| v.manager.group == Some(group));
+    let heard = |words| {
+        let asked = |v: &&View<'_>| v.manager.group == Some(Group::Asked);
+        let mut asked = missions.iter().filter(asked);
+        asked.any(|v| Work::new(*v).answered(words).is_some())
+    };
+    let (closed, before) = (any(Group::Closed), any(Group::Asked));
+    let (go, stay) = (heard(RESUME_ALL), heard(LEAVE_THEM));
+    let mut steps = Vec::new();
+    let finish = |work: Work<'_>| {
+        let id = work.view.mission.id.clone();
+        work.finish().map(|step| (id, step))
+    };
+    if closed && !before {
+        let active = |v: &&View<'_>| v.mission.status == Status::Active;
+        for view in missions.iter().filter(active) {
+            let mut work = Work::new(*view);
+            work.group_closed();
+            steps.extend(finish(work));
+        }
+        if !steps.is_empty() {
+            return steps;
+        }
+    }
+    let mut asked = before;
+    for view in missions {
+        let mut work = Work::new(*view);
+        let answer = work.answered(RESUME_ALL).max(work.answered(LEAVE_THEM));
+        match view.manager.group {
+            None => continue,
+            Some(_) if go || stay => {
+                work.step.manager.heard = answer.unwrap_or(view.manager.heard);
+                if go && view.mission.status == Status::Paused {
+                    // The next look takes the flag away and brings the chat back.
+                    work.step.status = Status::Active;
+                    work.step.manager.look_at = Some(view.now);
+                    let text = "The person resumed every mission.";
+                    work.line(Author::Person, EntryKind::Note, text.into(), None);
+                } else {
+                    work.step.manager.group = None;
+                }
+            }
+            Some(_) => {
+                work.step.manager.group = Some(Group::Asked);
+                if !asked {
+                    asked = true;
+                    work.step.asks.push(Question {
+                        key: GROUP.into(),
+                        question: "You closed the Missions group in Rex, so all missions are \
+                                   paused. Do they go on?"
+                            .into(),
+                        choices: vec![RESUME_ALL.into(), LEAVE_THEM.into()],
+                    });
+                }
+            }
+        }
+        steps.extend(finish(work));
+    }
+    steps
+}
+
+/// One step in the making.
+struct Work<'a> {
+    view: View<'a>,
+    step: Step,
+    /// What the turn that is wanted waits for.
+    wait: Option<Secs>,
+}
+
+impl<'a> Work<'a> {
+    fn new(view: View<'a>) -> Self {
+        Self {
+            view,
+            step: unchanged(view),
+            wait: None,
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.step.status == Status::Active
+    }
+
+    fn line(&mut self, author: Author, kind: EntryKind, text: String, session: Option<String>) {
+        self.step.lines.push(Line {
+            author,
+            kind,
+            text,
+            session,
+            key: None,
+        });
+    }
+
+    fn vapor(&mut self, kind: EntryKind, i: usize, text: String) {
+        let session = self.step.manager.workers[i].session.clone();
+        self.line(Author::Vapor, kind, text, session);
+    }
+
+    fn seen(&self, session: Option<&String>) -> Option<&'a SeenSession> {
+        self.view.seen.sessions.get(session?)
+    }
+
+    /// Takes over what others changed in the record since the last step.
+    fn tidy(&mut self) {
+        let View {
+            mission, seen, now, ..
+        } = self.view;
+        let m = &mut self.step.manager;
+        if mission.check_at != m.check_at && mission.check_at != mission.run_at {
+            m.look_at = mission.check_at.or(m.look_at);
+        }
+        if m.look_at.is_none_or(|at| at > now + FURTHEST) {
+            m.look_at = Some(now);
+        }
+        // The daemon stopped in the middle of the turn. The turn has changed nothing.
+        if m.turn.as_ref().is_some_and(|t| seen.turn != Some(t.id)) {
+            m.turn = None;
+        }
+        // Its answer won't count, so it may as well stop.
+        let turn = self.step.manager.turn.as_ref();
+        if turn.is_some_and(|t| self.void(t)) {
+            self.step.manager.turn = None;
+            self.step.manager.voided += 1;
+        }
+        if self.active() {
+            self.back();
+        }
+    }
+
+    /// The person resumed or reopened the mission. If its chat was closed with it, the chat
+    /// comes back too.
+    fn back(&mut self) {
+        let chat = self.seen(self.view.mission.chat.as_ref());
+        let closed = chat.is_some_and(|s| matches!(s.doing, Doing::Closed(_)));
+        let m = &mut self.step.manager;
+        // Vapor's own close is still under way.
+        if (!m.archived && m.group.is_none()) || (m.chat.closing && chat.is_some() && !closed) {
+            return;
+        }
+        (m.archived, m.chat.closing) = (false, false);
+        if m.group.take() == Some(Group::Asked) {
+            self.step.withdraw.push(GROUP.into());
+        }
+        if closed {
+            (m.chat.dealt, m.chat.tries) = (true, 0);
+            self.open_chat();
+        }
+    }
+
+    fn chat(&mut self) {
+        let now = self.view.now;
+        let session = self.seen(self.view.mission.chat.as_ref());
+        let active = self.active();
+        let chat = &mut self.step.manager.chat;
+        let how = match session.map(|s| &s.doing) {
+            None => {
+                chat.closing = false;
+                return;
+            }
+            Some(Doing::Closed(how)) => how,
+            Some(Doing::Opening) => return,
+            // Vapor closes it itself, so that is no news.
+            Some(_) if chat.closing => {
+                chat.dealt = true;
+                return;
+            }
+            Some(_) => {
+                (chat.closed, chat.dealt) = (None, false);
+                if chat.opening.as_ref().is_some_and(|o| o.asked) {
+                    chat.opening = None;
+                }
+                return;
+            }
+        };
+        chat.closing = false;
+        let since = *chat.closed.get_or_insert(now);
+        if chat.dealt || self.step.status == Status::Archived {
+            return;
+        }
+        match how {
+            How::Person if !passed(now, since, UNDO) => {}
+            How::Person => {
+                chat.dealt = true;
+                self.step.status = Status::Archived;
+                let text = "The person closed the chat, so this mission is archived.";
+                self.line(Author::Person, EntryKind::Note, text.into(), None);
+            }
+            How::Group => {
+                chat.dealt = true;
+                self.group_closed();
+            }
+            How::Quit => chat.dealt = true,
+            How::Crashed(_) | How::Lost if active => {
+                chat.dealt = true;
+                let turn = session.and_then(|s| s.turn.as_ref()).map(|(id, _)| id);
+                if turn.is_some() && turn != chat.turn.as_ref() {
+                    chat.tries = 0;
+                    chat.turn = turn.cloned();
+                }
+                // A chat that went away with Rex did nothing wrong.
+                chat.tries += u32::from(*how != How::Lost);
+                self.open_chat();
+            }
+            // A paused mission starts nothing. It deals with this when it goes on.
+            How::Crashed(_) | How::Lost => {}
+        }
+    }
+
+    /// Opens the chat again. If that didn't help, opens a new one, and then leaves it.
+    fn open_chat(&mut self) {
+        let chat = &mut self.step.manager.chat;
+        if chat.tries > 2 {
+            return;
+        }
+        chat.panes += 1;
+        chat.opening = Some(ChatPane {
+            // The chat's first session is `<mission>-chat`.
+            key: format!("{}-chat-{}", self.view.mission.id, chat.panes + 1),
+            since: self.view.now,
+            asked: false,
+            fresh: chat.tries == 2,
+        });
+    }
+
+    fn group_closed(&mut self) {
+        if self.active() {
+            self.step.status = Status::Paused;
+            self.step.manager.group = Some(Group::Closed);
+            let text = "The person closed the whole Missions group in Rex, so every mission is \
+                        paused.";
+            self.line(Author::Person, EntryKind::Note, text.into(), None);
+        }
+    }
+
+    fn worker(&mut self, i: usize) {
+        let seen = self.view.seen;
+        let worker = &mut self.step.manager.workers[i];
+        let session = worker.session.as_ref().and_then(|id| seen.sessions.get(id));
+        let doing = session.map(|s| &s.doing);
+        match &mut worker.stage {
+            Stage::Queued | Stage::Opening { asked: false, .. } => return,
+            Stage::Opening { .. } => match doing {
+                // `todo` settles it when it takes too long.
+                None | Some(Doing::Opening) => return,
+                Some(_) => worker.stage = Stage::Open,
+            },
+            Stage::Open => {}
+            Stage::Ended { why, closing } => {
+                let gone = matches!(doing, None | Some(Doing::Closed(_)));
+                if *closing && gone && worker.session.is_some() {
+                    *closing = false;
+                    if *why == Why::Again {
+                        worker.stage = Stage::Queued;
+                    }
+                } else if !*closing && session.is_some_and(SeenSession::open) {
+                    // The person opened it again.
+                    worker.stage = Stage::Open;
+                    worker.failed = 0;
+                }
+                return;
+            }
+        }
+        let Some(session) = session else {
+            return self.failed(i, "Vapor has no record of its session");
+        };
+        if session.open() {
+            worker.ran = true;
+            worker.say = None;
+        }
+        self.report(i, session);
+        self.silence(i, session);
+        self.landing(i, session);
+        match &session.doing {
+            Doing::Idle { .. } => self.tell(i, session),
+            Doing::Working => {
+                let tell = &mut self.step.manager.workers[i].tell;
+                if tell.as_ref().is_some_and(|t| t.at.is_some()) {
+                    *tell = None;
+                }
+            }
+            Doing::Closed(how) => self.closed(i, how),
+            Doing::Opening | Doing::Asking | Doing::WaitingForUsage => {}
+        }
+    }
+
+    /// Writes a finished turn into the log, once.
+    fn report(&mut self, i: usize, session: &SeenSession) {
+        let over = match session.doing {
+            Doing::Idle { since } => passed(self.view.now, since, REST),
+            Doing::Closed(_) => true,
+            _ => false,
+        };
+        let worker = &mut self.step.manager.workers[i];
+        let Some((turn, answer)) = session.turn.as_ref().filter(|_| over) else {
+            return;
+        };
+        if worker.reported.as_ref() == Some(turn) {
+            return;
+        }
+        worker.reported = Some(turn.clone());
+        worker.owes = false;
+        worker.failed = 0;
+        let id = worker.session.clone();
+        // A result that the worker wrote itself is enough.
+        let own = |e: &Entry| e.kind == EntryKind::Result && e.session == id;
+        if !self.view.unread.iter().any(own) {
+            let text = match answer.trim() {
+                "" => "It finished without an answer.".into(),
+                answer => head(answer, RESULT),
+            };
+            self.step.lines.push(Line {
+                author: Author::Worker,
+                kind: EntryKind::Result,
+                text,
+                key: id.as_ref().map(|id| format!("turn/{id}/{turn}")),
+                session: id,
+            });
+        }
+    }
+
+    fn silence(&mut self, i: usize, session: &SeenSession) {
+        let worker = &mut self.step.manager.workers[i];
+        // An idle one that never began owes its work too.
+        let works = match session.doing {
+            Doing::Working | Doing::Opening => true,
+            Doing::Idle { .. } => worker.owes && worker.tell.is_none(),
+            _ => false,
+        };
+        let silent = works && session.silent >= SILENT;
+        if silent && !worker.silent {
+            let text = format!("{} has been silent for 20 minutes.", worker.name);
+            self.vapor(EntryKind::Problem, i, text);
+        }
+        self.step.manager.workers[i].silent = silent;
+    }
+
+    fn landing(&mut self, i: usize, session: &SeenSession) {
+        let worker = &mut self.step.manager.workers[i];
+        if let Some((key, text)) = &session.landing
+            && worker.landing.as_ref() != Some(key)
+        {
+            worker.landing = Some(key.clone());
+            let text = format!("{}: {text}", worker.name);
+            self.vapor(EntryKind::Problem, i, text);
+        }
+    }
+
+    /// Types waiting text into an idle worker. If that starts no turn, its pane closes and
+    /// opens again with the text as the first prompt.
+    fn tell(&mut self, i: usize, session: &SeenSession) {
+        let now = self.view.now;
+        let turn = session.turn.as_ref().map(|(id, _)| id.clone());
+        let ready = self.active() && self.folder_free(Some(i));
+        let manager = &mut self.step.manager;
+        let worker = &mut manager.workers[i];
+        let Some(tell) = &mut worker.tell else {
+            return;
+        };
+        match tell.at {
+            // A turn ran since. The worker may have finished it between two looks.
+            Some(_) if tell.after != turn => worker.tell = None,
+            _ if !ready => {}
+            Some(at) if !passed(now, at, TYPED) => {}
+            None if can_be_typed(&tell.text) => {
+                manager.told += 1;
+                tell.at = Some(now);
+                tell.after = turn;
+                tell.key = format!("mission/{}/{}", self.view.mission.id, manager.told);
+                worker.owes = true;
+            }
+            _ => {
+                worker.keep_words();
+                worker.stage = Stage::Ended {
+                    why: Why::Again,
+                    closing: true,
+                };
+            }
+        }
+    }
+
+    fn closed(&mut self, i: usize, how: &How) {
+        let active = self.active();
+        let worker = &mut self.step.manager.workers[i];
+        let (name, owes) = (worker.name.clone(), worker.owes);
+        let why = match how {
+            How::Person => Why::Closed,
+            How::Group => Why::Group,
+            // Nothing is lost when its work was done.
+            _ if !owes => Why::Finished,
+            How::Quit => Why::Finished,
+            // A paused mission starts nothing. It deals with this when it goes on.
+            How::Crashed(_) | How::Lost if !active => return,
+            How::Crashed(why) => return self.failed(i, why),
+            How::Lost => {
+                worker.keep_words();
+                worker.stage = Stage::Queued;
+                return;
+            }
+        };
+        worker.tell = None;
+        worker.stage = Stage::Ended {
+            why,
+            closing: false,
+        };
+        match how {
+            How::Person => {
+                let session = worker.session.clone();
+                let text = format!("The person closed {name}. Ask before its work starts again.");
+                self.line(Author::Person, EntryKind::Decision, text, session);
+            }
+            How::Group => self.group_closed(),
+            How::Quit if owes => {
+                let text = format!("{name} ended without finishing its work.");
+                self.vapor(EntryKind::Problem, i, text);
+            }
+            _ => {}
+        }
+    }
+
+    /// The first time, the program opens it again. The second time, the manager decides.
+    fn failed(&mut self, i: usize, why: &str) {
+        let worker = &mut self.step.manager.workers[i];
+        worker.failed += 1;
+        worker.keep_words();
+        let name = worker.name.clone();
+        if worker.failed == 1 {
+            worker.stage = Stage::Queued;
+            let text = format!("{name} failed: {why}. Vapor opens it again.");
+            self.vapor(EntryKind::Note, i, text);
+        } else {
+            worker.stage = Stage::Ended {
+                why: Why::Failed,
+                closing: false,
+            };
+            let text = format!("{name} failed again: {why}. Vapor leaves it closed.");
+            self.vapor(EntryKind::Problem, i, text);
+        }
+    }
+
+    /// The newest answer of the person that ends with these words, if it is new.
+    fn answered(&self, words: &str) -> Option<u64> {
+        let heard = self.view.manager.heard;
+        let is = |e: &&Entry| {
+            e.kind == EntryKind::Answer && e.author == Author::Person && e.text.ends_with(words)
+        };
+        let newest = self.view.unread.iter().filter(is).map(|e| e.seq).max();
+        newest.filter(|seq| *seq > heard)
+    }
+
+    fn answer(&mut self) {
+        if let Some(seq) = self.answered(PAUSE) {
+            self.step.manager.heard = seq;
+            if self.active() {
+                self.step.status = Status::Paused;
+            }
+        }
+    }
+
+    /// Starts a worker with the mission's brief when its time comes. Several missed times
+    /// make one run.
+    fn schedule(&mut self) {
+        let View { mission, now, .. } = self.view;
+        let (Some(every), Some(run_at)) = (mission.every_secs, mission.run_at) else {
+            return;
+        };
+        if run_at > now {
+            return;
+        }
+        let every = every.max(MINUTE);
+        self.step.run_at = Some(run_at + ((now - run_at) / every + 1) * every);
+        for i in 0..self.step.manager.workers.len() {
+            let worker = &self.step.manager.workers[i];
+            if !worker.scheduled || worker.ended() {
+                continue;
+            }
+            if !self.at_rest(i) {
+                let text = format!("{} isn't done yet, so Vapor skips this run.", worker.name);
+                self.vapor(EntryKind::Note, i, text);
+                return;
+            }
+            self.end(i, Why::MadeRoom);
+        }
+        let (usual, models) = (self.view.seen.usual, &mission.models);
+        let model = match models.first() {
+            Some(first) if !models.contains(&usual) => *first,
+            _ => usual,
+        };
+        let name = self.hire(model, None, &mission.brief, true);
+        let text = format!("{name} starts on schedule with {}.", model.name());
+        self.line(Author::Vapor, EntryKind::Decision, text, None);
+    }
+
+    fn hire(
+        &mut self,
+        model: Family,
+        effort: Option<Effort>,
+        brief: &str,
+        scheduled: bool,
+    ) -> String {
+        let manager = &mut self.step.manager;
+        manager.hired += 1;
+        let name = format!("w{}", manager.hired);
+        manager.workers.push(Worker {
+            name: name.clone(),
+            model,
+            effort,
+            brief: brief.into(),
+            scheduled,
+            stage: Stage::Queued,
+            key: String::new(),
+            panes: 0,
+            session: None,
+            ran: false,
+            say: None,
+            tell: None,
+            owes: false,
+            failed: 0,
+            reported: None,
+            silent: false,
+            landing: None,
+        });
+        name
+    }
+
+    /// Ends a worker and closes its pane, if it has one.
+    fn end(&mut self, i: usize, why: Why) {
+        let worker = &mut self.step.manager.workers[i];
+        (worker.tell, worker.owes) = (None, false);
+        worker.stage = Stage::Ended {
+            why,
+            closing: worker.holds_place(),
+        };
+    }
+
+    /// Its turn is over and in the log, and no typed text is on its way.
+    fn at_rest(&self, i: usize) -> bool {
+        let worker = &self.step.manager.workers[i];
+        worker.stage == Stage::Open
+            && !worker.owes
+            && self.seen(worker.session.as_ref()).is_some_and(|s| {
+                matches!(s.doing, Doing::Idle { .. })
+                    && s.turn.as_ref().map(|(id, _)| id) == worker.reported.as_ref()
+            })
+    }
+
+    /// Whether a worker may start to work in the mission's folder.
+    fn folder_free(&self, but: Option<usize>) -> bool {
+        let Folder::Shared { taken } = self.view.seen.folder else {
+            return true;
+        };
+        let workers = &self.step.manager.workers;
+        let in_it = |i: usize| Some(i) != but && workers[i].holds_place() && !self.at_rest(i);
+        !taken && !(0..workers.len()).any(in_it)
+    }
+
+    /// Opens a pane for every worker that waits, as long as there are places.
+    fn start_workers(&mut self) {
+        if !self.view.seen.rex {
+            return;
+        }
+        loop {
+            let workers = &self.step.manager.workers;
+            let Some(i) = workers.iter().position(|w| w.stage == Stage::Queued) else {
+                return;
+            };
+            let open = workers.iter().filter(|w| w.holds_place()).count();
+            if open >= self.view.mission.max_workers.max(1) as usize {
+                return self.make_room();
+            }
+            if !self.folder_free(None) {
+                return;
+            }
+            let worker = &mut self.step.manager.workers[i];
+            worker.panes += 1;
+            worker.key = format!("{}-{}", self.view.mission.id, worker.name);
+            if worker.panes > 1 {
+                worker.key += &format!("-{}", worker.panes);
+            }
+            worker.owes = true;
+            worker.stage = Stage::Opening {
+                since: self.view.now,
+                asked: false,
+            };
+        }
+    }
+
+    /// Closes a worker that is done, once the manager has read its result.
+    fn make_room(&mut self) {
+        let workers = &self.step.manager.workers;
+        let closes = |w: &Worker| w.ended() && w.holds_place();
+        // A result of this very step is in the log at the next look.
+        if workers.iter().any(closes) || !self.step.lines.is_empty() {
+            return;
+        }
+        let news = |w: &Worker, e: &Entry| e.kind == EntryKind::Result && e.session == w.session;
+        let done = workers.iter().enumerate().position(|(i, w)| {
+            let read = w.scheduled || !self.view.unread.iter().any(|e| news(w, e));
+            read && w.tell.is_none() && self.at_rest(i)
+        });
+        if let Some(i) = done {
+            self.end(i, Why::MadeRoom);
+        }
+    }
+
+    /// Whether an entry asks for a turn of the manager.
+    fn wakes(&self, e: &Entry) -> bool {
+        match e.kind {
+            // The first check is for the first brief.
+            EntryKind::Brief => e.seq > 1,
+            EntryKind::Answer | EntryKind::Message | EntryKind::Problem => {
+                e.author != Author::Manager
+            }
+            // Wait until the worker has finished its turn. The schedule's workers need nobody.
+            EntryKind::Result => {
+                let workers = &self.step.manager.workers;
+                let its = workers
+                    .iter()
+                    .find(|w| e.session.is_some() && w.session == e.session);
+                let works = self
+                    .seen(e.session.as_ref())
+                    .is_some_and(|s| s.doing == Doing::Working);
+                !works && !its.is_some_and(|w| w.scheduled)
+            }
+            EntryKind::Decision => e.author == Author::Person,
+            EntryKind::Note | EntryKind::Question => false,
+        }
+    }
+
+    /// Whether the brief or the log changed so much that an answer no longer fits. The person
+    /// always wins. Workers that write all the time can't keep the manager from working.
+    fn void(&self, turn: &Turn) -> bool {
+        if self.view.mission.brief_revision != turn.brief {
+            return true;
+        }
+        let person = |e: &Entry| matches!(e.author, Author::Person | Author::Chat);
+        let news = |e: &&Entry| {
+            e.seq > turn.read && (self.wakes(e) || (person(e) && e.kind == EntryKind::Decision))
+        };
+        let patient = self.step.manager.voided < VOIDED;
+        self.view
+            .unread
+            .iter()
+            .filter(news)
+            .any(|e| patient || !matches!(e.author, Author::Worker | Author::Vapor))
+    }
+
+    /// Starts a turn of the manager if something asks for one and nothing holds it back.
+    fn ask(&mut self) {
+        let View {
+            mission,
+            unread,
+            seen,
+            now,
+            ..
+        } = self.view;
+        // Entries of this step have to be in the log first. The next look follows at once.
+        if self.step.manager.turn.is_some() || !self.step.lines.is_empty() {
+            return;
+        }
+        self.step.manager.empty = None;
+        let waking: Vec<&Entry> = unread.iter().filter(|e| self.wakes(e)).collect();
+        let due = self.step.manager.look_at.is_some_and(|at| at <= now);
+        if !due && waking.is_empty() && unread.len() < 100 {
+            return;
+        }
+        if let Some(at) = self.held_back() {
+            self.wait = Some(at);
+            return;
+        }
+        let manager = &mut self.step.manager;
+        let (login, reserve) = match &seen.room {
+            Room::Free(login) => (login, false),
+            Room::Reserve(login) => {
+                let next = manager
+                    .reserve_at
+                    .filter(|at| *at <= now)
+                    .map(|at| at + RESERVE);
+                if let Some(at) = next.filter(|at| *at > now) {
+                    self.wait = Some(at);
+                    return;
+                }
+                manager.reserve_at = Some(now);
+                (login, true)
+            }
+            Room::Empty { until } => {
+                let since = self.view.manager.empty.as_ref().map_or(now, |e| e.since);
+                manager.empty = Some(Empty {
+                    since,
+                    until: *until,
+                });
+                // Without a known reset, look now and then. The time shown must not run away.
+                let soon = |at: &Secs| *at > now;
+                let known = until.filter(soon).or(manager.check_at.filter(soon));
+                self.wait = Some(known.unwrap_or(now + HOUR / 2));
+                return;
+            }
+        };
+        let repair = waking.iter().any(|e| e.kind == EntryKind::Problem);
+        let before = if repair { manager.repairs } else { 0 };
+        let Some(model) = manager_model(login.client, before) else {
+            self.wait = Some(now + HOUR / 2);
+            return;
+        };
+        manager.turns += 1;
+        manager.began.retain(|at| within_hour(now, *at));
+        manager.began.push(now);
+        manager.turn = Some(Turn {
+            id: manager.turns,
+            since: now,
+            login: login.id.clone(),
+            model,
+            reserve,
+            read: unread.last().map_or(mission.last_line, |e| e.seq),
+            brief: mission.brief_revision,
+            why: reasons(due, &waking),
+            repair,
+        });
+    }
+
+    /// Until when no turn may start, whoever has room.
+    fn held_back(&self) -> Option<Secs> {
+        let (now, unread) = (self.view.now, self.view.unread);
+        let manager = &self.step.manager;
+        let trouble = &manager.trouble;
+        let person = |e: &&Entry| matches!(e.author, Author::Person | Author::Chat);
+        // What the person writes after a failure is a reason to try again.
+        let news = unread.iter().filter(person).any(|e| e.seq > trouble.read);
+        let retry = trouble.retry_at.filter(|at| !news && *at <= now + 6 * HOUR);
+        let lately: Vec<Secs> = manager
+            .began
+            .iter()
+            .copied()
+            .filter(|at| within_hour(now, *at))
+            .collect();
+        let hour =
+            (lately.len() >= TURNS_AN_HOUR).then(|| lately[lately.len() - TURNS_AN_HOUR] + HOUR);
+        let writing = unread
+            .iter()
+            .filter(person)
+            .filter(|e| e.at <= now)
+            .map(|e| e.at + WRITING)
+            .max();
+        [retry, hour, writing]
+            .into_iter()
+            .flatten()
+            .filter(|at| *at > now)
+            .max()
+    }
+
+    /// A turn failed. It runs again on another login. After three failures, the person gets
+    /// an item, the program carries on without a model, and the next try waits.
+    fn trouble(&mut self, turn: &Turn, why: String) {
+        let trouble = &mut self.step.manager.trouble;
+        trouble.failed += 1;
+        trouble.read = self.view.mission.last_line;
+        if !trouble.logins.contains(&turn.login) {
+            trouble.logins.push(turn.login.clone());
+        }
+        trouble.why = why;
+        if trouble.failed >= FAILURES {
+            let hours = (1u64 << (trouble.failed - FAILURES).min(3)).min(6);
+            trouble.retry_at = Some(self.view.now + hours * HOUR);
+            let question = format!(
+                "The manager of this mission failed {} times in a row. Its workers carry on, \
+                 and Vapor tries again in {hours} {}. The last error: {}",
+                trouble.failed,
+                if hours == 1 { "hour" } else { "hours" },
+                head(&trouble.why, HEADLINE),
+            );
+            self.step.asks.push(Question {
+                key: FAILING.into(),
+                question,
+                choices: vec!["Try again now".into(), PAUSE.into()],
+            });
+        }
+    }
+
+    fn apply(&mut self, turn: &Turn, answer: &ManagerAnswer, next: Secs) -> Result<(), String> {
+        let View { mission, now, .. } = self.view;
+        let status = one_line(&answer.status, HEADLINE);
+        if status.is_empty() {
+            return Err("The status is empty.".into());
+        }
+        if answer.actions.len() > MAX_ACTIONS {
+            return Err(format!("More than {MAX_ACTIONS} actions."));
+        }
+        for act in &answer.actions {
+            self.act(&Author::Manager, act)?;
+        }
+        if status != mission.status_line {
+            self.line(Author::Manager, EntryKind::Note, status.clone(), None);
+        }
+        self.step.status_line = status;
+        self.step.done = answer.done;
+        self.step.read_to = turn.read.max(mission.read_to);
+        let manager = &mut self.step.manager;
+        let before = if mission.done { manager.done } else { 0 };
+        manager.done = if answer.done { before + 1 } else { 0 };
+        manager.look_at = Some(if answer.done {
+            now + DONE[(before as usize).min(DONE.len() - 1)] * DAY
+        } else {
+            // A schedule keeps a mission going by itself, so its manager may rest longer.
+            let days = if self.step.run_at.is_some() { 7 } else { 1 };
+            next.clamp(now + 5 * MINUTE, now + days * DAY)
+        });
+        manager.repairs = if turn.repair { manager.repairs + 1 } else { 0 };
+        manager.voided = 0;
+        if manager.trouble.failed >= FAILURES {
+            self.step.withdraw.push(FAILING.into());
+        }
+        manager.trouble = Trouble::default();
+        Ok(())
+    }
+
+    fn act(&mut self, by: &Author, act: &Act) -> Result<Option<String>, String> {
+        let mission = self.view.mission;
+        if self.step.status == Status::Archived {
+            return Err("This mission is archived. Reopen it first.".into());
+        }
+        let find = |work: &Self, name: &str| {
+            let workers = &work.step.manager.workers;
+            let found = workers.iter().position(|w| w.name == name);
+            found.ok_or_else(|| format!("This mission has no worker {name}."))
+        };
+        match act {
+            Act::Start {
+                client,
+                model,
+                effort,
+                brief,
+            } => {
+                let brief = brief.trim();
+                if model.client() != *client {
+                    let (model, client) = (model.name(), client.name());
+                    return Err(format!("{client} doesn't run {model}."));
+                }
+                let limited = *by == Author::Manager && !mission.models.is_empty();
+                if limited && !mission.models.contains(model) {
+                    return Err(format!("This mission may not use {}.", model.name()));
+                }
+                if brief.is_empty() || brief.len() > MAX_BRIEF {
+                    return Err("A worker's brief has 1 to 20,000 bytes.".into());
+                }
+                let workers = &self.step.manager.workers;
+                let queued = workers.iter().filter(|w| w.stage == Stage::Queued).count();
+                if queued >= MAX_QUEUED {
+                    return Err(format!("{queued} workers wait already."));
+                }
+                let name = self.hire(*model, *effort, brief, false);
+                let work = head(brief, HEADLINE);
+                let text = format!("{name} starts with {}: {work}", model.name());
+                self.line(by.clone(), EntryKind::Decision, text, None);
+                return Ok(Some(name));
+            }
+            Act::Tell { session, text } => {
+                let text = text.trim();
+                let i = find(self, session)?;
+                if text.is_empty() || text.len() > MAX_TOLD {
+                    return Err("Text for a worker has 1 to 8,000 bytes.".into());
+                }
+                let worker = &mut self.step.manager.workers[i];
+                // Text that was typed but not taken goes in again with the new one.
+                let text = match worker.tell.take() {
+                    Some(old) => format!("{}\n{text}", old.text),
+                    None => text.to_owned(),
+                };
+                worker.tell = Some(Tell {
+                    text: text.clone(),
+                    at: None,
+                    key: String::new(),
+                    after: None,
+                });
+                match worker.stage {
+                    Stage::Opening { .. } | Stage::Open => {}
+                    Stage::Ended {
+                        why: Why::Closed, ..
+                    } if *by == Author::Manager => {
+                        return Err(format!(
+                            "The person closed {session}. Ask before its work starts again."
+                        ));
+                    }
+                    Stage::Queued
+                    | Stage::Ended {
+                        why: Why::Again, ..
+                    } => worker.keep_words(),
+                    Stage::Ended { closing, .. } => {
+                        worker.keep_words();
+                        worker.stage = if closing {
+                            Stage::Ended {
+                                why: Why::Again,
+                                closing,
+                            }
+                        } else {
+                            Stage::Queued
+                        };
+                    }
+                }
+                let session = worker.session.clone();
+                let text = format!("Told {}: {}", worker.name, head(&text, HEADLINE));
+                self.line(by.clone(), EntryKind::Decision, text, session);
+            }
+            Act::Stop { session } => {
+                let i = find(self, session)?;
+                if !self.step.manager.workers[i].ended() {
+                    self.end(i, Why::Stopped);
+                    let its = self.step.manager.workers[i].session.clone();
+                    let text = format!("Stopped {session}.");
+                    self.line(by.clone(), EntryKind::Decision, text, its);
+                }
+            }
+            Act::Ask {
+                key,
+                question,
+                choices,
+            } => {
+                if key == FAILING {
+                    return Err(format!("Use another key than {FAILING}."));
+                }
+                self.step.asks.push(Question {
+                    key: key.clone(),
+                    question: question.clone(),
+                    choices: choices.clone(),
+                });
+                let mut text = format!("Asked the person ({key}): {question}");
+                if !choices.is_empty() {
+                    text += &format!(" [{}]", choices.join(" / "));
+                }
+                self.line(by.clone(), EntryKind::Question, text, None);
+            }
+            Act::Withdraw { key } => {
+                self.step.withdraw.push(key.clone());
+                let text = format!("Took back the question {key}.");
+                self.line(by.clone(), EntryKind::Decision, text, None);
+            }
+            Act::Message { mission: to, text } => {
+                let text = text.trim();
+                if *to == mission.id {
+                    return Err("A mission can't write to itself.".into());
+                }
+                if text.is_empty() || text.len() > MAX_TOLD {
+                    return Err("A message has 1 to 8,000 bytes.".into());
+                }
+                self.step.messages.push((to.clone(), text.into()));
+                let text = format!("Wrote to the mission {to}: {}", head(text, HEADLINE));
+                self.line(by.clone(), EntryKind::Decision, text, None);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Gives an active mission its next check. This is the only place that sets one.
+    fn finish(mut self) -> Option<Step> {
+        if self.step.status != Status::Active {
+            self.step.manager.turn = None;
+            self.step.manager.empty = None;
+        }
+        if self.step.status == Status::Archived && !self.step.manager.archived {
+            self.step.manager.archived = true;
+            for i in 0..self.step.manager.workers.len() {
+                if !self.step.manager.workers[i].ended() {
+                    self.end(i, Why::Archived);
+                }
+            }
+            let chat = self.seen(self.view.mission.chat.as_ref());
+            let closed = |s: &SeenSession| matches!(s.doing, Doing::Closed(_));
+            self.step.manager.chat.closing = chat.is_some_and(|s| !closed(s));
+            self.step.manager.chat.opening = None;
+        }
+        let workers = &mut self.step.manager.workers;
+        let mut spare = workers.iter().filter(|w| w.ended()).count();
+        workers.retain(|w| {
+            let drop = spare > REMEMBERED && w.ended() && !w.holds_place();
+            spare -= usize::from(drop);
+            !drop
+        });
+        let manager = &mut self.step.manager;
+        let next = match &manager.turn {
+            Some(turn) => turn.since + TURN,
+            None => self.wait.or(manager.look_at).unwrap_or(self.view.now),
+        };
+        let next = self.step.run_at.map_or(next, |run| next.min(run));
+        self.step.check_at = (self.step.status == Status::Active).then_some(next);
+        manager.check_at = self.step.check_at;
+        (self.step != unchanged(self.view)).then_some(self.step)
+    }
+}
+
+/// The step that changes nothing.
+fn unchanged(view: View<'_>) -> Step {
+    let mission = view.mission;
+    Step {
+        manager: view.manager.clone(),
+        status: mission.status,
+        status_line: mission.status_line.clone(),
+        done: mission.done,
+        check_at: mission.check_at,
+        run_at: mission.run_at,
+        read_to: mission.read_to,
+        lines: Vec::new(),
+        messages: Vec::new(),
+        asks: Vec::new(),
+        withdraw: Vec::new(),
+    }
+}
+
+fn reasons(due: bool, waking: &[&Entry]) -> String {
+    let mut why = Vec::new();
+    if due {
+        why.push("The next check is due.");
+    }
+    for entry in waking {
+        let reason = match entry.kind {
+            EntryKind::Brief => "The brief changed.",
+            EntryKind::Answer => "The person answered.",
+            EntryKind::Message => "Another mission wrote.",
+            EntryKind::Problem => "Something went wrong.",
+            EntryKind::Result => "A worker finished.",
+            EntryKind::Decision => "The person decided something.",
+            EntryKind::Note | EntryKind::Question => continue,
+        };
+        if !why.contains(&reason) {
+            why.push(reason);
+        }
+    }
+    if why.is_empty() {
+        why.push("The log has many new entries.");
+    }
+    why.join(" ")
+}
+
+/// Whether this long has gone by since then. If the clock went back, it has.
+fn passed(now: Secs, then: Secs, long: Secs) -> bool {
+    now < then || now - then >= long
+}
+
+fn within_hour(now: Secs, at: Secs) -> bool {
+    !passed(now, at, HOUR)
+}
+
+/// Whether text can be typed into a client as one line. Clients open a file picker at `@`.
+fn can_be_typed(text: &str) -> bool {
+    let most = max_inbox_text_chars(MessageDeliveryMode::MainTurn);
+    !text.contains('@') && typed_line(text, false).is_ok_and(|line| line.chars().count() <= most)
+}
+
+fn one_line(text: &str, most: usize) -> String {
+    head(&text.split_whitespace().collect::<Vec<_>>().join(" "), most)
+}
+
+fn head(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.into();
+    }
+    text.chars().take(most - 1).chain(['…']).collect()
+}
+
+#[cfg(test)]
+#[path = "missions_tests.rs"]
+mod tests;
