@@ -12,7 +12,7 @@ use crate::view::{
 };
 use vapor_core::usage_outlook::when;
 use vapor_proto::home::{
-    Home, HomeReply, HomeRequest, LogKind, Mission, MissionAct, MissionState, Place, Session,
+    Home, HomeReply, HomeRequest, LogKind, Mission, MissionAct, MissionState, Place, Secs, Session,
     SessionState,
 };
 
@@ -134,31 +134,45 @@ fn mark(state: MissionState) -> Piece {
     }
 }
 
-/// What it does now, and when Vapor looks at it again.
-fn state(mission: &Mission, home: &Home, cx: &Cx) -> Vec<Piece> {
-    let clock = |at| when(at, cx.now, cx.utc_offset);
-    let check = mission.next_check.map(|at| format!("check {}", clock(at)));
-    let words = match mission.state {
+/// What a mission does, such as `2 workers`, `no usage until 3pm`, or `paused`. Absent while
+/// it waits for its next check.
+pub fn doing(state: MissionState, workers: usize, now: Secs, utc_offset: i32) -> Option<String> {
+    Some(match state {
         MissionState::NeedsYou => "needs you".into(),
         MissionState::WaitingForUsage { until: Some(at) } => {
-            format!("no usage until {}", clock(at))
+            format!("no usage until {}", when(at, now, utc_offset))
         }
         MissionState::WaitingForUsage { until: None } => "no usage".into(),
-        MissionState::Working => match open_workers(mission, home).len() {
+        MissionState::Working => match workers {
             0 => "working".into(),
             1 => "1 worker".into(),
             n => format!("{n} workers"),
         },
         MissionState::Done => "done".into(),
         MissionState::Paused => "paused".into(),
-        MissionState::Archived => return vec![Piece::new(Tone::Dim, age(cx.now, mission.updated))],
-        MissionState::Resting => return vec![Piece::new(Tone::Dim, check.unwrap_or_default())],
-    };
-    let mut pieces = vec![Piece::new(Tone::Text, words)];
-    if let Some(check) = check.filter(|_| !cx.narrow()) {
-        pieces.push(Piece::new(Tone::Dim, format!("  {check}")));
+        MissionState::Archived => "archived".into(),
+        MissionState::Resting => return None,
+    })
+}
+
+/// What it does now, and when Vapor looks at it again.
+fn state(mission: &Mission, home: &Home, cx: &Cx) -> Vec<Piece> {
+    if mission.state == MissionState::Archived {
+        return vec![Piece::new(Tone::Dim, age(cx.now, mission.updated))];
     }
-    pieces
+    let workers = open_workers(mission, home).len();
+    let doing = doing(mission.state, workers, cx.now, cx.utc_offset);
+    let check = mission
+        .next_check
+        .map(|at| format!("check {}", when(at, cx.now, cx.utc_offset)));
+    match (doing, check) {
+        (Some(doing), Some(check)) if !cx.narrow() => vec![
+            Piece::new(Tone::Text, doing),
+            Piece::new(Tone::Dim, format!("  {check}")),
+        ],
+        (Some(doing), _) => vec![Piece::new(Tone::Text, doing)],
+        (None, check) => vec![Piece::new(Tone::Dim, check.unwrap_or_default())],
+    }
 }
 
 fn open_workers<'a>(mission: &Mission, home: &'a Home) -> Vec<&'a Session> {
