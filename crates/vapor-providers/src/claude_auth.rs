@@ -4,7 +4,11 @@
 //! Observe the native CLI's view of a local Claude profile. Its credential store
 //! may include environment tokens or the OS keychain.
 use serde_json::Value;
-use std::{path::Path, process::Command, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 use vapor_core::PoolLedger;
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
 
@@ -132,6 +136,32 @@ pub fn enrolled_profile<'a>(row: &'a AccountRecord, home: &Path) -> Option<&'a P
     .then_some(path)
 }
 
+/// The profile a harness with no directory uses: the one `CLAUDE_CONFIG_DIR` names for
+/// this process, or the client's default when it names none.
+pub fn inherited_profile() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Whether native status can qualify a harness enrolled with no directory. Only the
+/// current user's profile counts, and only once the client has created it, so asking
+/// never creates one.
+pub fn enrolled_default(row: &AccountRecord, home: &Path) -> bool {
+    row.provider == ProviderKind::Claude
+        && row.config_dir.is_none()
+        && std::env::var_os("HOME").is_some_and(|p| Path::new(&p) == home)
+        && match inherited_profile() {
+            Some(dir) => dir.is_dir(),
+            None => home.join(".claude").is_dir() || home.join(".claude.json").is_file(),
+        }
+}
+
+/// The client's answer for the profile [`enrolled_default`] describes.
+pub fn default_status(bin: &str, timeout: Duration) -> Option<Value> {
+    status_for_profile(bin, inherited_profile().as_deref(), timeout)
+}
+
 /// A full account edit, repeated hold, or removal supersedes a pending unhold.
 pub fn finish_unhold(
     ledger: &mut PoolLedger,
@@ -167,6 +197,36 @@ pub fn finish_unhold(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_claude_harness_with_no_directory_in_this_users_home_uses_the_default_profile() {
+        let row = |provider, config_dir: Option<&str>| AccountRecord {
+            facets: Default::default(),
+            id: AccountId("fixture".into()),
+            label: "Fixture".into(),
+            provider,
+            host_id: None,
+            pinned_host: None,
+            config_dir: config_dir.map(str::to_owned),
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        let own = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let other = Path::new("/nonexistent/another-users-home");
+        // Another user's home is never this process's default profile.
+        assert!(!enrolled_default(&row(ProviderKind::Claude, None), other));
+        if let Some(home) = own.as_deref() {
+            // A named directory is checked as that directory, and other clients not at all.
+            assert!(!enrolled_default(
+                &row(ProviderKind::Claude, Some("/tmp")),
+                home
+            ));
+            assert!(!enrolled_default(&row(ProviderKind::Codex, None), home));
+        }
+    }
 
     #[test]
     fn the_status_login_is_the_signed_in_email_or_nothing() {
