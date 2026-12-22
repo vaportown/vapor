@@ -26,6 +26,7 @@ pub mod reset_eligibility;
 pub use judge::agent;
 pub mod mission_receipts;
 pub mod mission_routing;
+pub mod model_cache;
 pub mod native_codex_display;
 mod native_output;
 pub mod onboarding;
