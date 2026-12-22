@@ -10,7 +10,6 @@ import sys
 import tempfile
 
 
-# spec[verify update.install.package-manager]
 def check(binary, installed):
     offered = f"{int(installed.split('.')[0]) + 1}.0.0"
     latest = {"version": offered, "manifestUrl": "https://example.invalid/manifest"}

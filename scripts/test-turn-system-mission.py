@@ -26,7 +26,6 @@ def verifying(home, eventually, pool, read, command="summary-verify"):
         barrier.unlink(missing_ok=True)
 
 
-# spec[verify summary.chapter.latest]
 def cross_publication(home, eventually, issue, read):
     pause = home / "observe-first-preview"
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -104,7 +103,6 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
         "pinned_host":None,"config_dir":str(profile),"readiness":"ready","usage":None,
         "active_sessions":0,"active_frontier_sessions":0,"supports_images":True}
     alias=hashlib.sha256(b'anthropic:["fixture-org","fixture-seat"]').hexdigest()
-    # spec[verify helper.headroom] spec[verify summary.turn.automatic]
     # Start with a new subscription, before Trail can learn fuel per percentage
     # point. Grouped prompts and explicit grants exercise a calibrated session.
     weekly = automatic and grouped_prompts is None
@@ -182,7 +180,6 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             if excerpts:
                 assert visible(selection|{"trail_session_id":sid,"reply_excerpt":True})==[row|{"trail_session_id":sid} for row in rows]
         if excerpts:
-            # spec[verify summary.final.fallback]
             assert bound_grid
             local=selection|{"trail_session_id":sid,"reply_excerpt":True}
             assert visible(selection|{"trail_session_id":sid})==[]
@@ -257,7 +254,6 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
         trail(["sync","--claude",source])
         second=trail(["chapters","--from-session",sid])["latest_turn"]["exchange_id"]
         if excerpts:
-            # spec[verify summary.final.fallback]
             # A completed second turn can wait indefinitely for a new digest.
             # The earlier chapter stays intact while the grid shows this reply.
             earlier=visible(selection|{"trail_session_id":sid})
@@ -393,7 +389,6 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
     print("Verified idempotent Mission execution, a 0.45 Fuel measured receipt and locally retained source-bound summaries.")
 
 
-# spec[verify summary.final.fallback] spec[verify summary.reader.disclosure]
 def verify_reply(api, host, selection, excerpt, expected):
     """Open the card's exchange, including when a chapter covers an older answer."""
     from urllib.parse import urlencode
@@ -435,7 +430,6 @@ def verify_terminal_summary(api, ready, expanded):
         assert row == expected[name], f"Generated {name} differs from the terminal replay"
 
 
-# spec[verify summary.turn.automatic]
 def verify_automatic(api, home, host, source, native, events, trail, eventually, sign_in, grouped_prompts, pid):
     """Use a real daemon with default kernel settings and a synthetic subscription."""
     from contextlib import closing
@@ -443,7 +437,6 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     import sqlite3
     from urllib.parse import parse_qs, urlencode, urlsplit
     path = "/v1/history/auto-summaries"
-    # spec[verify routing.config.visible] spec[verify routing.config.conditional-write+2]
     # Review has no prompt, requires no available login, and grants no summary access.
     routing = "/v1/routing/review"
     before = api("GET", routing)
@@ -534,7 +527,6 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
             assistant["message"]["id"] = f"m{ordinal}"
             if ordinal == 2:
                 assistant["message"]["content"][0]["text"] = "Reviewed the second sample."
-                # spec[verify summary.media.context]
                 if suffix == "22":
                     user["message"]["content"] = "Review the diagrams."
                     assistant["message"]["content"].extend(
@@ -583,7 +575,6 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         retired = bind("cancelled", fixture("66", 1))
         report("cancelled", "cancelled")
         old, _ = waiting(db, retired)
-        # spec[verify summary.turn.automatic]
         # The earlier session was checked before this signed-out one. More
         # activity must leave one bounded recheck, without spending retries.
         prior = parse_qs(urlsplit(earlier).query)["task_id"][0]
@@ -627,7 +618,7 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
                                      (host, task, seq))
                 assert updated.rowcount == 1
 
-        # spec[verify helper.headroom] The folder stayed put but the login
+        # The folder stayed put but the login
         # or plan changed after /v1/probe. Wait for a fresh meter before paying.
         if not grouped_prompts:
             marker = home / "fixture-switch"
@@ -656,7 +647,6 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
 
     ready = eventually(generated, "No automatic chapter boundary", 60)
     assert eventually(lambda: api("GET", path)["last_generated_at_secs"], "Missing generation time", 10) >= later
-    # spec[verify summary.chapter.same-call] spec[verify summary.final.harness-model+2]
     # Read the compact and expanded views before counting calls. Crossing a
     # boundary must publish both chapter edits with the same third reply.
     assert ready["chapters"] == [
@@ -669,7 +659,6 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     assert [t["summary"] for t in first["turns"]] == ["Checked the sample.", "The second sample passed."]
     assert second["turns"] == [ready["latest_turn"]]
     verify_terminal_summary(api, ready, expanded)
-    # spec[verify session.title.generated+2]
     assert ready["chapters"][-1]["title"] == "Release announcement"
     if grid:
         # The private chapter changed. An existing pane keeps its public session name.
@@ -870,7 +859,6 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
           "automatic chapter updates, repeated settings, duplicate delivery, interruption and oversized turn "
           "recovery, withdrawal and settlement of in-flight usage.")
 
-# spec[verify field.agent.tabs+2]
 def verify_panel(api, host, kind, identifier):
     subject = {"host_id":host, "kind":kind, "id":identifier}
     read, write = "/v1/panel/read", "/v1/panel/set"

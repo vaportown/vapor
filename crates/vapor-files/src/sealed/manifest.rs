@@ -80,7 +80,6 @@ fn checked_refs(ordered: &[Digest], refs: &[Digest]) -> Result<()> {
 }
 
 impl Manifest {
-    // spec[impl files.sync.encrypted-blocks+2]
     pub fn seal(
         scope: Scope,
         epoch_key: &Digest,

@@ -26,7 +26,6 @@ pub const SUPPRESSED: &str = "trigger.suppressed";
 
 /// What makes a firing unique within its trigger. A second firing with the same key
 /// is the same firing, so a repeated delivery or a restart cannot fire twice.
-// spec[impl trigger.fire.once]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FiringKey {
     /// An event source: the event's position in the log.
@@ -167,7 +166,6 @@ fn field_ok(wanted: &[String], actual: Option<&str>) -> bool {
 
 /// Whether `event` passes `filter`'s envelope fields and data pattern. The legacy
 /// rule is applied by [`decide`].
-// spec[impl trigger.match.patterns]
 pub fn filter_matches(filter: &Filter, event: &Event) -> bool {
     let subject = event.subject.to_string();
     field_ok(&filter.subject, Some(&subject))
@@ -190,9 +188,6 @@ pub fn filter_matches(filter: &Filter, event: &Event) -> bool {
 /// finished their actions: recorded and waiting, or running a command. Only a
 /// trigger with a `run` action has firings that stay unfinished while later events
 /// are decided; `emit` and `notify` finish in the pass that records them.
-// spec[impl trigger.match.no-legacy]
-// spec[impl trigger.loop.self]
-// spec[impl trigger.loop.depth]
 pub fn decide(trigger: &Armed, event: &Event, chain: &[String], unfinished: usize) -> Outcome {
     if !trigger.enabled {
         return Outcome::NoMatch(Miss::Disabled);
@@ -251,7 +246,6 @@ pub fn decide(trigger: &Armed, event: &Event, chain: &[String], unfinished: usiz
 /// while `running` of the same trigger's commands run. `coalesce` and `skip` run one
 /// at a time, so a firing merged while one ran starts once it ends; `parallel` runs
 /// up to its number.
-// spec[impl trigger.overlap.policy]
 pub fn may_start(overlap: Overlap, running: usize) -> bool {
     match overlap {
         Overlap::Coalesce | Overlap::Skip => running == 0,
@@ -363,7 +357,6 @@ mod tests {
         armed("t-1", v)
     }
 
-    // spec[verify trigger.match.patterns]
     #[test]
     fn a_trigger_selects_by_type_session_and_data() {
         let trigger = armed(
@@ -397,7 +390,6 @@ mod tests {
         );
     }
 
-    // spec[verify trigger.match.no-legacy]
     #[test]
     fn a_legacy_event_matches_only_a_source_that_names_legacy() {
         let plain = on_end(json!({}));
@@ -459,7 +451,6 @@ mod tests {
 
     // What waits starts only when its trigger's policy lets it: one command at a
     // time for coalesce and skip, up to N for parallel.
-    // spec[verify trigger.overlap.policy]
     #[test]
     fn a_waiting_firing_starts_when_its_policy_allows() {
         for one_at_a_time in [Overlap::Coalesce, Overlap::Skip] {
@@ -487,7 +478,6 @@ mod tests {
         );
     }
 
-    // spec[verify trigger.loop.self]
     #[test]
     fn a_trigger_does_not_fire_on_what_its_own_action_caused_unless_reentrant() {
         let on_emitted = |reentrant: bool| {
@@ -538,7 +528,6 @@ mod tests {
         ));
     }
 
-    // spec[verify trigger.loop.depth]
     #[test]
     fn a_chain_past_the_depth_limit_is_suppressed_with_its_reason() {
         let trigger = on_end(json!({}));

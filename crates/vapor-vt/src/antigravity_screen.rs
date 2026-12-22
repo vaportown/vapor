@@ -234,7 +234,6 @@ pub(crate) fn command_approval(lines: &[String]) -> bool {
 /// composer or in the active tray row immediately above the composer, paired with its
 /// `ctrl+k` shortcut). Never matches typed drafts inside the composer or prose in
 /// scrollback.
-// spec[impl approval-request.detected]
 pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
     let (tail, from) = tail_n::<COMPOSER_TAIL_ROWS>(lines);
     let rows = &tail[from..];
@@ -312,7 +311,6 @@ fn rule(row: &str) -> bool {
 /// The CLI writes the refusal at the left margin, then its error ID and one blank
 /// row above the editor. An answer quoting the warning is indented. The service
 /// can leave the transcript at the last successful tool call.
-// spec[impl session.rotation.at-limit]
 fn quota_refusal(before: &[String]) -> bool {
     matches_quota(before, None)
 }
@@ -450,7 +448,6 @@ pub(crate) fn pro_menu(rows: &[&str]) -> bool {
 
 /// The Pro picker replaces the shortcuts below an empty editor. It can
 /// confirm a refusal but cannot accept a retry, even with a Gemini footer.
-// spec[impl session.rotation.at-limit]
 fn pro_picker(lines: &[String]) -> bool {
     let Some(end) = lines.iter().rposition(|row| !row.trim().is_empty()) else {
         return false;

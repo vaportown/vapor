@@ -203,7 +203,6 @@ async fn watch(
                 gate.set_enabled(false);
                 sub.confirm_audit(&gate, None);
                 sub.applied_revision = None;
-                // spec[impl approval-request.policy.scoped]
                 // Registration can precede enrollment. Keep answers off while
                 // this wrapper waits for its own session setting.
                 client.reports.wait_for_wrapper(generation, RETRY).await;
@@ -399,7 +398,6 @@ impl Subscription {
                 Offer::Retry
             };
         };
-        // spec[impl naming.compat.features]
         self.launch_events = Some(
             approval
                 .levels
@@ -608,7 +606,6 @@ mod tests {
         }
     }
 
-    // spec[verify naming.compat.features]
     #[tokio::test(start_paused = true)]
     async fn hook_capability_requires_a_local_subscription_in_the_cli() {
         for url in ["https://127.0.0.1:7845", "https://remote.invalid"] {
@@ -712,7 +709,6 @@ mod tests {
         Some(meta)
     }
 
-    // spec[verify naming.compat.features]
     #[test]
     fn hook_capability_expires_before_the_next_wrapper_offer() {
         let generation = Arc::new(AtomicU64::new(1));
@@ -747,7 +743,6 @@ mod tests {
         assert_eq!(gate.hook_route(), ReviewRoute::Terminal);
     }
 
-    // spec[verify naming.compat.features]
     #[test]
     fn hook_capability_expires_on_lost_enrollment_and_recovers_with_a_new_offer() {
         for role in [Some(Role::Managed), None] {
@@ -776,7 +771,6 @@ mod tests {
         }
     }
 
-    // spec[verify naming.compat.features]
     #[tokio::test(start_paused = true)]
     async fn hook_capability_is_local_to_the_approval_feature_and_independent_of_the_switch() {
         let gate = SessionApproval::watched("wrapper", Arc::default());
@@ -836,7 +830,6 @@ mod tests {
         assert!(!gate.current().enabled);
     }
 
-    // spec[verify naming.compat.features]
     #[test]
     fn the_event_registry_alone_cannot_enable_launch_receipts_on_reconnect() {
         let (audit, _rx) = crate::launch_choice::Audit::new();

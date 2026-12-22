@@ -286,7 +286,6 @@ impl VaporStore {
                 let key = row.get_string(1);
                 let (state, reason, result) = match row.get_string(3).as_str() {
                     "delivered" => ("ok", None, Some(json!({"delivered":true}))),
-                    // spec[impl journal.failed-fenced]
                     // Older wrappers could report session_ended or left_in_editor
                     // after Enter. Neither rules out delivery, even on a late report.
                     "failed" if row.get_i64(4) == 1 => ("failed", Some("refused"), None),

@@ -123,7 +123,6 @@ impl Host {
         Ok(host)
     }
 
-    // spec[impl harness.slot.exclusive-switching]
     fn eligible<'a>(&'a self, pool: &'a PoolSnapshot) -> impl Fn(&AccountRecord) -> bool + 'a {
         let hostname = local_hostname();
         let installation = Some(&self.installation);
@@ -366,7 +365,6 @@ mod tests {
         assert_eq!(request.host_id, host.installation);
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[test]
     fn app_requests_use_the_active_pin_and_never_offer_a_held_login() {
         let temp = tempfile::tempdir().unwrap();

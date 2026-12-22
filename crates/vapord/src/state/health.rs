@@ -212,7 +212,6 @@ impl Dispatch<'_> {
 
     /// Legacy Rex can time out after opening a pane or return a successful
     /// response without its ID. Neither answer supplies a pane timestamp.
-    // spec[impl health.delivery.outcomes]
     pub(super) fn rex_reply(
         &mut self,
         reply: &Result<crate::RexSpawnResult, String>,
@@ -370,7 +369,6 @@ mod tests {
         assert_eq!(current.dispatches.pane_ms.count, 2);
     }
 
-    // spec[verify health.sample.evidence]
     #[tokio::test]
     async fn after_rex_opens_a_pane_a_bookkeeping_error_does_not_prove_launch_failure() {
         let fixture = Fixture::new();

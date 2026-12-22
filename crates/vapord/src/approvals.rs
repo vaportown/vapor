@@ -237,7 +237,6 @@ impl ApprovalHistory {
                 if r.state == ApprovalState::Reviewing || r.rationale.is_none() {
                     r.rationale = Some("The session ended before an answer was confirmed.".into());
                 }
-                // spec[impl timeline.approval.shown]
                 r.state = ApprovalState::Withdrawn;
                 r.withdrawn_on = Some(WithdrawalEvent::SessionEnded);
                 r.decided_at_secs = Some(now_secs);
@@ -505,7 +504,6 @@ fn ask_response(
     })
 }
 
-// spec[impl approval-request.policy.scoped]
 // A verdict belongs to the session, launch and policy that requested it. Check
 // the revision even when the person has already switched approval back on.
 fn hook_is_current(
@@ -547,7 +545,6 @@ fn hook_is_current(
         }) == Some(true)
 }
 
-// spec[impl health.review.outcomes]
 struct HookMeasurement {
     permit: vapor_store::local_health::Permit,
     harness: Option<AccountId>,
@@ -617,7 +614,6 @@ struct HookReview {
     deadline: tokio::time::Instant,
 }
 
-// spec[impl approval-request.judge.unavailable]
 impl HookReview {
     fn active(&self) -> bool {
         self.caller.strong_count() != 0 && tokio::time::Instant::now() < self.deadline
@@ -1035,7 +1031,6 @@ mod tests {
         assert!(history.for_session("other").is_empty());
     }
 
-    // spec[verify timeline.approval.shown]
     #[test]
     fn a_legacy_start_or_exit_cannot_override_the_wrappers_lifetime() {
         let history = ApprovalHistory::default();
@@ -1083,7 +1078,6 @@ mod tests {
         }
     }
 
-    // spec[verify health.review.outcomes]
     #[test]
     fn closing_the_session_explains_the_withdrawal_and_preserves_the_handoff() {
         let history = ApprovalHistory::default();
@@ -1112,7 +1106,6 @@ mod tests {
         assert_eq!(history.for_session("s")[0], confirmed);
     }
 
-    // spec[verify timeline.approval.shown]
     #[test]
     fn a_late_wrapper_can_explain_an_inferred_withdrawal_once() {
         let history = ApprovalHistory::default();
@@ -1300,7 +1293,6 @@ mod tests {
         assert_eq!(history.for_session(&format!("x{SESSIONS}")).len(), 1);
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[tokio::test(start_paused = true)]
     async fn a_silent_hook_returns_the_decision_before_the_client_stops_waiting() {
         let start = tokio::time::Instant::now();
@@ -1315,7 +1307,6 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(55));
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[tokio::test(start_paused = true)]
     async fn abandoning_a_hook_stops_its_reviewer() {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1330,7 +1321,6 @@ mod tests {
         assert!(!reviewer.active());
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[tokio::test(start_paused = true)]
     async fn a_reply_at_the_hook_deadline_cannot_approve() {
         let reply = HookReview::run(|review| async move {
@@ -1346,8 +1336,6 @@ mod tests {
         assert!(matches!(reply, HookDecision::Ask(r) if r.decision == "ask"));
     }
 
-    // spec[verify health.development.local]
-    // spec[verify health.sample.evidence]
     #[test]
     fn a_native_review_cannot_cross_a_change_in_health_consent() {
         use vapor_store::local_health::{Development, Scope};
@@ -1391,7 +1379,6 @@ mod tests {
         );
     }
 
-    // spec[verify health.review.outcomes]
     #[test]
     fn approve_hook_endpoint_enforces_guard_floor_cwd_settings_and_session_toggle() {
         use vapor_store::local_health::{Development, Scope};
@@ -1680,7 +1667,6 @@ mod tests {
         let (rev, enabled) = db.session_approval(&subject).unwrap();
         assert!(enabled);
 
-        // spec[verify approval-request.policy.scoped]
         // A positive verdict can arrive after a person changes the session policy.
         let settings = ApprovalSettings::load_from(Some(dir.path())).0;
         let original = state

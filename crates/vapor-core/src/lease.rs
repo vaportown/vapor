@@ -698,7 +698,6 @@ impl PoolLedger {
         } else {
             req.tier
         };
-        // spec[impl routing.router.single]
         // The first possible pass wins. A preference breaks ties within one
         // pass. Use the same keys as the public rankers for the final tie.
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1192,7 +1191,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_new_antigravity_refusal_invalidates_a_probe_and_keeps_the_later_deadline() {
         let mut ledger = PoolLedger::new();
@@ -1274,7 +1272,6 @@ mod tests {
         assert_eq!(lease.account_id.0, "b");
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[test]
     fn a_preference_and_a_tier_fallback_cannot_change_the_host_login() {
         use ProviderKind::Antigravity;
@@ -1767,7 +1764,6 @@ mod tests {
         ledger.verify_invariants().unwrap();
     }
 
-    // spec[verify routing.router.single]
     #[test]
     fn empty_pool_refuses_a_lease_without_consuming_a_token() {
         let mut ledger = PoolLedger::new();
@@ -1788,7 +1784,6 @@ mod tests {
         }
     }
 
-    // spec[verify routing.router.single]
     #[test]
     fn eligible_leases_follow_the_pool_order_with_and_without_health() {
         use crate::health::{rank_accounts_with_health, summarize_harness_health};

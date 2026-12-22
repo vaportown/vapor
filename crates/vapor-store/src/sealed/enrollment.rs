@@ -276,7 +276,6 @@ impl Writer<'_> {
         )
     }
 
-    // spec[impl sync.sealed.companion-cutover]
     pub fn end_legacy(
         &self,
         ads: &[Advertisement],

@@ -87,7 +87,6 @@ impl Calls {
         Some(())
     }
 
-    // spec[ref health.intervals.active-union] spec[impl health.session.work]
     pub(super) fn finish(
         self,
         messages: &Messages,

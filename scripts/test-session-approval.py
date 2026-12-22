@@ -66,7 +66,6 @@ if os.environ.get("FIXTURE_IDLE"):
                 time.sleep(.05)
         while refused(os.environ):
             time.sleep(.25)
-        # spec[verify summary.turn.automatic] spec[verify helper.vendor-setting]
         # The wrapper link also renews the check after a host restart.
         args = ["history", "auto-summaries"]
         check = json.loads(cli(*args, "check"))
@@ -114,7 +113,6 @@ while True:
         out.rename(home / ("decision-" + case))
     if (home / "check-files").is_file():
         (home / "check-files").unlink()
-        # spec[verify files.agents.scoped-access] spec[verify forum.compat.v1-routes]
         try:
             post = (home / "post").read_text()
             assert b"Fixture delivery" in cli("forum", "show", "post/" + post, "--json")
@@ -257,8 +255,6 @@ def check_latency(timings, enforce):
         raise AssertionError("\n".join(failures))
 
 
-# spec[verify approval-request.reread]
-# spec[verify health.review.outcomes]
 def check_delivery(vapor, home, env, account, frame, request, running, *, enforce=False):
     """Match the host's decisions with the reviews and keys seen in the PTY."""
     root = home / "delivery"
@@ -430,7 +426,6 @@ def check_trail(vapor, home, env, page, session):
                                     input_written=1, client_advanced=1)
 
 
-# spec[verify library.capture.prompt-links+2]
 def check_input(home, frame, subject, instance, person, draw, received, request):
     """Compare the child's bytes with the reviewed text, separately from host receipts."""
     # Only the disposable host opts in. The child already proposed one article.
@@ -524,7 +519,6 @@ def check_input(home, frame, subject, instance, person, draw, received, request)
     return all_input
 
 
-# spec[verify notification.needs-you.declared]
 def check_permissions(home, request, subject):
     def declare(case):
         marker = home / "ask-permission.tmp"
@@ -758,7 +752,6 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired
             assert (home / "files-ok").exists(), (home / "files-failed").read_text()
             check_permissions(home, request, subject)
             assert not received() and effective(True) == first
-            # spec[verify files.preview.host-reference]
             data = (home / "result.md").read_bytes()
             selection = dict(host=subject["host_id"], task=subject["task_id"], session=subject["session_id"],
                              provider="claude", created_at_secs=subject["created_at_secs"],
@@ -843,7 +836,6 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired
                 draw("folder")
                 again = wait_for(lambda: effective(False), "private wrapper did not rebind the Off choice")
                 assert (again["subject"], again["instance"], again["revision"]) == (subject, off["instance"], off["revision"])
-                # spec[verify files.agents.scoped-access] spec[verify forum.compat.v1-routes]
                 (home / "recheck-files").touch()
                 wait_for(lambda: (home / "recheck-ok").exists() or (home / "recheck-failed").exists(),
                          "the original client did not retry after host restart")
@@ -852,7 +844,6 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired
                 after_restart, _ = launch_choice_trace()
                 assert all(after_restart.get(key) == phases for key, phases in trace.items())
 
-    # spec[verify files.agents.scoped-access]
     # Withhold only the disposable host's launch credential. The same silent
     # client must gain access when it returns, without a second start event.
     with process(host, project, env) as idle_host:

@@ -536,7 +536,6 @@ fn strip_effort_suffix(id: &str) -> &str {
 /// command segment is structurally verified as benign workspace development work.
 /// Anything outside this narrow positive allowlist returns `None` and goes to the local
 /// decision model or harness judge.
-// spec[impl approval-request.vapor-answers+3]
 #[must_use]
 pub fn fast_allow_with(
     kind: ApprovalActionKind,
@@ -552,7 +551,6 @@ pub fn fast_allow_with(
 /// models), Layer 0 only fast-allows strictly non-executing workspace edits, workspace
 /// reads, read-only web searches, and pure read-only inspection commands; build/test/script
 /// execution and mutating git commands are sent to the Standard-tier judge.
-// spec[impl approval-request.vapor-answers+3]
 #[must_use]
 pub fn fast_allow_for_oversight(
     kind: ApprovalActionKind,
@@ -577,8 +575,6 @@ pub enum ReadingDecision {
 
 /// Check the floor once, even when fast approval is available. Passing
 /// `None` disables fast approval but keeps the floor in force.
-// spec[impl approval-request.floor]
-// spec[impl approval-request.vapor-answers+3]
 #[must_use]
 pub fn check_reading(
     kind: ApprovalActionKind,
@@ -1264,7 +1260,6 @@ fn scan_open_quoting(text: &str) -> bool {
     quote.is_some() || depth > 0 || backquoted
 }
 
-// spec[impl approval-request.floor]
 // Each call evaluates a pure rule against the same facts. Only repeat a
 // transformation when it can change the bytes passed to the rule. Preserve
 // the first match across quotes, separate lines, and continuations.
@@ -1673,7 +1668,6 @@ fn strictly_inside(path: &str, folder: &str) -> bool {
     !folder.is_empty() && path.len() > folder.len() + 1 && path.starts_with(&format!("{folder}/"))
 }
 
-// spec[impl approval-request.floor]
 // A temporary parent does not make a home disposable. Compare both spellings
 // macOS uses for temporary folders without following links in the filesystem.
 fn temp_spelling(path: &str) -> &str {
@@ -2275,7 +2269,6 @@ fn command_separator(ch: char) -> bool {
     matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')' | '`')
 }
 
-// spec[impl approval-request.floor]
 /// The commands of a command line, split at `;`, `&&`, `||`, `|`, `&`, newlines and
 /// substitutions. The `&` of a redirection such as `2>&1` or `&>` does not split.
 fn segments(command: &str) -> Vec<Cow<'_, str>> {
@@ -2916,7 +2909,6 @@ mod tests {
     const CWD: &str = "/work/site";
     const HOME: Option<&str> = Some("/Users/me");
 
-    // spec[verify approval-request.floor]
     #[test]
     fn checking_redirects_reuses_the_words_on_each_reading() {
         let words = words("cargo test < input 2> log --lib >out 2>&1 << END");
@@ -2936,7 +2928,6 @@ mod tests {
         assert_eq!(commands[0].as_ptr(), first);
     }
 
-    // spec[verify approval-request.floor]
     #[test]
     fn redirect_targets_stay_separate_from_command_words() {
         for (line, expected, targets) in [
@@ -2966,7 +2957,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.floor]
     #[test]
     fn an_unsplit_command_borrows_the_reading() {
         for command in [
@@ -2982,7 +2972,6 @@ mod tests {
         assert!(segments(" \t\u{2003}").is_empty());
     }
 
-    // spec[verify approval-request.floor]
     #[test]
     fn checking_a_single_line_keeps_the_original_bytes() {
         for text in ["cargo test", "printf 'a b'", "cat a\\ b", "wc 文書"] {
@@ -2992,7 +2981,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.floor]
     #[test]
     fn single_line_commands_check_each_distinct_form_once() {
         for (text, expected) in [
@@ -3010,7 +2998,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.floor]
     proptest::proptest! {
         #[test]
         fn command_and_tool_paths_keep_their_own_separators(
@@ -3233,7 +3220,6 @@ mod tests {
         assert!(hard_floor(Command, "rm -rf build", "/", HOME).is_some());
     }
 
-    // spec[verify approval-request.floor]
     #[test]
     fn temporary_home_keeps_the_same_delete_boundary() {
         let home = Some("/private/tmp/team/user/");
@@ -3675,8 +3661,6 @@ mod tests {
     }
 
     proptest::proptest! {
-        // spec[verify approval-request.floor]
-        // spec[verify approval-request.vapor-answers+3]
         #[test]
         fn every_reading_keeps_the_floor_and_its_reason(
             kind in proptest::sample::select(vec![Command, Edit, Fetch, Tool]),
@@ -3812,7 +3796,6 @@ mod tests {
         assert_eq!(value["kind"], "command");
     }
 
-    // spec[verify approval-request.vapor-answers+3]
     #[test]
     fn fast_allow_approves_safe_workspace_dev_work_and_defers_everything_else() {
         let facts = FloorFacts {

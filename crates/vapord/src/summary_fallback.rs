@@ -35,8 +35,6 @@ impl Job<'_> {
         }
     }
 
-    // spec[impl summary.final.harness-model+2]
-    // spec[impl helper.vendor-setting] spec[impl helper.no-step-up]
     pub(super) async fn choose<'i>(
         &self,
         session: SessionId,
@@ -225,7 +223,6 @@ impl Job<'_> {
         .ok_or("withdrawn")
     }
 
-    // spec[impl helper.leased+2]
     async fn reserve_local(
         &self,
         model: &str,
@@ -267,7 +264,6 @@ impl Job<'_> {
     }
 }
 
-// spec[impl helper.call-cap]
 // Subscription clients have no dollar-limit flag. Count one token for
 // every byte of the complete serialized input, allow another 2,048 tokens
 // for client framing and use the local helper's output allowance. This is
@@ -599,7 +595,6 @@ mod tests {
         }
     }
 
-    // spec[verify helper.call-cap]
     #[test]
     fn admission_counts_the_instruction_complete_json_and_both_chapters() {
         let mut input = Input {
@@ -625,7 +620,6 @@ mod tests {
         assert!(estimated_usage(&input).is_none());
     }
 
-    // spec[verify helper.call-cap] spec[verify summary.media.context]
     #[tokio::test]
     async fn a_second_price_uses_the_bounded_excerpt_and_never_replaces_the_local_preview() {
         let request = format!(
@@ -756,7 +750,6 @@ mod tests {
         assert!(summary_failure("budget").is_none());
     }
 
-    // spec[verify summary.turn.automatic]
     #[test]
     fn one_missing_price_keeps_both_helper_orders_retryable() {
         use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
@@ -772,7 +765,6 @@ mod tests {
         }
     }
 
-    // spec[verify summary.turn.automatic]
     #[test]
     fn a_busy_authorized_helper_defers_the_status_while_a_signed_out_profile_does_not() {
         let host = vapor_proto::HostId("local-host".into());
@@ -850,7 +842,6 @@ mod tests {
         )
     }
 
-    // spec[verify helper.headroom] spec[verify helper.call-cap]
     #[test]
     fn only_complete_matching_codex_windows_can_back_a_small_estimate() {
         for primary in [true, false] {
@@ -907,7 +898,6 @@ mod tests {
         }
     }
 
-    // spec[verify helper.headroom] spec[verify helper.no-step-up]
     #[test]
     fn a_known_disjoint_meter_does_not_hide_gemini_or_authorize_a_mixed_limit() {
         let (mut a, mut report) = fixture(ProviderKind::Antigravity, true);

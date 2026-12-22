@@ -1,7 +1,6 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-// spec[verify app.music.project]
 // This script only runs inside the disposable wrapper created by
 // test-music-takes.py. The regular CLI resolves its scoped Files access.
 import assert from 'node:assert/strict';

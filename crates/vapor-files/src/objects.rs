@@ -376,7 +376,6 @@ impl Staged {
         let _lock = objects.admission_lock()?;
         self.publish_locked(objects, mime)
     }
-    // spec[impl files.immutable]
     pub(crate) fn publish_locked(mut self, objects: &Objects, mime: &str) -> io::Result<Facts> {
         if !Arc::ptr_eq(&self.dir, &objects.incoming) {
             return Err(io::Error::new(
@@ -470,7 +469,6 @@ mod tests {
         assert!(objects.incoming.entries().unwrap().is_empty());
     }
     #[test]
-    // spec[verify files.immutable]
     fn keyed_ids_and_corrupt_objects_are_never_substituted() {
         let d = Temp::new();
         let objects = Objects::open(&d.0).unwrap();

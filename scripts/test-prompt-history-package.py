@@ -42,7 +42,6 @@ def installed_import(extracted, root, env, parent_namespace, prompt):
         saved = json.loads(current().stdout)["items"]
         assert len(saved) == 1 and prompt in saved[0]["excerpt"] and "Synthetic reply" not in json.dumps(saved)
 
-        # spec[verify summary.turn.automatic] spec[verify routing.config.conditional-write+2]
         # These commands only use the default endpoint inside this private network.
         def settings(*args, body=None, reject=False):
             result = subprocess.run([extracted / "vapor", *args], cwd=root, env=env, capture_output=True,

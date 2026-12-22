@@ -1793,7 +1793,6 @@ mod tests {
 
     #[test]
     fn the_model_limit_menu_names_the_model_its_heading_names() {
-        // spec[verify session.rotation.none-left]
         let menu = |heading: &[&str]| {
             let mut rows = heading.to_vec();
             rows.extend_from_slice(&[

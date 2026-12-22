@@ -59,7 +59,6 @@ impl Client<'_> {
 
     /// Supply a requested object to a paired full replica. Take its signing
     /// key from the authenticated connection, never from a request field.
-    // spec[impl files.sync.encrypted-blocks+2]
     pub fn serve_file(&self, peer_sign_key: Digest, request: &DirectRequest<'_>) -> Result<Object> {
         // Refuse an unpaired link before revealing whether a key exists.
         self.direct_link(&peer_sign_key, request.anchor)?;
@@ -89,7 +88,6 @@ impl Client<'_> {
     /// A complete copy needs no network request. A missing object can come
     /// from an explicitly selected peer or the bound relay. The verified
     /// cache admits both sources through the same authenticated manifest.
-    // spec[impl files.sync.encrypted-blocks+2]
     pub fn open_file(
         &self,
         key: &str,

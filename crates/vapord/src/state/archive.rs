@@ -51,7 +51,6 @@ pub(crate) enum Outcome {
 }
 
 impl DaemonState {
-    // spec[impl session.archive.stop-before-close] spec[impl session.archive.close-owned-pane]
     pub(crate) async fn archive_selected(
         &self,
         id: &str,

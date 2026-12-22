@@ -437,7 +437,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.reread]
     #[cfg(unix)]
     #[test]
     fn retired_review_closes_the_pending_request_on_a_silent_socket() {
@@ -494,7 +493,6 @@ mod tests {
         assert_eq!(connection.into_inner().unwrap().read(&mut [0]).unwrap(), 0);
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_local_review_does_not_wait_for_an_unusable_body() {
         for (status, headers) in [

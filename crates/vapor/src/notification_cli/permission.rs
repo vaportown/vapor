@@ -195,7 +195,6 @@ fn now() -> Result<Timestamp, &'static str> {
     ))
 }
 
-// spec[impl notification.needs-you.declared]
 pub(super) async fn run(ask: &Ask) -> Result<i32, String> {
     let wrapper = std::env::var(crate::swap::SESSION_ID_ENV).map_err(|_| SESSION)?;
     let client = VaporClient::local_from_env()?;
@@ -259,7 +258,6 @@ async fn exchange(
     let expires = Timestamp::from_millis(now()?.millis() + ask.seconds * 1000);
     // Take the person's attention for the approval first, so only one agent
     // interrupts at a time. Waiting for the turn uses at most half the time.
-    // spec[impl person.ask.takes-attention]
     let turn = super::Turn::take(
         client,
         Some(ask.seconds / 2),

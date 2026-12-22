@@ -297,7 +297,6 @@ impl TuiState {
                 .as_ref()
                 .is_some_and(|r| r.prompt == self.draft)
     }
-    // spec[impl mission.keep.no-copy] spec[impl list.create-target]
     pub(super) fn open_kept(&mut self) -> Option<TuiAction> {
         let origin = self.kept_origin()?;
         if self.kept.shown.take().as_ref() != Some(&origin)
@@ -464,7 +463,6 @@ impl TuiState {
         }
         None
     }
-    // spec[impl mission.domain.prompt-into]
     pub(crate) fn choose_kept(&mut self, index: usize) {
         let Some(r) = self
             .kept

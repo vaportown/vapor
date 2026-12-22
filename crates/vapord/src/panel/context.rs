@@ -145,7 +145,6 @@ async fn verified_project(state: &DaemonState, task: &TaskRecord) -> Option<Stri
     .ok()?
 }
 
-// spec[impl field.agent.own-session-only]
 pub(super) async fn read(
     state: &DaemonState,
     panel: Panel,

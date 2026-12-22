@@ -27,7 +27,6 @@ type Result<T> = std::result::Result<T, &'static str>;
 /// the revision needed by every other command. A preview reserves one exact
 /// review at that revision. Another preview can replace it, so clients may
 /// need to show a fresh preview before they can share or open the file.
-// spec[impl app.native.local+3]
 pub fn execute(directory: &Path, request: AppsRequest) -> std::result::Result<AppsReply, String> {
     storage::execute(directory, request).map_err(String::from)
 }

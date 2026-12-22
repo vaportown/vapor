@@ -108,7 +108,6 @@ impl Tokens {
     }
 }
 
-// spec[impl helper.metered] spec[impl helper.tiers]
 pub(super) fn parse(bytes: &[u8], id: &str, input: &Input<'_>) -> Option<Attempt> {
     let mut lines = std::str::from_utf8(bytes).ok()?.lines();
     let final_line = lines.next_back()?;

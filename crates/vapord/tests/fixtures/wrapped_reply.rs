@@ -38,7 +38,6 @@ pub(super) fn configure(command: &mut portable_pty::CommandBuilder, cli: &Path) 
     command.env(CLIENT, cli);
 }
 
-// spec[verify files.agents.scoped-access]
 async fn panel(cli: &Path, wrong_session: bool) -> std::process::Output {
     let mut command = Command::new(cli);
     command
@@ -62,7 +61,6 @@ fn emit(text: &str) {
     std::io::stdout().flush().unwrap();
 }
 
-// spec[verify ui.terminal.parity]
 pub(super) async fn provider() -> bool {
     let Some(cli) = std::env::var_os(CLIENT) else {
         return false;

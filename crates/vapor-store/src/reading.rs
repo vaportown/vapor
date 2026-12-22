@@ -302,7 +302,6 @@ fn validate(
     Ok(())
 }
 
-// spec[impl library.search.chunks-structured] spec[impl library.search.heading-path]
 fn index(db: &SqliteConn, value: &Item) -> Result<(), String> {
     let mut ordinal = 0_u64;
     let mut bytes = 0;
@@ -338,7 +337,6 @@ fn index(db: &SqliteConn, value: &Item) -> Result<(), String> {
     Ok(())
 }
 
-// spec[impl library.item.unkept-agent-save] spec[impl library.reader.markdown]
 fn save(
     db: &SqliteConn,
     scope: &Scope,
@@ -531,7 +529,6 @@ impl VaporStore {
         })
     }
 
-    // spec[impl library.capture.prompt-links+2] spec[impl library.capture.per-writing-limit]
     pub fn reading_capture(
         &self,
         scope: &Scope,
@@ -566,7 +563,6 @@ impl VaporStore {
     }
 
     /// Agent IDs come from host authentication, never from a request's document fields.
-    // spec[impl library.agent.save]
     pub fn reading_save(
         &self,
         scope: &Scope,
@@ -585,7 +581,6 @@ impl VaporStore {
         self.reading_lookup(|db| Ok(read(db, scope, id)?.map(|(value, _)| value)))
     }
 
-    // spec[impl library.reader.summary]
     pub fn reading_edit(
         &self,
         scope: &Scope,
@@ -762,7 +757,6 @@ impl VaporStore {
 
     /// Literal Unicode terms must match the same passage or its source metadata.
     /// The subquery chooses just one passage per item, never crossing PDF pages.
-    // spec[impl library.reader.search]
     pub fn reading_list(&self, scope: &Scope, filter: &Filter) -> Result<Vec<Hit>, String> {
         self.list_readings(scope, filter, false)
     }
@@ -954,7 +948,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify library.item.unkept-agent-save] spec[verify library.agent.save]
     fn suggestions_never_merge_into_saved_work_or_expose_authority() {
         let (db, scope) = fixture();
         let page = material("https://arxiv.org/abs/2401.12345");
@@ -1013,7 +1006,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify library.reader.summary]
     fn agent_edits_require_review_of_both_the_original_and_proposal() {
         let (db, scope) = fixture();
         let base = db
@@ -1094,7 +1086,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify library.reader.markdown] spec[verify library.reader.search]
     fn scope_separates_records_search_and_mutation_even_for_matching_ids() {
         let (db, scope) = fixture();
         let page = material("https://www.example.org/story?utm_source=example#top");
@@ -1137,7 +1128,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify library.capture.prompt-links+2] spec[verify library.capture.per-writing-limit]
     fn disabled_and_reenabled_capture_cannot_replay_prior_prompt() {
         let (db, scope) = fixture();
         let key = &scope.host;
@@ -1194,8 +1184,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify library.reader.markdown] spec[verify library.reader.search]
-    // spec[verify library.search.heading-path] spec[verify library.search.chunks-structured]
     fn search_preserves_page_and_heading_and_requires_terms_in_one_passage() {
         let (db, scope) = fixture();
         let mut paper = material("https://example.org/manual.pdf");
@@ -1233,7 +1221,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify library.reader.summary] spec[verify library.reader.search]
     fn edit_and_forget_replace_the_index_in_the_same_transaction() {
         let (db, scope) = fixture();
         let page = material("https://example.org/story");

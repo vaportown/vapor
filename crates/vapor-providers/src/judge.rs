@@ -258,7 +258,6 @@ impl Default for JudgeConfig {
 }
 
 impl JudgeConfig {
-    // spec[impl approval-request.judge.unavailable]
     // A single judge keeps its full timeout. Additional judges share one
     // reserve, even when many models or harnesses are configured.
     fn remote_budget(&self) -> Duration {
@@ -1171,7 +1170,6 @@ const OUTPUT_CLOSED: &str = "the reviewer closed its output";
 const OUTPUT_TIMEOUT: &str = "timed out waiting for the reviewer's output";
 const OUTPUT_LIMIT: &str = "the reviewer exceeded its output limit";
 
-// spec[impl approval-request.reread]
 // Keep the request's lifetime separate from the session's standby. When a
 // menu leaves review, its worker goes away without clearing the next one.
 impl<'a> Review<'a> {
@@ -1196,7 +1194,6 @@ impl<'a> Review<'a> {
             .ok_or_else(|| "The request left review.".to_owned())
     }
 
-    // spec[impl approval-request.judge.unavailable]
     // A helper can close stdin and keep stdout open. Only a complete
     // write and flush can acknowledge the question. Both callers drain
     // output concurrently so a full pipe cannot block the writer.
@@ -1248,7 +1245,6 @@ impl<'a> Review<'a> {
         })
     }
 
-    // spec[impl approval-request.judge.unavailable]
     // A complete decision that crosses the deadline while we verify
     // delivery must leave the request to the person. Retrying here could
     // replace a request for help with another reviewer's approval.
@@ -1341,7 +1337,6 @@ fn run_judge_with(
     try_judges(config, review, failures, pool, run, Instant::now)
 }
 
-// spec[impl approval-request.judge.any-harness+2]
 fn attempt_budget(
     share: Duration,
     remaining: Duration,
@@ -1389,7 +1384,6 @@ fn try_judges_for<'a, T, I: Iterator<Item = (&'a AccountRecord, bool)>>(
     mut run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Attempt<T>,
     clock: impl Fn() -> Instant,
 ) -> Result<(T, ApprovalJudge), ReviewFailure> {
-    // spec[impl approval-request.judge.unavailable]
     // Both passes use the same pool snapshot and quota timestamp. Count
     // only runnable choices, without retaining every choice's harness list.
     let start = clock();
@@ -1592,7 +1586,6 @@ fn try_local_ml_judge_at(
     }
     // Only a 200 can carry a verdict. A failed local service can leave its
     // response open after sending the status, delaying the next judge.
-    // spec[impl approval-request.judge.unavailable]
     let post = |path: &str, body: &[u8], timeout| {
         vapor_os::unix_http::post_json_with_body_if(
             socket,
@@ -1859,7 +1852,6 @@ fn spawn_standby(
     })
 }
 
-// spec[impl approval-request.judge.unavailable]
 // One decoder owns the pipe from startup through the reply. The writer
 // holds back the prompt's newline until its payload is written and this
 // reader has drained every byte already waiting in the pipe.
@@ -1987,7 +1979,6 @@ impl Read for StandbyReader<'_> {
     }
 }
 
-// spec[impl approval-request.judge.unavailable]
 // An error ends a standby attempt even if the worker reports it during
 // startup. Codex runs in a separate process with its own retry protocol.
 fn standby_event(provider: ProviderKind, frame: &Value) -> Result<Option<&str>, &'static str> {
@@ -2355,7 +2346,6 @@ fn step_identity(frame: &Value) -> Result<[Option<Value>; 2], &'static str> {
     Ok([field("step_index")?, field("step_id")?])
 }
 
-// spec[impl approval-request.judge.unavailable]
 // The first finished response can supply the verdict without waiting for
 // a redundant schema turn. Only deltas from that step belong to it.
 #[cfg(test)]
@@ -2623,7 +2613,6 @@ fn parse_codex_jsonl_with<T: PartialEq>(
     }
 }
 
-// spec[impl approval-request.judge.unavailable]
 // Older clients can omit a status. When a result supplies one, a decision
 // inside it cannot override a failed, cancelled, or unfinished attempt.
 fn review_status(frame: &Value) -> Result<(), String> {
@@ -2900,7 +2889,6 @@ fn review_object(
     })
 }
 
-// spec[impl approval-request.judge.unavailable]
 // A single-shot client can report a final failure and stall while exiting.
 // Only a failure can end the wait early. A verdict needs the complete
 // output, a successful exit, and the input receipt.
@@ -3543,7 +3531,6 @@ mod tests {
 
     #[test]
     fn prewarm_rechecks_after_lookup_before_local_enrollment_and_after_spawn() {
-        // spec[verify approval-request.reread]
         use std::cell::Cell;
         for retire in 0..=3 {
             let lookups = Cell::new(0);
@@ -3715,7 +3702,6 @@ mod tests {
         assert!(matches!(verdict, Verdict::Approve { .. }));
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn failed_stream_results_do_not_authorize_a_decision() {
         use serde_json::json;
@@ -3761,7 +3747,6 @@ mod tests {
         assert!(accepted.is_empty(), "{accepted:?}");
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn an_invalid_final_result_cannot_restore_an_unfinished_response() {
         let active = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"decision\":\"approve\",\"rationale\":\"draft\"}"}}"#;
@@ -3778,7 +3763,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_failed_response_step_stops_before_the_next_line() {
         for state in ["ERROR", "FAILED", "CANCELLED"] {
@@ -3791,7 +3775,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn an_error_subtype_ends_a_one_shot_review_but_preserves_raw_usage() {
         let result = br#"{"type":"result","subtype":"error_max_turns","structured_output":{"decision":"approve","rationale":"Tests."},"usage":{"output_tokens":12}}"#;
@@ -3804,7 +3787,6 @@ mod tests {
         assert!(review_verdict(result).is_err());
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn codex_only_uses_the_decision_in_a_successful_message_or_result() {
         let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
@@ -3825,7 +3807,6 @@ mod tests {
         assert!(parse_codex_jsonl(recovered.as_bytes()).is_ok());
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_new_response_cannot_finish_a_different_step() {
         let first = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"decision\":\"approve\","}}"#;
@@ -3845,7 +3826,6 @@ mod tests {
         assert!(parse_codex_jsonl(repeated).is_err());
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_result_after_a_codex_message_cannot_reuse_the_message() {
         let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Earlier.\"}"}}"#;
@@ -3859,7 +3839,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn duplicate_review_fields_are_ambiguous_even_inside_a_result() {
         let cases = [
@@ -3894,7 +3873,6 @@ mod tests {
         assert!(parse_codex_jsonl(codex).is_err());
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_completed_step_can_only_use_its_own_deltas() {
         let partial = r#"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"ACTIVE","text_delta":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
@@ -3916,7 +3894,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_final_error_cannot_hide_an_earlier_reviewer_rejection() {
         let tool = r#"{"type":"item.started","item":{"type":"command_execution"}}"#;
@@ -3939,7 +3916,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_review_has_one_answer_and_one_completion() {
         let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Earlier.\"}"}}"#;
@@ -3968,7 +3944,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn ambiguous_frames_cannot_hide_an_early_reply_or_stall_at_exit() {
         let duplicate = br#"{"type":"result","type":"init","status":"ERROR","status":"SUCCESS"}"#;
@@ -3988,7 +3963,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_step_id_must_be_consistent_even_outside_the_update() {
         let first = r#"{"event":"step_update","step_id":"one","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
@@ -4009,7 +3983,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_terminal_answer_supersedes_a_model_warning() {
         let warning = r#"{"type":"error","message":"unknown model"}"#;
@@ -4031,7 +4004,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_terminal_failure_uses_the_same_event_order_before_and_after_exit() {
         let closed = r#"{"type":"turn.completed"}"#;
@@ -4045,7 +4017,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn an_interrupted_turn_returns_without_using_its_draft() {
         let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
@@ -4070,7 +4041,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn nested_results_cannot_override_their_own_envelope() {
         let approve = serde_json::json!({"decision":"approve","rationale":"Tests."});
@@ -4095,7 +4065,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_broken_frame_stops_at_the_first_impossible_line_break() {
         for prefix in ["{\n", "{\"type\":\r\n", "{\"nested\":[1,\n"] {
@@ -4110,7 +4079,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_broken_frame_rejects_an_invalid_suffix_on_a_live_pipe() {
         for (provider, event) in [
@@ -4136,7 +4104,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_broken_frame_rejects_a_trailer_after_a_final_answer_without_waiting_for_exit() {
         let event =
@@ -4150,7 +4117,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_broken_frame_cannot_add_text_to_a_codex_item() {
         let event = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
@@ -4161,7 +4127,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn record_padding_rejects_impossible_utf8_or_text_without_waiting() {
         let item = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
@@ -4188,7 +4153,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_single_object_cannot_start_with_non_json_padding() {
         let answer = r#"{"decision":"approve","rationale":"Tests."}"#;
@@ -4213,7 +4177,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_single_object_cannot_be_the_start_of_an_event_stream() {
         for first in [r#"{"type":"thread.started"}"#, r#"{"type":"turn.started"}"#] {
@@ -4226,7 +4189,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_single_text_wrapper_keeps_its_prefix_and_all_trailer_lines() {
         let answer = r#"{"decision":"approve","rationale":"Tests."}"#;
@@ -4242,7 +4204,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn record_padding_matches_the_final_decoders() {
         let answer =
@@ -4268,7 +4229,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn record_padding_after_a_live_step_must_lead_to_an_object() {
         let active = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"draft"}}"#;
@@ -4282,7 +4242,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn record_padding_preserves_banners_and_next_events_across_reads() {
         let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
@@ -4298,7 +4257,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_framed_answer_preserves_legal_terminators_on_both_readers() {
         let answer =
@@ -4325,7 +4283,6 @@ mod tests {
         assert_eq!(read_final_output(&raw[..], Purpose::Raw).unwrap(), raw);
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_failed_item_needs_no_further_output() {
         for event in [
@@ -4344,7 +4301,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_cold_result_rejects_failure_before_eof_or_a_newline() {
         for body in [
@@ -4364,7 +4320,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_cold_result_preserves_multiline_answers_and_checks_the_tail() {
         let answer = serde_json::json!({
@@ -4402,7 +4357,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_complete_failure_needs_no_final_line_break() {
         let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
@@ -4421,7 +4375,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn an_unframed_error_cannot_request_a_retry() {
         let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
@@ -4457,7 +4410,6 @@ mod tests {
         )
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_warm_failure_needs_no_final_line_break() {
         for (provider, data) in [
@@ -4488,7 +4440,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_warm_answer_needs_a_complete_frame() {
         struct Broken;
@@ -4520,7 +4471,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_warm_response_cannot_cross_steps_while_the_pipe_stays_open() {
         let stream = concat!(
@@ -4584,7 +4534,6 @@ mod tests {
         assert!(try_local_ml_judge_at(Path::new("/"), &prompt, Review::ALWAYS).is_none());
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn codex_jsonl_rejects_a_verdict_from_a_failed_turn() {
         let jsonl = concat!(
@@ -4755,7 +4704,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn retired_review_drops_a_reply_when_the_request_changes_during_receive() {
         let (tx, rx) = mpsc::channel();
@@ -4820,7 +4768,6 @@ mod tests {
         assert!(unused.slot.upgrade().is_none());
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn an_expired_review_leaves_the_next_ticket_usable() {
         let owner = JudgeStandby::default();
@@ -4861,7 +4808,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn retired_review_stops_before_selecting_another_harness() {
         let mut standby = JudgeStandby {
@@ -4894,7 +4840,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn retired_review_does_not_retry_after_an_interrupted_attempt() {
         let config = JudgeConfig {
@@ -4936,7 +4881,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn retired_review_leaves_queued_stream_output_unread() {
         let mut worker = standby_fixture("printf x; printf x >&2; kill -STOP $$");
@@ -4951,7 +4895,6 @@ mod tests {
         assert_eq!(marker, *b"x");
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn retired_review_cannot_start_an_isolated_helper() {
         let command = Command::new("/missing-review-fixture");
@@ -4964,7 +4907,6 @@ mod tests {
         assert_eq!(result.unwrap_err(), "The request left review.");
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn retired_review_cannot_use_a_local_reply_or_fall_back() {
         for answered in [true, false] {
@@ -5003,7 +4945,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn retired_review_ends_an_isolated_helper_after_spawn() {
         let live = std::cell::Cell::new(true);
@@ -5016,7 +4957,6 @@ mod tests {
         assert_eq!(result.unwrap_err(), "The request left review.");
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn missing_and_limited_judges_do_not_shorten_an_available_review() {
         let config = JudgeConfig::default();
@@ -5048,7 +4988,6 @@ mod tests {
         assert_eq!(attempts, [(codex.id, Duration::from_secs(30))]);
     }
 
-    // spec[verify approval-request.judge.any-harness+2]
     #[test]
     fn a_fast_failure_can_retry_across_a_whole_second_boundary() {
         let share = Duration::from_secs(25) / 3;
@@ -5058,7 +4997,6 @@ mod tests {
         assert_eq!(attempt_budget(share, left, 5, false, 0), None);
     }
 
-    // spec[verify approval-request.judge.any-harness+2]
     #[test]
     fn two_timeouts_leave_a_longer_turn_for_the_next_model() {
         let share = Duration::from_secs(15);
@@ -5069,7 +5007,6 @@ mod tests {
         assert_eq!(budget(share / 2, 1, false, 2), Some(share / 2));
     }
 
-    // spec[verify approval-request.judge.any-harness+2]
     #[test]
     fn scheduling_time_cannot_cost_a_turn_at_the_attempt_floor() {
         let ready: Vec<_> = (0..4)
@@ -5122,7 +5059,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_sub_millisecond_share_can_expire_without_losing_the_deadline() {
         let mut config = JudgeConfig::default();
@@ -5145,7 +5081,6 @@ mod tests {
         assert!(matches!(result, Err(ReviewFailure::Deadline(_))));
     }
 
-    // spec[verify approval-request.judge.any-harness+2]
     #[test]
     fn a_choice_splits_its_share_between_harnesses_and_stops_on_a_decision() {
         let config = JudgeConfig::default().effective_for(OversightLevel::Elevated);
@@ -5185,7 +5120,6 @@ mod tests {
         assert_eq!(attempts, [(first.id, 11_250), (second.id, 22_250)]);
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_stuck_worker_cannot_start_a_backup_after_the_whole_window() {
         let config = JudgeConfig::default();
@@ -5208,7 +5142,6 @@ mod tests {
         assert!(matches!(result, Err(ReviewFailure::Deadline(_))));
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn deadline_detection_does_not_depend_on_the_provider_message() {
         let fixture = account("claude:review", ProviderKind::Claude);
@@ -5236,7 +5169,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewers_share_only_the_time_left_after_lookup() {
         let fixture = account("claude:review", ProviderKind::Claude);
@@ -5284,7 +5216,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn silent_judges_share_a_deadline_and_pass_unused_time_to_the_next() {
         use std::cell::Cell;
@@ -5327,7 +5258,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn no_receipt_and_a_late_receipt_are_different_failures() {
         let deadline = Instant::now();
@@ -5353,7 +5283,6 @@ mod tests {
         assert!(matches!(late, Err(ReviewFailure::Deadline(_))));
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn a_takeover_after_receipt_discards_the_answer() {
         let (sent, receipt) = mpsc::channel();
@@ -5367,7 +5296,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn the_last_delivery_check_cannot_turn_a_decision_into_a_retry() {
         let config = JudgeConfig::default();
@@ -5411,7 +5339,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn a_late_verdict_cannot_answer_or_trigger_another_judge() {
         let fixture = account("claude:review", ProviderKind::Claude);
@@ -5663,7 +5590,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn exiting_does_not_give_a_reviewer_more_time_to_answer() {
         let (sent, output) = mpsc::channel();
@@ -5674,7 +5600,6 @@ mod tests {
         assert!(output.try_recv().is_ok());
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_input_stops_before_delivery_when_the_budget_is_spent() {
         let mut child = Command::new("cat")
@@ -5722,7 +5647,6 @@ mod tests {
         )
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn standby_cannot_drop_a_broken_startup_event_before_a_later_answer() {
         let answer =
@@ -5740,7 +5664,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn standby_does_not_wait_for_a_newline_after_a_failure_during_startup() {
         for (provider, error) in [
@@ -5757,7 +5680,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn standby_reports_the_same_failure_on_either_side_of_delivery() {
         for (provider, error, answer) in [
@@ -5781,7 +5703,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn standby_rejects_answers_that_start_before_the_question() {
         for (provider, reply) in [
@@ -5818,7 +5739,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn standby_accepts_split_control_messages_before_a_current_reply() {
         let init = concat!(
@@ -5903,7 +5823,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn standby_failure_does_not_wait_for_a_blocked_flush() {
         let mut worker =
@@ -5916,7 +5835,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn standby_requires_a_receipt_even_for_a_complete_answer() {
         let mut worker = standby_fixture(
@@ -5941,7 +5859,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn standby_notices_a_failed_flush_on_a_quiet_stream() {
         let mut worker = standby_fixture("printf x >&2; kill -STOP $$");
@@ -5974,7 +5891,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify approval-request.judge.unavailable]
     fn standby_rejects_a_failure_before_the_worker_reads_its_input() {
         let mut worker = standby_fixture(
             r#"
@@ -6063,7 +5979,6 @@ mod tests {
         assert_eq!(result.rationale(), "current");
     }
 
-    // spec[verify helper.vendor-setting]
     #[test]
     fn a_refused_digest_does_not_write_to_the_started_process() {
         let dir = PrivateTempDir::create().unwrap();
@@ -6132,7 +6047,6 @@ mod tests {
         assert_eq!(result.unwrap_err(), "the reviewer closed its input");
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_cannot_hide_the_last_event_at_the_byte_limit() {
         let mut data = serde_json::json!({
@@ -6161,7 +6075,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_failure_ends_review_before_the_client_exits() {
         // No timer drives the fixture. The client acknowledges input, reports
@@ -6188,7 +6101,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_closure_without_a_reply_ends_review() {
         let mut command = Command::new("sh");
@@ -6210,7 +6122,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_needs_a_complete_first_frame_after_startup() {
         let frame =
@@ -6240,7 +6151,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_distinguishes_final_failures_from_recoverable_errors() {
         // The returned diagnostic stays independent of the client's text.
@@ -6260,7 +6170,6 @@ mod tests {
         ));
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_keeps_the_same_allowance_across_partial_lines() {
         let mut bytes = &b"one\nlast\n"[..];
@@ -6276,7 +6185,6 @@ mod tests {
         assert_eq!(read_frame(&mut short, &mut Vec::new()), Err(OUTPUT_LIMIT));
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_rejects_a_broken_tail_after_a_valid_codex_message() {
         let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"ok\"}"}}"#;
@@ -6295,7 +6203,6 @@ mod tests {
         ));
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_with_setup_only_cannot_keep_a_dead_review_alive() {
         let mut command = Command::new("sh");
@@ -6320,7 +6227,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_rejection_wins_over_a_stale_model_warning() {
         let answer = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"ok\"}"}}"#;
@@ -6362,7 +6268,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_requires_the_latest_answer_to_finish() {
         let answer = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"ok\"}"}}"#;
@@ -6383,7 +6288,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_completion_must_match_the_open_item() {
         let open = r#"{"type":"item.started","item":{"id":"b","type":"message"}}"#;
@@ -6395,7 +6299,6 @@ mod tests {
         assert!(parse_codex_jsonl(stream.as_bytes()).is_ok());
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_cannot_reuse_an_answer_across_turns() {
         let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"ok\"}"}}"#;
@@ -6404,7 +6307,6 @@ mod tests {
         assert!(parse_codex_jsonl(format!("{new_turn}\n{message}").as_bytes()).is_ok());
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_early_failure_preserves_prior_protocol_errors() {
         let stream = br#"{"type":"item.started","item":{"type":"command_execution"}}
@@ -6416,7 +6318,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_bad_answer_supersedes_a_model_warning() {
         let warning = r#"{"type":"error","message":"unknown model"}"#;
@@ -6432,7 +6333,6 @@ mod tests {
         );
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[test]
     fn reviewer_output_intermediate_error_cannot_end_a_recovered_turn() {
         let stream = br#"{"type":"error","is_error":true,"message":"retrying"}
@@ -6444,7 +6344,6 @@ mod tests {
         ));
     }
 
-    // spec[verify mission.system.receipt] spec[verify approval-request.judge.unavailable]
     #[test]
     fn raw_digest_transport_keeps_metered_errors_on_successful_exit() {
         let receipt = serde_json::json!({

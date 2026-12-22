@@ -819,7 +819,6 @@ mod tests {
         assert_eq!(ranked[1].id, AccountId("loaded".into()));
     }
 
-    // spec[ref session.rotation.at-limit]
     #[test]
     fn a_hold_never_spends_an_earned_reset() {
         let mut current = make_account("paused", ProviderKind::Claude);

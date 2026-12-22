@@ -157,7 +157,6 @@ impl History {
 }
 
 impl TuiState {
-    // spec[impl mission.reference.host-qualified+2]
     pub fn pass_request(&self) -> Option<&Request> {
         let request = self.mission_history.pending.as_ref()?;
         (self.workspace == WorkspaceTab::Missions

@@ -337,7 +337,6 @@ impl Spaces {
         Ok(())
     }
 
-    // spec[impl shared-space.post.preview]
     fn send(&mut self, transport: SpaceTransport) -> Result<Job, String> {
         let review = self.review.as_mut().ok_or(INVALID)?;
         let bytes = serde_json::to_vec(&review.command).map_err(|_| INVALID)?;

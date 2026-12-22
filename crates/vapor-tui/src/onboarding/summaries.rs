@@ -4,7 +4,6 @@
 use crossterm::event::KeyCode;
 use ratatui::text::Line;
 
-// spec[impl summary.final.fallback] spec[impl helper.vendor-setting]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummarySetup {
     pub host: String,

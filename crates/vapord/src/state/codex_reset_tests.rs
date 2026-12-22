@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Resume a synthetic provider reply after each edit. No process, credit, or journal is needed.
-//! spec[verify harness.identity.not-fungible]
 
 use super::*;
 use vapor_proto::UsageSnapshot;
@@ -324,7 +323,6 @@ async fn notices(
     received
 }
 
-// spec[verify harness.identity.not-fungible]
 #[tokio::test]
 async fn a_stored_probe_cannot_publish_a_withdrawn_offer() {
     let (state, row, revision) = fixture(None).await;
@@ -401,7 +399,6 @@ async fn only_a_fresh_probe_announces_an_offer() {
     );
 }
 
-// spec[verify harness.identity.not-fungible]
 #[tokio::test]
 async fn a_delayed_enrollment_never_announces_a_replaced_or_withdrawn_offer() {
     for replaced in [false, true] {

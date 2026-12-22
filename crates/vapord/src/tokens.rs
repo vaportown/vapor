@@ -308,7 +308,6 @@ impl TokenNotes {
 mod tests {
     use super::*;
 
-    // spec[verify trigger.owner.from-token]
     #[test]
     fn a_token_resolves_only_to_the_writer_and_session_it_was_issued_for() {
         let notes = TokenNotes::default();

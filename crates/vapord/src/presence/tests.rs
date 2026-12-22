@@ -41,13 +41,6 @@ fn state_of(fast: FastFacts, devices: DeviceFacts) -> State {
     classify(true, &fast, &devices).0
 }
 
-// spec[verify person.presence.precedence]
-// spec[verify person.presence.away]
-// spec[verify person.presence.on-call]
-// spec[verify person.presence.sharing]
-// spec[verify person.presence.watching]
-// spec[verify person.presence.typing]
-// spec[verify person.presence.idle]
 #[test]
 fn each_state_holds_and_the_first_wins() {
     assert_eq!(state_of(present(), quiet()), State::Available);
@@ -130,7 +123,6 @@ fn each_state_holds_and_the_first_wins() {
     );
 }
 
-// spec[verify person.presence.unread-is-busy]
 #[test]
 fn an_unread_busy_probe_counts_as_present_and_is_named() {
     let (state, unread) = classify(
@@ -187,7 +179,6 @@ fn an_unread_busy_probe_counts_as_present_and_is_named() {
     );
 }
 
-// spec[verify person.presence.unknown]
 #[test]
 fn no_session_or_no_probe_reads_unknown() {
     let no_gui = FastFacts {
@@ -211,8 +202,6 @@ fn at(ms: u64) -> Timestamp {
     Timestamp::from_millis(ms)
 }
 
-// spec[verify person.presence.change-event]
-// spec[verify person.presence.settle]
 #[test]
 fn a_change_is_recorded_once_it_settles_and_a_burst_records_nothing() {
     let settle = SETTLE.as_millis() as u64;
@@ -281,9 +270,6 @@ async fn get(app: &axum::Router, path: &str) -> (u16, serde_json::Value) {
     (status, serde_json::from_slice(&body).unwrap_or_default())
 }
 
-// spec[verify person.presence.one-reading]
-// spec[verify person.presence.coarse]
-// spec[verify person.presence.fields]
 #[tokio::test]
 async fn the_route_serves_only_the_coarse_reading() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);
@@ -319,7 +305,6 @@ async fn the_route_serves_only_the_coarse_reading() {
     }
 }
 
-// spec[verify person.presence.wait]
 #[tokio::test]
 async fn a_wait_answers_when_the_state_arrives_or_at_its_limit() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);
@@ -355,7 +340,6 @@ async fn a_wait_ends_at_its_limit_with_the_state_then() {
     assert_eq!((status, body["state"].as_str()), (200, Some("away")));
 }
 
-// spec[verify person.presence.stays-on-host]
 #[tokio::test]
 async fn presence_never_reaches_the_relay() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);

@@ -105,7 +105,6 @@ async fn main() {
     }
 }
 
-// spec[verify ui.terminal.parity]
 // No local token exists in the fixture. Every case stops before a request.
 async fn check_history_profile(cli_path: &Path) {
     let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
@@ -232,8 +231,6 @@ enum Terminal {
     Wrapper,
 }
 
-// spec[ref ui.terminal.parity]
-// spec[verify platform.launch.mvp]
 // Native PTYs catch platform input and raw-mode failures that rendering
 // to an in-memory buffer cannot detect. The parent clears the environment
 // and points profile folders at a temporary directory.

@@ -173,7 +173,6 @@ fn print(reading: &Reading, json: bool) -> Result<(), String> {
 }
 
 /// Runs `vapor presence ...` and returns the exit code.
-// spec[impl person.presence.wait]
 pub async fn run(args: &[String]) -> Result<i32, String> {
     let command = parse(args)?;
     let (until, timeout, json) = match command {

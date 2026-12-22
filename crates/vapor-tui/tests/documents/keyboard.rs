@@ -8,7 +8,6 @@ use super::{
 };
 use std::time::Instant;
 
-// spec[verify ui.focus.navigation] spec[verify ui.action.gesture]
 #[test]
 fn keyboard_focus_keeps_session_buttons_out_of_the_note_draft() {
     use super::{activate_label, chapter_frame_at, click_label, pin_reading_tab, reading_reply};
@@ -107,7 +106,6 @@ fn keyboard_focus_keeps_session_buttons_out_of_the_note_draft() {
     assert!(state.draft.is_empty());
 }
 
-// spec[verify ui.focus.navigation] spec[verify ui.action.gesture]
 #[test]
 fn tab_focuses_a_visible_forum_thread_without_opening_it() {
     use KeyCode as Key;
@@ -216,8 +214,6 @@ fn tab_focuses_a_visible_forum_thread_without_opening_it() {
     assert!(reordered.forum_thread.is_none());
 }
 
-// spec[verify ui.terminal.responsive] spec[verify ui.navigation.compact-detail]
-// spec[verify ui.focus.navigation] spec[verify ui.focus.prompt]
 #[test]
 fn keyboard_focus_follows_the_editor_grid_and_picker_across_resizes() {
     use vapor_proto::panel::Panel;
@@ -397,7 +393,6 @@ fn keyboard_preserves_the_typed_prompt_and_undo_across_search() {
     assert!(state.draft.is_empty());
 }
 
-// spec[verify ui.focus.navigation] spec[verify ui.action.gesture]
 #[test]
 fn guide_scrolls_without_borrowing_the_selection_or_typing_in_the_draft() {
     use KeyCode as Key;
@@ -525,7 +520,6 @@ fn guide_scrolls_without_borrowing_the_selection_or_typing_in_the_draft() {
     assert!(resume.contains("Run tests?"), "{resume}");
 }
 
-// spec[verify session.live.steer]
 #[test]
 fn steer_only_the_advertised_turn_and_keep_the_correction_on_refusal() {
     use vapor_proto::session_input::{Availability, Phase, Receipt, Target, Timing};
@@ -623,7 +617,6 @@ fn steer_only_the_advertised_turn_and_keep_the_correction_on_refusal() {
     );
 }
 
-// spec[verify session.live.queue]
 #[test]
 fn follow_ups_keep_their_own_receipts_and_one_editable_draft() {
     use crossterm::event::KeyModifiers;

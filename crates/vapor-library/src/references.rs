@@ -71,7 +71,6 @@ fn add(chips: &mut Vec<Chip>, text: &str, title: &str) {
     chips.push(Chip { target, label });
 }
 
-// spec[impl library.reader.chip]
 pub fn readings(markdown: &str) -> Vec<Chip> {
     parse(markdown, false)
 }
@@ -163,7 +162,6 @@ mod tests {
         assert_eq!(citation_label("https://example.org"), None);
     }
 
-    // spec[verify library.reader.chip]
     #[test]
     fn chips_skip_code_private_urls_images_and_malformed_references() {
         let input = "https://localhost/ [admin](https://user@example.org/) `https://example.org/code`\n\n![skip](https://example.org/img) [not a reading](vapor://library/nope)\n\n```\nhttps://example.org/log\n```";

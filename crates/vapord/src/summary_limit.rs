@@ -58,7 +58,6 @@ fn waiting(
 }
 
 impl Job<'_> {
-    // spec[impl summary.turn.automatic]
     pub(super) async fn note_estimate_limit(
         &self,
         next_id: &str,
@@ -128,7 +127,6 @@ impl Job<'_> {
 mod tests {
     use super::*;
 
-    // spec[verify summary.turn.automatic]
     #[test]
     fn only_a_verified_terminal_successor_after_consent_can_advance_the_lane() {
         let previous = DigestSource {
@@ -191,7 +189,6 @@ mod tests {
         ));
     }
 
-    // spec[verify summary.turn.automatic] spec[verify summary.chapter.context]
     #[test]
     fn status_unlocks_the_next_digest_without_becoming_its_context() {
         const HOST: &str = "local";
@@ -245,7 +242,6 @@ mod tests {
         assert_eq!(lane[0].short_turn, ABOVE_LIMIT);
     }
 
-    // spec[verify summary.chapter.context]
     #[test]
     fn status_is_not_chapter_content_and_the_original_remains_available() {
         let latest = "The previous turn published the changes.";

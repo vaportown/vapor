@@ -591,7 +591,6 @@ fn a_replica_cannot_supply_or_replace_a_local_launch_attachment() {
 
 #[test]
 fn a_provider_receipt_identifies_the_requested_provider_after_rotation() {
-    // spec[ref writing.send.once-per-request]
     let db = VaporStore::open_in_memory(HOST).unwrap();
     let key = |provider: Option<&str>, action: &str| {
         let mut body = serde_json::json!({

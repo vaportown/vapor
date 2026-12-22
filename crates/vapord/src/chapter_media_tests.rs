@@ -24,7 +24,6 @@ fn source() -> serde_json::Value {
     })
 }
 
-// spec[verify summary.media.context] spec[verify summary.reader.recovery]
 #[tokio::test]
 async fn originals_keep_order_and_media_without_prompts_or_earlier_bindings() {
     let state = DaemonState::new(vapor_core::RoutingPolicy::default(), None, None);
@@ -72,7 +71,6 @@ async fn originals_keep_order_and_media_without_prompts_or_earlier_bindings() {
     }
 }
 
-// spec[verify summary.media.extract]
 #[tokio::test]
 async fn attachment_requires_matching_id_revision_and_captured_format() {
     let state = DaemonState::new(vapor_core::RoutingPolicy::default(), None, None);

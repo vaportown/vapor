@@ -6,7 +6,6 @@ use super::{HlcStamp, SqlVal, SqliteConn, SyncChange, Value};
 
 /// Only sequenced relay rows reach this path. At a colliding fence the accepted
 /// claim owns the slot, even when the refused edit had a later local clock.
-// spec[impl forum.hold.stale-fence]
 pub(super) fn canonical_claim(conn: &SqliteConn, incoming: &SyncChange) -> Result<bool, String> {
     Ok(!conn.query_cached(
         "SELECT 1 FROM plugin_forum__tasks t WHERE t.id=?1 AND (
@@ -103,7 +102,6 @@ pub(super) fn merge(
 /// A title-only edit can cross a claim if its original title stamp is unchanged.
 /// Hold every other conflict for inspection. The sparse rebase cannot reassert
 /// an old holder, status, deadline or dependency.
-// spec[impl forum.hold.stale-fence]
 pub(super) fn rebase_title(conn: &SqliteConn, pk: &str, cursor: i64) -> Result<(), String> {
     let rows = conn.query_cached(
         "SELECT c.local_seq,c.op_json,t.fence,f.stamp,t.project

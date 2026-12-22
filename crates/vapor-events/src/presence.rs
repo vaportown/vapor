@@ -13,7 +13,6 @@ use crate::Timestamp;
 pub const CHANGED: &str = "machine.presence.changed";
 
 /// Whether the person at the host is free to be interrupted, most busy first.
-// spec[impl person.presence.coarse]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -107,7 +106,6 @@ pub enum Signal {
 }
 
 /// One presence reading.
-// spec[impl person.presence.fields]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reading {
     pub state: State,

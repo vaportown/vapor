@@ -141,7 +141,6 @@ impl Take {
     }
 }
 
-// spec[verify app.music.project]
 #[tokio::test]
 async fn the_selected_score_and_verified_wav_survive_a_failed_export() {
     let dir = tempfile::tempdir().unwrap();
@@ -181,7 +180,6 @@ async fn the_selected_score_and_verified_wav_survive_a_failed_export() {
     assert_eq!(fs::read_dir(root).unwrap().count(), 5);
 }
 
-// spec[verify app.music.project]
 #[tokio::test]
 async fn withdrawn_or_mismatched_sources_cannot_open_or_export_a_different_take() {
     let dir = tempfile::tempdir().unwrap();
@@ -206,7 +204,6 @@ async fn withdrawn_or_mismatched_sources_cannot_open_or_export_a_different_take(
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
-// spec[verify app.music.project]
 #[test]
 fn encoded_path_length_selects_the_same_player_as_the_music_command() {
     let score = "v19.Café/keys:epiano/A=chords:F;keys:1-3-";

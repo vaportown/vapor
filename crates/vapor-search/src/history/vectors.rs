@@ -26,7 +26,6 @@ pub struct PendingPassage {
 }
 
 impl SearchIndex {
-    // spec[impl search.vector.local]
     pub fn pending_history_passages(&self, host: &str) -> Result<Vec<PendingPassage>, SearchError> {
         self.conn
             .query(
@@ -178,7 +177,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify search.vector.optional]
     fn complete_local_vectors_enable_requested_semantic_retrieval_and_stale_writes_cannot_return() {
         let db = SearchIndex::open_in_memory().unwrap();
         db.history_apply(

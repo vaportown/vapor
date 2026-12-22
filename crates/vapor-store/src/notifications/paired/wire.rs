@@ -174,7 +174,6 @@ pub(super) fn has_permission(request: &Request) -> bool {
 }
 
 /// The phone opens the question inside a session and builds its controls from the answer type.
-// spec[ref session.live.authority] spec[ref session.live.question]
 pub(super) fn session_mailbox(request: &Request, session: Option<&str>) -> bool {
     session.is_some_and(|s| !s.is_empty())
         && request.answer_path == AnswerPath::Mailbox

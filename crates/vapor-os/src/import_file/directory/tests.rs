@@ -12,7 +12,6 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     (tmp, path)
 }
 
-// spec[verify files.preview.directory]
 #[test]
 fn only_named_descendants_can_be_read_and_replacing_a_parent_retires_them() {
     let (_tmp, path) = fixture();
@@ -47,7 +46,6 @@ fn only_named_descendants_can_be_read_and_replacing_a_parent_retires_them() {
     assert!(Entry::select(&path.join("Drafts")).is_err());
 }
 
-// spec[verify files.preview.directory]
 #[test]
 fn selecting_a_root_is_explicit_and_never_follows_an_alias_or_replacement() {
     use std::os::unix::fs::MetadataExt;
@@ -84,7 +82,6 @@ fn selecting_a_root_is_explicit_and_never_follows_an_alias_or_replacement() {
     assert!(!entry.matches_root(identity.as_ref()));
 }
 
-// spec[verify files.preview.directory]
 #[test]
 fn changed_files_are_unavailable_even_if_the_byte_count_did_not_change() {
     let (_tmp, path) = fixture();

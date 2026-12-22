@@ -17,7 +17,6 @@ fn event(state: &mut TuiState, input: Event) -> Option<Arc<InputRequest>> {
     }
 }
 
-// spec[verify library.capture.prompt-links+2]
 #[test]
 fn a_terminal_paste_is_local_until_the_person_sends_it_to_the_same_prompt() {
     let mut state = TuiState::new(Default::default(), GraphicsMode::UnicodeTruecolor, "", "");

@@ -640,7 +640,6 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(&lease.session_id))?;
-                // spec[impl session.switch.same-session]
                 // A replacement reserves capacity before it can accept the
                 // handoff. If admission fails the original client keeps running.
                 if task.account_id.as_ref().is_some_and(|active| {
@@ -923,7 +922,6 @@ mod tests {
 
     #[test]
     fn restarting_within_a_second_does_not_reuse_a_session_or_rex_key() {
-        // spec[ref writing.send.once-per-request]
         let db = VaporStore::open_in_memory("restart").unwrap();
         let now = 1_800_000_000;
         let old = [

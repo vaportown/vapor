@@ -171,7 +171,6 @@ pub(crate) struct Prepared {
     secret: LaunchKey,
 }
 
-// spec[impl files.agents.scoped-access] spec[impl forum.compat.v1-routes]
 impl Prepared {
     pub(crate) fn prepare(session: &str, ep: &DaemonEndpoint) -> Option<(Self, Zeroizing<String>)> {
         tokio::runtime::Handle::try_current().ok()?;
@@ -296,7 +295,6 @@ mod tests {
         DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap()
     }
 
-    // spec[verify files.agents.scoped-access]
     #[test]
     fn session_host_and_launch_must_all_match() {
         let secret = LaunchKey::random().unwrap();
@@ -370,7 +368,6 @@ mod tests {
         assert!(link.open([packet, vec![0]].concat()).is_none());
     }
 
-    // spec[verify files.agents.scoped-access] spec[verify forum.compat.v1-routes]
     #[tokio::test]
     async fn a_running_client_can_enroll_late_and_replace_a_refused_credential() {
         let dir = tempfile::tempdir().unwrap();

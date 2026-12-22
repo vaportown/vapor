@@ -391,7 +391,6 @@ impl Requests {
     }
 }
 
-// spec[verify session.live.outcome]
 #[test]
 fn session_input_preserves_a_late_receipt_across_a_different_editors_read() {
     use vapor_proto::{

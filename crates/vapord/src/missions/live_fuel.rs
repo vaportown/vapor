@@ -62,7 +62,6 @@ impl Sample {
     }
 }
 
-// spec[impl mission.fuel.stop]
 async fn check(state: &DaemonState, run: MissionRun, records: Sources) -> Result<(), String> {
     let inputs = records
         .iter()

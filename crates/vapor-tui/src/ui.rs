@@ -140,7 +140,6 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
     finish_frame(frame, state.no_color);
 }
 
-// spec[impl ui.focus.navigation]
 // Resolve the palette once on the finished viewport, including modal screens.
 // Ratatui then diffs the attributes actually sent to the terminal, so a moved
 // selection or a retired OSC 8 link repaints correctly without color support.
@@ -296,7 +295,6 @@ fn pool_gauge(state: &TuiState, area: Rect, out: &mut Overlay) {
     }
 }
 
-// spec[impl ui.action.gesture]
 fn session_shortcuts(frame: &mut Frame, area: Rect, state: &TuiState, keyboard: KeyboardOwner) {
     use crate::pointer::WidgetId;
     if state.editor != InputMode::Normal || state.work_count() == 0 || area.height < 3 {
@@ -864,7 +862,6 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
     );
 }
 
-// spec[impl ui.action.gesture]
 fn pool_table(
     frame: &mut Frame,
     area: Rect,
@@ -1477,7 +1474,6 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
     keys
 }
 
-// spec[impl ui.action.gesture]
 fn draw_tabs(frame: &mut Frame, area: Rect, state: &TuiState) {
     use crate::pointer::WidgetId;
     let width = usize::from(area.width);
@@ -1561,7 +1557,6 @@ fn draw_tabs(frame: &mut Frame, area: Rect, state: &TuiState) {
     );
 }
 
-// spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
 #[test]
 fn a_short_footer_keeps_every_key_without_partial_labels() {
     use ratatui::{Terminal, backend::TestBackend};
@@ -1655,7 +1650,6 @@ fn remaining_text(used: Option<BasisPoints>) -> String {
     }
 }
 
-// spec[impl ui.stats.compact]
 // One terminal cell shows how much remains, even with color disabled.
 // Reserve the baseline and full block for exactly empty and exactly full.
 fn compact_quota(used: Option<BasisPoints>) -> String {
@@ -1815,7 +1809,6 @@ mod native_page_links {
     }
 }
 
-// spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
 #[test]
 fn pool_offers_open_models_only_on_a_personal_terminal() {
     use crate::OpenCodeLaunch;

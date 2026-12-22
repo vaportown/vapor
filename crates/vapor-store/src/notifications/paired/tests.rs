@@ -124,7 +124,6 @@ fn phone_review_requires_a_session_and_an_answer_type_even_for_a_mission() {
     }
 }
 
-// spec[verify session.live.question]
 #[test]
 fn phone_reader_requires_the_session_and_answer_type_of_a_mission_question() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
@@ -445,7 +444,6 @@ fn one_reviewed_generation_and_action_survive_a_lost_reply_without_disclosing_th
     let original = db.notification(SOURCE).unwrap().unwrap();
     assert_eq!(original.life.resolution.unwrap().text, sub(loc).text);
     // A receipt identifies the original submission after its text expires.
-    // spec[ref notification.answer.first-wins]
     assert_eq!(
         db.prune_notification_text(now().millis() + 1, 10).unwrap(),
         1
@@ -489,7 +487,6 @@ fn one_reviewed_generation_and_action_survive_a_lost_reply_without_disclosing_th
 
 #[test]
 fn reminding_the_person_preserves_the_reviewed_mailbox_generation() {
-    // spec[ref notification.answer.seen-version]
     let db = VaporStore::open_in_memory(HOST).unwrap();
     let review = issue(&db);
     let loc = &review.locator;

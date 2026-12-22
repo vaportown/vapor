@@ -34,7 +34,6 @@ pub fn supported_effort(value: &str) -> bool {
     EFFORTS.contains(&value)
 }
 
-// spec[impl helper.headroom]
 // A profile can change subscription without changing its folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ClaudeMeter {
@@ -69,7 +68,6 @@ fn binding_key(account: &AccountRecord) -> Option<String> {
 }
 
 impl ModelRoute {
-    // spec[impl helper.small-tier+2] spec[impl helper.no-step-up]
     pub fn summary_efforts(&self) -> impl Iterator<Item = &'static str> + '_ {
         vapor_proto::chapters::SUMMARY_EFFORTS
             .into_iter()
@@ -154,7 +152,6 @@ pub fn save_preferences(home: &Path, prefs: &MissionRoutingPreferences) -> Resul
     write_preferences(home, None, prefs).map(|_| ())
 }
 
-// spec[impl routing.config.conditional-write+2]
 pub fn save_reviewed_preferences(
     home: &Path,
     expected: &MissionRoutingPreferences,
@@ -721,7 +718,6 @@ pub struct RoutePreview {
 
 /// Read one catalog per local login for both lists. Only the interactive preview
 /// collects unavailable offers. Admission and launch never query these logins.
-// spec[impl routing.explain.output]
 pub fn preview(
     home: &Path,
     cwd: &Path,
@@ -857,7 +853,6 @@ fn resolve_using(
 
 /// Choose the owner of a shared login before filtering by readiness. A held
 /// or switching slot must not reappear through a second name for that login.
-// spec[impl harness.slot.exclusive-switching]
 pub fn local_catalogs<'a>(
     accounts: &'a [AccountRecord],
     install: Option<&vapor_proto::HostId>,
@@ -1001,7 +996,6 @@ fn routes_at(
         {
             continue;
         }
-        // spec[impl helper.no-tools+3] spec[impl harness.slot.exclusive-switching]
         if (waiting.is_some() || discovery.is_summary())
             && a.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET)
             && vapor_proto::ExclusiveSlotMeta::from_record(a)

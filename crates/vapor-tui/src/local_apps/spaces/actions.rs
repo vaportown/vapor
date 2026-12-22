@@ -23,7 +23,6 @@ fn request_id() -> Result<String, String> {
     ))
 }
 
-// spec[impl shared-space.post.address]
 pub(in crate::local_apps) fn address(s: &str) -> Option<(String, String)> {
     let (space, item) = s.strip_prefix("vapor://spaces/")?.split_once("/items/")?;
     (wire::uuid(space) && wire::uuid(item)).then(|| (space.into(), item.into()))
@@ -80,7 +79,6 @@ impl Spaces {
                 return Ok(Some(Operation::Space(Job::Load(space, Some(post)))));
             }
             Go(panel) => self.go(panel),
-            // spec[impl shared-space.copy.empty]
             CopySetup => {
                 let name = self.detail.take().ok_or("Open a space first.")?.name;
                 self.go(Panel::Home);
@@ -305,8 +303,6 @@ impl Spaces {
         Ok(None)
     }
 
-    // spec[impl shared-space.membership]
-    // spec[impl shared-space.post.preview]
     pub(super) fn confirm(
         &mut self,
         title: &str,

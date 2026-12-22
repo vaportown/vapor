@@ -99,7 +99,6 @@ impl Reply {
             && matches!(self.active.submitted, Some((_, Phase::Queued)))
     }
 
-    // spec[impl session.live.queue]
     fn navigate(&mut self, key: Key, subject: Subject) -> Option<TuiAction> {
         if self.pending.is_some() {
             return None;
@@ -257,7 +256,6 @@ impl TuiState {
         }
     }
 
-    // spec[impl ui.focus.prompt]
     pub(super) fn recheck_reply(&mut self) {
         if self.reply.source.is_none() && self.other_replies.is_empty() {
             return;
@@ -415,7 +413,6 @@ impl TuiState {
             reply.active.notice = None;
             return None;
         }
-        // spec[impl session.live.steer]
         let steering = key == Key::F(7);
         if (!steering && key != Key::Enter) || !mods.is_empty() || reply.pending.is_some() {
             return None;

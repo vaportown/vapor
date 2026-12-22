@@ -31,7 +31,6 @@ fn profile(name: &str) -> AccountRecord {
     }
 }
 
-// spec[verify harness.identity.not-fungible]
 #[test]
 fn an_observation_from_a_different_directory_cannot_refresh_the_enrollment() {
     let row = profile("office");
@@ -161,7 +160,6 @@ fn a_foreign_provider_with_same_path_cannot_consume_a_verified_alias() {
     );
 }
 
-// spec[verify harness.identity.not-fungible]
 #[test]
 fn a_conflicting_directory_added_in_the_same_import_cannot_claim_a_codex_login() {
     for work_first in [false, true] {
@@ -805,7 +803,6 @@ done
     assert_eq!(ledger.get_account(&row.id).unwrap().readiness, unavailable);
 }
 
-// spec[verify harness.identity.not-fungible]
 #[cfg(unix)]
 #[test]
 fn early_recovery_clears_when_enrolled_codex_peer_lives_outside_profile_dir() {
@@ -1149,7 +1146,6 @@ done
     ));
 }
 
-// spec[verify harness.identity.not-fungible]
 #[test]
 fn recheck_retries_restricted_peers_and_ignores_unavailable_unblocked_peers() {
     use vapor_providers::onboarding::{Reconcile, defer_early_recovery};
@@ -1353,7 +1349,6 @@ fn recheck_retries_restricted_peers_and_ignores_unavailable_unblocked_peers() {
     );
 }
 
-// spec[verify harness.identity.not-fungible]
 #[test]
 fn conflicting_codex_directory_cannot_supply_identity_for_a_held_login() {
     use vapor_providers::onboarding::{Reconcile, defer_early_recovery};
@@ -1437,7 +1432,6 @@ fn agy_local_import_matches_legacy_antigravity_local_without_duplicating() {
     assert!(result.response.imported.is_empty());
 }
 
-// spec[verify harness.identity.not-fungible]
 #[test]
 fn a_second_automatic_slot_gets_its_own_profile_and_waits_for_activation() {
     use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState};
@@ -1469,7 +1463,6 @@ fn a_second_automatic_slot_gets_its_own_profile_and_waits_for_activation() {
     assert_eq!(ledger.get_account(&account.id), Some(&account));
 }
 
-// spec[verify harness.slot.exclusive-switching]
 #[test]
 fn adding_a_parked_slot_preserves_the_single_local_legacy_owner() {
     use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState};

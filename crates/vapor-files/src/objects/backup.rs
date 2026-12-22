@@ -125,7 +125,6 @@ pub fn recover(
     })
 }
 
-// spec[impl files.immutable]
 fn checked_copy(
     source: impl Read,
     output: impl Write,

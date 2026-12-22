@@ -182,7 +182,6 @@ pub(super) fn browser_picture(bytes: &[u8]) -> Option<tiny_skia::Pixmap> {
 
 /// The host verifies the bytes against their source. Recheck the exact turn,
 /// source revision, and attachment ID before decoding them in the worker.
-// spec[impl summary.media.render] spec[impl summary.media.context]
 pub fn preview_attachment(query: &AttachmentQuery, report: &AttachmentReport) -> Option<Preview> {
     use base64::Engine;
     if report.kind != "diagram" {
@@ -1013,7 +1012,6 @@ impl TuiState {
             area.y += 1;
             area.height -= 1;
         }
-        // spec[impl library.reader.chip]
         if buttons
             && area.height >= 2
             && area.width >= 12

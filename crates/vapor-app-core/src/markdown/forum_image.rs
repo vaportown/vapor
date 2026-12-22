@@ -37,7 +37,6 @@ impl ForumImage {
 
     /// Only a complete, standalone fence in the original post may offer a preview.
     /// Do not use rendered runs here. They may contain text from a nested block.
-    // spec[impl forum.page.rich]
     pub fn from_block(source: &str, block: &MarkdownBlock) -> Option<Self> {
         if block.kind != MarkdownKind::Code
             || block.info != "vapor-image"
@@ -80,7 +79,6 @@ mod tests {
             .find_map(|b| ForumImage::from_block(source, b))
     }
 
-    // spec[verify forum.page.rich]
     #[test]
     fn only_a_complete_standalone_description_can_be_reviewed() {
         let post = format!(

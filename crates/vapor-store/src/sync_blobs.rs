@@ -85,7 +85,6 @@ pub(crate) fn externalize_row(
     for (key, value) in fields {
         // The relay validates and blanks the session's bag as an object. Sending a
         // reference in its place would erase the bag and hide the icon digest.
-        // spec[impl sync.facets.relay-same]
         if (op.namespace == "core" && op.table == "core_tasks" && key == "facets")
             || matches!(
                 key.as_str(),

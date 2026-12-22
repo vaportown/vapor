@@ -4,7 +4,6 @@
 //! Power qualification for optional local model backfill.
 
 /// An unknown energy state defers background work.
-// spec[impl search.index.battery+2]
 pub fn may_backfill() -> bool {
     platform(false)
 }
@@ -96,7 +95,6 @@ fn platform(_: bool) -> bool {
 mod tests {
     use super::*;
     #[test]
-    // spec[verify search.index.battery+2]
     fn explicit_query_respects_the_active_power_profile_and_backfill_requires_ac() {
         let ac = "Now drawing from 'AC Power'";
         let battery = "Now drawing from 'Battery Power'";

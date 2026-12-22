@@ -37,7 +37,6 @@ fn confirmed(sequence: u32, words: &str) -> Speech {
     }
 }
 
-// spec[verify app.notes.transcribe] spec[verify compose.meeting.separate]
 #[test]
 fn a_long_meeting_requires_the_visible_confirmation_and_keeps_only_confirmed_speech() {
     let (mut state, now) = editor();
@@ -102,7 +101,6 @@ fn a_long_meeting_requires_the_visible_confirmation_and_keeps_only_confirmed_spe
     assert_eq!(state.draft, "Unsent reply");
 }
 
-// spec[verify app.notes.transcribe]
 #[test]
 fn an_interruption_keeps_completed_segments_and_never_restarts_the_microphone() {
     let (mut state, now) = editor();
@@ -143,7 +141,6 @@ fn an_interruption_keeps_completed_segments_and_never_restarts_the_microphone() 
     assert_eq!(state.draft, "Unsent reply");
 }
 
-// spec[verify writing.meeting.recovery]
 #[test]
 fn a_missing_or_duplicate_line_or_an_unexpected_finish_requires_explicit_recovery() {
     for event in [

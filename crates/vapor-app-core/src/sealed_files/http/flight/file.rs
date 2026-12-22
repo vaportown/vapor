@@ -319,9 +319,6 @@ fn run_receiver(pair: &Pair, path: &Path, step: u8, digest: &str) {
     println!("Simulator completed step {step}");
 }
 
-// spec[verify files.sync.only-vapor-files]
-// spec[verify files.sync.encrypted-blocks+2]
-// spec[verify sync.sealed.companion-cutover]
 pub(super) fn run(mut actor: Workerd, pair: Pair, keys: &DeviceKeys) {
     // On the simulator, cross a manifest page boundary (64 blocks).
     let blocks = if std::env::var_os("VAPOR_SEALED_IOS_SIMULATOR").is_some() {

@@ -74,7 +74,6 @@ async fn snapshot(
         .map_err(|_| "storage")?
 }
 
-// spec[impl search.vector.local] spec[impl search.vector.out-of-daemon]
 async fn infer(state: &DaemonState, filter: &Filter, rows: &[Hit]) -> Option<Vec<Hit>> {
     if !blocking::run(vapor_os::embedding_power::may_query)
         .await
@@ -108,7 +107,6 @@ async fn infer(state: &DaemonState, filter: &Filter, rows: &[Hit]) -> Option<Vec
     rank(filter, rows, &query, &vectors)
 }
 
-// spec[impl library.reader.search] spec[impl search.vector.optional]
 pub(super) async fn search(
     state: &DaemonState,
     scope: &Scope,
@@ -146,7 +144,6 @@ mod tests {
     use vapor_store::{VaporStore, reading::Save};
 
     #[test]
-    // spec[verify library.reader.search]
     fn local_ranking_keeps_one_matching_page_and_rejects_incomplete_results() {
         let scope = Scope {
             host: "host".into(),

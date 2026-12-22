@@ -271,7 +271,6 @@ mod tests {
     use super::super::writable_paths;
     use super::*;
 
-    // spec[ref session.rotation.at-limit]
     #[test]
     fn dropping_one_of_two_writers_in_a_stable_tree_is_a_conflict() {
         let writer = |fd| Writer {
@@ -321,7 +320,6 @@ mod tests {
         assert!(writable_paths(u32::MAX, true).is_none());
     }
 
-    // spec[ref session.rotation.at-limit]
     #[test]
     fn a_short_lived_helper_cannot_turn_two_writers_into_one() {
         use std::io::{Read, Write};

@@ -4,7 +4,6 @@
 use super::{AttachmentReport, Preview, TurnQuery, save_attachment};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-// spec[verify summary.media.render] spec[verify markdown.client.every-form]
 #[test]
 fn a_saved_copy_preserves_every_supported_turn_format() {
     let formats = [

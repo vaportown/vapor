@@ -149,9 +149,6 @@ fn connection(path: &Path) -> vapor_os::rusqlite::Connection {
         .into_companion_connection()
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
-// spec[verify crypto.sync.column-sealed]
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 #[ignore = "requires the companion relay checkout and its local Worker runtime"]
 fn paired_flight() {

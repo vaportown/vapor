@@ -267,7 +267,7 @@ pub(crate) async fn admit(
             &home, &cwd, class, &accounts, &fixed,
         )
         .map_err(|_| refuse(MODELS_UNVERIFIED))?;
-        // spec[ref routing.explain.output] Only confirmed offers reach the Frontier check.
+        // Only confirmed offers reach the Frontier check.
         if routes.is_empty() {
             return Err(refuse(NO_MATCHING_MODEL));
         }

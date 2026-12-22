@@ -2512,7 +2512,6 @@ fn switch_request(state: &DaemonState) -> AcquireLeaseRequest {
     }
 }
 
-// spec[verify session.switch.same-session]
 #[tokio::test]
 async fn a_dispatched_session_can_register_the_replacement_without_a_receipt() {
     let (_dir, state) = state_with_project("register-switch", &Arc::new(MockRexClient::new()));
@@ -2566,7 +2565,6 @@ async fn a_dispatched_session_can_register_the_replacement_without_a_receipt() {
     assert_eq!(state.get_task(&task.id).unwrap(), live);
 }
 
-// spec[verify session.switch.same-session]
 #[tokio::test]
 async fn the_session_follows_the_committed_client_during_overlapping_leases() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
@@ -2734,7 +2732,6 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
         rx.recv().await,
         Ok(PoolEvent::SessionEnded { .. })
     ));
-    // spec[verify timeline.approval.shown]
     // A connected client must close the same request as a later history read.
     let Ok(PoolEvent::ApprovalUpdated(closed)) = rx.try_recv() else {
         panic!("missing withdrawal at session end");
@@ -3039,7 +3036,6 @@ async fn a_late_rex_close_cannot_settle_a_session_reattached_to_a_new_pane() {
     assert_eq!(now.state, TaskState::Idle);
 }
 
-// spec[verify session.archive.stop-before-close] spec[verify session.archive.close-owned-pane]
 #[tokio::test]
 async fn archiving_a_working_session_requires_explicit_stop_and_confirmed_matching_pane_closure() {
     let rex = Arc::new(MockRexClient::new());
@@ -3349,7 +3345,7 @@ async fn ordinary_dispatch_records_work_class_unless_a_provider_is_pinned() {
             .await
             .unwrap()
             .task;
-        // spec[ref session.rotation.at-limit] The wrapper reads this flag from
+        // The wrapper reads this flag from
         // the task to constrain the first lease, before any limit is reached.
         let initial = matches!(route, Pin(_)).then_some(serde_json::Value::Bool(true));
         assert_eq!(
@@ -3588,7 +3584,7 @@ timeout_secs = 5
     .await
     .expect("routing fixture did not shut down");
 
-    // spec[ref routing.plugin.bounded] An explicit provider wins over both
+    // An explicit provider wins over both
     // the rule and the hook. Their placement choices apply in either case.
     for ((input, task), hook_input, launched, window) in [
         (pinned, Claude, Claude, "release"),
@@ -3716,7 +3712,6 @@ mod routing_hook {
     }
 }
 
-// spec[verify routing.plugin.bounded]
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "after the timed run: runs plugin processes (see long_run)"]
@@ -4108,7 +4103,6 @@ async fn relay_rpc_dispatches_through_real_daemon_routes_and_rejects_other_hosts
     let _ = std::fs::remove_dir_all(home);
 }
 
-// spec[test forum.human.starts-session]
 #[tokio::test]
 async fn confirmed_forum_start_uses_the_post_reference_and_checks_final_route_before_spawn() {
     use axum::{body::Body, http::Request};
@@ -4178,7 +4172,6 @@ async fn confirmed_forum_start_uses_the_post_reference_and_checks_final_route_be
     assert_eq!(rex.list_sessions().unwrap().len(), 1);
 }
 
-// spec[verify files.agents.scoped-access]
 #[tokio::test]
 async fn configured_bearer_hosts_do_not_offer_or_serve_session_recovery() {
     use axum::{body::Body, http::Request};
@@ -5039,7 +5032,6 @@ async fn dispatch_persists_model_title_and_content_addressed_icon() {
     service.abort();
 }
 
-// spec[verify session.title.automatic]
 #[tokio::test]
 async fn sessions_never_accept_manual_titles() {
     use axum::{body::Body, http::Request};
@@ -5779,8 +5771,6 @@ fn dead_pid() -> u32 {
 
 #[tokio::test]
 async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
-    // spec[ref writing.send.once-per-request]
-    // spec[ref session.title.automatic]
     for opened in [None, Some(false), Some(true)] {
         let mock = Arc::new(MockRexClient::new());
         let (_dir, state) = state_with_project("resume-lost-receipt", &mock);
@@ -5951,7 +5941,6 @@ async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
     }
 }
 
-// spec[ref session.title.automatic]
 async fn assert_resume_saved(state: &DaemonState, resumed: &TaskRecord) {
     // The response already commits the launch. Only the automatic title, its
     // update time, and the icon can change while the two reads are in flight.

@@ -19,8 +19,6 @@ fn reuse(task: &TaskRecord) -> SurfaceSessionInput {
     }
 }
 
-// spec[verify ui.app.shared-contracts]
-// spec[verify ui.chip.project-label]
 fn compare(list: &SurfaceSessionList, tasks: &[TaskRecord], query: &str, width: f32) {
     let mut browser = SessionBrowser::new();
     browser.set_query(query);

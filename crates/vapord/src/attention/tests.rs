@@ -40,12 +40,6 @@ fn standing(line: &Line, id: &str) -> (Standing, Option<Presentation>, Option<En
     (a.state, a.presentation, a.ended)
 }
 
-// spec[verify person.attention.away]
-// spec[verify person.attention.call]
-// spec[verify person.attention.watching]
-// spec[verify person.attention.typing]
-// spec[verify person.attention.override]
-// spec[verify person.attention.unknown]
 #[test]
 fn presence_decides_how_the_head_shows() {
     use Presentation::*;
@@ -70,12 +64,6 @@ fn presence_decides_how_the_head_shows() {
     assert_eq!(decide(P::Typing, false, 8_000), Some(NoFocus));
 }
 
-// spec[verify person.attention.one-holder]
-// spec[verify person.attention.order]
-// spec[verify person.attention.ends]
-// spec[verify person.attention.next]
-// spec[verify person.attention.request]
-// spec[verify person.attention.override-waits]
 #[test]
 fn one_holder_at_a_time_urgent_first_then_arrival() {
     let ids = Ids(Cell::new(0));
@@ -133,8 +121,6 @@ fn one_holder_at_a_time_urgent_first_then_arrival() {
     assert_eq!(line.release("att_missing"), Err(Refusal::Unknown));
 }
 
-// spec[verify person.attention.ends]
-// spec[verify person.attention.renew]
 #[test]
 fn a_hold_expires_unless_renewed_and_ends_when_its_holder_exits() {
     let ids = Ids(Cell::new(0));
@@ -177,7 +163,6 @@ fn a_hold_expires_unless_renewed_and_ends_when_its_holder_exits() {
     assert_eq!(standing(&line, &b).2, Some(Ending::HolderExited));
 }
 
-// spec[verify person.attention.abandoned]
 #[test]
 fn a_waiting_request_nobody_asks_about_ends() {
     let ids = Ids(Cell::new(0));
@@ -208,9 +193,6 @@ fn a_waiting_request_nobody_asks_about_ends() {
     );
 }
 
-// spec[verify person.attention.away]
-// spec[verify person.attention.typing]
-// spec[verify person.attention.override]
 #[test]
 fn the_line_waits_while_away_and_for_a_typing_pause() {
     let ids = Ids(Cell::new(0));
@@ -274,7 +256,6 @@ fn the_line_waits_while_away_and_for_a_typing_pause() {
     }
 }
 
-// spec[verify person.attention.purposes]
 #[test]
 fn bad_requests_are_refused() {
     let ids = Ids(Cell::new(0));
@@ -409,7 +390,6 @@ async fn the_routes_take_wait_and_release() {
     }
 }
 
-// spec[verify person.attention.stays-on-host]
 #[tokio::test]
 async fn attention_never_reaches_the_relay() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);
@@ -458,7 +438,6 @@ fn a_session_touches_only_its_own_requests() {
     assert_eq!(standing(&line, &id).2, Some(Ending::Released));
 }
 
-// spec[verify person.ask.quiet-when-held]
 #[test]
 fn another_programs_turn_quiets_a_question() {
     let held = |purpose: Purpose, session: Option<&str>| {

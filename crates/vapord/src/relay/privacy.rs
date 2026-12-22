@@ -98,7 +98,6 @@ fn usage(source: UsageSnapshot) -> UsageSnapshot {
 }
 
 impl Access<'_> {
-    // spec[impl sync.sealed.companion-cutover]
     pub(super) async fn check(self, state: &DaemonState) -> Result<(), Refused> {
         if !self.content {
             return Ok(());
@@ -231,7 +230,6 @@ impl Access<'_> {
 
     // Build a new record so adding a field forces a privacy decision. Older
     // clients require the prompt, title, folder, project, and terminal keys.
-    // spec[impl naming.compat.relay-content]
     fn task(self, row: TaskRecord, hostname: &str) -> Option<TaskRecord> {
         if !routing_id(&row.id) {
             return None;
@@ -382,7 +380,6 @@ impl Access<'_> {
     /// Authorize before dispatch so a refused write has no effect. Only a
     /// successful, typed reply can cross the connection. Local errors can
     /// include command output, quoted input, and private paths.
-    // spec[impl ui.relay.typed]
     pub(super) async fn rpc(
         self,
         router: &Router,

@@ -315,7 +315,6 @@ impl Checkpoint {
         )
     }
 
-    // spec[ref mission.supervision.lost-observed]
     pub fn processes_gone(&self) -> bool {
         [
             (self.wrapper, &self.wrapper_birth),

@@ -105,7 +105,6 @@ impl VaporStore {
         })
     }
 
-    // spec[impl app.notes.save]
     pub fn save_meeting(&self, meeting: Meeting, now: u64) -> Result<SavedMeeting, String> {
         self.save_note(meeting, now, false).map(|(saved, _)| saved)
     }
@@ -167,7 +166,6 @@ impl VaporStore {
 
     /// Metadata only. The local person can find the original subject even
     /// when the conversation has been removed from the session index.
-    // spec[impl writing.meeting.recovery]
     pub fn meeting_library(&self, host: &str, offset: u64) -> Result<Vec<SavedMeeting>, String> {
         self.meeting_page(host, None, offset)
     }
@@ -229,7 +227,6 @@ impl VaporStore {
 mod tests {
     use super::*;
     #[test]
-    // spec[verify writing.meeting.recovery]
     fn personal_library_pages_only_this_hosts_metadata_without_a_session() {
         let db = VaporStore::open_in_memory("fixture").unwrap();
         let note = |host: &str, session: String| Meeting {
@@ -270,7 +267,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify app.notes.save]
     fn save_replay_read_and_remove_a_long_meeting_only_in_its_session() {
         let fixture = crate::mission_shadow::tests::Fixture::new();
         let path = fixture.path();

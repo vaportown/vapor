@@ -85,7 +85,6 @@ impl Checks {
     }
 }
 
-// spec[impl helper.vendor-setting] spec[impl summary.turn.automatic]
 pub(super) async fn read(
     State(state): State<DaemonState>,
     Extension(guard): Extension<Arc<Guard>>,
@@ -150,7 +149,6 @@ pub(super) async fn read(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response())
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.vendor-setting]
 #[tokio::test]
 async fn a_summary_check_belongs_to_one_wrapper_conversation_and_policy() {
     use vapor_proto::{

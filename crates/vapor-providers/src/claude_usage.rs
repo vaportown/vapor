@@ -1002,8 +1002,6 @@ fn confirm_meter_line(
     Some(())
 }
 
-// spec[impl session.rotation.at-limit]
-// spec[impl helper.headroom]
 // The display parser tolerates wrapped, partial, and duplicate readings.
 // Spending before calibration requires each bar exactly once in one result.
 fn summary_windows(
@@ -1541,7 +1539,6 @@ mod tests {
         (days as u64) * 86_400 + hour * 3_600 + minute * 60 + sec
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_weekly_only_report_requires_complete_dated_native_meters() {
         let now = utc_ts(2026, 11, 24, 12, 0, 0);

@@ -23,7 +23,6 @@ impl Fallback {
         matches!(self, Self::Codex | Self::Agy)
     }
 
-    // spec[impl summary.final.harness-model+2]
     pub fn valid(destinations: &[Self], source: &str, choice: &Choice) -> bool {
         destinations.is_empty()
             || (source == "all"
@@ -124,8 +123,6 @@ mod tests {
         }
     }
 
-    // spec[verify summary.final.harness-model+2]
-    // spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
     #[test]
     fn destination_consent_requires_a_guard_and_survives_restart_without_backfill() {
         use Fallback::*;
@@ -275,7 +272,6 @@ mod tests {
 
     // Removing the local model changes no subscription vendor. A copy
     // of the old grant must not buy one last read of the conversation.
-    // spec[verify summary.final.harness-model+2] spec[verify helper.leased+2]
     #[test]
     fn the_local_backup_requires_current_permission_and_consumes_the_same_turn() {
         use digest::Reserved;
@@ -329,8 +325,6 @@ mod tests {
         }
     }
 
-    // spec[verify summary.final.harness-model+2]
-    // spec[verify helper.one-per-turn] spec[verify helper.metered] spec[verify summary.turn.automatic]
     #[test]
     fn a_reservation_stays_unique_across_providers_and_overage_pauses_the_utc_day() {
         use digest::{Measured, Reserved};

@@ -152,9 +152,6 @@ fn the_table_is_consistent() {
     assert_eq!(KEYS.iter().filter(|k| k.spend_bearing).count(), 37);
 }
 
-// spec[verify definition.scopes]
-// spec[verify settings.resolve.layers+2]
-// spec[verify settings.resolve.set-by]
 #[test]
 fn every_key_by_default_by_each_layer_alone_and_by_each_pair() {
     for key in KEYS {
@@ -856,7 +853,6 @@ fn an_empty_object_is_a_leaf() {
     assert!(!r.set_by.contains_key("/approvals/judge"));
 }
 
-// spec[verify manager.mission.every+4]
 #[test]
 fn manager_settings_are_refused_in_global_and_allowed_on_project_and_mission() {
     let manager_on = json!({"manager": {"mode": "judge", "wakes": ["timer.fired"]}});
@@ -899,9 +895,6 @@ fn manager_settings_are_refused_in_global_and_allowed_on_project_and_mission() {
     assert_eq!(overridden.nearest(&p("manager.mode")), Some(Layer::Mission));
 }
 
-// spec[verify settings.resolve.layers+2]
-// spec[verify mission.ephemeral.no-fuel-stop+2]
-// spec[verify mission.ephemeral.no-manager]
 #[test]
 fn built_in_ephemeral_missions_skip_outer_fuel_budgets_and_project_managers() {
     let global = json!({

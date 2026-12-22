@@ -35,7 +35,6 @@ fn invalid() -> io::Error {
     )
 }
 
-// spec[impl crypto.at-rest.aes256]
 fn derive(key: &[u8; 32], salt: &[u8; 32]) -> io::Result<UnboundKey> {
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(key);
     Ok(prk
@@ -240,7 +239,6 @@ mod tests {
         }
     }
 
-    // spec[verify crypto.at-rest.aes256]
     #[test]
     fn missing_or_reordered_frames_fail_before_exposing_their_plaintext() {
         let key = fresh_key().unwrap();

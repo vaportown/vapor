@@ -197,7 +197,6 @@ fn close_library(mut s: TuiState, dir: tempfile::TempDir) {
     dir.close().expect("remove the complete app fixture");
 }
 
-// spec[verify app.panel.custom]
 #[test]
 fn an_open_tab_rechecks_the_installation_when_another_window_removes_it() {
     let dir = tempfile::tempdir_in(vapor_os::private_file::app_test_parent().unwrap()).unwrap();
@@ -279,7 +278,6 @@ fn an_open_tab_rechecks_the_installation_when_another_window_removes_it() {
     close_library(s, dir);
 }
 
-// spec[verify app.panel.custom]
 #[test]
 fn an_expired_choice_never_selects_its_replacement_even_with_the_same_name() {
     let dir = tempfile::tempdir_in(vapor_os::private_file::app_test_parent().unwrap()).unwrap();
@@ -336,7 +334,6 @@ fn an_expired_choice_never_selects_its_replacement_even_with_the_same_name() {
     close_library(s, dir);
 }
 
-// spec[verify app.panel.custom]
 #[test]
 fn a_scrolled_pin_cannot_follow_a_replacement_wrapper_or_old_pointer() {
     let dir = tempfile::tempdir_in(vapor_os::private_file::app_test_parent().unwrap()).unwrap();
@@ -378,7 +375,6 @@ fn a_scrolled_pin_cannot_follow_a_replacement_wrapper_or_old_pointer() {
     close_library(s, dir);
 }
 
-// spec[verify app.panel.custom]
 #[test]
 fn pin_confirmation_stays_with_its_current_visit_and_panel_revision() {
     let dir = tempfile::tempdir_in(vapor_os::private_file::app_test_parent().unwrap()).unwrap();
@@ -839,7 +835,6 @@ fn a_lost_rename_cannot_follow_a_replaced_target_or_a_failed_read() {
     }
 }
 
-// spec[verify ui.focus.navigation]
 #[test]
 fn forum_focus_routes_paste_repeated_keys_and_wheel_to_the_displayed_page() {
     use crossterm::event::{Event, KeyEvent, KeyEventKind as Kind};

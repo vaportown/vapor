@@ -214,7 +214,6 @@ impl TuiState {
         None
     }
 
-    // spec[impl app.panel.custom]
     pub(super) fn draw_picker(&self, frame: &mut Frame, body: Rect, picker: &Picker) {
         let rows = usize::from(body.height.saturating_sub(1).max(1));
         let mut row = |y: usize, action: Control, label: String, selected: bool| {
@@ -287,7 +286,6 @@ impl TuiState {
             }
             return;
         }
-        // spec[impl app.panel.discovery] spec[impl app.panel.vocabulary]
         let index = picker.index;
         let start = self.panel.picker_list.reveal(index, APPS.len(), rows);
         for (y, (i, (_, icon, name))) in APPS.iter().enumerate().skip(start).take(rows).enumerate()

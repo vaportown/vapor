@@ -99,7 +99,6 @@ impl RexLink {
             (Self::Reset(url), Ok(())) => Some(format!("Opened reset URL via Rex: {url}")),
             (Self::Reset(_), Err(err)) => Some(format!("Open URL failed: {err}")),
             (Self::AppDocs(_), Ok(())) => None,
-            // spec[impl app.panel.discovery]
             (Self::AppDocs(url), Err(_)) => Some((*url).into()),
         }
     }
@@ -475,7 +474,6 @@ mod tests {
         Read(Some(rx))
     }
 
-    // spec[verify app.panel.discovery]
     #[test]
     fn links_keep_the_requested_url_and_offer_docs_when_rex_fails() {
         let docs = RexLink::AppDocs("https://example.invalid/docs");
@@ -554,7 +552,6 @@ mod tests {
         assert!(read.take().is_none());
     }
 
-    // spec[verify summary.media.render]
     #[tokio::test]
     async fn missing_icons_rotate_on_refresh_without_interrupting_visible_reads() {
         let client = VaporClient::new("http://127.0.0.1:1", None).unwrap();

@@ -55,7 +55,6 @@ impl Advertisement {
     }
 }
 
-// spec[impl sync.sealed.companion-cutover]
 pub fn supports_all(head: &Verified, ads: &[Advertisement]) -> bool {
     let group = hex(&head.group_id().0);
     let anchor = hex(&head.hash().0);
@@ -101,7 +100,6 @@ impl Replay {
         (fetched.applied == 1 && fetched.stopped.is_none()).then_some(fetched.chain)
     }
 
-    // spec[impl crypto.device.hybrid-box]
     pub fn accept(&mut self, wire: &[u8]) -> Option<Vec<u8>> {
         if !(1..=LIMIT).contains(&wire.len()) {
             return None;

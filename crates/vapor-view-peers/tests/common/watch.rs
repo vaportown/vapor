@@ -13,7 +13,6 @@
 //! u32 RTP timestamp. M accepts that timestamp followed by metadata, returning
 //! the received timestamp, u32 metadata length, metadata and picture. D drops
 //! the connection. E exits. An invalid request ends the visit with X.
-// spec[ref view.browser.embedded]
 
 use crate::picture_link::{HOST, Link, VIEWER};
 use sha2::{Digest, Sha256};

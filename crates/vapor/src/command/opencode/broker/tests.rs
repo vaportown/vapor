@@ -335,7 +335,6 @@ async fn broker_binds_the_launchers_socket_and_process_lifetime() {
     assert!(!client.owns(source));
 }
 
-// spec[verify routing.filter.extra-billing]
 #[tokio::test]
 async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credential() {
     let root = tempfile::tempdir().unwrap();
@@ -365,7 +364,6 @@ async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credenti
     }
 }
 
-// spec[verify routing.filter.extra-billing]
 #[tokio::test]
 async fn benchmark_minimum_survives_refresh_and_cannot_spend_past_the_allowance() {
     let root = tempfile::tempdir().unwrap();
@@ -566,7 +564,6 @@ async fn a_payment_refusal_permits_a_retry_but_a_paid_response_does_not() {
     assert_eq!(wallet.read().unwrap().spent.precise(), "$0.003000000");
 }
 
-// spec[verify routing.filter.extra-billing]
 #[tokio::test]
 async fn conditional_debits_and_interrupted_stream_recovery() {
     for mode in [

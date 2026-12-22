@@ -394,7 +394,6 @@ impl SummaryPanel {
 mod tests {
     use super::*;
 
-    // spec[verify session.timeline.chapter-reader]
     #[tokio::test]
     async fn chapter_adapter_uses_the_local_person_and_rejects_a_denied_body() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -537,7 +536,6 @@ mod tests {
         panel.collect_at(state, at);
     }
 
-    // spec[verify session.timeline.chapter-reader]
     #[test]
     fn idle_reads_cover_a_late_index_sample_then_return_to_background_cadence() {
         for turn in [Some(1), None] {
@@ -618,7 +616,6 @@ mod tests {
         assert!(slow.send(None).is_err());
     }
 
-    // spec[verify summary.final.fallback]
     #[test]
     fn pending_metadata_is_not_a_new_reply_but_a_different_exchange_is() {
         for same_exchange in [true, false] {
@@ -714,7 +711,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.timeline.one-across-harnesses]
     #[tokio::test]
     async fn a_successful_compact_refresh_cannot_retain_a_withdrawn_earlier_chapter() {
         let result = retry_projection("station", &[chapters::TIMELINE_FEATURE], None).await;
@@ -865,7 +861,6 @@ mod tests {
         assert!(panel.request(&fresh, now).is_some());
     }
 
-    // spec[verify session.timeline.chapter-reader]
     #[test]
     fn a_denied_read_does_not_leave_a_replacement_session_blank() {
         let (mut state, first) = fixture();

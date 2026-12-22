@@ -4165,7 +4165,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn an_older_hosts_queued_merge_for_a_muted_reader_cannot_join_a_fresh_batch() {
         let db = two_merges();
@@ -4598,7 +4597,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.commands.durable+2]
     #[tokio::test]
     async fn a_reset_during_registration_keeps_the_watch_without_reviving_its_recipient() {
         let h = WaitHarness::new().await;
@@ -4656,7 +4654,6 @@ mod tests {
         .unwrap()
     }
 
-    // spec[verify session.commands.durable+2]
     #[tokio::test]
     async fn a_retired_waiter_cannot_suppress_or_acknowledge_a_fresh_notice() {
         for fresh_waiter in [false, true] {
@@ -4711,7 +4708,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.commands.durable+2]
     #[tokio::test]
     async fn a_recovered_wrapper_receives_only_notices_published_after_recovery() {
         use vapor_proto::{AccountId, AttachTaskRequest, SessionId};
@@ -4771,7 +4767,6 @@ mod tests {
         assert!(inbox[0].text.contains("Required"));
     }
 
-    // spec[verify session.commands.durable+2]
     #[tokio::test]
     async fn a_reset_waiter_leaves_the_held_notice_for_another_reader() {
         for (rejoin, reset_first) in [(false, false), (true, false), (true, true)] {
@@ -4830,7 +4825,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.commands.durable+2]
     #[tokio::test]
     async fn a_retired_waiter_cannot_flush_a_held_notice_after_reregistration() {
         let h = WaitHarness::new().await;
@@ -4854,7 +4848,6 @@ mod tests {
         assert!(db.inbox(&record).unwrap().is_empty());
     }
 
-    // spec[verify session.commands.durable+2]
     #[tokio::test]
     async fn a_reset_between_publication_and_enqueue_skips_the_old_recipient() {
         let h = WaitHarness::new().await;

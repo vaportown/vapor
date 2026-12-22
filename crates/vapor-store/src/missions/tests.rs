@@ -8,7 +8,6 @@ mod edit;
 
 const HOST: &str = "test-host";
 
-// spec[verify mission.fuel.stop]
 #[test]
 fn a_live_charge_includes_the_reservation_and_never_settles_the_pass() {
     let dir = crate::TestDir::new("vapor-live-charge");
@@ -102,7 +101,6 @@ fn a_live_charge_includes_the_reservation_and_never_settles_the_pass() {
     );
 }
 
-// spec[verify mission.fuel.stop]
 #[test]
 fn an_interrupted_turn_cannot_release_spent_fuel_to_the_next_signal() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
@@ -409,7 +407,6 @@ fn mission_command_replay_conflicts_and_clock_rollback() {
     );
 }
 #[test]
-// spec[verify fuel.price.basis]
 fn mission_price_basis_belongs_to_the_first_measured_receipt() {
     for old_trail in [false, true] {
         let db = VaporStore::open_in_memory(HOST).unwrap();
@@ -488,7 +485,6 @@ fn old_measured_pass_reopens_without_inventing_a_price_basis() {
     assert_eq!(rows[0].get_opt_string(1), None);
 }
 
-// spec[verify trigger.overlap.no-second-session+2]
 // Exercise the event wake and launch boundary used by ordinary Missions.
 #[test]
 fn a_signal_during_a_fuel_stop_waits_for_exit_and_one_new_reservation() {
@@ -1713,7 +1709,6 @@ fn mission_passes_list_two_passes_started_in_one_second_newest_first() {
     );
 }
 
-// spec[verify field.agents.visibility+2]
 #[test]
 fn forum_claim_receipts_follow_the_eligible_pass_and_leave_its_funding_untouched() {
     use vapor_proto::forum_claim::{ClaimCommand, ClaimLookup, ClaimOperation};

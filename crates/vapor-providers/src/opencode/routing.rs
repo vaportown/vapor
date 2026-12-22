@@ -281,7 +281,6 @@ impl Catalog {
 
     /// Apply the requested subscription-style constraint before preview.
     /// An empty tier cannot fall back to another tier or a different source.
-    // spec[impl routing.filter.extra-billing]
     pub fn for_choice(mut self, choice: ModelChoice) -> Self {
         self.0.retain(|_, offer| {
             offer
@@ -304,7 +303,6 @@ impl Catalog {
 
     /// Only the eligible models displayed at confirmation enter the session.
     /// Dispatch can narrow this set when spending or account limits change.
-    // spec[impl routing.filter.extra-billing]
     pub fn auto_pool(mut self, funds: Usd) -> Self {
         self.0
             .retain(|_, offer| offer.recommendation().is_some() && offer.maximum <= funds);
@@ -328,7 +326,6 @@ impl Catalog {
 
     /// Select for each request. Never read the assistant or tool output as
     /// instructions for the router. An explicit pin cannot silently fall back.
-    // spec[impl routing.filter.extra-billing]
     pub fn choose(&self, pin: Option<&str>, prompt: &str, available: Usd) -> Option<&Offer> {
         if let Some(model) = pin {
             return self.get(model).filter(|o| o.maximum <= available);

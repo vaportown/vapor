@@ -33,7 +33,6 @@ impl LimitTurns {
         self.shortcut = None;
     }
 
-    // spec[impl approval-request.reread]
     pub(super) fn observe_screen(
         &mut self,
         before: MenuSelection<'_>,
@@ -70,7 +69,6 @@ impl LimitTurns {
         self.observe(before, || view.accepts_request(active))
     }
 
-    // spec[impl session.rotation.at-limit]
     /// A completed draft or picker can be erased in the same read, or a
     /// second read can already be queued. Either can veto a shortcut. Only
     /// finish_approval can confirm one after output catches up.
@@ -110,7 +108,6 @@ impl LimitTurns {
         reported
     }
 
-    // spec[impl approval-request.reread] spec[impl session.rotation.at-limit]
     pub(super) fn finish_approval(
         &mut self,
         frame: ApprovalFrame<'_>,

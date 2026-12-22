@@ -48,11 +48,6 @@ use support::checkpoint;
 use vapor_proto::{AttentionKind, PoolSnapshot, TaskAttention, TaskRecord};
 use vapor_tui::{GraphicsMode, TuiAction, TuiState, ui};
 
-// spec[verify onboarding.first-run.cli]
-// spec[verify onboarding.harness.first]
-// spec[verify onboarding.harness.several]
-// spec[verify harness.provider.grouping]
-// spec[verify routing.config.visible]
 #[test]
 fn first_run_needs_consent_for_service_and_import_and_can_recover() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -152,7 +147,6 @@ fn first_run_needs_consent_for_service_and_import_and_can_recover() {
     assert_eq!(panel.key(KeyCode::Char('f')), None);
     assert_eq!(panel.key(KeyCode::Char('r')), Some(Action::Retry));
 
-    // spec[verify summary.turn.automatic] spec[verify helper.vendor-setting]
     panel.update(Step::Routing {
         ready: vec![ProviderKind::Claude, ProviderKind::Codex],
         unavailable: 0,
@@ -220,7 +214,6 @@ fn bind_summary(task: &mut TaskRecord) {
     );
 }
 
-// spec[verify ui.chip.project-label]
 #[test]
 fn compact_project_chips_distinguish_siblings_and_full_names_remain_searchable() {
     let mut state = TuiState::new(
@@ -308,7 +301,6 @@ fn composer_marks_headings_and_fenced_code_without_hiding_the_source() {
 }
 
 #[test]
-// spec[verify compose.terminal.edit]
 fn composer_keeps_markdown_edges_and_scrolls_with_the_caret() {
     use crossterm::event::KeyModifiers;
     let mut state = TuiState::new(
@@ -342,9 +334,6 @@ fn composer_keeps_markdown_edges_and_scrolls_with_the_caret() {
     assert!(!top.contains("row 24"));
 }
 
-// spec[verify session.summary.generated+2] spec[verify summary.pending.original]
-// spec[verify session.grid.activity] spec[verify session.live.freshness]
-// spec[verify session.timeline.live-history] spec[verify session.activity.thinking-first]
 #[test]
 fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     let mut state = TuiState::new(
@@ -484,7 +473,6 @@ fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     assert!(!next.contains("Width verified."));
 }
 
-// spec[verify session.grid.activity]
 #[test]
 fn find_session_then_recover_the_top_row_after_scrolling_past_a_live_session() {
     let mut state = TuiState::new(
@@ -701,7 +689,6 @@ fn find_session_then_recover_after_a_native_conversation_changes_under_the_same_
     }
 }
 
-// spec[verify session.title.automatic]
 #[test]
 fn find_session_then_recover_the_context_menu_without_a_title_editor() {
     let mut state = TuiState::new(
@@ -1064,7 +1051,6 @@ fn chart_state(mode: GraphicsMode) -> TuiState {
     state
 }
 
-// spec[verify summary.media.render]
 #[test]
 fn monochrome_canvas_keeps_the_chart_and_typed_blocks_distinct() {
     let mut state = chart_state(GraphicsMode::UnicodeTruecolor);
@@ -1310,7 +1296,6 @@ fn activate_label(state: &mut TuiState, frame: &str, label: &str) -> Option<TuiA
     state.handle_mouse(event)
 }
 
-// spec[verify ui.navigation.compact-detail]
 #[test]
 fn empty_sessions_always_offer_a_next_action() {
     let mut state = TuiState::new(
@@ -1359,7 +1344,6 @@ fn empty_sessions_always_offer_a_next_action() {
     assert!(!state.should_quit);
 }
 
-// spec[verify ui.navigation.compact-detail]
 #[test]
 fn compact_detail_survives_search_and_host_loss() {
     let mut state = TuiState::new(
@@ -1462,7 +1446,6 @@ fn install_studio_lens(state: &mut TuiState) {
     state.set_session_slots(Some("studio"), &["shared".into()], slots);
 }
 
-// spec[verify ui.navigation.compact-detail]
 #[test]
 fn host_visuals_do_not_follow_an_id_to_another_host_or_wrapper() {
     let row = host_session("studio");
@@ -1536,7 +1519,6 @@ fn host_visuals_close_the_menu_if_a_refresh_replaces_its_actions() {
     assert!(!state.detail_open);
 }
 
-// spec[verify summary.pending.original]
 #[test]
 fn host_visuals_skip_hidden_local_originals_and_late_replies() {
     let mut local = host_session("studio");
@@ -1590,7 +1572,6 @@ fn host_visuals_skip_hidden_local_originals_and_late_replies() {
     }
 }
 
-// spec[verify ui.navigation.compact-detail]
 #[test]
 fn navigation_refresh_does_not_open_another_match_when_a_title_changes() {
     let mut first = task("a", "Check tablet", "working");
@@ -1649,7 +1630,6 @@ fn navigation_refresh_keeps_a_host_local_id_bound_to_the_chosen_row() {
     }
 }
 
-// spec[verify session.title.automatic]
 #[test]
 fn navigation_refresh_does_not_load_private_views_behind_the_composer() {
     let mut row = task("one", "Review", "working");
@@ -1698,7 +1678,6 @@ fn navigation_refresh_reaches_the_end_beyond_a_terminal_coordinate() {
     assert!(text.contains("tail-marker"));
 }
 
-// spec[verify ui.navigation.compact-detail]
 #[test]
 fn a_live_removal_closes_only_the_missing_detail() {
     use vapor_tui::surface_feed::SurfaceProjection;
@@ -1742,7 +1721,6 @@ fn a_live_removal_closes_only_the_missing_detail() {
     assert!(state.selected_task().is_none());
 }
 
-// spec[verify ui.navigation.compact-detail]
 #[test]
 fn read_a_long_session_without_changing_selection() {
     use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
@@ -2045,7 +2023,6 @@ fn forum_refresh_keeps_the_thread_identity_and_reveals_an_empty_list() {
     assert_eq!(state.handle_key(KeyCode::Enter), None);
 }
 
-// spec[verify forum.view.documents]
 #[test]
 fn forum_switching_projects_with_a_thread_open_drops_its_page_and_cursor() {
     use serde_json::json;
@@ -2521,7 +2498,6 @@ fn standalone_workflow_keeps_its_controls_reachable() {
     assert!(panel.key(KeyCode::Char('q')));
 }
 
-// spec[verify forum.view.documents]
 #[test]
 fn forum_navigation_restarts_the_view_and_keeps_post_fragments_literal() {
     use serde_json::json;
@@ -2563,8 +2539,6 @@ fn forum_navigation_restarts_the_view_and_keeps_post_fragments_literal() {
     assert_eq!(state.forum_thread, None);
 }
 
-// spec[verify markdown.rich.shared]
-// spec[verify markdown.table.narrow]
 #[test]
 fn read_complete_documents_and_recover_their_source() {
     use vapor_proto::{ThreadPostNode, ViewNode, missions::Mission};
@@ -2634,9 +2608,6 @@ fn read_complete_documents_and_recover_their_source() {
 
 mod documents;
 
-// spec[verify app.share.definition]
-// spec[verify app.install.binding]
-// spec[verify app.panel.custom]
 #[test]
 fn native_apps_share_a_design_between_devices() {
     use KeyCode::{Char, Enter, Right, Tab};
@@ -2817,7 +2788,6 @@ fn native_apps_share_a_design_between_devices() {
         "{pinned}"
     );
 
-    // spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
     conversation.handle_key(Char('n'));
     type_line(
         &mut conversation,
@@ -2850,7 +2820,6 @@ fn native_apps_share_a_design_between_devices() {
     );
 }
 
-// spec[verify session.timeline.chapter-reader]
 #[test]
 fn find_session_then_recover_chapters() {
     let (mut state, _) = chapter_session();
@@ -2912,7 +2881,6 @@ fn find_session_then_recover_chapters() {
         "{expanded}"
     );
     assert!(expanded.find("Moved the").unwrap() < expanded.find("Verified the").unwrap());
-    // spec[verify summary.reader.disclosure]
     let (y, line) = expanded
         .lines()
         .enumerate()
@@ -2985,7 +2953,6 @@ fn find_session_then_recover_chapters() {
     assert!(state.pending_chapters().is_none());
 }
 
-// spec[verify session.timeline.one-across-harnesses]
 #[test]
 fn retrying_a_slow_earlier_chapter_cannot_open_the_current_conversation_instead() {
     let (mut state, _) = chapter_session();
@@ -3090,7 +3057,6 @@ fn switched_chapters() -> (serde_json::Value, serde_json::Value) {
     (page, expanded)
 }
 
-// spec[verify session.timeline.one-across-harnesses]
 #[test]
 fn find_session_then_read_a_verified_switch() {
     let (mut state, read) = chapter_session();
@@ -3160,7 +3126,6 @@ fn find_session_then_read_a_verified_switch() {
     );
 }
 
-// spec[verify session.timeline.one-across-harnesses]
 #[test]
 fn reject_unbound_duplicate_oversized_and_withdrawn_earlier_chapters() {
     for change in [
@@ -3445,7 +3410,6 @@ fn later_chapter(history: &mut serde_json::Value) -> vapor_proto::chapters::Sess
     next
 }
 
-// spec[verify session.timeline.live-history]
 #[test]
 fn an_earlier_chapter_keeps_position_and_turn_on_a_confirmed_advance() {
     let (mut state, read, mut history) = earlier_chapter();
@@ -3566,7 +3530,6 @@ fn legacy_chapter_check_preserves_the_same_earlier_turns_on_advance() {
     assert!(chapter_frame_at(&state, 54).contains("Verified a third size."));
 }
 
-// spec[verify session.timeline.chapter-reader]
 #[test]
 fn compact_chapters_must_match_the_observed_conversation() {
     let (mut state, read) = chapter_session();
@@ -3657,7 +3620,6 @@ fn chapter_mission_receipts_can_bind_a_session_without_a_native_facet() {
     assert!(chapter_frame(&state).contains("Two columns"));
 }
 
-// spec[verify session.timeline.chapter-reader]
 #[test]
 fn chapter_mission_retry_stays_on_the_first_verified_trail_until_close() {
     for width in [32, 110] {
@@ -3871,7 +3833,6 @@ fn legacy_recheck_after_local_collapse_honors_withdrawal_without_reopening_turns
     }
 }
 
-// spec[verify session.grid.activity] spec[verify ui.chip.project-label]
 #[test]
 fn session_activity_keeps_whole_labels_as_a_rex_pane_resizes() {
     use vapor_proto::ProviderKind;
@@ -3935,7 +3896,6 @@ fn session_activity_keeps_whole_labels_as_a_rex_pane_resizes() {
     }
 }
 
-// spec[verify session.grid.activity] spec[verify ui.action.gesture]
 #[test]
 fn side_panel_shows_activity_and_projects_before_a_prompt() {
     use vapor_proto::ProviderKind;
@@ -4001,7 +3961,6 @@ fn side_panel_shows_activity_and_projects_before_a_prompt() {
     assert_eq!(state.editor, vapor_app_core::InputMode::Composer);
 }
 
-// spec[verify session.grid.activity] spec[verify summary.pending.original]
 #[test]
 fn side_panel_reads_only_bound_local_replies_and_withdraws_them() {
     let mut work = host_session("studio");
@@ -4061,7 +4020,6 @@ fn side_panel_reads_only_bound_local_replies_and_withdraws_them() {
     assert!(!unbound.query.tasks[0].reply_excerpt);
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn side_panel_tracks_host_support_without_losing_the_selected_session() {
     let mut row = host_session("studio");
@@ -4089,7 +4047,6 @@ fn side_panel_tracks_host_support_without_losing_the_selected_session() {
     assert!(session_frame(&state).contains("Host chose the tab"));
 }
 
-// spec[verify ui.action.gesture] spec[verify ui.navigation.compact-detail]
 #[test]
 fn side_panel_opens_only_the_pane_that_offered_the_action() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -4171,7 +4128,6 @@ fn side_panel_opens_only_the_pane_that_offered_the_action() {
     }
 }
 
-// spec[verify session.summary.generated+2] spec[verify session.grid.activity]
 #[test]
 fn side_panel_never_labels_an_older_turn_as_the_latest_reply() {
     let mut row = host_session("studio");
@@ -4221,7 +4177,6 @@ fn side_panel_never_labels_an_older_turn_as_the_latest_reply() {
     );
 }
 
-// spec[verify ui.action.gesture]
 fn send_from_side_panel() -> TuiState {
     let mut state = compact_sessions(vec![task("old", "Review comments", "working")]);
     state.handle_key(KeyCode::Char('n'));
@@ -4234,7 +4189,6 @@ fn send_from_side_panel() -> TuiState {
     state
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn side_panel_does_not_repeat_a_send_in_flight() {
     let mut state = send_from_side_panel();
@@ -4262,7 +4216,6 @@ fn side_panel_does_not_repeat_a_send_in_flight() {
     assert!(session_frame(&state).contains("Session dispatched"));
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn side_panel_preserves_edits_and_navigation_when_the_launch_finishes() {
     use vapor_app_core::{InputMode, WorkspaceTab};
@@ -4319,7 +4272,6 @@ fn side_panel_preserves_edits_and_navigation_when_the_launch_finishes() {
     }
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn side_panel_retains_an_unconfirmed_send_without_repeating_it_on_enter() {
     use crossterm::event::KeyModifiers;
@@ -4352,8 +4304,6 @@ fn side_panel_retains_an_unconfirmed_send_without_repeating_it_on_enter() {
     );
 }
 
-// spec[verify compose.draft.recover]
-// spec[verify ui.action.check-before-repeat]
 #[test]
 fn side_panel_checks_an_unconfirmed_send_across_close_search_and_return() {
     use crossterm::event::KeyModifiers;
@@ -4420,7 +4370,6 @@ fn side_panel_checks_an_unconfirmed_send_across_close_search_and_return() {
     }
 }
 
-// spec[verify compose.draft.recover]
 #[test]
 fn side_panel_late_success_only_clears_the_submitted_revision_when_closed() {
     for edit in ["none", "append", "undo"] {
@@ -4451,7 +4400,6 @@ fn side_panel_late_success_only_clears_the_submitted_revision_when_closed() {
     }
 }
 
-// spec[verify compose.draft.recover]
 #[test]
 fn side_panel_keeps_a_rejected_send_until_retry_or_discard() {
     use crossterm::event::{KeyEvent, KeyModifiers};
@@ -4490,7 +4438,6 @@ fn side_panel_keeps_a_rejected_send_until_retry_or_discard() {
     }
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn side_panel_rejected_launch_keeps_the_draft_and_can_retry() {
     let mut state = send_from_side_panel();
@@ -4519,7 +4466,6 @@ fn side_panel_rejected_launch_keeps_the_draft_and_can_retry() {
     assert!(!session_frame(&state).contains("Old error"));
 }
 
-// spec[verify summary.pending.original]
 #[test]
 fn side_panel_hidden_titles_cannot_renew_an_old_reply_request() {
     let mut row = host_session("studio");
@@ -4536,7 +4482,6 @@ fn side_panel_hidden_titles_cannot_renew_an_old_reply_request() {
     assert!(hidden.is_current(&state));
 }
 
-// spec[verify summary.pending.original]
 #[test]
 fn side_panel_ambiguous_rows_cannot_request_or_keep_a_private_reply() {
     let mut row = host_session("studio");
@@ -4557,7 +4502,6 @@ fn side_panel_ambiguous_rows_cannot_request_or_keep_a_private_reply() {
     assert!(refreshed.query.tasks[0].reply_excerpt);
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn side_panel_opens_only_the_action_advertised_before_a_reader_change() {
     use vapor_app_core::InputMode;
@@ -4578,7 +4522,6 @@ fn side_panel_opens_only_the_action_advertised_before_a_reader_change() {
     assert_eq!(state.handle_key(KeyCode::Enter), None);
 }
 
-// spec[verify session.grid.activity]
 #[test]
 fn side_panel_never_leaves_a_group_heading_without_a_session_when_resized() {
     let mut state = compact_sessions(vec![
@@ -4608,7 +4551,6 @@ fn side_panel_never_leaves_a_group_heading_without_a_session_when_resized() {
     assert!(saw_recent);
 }
 
-// spec[verify ui.terminal.responsive]
 #[test]
 fn launch_grid_reflows_from_menu_to_cells_without_changing_the_target() {
     let mut rows = Vec::new();
@@ -4681,7 +4623,6 @@ fn launch_grid_reflows_from_menu_to_cells_without_changing_the_target() {
     assert_eq!(state.selected_task().unwrap().id, "b");
 }
 
-// spec[verify summary.mission.replies]
 #[test]
 fn launch_mission_result_folds_and_survives_a_resize_or_replacement() {
     let mut state = TuiState::new(
@@ -4768,7 +4709,6 @@ fn launch_mission_result_folds_and_survives_a_resize_or_replacement() {
     assert!(!revised.contains("Verified the sources."));
 }
 
-// spec[verify session.timeline.composer] spec[verify ui.focus.prompt]
 #[test]
 fn session_reply_keeps_live_context_and_yields_to_grid_navigation() {
     use vapor_proto::{
@@ -5015,7 +4955,6 @@ fn launch_session_reply_is_bound_across_resize_recovery_and_replacement() {
     ));
 }
 
-// spec[verify summary.reader.disclosure] spec[verify summary.media.render]
 #[test]
 fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
     use vapor_proto::chapters::{SessionSummaries, TurnReport};
@@ -5116,7 +5055,6 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
     assert!(state.handle_key(KeyCode::Char('r')).is_none());
     state.finish_original(&query, Some(report("e_22635b11502532f4bbc60355")));
     assert!(!checkpoint(&state, 54, "original-pending.svg").contains("Evidence."));
-    // spec[verify summary.media.render]
     {
         let mut mixed = state.clone();
         let mut reply = report("e_22635b11502532f4bbc60355");
@@ -5161,7 +5099,6 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
             && top.contains("i Reply"),
         "{top}"
     );
-    // spec[verify ui.focus.prompt]
     {
         let mut wide = state.clone();
         wide.update_tasks(vec![
@@ -5196,7 +5133,6 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
             "{restored}"
         );
     }
-    // spec[verify files.preview.panel]
     {
         use vapor_proto::panel::{App, Panel};
         use vapor_tui::app::panel::{Answer, Request, files};
@@ -5472,8 +5408,6 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
     );
 }
 
-// spec[verify field.panel.above-title] spec[verify field.panel.height]
-// spec[verify app.panel.discovery] spec[verify field.agent.visibility+2]
 #[test]
 fn launch_pinned_panel_follows_its_owner_and_recovers_from_stale_edits() {
     use vapor_proto::panel::{App, Panel, Tab};
@@ -5604,7 +5538,6 @@ fn launch_pinned_panel_follows_its_owner_and_recovers_from_stale_edits() {
     );
 }
 
-// spec[verify mission.reader.composer]
 #[test]
 fn launch_mission_question_keeps_the_target_and_never_wakes_a_pass() {
     use vapor_proto::missions::MissionStatus;
@@ -5744,7 +5677,6 @@ fn returned_mission_chat() -> (TuiState, TaskRecord) {
     (state, live)
 }
 
-// spec[verify mission.reader.composer] spec[verify ui.focus.prompt]
 #[test]
 fn continue_mission_chat_reopens_the_verified_reply_editor_without_sending() {
     use vapor_tui::app::reply::InputRequest;
@@ -6083,7 +6015,6 @@ fn scoped_reply(
     body
 }
 
-// spec[verify writing.meeting.recovery]
 #[test]
 fn recover_a_meeting_from_a_removed_session_without_rebinding_it() {
     use serde_json::json;
@@ -6244,7 +6175,6 @@ fn note_library_preserves_the_library_page_and_rejects_a_different_source() {
     reading_reply(&mut state, now, "/v1/notes/save", |_| None);
 }
 
-// spec[verify app.notes.save]
 #[test]
 fn meeting_receipt_requires_the_same_transcript_identity_and_timing() {
     use crossterm::event::KeyModifiers;
@@ -6314,7 +6244,6 @@ fn meeting_canonical_json_fits_a_full_mebibyte_of_escaped_transcript() {
     assert!(sent["transcript"] == text);
 }
 
-// spec[verify app.notes.save] spec[verify app.notes.open]
 #[test]
 fn a_meeting_save_retries_one_note_without_touching_the_prompt() {
     use crossterm::event::KeyModifiers;
@@ -6438,7 +6367,6 @@ fn a_meeting_save_retries_one_note_without_touching_the_prompt() {
     assert_eq!(state.draft, "Keep this prompt");
 }
 
-// spec[verify library.capture.prompt-links+2]
 #[test]
 fn writing_a_personal_note_never_converts_a_transcript_or_a_draft() {
     use crossterm::event::KeyModifiers;
@@ -6681,7 +6609,6 @@ fn links(titles: &[&str]) -> serde_json::Value {
     json!({"mode":"lexical","hits":hits})
 }
 
-// spec[verify library.capture.prompt-links+2]
 #[test]
 fn cancelling_or_refusing_a_pasted_link_preserves_the_draft_without_refreshing_links() {
     use crossterm::event::KeyModifiers;
@@ -6748,7 +6675,6 @@ fn cancelling_or_refusing_a_pasted_link_preserves_the_draft_without_refreshing_l
     }
 }
 
-// spec[verify library.capture.prompt-links+2]
 #[test]
 fn submitted_reply_refreshes_only_the_matching_links_list_once() {
     use vapor_proto::panel::App;
@@ -6925,7 +6851,6 @@ fn submitted_reply_preserves_a_busy_list_and_search_draft() {
     });
 }
 
-// spec[verify library.reader.search]
 #[test]
 fn filtered_links_open_the_matching_pdf_page_and_keep_search_context() {
     use serde_json::json;
@@ -7222,7 +7147,6 @@ fn links_hidden_confirmation_can_never_consume_enter() {
     assert!(!session_frame(&state).contains("Enter Reject"));
 }
 
-// spec[verify library.reader.summary]
 #[test]
 fn review_agent_links_and_apply_only_the_version_on_screen() {
     let (mut state, now, draft) = open_suggestion(false);
@@ -7624,7 +7548,6 @@ fn forum_panel_at_minimum_height_keeps_the_selected_match_visible() {
     assert_eq!(state.panel_request(now, true).as_deref(), Some(&*opened));
 }
 
-// spec[verify forum.page.search]
 #[test]
 fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     use vapor_proto::{
@@ -7681,7 +7604,6 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
         before.contains("Trail markers") && !before.contains("Trailhead"),
         "{before}"
     );
-    // spec[verify library.reader.open]
     assert!(
         before.contains("l Links · Trip") && before.contains("F7 next"),
         "{before}"

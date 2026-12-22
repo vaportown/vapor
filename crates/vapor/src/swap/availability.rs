@@ -280,7 +280,6 @@ mod tests {
         assert!(watch.update(ready(1, 0)));
     }
 
-    // spec[verify session.rotation.none-left]
     #[test]
     fn retry_only_a_failed_start_once_without_replacing_the_reset_wait() {
         use SwitchMiss::{DidNotStart, Limited, ModelChange, StartupFailed};

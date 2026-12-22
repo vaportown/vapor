@@ -1057,7 +1057,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recap_observes_only_input_after_admission() {
         for (previous_tick, later_input) in
@@ -1109,7 +1108,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_recap_requires_the_same_handoff_and_a_reviewable_original() {
         let prompt = "You are continuing an active coding session in demo after Vapor switched this session to another harness. Recap the last final answer for the person, including results, links, pending work, and any question. Stop after the recap.";
@@ -1220,8 +1218,6 @@ mod tests {
         }
     }
 
-    // spec[verify typed-prompt.one-line]
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recovery_retries_a_lost_recap_review_only_on_the_same_turn() {
         use vapor_providers::judge::ReviewFailure;
@@ -1398,7 +1394,6 @@ mod tests {
         assert!(matches!(tick(&mut af, frame), FollowupAction::Paste { .. }));
     }
 
-    // spec[verify typed-prompt.one-line]
     #[test]
     fn review_evidence_is_checked_again_before_both_keys_even_with_a_stable_turn_id() {
         for change in [
@@ -1514,7 +1509,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn stale_turns_do_not_cross_a_launch_or_an_approval_boundary_in_the_same_second() {
         for at_ms in [0, 10_111, 10_899] {
@@ -1540,7 +1534,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     // Exhaust all pairs of short writer and screen gaps against each point
     // where input, a panel or a new turn can race a review or its retry.
     // Time advances in the model. This test never sleeps or opens a PTY.
@@ -1875,7 +1868,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_slow_followup_receipt_releases_the_editor_and_can_resume_only_its_own_turn() {
         for case in [
@@ -1956,7 +1948,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_late_receipt_waits_for_history_without_another_idle_delay_or_enter() {
         let (mut af, mut frame, _, line) = first_followup_enter();
@@ -2358,7 +2349,6 @@ mod tests {
         assert!(!af.typing());
     }
 
-    // spec[verify session.rotation.at-limit] spec[verify health.sample.evidence]
     #[test]
     fn a_silent_answer_wakes_the_review_and_obeys_the_remaining_wait() {
         for gap in [0, 3_000] {
@@ -2405,7 +2395,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit] spec[verify health.sample.evidence]
     #[test]
     fn a_silent_followup_receipt_wakes_only_its_own_submission() {
         for case in ["exact", "foreign", "input", "policy", "question", "modal"] {

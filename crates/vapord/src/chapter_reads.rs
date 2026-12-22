@@ -127,7 +127,6 @@ impl ChapterReads {
     /// Only the live process can request the grant. Neither a failed
     /// handshake nor an expired worker can commit it. Always join a refused
     /// client before the caller returns the lease to the pool.
-    // spec[impl helper.vendor-setting] spec[impl helper.leased+2]
     pub(crate) async fn call_subscription<T: Send + 'static>(
         &self,
         source: &DigestSource,
@@ -309,7 +308,6 @@ mod tests {
         }
     }
 
-    // spec[verify helper.vendor-setting] spec[verify helper.leased+2]
     #[tokio::test]
     async fn live_client_needs_a_fresh_reservation_before_any_input() {
         tokio::time::timeout(std::time::Duration::from_secs(5), exercise_grant())

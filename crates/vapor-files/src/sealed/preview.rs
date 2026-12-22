@@ -183,8 +183,6 @@ pub struct Previews {
 }
 
 impl Previews {
-    // spec[impl files.preview.host-reference]
-    // spec[impl files.preview.secret-held]
     pub fn mint(
         &mut self,
         auth: &impl PreviewAuthority,
@@ -301,8 +299,6 @@ impl Previews {
         result
     }
 
-    // spec[impl files.preview.range-encrypted]
-    // spec[impl files.preview.no-library-copy]
     pub fn range(
         &mut self,
         auth: &impl PreviewAuthority,

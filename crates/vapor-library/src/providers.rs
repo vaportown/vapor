@@ -26,7 +26,6 @@ const HOSTS: &[(&str, Provider)] = &[
     ("github.com", Provider::GitHub),
 ];
 
-// spec[impl library.item.provider-id]
 pub(super) fn identifier(url: &Url) -> Option<String> {
     if url.port().is_some() {
         return None;

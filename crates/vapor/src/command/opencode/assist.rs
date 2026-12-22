@@ -86,7 +86,6 @@ pub(super) fn inspect_wallet(root: &Path) -> Result<Wallet, String> {
 }
 
 impl Snapshot {
-    // spec[impl harness.credentials.untouched]
     fn inspect(root: &Path) -> Result<Self, String> {
         let wallet = inspect_wallet(root)?;
         let installed = install::release()?.managed(root).is_some();

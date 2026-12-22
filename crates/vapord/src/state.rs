@@ -1217,7 +1217,6 @@ impl DaemonState {
     /// A recovered session can have a new wrapper on the same record. Capture
     /// the wrapper that owns each notice before publishing it. Lock tasks
     /// before the store, in the same order as session recovery.
-    // spec[impl session.commands.durable+2]
     pub(crate) fn landing_with_readers(
         &self,
         db: &VaporStore,
@@ -1397,7 +1396,6 @@ impl DaemonState {
             #[cfg(test)]
             self.event_log().note_wait("tasks");
             self.inner.tasks.write().ok().and_then(|mut store| {
-                // spec[impl summary.turn.automatic]
                 // Invalidate the old prompt even when the list displays
                 // NeedsYou without a reason as an unchanged idle task.
                 if let PoolEvent::SessionStatus {
@@ -1580,7 +1578,6 @@ impl DaemonState {
     /// [`crate::events_v2::EventLogNotes`]). The daemon's own session changes go through
     /// [`Self::publish_session`] or [`Self::publish_removal`]; a session event that
     /// reaches here as it is, from the v1 emit route, is only ordered.
-    // spec[impl event.compat.released-readers]
     fn publish_as(
         &self,
         event: PoolEvent,
@@ -2324,7 +2321,6 @@ impl DaemonState {
         available
     }
 
-    // spec[impl session.archive.close-owned-pane]
     // The split may have raced a new registration, a restart, or a second
     // control request. Keep both panes if any of those checks is uncertain.
     fn retire_replaced_pane(&self, plan: &RoutePlan, owners: &HashMap<String, TaskRecord>) {
@@ -2665,7 +2661,6 @@ impl DaemonState {
         let from_panel = beside.is_some();
 
         // Serialize the receipt check, first reservation, and launch with pane placement.
-        // spec[ref writing.send.once-per-request]
         let mut overflow_tabs = self.inner.dispatch_lock.lock().await;
         let (selection, receipt, attached_file) = match route {
             Some(r) => (
@@ -3466,7 +3461,6 @@ impl DaemonState {
         .map_err(io::Error::other)?
     }
 
-    // spec[impl session.switch.same-session]
     // A switch can leave two live leases for one session during registration.
     // Use the one for the client the wrapper actually registered.
     async fn registration_route(
@@ -5210,7 +5204,6 @@ impl DaemonState {
             && ledger.get_account(id).and_then(|row| row.usage.as_ref()) == Some(usage)
     }
 
-    // spec[impl harness.identity.not-fungible]
     // Persistence and Trail can yield after the meter is stored. Recheck after
     // each callback and release the ledger before calling any subscriber.
     async fn publish_meter(
@@ -5696,7 +5689,6 @@ impl DaemonState {
             }
         }
         let mut capacity = bound.capacity();
-        // spec[impl summary.turn.automatic] spec[impl helper.headroom]
         // A wrapper keeps its lease between turns. Only automatic summaries
         // can share that login, and only while every holder is verifiably idle.
         // Include the holders in the evidence rechecked after each forecast.
@@ -5760,7 +5752,6 @@ impl DaemonState {
         let confirmed = confirm.await?;
         let state = self.clone();
         let id = id.clone();
-        // spec[impl summary.turn.automatic] spec[impl helper.headroom]
         // No await or queue between the final holder check and reservation.
         // A competing writer defers this attempt. Never hold these locks
         // during Trail, native status, an input poll, or the model call.
@@ -5854,7 +5845,6 @@ impl DaemonState {
         crate::trail::advise(&accounts, &bindings, self.host_id(), kind, now, fuel, model).await
     }
 
-    // spec[impl harness.identity.not-fungible]
     async fn codex_claim_current(
         &self,
         id: &AccountId,
@@ -5885,7 +5875,6 @@ impl DaemonState {
         codex_bin: &str,
         requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
-        // spec[impl session.rotation.at-limit]
         if requester == vapor_providers::codex_rpc::ClaimRequester::Unattended {
             let state = self.clone();
             let bin = codex_bin.to_owned();
@@ -6077,7 +6066,6 @@ impl DaemonState {
         }
     }
 
-    // spec[impl harness.identity.not-fungible]
     async fn claude_reset_reading(
         &self,
         account: &AccountRecord,
@@ -6685,7 +6673,6 @@ impl DaemonState {
 
     /// Close requests on connected clients before the session row disappears.
     /// The whole batch shares one append deadline, even if many records were open.
-    // spec[impl timeline.approval.shown]
     fn publish_withdrawals(
         &self,
         closed: Vec<crate::approvals::ObservedApproval>,
@@ -7345,7 +7332,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_cannot_be_its_own_successor_or_claim_an_unrelated_session() {
-        // spec[ref writing.send.once-per-request]
         for occupied in ["self", "unrelated", "another-host"] {
             let (state, base) = adopted("collision").await;
             let mut lost = state.get_task(&base).unwrap();
@@ -8258,7 +8244,6 @@ mod tests {
             .unwrap();
         assert_eq!(agy_restored.readiness, AccountReadiness::Ready);
 
-        // spec[verify session.rotation.at-limit]
         // A session saw a refusal, then both model families moved to new
         // five-hour and weekly windows before the old weekly deadline.
         let id = &agy_restored.id;
@@ -8300,7 +8285,6 @@ mod tests {
             );
         }
 
-        // spec[verify session.rotation.at-limit]
         // A session saw a refusal, then a fresh post-limit native reading puts the
         // limit on Antigravity's third-party (`3p`) group alone while Gemini has room.
         state

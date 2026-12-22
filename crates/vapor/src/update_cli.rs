@@ -62,7 +62,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(o)
 }
 
-// spec[impl update.install.package-manager]
 fn external_update(method: InstallMethod) {
     if method == InstallMethod::Unknown {
         println!("Check how this copy was installed before replacing it.");

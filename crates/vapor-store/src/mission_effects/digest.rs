@@ -290,7 +290,6 @@ mod tests {
     use vapor_kernel::shapes::CommandRequest;
 
     #[test]
-    // spec[verify helper.headroom]
     fn an_interrupted_call_reserves_fuel_and_a_late_receipt_charges_once() {
         let fixture = crate::mission_shadow::tests::Fixture::new();
         let path = fixture.path();
@@ -435,7 +434,6 @@ mod tests {
 }
 
 #[test]
-// spec[verify summary.turn.automatic]
 fn opt_in_only_observes_new_local_events_and_revocation_survives_restart() {
     let fixture = crate::mission_shadow::tests::Fixture::new();
     let path = fixture.path();

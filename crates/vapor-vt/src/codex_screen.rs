@@ -299,7 +299,6 @@ fn shortcut_footer(text: &str, after_model: bool) -> bool {
 /// With text in the editor, Codex replaces the shortcuts with the queue
 /// hint or leaves only the persistent clock. A clock needs a model row
 /// above it so a line of draft text cannot pass for the badge.
-// spec[impl session.commands.durable+2]
 fn draft_footer(text: &str, after_model: bool) -> bool {
     eq_norm_words(text, "tab to queue message")
         || (after_model && text.strip_prefix("∞ ").is_some_and(badge_and_warnings))
@@ -333,7 +332,6 @@ fn status_footer(text: &str, after_model: bool) -> bool {
 
 /// A title or directory can wrap below the model even without the shortcut
 /// row. An isolated badge or ellipsis needs the rule and shortcuts as well.
-// spec[impl session.rotation.at-limit]
 fn wrapped_model_footer(
     below: &[String],
     index: usize,
@@ -510,7 +508,6 @@ fn editor_at_width(lines: &[String], columns: Option<usize>) -> Option<Editor> {
 /// adjacent Braille cells above the editor can change without changing
 /// the result. A single spinning glyph keeps its original value.
 /// The caller must separately check focus, admission, and the draft.
-// spec[impl session.rotation.at-limit]
 #[must_use]
 pub fn codex_logo_frame(screen: &crate::VtScreen) -> Option<Vec<String>> {
     let dot = |ch: char| matches!(ch, '\u{2800}'..='\u{28ff}');
@@ -637,7 +634,6 @@ pub enum CodexEditor {
     EmptyAtLimit,
 }
 
-// spec[impl session.rotation.at-limit]
 /// Read the editor independently of the turn status. A picker or a split
 /// screen cannot confirm that a shortcut left a single empty editor.
 #[must_use]
@@ -872,7 +868,6 @@ fn history_bottom(lines: &[String], editor: usize) -> Option<usize> {
 
 /// Codex can queue Enter during startup. An empty composer beneath that
 /// queue cannot confirm the side question or accept another delivery.
-// spec[impl session.commands.durable+2]
 fn queued_btw_above(lines: &[String], editor: usize) -> bool {
     let Some(end) = history_bottom(lines, editor) else {
         return false;
@@ -979,7 +974,6 @@ fn completed_command_summary(line: &str) -> bool {
 /// status or a finished turn's separator would sit between an old notice and the editor,
 /// and a notice with any of them under it is conversation. Rows the client indents in
 /// history (quoted output, a message's later rows) are never the notice and never part of it.
-// spec[impl session.rotation.at-limit]
 fn limit_notice_above(lines: &[String], editor: usize) -> bool {
     let Some(mut bottom) = history_bottom(lines, editor) else {
         return false;
@@ -1383,7 +1377,6 @@ fn full_screen_side_tab(lines: &[String]) -> bool {
 /// The first submitted message in a focused side tab. On a narrow screen
 /// this tab fills the terminal. In a split, both model rows can wrap while
 /// Main loses its placeholder, so use the tab bar to locate the right pane.
-// spec[impl session.commands.durable+2]
 pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
     let top = side_tab_row(&lines)?;
     let last = lines.iter().rposition(|row| !is_blank(row))?;
@@ -1910,7 +1903,6 @@ mod tests {
         read(&lines(&format!("{rows}\n\n{editor}")))
     }
 
-    // spec[verify session.live.steer]
     #[test]
     fn session_id_is_bound_to_a_clear_working_footer() {
         let id = "01a28404-f545-7761-bf65-e9c6d446bbd1";
@@ -2021,7 +2013,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_refusal_confirms_an_empty_editor_only_after_the_footer_arrives() {
         for editor in [RULED, PLAIN] {
@@ -2128,7 +2119,6 @@ mod tests {
         assert_eq!(read(&lines(NOTICE)), Reading::Unknown);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn only_a_pinned_weekly_meter_can_sit_between_the_refusal_and_editor() {
         for editor in [RULED, PLAIN] {
@@ -2181,7 +2171,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_wrapped_background_bar_is_status_only_when_complete() {
         let bar = "  2 background terminals running · /ps to view\n  · /stop to close";
@@ -2382,7 +2371,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn logo_motion_preserves_every_cell_in_the_composer() {
         let frame = |text: &str| {
@@ -2418,7 +2406,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn wrapped_paths_and_session_titles_keep_the_whole_codex_editor() {
         use crate::{PromptEcho, ProviderKind, VtScreen, prompt_echo};
@@ -2474,7 +2461,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn wrapped_main_badge_requires_the_complete_codex_footer() {
         use crate::{CodexState, ProviderKind, VtScreen, classify_codex, prompt_echo};
 
@@ -2535,7 +2521,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn wrapped_session_title_does_not_hide_a_codex_limit() {
         let screen = concat!(
             "› Vapor: A pull request merged.\n\n",
@@ -2562,7 +2547,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn persistent_footer_survives_the_first_codex_redraw_after_a_switch() {
         let frame = |footer: &str| {
             format!(
@@ -2597,7 +2581,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.commands.durable+2]
     fn working_codex_drops_shortcuts_while_echoing_a_side_question() {
         use crate::{
             PromptEcho, ProviderKind, VtScreen, has_empty_working_composer,
@@ -2742,7 +2725,6 @@ mod tests {
             .collect()
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_queued_btw_is_not_an_empty_composer_receipt() {
         for activity in ["• Working (1s • esc to interrupt)", ""] {
@@ -2760,7 +2742,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_full_screen_side_question_never_admits_the_next_message() {
         for activity in ["• Working (1s • esc to interrupt)", "  Worked for 1s"] {
@@ -2785,7 +2766,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn codex_side_receipt_needs_the_submitted_question_on_the_focused_tab() {
         let prompt = "/btw Vapor: [from build] How did the checks go?";
@@ -2847,7 +2827,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_wrapped_session_title_without_a_main_badge_preserves_the_draft() {
         use crate::{
@@ -2906,7 +2885,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn a_persons_answer_panel_blocks_the_keyboard_even_when_wrapped_or_on_the_side() {
         let question = [
             "  Question 1/2 (2 unanswered)",
@@ -2925,7 +2903,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn wrapped_choices_still_require_the_same_model_and_all_three_labels() {
         let picker = [
             "  Approaching rate",
@@ -2958,7 +2935,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn a_narrow_rate_picker_yields_to_work_input_and_approval_in_the_other_pane() {
         let picker = [
             "  Approaching rate limits",

@@ -613,7 +613,6 @@ async fn a_failing_check_sends_one_message_and_a_new_commit_merges_once() {
     assert_eq!(listed["checks_passed"], 1);
     assert_eq!(listed["checks_total"], 1);
 
-    // spec[verify sync.facets.readable-blank]
     // The local explanation stays on the host. A paired reader gets the counts.
     let task = world.state.get_task(&record).unwrap();
     let mut sent = serde_json::to_value(task.landing().unwrap()).unwrap();

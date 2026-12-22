@@ -85,7 +85,7 @@ impl Request {
         .await
     }
 
-    // spec[impl view.remote.stills-sealed] The caller keeps at most one
+    // The caller keeps at most one
     // exchange alive per host socket. Recheck local sign-in on both sides.
     async fn forward(
         &self,
@@ -168,7 +168,7 @@ mod tests {
         (home, state, cfg)
     }
 
-    // spec[verify view.remote.stills-sealed] Shared worker fixture, one private packet,
+    // Shared worker fixture, one private packet,
     // no remote choice of file, method, command, host, or callback URL.
     #[tokio::test]
     async fn relay_round_trip_exposes_only_the_paired_context_and_envelope() {

@@ -111,7 +111,6 @@ fn row_hlc(db: &VaporStore, id: &str) -> HlcStamp {
     HlcStamp(rows[0].get_string(0))
 }
 
-// spec[verify sync.compat.released-apps+2]
 #[test]
 fn released_task_record_decodes_blanked_envelope() {
     let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
@@ -150,7 +149,6 @@ fn released_task_record_decodes_blanked_envelope() {
     }
 }
 
-// spec[verify sync.never.prompt]
 #[test]
 fn wire_capture_sends_no_prompt_folder_or_question() {
     let db = VaporStore::open_in_memory("mac-a").unwrap();
@@ -200,7 +198,6 @@ fn wire_capture_sends_no_prompt_folder_or_question() {
     assert_eq!(db.get_task("new").unwrap().unwrap(), task);
 }
 
-// spec[verify sync.never.prompt]
 #[test]
 fn task_writes_reuse_the_statement_and_release_bindings_after_commit_or_rollback() {
     use vapor_os::rusqlite::StatementStatus;
@@ -370,7 +367,6 @@ fn session_titles_stay_on_the_origin() {
     assert_eq!(queued_pin["title"], scrub::UNKNOWN_HOST_TITLE);
 }
 
-// spec[verify sync.own-record.kept+2]
 #[test]
 fn own_record_ignores_relay_blank_at_any_stamp() {
     let db = VaporStore::open_in_memory("mac-a").unwrap();

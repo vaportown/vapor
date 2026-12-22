@@ -25,8 +25,6 @@ pub(crate) struct Capture {
     data: String,
 }
 
-// spec[impl files.definition.explicit-act]
-// spec[impl files.ingest.bytes-not-paths]
 impl Capture {
     fn decode(self) -> io::Result<(Create, Vec<u8>)> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidInput);

@@ -166,9 +166,6 @@ async fn firings(addr: SocketAddr) -> usize {
 // trigger when the wrapper reports it, a repeat of the report changes nothing, and
 // the same ending through the v1 emit route, as a forger or a released wrapper sends
 // it, is recorded `legacy` and fires nothing more.
-// spec[verify event.trust.legacy]
-// spec[verify event.envelope.identity]
-// spec[verify trigger.match.no-legacy]
 #[tokio::test]
 async fn a_reported_session_ending_fires_once_and_the_v1_copy_does_not() {
     let state = crate::refusing_state();
@@ -225,8 +222,6 @@ async fn a_reported_session_ending_fires_once_and_the_v1_copy_does_not() {
 // a session token reports nothing and, like a wrapper token, writes no trigger; a
 // token the daemon did not issue is refused; and the route refuses bad reports with
 // the limit named, and pages, as every /v2 route does. Nothing refused is recorded.
-// spec[verify trigger.write.token]
-// spec[verify trigger.owner.from-token]
 #[tokio::test]
 async fn each_token_is_refused_where_it_may_not_write() {
     let state = crate::refusing_state();
@@ -354,7 +349,6 @@ fn shape(mut value: Value, session: &str) -> String {
 
 // A report and a v1 emit of the same lifecycle facts change the session table the
 // same way and send v1 subscribers the same broadcasts.
-// spec[verify event.compat.released-readers]
 #[tokio::test]
 async fn a_report_drives_the_same_broadcast_as_the_v1_route() {
     let state = crate::refusing_state();
@@ -466,7 +460,6 @@ async fn after_a_restart_the_local_token_is_presented_again_and_nothing_repeats(
     let _ = second_server.await;
 }
 
-// spec[verify field.agent.own-session-only]
 #[tokio::test]
 async fn panel_context_only_reports_the_callers_local_session() {
     use std::time::Duration;

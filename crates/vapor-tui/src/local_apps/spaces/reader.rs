@@ -239,7 +239,6 @@ impl Spaces {
         (name, keys)
     }
 
-    // spec[impl shared-space.reader]
     fn info(&self, library: &[LocalApp]) -> Vec<String> {
         if let Some(r) = &self.review {
             return r.lines.clone();

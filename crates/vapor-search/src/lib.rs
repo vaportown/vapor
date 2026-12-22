@@ -54,8 +54,6 @@ pub use source::{Document, SyncProgress, UNKNOWN_HOST};
 /// The schema version. A different value in a file makes it rebuild.
 pub const SCHEMA: &str = "search.v1";
 
-// spec[impl search.index.derived+2]
-// spec[impl search.index.local]
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS docs (
@@ -121,8 +119,6 @@ END;
 /// Only source rows participate. Their rowids preserve the order of ties.
 /// Both layouts support the same inserts, deletes, and queries, so leave a
 /// populated v1 table in place and share text on the next ordinary rebuild.
-// spec[impl search.index.derived+2]
-// spec[impl search.cli.old-form]
 const LEGACY_FTS_SQL: &str = r#"
 CREATE VIEW IF NOT EXISTS legacy_content AS
     SELECT source_rowid, source AS doc_id, source_kind AS kind, project, title, text AS body

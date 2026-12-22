@@ -61,7 +61,6 @@ impl TsPluginEngine {
                 .all(|&slot| slot == VISUAL || !self.plugins.iter().any(|p| p.handles(slot)))
     }
 
-    // spec[ref plugin.permission.scopes]
     fn bundled_visual(&self) -> Option<&Plugin> {
         let mut active = self.plugins.iter().filter(|p| p.handles(VISUAL));
         let only = active.next()?;
@@ -73,7 +72,6 @@ impl TsPluginEngine {
     }
 
     /// Project up to 128 session rows and the optional draft in one host request.
-    // spec[impl plugin.region.compose-data]
     pub fn evaluate_session_slots(
         &self,
         slots: &[String],

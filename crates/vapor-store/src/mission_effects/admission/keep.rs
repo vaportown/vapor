@@ -14,7 +14,6 @@ use vapor_proto::{
 };
 
 impl VaporStore {
-    // spec[impl mission.keep.no-copy]
     pub fn keep_session_mission(
         &self,
         writer: CommandWriter<'_>,
@@ -203,7 +202,6 @@ impl VaporStore {
     /// Admit a new named child, never a follow-up into the active wrapper.
     /// Bind the actor snapshot into the stable child name. The command journal
     /// can replay an exact input after the Mission revision has advanced.
-    // spec[impl mission.domain.prompt-into]
     pub fn prompt_kept_mission(
         &self,
         mission: &str,

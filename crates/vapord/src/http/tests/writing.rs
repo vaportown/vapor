@@ -3,7 +3,6 @@
 
 use super::*;
 
-// spec[verify library.capture.prompt-links+2] spec[verify library.capture.persons-writing-only]
 #[tokio::test]
 async fn automatic_links_need_confirmed_person_launch_and_continuous_consent() {
     use serde_json::json;
@@ -108,7 +107,6 @@ async fn automatic_links_need_confirmed_person_launch_and_continuous_consent() {
     assert!(links(&start(prompt, body).await).is_empty());
 }
 
-// spec[verify library.capture.prompt-links+2] spec[verify library.capture.per-writing-limit]
 #[tokio::test]
 async fn notes_capture_only_the_first_explicit_personal_save() {
     use serde_json::json;
@@ -210,7 +208,6 @@ async fn notes_capture_only_the_first_explicit_personal_save() {
     assert_eq!(options, json!({"urls":[]}));
 }
 
-// spec[verify library.capture.persons-writing-only] spec[verify library.capture.prompt-links+2]
 #[tokio::test]
 async fn automatic_links_need_launch_evidence_and_the_original_grant() {
     use crate::writing_links::prompt;

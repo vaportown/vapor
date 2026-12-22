@@ -246,7 +246,6 @@ struct Profile {
 }
 
 impl Profile {
-    // spec[impl harness.credentials.untouched]
     fn launch(&self, target: &Target, address: SocketAddr, token: &str) -> Command {
         let (provider, base, context) = match target {
             Target::Cloud(_) => ("openrouter", "api/v1", CONTEXT),

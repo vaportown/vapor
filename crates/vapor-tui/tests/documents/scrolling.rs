@@ -166,7 +166,6 @@ fn forum_tab_moves_between_thread_pages_and_returns_to_the_same_row() {
     );
 }
 
-// spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
 #[test]
 fn forum_wheel_reads_each_page_once_and_returns_to_the_same_edge() {
     let mut s = state('3');
@@ -235,7 +234,6 @@ fn forum_wheel_reads_each_page_once_and_returns_to_the_same_edge() {
     assert!(screen(&s, 54, 22).contains("Line 60"));
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn forum_index_wheel_is_read_only_and_only_a_painted_thread_can_open() {
     let mut s = state('3');
@@ -268,7 +266,6 @@ fn forum_index_wheel_is_read_only_and_only_a_painted_thread_can_open() {
     assert_eq!(s.forum_thread.as_deref(), Some("old3"));
 }
 
-// spec[verify ui.terminal.reflow]
 #[test]
 fn search_query_follows_the_last_edit_with_a_visible_caret() {
     let mut s = state('1');
@@ -295,7 +292,6 @@ fn search_query_follows_the_last_edit_with_a_visible_caret() {
     }
 }
 
-// spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
 #[test]
 fn search_query_leaves_wheel_and_page_keys_with_the_results() {
     let mut s = state('1');
@@ -320,7 +316,6 @@ fn search_query_leaves_wheel_and_page_keys_with_the_results() {
     assert!(s.sessions.query.is_empty());
 }
 
-// spec[verify ui.terminal.reflow]
 #[test]
 fn short_detail_never_retargets_the_hidden_session_list() {
     let mut s = state('1');
@@ -352,7 +347,6 @@ fn short_detail_never_retargets_the_hidden_session_list() {
     assert_ne!(s.selected_task().unwrap().id, selected);
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn session_wheel_moves_the_first_band_immediately_and_page_down_overlaps() {
     for width in [30, 118] {
@@ -402,7 +396,6 @@ fn session_wheel_moves_the_first_band_immediately_and_page_down_overlaps() {
     }
 }
 
-// spec[verify ui.action.gesture] spec[verify session.grid.activity]
 #[test]
 fn dragging_a_grid_with_short_final_sections_keeps_a_visible_target() {
     let mut s = state('1');
@@ -436,7 +429,6 @@ fn dragging_a_grid_with_short_final_sections_keeps_a_visible_target() {
     assert_eq!(screen(&s, 118, 22), end);
 }
 
-// spec[verify ui.action.gesture] spec[verify session.grid.activity]
 #[test]
 fn wheel_reveals_the_last_activity_even_when_its_title_already_fits() {
     for (width, count) in [(30, 7), (118, 16)] {
@@ -474,7 +466,6 @@ fn wheel_reveals_the_last_activity_even_when_its_title_already_fits() {
     }
 }
 
-// spec[verify ui.action.gesture] spec[verify session.grid.activity]
 #[test]
 fn grid_wheel_crosses_short_sections_in_both_directions() {
     let mut s = state('1');
@@ -512,7 +503,6 @@ fn grid_wheel_crosses_short_sections_in_both_directions() {
     assert_eq!(screen(&s, 118, 22), first);
 }
 
-// spec[verify ui.terminal.reflow]
 #[test]
 fn session_pages_follow_the_grid_and_detail_arrows_do_not_switch_conversations() {
     let mut s = state('1');
@@ -551,7 +541,6 @@ fn session_pages_follow_the_grid_and_detail_arrows_do_not_switch_conversations()
     assert!(screen(&s, 30, 22).contains("Finish 31"));
 }
 
-// spec[verify compose.terminal.edit]
 #[test]
 fn a_wheel_reads_the_prompt_without_retargeting_the_next_edit_or_sending_it() {
     let mut s = state('1');
@@ -659,7 +648,6 @@ fn plugins(count: usize) -> TuiState {
     s
 }
 
-// spec[verify ui.focus.navigation]
 #[test]
 fn plugin_refresh_focuses_the_available_list_before_the_first_key() {
     let mut s = plugins(100);
@@ -757,7 +745,6 @@ fn plugin_readers_and_lifecycle_rows_scroll_independently() {
     assert!(s.page_scroll.get() > 1 && s.page_scroll.get() < 20);
 }
 
-// spec[verify summary.media.render]
 #[test]
 fn compact_icons_keep_the_provider_or_art_label_and_never_cover_a_menu() {
     use ratatui::layout::Rect;
@@ -1049,7 +1036,6 @@ fn open_attachment_turn() -> (
     (s, turn, report)
 }
 
-// spec[verify summary.media.context] spec[verify summary.media.render]
 #[test]
 fn full_replies_keep_captions_with_their_attachment_and_restore_the_passage() {
     let (mut state, query, mut report) = open_attachment_turn();
@@ -1130,7 +1116,6 @@ fn full_replies_keep_captions_with_their_attachment_and_restore_the_passage() {
     assert!(!screen(&state, 30, 14).contains("Take two."));
 }
 
-// spec[verify files.preview.panel] spec[verify ui.terminal.reflow]
 #[test]
 fn pin_file_uses_only_the_visible_reference_after_a_change_or_resize() {
     use std::time::Instant;
@@ -1172,7 +1157,6 @@ fn pin_file_uses_only_the_visible_reference_after_a_change_or_resize() {
     assert_eq!(panel.tabs.last().unwrap().target.as_deref(), Some(second));
 }
 
-// spec[verify summary.media.render] spec[verify ui.terminal.reflow]
 #[test]
 fn diagram_source_scrolls_separately_and_escape_restores_the_same_passage() {
     use base64::Engine;
@@ -1234,7 +1218,6 @@ fn diagram_source_scrolls_separately_and_escape_restores_the_same_passage() {
     assert_eq!(screen(&s, 30, 15), last);
 }
 
-// spec[verify summary.media.render] spec[verify ui.terminal.reflow]
 #[test]
 fn original_attachment_requires_painted_controls_and_survives_a_short_window() {
     use vapor_tui::app::original::file_png;
@@ -1300,7 +1283,6 @@ fn original_attachment_requires_painted_controls_and_survives_a_short_window() {
     );
 }
 
-// spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
 #[test]
 fn music_scrolls_the_full_credits_and_export_path_without_playing() {
     use vapor_proto::panel::{App, Panel, Tab};

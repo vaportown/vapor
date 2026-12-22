@@ -109,7 +109,6 @@ fn a_single_result_still_opens_both_the_chapter_and_the_original() {
     );
 }
 
-// spec[verify summary.reader.disclosure] spec[verify summary.media.render] spec[verify summary.media.context]
 #[test]
 fn reopen_a_generated_turn_and_its_diagrams_after_a_lost_read() {
     let mut replies: serde_json::Value = from_str(include_str!("generated-summary.json")).unwrap();

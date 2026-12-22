@@ -1007,7 +1007,6 @@ async fn emit_event(
 ) -> StatusCode {
     // Any local program can call this released route, so the log marks what arrives
     // here as legacy, and the session record change it causes directly keeps that mark.
-    // spec[impl event.trust.legacy]
     state.emit_event_as(
         req.event,
         vapor_events::Origin {
@@ -1439,7 +1438,6 @@ fn internal_error(err: io::Error) -> (StatusCode, String) {
 mod tests {
     use super::*;
 
-    // spec[verify harness.identity.not-fungible]
     #[tokio::test]
     async fn concurrent_adds_with_the_same_slug_preserve_both_harnesses() {
         use axum::body::Body;
@@ -1603,7 +1601,6 @@ mod tests {
         }
     }
 
-    // spec[verify notification.count.same-everywhere+3]
     #[tokio::test]
     async fn stopping_a_turn_preserves_the_browser_request_on_the_open_session() {
         let state =
@@ -1862,7 +1859,6 @@ mod tests {
         }
     }
 
-    // spec[verify notification.count.same-everywhere+3]
     #[tokio::test]
     async fn registering_the_same_wrapper_and_repeating_dispatch_leave_the_browser_request_visible()
     {
@@ -1907,7 +1903,6 @@ mod tests {
         assert_eq!(state.vapor_store().unwrap().needs_you_count().unwrap(), 1);
     }
 
-    // spec[verify health.delivery.outcomes]
     #[tokio::test]
     async fn legacy_dispatch_health_needs_a_local_wrapper_for_attachment() {
         let (_dir, state, local, id) = observe_legacy_dispatch(Ok(Some("block:1"))).await;
@@ -1936,7 +1931,6 @@ mod tests {
         assert_eq!((d.unconfirmed, d.attached, d.pane_ms.count), (0, 1, 1));
     }
 
-    // spec[verify health.delivery.outcomes]
     #[tokio::test]
     async fn legacy_dispatch_health_distinguishes_missing_ack_from_launch_failure() {
         let (_dir, state, local, id) =
@@ -1955,7 +1949,6 @@ mod tests {
         assert_eq!((d.unconfirmed, d.failed), (0, 1));
     }
 
-    // spec[verify health.sample.evidence]
     #[tokio::test]
     async fn legacy_dispatch_health_omits_pane_time_without_a_confirmed_block() {
         let (_dir, state, local, id) = observe_legacy_dispatch(Ok(None)).await;
@@ -2100,7 +2093,6 @@ mod tests {
                 assert!(state.list_tasks().is_empty());
                 continue;
             }
-            // spec[verify health.sample.evidence]
             let local = vapor_store::local_health::Development::in_state(dir.path());
             if lose_ack {
                 local.configure(true).unwrap();
@@ -2132,7 +2124,6 @@ mod tests {
                 assert_eq!(tasks[0].provider.as_str(), provider);
                 assert_eq!(tasks[0].facets["vapor.initial_provider"], true);
             }
-            // spec[ref writing.send.once-per-request]
             for original in [&body, &check] {
                 let mut different = original.clone();
                 if provider.is_some() {

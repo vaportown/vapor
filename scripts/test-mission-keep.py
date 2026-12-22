@@ -116,7 +116,6 @@ def replay(directory, home, env, sock, host, profile, eventually, request, limit
     def exchange():
         return trail("chapters", "--from-session", sid, "--expand", "1")["chapters"][0]["turns"][0]["exchange_id"]
 
-    # spec[verify mission.keep.no-copy]
     receipt = exchange()
     actor, = read("SELECT id,kept FROM mission_actors")
     mission, kept = actor
@@ -189,7 +188,6 @@ def replay(directory, home, env, sock, host, profile, eventually, request, limit
     os.kill(pid, 0)
     print("verified same running wrapper, native session, Mission, Trail exchange and journal")
 
-    # spec[verify mission.domain.prompt-into]
     def kept():
         page = cli("kept")
         assert page["host_id"] == host and page["next"] is None

@@ -86,7 +86,6 @@ fn fits(rows: &[Earlier]) -> bool {
         && serde_json::to_vec(rows).is_ok_and(|b| b.len() <= MAX_EARLIER_BYTES)
 }
 
-// spec[impl session.timeline.one-across-harnesses]
 pub(super) async fn read(
     state: &DaemonState,
     query: &ChapterQuery,

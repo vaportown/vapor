@@ -511,7 +511,6 @@ else:
                 assert view()["brief"]["work_class"]=="taste"
                 assert history()[0]["state"]=="measured"
                 assert history()[0]["work_class"]=="complex"
-                # spec[verify trigger.overlap.no-second-session+2]
                 # Race the supported event wake with a delayed Rex acknowledgment.
                 # The remaining balance could fund another reservation.
                 (home/"hold-launch").touch()
@@ -547,7 +546,6 @@ else:
                     passes=history()
                     return len(passes)==count and all(p["actual_microfuel"] for p in passes)
                 eventually(lambda: all_settled(3),"event-driven pass did not settle",75)
-                # spec[verify mission.fuel.stop]
                 assert not (home/"continued-after-crossing").exists(), "the over-budget child kept running"
                 assert (home/"third-native").read_text() == current
                 owner = (overrun/"wrapper").read_text()

@@ -168,7 +168,6 @@ pub(crate) fn routes(guard: Arc<Guard>, rule: HostRule) -> Router<DaemonState> {
 
 /// Confirm the current caller for a short-lived folder reader. The invoking
 /// client owns the chooser and all descriptors. No path or grant reaches us.
-// spec[impl files.preview.directory]
 async fn visit(
     State(state): State<DaemonState>,
     Extension(caller): Extension<Caller>,

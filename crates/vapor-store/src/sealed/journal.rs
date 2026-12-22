@@ -389,7 +389,6 @@ impl VaporStore {
             // Keep this decision readable by the v1 sender even in a build
             // without the group verifier. A crash cannot advance the pin and
             // leave the previous upload authorization in place.
-            // spec[impl sync.sealed.companion-cutover]
             if group::legacy_ended(chain) {
                 conn.exec_batch(
                     "INSERT OR IGNORE INTO view_witness.sync_denials_v1(key)
@@ -457,7 +456,6 @@ impl VaporStore {
     /// The closure runs only on the first submission. Use its connection
     /// directly and keep network calls outside the transaction. Changes to
     /// the plaintext outbox roll back the whole transaction.
-    // spec[impl crypto.sync.column-sealed]
     pub fn queue_sealed_edit(
         &self,
         writer: &Writer<'_>,
@@ -528,7 +526,6 @@ impl VaporStore {
 
     /// Recover a local attachment receipt without appending an item or
     /// acknowledging delivery. A newer winner need not hide this revision.
-    // spec[impl crypto.sync.column-sealed]
     pub fn sealed_attachment_receipt(
         &self,
         reader: &Reader<'_>,
@@ -574,7 +571,6 @@ impl VaporStore {
 
     /// A push reply can arrive before the item or its predecessors. Test
     /// the exact winner and the contiguous pull cursor in the same snapshot.
-    // spec[impl crypto.sync.column-sealed]
     pub fn sealed_delivered(&self, reader: &Reader<'_>, item: &Item) -> Result<bool, String> {
         Ok(self.sealed_field(reader, &item.field, None, true)?.as_ref() == Some(item))
     }
@@ -582,7 +578,6 @@ impl VaporStore {
     /// Return one page of independently retrievable file references. Choose
     /// the winner before checking delivery so a pending edit hides the old
     /// reference. The ordering key is a random identifier, never a file name.
-    // spec[impl files.sync.encrypted-blocks+2]
     pub fn sealed_files_after(
         &self,
         reader: &Reader<'_>,

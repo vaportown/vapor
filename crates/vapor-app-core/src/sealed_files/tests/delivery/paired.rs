@@ -73,7 +73,6 @@ fn with_sender(
     run(&source, &writer, &session);
 }
 
-// spec[verify files.sync.only-vapor-files]
 #[test]
 fn file_recovery_skips_unsigned_attachments_but_waits_for_the_signed_journal() {
     let gate = Access::approved();
@@ -99,7 +98,6 @@ fn file_recovery_skips_unsigned_attachments_but_waits_for_the_signed_journal() {
     });
 }
 
-// spec[verify files.sync.only-vapor-files]
 #[test]
 fn file_recovery_reaches_a_second_page_after_the_first_files_lose_approval() {
     struct Selected(std::cell::RefCell<Option<FileId>>);
@@ -177,7 +175,6 @@ impl RelayHttp for Quota {
     }
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[cfg(feature = "surface")]
 #[tokio::test]
 async fn the_workspace_must_confirm_a_fresh_file_session_after_suspension() {
@@ -228,8 +225,6 @@ async fn the_workspace_must_confirm_a_fresh_file_session_after_suspension() {
     assert!(fresh.open(&b, &members, &gate, &cache).is_ok());
 }
 
-// spec[verify sync.sealed.companion-cutover]
-// spec[verify files.sync.encrypted-blocks+2]
 #[test]
 fn lost_phone_stops_at_removal_and_replacement_needs_its_own_history_grant() {
     let (both, desktop, phone) = fixture::pair();

@@ -25,7 +25,6 @@ fn scheduled(host: &str, title: &str, rev: u64) -> Mission {
     .unwrap()
 }
 
-// spec[verify list.one]
 #[test]
 fn sessions_and_missions_share_one_list_without_sharing_a_target() {
     let mut s = compact_sessions(vec![host_session("studio")]);
@@ -108,7 +107,6 @@ fn kept() -> KeptPage {
     }
 }
 
-// spec[verify list.one]
 #[test]
 fn kept_session_requires_the_visible_wrapper_even_when_its_title_matches() {
     let original = host_session("studio");
@@ -155,7 +153,6 @@ fn kept_session_requires_the_visible_wrapper_even_when_its_title_matches() {
     assert_eq!(s.selected_task().unwrap().id, "shared");
 }
 
-// spec[verify list.one] spec[verify mission.reader.latest]
 #[test]
 fn only_ended_missions_with_a_closed_pass_move_to_the_archive() {
     for width in [30, 128] {

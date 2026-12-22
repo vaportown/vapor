@@ -420,8 +420,6 @@ impl VaporStore {
     /// Applies one trigger command and records its event in the same transaction.
     /// A request id already used answers as it did the first time; used for another
     /// command, it is refused.
-    // spec[impl event.log.atomic]
-    // spec[ref trigger.owner.required+2]
     pub fn trigger_command(
         &self,
         host: &str,
@@ -547,8 +545,6 @@ impl VaporStore {
     /// `generation` is the trigger generation the caller decided with; when
     /// triggers changed since, nothing is recorded and the caller decides again.
     /// Returns the firings recorded and the latest position written.
-    // spec[impl trigger.fire.once]
-    // spec[impl event.log.atomic]
     pub fn record_firings(
         &self,
         host: &str,
@@ -705,7 +701,6 @@ impl VaporStore {
     /// holds the key, removed ones included, is never written over, so one key
     /// starts at most one session however often this runs. Writes nothing unless
     /// the firing is claimed and its trigger unchanged.
-    // spec[impl trigger.fire.effect-once]
     pub fn begin_start(
         &self,
         id: &str,
@@ -856,7 +851,6 @@ impl VaporStore {
     /// around it. `unknown` records a failure whose command may or may not have
     /// finished. Returns `None` when the firing is not open (another caller
     /// finished it, or its trigger was removed).
-    // spec[impl trigger.fire.effect-once]
     pub fn finish_firing(
         &self,
         id: &str,
@@ -870,7 +864,6 @@ impl VaporStore {
 
     /// Finishes a firing whose command's result is unknown: it is stored `failed`,
     /// shown `unknown`, and never run again. `effects` report it.
-    // spec[impl trigger.fire.unknown-no-repeat]
     pub fn finish_unknown(
         &self,
         id: &str,
@@ -986,7 +979,6 @@ impl VaporStore {
     /// the cursor never moves back, so the event is never decided again. A firing by
     /// hand is keyed by its caller's request id and goes only by age, as commands do,
     /// so a request id is answered from its record for the whole replay window.
-    // spec[impl trigger.fire.once]
     pub fn prune_triggers_until(
         &self,
         policy: TriggerRetention,
@@ -1217,7 +1209,6 @@ fn insert_firing(
             return Ok((false, None));
         }
     }
-    // spec[impl trigger.loop.depth]
     // One root event causes at most MAX_ROOT_FIRINGS firings, whatever the overlap
     // policy, across pages and restarts: the next is recorded suppressed, once, with
     // the reason, and any after it are not recorded at all.
@@ -1365,7 +1356,6 @@ fn apply(
         },
         None => None,
     };
-    // spec[impl trigger.owner.person-controls]
     // The person changes any trigger; any other writer only its own. A built-in
     // trigger can be disabled and never removed.
     if let Some(row) = &current {
@@ -1691,7 +1681,6 @@ mod tests {
         assert!(store.trigger("on-end").unwrap().unwrap().since > row.since);
     }
 
-    // spec[verify event.log.atomic]
     #[test]
     fn a_trigger_write_and_its_event_are_one_transaction_and_requests_are_idempotent() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -1766,7 +1755,6 @@ mod tests {
         assert_eq!((row.enabled, row.revision), (false, 2));
     }
 
-    // spec[verify trigger.fire.once]
     #[test]
     fn a_definition_change_during_reload_cannot_stamp_old_triggers_as_current() {
         let dir = std::env::temp_dir().join(format!(
@@ -1802,7 +1790,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // spec[verify trigger.fire.once]
     #[test]
     fn a_cursor_read_during_a_write_sees_the_committed_position() {
         let dir = std::env::temp_dir().join(format!(
@@ -1847,7 +1834,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // spec[verify trigger.fire.once]
     #[test]
     fn a_key_fires_once_and_the_cursor_moves_with_the_firings() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -1900,7 +1886,6 @@ mod tests {
         assert_eq!(fired.events[0].data["firing"], json!(f.id));
     }
 
-    // spec[ref trigger.fire.effect-once]
     #[test]
     fn finishing_a_firing_applies_its_effects_once() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -1989,7 +1974,6 @@ mod tests {
 
     // A request id answers only the writer that used it first, and a writer other
     // than the person changes only its own triggers; a built-in one is never removed.
-    // spec[verify trigger.owner.person-controls]
     #[test]
     fn replays_and_changes_are_scoped_to_the_writer() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -2070,7 +2054,6 @@ mod tests {
     // firings by hand, once they are past the age; past the count it removes older
     // ones sooner. A firing still starting, or of an event after the cursor, stays,
     // and the cursor refuses any pass that would decide a passed event again.
-    // spec[verify trigger.fire.once]
     #[test]
     fn retention_keeps_every_firing_whose_key_could_be_recorded_again() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -2275,7 +2258,6 @@ mod tests {
 
     // A firing whose command runs has read its event, so a merged event never folds
     // into it: it waits in the one firing that has not started, or becomes it.
-    // spec[verify trigger.overlap.policy]
     #[test]
     fn a_merge_never_folds_into_a_running_firing() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -2349,7 +2331,6 @@ mod tests {
     // A result that cannot be known is recorded as unknown, never run again, and
     // kept by retention like any finished firing; a command safe to repeat goes
     // back to waiting instead.
-    // spec[verify trigger.fire.unknown-no-repeat]
     #[test]
     fn an_unknown_result_finishes_the_firing_and_a_safe_one_waits_again() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -2534,7 +2515,6 @@ mod tests {
     // A start writes its session record with the key only in a claimed firing, and
     // a key that already has a record, removed or not, is never written again: one
     // key starts at most one session.
-    // spec[verify trigger.fire.effect-once]
     #[test]
     fn a_start_key_records_at_most_one_session() {
         let store = VaporStore::open_in_memory(HOST).unwrap();

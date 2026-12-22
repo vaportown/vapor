@@ -27,7 +27,6 @@ impl NativeTiming {
         }
     }
 
-    // spec[impl health.measurement.content]
     pub(crate) fn accepts(&self, provider: ProviderKind) -> bool {
         provider == ProviderKind::Codex && self.permit.active()
     }
@@ -131,8 +130,6 @@ mod tests {
     use super::*;
     use vapor_store::local_health::Development;
 
-    // spec[verify health.measurement.content]
-    // spec[verify health.sample.evidence]
     #[test]
     fn native_timing_is_private_scoped_lease_bounded_and_never_crosses_opt_out() {
         let root = tempfile::tempdir().unwrap();

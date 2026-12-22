@@ -67,7 +67,6 @@ pub fn turn_token(thread: &str, turn: &str) -> String {
 ///
 /// A clipped or ambiguous turn cannot support a count. A return closes just
 /// that call. Unknown tools break a group without supplying any display text.
-// spec[impl session.activity.tools-summarized] spec[impl session.activity.no-arguments]
 #[must_use]
 pub fn active_tool_run(
     rollout: &[u8],
@@ -256,7 +255,6 @@ mod tests {
             .map(|(kind, n)| (kind, n.get()))
     }
 
-    // spec[verify session.activity.tools-summarized] spec[verify session.activity.no-arguments]
     #[test]
     fn simultaneous_calls_keep_native_order_and_repeated_frames_add_nothing() {
         // These IDs sort in reverse order under Trail's hash. The native
@@ -285,7 +283,6 @@ mod tests {
         assert_eq!(run(&text), None);
     }
 
-    // spec[verify session.activity.tools-summarized]
     #[test]
     fn a_reply_resets_the_group_but_not_the_record_of_previous_calls() {
         for response in [

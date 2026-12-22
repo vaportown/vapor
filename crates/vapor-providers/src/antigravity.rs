@@ -26,7 +26,6 @@ use vapor_proto::{
 
 /// The meter and the catalog refer to the same host-wide login. Pass all
 /// local enrollments, including holds, before checking readiness.
-// spec[impl harness.slot.exclusive-switching]
 pub fn native_owner<'a>(
     local: impl Iterator<Item = &'a AccountRecord>,
 ) -> Option<&'a AccountRecord> {
@@ -69,7 +68,6 @@ pub fn local_owner<'a>(
 /// Resolve the same login as the meter before a pause, preference or
 /// exclusion can change which name looks available. Only the local listener
 /// can treat another spelling of this installation as a matching pin.
-// spec[impl harness.slot.exclusive-switching]
 pub fn slot_admission(
     ledger: &vapor_core::PoolLedger,
     req: &vapor_proto::AcquireLeaseRequest,
@@ -1194,7 +1192,6 @@ impl AntigravityAdapter {
 
         // Codex can replace pasted text with a character count. Keep the
         // screen copy in the file so the editor can show the complete request.
-        // spec[impl typed-prompt.copied-data]
         let continuation_prompt = if target_account.provider == ProviderKind::Codex {
             action.prompt(cwd, &handoff_path, &[])
         } else {
@@ -1402,7 +1399,6 @@ mod tests {
         }
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[test]
     fn explicit_origin_selects_the_login_before_host_affinity() {
         use vapor_proto::{
@@ -2021,7 +2017,6 @@ mod tests {
         assert!(typed_line(&prompt, false).is_ok());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn the_typed_preview_keeps_progress_ahead_of_a_large_quota_footer() {
         let progress = "  Edited parser.rs\nTests passing ✓";
@@ -2055,7 +2050,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify typed-prompt.copied-data]
     fn codex_reads_antigravity_output_only_from_the_saved_handoff() {
         let src = sample_account("agy-a", ProviderKind::Antigravity);
         let dst = sample_account("codex-b", ProviderKind::Codex);
@@ -2233,7 +2227,6 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn conflicting_windows_cannot_turn_a_full_meter_into_an_open_one() {
         for name in ["gemini", "3p"] {
@@ -2311,7 +2304,6 @@ mod tests {
         assert_eq!(fallback.five_hour.as_ref().unwrap().used, BasisPoints::FULL);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn only_third_party_limit_requires_open_gemini_and_exhausted_third_party() {
         let now = 1_797_613_200_u64;

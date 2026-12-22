@@ -39,7 +39,6 @@ impl VaporStore {
     /// The prior head is a compare-and-swap guard. Supply None only when
     /// enrolling a fresh store. To reopen, pass the last accepted head.
     /// The pin, legacy cutoff, and all frozen histories commit together.
-    // spec[impl sync.sealed.companion-cutover]
     pub fn install_sealed_group(
         &self,
         pairing: Pairing<'_>,

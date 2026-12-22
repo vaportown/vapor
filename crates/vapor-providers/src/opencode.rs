@@ -91,7 +91,6 @@ struct Input {
 /// Read the sole pending shell tool from two pages fetched for the same session.
 /// Fetch messages with `order=desc&limit=1`. Unsupported or ambiguous shapes need manual review.
 /// The caller must treat all returned strings as untrusted data.
-// spec[impl approval-request.detected]
 pub fn pending_shell(
     session: &str,
     provider: &str,

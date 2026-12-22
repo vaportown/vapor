@@ -97,7 +97,7 @@ fn window(used: u16, reset: Option<u64>) -> Option<QuotaWindow> {
     })
 }
 
-// spec[ref routing.explain.output] Keep the first changed deadline separate
+// Keep the first changed deadline separate
 // from the first changed decision. The provider also checks model availability.
 #[test]
 fn first_changed_meter_answers() {

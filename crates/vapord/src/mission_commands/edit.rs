@@ -187,7 +187,6 @@ async fn dispatch(person: Person, r: Request, deadline: Instant) -> Option<Reply
     }
 }
 
-// spec[impl mission.edit.chat]
 pub(super) async fn edit(
     (State(state), Extension(guard), headers, peer): Caller,
     Path(id): Path<String>,

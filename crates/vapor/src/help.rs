@@ -4,9 +4,6 @@
 /// Root help. It names commands, flags, and placeholders by their glossary names only;
 /// the retired names in `crate::compat::aliases` keep working without being listed.
 ///
-/// spec[impl naming.compat.help]
-/// spec[impl naming.harness.sense]
-/// spec[impl naming.session.sense]
 pub fn help_text() -> String {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     format!(

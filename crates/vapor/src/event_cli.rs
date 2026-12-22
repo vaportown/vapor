@@ -141,7 +141,6 @@ fn parse(args: &[String]) -> Result<EventCommand, String> {
 }
 
 /// What to tell a person whose daemon does not serve the event log.
-// spec[impl naming.compat.features]
 fn meta_refusal(status: u16, meta: Option<&Meta>) -> Option<String> {
     const RESTART: &str = "Install this version of Vapor and run `vapor daemon restart`.";
     match (status, meta) {
@@ -407,7 +406,6 @@ mod tests {
 
     // A command learns what the daemon serves from /v2/meta: an older daemon
     // answers 404, and one without the feature lacks `events`.
-    // spec[verify naming.compat.features]
     #[test]
     fn an_older_daemon_is_explained_from_the_feature_list() {
         let older = meta_refusal(404, None).unwrap();

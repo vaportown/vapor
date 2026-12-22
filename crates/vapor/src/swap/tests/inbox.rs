@@ -5,7 +5,6 @@
 
 use super::*;
 
-// spec[verify session.commands.durable+2]
 #[tokio::test(start_paused = true)]
 async fn an_inbox_hint_during_a_draft_survives_until_the_next_free_editor() {
     use SessionDeliveryState::{ActivelyWorking, HumanActive, IdlePrompt};
@@ -32,7 +31,6 @@ async fn an_inbox_hint_during_a_draft_survives_until_the_next_free_editor() {
     assert!(!watch.retry_on_open(HumanActive, ActivelyWorking));
 }
 
-// spec[verify session.commands.durable+2]
 #[test]
 fn a_wrapped_codex_side_question_requires_the_whole_draft() {
     let expected = "/btw Vapor: Which checks passed on the current branch before the next release?";
@@ -347,7 +345,6 @@ fn a_completed_read_before_enqueue_withholds_an_inbox_turn() {
     assert!(written.text().is_empty());
 }
 
-// spec[verify session.commands.durable+2]
 #[test]
 fn backspace_releases_only_an_erased_plain_draft() {
     for erase in [0x7f, 0x08] {
@@ -373,7 +370,6 @@ fn backspace_releases_only_an_erased_plain_draft() {
     }
 }
 
-// spec[verify session.commands.durable+2] spec[verify approval-request.reread]
 #[test]
 fn an_approval_repaint_cannot_offer_the_working_editor_to_the_inbox() {
     use crate::approvals::ApprovalMode;
@@ -382,7 +378,6 @@ fn an_approval_repaint_cannot_offer_the_working_editor_to_the_inbox() {
     }
 }
 
-// spec[verify session.commands.durable+2] spec[verify approval-request.reread]
 #[test]
 fn a_clipped_approval_owns_the_editor_before_review_starts() {
     use crate::approvals::ApprovalMode;
@@ -391,7 +386,6 @@ fn a_clipped_approval_owns_the_editor_before_review_starts() {
     }
 }
 
-// spec[verify session.commands.durable+2] spec[verify approval-request.reread]
 #[test]
 fn a_queued_approval_redraw_stays_closed_until_the_client_confirms_progress() {
     check_approval_repaint(

@@ -185,7 +185,6 @@ impl TuiState {
         self.hover.as_ref() == Some(target)
     }
 
-    // spec[impl ui.action.gesture]
     fn rail(&mut self, event: MouseEvent) -> bool {
         let grab = match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {

@@ -54,7 +54,6 @@ pub(crate) fn routes() -> axum::Router<DaemonState> {
         .layer(DefaultBodyLimit::max(MAX_BYTES))
 }
 
-// spec[impl session.grid.stable-order] spec[impl session.grid.pin]
 async fn project(
     axum::extract::State(state): axum::extract::State<DaemonState>,
     axum::Extension(guard): axum::Extension<std::sync::Arc<crate::events_v2::Guard>>,
@@ -231,7 +230,6 @@ impl DaemonState {
         Some(rows)
     }
 
-    // spec[impl session.title.automatic] spec[impl session.title.fallback-scrubbed]
     pub(crate) async fn present_rex_panes(&self) {
         let desktop = &self.inner.runtime.panes;
         let _writer = desktop.writer.lock().await;
@@ -343,7 +341,6 @@ mod tests {
         .unwrap()
     }
 
-    // spec[verify session.title.automatic]
     #[tokio::test]
     async fn a_terminal_names_a_session_once_across_handoffs_idle_and_restart() {
         let state = DaemonState::new(Default::default(), None, None);
@@ -525,7 +522,6 @@ mod tests {
         assert_eq!(reply.status(), StatusCode::NO_CONTENT);
     }
 
-    // spec[verify session.grid.pin] spec[verify session.grid.stable-order]
     #[tokio::test]
     async fn a_rejected_grid_never_reflects_draft_text_or_accepts_duplicate_keys() {
         let state = DaemonState::new(Default::default(), None, None);

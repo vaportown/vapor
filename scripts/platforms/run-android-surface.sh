@@ -6,7 +6,6 @@ set -euo pipefail
 : "${RUNNER_TEMP:?}" "${ANDROID_HOME:?}"
 source scripts/platforms/start-android-emulator.sh
 
-# spec[verify app.native.local+3]
 apks=target/android/x86_64
 "$adb" -s "$serial" install "$apks/vapor-apps-preview-debug.apk"
 # A home screen queries MAIN/LAUNCHER and starts the discovered component.

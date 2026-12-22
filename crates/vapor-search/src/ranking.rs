@@ -82,7 +82,6 @@ pub const RANKING_V1: Ranking = Ranking {
 };
 
 /// Every version, oldest first.
-// spec[impl search.rank.fused]
 pub const RANKINGS: [Ranking; 2] = [RANKING_V0, RANKING_V1];
 
 #[cfg(test)]

@@ -140,7 +140,6 @@ async fn read(
         Ok(q) => q,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    // spec[impl search.vector.optional]
     let mut embedding = None;
     if query.hybrid && !query.q.trim().is_empty() {
         let probe_path = path.clone();
@@ -401,7 +400,6 @@ async fn embed_next(
         };
         texts.push(checked);
     }
-    // spec[impl search.vector.out-of-daemon]
     let Some(vectors) = crate::workspace_http::embed_texts(&state, &texts, "document", true).await
     else {
         return Json(json!({"status":"model_unavailable","examined":texts.len(),"embedded":0}))
@@ -461,7 +459,6 @@ mod tests {
         }
     }
 
-    // spec[verify summary.turn.automatic] spec[verify helper.vendor-setting]
     #[tokio::test]
     async fn summary_check_is_confined_to_the_calling_live_session() {
         use vapor_proto::{AccountId, AdoptSessionRequest, ProviderKind, SessionId};
@@ -630,7 +627,6 @@ mod tests {
             app.clone().oneshot(req)
         };
         let target = history::path(&state.database_path().unwrap());
-        // spec[verify helper.vendor-setting]
         for (caller, expected) in [
             (&*token, StatusCode::FORBIDDEN),
             ("owner-fixture", StatusCode::OK),
@@ -648,7 +644,6 @@ mod tests {
                 );
             }
         }
-        // spec[verify routing.config.conditional-write+2]
         let defaults = vapor_core::mission_routing::MissionRoutingPreferences::default();
         let mut chosen = defaults.clone();
         chosen.routine.reverse();
@@ -787,7 +782,6 @@ mod tests {
         );
     }
 
-    // spec[verify naming.compat.features]
     #[tokio::test]
     async fn hook_capability_and_history_are_advertised_on_the_local_transport_only() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);

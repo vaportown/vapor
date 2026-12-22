@@ -113,7 +113,6 @@ impl TuiState {
         self.navigate_workspace(key, true)
     }
 
-    // spec[impl ui.focus.navigation]
     pub(crate) fn lifecycle_active(&self) -> bool {
         !self.plugins.is_empty() && (self.lifecycle_focused || self.workspace_pages.is_empty())
     }
@@ -267,7 +266,6 @@ impl TuiState {
 
     /// Reconcile a host page without replacing an opened Mission when an
     /// earlier scroll request arrives late. Restore the bottom on page-up.
-    // spec[impl mission.reference.host-qualified+2]
     pub fn replace_mission_page(
         &mut self,
         missions: Vec<vapor_proto::missions::Mission>,

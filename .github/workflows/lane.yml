@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: lane-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/rex-first' }}
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -62,6 +62,41 @@ jobs:
         if: always() && github.ref == 'refs/heads/rex-first'
         with:
           name: base-${{ matrix.part }}
+          path: ${{ runner.temp }}/base.tar.zst
+          compression-level: 0
+          retention-days: 3
+
+  mac:
+    name: Lane mac
+    if: github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[mac]')
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+      - name: Start from the last build of rex-first
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/lane.sh restore mac
+      - name: Check the workspace
+        run: bash scripts/lane.sh mac
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: result-mac
+          path: ${{ runner.temp }}/result.txt
+          retention-days: 3
+      - name: Pack this build for the lanes
+        if: always() && github.ref == 'refs/heads/rex-first'
+        run: bash scripts/lane.sh pack
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && github.ref == 'refs/heads/rex-first'
+        with:
+          name: base-mac
           path: ${{ runner.temp }}/base.tar.zst
           compression-level: 0
           retention-days: 3

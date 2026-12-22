@@ -362,7 +362,6 @@ mod tests {
         Some((state, req))
     }
 
-    // spec[verify approval-request.policy.scoped]
     #[tokio::test]
     async fn turning_approvals_off_and_back_on_invalidates_a_checkpoint_preview() {
         let Some((state, mut req)) = enrolled().await else {

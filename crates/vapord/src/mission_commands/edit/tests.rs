@@ -42,7 +42,6 @@ fn protocol_accepts_objects_only_and_scrubs_entire_values() {
     );
 }
 
-// spec[verify mission.edit.chat]
 #[tokio::test]
 async fn local_person_replays_a_synthetic_proposal_and_must_explicitly_confirm_it() {
     let home = tempfile::tempdir().unwrap();

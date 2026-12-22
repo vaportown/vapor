@@ -60,7 +60,6 @@ fn fixture(dir: &Path) -> (AccountRecord, ModelRoute, String) {
     )
 }
 
-// spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
 #[test]
 fn withdrawal_on_the_final_live_account_reply_prevents_turn_start() {
     let dir = PrivateTempDir::create().unwrap();
@@ -85,7 +84,6 @@ fn withdrawal_on_the_final_live_account_reply_prevents_turn_start() {
     );
 }
 
-// spec[verify helper.no-tools+3] spec[verify helper.one-per-turn] spec[verify helper.metered]
 #[test]
 fn a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once() {
     let dir = PrivateTempDir::create().unwrap();
@@ -123,7 +121,6 @@ fn a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once() 
     );
 }
 
-// spec[verify helper.headroom] spec[verify helper.no-step-up] spec[verify helper.small-tier+2]
 #[test]
 fn a_changed_profile_identity_or_missing_protection_never_receives_a_prompt() {
     let dir = PrivateTempDir::create().unwrap();

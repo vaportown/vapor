@@ -85,7 +85,6 @@ impl TuiState {
         Some(&thread.citations)
     }
 
-    // spec[impl library.reader.open]
     pub(super) fn follow_citation(&mut self, key: Key, clicked: Option<&Citation>) {
         let Some(links) = self.forum_citations() else {
             return;

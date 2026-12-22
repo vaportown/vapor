@@ -10,21 +10,21 @@ restore() { # part
     --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first")][0].id // empty')
   [[ -n "$id" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
   gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/base.zip"
-  unzip -p "$RUNNER_TEMP/base.zip" base.tar.zst | tar --zstd -xf - -C "$HOME"
+  unzip -p "$RUNNER_TEMP/base.zip" base.tar.zst | zstd -dc | tar -xf - -C "$HOME"
   rm "$RUNNER_TEMP/base.zip"
   # Cargo rebuilds a file that is newer than its last build. Make every file old,
   # then mark the ones that differ from the saved commit as new.
   base=$(cat target/.lane-base)
   git fetch -q --no-tags --depth=1 origin "$base"
-  git ls-files -z | xargs -0 touch -h -d 2020-01-01
+  git ls-files -z | xargs -0 touch -h -t 202001010000
   git diff --name-only --no-renames --diff-filter=d -z "$base" HEAD | xargs -0 -r touch -h
   echo "Started from $base. Files changed since then: $(git diff --name-only "$base" HEAD | wc -l)"
 }
 
 pack() {
   git rev-parse HEAD > target/.lane-base
-  tar --zstd -cf "$RUNNER_TEMP/base.tar.zst" -C "$HOME" \
-    "$(realpath --relative-to="$HOME" target)" .cargo/registry/cache .cargo/registry/index
+  tar -cf - -C "$HOME" "${PWD#"$HOME"/}/target" .cargo/registry/cache .cargo/registry/index |
+    zstd -T0 -3 -q -o "$RUNNER_TEMP/base.tar.zst"
   ls -lh "$RUNNER_TEMP/base.tar.zst"
 }
 
@@ -53,6 +53,10 @@ case "$1" in
     step fmt cargo fmt --all -- --check || failed=1
     step clippy cargo clippy --workspace "${skip[@]}" --all-targets --message-format=short -- -D warnings || failed=1
     exit "$failed" ;;
+  mac)
+    : > "$out"
+    step clippy-mac cargo clippy --workspace "${skip[@]}" --all-targets --message-format=short -- -D warnings
+    step tests-mac cargo test --workspace "${skip[@]}" --no-fail-fast ;;
   test)
     : > "$out"
     step build cargo test --workspace "${skip[@]}" --no-run --message-format=short

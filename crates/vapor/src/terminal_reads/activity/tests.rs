@@ -39,7 +39,6 @@ async fn measured(
     .await
 }
 
-// spec[verify session.live.freshness] spec[verify session.activity.no-arguments]
 #[tokio::test]
 async fn a_local_client_must_own_the_same_rollout_and_turn_throughout_the_read() {
     let temp = tempfile::tempdir().unwrap();

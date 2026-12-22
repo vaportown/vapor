@@ -191,7 +191,6 @@ fn passage(
                     .ok_or(Refusal::Unavailable)?;
             let mark = current.mark;
             let line = format!(
-                // spec[impl fuel.coverage.marked]
                 "UTC [{},{}) {} microfuel ({} priced, {} unpriced)",
                 mark.start_secs,
                 current.end_secs,

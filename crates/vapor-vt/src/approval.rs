@@ -133,7 +133,6 @@ impl ApprovalRequest {
     /// Whether `other` asks for the same thing in the same way, wherever its pointer is.
     #[must_use]
     pub fn same_request(&self, other: &Self) -> bool {
-        // spec[impl approval-request.reread]
         self.provider == other.provider
             && self.codex_context == other.codex_context
             && self.kind == other.kind
@@ -430,7 +429,6 @@ const WRAP_SLACK: usize = 8;
 /// fit after was likely word-wrapped. Each such break may be a space or nothing: the
 /// readings cover every mix of the two. Keep every other break as a newline.
 /// A partial set cannot establish what the command does.
-// spec[impl approval-request.floor]
 fn row_readings(
     rows: &[&str],
     cols: usize,
@@ -1308,7 +1306,6 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
                 true => return None,
             }
         } else if let Some(target) = strip_prefix_ci(question, "Would you like to send input to ") {
-            // spec[impl approval-request.reread]
             // The destination appears only in the question. Keep the exact question for
             // redraws so identical keys cannot move between terminals or become a command.
             let destination = target.strip_suffix('?').unwrap_or_default();
@@ -3895,7 +3892,6 @@ mod tests {
         assert!(!a.same_request(&b));
     }
 
-    // spec[verify approval-request.detected]
     #[test]
     fn antigravity_tray_counts_blank_rows_between_a_cue_and_the_composer() {
         let cue = "worker needs approval for command cargo test · ctrl+k approve";

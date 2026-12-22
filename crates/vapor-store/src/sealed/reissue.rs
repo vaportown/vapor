@@ -118,7 +118,6 @@ impl VaporStore {
 
     /// Reissue a reviewed field with a fresh stamp and a different writer.
     /// Never call on a background retry or use this to copy a file reference.
-    // spec[impl crypto.sync.column-sealed]
     pub fn reissue_sealed_field(
         &self,
         writer: &Writer<'_>,
@@ -147,7 +146,6 @@ impl VaporStore {
     /// Reissue an attachment after checking its content and publishing its
     /// verified graph under the current key. The caller must compare the
     /// original file manifest with the source during staging and inside edit.
-    // spec[impl crypto.sync.opaque-keys-and-blobs]
     pub fn reissue_sealed_attachment(
         &self,
         writer: &Writer<'_>,

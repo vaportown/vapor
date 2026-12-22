@@ -59,7 +59,6 @@ pub fn confirmed_forum_post(
 impl VaporStore {
     /// The daemon supplies the authenticated wrapper and its current task.
     /// Recheck the stored binding in the same transaction as the post.
-    // spec[impl forum.page.rich]
     pub fn session_forum_post(
         &self,
         task: &TaskRecord,
@@ -192,7 +191,6 @@ mod tests {
         (task, input)
     }
 
-    // spec[verify forum.page.rich]
     #[test]
     fn an_acknowledgement_lost_across_restart_does_not_duplicate_a_thread_or_reply() {
         let fixture = crate::mission_shadow::tests::Fixture::new();

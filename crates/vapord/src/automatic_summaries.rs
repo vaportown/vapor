@@ -77,7 +77,6 @@ fn supplied<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
     T::deserialize(input).map(Some)
 }
 
-// spec[verify summary.turn.automatic]
 #[test]
 fn explicit_null_cannot_remove_a_guard_or_replace_a_model_with_the_default() {
     for change in [
@@ -176,7 +175,6 @@ impl Change {
 
 // The picker may learn which models can run, never login names, profile
 // directories, or executable paths. Probing a catalog sends no session text.
-// spec[impl helper.no-step-up] spec[impl helper.vendor-setting]
 #[derive(serde::Serialize)]
 struct Model {
     model: String,
@@ -198,7 +196,6 @@ impl Catalog {
     }
 }
 
-// spec[verify summary.turn.automatic]
 #[tokio::test]
 async fn summary_picker_distinguishes_a_session_limit_from_an_operator_hold() {
     use vapor_core::ranking::{LIMIT_SEEN, METER_LIMIT, hold_readiness};
@@ -502,7 +499,6 @@ pub(crate) fn outcome(meta: &serde_json::Value) -> Option<Outcome> {
 // twice per event. Remember only a negative first-turn check for this worker.
 // A hit can postpone a read, never authorize one. Recheck even after a quiet
 // period so a correction to the first turn cannot strand an eligible session.
-// spec[impl summary.turn.automatic] spec[ref trail.identity.one-per-session]
 #[derive(Default)]
 struct EarlierSessions(std::sync::Mutex<Vec<Earlier>>);
 
@@ -769,7 +765,6 @@ fn unfinished_private_or_inconsistent_metadata_cannot_enroll_a_turn() {
     );
 }
 
-// spec[verify summary.turn.automatic] spec[ref trail.identity.one-per-session]
 #[test]
 fn an_earlier_conversation_can_only_delay_its_own_repeated_checks() {
     let previous = EarlierSessions::default();
@@ -796,8 +791,6 @@ fn an_earlier_conversation_can_only_delay_its_own_repeated_checks() {
     assert_eq!(previous.check_at("codex:63", 1, 13), Some(32));
 }
 
-// spec[verify summary.final.harness-model+2]
-// spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
 #[test]
 fn explicit_fallback_updates_require_the_current_host_default_preference_and_order() {
     let request = |payload| {

@@ -63,8 +63,6 @@ fn line(s: &str, chars: usize, words: usize) -> bool {
         })
 }
 
-// spec[impl summary.chapter.title-pair] spec[impl summary.chapter.same-call]
-// spec[impl session.title.generated+2] spec[impl session.title.regenerated]
 impl Digest {
     fn valid(&self, input: &Input<'_>) -> bool {
         line(&self.turn_summary, 512, 40)
@@ -248,7 +246,6 @@ pub(crate) fn authorize_input(
 
 /// The caller must admit a concrete release, the source's vendor, and its cap.
 /// Failure after dispatch leaves the host's reservation open for reconciliation.
-/// spec[impl summary.final.harness-model+2]
 pub fn run(
     account: &AccountRecord,
     route: &crate::mission_routing::ModelRoute,
@@ -314,7 +311,6 @@ pub fn run_bound(
 
 /// Ask for the final grant once, on the checked process, before sending text.
 /// A failed startup must not consume a turn or expose the original.
-// spec[impl helper.vendor-setting] spec[impl helper.one-per-turn]
 pub fn run_authorized(
     account: &AccountRecord,
     route: &crate::mission_routing::ModelRoute,
@@ -365,7 +361,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // spec[verify helper.vendor-setting]
     #[test]
     fn client_state_must_survive_the_commit_before_input() {
         let current = std::cell::Cell::new(true);
@@ -382,8 +377,6 @@ mod tests {
         assert!(authorize_input(|| true, || true));
     }
 
-    // spec[verify session.title.generated+2] spec[verify session.title.not-redundant]
-    // spec[verify summary.chapter.same-call]
     #[test]
     fn a_boundary_requires_both_chapter_pairs_in_the_single_turn_response() {
         let model = "claude-sonnet-4-6";
@@ -487,7 +480,6 @@ mod tests {
         assert!(read(&answer, 2, model).turn_only.is_none());
     }
 
-    // spec[verify summary.final.harness-model+2]
     #[test]
     fn unverified_answers_never_supply_a_digest_but_keep_the_usage_receipt() {
         let model = "claude-sonnet-4-6";

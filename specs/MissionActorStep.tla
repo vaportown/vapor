@@ -314,7 +314,6 @@ FailedIsFinal ==
     \A k \in Keys :
         (status[k] = "failed" /\ by[k] # "person") => (~OnWire(k) /\ landed[k] # "ok")
 
-\* spec[verify journal.unknown-no-repeat]
 \* A retry (a later generation) follows only a known failure or the person's
 \* answer: an unknown never turns into a retry by itself.
 RetryOnlyAfterKnownFailure ==

@@ -444,7 +444,6 @@ where
     }
 }
 
-// spec[impl app.native.local+3]
 fn tui_apps_path(daemon: &str, personal: bool, data: Option<PathBuf>) -> Option<PathBuf> {
     if !personal || daemon.trim_end_matches('/') != DEFAULT_DAEMON_URL {
         return None;
@@ -1491,7 +1490,6 @@ pub async fn run_from_env() -> ExitCode {
     }
 }
 
-// spec[impl health.sample.evidence]
 /// A Unix time as `2026-12-19 14:02Z`.
 fn utc_minute(secs: u64) -> String {
     let text = vapor_events::Timestamp::from_secs(secs).to_string();
@@ -1737,7 +1735,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
 
             // Do not open this person's app library from a paired host or a session.
             let personal = personal_workspace();
-            // spec[impl onboarding.commands.never-delayed]
             let first_run = first_run
                 && std::io::stdin().is_terminal()
                 && std::io::stdout().is_terminal()
@@ -2761,7 +2758,7 @@ async fn run_provider(
     let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
     let rex_env = RexEnv::detect();
     let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());
-    // spec[ref session.rotation.at-limit] A bare client command selects the first
+    // A bare client command selects the first
     // provider. Tasks and Mission passes carry their own routing instructions.
     config.pin_initial_provider = task_id.is_none();
     let mut native_resume = false;
@@ -4435,8 +4432,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify onboarding.first-run.cli]
-    // spec[verify onboarding.commands.never-delayed]
     fn only_bare_vapor_requests_first_run_setup() {
         let bare = parse_args(vec_s(&[])).unwrap();
         for command in [
@@ -5132,7 +5127,6 @@ mod tests {
         assert_eq!(back, sample_quota_history());
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn harness_health_separates_routing_defaults_from_measured_activity() {
         use vapor_core::health::summarize_harness_health;
@@ -5491,7 +5485,6 @@ mod tests {
 
     #[test]
     fn a_malformed_receipt_check_never_becomes_a_plain_start() {
-        // spec[ref writing.send.once-per-request]
         let lookup = [
             "--host",
             "studio",
@@ -5531,7 +5524,6 @@ mod tests {
 
     #[test]
     fn a_provider_receipt_keeps_the_same_pin_on_start_and_check() {
-        // spec[ref writing.send.once-per-request]
         let base = [
             "dispatch",
             "--host",
@@ -5749,7 +5741,6 @@ mod tests {
         (&["tasks", "extra"], &["sessions", "extra"]),
     ];
 
-    // spec[verify naming.compat.alias]
     #[test]
     fn compat_every_retired_form_parses_like_its_replacement() {
         for (retired, current) in RETIRED_AND_CURRENT {
@@ -5812,7 +5803,6 @@ mod tests {
             .map(str::to_ascii_lowercase)
     }
 
-    // spec[verify naming.compat.help]
     #[test]
     fn help_and_table_headers_show_only_glossary_names() {
         let help = crate::embedded_text::help().unwrap();

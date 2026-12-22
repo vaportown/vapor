@@ -19,7 +19,6 @@
 //! The primer is the same text in every build's sessions, so fuel metering can
 //! recognize its arguments exactly and set them aside ([`launch_options`]).
 //!
-//! spec[impl session.primer.given]
 use std::path::{Path, PathBuf};
 use vapor_core::SpawnSpec;
 use vapor_proto::ProviderKind;

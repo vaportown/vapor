@@ -53,8 +53,6 @@ pub fn detected_title(need: Need) -> &'static str {
 /// keeps with owner `core`, in one JSON array. A person can list, disable, and copy
 /// each one. Each fires only on a declared record: a detected or extracted record is
 /// listed and counted, and never interrupts by itself.
-// spec[impl notification.interrupt.built-in-trigger]
-// spec[impl notification.needs-you.reminds+2]
 pub const BUILT_IN_TRIGGERS: &str = r#"[
 {"name": "core.needs-you-here",
  "on": [{"id": "opened", "event": "notification.opened",

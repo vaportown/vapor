@@ -177,7 +177,6 @@ fn summary_fallbacks(value: &str) -> Option<Vec<&str>> {
         .then_some(providers)
 }
 
-// spec[impl helper.vendor-setting] spec[impl summary.turn.automatic]
 fn summary_change(args: &[&str]) -> Option<serde_json::Value> {
     use serde_json::json;
     let (action, flags) = args.split_first()?;
@@ -297,7 +296,6 @@ fn check_output(bytes: &[u8]) -> Result<String, String> {
     serde_json::to_string(&report).map_err(|_| INVALID.into())
 }
 
-// spec[impl summary.turn.automatic] spec[impl helper.vendor-setting]
 async fn session_check() -> Result<String, String> {
     std::env::var(crate::swap::SESSION_ID_ENV)
         .ok()
@@ -395,7 +393,6 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
 mod tests {
     use super::*;
 
-    // spec[verify summary.turn.automatic]
     #[test]
     fn a_session_check_can_only_print_the_two_known_labels() {
         let expected = r#"{"gate":"waiting_for_fuel","last_check":"earlier_conversation"}"#;
@@ -416,7 +413,6 @@ mod tests {
         }
     }
 
-    // spec[verify summary.turn.automatic]
     #[test]
     fn a_guarded_decline_never_reaches_the_legacy_unit_variant() {
         #[derive(serde::Deserialize)]
@@ -434,7 +430,6 @@ mod tests {
         assert_ne!(summary_update(&guarded), SUMMARIES);
     }
 
-    // spec[verify summary.turn.automatic]
     #[test]
     fn summary_fallbacks_require_a_bound_explicit_selection() {
         let on = [
@@ -518,7 +513,6 @@ mod tests {
         assert!(summary_change(&["off", "--fallbacks", "none"]).is_none());
     }
 
-    // spec[verify summary.turn.automatic]
     #[test]
     fn summary_choices_preserve_limits_and_the_host_revision_pair() {
         let on = [

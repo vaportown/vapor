@@ -173,7 +173,6 @@ fn run(state: &mut Reads, turn: Turn) -> (bool, Result<bool>) {
     (source.read, result.map(|object| object.is_some()))
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
 #[test]
 fn every_reachable_route_matches_the_trace_and_distinguishes_each_weakened_rule() {
     let mut seen = vec![(Reads::Unused, Evidence::default())];

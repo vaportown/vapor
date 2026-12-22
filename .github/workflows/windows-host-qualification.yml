@@ -83,7 +83,6 @@ jobs:
           python scripts/test-keep-awake.py ./target/debug/examples/qualify_keep_awake.exe
       - name: Render the terminal session journeys on Windows
         run: cargo test --locked -p vapor-tui --test session_journey
-      # spec[verify app.native.local+3]
       - name: Test Apps storage and signed file exchange on Windows
         run: >-
           cargo test --locked -p vapor-os -p vapor-store -p vapor-tui --lib --

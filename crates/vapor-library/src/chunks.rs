@@ -14,7 +14,6 @@ pub struct Chunk {
 }
 
 impl Chunk {
-    // spec[impl library.search.heading-path]
     pub fn index_text(&self) -> String {
         let mut text = self.title.clone();
         for field in self.headings.iter().chain([&self.body]) {
@@ -27,7 +26,6 @@ impl Chunk {
 
 /// Only top-level blocks participate in the article outline. Keep original
 /// source offsets for tables, equations, lists, and code, including their fences.
-// spec[impl library.search.chunks-structured]
 pub fn page(title: &str, page: Option<u32>, markdown: &str) -> Result<Vec<Chunk>, &'static str> {
     let mut remaining = 8 * 1024 * 1024_usize;
     if markdown.len() > remaining {
@@ -92,8 +90,6 @@ pub fn page(title: &str, page: Option<u32>, markdown: &str) -> Result<Vec<Chunk>
 mod tests {
     use super::*;
     #[test]
-    // spec[verify library.search.chunks-structured]
-    // spec[verify library.search.heading-path]
     fn whole_blocks_with_page_and_ancestors() {
         let code = "```rust\n# sample\n\nfn main() {}\n```";
         let table = "|a|b|\n|-|-|\n|1|2|";

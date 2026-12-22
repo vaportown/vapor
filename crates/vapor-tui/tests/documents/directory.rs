@@ -98,7 +98,6 @@ fn sample() -> Content {
     Content::decode("image/png", &pixels.encode_png().unwrap()).unwrap()
 }
 
-// spec[verify files.preview.directory]
 #[test]
 fn browse_a_folder_read_a_note_return_to_the_top_and_lose_access() {
     let mut view = Viewer::default();
@@ -182,7 +181,6 @@ fn browse_a_folder_read_a_note_return_to_the_top_and_lose_access() {
     assert!(matches!(key(&mut view, Key::Esc), Action::Close));
 }
 
-// spec[verify files.preview.directory]
 #[test]
 fn page_cursor_selection_resize_and_wrong_parent_are_bound_to_the_painted_rows() {
     let mut view = Viewer::default();

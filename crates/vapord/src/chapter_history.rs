@@ -458,7 +458,6 @@ pub(crate) async fn mission_completion(
     }))
 }
 
-// spec[impl session.timeline.not-stored]
 pub(super) async fn read(
     State(state): State<DaemonState>,
     Extension(guard): Extension<Arc<Guard>>,
@@ -624,7 +623,6 @@ impl BatchReceipt {
     }
 }
 
-// spec[impl session.title.not-redundant]
 fn display_title(
     candidate: Option<String>,
     summary: &str,
@@ -1244,7 +1242,6 @@ mod tests {
         assert!(!excerpt.contains(value));
     }
 
-    // spec[verify session.title.not-redundant]
     #[test]
     fn a_late_session_binding_does_not_repeat_the_project_or_turn_as_its_title() {
         let choose = |candidate: &str, summary: &str| {
@@ -1558,7 +1555,6 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
-        // spec[verify session.timeline.one-across-harnesses]
         let prior = "claude:82ad9c90e8efc1122ff0194a";
         let timeline = |token: &str, fields: &str| {
             app.clone().oneshot(

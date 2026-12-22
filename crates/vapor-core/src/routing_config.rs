@@ -898,7 +898,6 @@ mod tests {
 
     /// A newer CLI and its documents must never hand an older daemon a `routing.toml`
     /// key it rejects: a new key goes in a new file instead.
-    // spec[verify naming.compat.older-config]
     #[test]
     fn compat_routing_toml_keys_parse_in_the_oldest_daemon() {
         let mut rule = serde_json::to_value(RoutingRule::default())

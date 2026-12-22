@@ -196,7 +196,6 @@ impl SurfaceReplica {
 impl SurfaceReplica {
     /// Open the file account on this paired workspace. The platform supplies
     /// the trusted group and retains its device keys outside the FFI.
-    // spec[impl sync.sealed.companion-cutover]
     #[cfg(feature = "sealed-http")]
     pub fn install_file_account(
         &self,

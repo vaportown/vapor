@@ -133,7 +133,6 @@ impl Cache<'_> {
         Ok(())
     }
 
-    // spec[impl files.sync.encrypted-blocks+2]
     fn discard_staging(&self, dir: &ObjectDir, transfer: Digest, limit: usize) -> Result<usize> {
         // Recheck after acquiring the lock. Never infer abandonment from a
         // missing manifest alone, including after an interrupted restore.

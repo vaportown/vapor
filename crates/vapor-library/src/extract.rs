@@ -63,7 +63,6 @@ fn sentences(text: &str) -> impl Iterator<Item = &str> {
 
 /// Select up to two complete sentences. Prefer terms from the title and
 /// recurring topics, penalize repetition, and keep ties in reading order.
-/// spec[impl library.reader.summary]
 pub fn summary(title: &str, markdown: &str) -> String {
     if markdown.len() > 1024 * 1024 || title.len() > 512 {
         return String::new();

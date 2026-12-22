@@ -21,7 +21,6 @@ pub(super) struct Source {
     token: Arc<()>,
 }
 
-// spec[impl library.reader.markdown]
 impl Source {
     pub(super) fn read(value: &Value, page: usize, pages: usize) -> Option<Self> {
         let item = Link::read(value, true)?;

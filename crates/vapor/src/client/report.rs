@@ -1177,7 +1177,6 @@ mod tests {
         );
     }
 
-    // spec[verify files.agents.scoped-access]
     #[test]
     fn enrollment_requires_a_local_wrapper_without_a_configured_bearer() {
         for (url, allowed) in [
@@ -1199,7 +1198,6 @@ mod tests {
         }
     }
 
-    // spec[verify files.agents.scoped-access]
     #[tokio::test]
     async fn a_later_report_can_own_the_lost_enrollment_reply() {
         let file = token_file("lost", "");

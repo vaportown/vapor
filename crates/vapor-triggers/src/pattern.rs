@@ -409,7 +409,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
 
-        // spec[verify trigger.match.patterns]
         #[test]
         fn data_matches_a_pattern_made_of_its_own_values(data in data()) {
             if let Some(pattern) = mirror(data.as_object().unwrap()) {

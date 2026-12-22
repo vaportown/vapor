@@ -354,7 +354,6 @@ impl AppsPage {
         }
     }
 
-    // spec[impl app.share.definition]
     fn review(
         &mut self,
         incoming: Option<String>,
@@ -440,7 +439,6 @@ impl AppsPage {
         Ok(())
     }
 
-    // spec[impl app.revision.proposal]
     fn review_key(&mut self, key: Key) -> Result<Option<Operation>, String> {
         let preview = self.preview.as_mut().expect("active review");
         match key {

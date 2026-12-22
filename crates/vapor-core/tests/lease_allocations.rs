@@ -58,7 +58,6 @@ fn measure(mut pool: PoolLedger, strategy: DrainStrategy, expected: Option<&str>
     calls
 }
 
-// spec[verify routing.router.single]
 #[test]
 fn ready_harnesses_without_an_allowed_tier_need_no_ranking_allocations() {
     let mut pool = PoolLedger::new();
@@ -95,7 +94,6 @@ fn ready_harnesses_without_an_allowed_tier_need_no_ranking_allocations() {
     }
 }
 
-// spec[verify routing.router.single]
 #[test]
 fn held_harnesses_add_no_allocations_to_lease_selection() {
     let mut held = PoolLedger::new();
@@ -121,7 +119,6 @@ fn held_harnesses_add_no_allocations_to_lease_selection() {
     }
 }
 
-// spec[verify routing.router.single]
 #[test]
 fn lease_selection_does_not_copy_ready_harness_metadata() {
     let mut bare = PoolLedger::new();

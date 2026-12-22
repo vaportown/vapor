@@ -12,7 +12,6 @@ import itertools
 import sqlite3
 from pathlib import Path
 
-# spec[verify crypto.sync.column-sealed]
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = (ROOT / "crates/vapor-store/src/sealed/journal.sql").read_text()
 MAX = 2**53 - 1

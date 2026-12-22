@@ -272,8 +272,6 @@ def replay(raw):
     return {"histories": len(good), "rejected": len(cases) - len(good)}
 
 
-# spec[verify session.rotation.at-limit]
-# spec[verify session.switch.no-stale-stop]
 FLAGS = ("still_limited", "transcript_advanced", "quota_renewed")
 
 

@@ -99,7 +99,6 @@ impl ReportedStatuses {
             .all(|record| record.status.activity != SessionActivity::NeedsYou)
     }
 
-    // spec[impl notification.needs-you.detected]
     pub(super) fn current(&self) -> Status {
         // Present an actionable record before active work, then idle. At equal priority use
         // a stable ID order so an identical replay cannot move attention between questions.

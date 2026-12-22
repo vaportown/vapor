@@ -46,7 +46,6 @@ def wrapper_fixture():
         print(json.dumps(result), flush=True)
 
 
-# spec[verify session.timeline.one-across-harnesses]
 def switched_session(api, post, home, host, first, second, turn):
     wrapper = "switch-sample"
 
@@ -122,7 +121,6 @@ def selected_media(api, home, host, provider, native, session, caption):
 
 
 def codex_media(api, home, host, trail, env, image, claude):
-    # spec[verify summary.media.extract] spec[verify summary.final.fallback]
     native = "00000000-0000-4000-8000-000000000088"
     video = base64.b64encode(b"\x00\x00\x00\x10ftypisom0000").decode()
     placeholder = "Unable to render here."
@@ -188,7 +186,6 @@ def codex_media(api, home, host, trail, env, image, claude):
 
 
 def antigravity_media(api, home, host, trail, env, image):
-    # spec[verify summary.media.extract] spec[verify summary.media.context]
     native = "00000000-0000-4000-8000-000000000089"
     logs = home / ".gemini/antigravity-cli/brain" / native / ".system_generated/logs"
     logs.mkdir(parents=True)

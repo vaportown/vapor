@@ -68,7 +68,6 @@ fn changing_private_text(text: &str) -> (TaskRecord, PoolSnapshot) {
     (task, pool)
 }
 
-// spec[verify ui.relay.typed]
 #[test]
 fn discovery_events_and_command_replies_share_the_same_projection() {
     let (task, pool) = changing_private_text("private-marker");
@@ -589,7 +588,6 @@ fn every_refresh_transition_obeys_the_repair_and_freshness_guards() {
 
 proptest! {
     // Inputs that differ only in host-private text produce identical public values.
-    // spec[verify naming.compat.relay-content]
     #[test]
     fn changing_only_private_columns_does_not_change_public_frames(
         text in prop::collection::vec(any::<char>(), 0..96)

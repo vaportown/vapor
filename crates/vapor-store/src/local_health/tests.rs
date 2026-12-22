@@ -29,7 +29,6 @@ impl Drop for Fixture {
     }
 }
 
-// spec[verify health.measurement.content]
 #[test]
 fn sample_tag_precedes_the_numbers_and_unknown_content_is_rejected() {
     let sample = Sample::Generation {
@@ -52,8 +51,6 @@ fn sample_tag_precedes_the_numbers_and_unknown_content_is_rejected() {
     }
 }
 
-// spec[verify health.development.revisions]
-// spec[verify health.measurement.content]
 #[test]
 fn codex_turn_clocks_keep_the_exact_v1_sample_and_their_own_denominator() {
     let fixture = Fixture::new();
@@ -140,7 +137,6 @@ fn codex_turn_clocks_keep_the_exact_v1_sample_and_their_own_denominator() {
     }
 }
 
-// spec[verify health.sample.evidence]
 #[test]
 fn simultaneous_completions_from_one_host_keep_each_result() {
     let fixture = Fixture::new();
@@ -181,8 +177,6 @@ fn switch(outcome: SwitchOutcome, ms: u64) -> Sample {
     }
 }
 
-// spec[verify health.development.revisions]
-// spec[verify health.measurement.content]
 #[test]
 fn switch_details_survive_upgrade_and_late_confirmation_without_changing_v1() {
     let fixture = Fixture::new();
@@ -528,8 +522,6 @@ fn percentiles_and_rates_use_only_matching_evidence_and_merge_counts() {
     assert_eq!(report.approvals.autonomy.percent, None);
 }
 
-// spec[verify health.fuel.purpose]
-// spec[verify health.development.revisions]
 #[test]
 fn filtering_out_mission_debits_cannot_turn_a_summary_into_all_spending() {
     let fixture = Fixture::new();
@@ -619,7 +611,6 @@ fn filtering_out_mission_debits_cannot_turn_a_summary_into_all_spending() {
     }
 }
 
-// spec[verify health.development.local] spec[verify health.sample.evidence]
 #[test]
 fn session_observer_retries_only_temporary_contention_before_capture() {
     use crate::sqlite_ffi::{Fault, error_for_tests};
@@ -733,7 +724,6 @@ fn a_missing_or_busy_health_store_cannot_hold_a_session_open() {
     );
 }
 
-// spec[verify health.sample.evidence]
 #[test]
 fn concurrent_starts_share_one_opt_in_without_losing_a_permit_on_last_close() {
     let fixture = Fixture::new();
@@ -775,8 +765,6 @@ fn approval_sample(outcome: ReviewOutcome) -> Sample {
     }
 }
 
-// spec[verify health.local.bounded-records]
-// spec[verify health.review.outcomes]
 #[test]
 fn busy_work_cannot_displace_the_last_approval_or_expand_the_window() {
     let fixture = Fixture::new();
@@ -851,8 +839,6 @@ fn busy_work_cannot_displace_the_last_approval_or_expand_the_window() {
     );
 }
 
-// spec[verify health.development.revisions]
-// spec[verify health.sample.evidence]
 #[test]
 fn recovery_keeps_one_outcome_across_retries_and_compares_matching_attempts() {
     let fixture = Fixture::new();
@@ -968,8 +954,6 @@ fn recovery_keeps_one_outcome_across_retries_and_compares_matching_attempts() {
     );
 }
 
-// spec[verify health.local.bounded-records]
-// spec[verify health.sample.evidence]
 #[test]
 fn busy_work_keeps_switch_outcomes_even_across_a_rolling_update() {
     let fixture = Fixture::new();
@@ -1051,7 +1035,6 @@ fn busy_work_keeps_switch_outcomes_even_across_a_rolling_update() {
     );
 }
 
-// spec[verify health.local.bounded-records]
 #[test]
 fn switches_and_recovery_share_unused_capacity_and_retain_their_newest_samples() {
     let fixture = Fixture::new();
@@ -1109,7 +1092,6 @@ fn switches_and_recovery_share_unused_capacity_and_retain_their_newest_samples()
     );
 }
 
-// spec[verify health.local.bounded-records]
 #[test]
 fn the_reserve_protects_the_newest_1024_approvals_within_the_total() {
     let fixture = Fixture::new();
@@ -1158,7 +1140,6 @@ fn the_reserve_protects_the_newest_1024_approvals_within_the_total() {
     }
 }
 
-// spec[verify health.review.outcomes] spec[verify health.sample.evidence]
 #[test]
 fn auto_interruptions_count_only_technical_handoffs_and_name_their_denominator() {
     use ReviewCause::*;
@@ -1206,8 +1187,6 @@ fn auto_interruptions_count_only_technical_handoffs_and_name_their_denominator()
     assert!(excluded["technical_handoffs"]["per_thousand"].is_null());
 }
 
-// spec[verify health.review.outcomes]
-// spec[verify health.development.local]
 #[test]
 fn session_writer_finishes_a_contended_approval_in_the_same_consent_interval() {
     use std::time::Duration;
@@ -1269,8 +1248,6 @@ fn session_writer_finishes_a_contended_approval_in_the_same_consent_interval() {
     );
 }
 
-// spec[verify health.review.outcomes]
-// spec[verify health.development.local]
 #[test]
 fn busy_approval_from_a_native_hook_keeps_its_consent_and_identity() {
     use std::time::Duration;
@@ -1324,7 +1301,6 @@ fn busy_approval_from_a_native_hook_keeps_its_consent_and_identity() {
     assert_eq!(host.report(context()).unwrap().current.observations, 0);
 }
 
-// spec[verify health.review.outcomes]
 #[test]
 fn busy_approval_in_a_running_session_outlasts_the_shutdown_window() {
     use std::cell::Cell;
@@ -1362,7 +1338,6 @@ fn busy_approval_in_a_running_session_outlasts_the_shutdown_window() {
     assert_eq!((stats.approved, stats.review_ms.p95), (1, Some(17)));
 }
 
-// spec[verify health.review.outcomes]
 #[test]
 fn shutdown_gives_pending_approvals_one_shared_drain_window_within_the_live_limit() {
     use crate::sqlite_ffi::{Fault, error_for_tests};
@@ -1742,8 +1717,6 @@ fn account_verification_and_provider_latency_use_separate_outcomes_and_endpoints
     assert_eq!(window.output.tokens_per_second.count, 0);
 }
 
-// spec[verify health.lifecycle.stages]
-// spec[verify health.development.revisions]
 #[test]
 fn each_failed_sign_in_has_one_last_measured_stage_in_its_own_build() {
     use AccountOutcome::*;
@@ -2062,7 +2035,6 @@ fn attached(arrival: u64) -> Sample {
     }
 }
 
-// spec[verify health.sample.evidence]
 #[test]
 fn a_late_unconfirmed_response_cannot_erase_a_wrapper_attachment() {
     let fixture = Fixture::new();
@@ -2088,7 +2060,6 @@ fn a_late_unconfirmed_response_cannot_erase_a_wrapper_attachment() {
     assert_eq!(result.dispatches.wrapper_ms.count, 1);
 }
 
-// spec[verify health.delivery.outcomes] spec[verify health.sample.evidence]
 #[test]
 fn launch_failures_count_even_when_only_an_attachment_can_name_the_harness() {
     let fixture = Fixture::new();
@@ -2164,8 +2135,6 @@ fn launch_failures_count_even_when_only_an_attachment_can_name_the_harness() {
     );
 }
 
-// spec[verify health.sample.evidence]
-// spec[verify health.measurement.content]
 #[test]
 fn arrival_to_output_is_a_bounded_join_even_when_the_wrapper_reports_first() {
     for reversed in [false, true] {
@@ -2270,8 +2239,6 @@ fn arrival_to_output_is_a_bounded_join_even_when_the_wrapper_reports_first() {
     }
 }
 
-// spec[verify health.sample.evidence]
-// spec[verify health.measurement.content]
 #[test]
 fn invalid_joined_timing_keeps_the_attachment_but_invalid_observations_fail() {
     let fixture = Fixture::new();
@@ -2401,8 +2368,6 @@ fn do_not_match_crossed_launches_bad_clocks_or_different_builds() {
     assert_eq!(report.previous.unwrap().dispatches.output, 0);
 }
 
-// spec[verify health.development.local]
-// spec[verify health.delivery.outcomes]
 #[test]
 fn submission_latency_uses_one_same_installation_receipt_and_survives_late_attachment() {
     let root = Fixture::new();
@@ -2444,7 +2409,6 @@ fn submission_latency_uses_one_same_installation_receipt_and_survives_late_attac
     assert_eq!(d.client_to_host_ms.count, 0);
 }
 
-// spec[verify health.review.outcomes]
 #[test]
 fn a_withdrawn_request_preserves_its_fault_but_never_adds_a_success() {
     let samples = [
@@ -2474,7 +2438,6 @@ fn a_withdrawn_request_preserves_its_fault_but_never_adds_a_success() {
     assert_eq!(a.causes[&ReviewCause::JudgeAsked], 1);
 }
 
-// spec[verify health.review.outcomes]
 #[test]
 fn a_withdrawal_records_the_last_observed_stage_once_without_inventing_a_decision() {
     let mut timing = ReviewTiming {
@@ -2526,7 +2489,6 @@ fn a_withdrawal_records_the_last_observed_stage_once_without_inventing_a_decisio
     );
 }
 
-// spec[verify health.review.outcomes]
 #[test]
 fn unreadable_requests_without_a_display_reason_are_unmeasured() {
     let fixture = Fixture::new();
@@ -2554,9 +2516,6 @@ fn unreadable_requests_without_a_display_reason_are_unmeasured() {
     );
 }
 
-// spec[verify health.sample.evidence]
-// spec[verify health.development.local]
-// spec[verify health.review.outcomes]
 #[test]
 fn unreadable_requests_keep_one_reason_across_upgrade_and_withdrawal() {
     use UnreadableReason::{HiddenLines, Other, Unmeasured, WrapLimit};
@@ -2660,9 +2619,6 @@ fn unreadable_requests_keep_one_reason_across_upgrade_and_withdrawal() {
     assert!(report().unreadable_by_reason.is_empty());
 }
 
-// spec[verify health.sample.evidence]
-// spec[verify health.development.local]
-// spec[verify health.review.outcomes]
 #[test]
 fn withdrawal_events_survive_upgrades_without_changing_either_strict_payload() {
     let fixture = Fixture::new();
@@ -2741,7 +2697,6 @@ fn withdrawal_events_survive_upgrades_without_changing_either_strict_payload() {
     assert!(report().withdrawn_on.is_empty());
 }
 
-// spec[verify health.sample.evidence]
 #[test]
 fn pending_ages_start_at_the_latest_state_and_leave_the_window_on_completion() {
     let fixture = Fixture::new();
@@ -2787,7 +2742,6 @@ fn pending_ages_start_at_the_latest_state_and_leave_the_window_on_completion() {
     assert!(report()["oldest_review_age_secs"].is_null());
 }
 
-// spec[verify health.review.outcomes] spec[verify health.development.revisions]
 #[test]
 fn only_closed_auto_requests_set_the_withdrawal_rate() {
     use ReviewMode::{Auto, Off, Review};
@@ -2859,7 +2813,6 @@ fn only_closed_auto_requests_set_the_withdrawal_rate() {
     }
 }
 
-// spec[verify health.development.revisions] spec[verify health.review.outcomes]
 #[test]
 fn matched_auto_interventions_include_handoffs_without_judging_them_as_faults() {
     use ReviewMode::{Auto, Off, Review};
@@ -2928,7 +2881,6 @@ fn matched_auto_interventions_include_handoffs_without_judging_them_as_faults() 
     }
 }
 
-// spec[verify health.review.outcomes]
 #[test]
 fn a_handoff_followed_by_approval_counts_once_and_cannot_lower_the_auto_median() {
     let approvals = [false, true].into_iter().map(|reached_person| {
@@ -2954,7 +2906,6 @@ fn a_handoff_followed_by_approval_counts_once_and_cannot_lower_the_auto_median()
     assert_eq!(report.auto_review_ms.p50, Some(200));
 }
 
-// spec[verify health.development.revisions]
 #[test]
 fn only_matched_automatic_completions_can_move_the_review_latency_signal() {
     let fixture = Fixture::new();
@@ -3017,7 +2968,6 @@ fn only_matched_automatic_completions_can_move_the_review_latency_signal() {
     }
 }
 
-// spec[verify health.review.outcomes] spec[verify health.development.local]
 #[test]
 fn upgrading_health_keeps_partial_review_evidence_in_the_original_opt_in_window() {
     let fixture = Fixture::new();

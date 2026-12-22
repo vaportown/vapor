@@ -285,7 +285,6 @@ impl TermModes {
 
     /// Leave the banner on the primary screen. Unwind each stack while its
     /// screen is selected, even if the client left the alternate screen early.
-    // spec[impl session.switch.same-session]
     #[must_use]
     pub fn reset_bytes(&self) -> Vec<u8> {
         let mut out = b"\x1b[?2026l\x1b[?1l".to_vec();
@@ -674,7 +673,6 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             return None;
         }
 
-        // spec[impl approval-request.reread]
         // A slow redraw and a lost arrow look identical. A second arrow can
         // overshoot the target. Keep the original deadline through blank frames.
         if let Some(previous) = &self.acted_on {
@@ -899,7 +897,6 @@ impl Status {
 
     // The terminal classifier has already established that work is underway.
     // Only a bounded public status prefix may refine it. Preserve no screen text.
-    // spec[impl session.activity.no-model] spec[impl session.activity.no-arguments]
     pub(crate) fn with_working_frame(
         mut self,
         provider: vapor_proto::ProviderKind,
@@ -1210,7 +1207,6 @@ impl StatusTracker {
 
     /// One permission menu can replace another without an idle frame between
     /// them. A confirmed handoff takes effect even during the folder delay.
-    // spec[impl approval-request.left-needs-you]
     pub(crate) fn sync_permission(
         &mut self,
         question: Option<ScreenQuestion>,
@@ -1230,7 +1226,6 @@ impl StatusTracker {
                 // A review replaces the previous wait even when the client
                 // hasn't reported an activity. Keep the client's own status
                 // for when the review ends.
-                // spec[impl approval-request.review-not-needs-you]
                 self.set_hold(Some(Status::working()));
                 return;
             };
@@ -1306,7 +1301,6 @@ impl StatusTracker {
             .then_some(status.detail.unwrap_or(LiveActivity::Working))
     }
 
-    // spec[impl notification.needs-you.detected]
     pub(crate) fn observe_mission_idle(
         &mut self,
         seen: Observed,
@@ -1376,7 +1370,6 @@ impl StatusTracker {
             // A withdrawal can be the last thing a quiet client shows.
             // Clear a published permission once, without inferring that
             // the client accepted an answer or has an empty prompt.
-            // spec[impl notification.needs-you.withdrawn]
             // A clipped question has no approval record. Retire the wait
             // we published even in that case.
             // A full reset can also invalidate our idle warning. Only
@@ -1912,7 +1905,6 @@ impl Inbox {
 
     /// A focused side tab can acknowledge a submitted question without
     /// ever making its composer available for another message.
-    // spec[impl session.commands.durable+2]
     pub(crate) fn confirm_btw(&mut self, received: impl FnOnce(&str) -> bool) {
         if let Some(sent) = self.typing.take_if(|t| {
             matches!(t.step, InboxStep::Started { .. })
@@ -2232,7 +2224,6 @@ impl Inbox {
                 }
                 InboxStep::Started { until } if now < until => return InboxAction::Nothing,
                 InboxStep::Started { .. } => {
-                    // spec[impl journal.unknown-no-repeat]
                     // A stale frame can show the draft after the client accepted
                     // Enter. A Mission prompt has no receiver-side deduplication.
                     let draft = draft_shown(&typing.message.text);
@@ -2272,7 +2263,6 @@ impl Inbox {
         }
         // Check even when the screen is blocked. Never spend a later prompt
         // on a side question held across a long pause or a refused write.
-        // spec[impl session.commands.durable+2]
         let enter_at = self.earliest_enter_secs(now_ms);
         if let Some(message) = self.waiting.pop_front_if(|m| m.expired(enter_at)) {
             self.settle(message.id, InboxSettle::EXPIRED);
@@ -2467,7 +2457,6 @@ mod tests {
         assert!(!modes.needs_reset());
     }
 
-    // spec[verify session.switch.same-session]
     #[test]
     fn modes_handoff_keeps_independent_keyboard_stacks() {
         let mut modes = TermModes::default();
@@ -2479,7 +2468,6 @@ mod tests {
         assert!(modes.restore_bytes().is_empty());
     }
 
-    // spec[verify session.switch.same-session]
     #[test]
     fn modes_handoff_replays_both_screens_of_recorded_clients() {
         for (raw, keyboard, private, undo) in [
@@ -2848,7 +2836,6 @@ mod tests {
         assert!(!left.awaits_login());
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn a_delayed_launch_redraw_gets_one_arrow_then_one_enter() {
         let start = Instant::now();
@@ -2878,7 +2865,6 @@ mod tests {
         assert!(a.answered());
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn a_copy_arrow_cannot_confirm_a_different_menu_or_a_skipped_row() {
         use AccountCopyStage::OtherAccount;
@@ -3035,7 +3021,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.activity.no-model] spec[verify session.activity.no-arguments]
     #[test]
     fn codex_open_circle_activity_uses_the_latest_status_row() {
         use vapor_proto::ProviderKind::{Claude, Codex};
@@ -3072,7 +3057,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.activity.no-model] spec[verify session.activity.no-arguments]
     #[test]
     fn codex_activity_stays_the_same_across_spinners_and_queue_updates() {
         use vapor_proto::ProviderKind::Codex;
@@ -3114,7 +3098,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.activity.no-model]
     #[test]
     fn codex_activity_does_not_infer_work_from_history_or_an_incomplete_status() {
         use vapor_proto::ProviderKind::{Claude, Codex};
@@ -3245,7 +3228,6 @@ mod tests {
             Some(PoolEvent::SessionStatus {detail: Some(label), ..}) if label == "Working"));
     }
 
-    // spec[verify notification.needs-you.detected]
     #[test]
     fn an_idle_mission_warns_once_without_blocking_recovery() {
         let start = Instant::now();
@@ -3476,7 +3458,6 @@ mod tests {
         assert_eq!(tracker.poll(t5, 109, false), None, "still working, as sent");
     }
 
-    // spec[verify approval-request.left-needs-you]
     #[test]
     fn approval_notice_is_immediate_during_another_answerers_grace_period() {
         let start = Instant::now();
@@ -3504,7 +3485,6 @@ mod tests {
         assert_eq!(attention.unwrap().message, "Folder question");
     }
 
-    // spec[verify notification.needs-you.withdrawn]
     #[test]
     fn approval_notice_clears_once_when_a_full_redraw_supplies_no_activity() {
         let now = Instant::now();
@@ -3546,7 +3526,6 @@ mod tests {
         ));
     }
 
-    // spec[verify approval-request.review-not-needs-you]
     #[test]
     fn approval_notice_during_review_preserves_unrelated_holds_and_the_client_status() {
         let now = Instant::now();
@@ -3579,7 +3558,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.left-needs-you]
     #[test]
     fn approval_notice_tracks_the_question_on_screen_without_an_idle_gap() {
         let start = Instant::now();
@@ -3789,7 +3767,6 @@ mod tests {
         (c, typed_at, typed_ms)
     }
 
-    // spec[verify typed-prompt.one-line]
     #[test]
     fn continuation_keeps_the_deadline_across_a_probe_and_rechecks_before_enter() {
         for still_failed in [true, false] {
@@ -3980,7 +3957,6 @@ mod tests {
         }
     }
 
-    // spec[verify typed-prompt.one-line]
     #[test]
     fn a_late_failure_wakes_the_idle_reader_without_skipping_backoff() {
         let start = Instant::now();
@@ -4432,7 +4408,6 @@ mod tests {
         (inbox, start)
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn person_reply_keeps_the_exact_text_and_submits_at_most_once() {
         for working in [true, false] {
@@ -4525,7 +4500,6 @@ mod tests {
         assert_eq!(blind(&mut inbox, busy), settled(REPLY, InboxSettle::SENT));
     }
 
-    // spec[verify typed-prompt.refuse-control]
     #[test]
     fn person_reply_refuses_a_changed_command_or_missing_recipient_whole() {
         for invalid in [
@@ -5228,7 +5202,6 @@ mod tests {
         );
     }
 
-    // spec[verify journal.unknown-no-repeat]
     #[test]
     fn a_mission_prompt_gets_one_enter_even_if_the_receiver_has_not_redrawn() {
         const PROMPT: &str = "mission/child#fx=1:1.0";

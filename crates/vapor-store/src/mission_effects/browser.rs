@@ -156,7 +156,6 @@ pub struct BrowserDispatch {
 
 impl VaporStore {
     /// Claim exactly once before RPC. Started and unknown rows may only observe or fence.
-    // spec[impl journal.intent-first]
     pub fn claim_browser_read(
         &self,
         effect: &MissionEffect,
@@ -182,7 +181,6 @@ impl VaporStore {
                     Some("claim_lost")
                 } else if !valid_request(&args) {
                     Some("invalid")
-                // spec[impl journal.unknown-pending]
                 } else if super::executor::unknown_blocks(db, &effect.mission, &effect.key)? {
                     Some("unknown_pending")
                 } else {
@@ -214,7 +212,6 @@ impl VaporStore {
 
     /// A lost or malformed reply can only lead to observation. Recovery can
     /// publish a failure only after the browser fenced the original key.
-    // spec[impl journal.failed-fenced]
     pub fn finish_browser_read(
         &self,
         call: &BrowserDispatch,

@@ -66,7 +66,6 @@ pub(crate) fn device_of(stamp: &str) -> Option<String> {
 }
 
 /// Maps a `vapor.db` search document to its kind, reference, origin host, and facts.
-// spec[impl search.document.host-qualified]
 pub(crate) fn project(src: &SearchSource, local: &str) -> Document {
     let (prefix, id) = src.doc_id.split_once(':').unwrap_or(("", &src.doc_id));
     // The device part of the id's clock stamp: on every synced row, and the same on

@@ -92,12 +92,6 @@ async fn session_token(state: &DaemonState, addr: SocketAddr, session: &str) -> 
 // nor take back another session's request. The person answers; the asker's wait
 // returns the answer; a second answer is refused and names the first; an answer to
 // a version the person did not see is refused.
-// spec[verify notification.answer.not-agent]
-// spec[verify notification.answer.first-wins]
-// spec[verify notification.answer.seen-version]
-// spec[verify notification.answer.reaches-asker]
-// spec[verify notification.needs-you.declared]
-// spec[ref notification.count.same-everywhere+3]
 #[tokio::test]
 async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer() {
     let state = crate::refusing_state();
@@ -298,10 +292,6 @@ async fn pages_and_rebound_names_cannot_answer() {
 // A report and a follow-up are listed and never counted; a question with no request
 // is answered with text; the session's detected pause and the agent's question are
 // one list and one count.
-// spec[verify notification.report.declared]
-// spec[verify notification.inbox.always]
-// spec[verify notification.needs-you.question]
-// spec[verify notification.system.single]
 #[tokio::test]
 async fn reports_are_listed_and_never_counted() {
     let state = crate::refusing_state();

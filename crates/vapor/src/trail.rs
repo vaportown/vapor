@@ -456,7 +456,6 @@ pub(crate) struct MetadataIndex {
     last: Option<(std::path::PathBuf, vapor_os::import_file::FileVersion)>,
 }
 
-// spec[impl summary.turn.automatic]
 impl MetadataIndex {
     pub(crate) fn observe(&mut self, source: &NativeSource) -> Option<String> {
         let Ok(helper) = vapor_providers::trail::executable_path() else {
@@ -555,7 +554,6 @@ impl Tracker {
     /// A turn can finish between the periodic Trail observations. Reuse
     /// their source and lease checks without moving a billing boundary or
     /// changing the conversation the terminal can open.
-    // spec[impl health.sample.evidence]
     pub fn sample_completed_turn<T: vapor_core::PoolTransport>(
         &mut self,
         transport: &T,
@@ -1100,7 +1098,6 @@ mod tests {
         RestoreWriter(WRITER.replace(Some((pid, path))))
     }
 
-    // spec[verify summary.turn.automatic]
     #[test]
     fn metadata_reads_only_the_owned_writer_without_a_billing_observation() {
         use std::io::Write;
@@ -1185,7 +1182,6 @@ mod tests {
         }
     }
 
-    // spec[verify health.measurement.content]
     #[test]
     fn a_health_only_reader_cannot_link_tasks_and_stops_at_opt_out() {
         use std::sync::atomic::{AtomicUsize, Ordering};

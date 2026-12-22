@@ -23,7 +23,6 @@ fn reviewing_second_choice(pty: &mut LivePty, start: Instant) -> Approver {
 
 #[test]
 fn approval_arrow_withheld_for_output_does_not_spend_a_move() {
-    // spec[verify approval-request.reread]
     let (mut pty, reader, written, _) = idle_handoff_client();
     let start = Instant::now() + Duration::from_secs(60);
     let mut approver = reviewing_second_choice(&mut pty, start);
@@ -59,7 +58,6 @@ fn approval_arrow_withheld_for_output_does_not_spend_a_move() {
 
 #[test]
 fn approval_arrow_failed_flush_cannot_lead_to_enter() {
-    // spec[verify approval-request.reread]
     let (mut pty, _, written, _) = idle_handoff_client();
     pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
     let start = Instant::now() + Duration::from_secs(60);
@@ -92,7 +90,6 @@ impl Write for FlushFails {
 
 #[test]
 fn failed_approval_write_before_and_at_the_answer_deadline() {
-    // spec[verify approval-request.reread]
     for still_open in [false, true] {
         let (mut pty, _reader, attempts, pace) = idle_handoff_client();
         // Fail inside the writer, after checking the screen under the lock.
@@ -151,7 +148,6 @@ fn failed_approval_write_before_and_at_the_answer_deadline() {
 
 #[test]
 fn a_failed_approval_flush_never_writes_again_on_a_redrawn_menu() {
-    // spec[verify approval-request.reread]
     use crate::approvals::ApprovalMode;
     let (mut pty, _reader, written, _) = idle_handoff_client();
     pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
@@ -194,7 +190,6 @@ fn a_failed_approval_flush_never_writes_again_on_a_redrawn_menu() {
 
 #[test]
 fn only_unread_output_can_defer_an_approval_key_before_the_write() {
-    // spec[verify approval-request.reread]
     let (mut pty, reader, written, _) = idle_handoff_client();
     pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
     let do_not_retry = || panic!("only a read before any write can defer the key");
@@ -252,7 +247,6 @@ fn a_delayed_writer_rechecks_the_reminder_before_both_paste_and_enter() {
 
 #[test]
 fn snapshots_during_queued_input_stay_stale_after_the_writer_catches_up() {
-    // spec[verify approval-request.reread]
     let out = BufWriter::default();
     let router = InputRouter::new(Arc::new(Mutex::new(Box::new(out.clone()))));
     router.forward(b"");
@@ -280,7 +274,6 @@ fn snapshots_during_queued_input_stay_stale_after_the_writer_catches_up() {
 
 #[test]
 fn failed_input_flush_cannot_confirm_a_choice_or_release_an_automated_enter() {
-    // spec[verify approval-request.reread]
     let (mut pty, _reader, out, _) = idle_handoff_client();
     pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(out.clone()))));
     let router = InputRouter::new(Arc::clone(&pty.writer));
@@ -313,7 +306,6 @@ fn a_checkpoint_cannot_exit_over_buffered_input() {
 
 #[test]
 fn a_selection_change_during_lookup_withholds_the_judge() {
-    // spec[verify approval-request.reread]
     use crate::approvals::ApprovalMode;
     let (mut pty, _reader, _, pace) = idle_handoff_client();
     pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
@@ -343,7 +335,6 @@ fn a_selection_change_during_lookup_withholds_the_judge() {
 
 #[test]
 fn a_completed_read_before_enqueue_withholds_a_limit_menu_enter() {
-    // spec[verify session.rotation.at-limit]
     let (mut pty, reader, written, _) = idle_handoff_client();
     let router = InputRouter::new(Arc::clone(&pty.writer));
     let wait = vapor_vt::samples::CLAUDE_LIMIT_MENU
@@ -367,7 +358,6 @@ fn a_completed_read_before_enqueue_withholds_a_limit_menu_enter() {
 
 #[test]
 fn menu_input_between_quiet_ticks_leaves_the_choice_with_the_person() {
-    // spec[verify approval-request.reread]
     let mut screen = VtScreen::new(24, 80, 0);
     screen.feed(vapor_vt::samples::CODEX_FOLDER_QUESTION.as_bytes());
     let question = vapor_vt::read_folder_question(vapor_vt::ProviderKind::Codex, &screen).unwrap();
@@ -438,7 +428,6 @@ fn menu_input_does_not_create_a_draft() {
 
 #[test]
 fn an_expired_confirmation_never_reaches_the_writer() {
-    // spec[verify approval-request.reread]
     for deferred in [false, true] {
         let (mut pty, _reader, written, _) = idle_handoff_client();
         let start = Instant::now() - Duration::from_secs(10);
@@ -462,7 +451,6 @@ fn an_expired_confirmation_never_reaches_the_writer() {
     }
 }
 
-// spec[verify approval-request.left-needs-you]
 #[test]
 fn approval_notice_in_the_terminal_carries_only_the_fixed_reason() {
     use crate::approvals::ApprovalMode;
@@ -498,8 +486,6 @@ fn approval_notice_in_the_terminal_carries_only_the_fixed_reason() {
     assert!(written.text().is_empty());
 }
 
-// spec[verify approval-request.review-not-needs-you]
-// spec[verify notification.needs-you.withdrawn]
 #[test]
 fn approval_notice_tracks_the_terminal_across_a_replacement() {
     approval_redraw(true);
@@ -584,7 +570,6 @@ fn approval_redraw(replace: bool) {
     assert!(written.text().is_empty());
 }
 
-// spec[verify notification.needs-you.withdrawn]
 #[test]
 fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
     let (mut pty, _reader, written, _) = idle_handoff_client();
@@ -637,8 +622,6 @@ fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
     assert!(written.text().is_empty());
 }
 
-// spec[verify approval-request.review-not-needs-you]
-// spec[verify notification.needs-you.withdrawn]
 #[test]
 fn approval_notice_for_a_clipped_menu_ends_with_the_menu() {
     use vapor_vt::samples::ANTIGRAVITY_COMMAND_APPROVAL as MENU;
@@ -712,7 +695,6 @@ fn approval_notice_for_a_clipped_menu_ends_with_the_menu() {
     assert!(written.text().is_empty());
 }
 
-// spec[verify notification.needs-you.withdrawn]
 #[test]
 fn approval_notice_cannot_replace_an_unresolved_handoff() {
     let (mut pty, _reader, written, _) = idle_handoff_client();

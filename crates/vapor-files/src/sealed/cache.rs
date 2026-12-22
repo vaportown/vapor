@@ -468,7 +468,6 @@ impl<'a> Cache<'a> {
         Ok(())
     }
 
-    // spec[impl files.cache.eviction-not-deletion]
     pub fn evict(
         &self,
         auth: &impl ReplicaAuthority,

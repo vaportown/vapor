@@ -163,10 +163,6 @@ impl SearchIndex {
     /// Answers `query` from this device's index. `vector` is the query's embedding,
     /// when the embedding process answered; `now_ms` dates the recency prior; `host`
     /// names this device in `answered_by`.
-    // spec[impl search.index.lexical]
-    // spec[impl search.query.class-and-partial]
-    // spec[impl search.query.mergeable]
-    // spec[impl search.rank.fused]
     pub fn query(
         &self,
         query: &SearchQuery,

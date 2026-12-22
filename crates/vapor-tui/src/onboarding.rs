@@ -237,7 +237,6 @@ impl Panel {
                 Line::styled(format!("{} --state ~/.config/vapor/pool.json", shell_words::quote(binary)), accent),
                 "Return here and retry.".into(),
             ]),
-            // spec[impl onboarding.harness.first]
             Step::AddHarnesses => (add, vec![
                 "Each AI subscription you add is a harness.".into(),
                 "Find and import sign-ins for Claude Code, Codex, and Antigravity on this machine.".into(),
@@ -252,9 +251,6 @@ impl Panel {
                 "Sign in from a second terminal if needed, then choose Find and import.".into(),
                 "For limits and holds, open the workspace and press 2 for Pool.".into(),
             ]),
-            // spec[impl harness.provider.grouping]
-            // spec[impl onboarding.harness.several]
-            // spec[impl routing.config.visible]
             Step::Routing { preferences, .. } if self.details => {
                 let mut lines = Vec::new();
                 if let Some(prefs) = preferences {
@@ -422,7 +418,6 @@ impl Panel {
     }
 }
 
-// spec[impl onboarding.first-run.cli]
 pub(super) fn run<W: io::Write>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     guard: &crate::TerminalGuard,
@@ -503,7 +498,6 @@ mod tests {
             .collect()
     }
 
-    // spec[verify onboarding.harness.first]
     #[test]
     fn first_run_offers_opencode_only_when_the_cli_can_launch_it() {
         for (width, height) in [(30, 14), (100, 24)] {
@@ -573,7 +567,6 @@ mod tests {
         assert_eq!(panel.step, Step::Waiting(Action::SummaryStatus));
     }
 
-    // spec[verify summary.turn.automatic] spec[verify helper.vendor-setting]
     #[test]
     fn setup_needs_a_separate_review_before_sending_and_can_choose_replies() {
         let choice = SummarySetup::new(

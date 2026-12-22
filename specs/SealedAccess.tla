@@ -7,7 +7,6 @@
  * A generation mismatch on open retires the receipt and both counters.
  * Rolling back both files together is outside the model.
  *)
-\* spec[verify sync.sealed.companion-cutover]
 EXTENDS Naturals
 CONSTANT Fault
 VARIABLES primary, witness, active, pending, handle, restored,

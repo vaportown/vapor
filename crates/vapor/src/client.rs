@@ -2693,7 +2693,6 @@ impl VaporClient {
             .as_ref()
             .filter(|ep| ep.is_local())
             .ok_or("Rex recovery needs a local host.")?;
-        // spec[impl naming.compat.features]
         // A missing feature on a known local host admits an in-pane restore.
         // A failed request or denied claim never permits a second path.
         let reply = self.req_async(ep, "GET", "/v2/meta", None).await?;
@@ -3851,7 +3850,6 @@ const MISSION_COMMANDS: &str = "/v1/missions/commands";
 const REVIEWED_MISSION_COMMANDS: &str = "/v1/missions/commands?reviewed_cwd=true";
 const ROUTING_PREVIEW: &str = "/v1/routing/preview";
 
-// spec[impl mission.compat.earlier-apps]
 // Older hosts return a sentence for a rejected directory. Match known replies
 // exactly and keep arbitrary host or proxy text out of the terminal.
 fn mission_project_hint(
@@ -5123,7 +5121,6 @@ exit 1
         );
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[test]
     fn standalone_leases_cannot_reach_a_paused_login_through_an_old_name() {
         let store = LocalPoolStore::in_memory();
@@ -5212,7 +5209,6 @@ exit 1
         let _ = fs::remove_file(&path);
     }
 
-    // spec[verify mission.compat.earlier-apps]
     #[tokio::test]
     async fn mission_project_errors_offer_recovery_without_printing_host_text() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6049,7 +6045,6 @@ exit 1
         standalone.reset_session_inbox("wrap-1").await.unwrap();
     }
 
-    // spec[verify session.commands.durable+2]
     #[tokio::test]
     async fn reset_session_inbox_distinguishes_an_older_host_from_a_cleared_queue() {
         let listener = match TcpListener::bind("127.0.0.1:0").await {

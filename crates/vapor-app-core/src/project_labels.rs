@@ -84,7 +84,6 @@ fn distinct_parts(group: &[(String, &str)], limit: usize) -> Vec<String> {
 
 /// Compact labels for projects shown together. The full identifiers remain
 /// available for actions, search and accessibility.
-// spec[impl ui.chip.project-label]
 pub fn project_labels<'a>(
     names: impl Iterator<Item = &'a str>,
     limit: usize,

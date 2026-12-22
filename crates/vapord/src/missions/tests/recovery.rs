@@ -60,7 +60,6 @@ async fn first_pass(state: &DaemonState) -> Value {
     local.unwrap()
 }
 
-// spec[verify mission.fuel.stop]
 #[tokio::test]
 async fn fuel_stop_recovery_reads_the_committed_crossing_and_preserves_newer_wakes() {
     let home = tempfile::tempdir().unwrap();
@@ -122,7 +121,6 @@ async fn fuel_stop_recovery_reads_the_committed_crossing_and_preserves_newer_wak
     );
 }
 
-// spec[verify mission.fuel.stop]
 #[tokio::test]
 async fn fuel_stop_history_survives_pricing_without_replacing_old_results() {
     for (checkpoint, stop) in [(true, true), (false, true), (false, false)] {
@@ -164,7 +162,6 @@ async fn fuel_stop_history_survives_pricing_without_replacing_old_results() {
     }
 }
 
-// spec[verify mission.supervision.lost-observed] spec[verify mission.end.no-start-while-ending]
 #[tokio::test]
 async fn lost_wrapper_recovers_once_without_rex_or_a_second_pass() {
     for (action, status) in [
@@ -218,7 +215,6 @@ async fn lost_wrapper_recovers_once_without_rex_or_a_second_pass() {
     }
 }
 
-// spec[verify mission.restart.rebuild-from-records]
 #[tokio::test]
 async fn lost_wrapper_before_checkpoint_keeps_the_charge_and_requests_review() {
     let home = tempfile::tempdir().unwrap();
@@ -245,7 +241,6 @@ async fn lost_wrapper_before_checkpoint_keeps_the_charge_and_requests_review() {
     );
 }
 
-// spec[verify mission.supervision.unknown-no-restart]
 #[tokio::test]
 async fn rex_exit_cannot_settle_a_live_wrapper() {
     let home = tempfile::tempdir().unwrap();

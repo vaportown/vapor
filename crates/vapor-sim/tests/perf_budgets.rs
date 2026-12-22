@@ -153,9 +153,6 @@ fn measure_hot_path_budgets() {
     }
 }
 
-// spec[verify approval-request.detected]
-// spec[verify approval-request.floor]
-// spec[verify approval-request.vapor-answers+3]
 // Six uncertain line breaks produce 64 joined readings. Keep the line-by-line
 // reading too. This measures menu parsing and the fixed rules, before a judge.
 fn approval_menu_ms(fast: bool) -> f64 {

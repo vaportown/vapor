@@ -112,8 +112,6 @@ fn fts5_and_the_trigram_tokenizer_come_from_the_linked_sqlite() {
     );
 }
 
-// spec[verify search.index.derived+2]
-// spec[verify search.cli.old-form]
 #[test]
 fn forum_search_reuses_document_text_and_keeps_older_indexes_readable() {
     let db = store_with_posts("text");
@@ -164,7 +162,6 @@ fn seed_old_index(path: &Path, db: &VaporStore) {
     follow(&mut old, db);
 }
 
-// spec[verify search.index.derived+2]
 #[test]
 fn opening_a_busy_old_index_keeps_ranking_updates_enabled() {
     let dir = tempfile::tempdir().unwrap();
@@ -220,8 +217,6 @@ fn adding_the_ranking_index_after_seeding_includes_earlier_posts() {
     assert_eq!(snapshot(&index), before);
 }
 
-// spec[verify search.index.derived+2]
-// spec[verify search.index.local]
 #[test]
 fn the_log_carries_every_change_and_a_gap_in_it_rebuilds() {
     let db = store_with_posts("follow");
@@ -435,9 +430,6 @@ fn a_kept_decision_ranks_first() {
     assert_eq!(hits[0].kind, "forum_decision");
 }
 
-// spec[verify search.document.host-qualified]
-// spec[verify search.index.lexical]
-// spec[verify search.query.class-and-partial]
 #[test]
 fn a_query_matches_words_and_identifier_substrings_with_host_qualified_ids() {
     let a = store_with_posts("host-a");
@@ -538,8 +530,6 @@ fn a_cursor_must_leave_room_for_the_page_and_its_sql_limits() {
     );
 }
 
-// spec[verify search.query.mergeable]
-// spec[verify search.rank.fused]
 #[test]
 fn a_query_vector_adds_ranks_and_names_its_model() {
     let db = store_with_posts("vectors");
@@ -581,7 +571,6 @@ fn a_query_vector_adds_ranks_and_names_its_model() {
     assert!(index.query(&bad, None, 0, "vectors").is_err());
 }
 
-// spec[verify search.rank.fused]
 #[test]
 fn malformed_embeddings_do_not_take_a_place_in_the_vector_pool() {
     let index = SearchIndex::open_in_memory().unwrap();
@@ -835,7 +824,6 @@ fn follow_with_burst(index: &mut SearchIndex, db: &VaporStore, n: u8) {
         .unwrap();
 }
 
-// spec[verify search.index.derived+2]
 #[test]
 fn a_log_trimmed_between_two_batches_of_one_follow_rebuilds() {
     let db = VaporStore::open_in_memory("trim").unwrap();
@@ -864,7 +852,6 @@ fn a_log_trimmed_between_two_batches_of_one_follow_rebuilds() {
     assert_eq!(snapshot(&index), snapshot(&synced(&db)));
 }
 
-// spec[verify search.index.derived+2]
 #[test]
 fn a_log_dropped_while_the_store_is_open_never_fails_a_write_and_rebuilds() {
     let dir = tempfile::tempdir().unwrap();
@@ -903,7 +890,6 @@ fn delete_post(db: &VaporStore, id: &str, seq: u64) {
         .unwrap();
 }
 
-// spec[verify search.cli.old-form]
 #[test]
 fn the_old_route_answers_from_the_store_until_the_index_is_current() {
     let db = store("stale");
@@ -1030,7 +1016,6 @@ fn a_search_never_seeds_and_catches_up_only_within_its_budget() {
     assert!(handle.read(&db, READ_BUDGET, count).unwrap().1);
 }
 
-// spec[verify search.index.derived+2]
 #[test]
 fn search_db_is_owner_only_and_only_corruption_rebuilds_it() {
     for (message, corrupt) in [
@@ -1141,7 +1126,6 @@ fn search_db_is_owner_only_and_only_corruption_rebuilds_it() {
     }
 }
 
-// spec[verify search.index.fact-match]
 #[test]
 fn a_forge_reference_or_path_in_the_query_ranks_documents_carrying_that_fact() {
     let index = SearchIndex::open_in_memory().unwrap();
@@ -1202,8 +1186,6 @@ fn a_forge_reference_or_path_in_the_query_ranks_documents_carrying_that_fact() {
     assert!(page.hits.iter().all(|h| h.score.ranks.facts.is_none()));
 }
 
-// spec[verify search.index.derived+2]
-// spec[verify search.memory.excluded]
 #[test]
 fn field_memory_stays_out_of_search_db_and_prompt_history_stays_isolated() {
     use vapor_proto::field_memory::{MemoryBody, MemoryEdge, MemorySource, MemoryWrite, Relation};

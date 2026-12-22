@@ -75,7 +75,6 @@ fn finish(state: &mut TuiState, now: Instant, n: usize, action: Action, notice: 
     state.finish_panel(&read, Some(Answer::Files(files::Answer::Music(track))));
 }
 
-// spec[verify app.music.project]
 #[test]
 fn music_switches_takes_without_reordering_or_exporting_an_unseen_replacement() {
     let (mut state, now) = two_takes();
@@ -162,7 +161,6 @@ fn music_switches_takes_without_reordering_or_exporting_an_unseen_replacement() 
     assert!(state.panel_request(now, true).is_none());
 }
 
-// spec[verify app.music.project]
 #[test]
 fn music_actions_expire_even_after_returning_to_the_same_pair() {
     let (mut state, now) = two_takes();

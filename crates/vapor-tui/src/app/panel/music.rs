@@ -57,7 +57,6 @@ impl std::fmt::Debug for Music {
     }
 }
 
-// spec[impl app.music.project]
 impl Shared {
     fn pair(&self, action: Action) -> Option<Request> {
         let tab = self.active().filter(|tab| tab.app == App::Music)?;

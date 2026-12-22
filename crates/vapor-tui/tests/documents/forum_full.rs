@@ -60,7 +60,6 @@ fn load_thread(state: &mut TuiState, now: Instant, body: &str, id: &str, title: 
     );
 }
 
-// spec[verify forum.page.diagrams] spec[verify ui.terminal.reflow]
 #[test]
 fn inspect_a_sketch_without_leaving_or_editing_the_session() {
     let (mut state, now) = illustrated();
@@ -167,7 +166,6 @@ fn a_button_belongs_to_one_visible_page_and_withdrawal_closes_the_reader() {
     );
 }
 
-// spec[verify library.reader.open] spec[verify library.reader.chip]
 #[test]
 fn full_page_citations_follow_only_the_current_reading_and_survive_a_lost_read() {
     let (mut state, now) = reading_panel(App::Forum);
@@ -303,7 +301,6 @@ fn approving_a_painted_image_cannot_follow_a_new_wrapper_or_account() {
     }
 }
 
-// spec[verify forum.page.rich] spec[verify library.reader.markdown]
 #[test]
 fn review_only_the_selected_forum_image_and_return_to_the_same_saved_passage() {
     use base64::{Engine, engine::general_purpose::STANDARD};

@@ -133,7 +133,6 @@ fn interrupted(
     (action, answer, address)
 }
 
-// spec[verify journal.unknown-no-repeat]
 #[test]
 fn lost_ack_never_repeats_and_a_late_receipt_reconciles_the_same_effect() {
     let mut cases = serde_json::Map::new();
@@ -226,8 +225,6 @@ fn lost_ack_never_repeats_and_a_late_receipt_reconciles_the_same_effect() {
     println!("observation {}", Value::Object(cases));
 }
 
-// spec[verify journal.failed-fenced]
-// spec[verify journal.unknown-pending]
 #[test]
 fn an_ambiguous_wrapper_report_cannot_authorize_a_second_delivery() {
     for (outcome, late) in [("left_in_editor", true), ("session_ended", false)] {

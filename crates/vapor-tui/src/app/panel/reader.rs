@@ -45,7 +45,6 @@ enum Action {
     FindAddress(String),
     ReadAddress { id: String, url: String },
     Choices,
-    // spec[ref library.capture.prompt-links+2]
     // None reads the host's current setting. A write carries exactly the
     // setting shown before the person chose its opposite.
     Saving(Option<Saving>),
@@ -83,7 +82,6 @@ struct Note {
 }
 
 impl Query {
-    // spec[impl library.reader.search]
     pub fn post(&self) -> Option<(&'static str, Vec<u8>)> {
         let s = &self.subject;
         let (path, body) = match &self.action {
@@ -577,7 +575,6 @@ impl Reader {
         !matches!(self.scope, NotesScope::Session)
     }
 
-    // spec[impl writing.meeting.recovery]
     fn query(&self, owner: &Subject, action: Action) -> super::Request {
         let subject = match (&self.scope, &action) {
             (NotesScope::Recovered(source), Action::Open(App::Notes, ..)) => source,
@@ -641,7 +638,6 @@ impl Shared {
         }
     }
 
-    // spec[impl app.notes.open]
     pub(super) fn read_tab(&mut self, app: App, target: Option<String>) {
         if app == App::Notes
             && self
@@ -1078,7 +1074,6 @@ impl Shared {
         }
     }
 
-    // spec[impl app.notes.save]
     fn edit_key(&mut self, key: Key, mods: Mods) {
         if matches!(self.reader.editing, Some(Edit::Article(_))) {
             self.link_edit_key(key, mods);
@@ -1203,7 +1198,6 @@ impl Shared {
 }
 
 impl TuiState {
-    // spec[ref library.capture.prompt-links+2]
     pub(in crate::app) fn refresh_links_after_reply(&mut self, source: &super::SessionSource) {
         if self.owns_panel()
             && self

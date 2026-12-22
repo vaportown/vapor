@@ -797,7 +797,6 @@ impl VaporStore {
     }
 
     /// Records, unresolved first by when they opened; with `all`, resolved ones too.
-    // spec[impl notification.inbox.always]
     pub fn notifications(&self, query: &ListQuery) -> Result<Vec<NotificationRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut clauses = Vec::new();
@@ -852,7 +851,6 @@ impl VaporStore {
 
     /// The needs-you count every surface shows: unresolved needs-you records that are
     /// not passive, snoozed or not. The one query for it.
-    // spec[ref notification.count.same-everywhere+3]
     pub fn needs_you_count(&self) -> Result<u64, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard
@@ -1445,7 +1443,6 @@ mod tests {
         assert!(events(&db, "notification.answered").is_empty());
     }
 
-    // spec[verify notification.answer.first-wins]
     #[test]
     fn two_answers_yield_one_applied_and_the_second_learns_which() {
         let db = store();
@@ -1487,7 +1484,6 @@ mod tests {
         ));
     }
 
-    // spec[ref notification.count.same-everywhere+3]
     #[test]
     fn the_count_holds_open_needs_that_are_not_passive() {
         let db = store();

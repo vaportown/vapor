@@ -36,8 +36,6 @@ fn change(mut op: SyncOp) -> SyncChange {
     }
 }
 
-// spec[verify sync.compat.released-apps+2]
-// spec[verify sync.never.prompt]
 #[test]
 fn a_replica_can_apply_each_launch_and_its_resume_under_the_original_keys() {
     let host = VaporStore::open_in_memory("host-a").unwrap();
@@ -116,7 +114,6 @@ fn replace_queued_id(db: &VaporStore, pk: &str, value: &str) {
         .unwrap();
 }
 
-// spec[verify sync.compat.released-apps+2]
 #[test]
 fn an_older_queued_record_recovers_only_its_own_masked_id() {
     let db = VaporStore::open_in_memory("host-a").unwrap();

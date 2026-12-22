@@ -160,7 +160,6 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn wrapped_main_badge_keeps_the_entire_draft_in_the_echo_check(
         word in "[a-z]{1,12}", chunk in 1usize..=96, width in 48usize..=100,
     ) {

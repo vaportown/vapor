@@ -42,7 +42,6 @@ def harness(args, home):
                                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}))
 
 
-# spec[verify mission.edit.chat]
 def replay(binaries, home, env, sock, host, profile, seed, connection, brief, command, view, history, *, person_cli=False):
     exchange = runpy.run_path(str(Path(__file__).with_name("test-turn-system-mission.py")))["exchange"]
 
@@ -77,7 +76,6 @@ def replay(binaries, home, env, sock, host, profile, seed, connection, brief, co
     brief.update(daily_microfuel=0, wake={"kind": "interval", "every_secs": 3600, "next_at_secs": NEXT})
     created = command({"kind": "create", "brief": brief}, 0, "create")
     paused = command({"kind": "pause"}, created["revision"], "pause")
-    # spec[verify list.one]
     # A scheduled Mission can be the only row on a new host. Use the
     # configured private socket, then the release namespace on Linux.
     listing_env = env | {"VAPOR_DAEMON_URL": "http://127.0.0.1:7845"} if person_cli else env

@@ -99,15 +99,6 @@ fn now() -> Timestamp {
 /// Reduces one sample to a state and the signals it could not read. The first state
 /// that holds wins, and while the session is readable, a signal that would make the
 /// person busy counts as present when it is unread.
-// spec[impl person.presence.precedence]
-// spec[impl person.presence.unread-is-busy]
-// spec[impl person.presence.unknown]
-// spec[impl person.presence.away]
-// spec[impl person.presence.on-call]
-// spec[impl person.presence.sharing]
-// spec[impl person.presence.watching]
-// spec[impl person.presence.typing]
-// spec[impl person.presence.idle]
 pub(crate) fn classify(
     supported: bool,
     fast: &FastFacts,
@@ -175,8 +166,6 @@ pub(crate) struct Tracker {
 impl Tracker {
     /// The reading for this sample, and the change to record, if the state has held
     /// for [`SETTLE`] and differs from the last one recorded.
-    // spec[impl person.presence.change-event]
-    // spec[impl person.presence.settle]
     pub(crate) fn observe(
         &mut self,
         state: State,
@@ -233,7 +222,6 @@ fn record(state: &DaemonState, change: &Changed) {
 }
 
 /// Starts the sampler once per daemon. It stops when the daemon starts closing.
-// spec[impl person.presence.one-reading]
 pub(crate) fn start(state: &DaemonState) {
     if state.presence().started.swap(true, Ordering::SeqCst) {
         return;
@@ -315,7 +303,6 @@ fn bad(message: impl Into<String>) -> Response {
 
 /// The reading at once, or with `until` and `wait`, once its state is one of
 /// `until` or the wait ends, whichever comes first.
-// spec[impl person.presence.wait]
 async fn read(AxumState(state): AxumState<DaemonState>, RawQuery(raw): RawQuery) -> Response {
     let mut until: Option<Vec<State>> = None;
     let mut wait: Option<u64> = None;

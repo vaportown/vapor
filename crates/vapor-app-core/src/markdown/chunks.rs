@@ -12,7 +12,6 @@ const BYTES: usize = 3072;
 const LINES: usize = 48;
 const RUNS: usize = 96;
 
-// spec[impl markdown.budget.degrade]
 pub(super) fn project(source: &str, blocks: Vec<MarkdownBlock>) -> Vec<MarkdownBlock> {
     let mut result = Vec::with_capacity(blocks.len());
     let mut cursor = 0;

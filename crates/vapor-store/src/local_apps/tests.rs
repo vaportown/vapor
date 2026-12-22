@@ -170,11 +170,6 @@ impl Client {
     }
 }
 
-// spec[verify app.native.local+3]
-// spec[verify app.share.definition]
-// spec[verify app.revision.proposal]
-// spec[verify app.revision.update]
-// spec[verify app.install.binding]
 #[test]
 fn two_libraries_share_only_the_design_and_review_partial_edits() {
     let mut owner = Client::new();
@@ -252,8 +247,6 @@ fn wire(name: &str) -> &'static str {
         .trim_end_matches(',')
 }
 
-// spec[verify app.revision.signed+3]
-// spec[verify app.revision.proposal]
 #[test]
 fn the_shared_files_match_generated_release_and_proposal_bodies() {
     use files::Incoming;
@@ -746,7 +739,6 @@ use proptest::prelude::*;
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
-    // spec[verify app.revision.proposal]
     #[test]
     fn changing_any_proposal_byte_breaks_verification(index in any::<usize>(), bit in 0u8..8) {
         let mut bytes = wire("proposal").as_bytes().to_vec();
@@ -818,8 +810,6 @@ fn history_is_bounded_even_after_repeated_restores() {
     assert!(app.restore(20).is_err());
 }
 
-// spec[verify app.revision.signed+3]
-// spec[verify app.revision.proposal]
 #[test]
 fn native_signed_bytes_match_independent_ed25519_and_json_stringify_vectors() {
     use ring::signature::KeyPair;

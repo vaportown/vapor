@@ -17,7 +17,6 @@ pub struct Scope<'a> {
 }
 
 impl Scope<'_> {
-    // spec[impl health.sample.evidence]
     // The Mission is known at submission. Other filters can exclude failures
     // that happened before a wrapper attached or a client reported output.
     pub(super) fn covers_dispatch_failures(self) -> bool {
@@ -224,7 +223,6 @@ impl ReviewCause {
 
 /// Why the wrapper could not verify what the client displayed.
 /// Missing observations remain distinct from other observed limits.
-// spec[impl health.sample.evidence]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum UnreadableReason {
@@ -252,7 +250,6 @@ pub struct ReviewDetails {
 }
 
 /// Keep only measured intervals. A stage that never ran has no duration.
-// spec[impl health.sample.evidence]
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewTiming {
@@ -275,7 +272,6 @@ pub struct ReviewTiming {
 }
 
 impl ReviewOutcome {
-    // spec[impl health.review.outcomes]
     /// In Auto, count a handoff once, even if a later update records approval.
     /// A request that disappeared before either event has no decision.
     pub(super) fn intervention(self, reached_person: bool) -> Option<bool> {

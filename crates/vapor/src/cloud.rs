@@ -28,7 +28,6 @@ pub const DEFAULT_CLOUD_URL: &str = "https://vapor.town";
 /// Public comparison of Vapor plans.
 pub const PRICING_URL: &str = "https://vapor.town/pricing";
 
-/// spec[ref vapor-pro.hosted.required+2]
 /// The portal signs in separately. Never include a device token, address, or return URL.
 fn plan_action(endpoint: &DaemonEndpoint, active: Option<bool>) -> Option<String> {
     if !matches!(endpoint, DaemonEndpoint::Tcp { host, port: 443, tls: true, .. }
@@ -845,7 +844,6 @@ pub async fn logout_cloud_in_home(home: &Path) -> Result<i32, String> {
     Ok(0)
 }
 
-/// spec[ref vapor-pro.active.grace]
 /// An overdue plan can have access during the grace period. Prefer the server's
 /// entitlement and use the status only for older replies without that field.
 fn billing_status(billing: &Value) -> (&str, Option<bool>) {
@@ -1002,7 +1000,6 @@ mod tests {
         fs::write(path, format!("{id}\n")).unwrap();
     }
 
-    // spec[verify vapor-pro.hosted.required+2]
     #[test]
     fn hosted_plans_link_to_the_portal_without_passing_login_state() {
         for origin in [DEFAULT_CLOUD_URL, "https://VAPOR.TOWN:443/"] {
@@ -1020,7 +1017,6 @@ mod tests {
         }
     }
 
-    // spec[verify vapor-pro.active.grace]
     #[test]
     fn billing_actions_follow_the_server_during_and_after_grace() {
         use serde_json::json;

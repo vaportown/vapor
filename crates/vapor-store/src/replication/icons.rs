@@ -40,7 +40,6 @@ pub(crate) fn prepare_icon_recovery(conn: &SqliteConn) -> Result<(), String> {
     Ok(())
 }
 
-// spec[impl sync.facets.typed-fields]
 // Page the primary key, including unrelated namespaces, to bound the work
 // even when very few sessions have art. The caller holds the write transaction.
 fn queue_older_icons(
@@ -267,7 +266,6 @@ async fn download(
     Ok(())
 }
 
-// spec[impl sync.facets.relay-same]
 pub(super) async fn receive(
     client: &impl ReplicaTransport,
     db: &VaporStore,

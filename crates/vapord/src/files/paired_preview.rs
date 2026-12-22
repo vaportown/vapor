@@ -141,7 +141,6 @@ impl Host {
 
     /// Resolve an opaque ID in the host's bound library. No client path,
     /// media type or conversation binding participates in resolution.
-    // spec[impl files.preview.host-reference]
     pub fn issue(
         &mut self,
         auth: &impl ReadAuthority,
@@ -221,7 +220,6 @@ struct Transport<'a, A, C> {
     clock: C,
 }
 
-// spec[impl files.preview.range-encrypted]
 impl<A: ReadAuthority, C: Fn() -> u64> PreviewTransport for Transport<'_, A, C> {
     fn now(&self) -> u64 {
         (self.clock)()

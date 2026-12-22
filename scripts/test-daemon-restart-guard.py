@@ -85,7 +85,6 @@ esac
         assert all(word in proc.stderr.lower() for word in words), proc.stderr
         assert "\x1b" not in proc.stderr, proc.stderr
 
-    # spec[verify update.daemon.restart-when-idle]
     try:
         if sys.platform == 'darwin':
             plist = root / 'Library/LaunchAgents/town.vapor.vapord.plist'

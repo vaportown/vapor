@@ -194,7 +194,6 @@ impl PanelList {
     }
 }
 
-// spec[impl app.panel.built-ins+2]
 const APPS: [(App, &str, &str); 7] = [
     (App::Forum, "◉", "Forum"),
     (App::Browser, "◎", "Browser"),
@@ -521,7 +520,6 @@ impl TuiState {
         self.panel_ready_for_reference()
     }
 
-    // spec[impl files.preview.panel]
     pub(super) fn pin_referenced_file(&mut self, file: String) {
         if !self.can_pin_reference() {
             return;
@@ -1259,7 +1257,6 @@ impl TuiState {
         frame.render_widget(Paragraph::new(label).style(style), rect);
     }
 
-    // spec[impl field.panel.above-title] spec[impl field.panel.height]
     pub(crate) fn panel_area(&self, frame: &mut Frame, area: Rect) -> Rect {
         if !self.owns_panel() || area.height < 5 || area.width < 10 {
             return area;
@@ -1269,7 +1266,6 @@ impl TuiState {
             return self.title_area(frame, area, title);
         }
         let tabs = panel.panel.as_ref().map_or(&[][..], |p| p.tabs.as_slice());
-        // spec[impl field.agent.visibility+2]
         let open = panel.picker.is_some() || tabs.iter().any(|t| t.pinned) || panel.focused;
         let desired = if !open || panel.empty() {
             1
@@ -1326,7 +1322,6 @@ impl TuiState {
                 Rect::new(x, area.y, room, 1),
             );
         } else if !tabs.is_empty() && open {
-            // spec[impl field.tab.several]
             let width = (room / (tabs.len() as u16).min((room / 11).max(1))).clamp(1, 20);
             let slots = (room / width).max(1) as usize;
             let start = panel.selected.saturating_add(1).saturating_sub(slots);

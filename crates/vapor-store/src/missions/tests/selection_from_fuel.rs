@@ -5,7 +5,6 @@ use super::*;
 use crate::selection_effects::{Refusal, SelectionOutput};
 use vapor_proto::selection_effects::*;
 
-// spec[verify fuel.coverage.marked]
 #[test]
 fn a_reviewed_mark_requires_separate_model_consent_and_current_price_at_handoff() {
     let db = VaporStore::open_in_memory(HOST).unwrap();

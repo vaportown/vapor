@@ -121,7 +121,6 @@ pub(super) struct Grid {
     pending: Option<Arc<Request>>,
 }
 
-// spec[impl session.grid.pin] spec[impl session.archive.reversible+2]
 impl TuiState {
     pub fn set_session_marks(&mut self, marks: Option<Marks>) {
         if marks == self.grid.marks {
@@ -304,7 +303,6 @@ impl TuiState {
         }
     }
 
-    // spec[impl session.archive.stop-before-close] spec[impl session.archive.close-owned-pane]
     pub(super) fn select_mark(&mut self, id: &str) -> Option<TuiAction> {
         let confirmation = self.grid.confirm.take();
         self.dismiss_mark_menu();

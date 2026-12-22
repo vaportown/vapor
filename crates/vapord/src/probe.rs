@@ -496,7 +496,6 @@ fn all_usage_windows(usage: &UsageSnapshot) -> impl Iterator<Item = &QuotaWindow
     )
 }
 
-// spec[impl session.rotation.at-limit] spec[impl helper.headroom]
 // A partial probe can report a new limit lasting beyond the one it
 // omitted. Keep both, including when the partial reading came from disk.
 fn retain_claude_limits(
@@ -546,7 +545,6 @@ fn retain_claude_limits(
 /// timed hold) that `fresh`'s native meter (observed strictly after the limit was noted)
 /// puts on some Claude models alone. Routing keeps skipping the exhausted models while the
 /// harness's other models return to routing.
-// spec[impl session.rotation.at-limit]
 pub(crate) fn claude_model_only_session_limit(
     current: &AccountRecord,
     fresh: &AccountRecord,
@@ -576,7 +574,6 @@ pub(crate) fn claude_model_only_session_limit(
 /// Whether `current` carries an active session limit (`LIMIT_SEEN`, possibly underneath a
 /// timed hold) that `fresh`'s native meter (observed strictly after the limit was noted)
 /// puts on Antigravity's third-party (`3p`) models alone while Gemini still has room.
-// spec[impl session.rotation.at-limit]
 pub(crate) fn antigravity_third_party_only_session_limit(
     current: &AccountRecord,
     fresh: &AccountRecord,
@@ -606,7 +603,6 @@ pub(crate) fn antigravity_meter_owner<'a>(
 /// Antigravity does not identify the refused group in every session.
 /// A native reading must cover both families, and every open window must
 /// have started after the refusal. Room in the old windows is insufficient.
-// spec[impl session.rotation.at-limit]
 pub(crate) fn antigravity_windows_renewed(
     current: &AccountRecord,
     usage: &UsageSnapshot,
@@ -1558,7 +1554,6 @@ mod tests {
             .await
             .is_empty()
         );
-        // spec[verify harness.slot.exclusive-switching]
         for states in [
             &["parked"][..],
             &["switching"],
@@ -2709,7 +2704,6 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         ));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_session_refusal_outlives_any_one_antigravity_meter() {
         let now = 1_797_264_777;
@@ -2796,7 +2790,6 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         ));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn antigravity_third_party_only_session_limit_requires_post_limit_meter() {
         let now = 1_797_613_200_u64;
@@ -3194,7 +3187,6 @@ done
         let _ = fs::remove_dir_all(&home);
     }
 
-    // spec[verify session.rotation.at-limit] spec[verify helper.headroom]
     #[test]
     fn a_partial_meter_preserves_only_active_limits_and_their_age() {
         let weekly = UsageSnapshot {
@@ -3245,7 +3237,6 @@ done
         assert_eq!(full.weekly, current.weekly);
     }
 
-    // spec[verify session.rotation.at-limit] spec[verify helper.headroom]
     #[test]
     fn a_cache_cannot_shorten_either_limit_in_a_mixed_reading() {
         use vapor_core::ranking::window_limit_until;
@@ -3393,7 +3384,6 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
                 .unwrap();
         }
 
-        // spec[verify session.rotation.at-limit]
         // A complete weekly-only meter is meaningful on a confirmed Ultra
         // subscription. The same report from a different plan proves less.
         let weekly_only = format!(

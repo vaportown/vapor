@@ -119,7 +119,6 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    // spec[verify approval-request.judge.unavailable]
     proptest! {
         #[test]
         fn a_chunk_boundary_never_changes_the_end_of_an_object(

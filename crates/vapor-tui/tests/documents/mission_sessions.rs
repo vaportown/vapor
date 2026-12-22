@@ -67,7 +67,6 @@ fn check_recipient(action: Option<TuiAction>, expected: &TaskRecord) {
     assert_eq!(subject.session_id, expected.session_id.as_ref().unwrap().0);
 }
 
-// spec[verify mission.reader.target] spec[verify ui.focus.navigation]
 #[test]
 fn focusing_a_panel_retires_the_mission_link_before_the_next_frame() {
     let (mut state, discussion, newest) = loaded();
@@ -96,7 +95,6 @@ fn focusing_a_panel_retires_the_mission_link_before_the_next_frame() {
     assert_eq!(state.selected_task(), Some(&newest));
 }
 
-// spec[verify mission.reader.target] spec[verify ui.focus.navigation]
 #[test]
 fn the_guide_keeps_the_latest_session_distinct_from_an_older_page_and_chat() {
     let (mut state, discussion) = returned_mission_chat();
@@ -142,7 +140,6 @@ fn the_guide_keeps_the_latest_session_distinct_from_an_older_page_and_chat() {
     assert!(keys.contains("b return to Mission"), "{keys}");
 }
 
-// spec[verify mission.reader.target] spec[verify ui.focus.navigation] spec[verify ui.terminal.reflow]
 #[test]
 fn latest_session_and_mission_chat_keep_distinct_recipients_and_restore_the_passage() {
     let (mut state, discussion, newest) = loaded();
@@ -235,7 +232,6 @@ fn latest_session_and_mission_chat_keep_distinct_recipients_and_restore_the_pass
     assert_eq!(state.missions[1], mission);
 }
 
-// spec[verify mission.reference.host-qualified+2] spec[verify mission.reader.target]
 #[test]
 fn a_late_or_ambiguous_click_cannot_choose_a_different_child() {
     let (mut state, discussion, newest) = loaded();
@@ -304,7 +300,6 @@ fn a_late_or_ambiguous_click_cannot_choose_a_different_child() {
     assert!(!state.mission_detail);
 }
 
-// spec[verify mission.reader.target]
 #[test]
 fn stale_runs_never_redirect_an_active_mission_or_offer_input_to_an_ended_session() {
     use vapor_proto::{TaskState, missions::MissionStatus};

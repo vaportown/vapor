@@ -70,8 +70,6 @@ type Row = (
 
 /// One call per row: the phrase each client's tools show. This is the product's voice;
 /// change a row only on purpose.
-// spec[verify session.activity.standard-phrases]
-// spec[verify session.activity.unknown-tool]
 #[test]
 fn each_clients_tools_show_their_phrase() {
     use CallStatus::{Declined, Done, Failed, Interrupted, Running};
@@ -515,7 +513,6 @@ fn each_clients_tools_show_their_phrase() {
     }
 }
 
-// spec[verify session.activity.unknown-tool]
 #[test]
 fn an_mcp_call_with_a_named_server_shows_server_and_tool() {
     let step = Step::Tool(ToolCall {
@@ -532,7 +529,6 @@ fn an_mcp_call_with_a_named_server_shows_server_and_tool() {
     assert_eq!(line.groups[0].server.as_deref(), Some("node_repl"));
 }
 
-// spec[verify session.activity.standard-phrases]
 #[test]
 fn reads_count_distinct_files() {
     let steps = [
@@ -643,8 +639,6 @@ fn a_slow_call_shows_its_elapsed_time() {
     );
 }
 
-// spec[verify session.activity.bounded]
-// spec[verify session.activity.tools-summarized]
 #[test]
 fn the_line_shows_the_newest_three_groups_since_the_last_message() {
     let steps = [
@@ -680,7 +674,6 @@ fn the_line_shows_the_newest_three_groups_since_the_last_message() {
     assert_eq!(headline.text, "Now the second part.");
 }
 
-// spec[verify session.activity.bounded]
 #[test]
 fn groups_that_do_not_fit_become_more() {
     let label = |s: &str| ToolArgs {
@@ -723,7 +716,6 @@ fn thinking(text: Option<&str>, at_ms: i64) -> Step {
     }
 }
 
-// spec[verify session.activity.thinking-first]
 #[test]
 fn a_thinking_headline_is_its_newest_complete_heading() {
     let text =
@@ -752,7 +744,6 @@ fn a_thinking_headline_without_a_heading_is_the_newest_paragraphs_first_sentence
     );
 }
 
-// spec[verify session.activity.thinking-first]
 #[test]
 fn sealed_thinking_shows_the_previous_message_or_its_duration() {
     let steps = [
@@ -811,7 +802,6 @@ fn a_message_keeps_link_text_and_drops_markdown() {
     );
 }
 
-// spec[verify session.activity.no-arguments]
 #[test]
 fn free_text_shows_hosts_and_file_names_only() {
     assert_eq!(
@@ -827,7 +817,6 @@ fn free_text_shows_hosts_and_file_names_only() {
     assert_eq!(shorten_message("Home is /home/alice"), "Home is");
 }
 
-// spec[verify session.activity.redacted]
 #[test]
 fn secrets_in_free_text_are_redacted() {
     for (text, want) in [
@@ -857,7 +846,6 @@ fn ordinary_words_and_identifiers_are_not_redacted() {
     );
 }
 
-// spec[verify session.activity.no-arguments]
 #[test]
 fn a_command_shows_its_program_and_a_known_subcommand_only() {
     for (cmd, want) in [
@@ -1014,7 +1002,6 @@ fn a_user_part_holding_a_slash_question_mark_or_hash_never_shows_as_the_host() {
     );
 }
 
-// spec[verify session.activity.redacted]
 #[test]
 fn values_after_credential_names_go_in_spaced_flag_and_header_forms() {
     for (text, want) in [
@@ -1241,7 +1228,6 @@ fn user_names_prompts_and_payloads_in_free_text_go() {
     }
 }
 
-// spec[verify session.activity.redacted]
 #[test]
 fn a_quoted_name_hides_its_whole_quoted_value() {
     for (text, gone) in [
@@ -1354,7 +1340,6 @@ fn a_name_glued_to_a_value_ending_in_two_separators_ends() {
     assert_eq!(shorten_message("password=x=pw:: ok"), "password=••• ok");
 }
 
-// spec[verify session.activity.redacted]
 #[test]
 fn email_addresses_never_show() {
     for (text, want) in [
@@ -2047,11 +2032,6 @@ fn check_line(line: &ActivityText, forbidden: &[String]) -> Result<(), TestCaseE
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
 
-    // spec[verify session.activity.no-arguments]
-    // spec[verify session.activity.redacted]
-    // spec[verify session.activity.bounded]
-    // spec[verify session.activity.deterministic]
-    // spec[verify session.activity.no-model]
     /// Nothing from a path, a URL beyond its host, a command's arguments, an environment
     /// value, or a secret reaches the line; the line keeps its limits, holds only
     /// visible characters, and is the same for the same steps.

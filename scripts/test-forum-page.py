@@ -114,7 +114,6 @@ def cli(*args, body=None):
     return json.loads(command(*args, body=body))
 
 
-# spec[verify forum.page.rich] spec[verify library.reader.markdown]
 def author():
     home = Path(os.environ["HOME"])
     assert os.environ.get("VAPOR_SESSION_ID") and os.environ["VAPOR_DAEMON_URL"] == "unix://" + str(home / "host.sock")

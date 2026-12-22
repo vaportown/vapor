@@ -165,7 +165,6 @@ fn nonce() -> Option<String> {
     Some(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-// spec[impl mission.edit.chat]
 impl TuiState {
     fn may_edit(&self) -> Option<(&Mission, &Question)> {
         let m = self.chat_target()?;

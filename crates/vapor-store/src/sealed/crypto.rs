@@ -158,7 +158,6 @@ pub(super) fn commit(epoch: &Secret) -> Hash {
     )
 }
 
-// spec[impl crypto.device.hybrid-box]
 pub(super) fn wrap(
     recipient: &BoxKey,
     context: &[u8],

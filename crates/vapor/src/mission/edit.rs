@@ -28,7 +28,6 @@ fn response(r: &Request, status: u16, body: &[u8]) -> Option<Reply> {
         .filter(|s| s.valid_for(r))
 }
 
-// spec[impl mission.edit.chat]
 pub(crate) async fn send(client: &VaporClient, r: &Request) -> Option<Reply> {
     if !r.valid()
         || !client.endpoint().is_some_and(|ep| ep.is_local())

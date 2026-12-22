@@ -129,7 +129,6 @@ impl TranscriptWatch {
     }
 }
 
-// spec[impl session.rotation.at-limit] spec[impl health.sample.evidence]
 impl DeliveryCheck {
     /// Only a single handoff may be associated with a later response. A
     /// second queued prompt would make attribution ambiguous.

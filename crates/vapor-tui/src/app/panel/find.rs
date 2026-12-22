@@ -88,7 +88,6 @@ impl std::fmt::Debug for Finder {
 }
 
 impl Shared {
-    // spec[impl forum.page.search]
     fn search(&mut self, query: Query) {
         self.forum.find.results = Some(Results {
             query: query.clone(),

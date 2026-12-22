@@ -208,7 +208,6 @@ mod tests {
         })
     }
 
-    // spec[verify summary.media.context]
     #[test]
     fn require_all_bindings_and_an_exact_source() {
         let query: TurnQuery = serde_json::from_value(input()).unwrap();

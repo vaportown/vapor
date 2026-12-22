@@ -11,7 +11,6 @@ const PATH: &str = "/api/native/spaces";
 const LOGIN: &str = "Run vapor login on this device to use Spaces.";
 const OFFLINE: &str = "Could not reach Spaces. Check your connection.";
 
-// spec[impl shared-space.access]
 pub(crate) fn exchange(request: SpaceRequest<'_>) -> Result<(u16, Vec<u8>), String> {
     require_person_context("Spaces")?;
     if [AUTH_TOKEN_ENV, CLOUD_TOKEN_ENV, "VAPOR_HOST_ID"]

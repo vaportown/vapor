@@ -120,7 +120,6 @@ fn a_released_claim_accepts_the_dependencies_shown_in_its_snapshot() {
     assert_eq!(db.forum_apply_claim("second", &next, 103).unwrap().fence, 3);
 }
 
-// spec[verify forum.hold.stale-fence]
 #[test]
 fn read_one_host_fence_after_one_hundred_newer_items_push_it_off_the_page() {
     let db = VaporStore::open_in_memory("host").unwrap();

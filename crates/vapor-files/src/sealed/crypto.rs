@@ -65,7 +65,6 @@ pub(super) struct Scope {
     pub transfer: Digest,
 }
 
-// spec[impl crypto.at-rest.aes256]
 impl Scope {
     fn key(self, secret: &Digest, purpose: &[u8]) -> Result<LessSafeKey> {
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, DOMAIN).extract(secret);
@@ -84,7 +83,6 @@ impl Scope {
     // Fixed-width scope and length-prefixed fields give one unambiguous byte
     // representation. References are authenticated even when left outside
     // the sealed bytes so the object store can retain a complete live graph.
-    // spec[impl crypto.sync.opaque-keys-and-blobs]
     fn aad(self, purpose: &[u8], fields: &[u8], refs: &[Digest]) -> Aad<Vec<u8>> {
         let mut aad = DOMAIN.to_vec();
         aad.extend_from_slice(&self.epoch.group);

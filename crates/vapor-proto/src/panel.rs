@@ -176,7 +176,6 @@ impl Panel {
 }
 
 #[test]
-// spec[verify field.agent.tabs+2]
 fn references_are_ordered_and_never_resolve_from_a_url() {
     let mut p = Panel::initial(Subject {
         host_id: "local".into(),

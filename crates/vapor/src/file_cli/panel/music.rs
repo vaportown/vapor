@@ -184,7 +184,6 @@ async fn export_audio(
     wav(&header, size).then_some(dst)
 }
 
-// spec[impl app.music.project]
 pub(super) async fn read(client: &Client, req: &Request) -> Option<Answer> {
     read_in(client, req, std::path::Path::new("."), viewer).await
 }

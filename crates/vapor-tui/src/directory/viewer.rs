@@ -204,7 +204,6 @@ impl Viewer {
         Some(())
     }
 
-    // spec[impl files.preview.directory]
     fn enter(&mut self, index: usize) -> Action {
         let Some(row) = self.page.as_ref().and_then(|p| p.entries.get(index)) else {
             return Action::None;

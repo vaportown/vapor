@@ -88,7 +88,6 @@ pub(super) struct Spaces {
     review: Option<Review>,
     fetched: Option<Instant>,
     refresh: Option<super::Pending>,
-    // spec[impl shared-space.private.choices]
     // A user's choice lives in this Apps window, scoped to one membership.
     favorites: BTreeMap<(String, String), BTreeSet<String>>,
     views: BTreeMap<(String, String), String>,

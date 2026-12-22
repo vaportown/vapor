@@ -8,8 +8,6 @@
  * and opening historical epochs are symbolic inputs. Reader authentication
  * alone does not establish that all clients received the same sequence.
  *)
-\* spec[verify crypto.sync.column-sealed]
-\* spec[verify sync.sealed.companion-cutover]
 EXTENDS Naturals, Sequences
 
 CONSTANT Fault

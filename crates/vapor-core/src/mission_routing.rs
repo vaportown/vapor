@@ -146,7 +146,6 @@ pub struct MissionRoutingPreferences {
     pub routine: Vec<ModelFamily>,
 }
 
-// spec[impl routing.sets.defaults]
 impl Default for MissionRoutingPreferences {
     fn default() -> Self {
         use ModelFamily::*;
@@ -439,7 +438,6 @@ mod tests {
         }
     }
 
-    // spec[verify routing.sets.defaults]
     #[test]
     fn orders_preserve_the_owner_floor_and_taste_exception() {
         use ModelFamily::*;

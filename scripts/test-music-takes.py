@@ -57,7 +57,6 @@ time.sleep(12)
 """
 
 
-# spec[verify app.music.project]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path, nargs="?", default=os.environ.get("VAPOR_MUSIC_BINARIES", "target/debug"),

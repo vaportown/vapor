@@ -188,7 +188,6 @@ impl VaporStore {
     /// Handles the next page of `forum.post.changed` events after the supervisor's
     /// cursor: each answered question sets its waiting Missions due, as the SQL
     /// triggers do, and the cursor moves in the same transaction.
-    // spec[impl event.log.atomic]
     pub fn mission_forum_wakes(&self, now_ms: u64) -> Result<ForumWakePass, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
@@ -386,7 +385,6 @@ mod tests {
     // An answer committed just before the daemon stopped wakes its Mission once
     // after the restart: with the SQL triggers in place, and with the event alone
     // (the answer written while they were missing, as after they are retired).
-    // spec[verify event.log.atomic]
     #[test]
     fn an_answer_before_a_restart_wakes_its_mission_once() {
         for keep_triggers in [true, false] {
@@ -528,7 +526,6 @@ mod tests {
 
     // The stored event holds no text of the question, the answer, or who wrote
     // either: every column of its row is searched for planted markers.
-    // spec[verify event.content.no-prompt-text]
     #[test]
     fn a_stored_forum_event_holds_no_post_text() {
         let db = VaporStore::open_in_memory(HOST).unwrap();
@@ -619,7 +616,6 @@ mod tests {
 
     // The event and the answer commit together: when recording the event fails, the
     // answer is not written either.
-    // spec[verify event.log.atomic]
     #[test]
     fn the_answer_and_its_event_commit_or_roll_back_together() {
         let db = VaporStore::open_in_memory(HOST).unwrap();

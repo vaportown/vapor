@@ -106,7 +106,6 @@ impl Reader {
     }
 }
 
-// spec[impl list.one]
 fn table(tasks: &[TaskRecord], page: &Page) -> String {
     let missions = page
         .kept
@@ -225,7 +224,6 @@ mod tests {
         }
     }
 
-    // spec[verify list.one]
     #[test]
     fn one_table_distinguishes_kept_scheduled_and_live_rows_and_scrubs_control_text() {
         let t: TaskRecord = serde_json::from_value(serde_json::json!({
@@ -271,7 +269,6 @@ mod tests {
         }
     }
 
-    // spec[verify list.one]
     #[test]
     fn deny_or_change_of_page_cancels_background_missions_and_keeps_the_person_boundary() {
         let mut state = TuiState::new(

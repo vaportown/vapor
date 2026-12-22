@@ -125,7 +125,6 @@ fn assert_bounds(screen: &VtScreen, rows: usize, cols: usize, max_scrollback: us
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn codex_meter_never_supplies_a_refusal_or_hides_a_question(
         cols in 56usize..=130,
@@ -158,7 +157,6 @@ proptest! {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn gemini_model_comes_from_the_settled_footer_across_byte_splits(
         cols in 54usize..=142,

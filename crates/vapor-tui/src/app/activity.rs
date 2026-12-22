@@ -197,7 +197,6 @@ impl TuiState {
         }
     }
 
-    // spec[impl session.activity.tools-summarized] spec[impl session.live.freshness]
     pub fn finish_tool_read(&mut self, read: &ToolRead, count: Option<u8>) {
         self.check_activity();
         if self.activity.read.as_ref() == Some(read) {
@@ -262,7 +261,6 @@ mod tests {
             .collect()
     }
 
-    // spec[verify session.activity.tools-summarized] spec[verify session.activity.no-arguments]
     #[test]
     fn selected_tool_counts_use_only_fixed_labels_in_the_list_and_detail() {
         for width in [30, 110] {
@@ -283,7 +281,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.live.freshness]
     #[test]
     fn reconnect_needs_a_fresh_task_and_pool_before_collecting_again() {
         let (mut s, task) = fixture();
@@ -323,7 +320,6 @@ mod tests {
         assert!(state.begin_tool_read("studio").is_none());
     }
 
-    // spec[verify session.live.freshness]
     #[test]
     fn tool_counts_retire_on_contact_or_identity_changes_even_after_returning() {
         let (mut state, task) = fixture();

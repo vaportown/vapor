@@ -54,7 +54,6 @@ pub struct ReportEnrollment {
 
 /// First reviewer process attempted for this request. Local Health only.
 /// A successful spawn says nothing about when the client became responsive.
-// spec[impl health.measurement.content]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReviewerStartup {

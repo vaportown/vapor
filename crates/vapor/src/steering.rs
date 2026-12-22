@@ -163,7 +163,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<S> {
                 .is_some_and(Vec::is_empty)
     }
 
-    // spec[impl session.live.steer]
     pub(crate) async fn steer(
         mut self,
         text: &str,
@@ -305,7 +304,6 @@ mod tests {
 
     // An in-memory client supplies only an active turn header. It never
     // receives a request to read turn content or send a correction.
-    // spec[verify session.activity.tools-summarized]
     #[tokio::test]
     async fn active_tools_require_a_live_turn_and_matching_working_screen() {
         use crate::autopilot::{Pace, Status, StatusTracker, tool_activity};
@@ -381,7 +379,6 @@ mod tests {
         .unwrap();
     }
 
-    // spec[verify session.live.steer]
     #[tokio::test]
     async fn session_input_only_confirms_the_exact_working_turn() {
         use WrapperObservation::*;

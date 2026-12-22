@@ -54,7 +54,6 @@ fn drain(worker: &ShadowWorker) {
 }
 
 #[test]
-// spec[verify mission.record.legacy-untouched]
 fn first_flush_is_atomic_and_shadow_never_changes_wire_records_or_events() {
     let file = Fixture::new();
     let db = file.store();
@@ -107,7 +106,6 @@ fn first_flush_is_atomic_and_shadow_never_changes_wire_records_or_events() {
 }
 
 #[test]
-// spec[verify mission.ephemeral.lifetime]
 fn plan_repair_continuations_and_retention_are_local_and_idempotent() {
     let file = Fixture::new();
     let db = file.store();
@@ -235,7 +233,6 @@ fn a_restart_replays_admitted_entries_and_separates_repeated_pause_transitions()
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
     #[test]
-    // spec[verify mission.child.one-parent]
     fn each_session_has_one_parent_across_retries_removal_and_restarts(
         ops in prop::collection::vec((0u8..4, 0u8..5), 1..20)
     ) {
@@ -1011,7 +1008,6 @@ fn deleting_the_last_session_from_an_upgraded_journal_preserves_its_live_receipt
 }
 
 #[test]
-// spec[verify mission.keep.no-copy]
 fn keep_session_requires_the_same_current_stay_and_commits_only_with_its_receipt() {
     use crate::mission_effects::CommandWriter;
     use vapor_proto::session_approval::Subject;
@@ -1173,7 +1169,6 @@ fn keep_session_requires_the_same_current_stay_and_commits_only_with_its_receipt
 }
 
 #[test]
-// spec[verify mission.domain.prompt-into]
 fn kept_mission_pages_and_prompt_admission_use_the_same_host_and_revision() {
     use crate::mission_effects::CommandWriter::{Person, Session};
     use vapor_proto::missions::local::{KeptPage, PAGE_SIZE, Prompt, Queued};

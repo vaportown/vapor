@@ -71,7 +71,6 @@ impl<'a> Chain<'a> {
     }
 }
 
-// spec[impl markdown.diagram.inert] spec[impl markdown.client.every-form]
 pub(super) fn draw(
     doc: &mut Document,
     block: &MarkdownBlock,

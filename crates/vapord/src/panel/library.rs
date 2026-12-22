@@ -214,7 +214,6 @@ impl Op {
             };
             return Ok(json!({"enabled":policy.is_some()}));
         }
-        // spec[impl writing.meeting.recovery]
         // Reads and removals keep the exact original host, session and note ID.
         // A save, session list or pin still needs a live conversation binding.
         if let Self::Library(q) = self {
@@ -516,7 +515,6 @@ fn link_preference_is_local_revision_bound_and_preserves_existing_callers() {
 }
 
 #[test]
-// spec[verify writing.meeting.recovery]
 fn only_the_local_person_can_recover_a_note_without_its_destination() {
     let db = VaporStore::open_in_memory("fixture").unwrap();
     let subject = Subject {

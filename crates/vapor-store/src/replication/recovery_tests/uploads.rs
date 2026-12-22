@@ -988,7 +988,6 @@ fn a_reviewed_store_blocks_a_mission_on_an_approved_choice_and_wakes_it_when_hel
     }
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 fn a_choice_that_cannot_reach_its_relay_releases_the_mission() {
     for change in [
@@ -1021,7 +1020,6 @@ fn a_choice_that_cannot_reach_its_relay_releases_the_mission() {
     }
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[cfg(feature = "sealed-sync")]
 #[test]
 fn a_signed_cutover_releases_a_waiting_selection_exactly_once() {
@@ -1048,7 +1046,6 @@ fn a_signed_cutover_releases_a_waiting_selection_exactly_once() {
     assert!(!db.has_approved_ops().unwrap());
 }
 
-// spec[verify forum.migrate.older-devices]
 #[test]
 fn replacing_a_held_choice_uses_the_last_relay_answer_as_its_base() {
     let (db, id, original) = super::waiting_on_answer_choice(4_000_000_010);
@@ -1331,7 +1328,6 @@ fn a_pause_without_an_account_retires_the_preview_id() {
     assert!(db.set_sync_uploads(&before, &[], &[]).is_err());
 }
 
-// spec[verify forum.compat.v1-routes]
 fn late_post() -> (VaporStore, Vec<SyncChange>) {
     let source = VaporStore::open_in_memory("source").unwrap();
     let (_, post) = source
@@ -1648,8 +1644,6 @@ fn a_queued_reply_waits_for_a_parent_that_left_the_approved_set() {
     assert!(db.has_approved_ops().unwrap());
 }
 
-// spec[verify sync.never.prompt]
-// spec[verify sync.facets.readable-blank]
 #[test]
 fn unselected_categories_cannot_publish_objects_or_starve_approved_rows() {
     let db = linked();
@@ -1759,7 +1753,6 @@ fn a_backup_from_before_review_cannot_resume_automatic_uploads() {
     );
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[cfg(feature = "sealed-sync")]
 #[test]
 fn restoring_a_pre_cutover_primary_does_not_restore_live_or_durable_writes() {
@@ -1884,7 +1877,6 @@ fn a_skipped_key_stays_local_across_retry_replacement_and_reopen() {
     assert_eq!(db.outbox_len().unwrap(), 2);
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 fn moving_an_open_database_withdraws_its_legacy_permissions() {
     let dir = crate::TestDir::new("vapor-upload-move");
@@ -1917,7 +1909,6 @@ fn moving_an_open_database_withdraws_its_legacy_permissions() {
     }
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 fn another_handle_can_pause_or_end_legacy_between_object_and_row() {
     for cutoff in [false, true] {

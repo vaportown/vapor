@@ -103,8 +103,6 @@ impl Holder {
 impl Line {
     /// Adds a request, or asks about one already made: a waiting request keeps its
     /// place and a held one is extended. Returns the request's id.
-    // spec[impl person.attention.request]
-    // spec[impl person.attention.renew]
     pub(crate) fn ask(
         &mut self,
         ask: &Ask,
@@ -185,7 +183,6 @@ impl Line {
     /// programs) would interrupt someone else's turn. A session's own turn never
     /// quiets its questions. Without a session, only a `question` turn can be the
     /// asker's own: a window or an approval held by another program quiets it.
-    // spec[impl person.ask.quiet-when-held]
     pub(crate) fn busy_for(&self, asker: Option<&str>) -> bool {
         self.held.as_ref().is_some_and(|h| {
             let own = h.request.holder.session.as_deref() == asker
@@ -233,7 +230,6 @@ impl Line {
     }
 
     /// Urgent requests first, then by arrival.
-    // spec[impl person.attention.order]
     fn head(&self) -> Option<usize> {
         self.waiting
             .iter()
@@ -244,9 +240,6 @@ impl Line {
 
     /// Ends what has ended and grants the head of the line when presence allows.
     /// Returns whether anything changed.
-    // spec[impl person.attention.one-holder]
-    // spec[impl person.attention.ends]
-    // spec[impl person.attention.abandoned]
     pub(crate) fn step(
         &mut self,
         now: u64,
@@ -386,12 +379,6 @@ impl Line {
 }
 
 /// How the head of the line may show itself, or `None` while it must wait.
-// spec[impl person.attention.away]
-// spec[impl person.attention.call]
-// spec[impl person.attention.watching]
-// spec[impl person.attention.typing]
-// spec[impl person.attention.override]
-// spec[impl person.attention.unknown]
 pub(crate) fn decide(
     presence: Presence,
     overrides: bool,
@@ -522,7 +509,6 @@ pub(crate) fn start(state: &DaemonState) {
 
 /// `POST /v2/attention`, `GET /v2/attention`, and `POST /v2/attention/{id}/release`,
 /// for local listeners only.
-// spec[impl person.attention.stays-on-host]
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/attention", get(list).post(take))

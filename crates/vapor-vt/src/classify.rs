@@ -454,7 +454,6 @@ fn prompt_rows(
 /// After Enter, Codex can focus a side tab instead of returning to the main
 /// editor. Only the full question in that tab can acknowledge this submission.
 /// This observation never admits input into the side tab.
-// spec[impl session.commands.durable+2]
 #[must_use]
 pub fn codex_btw_received(screen: &VtScreen, prompt: &str) -> bool {
     let Some(question) = prompt.strip_prefix("/btw ") else {
@@ -671,7 +670,6 @@ pub fn antigravity_limit_id(screen: &VtScreen) -> Option<String> {
 
 /// The refusal ID above a Gemini editor, with or without the pending command.
 /// A hidden model label, working composer, or approval cannot identify it.
-// spec[impl session.rotation.at-limit]
 #[must_use]
 pub fn antigravity_gemini_editor(screen: &VtScreen) -> Option<String> {
     settled(screen).then(|| antigravity_screen::gemini_editor(&screen.visible_lines()))?
@@ -781,7 +779,6 @@ mod tests {
 
     const RULE: &str = "────────────────────────────────────────────────────────────";
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_named_claude_composer_keeps_the_inline_limit_after_a_redraw() {
         let frame = format!(
@@ -805,7 +802,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn codex_limit_warning_owns_the_screen_even_without_a_refused_turn() {
         let menu = "• Build passed.\r\n\r\n  Approaching rate limits\r\n  Switch to gpt-6-luna for lower credit usage?\r\n\r\n\r\n› 1. Switch to gpt-6-luna\r\n  2. Keep current model\r\n  3. Keep current model (never show again)";
@@ -1094,7 +1090,6 @@ mod tests {
         assert_eq!(classify_antigravity(&draft), AntigravityState::Unknown);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn antigravity_quota_refusal_is_not_an_idle_editor() {
         let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
@@ -1136,7 +1131,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn pro_limit_requires_a_complete_notice_and_an_idle_editor() {
         let frame = crate::samples::ANTIGRAVITY_PRO_LIMIT;
@@ -1190,7 +1184,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn moving_the_pro_selection_blocks_both_a_retry_and_a_switch() {
         let menu = crate::samples::antigravity_pro_picker().replace("> Upgrade", "  Upgrade");
@@ -1203,7 +1196,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_dated_pro_limit_requires_the_same_date_and_an_empty_editor() {
         let frame = crate::samples::ANTIGRAVITY_PRO_LIMIT;
@@ -1250,7 +1242,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_matching_pro_picker_confirms_the_refusal_but_never_accepts_input() {
         let frame = crate::samples::antigravity_pro_picker();
@@ -1288,7 +1279,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn only_a_visible_gemini_footer_can_select_the_other_allowance() {
         let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
@@ -1319,7 +1309,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_new_refusal_stops_a_retry_even_when_the_model_label_changes_or_disappears() {
         let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
@@ -1606,7 +1595,6 @@ mod tests {
         assert!(offers_paid_usage_lines(&long));
     }
 
-    // spec[verify approval-request.detected]
     #[test]
     fn antigravity_tray_stays_visible_above_the_last_readable_draft_row() {
         let provider = ProviderKind::Antigravity;

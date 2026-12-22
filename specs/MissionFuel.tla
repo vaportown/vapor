@@ -1,6 +1,6 @@
 ---------------------------- MODULE MissionFuel ----------------------------
 (*
- * Design check for spec[ref mission.fuel.stop] and spec[ref mission.fuel.only-missions+2].
+ * Design check.
  * The runtime projects spend from complete priced turns and commits the
  * debit on settlement. The model abstracts that as an atomic receipt and
  * stop decision. It does not bound pricing or delivery time.

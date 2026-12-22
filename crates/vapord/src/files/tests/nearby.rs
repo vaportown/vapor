@@ -56,7 +56,6 @@ async fn preview(f: &Fixture, token: &str, payload: &Value, expected: StatusCode
     bytes
 }
 
-// spec[verify files.preview.host-reference]
 #[tokio::test]
 async fn every_range_requires_the_current_live_selection_and_an_independent_person() {
     let f = Fixture::new();
@@ -127,7 +126,6 @@ async fn every_range_requires_the_current_live_selection_and_an_independent_pers
     preview(&f, PERSON, &selection, StatusCode::FORBIDDEN).await;
 }
 
-// spec[verify files.preview.secret-held]
 #[tokio::test]
 async fn small_png_round_trip_and_text_screening_before_returning_any_block() {
     let f = Fixture::new();

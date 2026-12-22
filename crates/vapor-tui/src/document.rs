@@ -28,7 +28,6 @@ use vapor_proto::{missions::Mission, surface};
 use crate::ui::color;
 
 /// Terminal spans cannot send literal tabs or terminal control sequences.
-// spec[impl markdown.text.invisible-shown]
 pub(crate) fn source_text(source: &str) -> String {
     let text = markdown_source(source);
     if text.contains('\t') {
@@ -47,13 +46,10 @@ pub(crate) struct Document {
 }
 
 impl Document {
-    // spec[impl markdown.rich.shared]
-    // spec[impl markdown.text.control]
     pub(crate) fn read(source: &str) -> Self {
         Self::render_document(source, &markdown_document(source))
     }
 
-    // spec[impl forum.page.rich]
     pub(crate) fn forum(source: &str, images: &mut Vec<ForumImage>) -> Self {
         let mut blocks = markdown_document(source);
         for block in &mut blocks {
@@ -234,7 +230,6 @@ impl Document {
         }
     }
 
-    // spec[impl markdown.table.narrow]
     fn table(&mut self, rows: &[MarkdownBlock], allowance: &mut usize, stacked: bool) -> usize {
         fn cells(cell: &MarkdownCell) -> usize {
             let text: String = cell.runs.iter().map(|r| r.text.as_str()).collect();
@@ -295,7 +290,6 @@ impl Document {
     }
 
     // Destinations are ordinary text. Only the separate Workflow picker takes an action.
-    // spec[impl markdown.remote.no-fetch]
     fn runs(&mut self, runs: &[MarkdownRun], heading: bool) {
         for run in runs {
             let mut style = Style::default();
@@ -579,7 +573,6 @@ impl MissionReading {
             }
         };
         let latest = mission.last_result.as_deref().map(read);
-        // spec[impl summary.mission.replies]
         // A preview can change while someone is reading the same original.
         let excerpt = latest.as_ref().and_then(|doc| {
             mission
@@ -654,7 +647,6 @@ mod tests {
         assert_eq!(reply.text().matches("https://example.org").count(), 2);
     }
 
-    // spec[verify markdown.client.every-form] spec[verify markdown.diagram.inert]
     #[test]
     fn only_a_complete_plain_flow_adds_an_inline_picture_and_keeps_its_code() {
         let edge = "A[Edit] --> B[Publish]";
@@ -791,7 +783,6 @@ mod tests {
         assert!(!state.mission_reading.source.get());
     }
 
-    // spec[verify markdown.text.invisible-shown]
     #[test]
     fn raw_source_marks_hidden_controls_and_expands_tabs() {
         assert_eq!(

@@ -90,8 +90,6 @@ struct Request {
     shared: bool,
 }
 
-// spec[impl notification.browser.private]
-// spec[impl notification.push.no-agent-text]
 fn decode(bytes: &[u8]) -> Option<Vec<Request>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -396,7 +394,6 @@ impl DaemonState {
 
     /// Reserve the facet on every outgoing row, including rows from a
     /// legacy event writer. It never grants access to a tab.
-    // spec[impl notification.count.same-everywhere+3]
     pub(crate) fn present_browser(&self, task: &mut TaskRecord) {
         task.facets.remove(FACET);
         let Some(p) = self.inner.runtime.browser.pending(task, self.host_id()) else {

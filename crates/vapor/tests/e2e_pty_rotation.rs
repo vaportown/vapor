@@ -527,7 +527,6 @@ mod unix_e2e {
         }
     }
 
-    // spec[verify health.development.local]
     fn real_pty_health_capture_changes_require_the_persons_client() {
         let home = unique_temp_dir("health-owner");
         let health =
@@ -572,7 +571,6 @@ mod unix_e2e {
         }
     }
 
-    // spec[ref session.rotation.at-limit]
     // A named command starts on that provider. Rotation belongs to a running session.
     fn real_pty_named_command_never_starts_another_provider() {
         for (command, other) in [
@@ -1174,17 +1172,14 @@ exec perl -e '
         prompt
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_claude_rechecks_a_limit_after_the_notice_disappears() {
         check_cleared_limit(false, ClaudeQuestion::None);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session() {
         check_cleared_limit(true, ClaudeQuestion::None);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_claude_recaps_a_limit_until_the_person_answers_every_question() {
         check_cleared_limit(false, ClaudeQuestion::Partial);
         check_cleared_limit(false, ClaudeQuestion::Answered);
@@ -1309,12 +1304,10 @@ exit 8
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_antigravity_quota_hands_the_visible_work_to_codex() {
         antigravity_quota_to_codex(AgyTurn::Interrupted, b"go\r");
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_antigravity_pro_quota_continues_once_on_codex() {
         agy_notice_to_codex(
             AgyTurn::Interrupted,
@@ -1323,7 +1316,6 @@ exit 8
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_antigravity_continues_after_a_dated_pro_quota_notice() {
         agy_notice_to_codex(
             AgyTurn::Interrupted,
@@ -1332,7 +1324,6 @@ exit 8
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_antigravity_rotates_without_answering_the_pro_quota_picker() {
         agy_notice_to_codex(
             AgyTurn::Interrupted,
@@ -1341,7 +1332,6 @@ exit 8
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_antigravity_pro_quota_leaves_menu_navigation_with_the_original() {
         agy_notice_to_codex(
             AgyTurn::InputAtNotice,
@@ -1350,7 +1340,6 @@ exit 8
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_antigravity_pro_quota_keeps_a_command_sent_during_the_notice() {
         agy_notice_to_codex(
             AgyTurn::InputAtNotice,
@@ -1359,7 +1348,6 @@ exit 8
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_antigravity_mission_exits_after_codex_confirms_and_clears_its_draft() {
         use vapor_providers::mission_receipts;
 
@@ -2040,7 +2028,6 @@ perl -MTime::HiRes=sleep -e '
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum GeminiCase {
         Available,
@@ -2539,7 +2526,6 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_rotates_claude_limit_dialog_with_native_dialog_open() {
         let dir = unique_temp_dir("claude-dialog-open");
         let cfg_a = dir.join("cfg-a");
@@ -2627,7 +2613,6 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_claude_limit_dialog_rotates_after_grace_while_quiet() {
         // Regression: when Claude's limit dialog opened while a background task still
         // held an active `state=working` record and the client then sat quiet waiting at
@@ -2862,7 +2847,6 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
     /// never reached its prompt, and the rotation stopped there with other Claude harnesses
     /// ready. The replacement is passed over, and the session moves to the next harness.
     fn real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt() {
-        // spec[verify session.rotation.at-limit]
         check_unavailable_replacement(
             "\x1b[2J\x1b[H Fable 5.2 now runs on usage credits. Switch models?\r\n\r\n \
                      ❯ 1. Continue with usage credits\r\n   2. Stay on Fable 5.2\r\n\r\n \
@@ -2872,7 +2856,6 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
     }
 
     fn real_pty_skips_an_empty_editor_that_reports_a_turn_in_progress() {
-        // spec[verify session.rotation.at-limit]
         check_unavailable_replacement(
             &format!(
                 "{}{}",
@@ -3113,7 +3096,6 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
     /// When every other harness is at the same model's limit, the session says which model
     /// ran out, what became of each harness, and that another model keeps it working.
     fn real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model() {
-        // spec[verify session.rotation.none-left]
         let dir = unique_temp_dir("model-limit-everywhere");
         let store = LocalPoolStore::in_memory();
         for (id, label) in [("a", "Account A"), ("b", "Account B")] {
@@ -3253,7 +3235,6 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
     /// Fable again, and never sent its handoff. A harness whose meter for the limited model
     /// is full is never started, and the session says so.
     fn real_pty_a_model_limit_never_moves_to_a_harness_whose_meter_for_that_model_is_full() {
-        // spec[verify session.rotation.at-limit]
         let dir = unique_temp_dir("model-meter-full");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3442,7 +3423,6 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
     }
 
     fn real_pty_an_all_model_limit_still_moves_to_a_harness_with_a_full_model_meter() {
-        // spec[verify session.rotation.at-limit]
         // Claude's all-model menu names no model, so full model meters on the source
         // never restrict the replacement.
         let menu = samples::CLAUDE_LIMIT_MENU.replace(
@@ -3456,7 +3436,6 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
     }
 
     fn real_pty_a_model_limit_moves_to_a_harness_with_room_on_that_model() {
-        // spec[verify session.rotation.at-limit]
         assert_eq!(
             claude_limit_walk("model-limit-room", samples::CLAUDE_LIMIT_MENU, 2_000),
             ["claude:a", "claude:b"]
@@ -3599,7 +3578,6 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
     /// Each harness is tried once per walk. A pool that offers a tried harness again ends
     /// the walk instead of starting it there a second time.
     fn real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again() {
-        // spec[verify session.rotation.none-left]
         let dir = unique_temp_dir("offered-again");
         let store = LocalPoolStore::in_memory();
         for (id, label) in [("a", "Account A"), ("b", "Account B")] {
@@ -4056,7 +4034,6 @@ perl -e '
         assert!(captured.contains("AFTER_REDRAW=[]"), "{captured}");
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_claude_startup_redraw_waits_for_the_pasted_handoff() {
         let dir = unique_temp_dir("claude-startup");
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
@@ -4836,7 +4813,6 @@ perl -0777 -MIO::Select -e '
         check_continuation(false, false);
     }
 
-    // spec[verify typed-prompt.one-line]
     fn real_pty_new_work_in_the_log_cancels_a_continuation_enter() {
         check_continuation(true, true);
     }
@@ -5116,7 +5092,6 @@ perl -0777 -MIO::Select -e '
         (captured, settled)
     }
 
-    // spec[verify session.commands.durable+2]
     fn real_pty_a_split_working_redraw_keeps_the_persons_unsubmitted_draft() {
         let dir = unique_temp_dir("inbox-redraw");
         let mut message = InboxMessage::simple("msg/during-work", "Any updates?");
@@ -5154,12 +5129,10 @@ perl -0777 -MIO::Select -e '
         );
     }
 
-    // spec[verify session.commands.durable+2]
     fn real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait() {
         check_working_codex_inbox(false);
     }
 
-    // spec[verify session.commands.durable+2]
     fn real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it() {
         check_working_codex_inbox(true);
     }
@@ -5490,7 +5463,6 @@ perl -0777 -MIO::Select -e '
         );
     }
 
-    // spec[verify journal.unknown-no-repeat]
     fn real_pty_mission_prompt_gets_one_enter_across_a_lost_redraw() {
         let dir = unique_temp_dir("mission-redraw");
         let frames = inbox_frames(&dir);
@@ -7078,7 +7050,6 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_above_the_weekly_meter_switches_once() {
         let screen = samples::CODEX_USAGE_LIMIT.replace(
             "› Ask Codex",
@@ -7119,7 +7090,6 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         );
     }
 
-    // spec[verify session.rotation.at-limit] spec[verify approval-request.reread]
     fn real_pty_codex_refusal_after_an_approval_shortcut_switches_once() {
         immediate_limit(
             ProviderKind::Codex,
@@ -7129,7 +7099,6 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         );
     }
 
-    // spec[verify session.rotation.at-limit] spec[verify session.switch.no-stale-stop]
     fn real_pty_codex_progress_after_approval_and_one_timeout_keeps_the_original() {
         immediate_limit(
             ProviderKind::Codex,
@@ -7341,7 +7310,6 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         check_new_capacity(Some("No other harness is available"));
     }
 
-    // spec[verify session.rotation.none-left]
     fn real_pty_moves_to_a_new_harness_after_a_single_startup_exit() {
         check_new_capacity(None);
     }
@@ -7448,42 +7416,34 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         check_cross_provider_rotation(true, CodexStartup::Ready);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_waits_for_the_codex_editor_to_return_after_the_welcome_redraw() {
         check_cross_provider_rotation(false, CodexStartup::BeforePaste);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_welcome_recovers_a_slow_editor_before_typing_once() {
         check_cross_provider_rotation(false, CodexStartup::SlowEditor);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_welcome_after_paste_waits_for_the_handoff_draft() {
         check_cross_provider_rotation(false, CodexStartup::AfterPaste);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_welcome_waits_for_a_wrapped_handoff_after_a_short_first_echo() {
         check_cross_provider_rotation(false, CodexStartup::GrowingEcho);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_welcome_forwards_focus_and_colour_replies_during_the_handoff() {
         check_cross_provider_rotation(false, CodexStartup::Reports);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_animated_logo_allows_one_paste_and_enter() {
         check_cross_provider_rotation(false, CodexStartup::Animated);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_welcome_without_the_draft_gets_no_enter() {
         check_cross_provider_rotation(false, CodexStartup::Erased);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_paste_count_matching_the_handoff_gets_no_enter() {
         check_cross_provider_rotation(false, CodexStartup::PasteCount);
     }
@@ -7835,18 +7795,14 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         check_rollout_limit(RolloutLimit::UnknownScreen);
     }
 
-    // spec[verify session.rotation.at-limit]
-    // spec[verify notification.needs-you.withdrawn]
     fn real_pty_codex_question_holds_a_logged_limit_until_the_person_answers() {
         check_rollout_limit(RolloutLimit::Question);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_question_in_the_idle_queue_holds_a_logged_limit() {
         check_rollout_limit(RolloutLimit::QueuedQuestion);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_a_blank_redraw_during_admission_keeps_the_original_question() {
         check_rollout_limit(RolloutLimit::RedrawDuringAdmission);
     }
@@ -7855,142 +7811,114 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         check_rollout_limit(RolloutLimit::Resumed);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_input_during_admission_stays_with_the_original() {
         check_rollout_limit(RolloutLimit::TypedDuringAdmission);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_preserves_a_confirmed_refusal_if_the_original_fails_during_admission() {
         check_rollout_limit(RolloutLimit::FailedExit);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_message_only_error_can_confirm_a_visible_refusal_during_admission() {
         check_rollout_limit(RolloutLimit::MessageExit);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_a_clean_exit_during_admission_cancels_the_switch() {
         check_rollout_limit(RolloutLimit::CleanExit);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_rechecks_a_request_during_startup_retry() {
         check_rollout_limit(RolloutLimit::RetryRewrite);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_yields_to_a_clipped_abort() {
         check_rollout_limit(RolloutLimit::ClippedAbort);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_rejects_a_clipped_foreign_error_without_a_screen() {
         check_rollout_limit(RolloutLimit::ClippedWrong);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_matches_a_clipped_current_error_after_a_delayed_request() {
         check_rollout_limit(RolloutLimit::ClippedUser);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_accepts_a_bare_current_error_before_a_closed_turn_echo() {
         check_rollout_limit(RolloutLimit::ClosedSuffix);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_accepts_a_bare_current_error_after_a_closed_turn_echo() {
         check_rollout_limit(RolloutLimit::ClosedEcho);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_keeps_the_current_request_after_a_delayed_user_row() {
         check_rollout_limit(RolloutLimit::ForeignUser);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_cannot_revive_a_request_after_aborted_events() {
         check_rollout_limit(RolloutLimit::Aborted);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_cannot_revive_a_request_after_wrong_turn_events() {
         check_rollout_limit(RolloutLimit::WrongTurn);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_rechecks_a_longer_rewrite_during_admission() {
         check_rollout_limit(RolloutLimit::Grown);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_rechecks_a_shorter_rewrite_during_admission() {
         check_rollout_limit(RolloutLimit::Truncated);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_rechecks_a_replacement_file_during_admission() {
         check_rollout_limit(RolloutLimit::Replaced);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_rechecks_a_genuine_append_during_admission() {
         check_rollout_limit(RolloutLimit::Append);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_a_rewrite_with_the_same_size_and_mtime_cancels_the_switch() {
         check_rollout_limit(RolloutLimit::Rewritten);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens() {
         check_rollout_limit(RolloutLimit::Reopens);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_rebuilds_a_handoff_if_the_writer_opens_during_admission() {
         check_rollout_limit(RolloutLimit::DuringAdmission);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_yields_to_a_turn_in_the_reopened_log() {
         check_rollout_limit(RolloutLimit::ResumedDuringAdmission);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_yields_to_a_turn_in_the_reopened_log() {
         check_rollout_limit(RolloutLimit::WarningResumed);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_recaps_the_new_answer_in_the_reopened_log() {
         check_rollout_limit(RolloutLimit::WarningCompleted);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_yields_to_a_command_in_the_reopened_log() {
         check_rollout_limit(RolloutLimit::Command);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_yields_to_new_work_while_waiting_for_the_writer() {
         check_rollout_limit(RolloutLimit::ResumedWhileWaiting);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_still_counts_when_the_reopened_log_has_no_error_code() {
         check_rollout_limit(RolloutLimit::MessageOnly);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_after_a_long_tool_result_continues_the_unfinished_request() {
         check_rollout_limit(RolloutLimit::LargeTool);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer() {
         check_rollout_limit(RolloutLimit::Person);
     }
@@ -8701,54 +8629,44 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_recovers_a_late_receipt_without_typing_twice() {
         check_warning_recap(Replacement::LateReceipt);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_reviews_a_recap_written_silently_after_idle() {
         check_warning_recap(Replacement::LateAfterSpinner);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_answer_when_a_turn_fails_before_the_prompt_is_logged() {
         check_warning_recap(Replacement::FirstResponseRefused);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_recovers_a_reply_between_screen_updates() {
         check_warning_recap(Replacement::InstantAnswer);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_flags_a_cleared_editor_without_started_work() {
         check_warning_recap(Replacement::SilentClear);
         check_warning_recap(Replacement::RepaintAfterReceipt);
         check_warning_recap(Replacement::FirstEchoAfterReceipt);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_settles_with_a_live_terminal_title() {
         check_warning_recap(Replacement::Title);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_recaps_then_reviews_the_original_answer() {
         check_warning_recap(Replacement::Ready);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_session_goal_after_a_shorter_request() {
         check_warning_recap(Replacement::LongGoal);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_instructions_from_before_a_correction() {
         check_warning_recap(Replacement::Steered);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_withholds_review_if_earlier_instructions_cannot_fit() {
         check_warning_recap(Replacement::HugeSteered);
     }
@@ -8769,104 +8687,84 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         check_warning_recap(Replacement::AnsweredForm);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_never_attaches_a_clipped_replay_to_a_newer_request() {
         check_warning_recap(Replacement::OldTurn);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_never_reviews_a_replayed_question_with_matching_text() {
         check_warning_recap(Replacement::IdenticalTurn);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_first_answer_at_a_hard_limit_after_a_disputed_replay() {
         check_warning_recap(Replacement::Disputed);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_choices_after_a_large_output_and_replayed_markers() {
         check_warning_recap(Replacement::WideForm);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_native_answers_across_long_progress() {
         check_warning_recap(Replacement::NativeForm);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff() {
         check_warning_recap(Replacement::Refuses);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal() {
         check_warning_recap(Replacement::StartsThenRefuses);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result() {
         check_warning_recap(Replacement::FinishesThenWarns);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu() {
         check_warning_recap(Replacement::PaidBeforeEnter);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_recaps_without_retrying_an_unverified_submission() {
         check_warning_recap(Replacement::NoLogAfterEnter);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_answer_with_only_a_log_header() {
         check_warning_recap(Replacement::HeaderOnly);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_answer_when_only_the_request_is_logged() {
         check_warning_recap(Replacement::RequestOnly);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_answer_after_a_spinner_without_a_log() {
         check_warning_recap(Replacement::SpinnerWithoutLog);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress() {
         check_warning_recap(Replacement::PartialReply);
         check_warning_recap(Replacement::DatedCommentary);
         check_warning_recap(Replacement::CommentaryAfterTool);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_progress_after_a_second_limit_on_a_large_result() {
         check_warning_recap(Replacement::LargeLastResult);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_never_revives_a_recap_across_an_open_question() {
         check_warning_recap(Replacement::EchoAfterQuestion);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_never_revives_a_recap_across_an_intervening_tool() {
         check_warning_recap(Replacement::EchoAfterTool);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_recovers_when_the_log_finishes_without_a_redraw() {
         check_warning_recap(Replacement::PartialRecord);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_recovers_across_repeated_split_frames() {
         check_warning_recap(Replacement::Repainting);
     }
 
-    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_yields_to_navigation_during_redraw() {
         codex_warning_ownership(b"\x1b[B");
     }
@@ -9751,7 +9649,6 @@ perl -0777 -e '
         check_completed_followup(false);
     }
 
-    // spec[verify session.commands.durable+2]
     fn real_pty_a_split_clear_while_working_retires_the_launch_goal() {
         check_completed_followup(true);
     }

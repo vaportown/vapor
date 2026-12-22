@@ -103,7 +103,6 @@ fn restoring_either_file_cannot_restore_a_suspended_sign_in() {
     }
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 fn a_legacy_sender_cannot_publish_after_sealed_cutover() {
     for pin in [
@@ -538,7 +537,6 @@ fn a_bound_mission_waits_for_conditional_selection_to_commit() {
     assert!(db.mission_admit("writer", 500).unwrap().is_none());
 }
 
-// spec[verify forum.hold.stale-fence]
 #[test]
 fn stale_title_cannot_outlive_the_canonical_claim() {
     let online = VaporStore::open_in_memory("online").unwrap();
@@ -580,7 +578,6 @@ fn stale_title_cannot_outlive_the_canonical_claim() {
     assert_eq!(laptop.outbox_len().unwrap(), 0);
 }
 
-// spec[verify forum.migrate.older-devices]
 #[test]
 fn concurrent_answer_replaces_the_author_and_decision_as_a_unit() {
     let db = VaporStore::open_in_memory("author").unwrap();
@@ -1058,7 +1055,6 @@ fn interrupted_receipt_rolls_back_an_entire_page_and_cannot_ack_a_replacement() 
     assert_eq!(after[1].envelope["answer"], "answer");
 }
 
-// spec[verify forum.hold.stale-fence]
 #[test]
 fn rebase_only_the_independent_title_when_the_original_stamp_survives() {
     let online = VaporStore::open_in_memory("online").unwrap();
@@ -1121,7 +1117,6 @@ fn rebase_only_the_independent_title_when_the_original_stamp_survives() {
 }
 
 #[test]
-// spec[verify forum.migrate.parked]
 fn replay_parked_answer_revisions_preserves_unknown_bytes_and_detects_late_alternatives() {
     let writer = VaporStore::open_in_memory("writer").unwrap();
     let reader = VaporStore::open_in_memory("reader").unwrap();

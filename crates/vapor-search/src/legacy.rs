@@ -83,7 +83,6 @@ fn candidate(
 
 /// The route's answer read from `vapor.db` with the statements it used before
 /// `search.db`, for when the index is not current. Same ranking, same bytes.
-// spec[impl search.cli.old-form]
 pub(crate) fn forum_search_in_store(
     store: &VaporStore,
     project: Option<&str>,
@@ -122,7 +121,6 @@ impl SearchIndex {
     /// Ranks the legacy documents for `query`: by the service's vector when the caller
     /// has one, otherwise by the hash vector of the trimmed query, which scores only
     /// documents still holding hash vectors.
-    // spec[impl search.cli.old-form]
     pub fn forum_search(
         &self,
         project: Option<&str>,

@@ -240,7 +240,6 @@ fn retained_answer(state: &DaemonState, report: &Report) -> Result<bool, String>
 
 /// Applies a report once and answers. A report sent with the person's token is
 /// answered with the session's wrapper and session tokens.
-// spec[impl event.envelope.identity]
 fn accept_once(
     state: &DaemonState,
     writer: &Writer,
@@ -385,7 +384,6 @@ mod tests {
 
     const EVENT_GUIDE: &str = include_str!("../../../docs/events.md");
 
-    // spec[verify event.envelope.identity]
     #[test]
     fn documented_report_produces_the_documented_log_entry() {
         let guide = EVENT_GUIDE.replace("\r\n", "\n");
@@ -550,7 +548,6 @@ mod tests {
         serde_json::from_value(record).unwrap()
     }
 
-    // spec[verify timeline.approval.shown]
     #[test]
     fn an_exit_before_the_first_report_cannot_leave_an_approval_waiting() {
         use vapor_proto::ApprovalState;
@@ -597,8 +594,6 @@ mod tests {
         );
     }
 
-    // spec[verify timeline.approval.shown]
-    // spec[verify event.envelope.identity]
     #[test]
     fn only_an_internal_request_and_exit_produce_an_internal_withdrawal() {
         use vapor_events::Origin;

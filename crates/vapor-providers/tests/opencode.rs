@@ -19,7 +19,6 @@ fn observe(pages: &Value) -> Option<PendingShell> {
     )
 }
 
-// spec[test approval-request.detected]
 #[test]
 fn join_the_permission_to_its_running_tool() {
     let mut pages = fixture();

@@ -45,7 +45,6 @@ impl crate::TuiState {
                 .any(|task| matches!(task.state, TaskState::Launching | TaskState::Working))
     }
 
-    // spec[impl session.live.freshness]
     pub(super) fn poll_input(
         &self,
         guard: &crate::TerminalGuard,
@@ -151,7 +150,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.live.freshness]
     #[test]
     fn live_polls_wake_for_queued_frames_and_keys_but_not_for_empty_slices() {
         let replies = Replies::default();

@@ -15,7 +15,6 @@ async fn visit(f: &Fixture, peer: Peer, token: &str) -> Response {
     f.app.clone().oneshot(request).await.unwrap()
 }
 
-// spec[verify files.preview.directory]
 #[tokio::test]
 async fn a_directory_visit_checks_the_person_without_opening_the_file_store() {
     let f = Fixture::unopened();
@@ -70,7 +69,6 @@ async fn a_directory_visit_checks_the_person_without_opening_the_file_store() {
     );
 }
 
-// spec[verify files.preview.directory]
 #[tokio::test]
 async fn stripping_session_variables_cannot_turn_a_wrapper_into_a_local_visitor() {
     let f = Fixture::unopened();

@@ -18,7 +18,6 @@ pub enum ClientDialog {
     Other,
 }
 
-// spec[impl notification.needs-you.withdrawn]
 /// Inspect both panes, even if the other pane still shows a focused editor.
 #[must_use]
 pub fn client_dialog_lines(provider: ProviderKind, lines: &[String]) -> Option<ClientDialog> {
@@ -240,7 +239,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_queued_question_keeps_an_idle_editor_until_the_person_responds() {
         let queued = "• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer";

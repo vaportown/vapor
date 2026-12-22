@@ -365,7 +365,6 @@ impl TuiState {
         }
     }
 
-    // spec[impl mission.reader.composer]
     pub(crate) fn chat_area(&self, frame: &mut Frame, area: Rect) -> Rect {
         if self.panel_blocks_detail() {
             return area;

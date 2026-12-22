@@ -115,7 +115,6 @@ fn same_version(_: &Metadata, _: &Metadata) -> bool {
 
 /// Open exactly one regular file. The cap is checked before any content is copied.
 #[cfg(unix)]
-// spec[impl files.ingest.regular-only]
 pub fn open_for_import(path: &Path, cap: u64) -> io::Result<ImportFile> {
     let file = open_without_links(path)?;
     let before = file.metadata()?;
@@ -287,7 +286,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify files.ingest.regular-only]
     fn refuses_links_folders_and_devices_before_copying() {
         let dir = Folder::new();
         let p = &dir.0;

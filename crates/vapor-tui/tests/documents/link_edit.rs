@@ -43,7 +43,6 @@ fn changed(mut item: Value, text: &str) -> Value {
     item
 }
 
-// spec[verify library.reader.markdown]
 #[test]
 fn edit_the_visible_pdf_page_without_replacing_the_other_pages_or_the_prompt() {
     let (mut s, now, item) = article(true);

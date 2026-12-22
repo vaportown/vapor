@@ -80,7 +80,6 @@ pub struct Measurement {
     pub basis: String,
 }
 
-// spec[impl mission.edit.chat]
 impl VaporStore {
     /// Read the reviewed definition or answer an exact replay. The caller
     /// must authenticate the local person on every invocation, including retries.

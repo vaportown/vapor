@@ -262,7 +262,6 @@ impl std::fmt::Debug for Reader {
     }
 }
 
-// spec[impl session.timeline.chapter-reader]
 impl TuiState {
     fn chapter_source(&self) -> Option<&SessionSource> {
         if !self.showing_sessions() {
@@ -393,7 +392,6 @@ impl TuiState {
         self.apply_batch(read, Some(rows), covers_native)
     }
 
-    // spec[impl session.timeline.live-history]
     pub(super) fn refresh_chapters(&mut self, next: &SessionSummaries, covers_native: bool) {
         if let Some(open) = self.chapters.as_mut()
             && (covers_native || open.selected.native.is_none())
@@ -503,7 +501,6 @@ impl TuiState {
         true
     }
 
-    // spec[impl summary.reader.disclosure]
     pub(crate) fn open_chapter_turn(&mut self, index: usize) -> Option<TuiAction> {
         let open = self.chapters.as_mut()?;
         if open.pending.is_some() || self.original.is_some() || index >= open.links.len() {
@@ -840,7 +837,6 @@ impl Reader {
         if body.is_empty() {
             return;
         }
-        // spec[impl session.timeline.live-history]
         // Keep the selected session's public state outside the scrollable
         // document. Activity can change without a new summary or original.
         if body.height >= 3
@@ -929,7 +925,6 @@ fn matching_text_does_not_bind_a_different_mission_conversation() {
     assert!(!history.matches(&rows));
 }
 
-// spec[verify summary.reader.disclosure]
 #[test]
 fn historical_statuses_have_no_original_even_with_a_valid_turn_identity() {
     use vapor_proto::chapters::{FAILED_TURN, INTERRUPTED_TURN, OVERSIZED_TURN};

@@ -66,7 +66,6 @@ fn admission(name: &str) -> Admission<'_> {
     }
 }
 
-// spec[verify files.sync.only-vapor-files]
 #[test]
 fn an_unrelated_origin_or_open_sql_snapshot_cannot_authorize_upload() {
     let (chain, a, b) = fixture::cutover_pair();
@@ -157,7 +156,6 @@ struct Hosted<'a> {
     calls: usize,
 }
 
-// spec[verify files.placement.by-kind]
 #[test]
 fn a_sensitive_alias_revokes_the_staged_and_signed_copy_before_retry() {
     use vapor_files::{Placement, screening::Hold};
@@ -297,7 +295,6 @@ impl DirectSource for Link<'_> {
     }
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
 #[test]
 fn every_object_boundary_rechecks_the_verified_peer_and_falls_back_only_on_disconnect() {
     let (chain, a, b) = fixture::cutover_pair();
@@ -504,8 +501,6 @@ impl RelayHttp for Pending<'_> {
     }
 }
 
-// spec[verify files.placement.by-kind]
-// spec[verify crypto.sync.column-sealed]
 #[test]
 fn a_file_retry_never_sends_a_neighbor_or_an_edit_revoked_during_recovery() {
     let (chain, a, b) = fixture::cutover_pair();
@@ -563,8 +558,6 @@ fn a_file_retry_never_sends_a_neighbor_or_an_edit_revoked_during_recovery() {
     assert_eq!(source.db.outbox_len().unwrap(), 0);
 }
 
-// spec[verify files.sync.only-vapor-files]
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 fn an_upload_lookup_survives_rotation_but_never_accepts_a_substituted_destination() {
     let (pair, a, b) = fixture::pair();

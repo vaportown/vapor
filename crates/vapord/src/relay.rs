@@ -1581,7 +1581,6 @@ mod tests {
         relay_exchange(Launch::Status).await;
     }
 
-    // spec[verify sync.sealed.companion-cutover]
     #[tokio::test]
     async fn a_signed_cutover_overrides_a_new_content_launch_before_the_handshake() {
         relay_exchange(Launch::AfterCutover).await;
@@ -2026,7 +2025,7 @@ mod tests {
         assert_eq!(ev_msg["event"]["type"], "task_removed");
         assert_eq!(ev_msg["event"]["task_id"], "task-99");
 
-        // spec[verify view.remote.stills-sealed] A signed-out host must not
+        // A signed-out host must not
         // contact a local browser, pass through an RPC, or echo the request.
         let fixture: Value = serde_json::from_str(include_str!(
             "../../vapor-proto/fixtures/browser-view-v1.json"
@@ -2046,7 +2045,7 @@ mod tests {
             })
         );
 
-        // spec[ref ui.relay.typed] A signed-out host owes the paired Fuel reader a
+        // A signed-out host owes the paired Fuel reader a
         // typed unavailable reply. Use the next RPC as a fence for dropped frames.
         let fuel = serde_json::json!({
             "type": "fuel_view_read",
@@ -2191,7 +2190,6 @@ mod tests {
         assert!(!store.legacy_content_allowed().unwrap());
     }
 
-    // spec[verify sync.sealed.companion-cutover]
     // The worker can finish while the relay is descheduled. A second
     // connection commits a cutoff before the relay's next poll.
     #[test]
@@ -2276,7 +2274,6 @@ mod tests {
         }
     }
 
-    // spec[verify sync.sealed.companion-cutover]
     /// Collects the frames a live connection would send.
     #[derive(Default)]
     struct Sent(std::collections::VecDeque<Message>);

@@ -125,7 +125,6 @@ fn buffer_to_string(terminal: &Terminal<TestBackend>) -> String {
     out
 }
 
-// spec[verify harness.identity.not-fungible]
 #[test]
 fn pool_shows_the_verified_login_and_keeps_the_enrollment_selected() {
     for width in [54, 130] {
@@ -379,7 +378,6 @@ fn reset_targets_only_the_focused_harness() {
     ));
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn a_pool_refresh_keeps_the_focused_harness_and_lease() {
     let mut state = TuiState::new(
@@ -412,7 +410,6 @@ fn a_pool_refresh_keeps_the_focused_harness_and_lease() {
     ));
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn live_quota_and_lease_changes_keep_the_selected_rows() {
     use vapor_proto::PoolEvent;
@@ -460,7 +457,6 @@ fn live_quota_and_lease_changes_keep_the_selected_rows() {
     ));
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn pool_matches_visible_controls_to_the_focused_pane() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -716,7 +712,6 @@ fn monochrome_respects_no_color_and_manual_graphics() {
     }
 }
 
-// spec[verify ui.focus.navigation]
 #[test]
 fn monochrome_preserves_pool_selection_gauges_and_modal_scroll() {
     use ratatui::style::{Color, Modifier};
@@ -1043,7 +1038,6 @@ fn trail_runway_tracks_selected_account_meter_evidence() {
 #[path = "documents/new_mission.rs"]
 mod new_mission;
 
-// spec[verify ui.stats.compact]
 #[test]
 fn compact_pool_gauges_compare_each_observed_window_without_color() {
     for (short, week, expected, weekly) in [
@@ -1143,7 +1137,6 @@ fn the_pool_shows_what_is_left_without_counting_expired_or_missing_windows() {
     assert!(!future.contains('%'), "{future}");
 }
 
-// spec[verify harness.provider.grouping-everywhere]
 #[test]
 fn pool_draws_the_provider_in_the_same_two_cells_as_its_text_fallback() {
     let mut snapshot = sample_snapshot();
@@ -1182,7 +1175,6 @@ fn pool_draws_the_provider_in_the_same_two_cells_as_its_text_fallback() {
     assert!(render_kitty_overlay(&state, Rect::new(0, 0, 30, 20)).is_none());
 }
 
-// spec[verify harness.provider.grouping-everywhere]
 #[test]
 fn side_panel_identifies_clients_at_every_width_without_a_special_font() {
     let mut pool = sample_snapshot();
@@ -1220,7 +1212,6 @@ fn side_panel_identifies_clients_at_every_width_without_a_special_font() {
     }
 }
 
-// spec[verify ui.action.gesture] spec[verify harness.provider.grouping-everywhere]
 #[test]
 fn side_panel_keeps_harnesses_grouped_and_pool_clicks_local_to_the_painted_table() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -1277,7 +1268,6 @@ fn side_panel_keeps_harnesses_grouped_and_pool_clicks_local_to_the_painted_table
     assert_eq!(state.active_pane, ActivePane::Sessions);
 }
 
-// spec[verify harness.provider.grouping-everywhere]
 #[test]
 fn side_panel_keeps_personal_and_work_harnesses_distinct_at_52_columns() {
     let mut pool = sample_snapshot();
@@ -1310,7 +1300,6 @@ fn side_panel_keeps_personal_and_work_harnesses_distinct_at_52_columns() {
     }
 }
 
-// spec[verify harness.provider.grouping-everywhere]
 #[test]
 fn pool_keeps_names_and_columns_when_another_login_signs_out() {
     let mut pool = sample_snapshot();
@@ -1363,7 +1352,6 @@ fn pool_keeps_names_and_columns_when_another_login_signs_out() {
     }
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn pool_withholds_reset_hints_and_shortcuts_for_an_unavailable_reading() {
     let pool = sample_snapshot();
@@ -1411,7 +1399,6 @@ fn pool_withholds_reset_hints_and_shortcuts_for_an_unavailable_reading() {
     }
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn compact_pool_follows_the_selected_session_across_a_resize_and_expiry() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -1468,7 +1455,6 @@ fn compact_pool_follows_the_selected_session_across_a_resize_and_expiry() {
     );
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn pool_distinguishes_neighboring_vapor_sessions_and_keeps_the_selected_id() {
     let mut pool = sample_snapshot();
@@ -1509,7 +1495,6 @@ fn pool_distinguishes_neighboring_vapor_sessions_and_keeps_the_selected_id() {
     }
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn inactive_pool_details_use_the_text_color_in_both_panes() {
     let mut pool = sample_snapshot();
@@ -1540,7 +1525,6 @@ fn inactive_pool_details_use_the_text_color_in_both_panes() {
     }
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn live_pool_ages_from_the_host_snapshot_while_the_feed_stays_connected() {
     use std::time::{Duration, Instant};
@@ -1624,7 +1608,6 @@ fn live_pool_ages_from_the_host_snapshot_while_the_feed_stays_connected() {
     assert_eq!(state.handle_key(KeyCode::Char('r')), None);
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn connected_pool_does_not_call_a_silent_renewal_expired() {
     use std::time::{Duration, Instant};

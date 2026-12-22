@@ -45,7 +45,6 @@ async fn tasks(state: &DaemonState) -> Value {
     rows
 }
 
-// spec[verify notification.browser.private]
 #[tokio::test]
 async fn neither_a_stored_facet_nor_an_emitted_event_can_claim_a_shared_tab() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -117,9 +116,6 @@ fn observe(state: &DaemonState, poll: &mut Poll, data: &[Value], at: u64) {
     poll.update(state, &active, Some(reply(data)), at);
 }
 
-// spec[verify notification.system.single]
-// spec[verify notification.needs-you.through-triggers]
-// spec[verify notification.browser.private]
 #[tokio::test]
 async fn one_open_only_request_reaches_live_events_and_snapshots_without_changing_the_session() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -214,7 +210,6 @@ async fn one_open_only_request_reaches_live_events_and_snapshots_without_changin
     }));
 }
 
-// spec[verify notification.browser.private]
 #[tokio::test]
 async fn ordering_and_poll_failure_never_hide_an_open_terminal_request() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -256,7 +251,6 @@ async fn ordering_and_poll_failure_never_hide_an_open_terminal_request() {
     assert_eq!(active[0].content.need, Some(Need::Question));
 }
 
-// spec[verify notification.browser.private]
 #[tokio::test]
 async fn both_identifiers_must_agree_and_an_open_request_cannot_move_to_a_new_session() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -335,7 +329,6 @@ async fn both_identifiers_must_agree_and_an_open_request_cannot_move_to_a_new_se
     }
 }
 
-// spec[verify notification.browser.private]
 #[tokio::test]
 async fn a_daemon_stamp_does_not_make_a_remote_or_unidentified_wrapper_local() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -370,7 +363,6 @@ fn handoff(state: &DaemonState) {
     }));
 }
 
-// spec[verify notification.system.single]
 #[tokio::test]
 async fn a_committed_handoff_keeps_one_notification_and_the_first_observation() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -404,7 +396,6 @@ async fn a_committed_handoff_keeps_one_notification_and_the_first_observation() 
     assert_eq!(rows(&state, true).len(), 1);
 }
 
-// spec[verify notification.count.same-everywhere+3]
 #[tokio::test]
 async fn an_interrupted_switch_cannot_leave_a_browser_notification_open() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -426,7 +417,6 @@ async fn an_interrupted_switch_cannot_leave_a_browser_notification_open() {
     assert!(rows(&state, false).is_empty());
 }
 
-// spec[verify notification.count.same-everywhere+3]
 #[tokio::test]
 async fn dismissing_a_switching_session_ends_the_notification_without_waiting_for_registration() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -440,7 +430,6 @@ async fn dismissing_a_switching_session_ends_the_notification_without_waiting_fo
     assert!(rows(&state, false).is_empty());
 }
 
-// spec[verify notification.browser.private]
 #[tokio::test]
 async fn a_remote_registration_invalidates_the_pending_pause_even_during_a_handoff() {
     for dispatched in [false, true] {
@@ -489,7 +478,6 @@ async fn a_remote_registration_invalidates_the_pending_pause_even_during_a_hando
     }
 }
 
-// spec[verify notification.count.same-everywhere+3]
 #[tokio::test]
 async fn a_failed_write_is_retried_when_the_browser_snapshot_does_not_change() {
     let dir = tempfile::tempdir().unwrap();
@@ -512,7 +500,6 @@ async fn a_failed_write_is_retried_when_the_browser_snapshot_does_not_change() {
     assert_eq!(rows(&state, true).len(), 1);
 }
 
-// spec[verify notification.count.same-everywhere+3]
 #[tokio::test]
 async fn a_failed_clearance_is_retried_after_the_session_disappears() {
     let dir = tempfile::tempdir().unwrap();
@@ -538,7 +525,6 @@ async fn a_failed_clearance_is_retried_after_the_session_disappears() {
     assert_eq!(rows(&state, true).len(), 1);
 }
 
-// spec[verify session.turn.pause-notification+3]
 #[tokio::test]
 async fn a_dropped_connection_clears_browser_actions_and_a_dismissal_cannot_revive_them() {
     let state = DaemonState::new(Default::default(), None, None);

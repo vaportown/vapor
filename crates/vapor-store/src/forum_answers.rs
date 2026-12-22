@@ -155,7 +155,6 @@ pub(super) fn ingest(conn: &SqliteConn, pk: &str, envelope: &Value) -> Result<bo
 
 /// An older build saves unfamiliar tables and advances its cursor. Adopt the
 /// verified rows in short transactions without changing their parked copies.
-// spec[impl forum.migrate.parked]
 pub(super) fn replay_parked(conn: &SqliteConn) -> Result<(), String> {
     loop {
         let rows = conn.query(
@@ -253,7 +252,6 @@ pub(super) fn confirmed(
 
 /// Merge the selected answer as one register. A client that predates answer
 /// revisions omits a missing promotion. Its winning answer clears the old link.
-// spec[impl forum.migrate.older-devices]
 pub(super) fn merge(conn: &SqliteConn, change: &mut SyncChange) -> Result<bool, String> {
     observe(
         conn,
@@ -496,7 +494,6 @@ impl VaporStore {
 
     /// Select an answer from the exact set the person inspected. A newly arrived
     /// revision changes the version even when the displayed answer is unchanged.
-    // spec[impl forum.migrate.older-devices]
     pub fn forum_select_answer(
         &self,
         project: &str,

@@ -121,7 +121,6 @@ fn count(db: &Connection, table: &str) -> i64 {
         .unwrap()
 }
 
-// spec[verify files.immutable]
 #[test]
 fn backup_recovers_a_live_wal_outbox_and_trash_without_the_original_host() {
     let f = Fixture::new();
@@ -193,7 +192,6 @@ fn backup_recovers_a_live_wal_outbox_and_trash_without_the_original_host() {
     assert_eq!(recovered_bytes, bytes);
 }
 
-// spec[verify crypto.at-rest.aes256]
 #[test]
 fn backup_rejects_a_wrong_key_truncation_corruption_and_an_unsealed_suffix() {
     let f = Fixture::new();

@@ -381,8 +381,6 @@ impl SearchIndex {
         }).map_err(SearchError::from_index)
     }
 
-    // spec[impl summary.chapter.latest] spec[impl summary.chapter.boundary-commit]
-    // spec[impl session.title.not-redundant]
     pub fn commit_digest(
         &self,
         host: &str,
@@ -505,7 +503,6 @@ pub struct DigestTurn {
     pub chapter_so_far: String,
 }
 
-// spec[impl search.content.forget]
 // The primary key uses binary order. The byte after '/' is '0', so
 // this range selects exactly the keys below one session's trailing slash.
 // Both lookups share one snapshot even outside a digest transaction.
@@ -533,7 +530,6 @@ impl SearchIndex {
         excluded_session(&self.conn, host, session).map_err(SearchError::from_index)
     }
 
-    // spec[impl summary.turn.automatic] spec[impl search.content.forget]
     /// Serialize the final admission with forget and native suppression.
     /// Hold this guard only through the local reservation, never through inference.
     pub fn hold_summary_source<'a>(
@@ -736,7 +732,6 @@ mod tests {
         .unwrap()
     }
 
-    // spec[verify session.title.not-redundant] spec[verify summary.chapter.boundary-commit]
     #[test]
     fn a_final_title_belongs_to_the_chapter_it_closes() {
         let db = SearchIndex::open_in_memory().unwrap();
@@ -771,7 +766,6 @@ mod tests {
         assert_eq!(turns[1].chapter_title.as_deref(), Some("Observatory notes"));
     }
 
-    // spec[verify summary.chapter.title-pair] spec[verify summary.chapter.boundary-commit]
     #[test]
     fn a_boundary_finalizes_the_preceding_pair_and_withdraws_both_changes_together() {
         let db = SearchIndex::open_in_memory().unwrap();
@@ -814,7 +808,6 @@ mod tests {
         );
     }
 
-    // spec[verify summary.chapter.latest]
     #[test]
     fn superseded_chapter_text_is_removed_from_storage_and_its_index() {
         let db = SearchIndex::open_in_memory().unwrap();
@@ -839,7 +832,6 @@ mod tests {
         assert_eq!(turns[1].chapter_so_far, "Two observations");
     }
 
-    // spec[verify search.content.forget] spec[verify summary.turn.automatic]
     #[test]
     fn session_exclusions_seek_only_the_matching_history_keys() {
         let db = SearchIndex::open_in_memory().unwrap();
@@ -880,7 +872,6 @@ mod tests {
         assert!(suppressed("other", session));
     }
 
-    // spec[verify summary.turn.automatic] spec[verify search.content.forget]
     #[test]
     fn reservation_cannot_cross_a_forget_or_suppression() {
         for forget in [true, false] {

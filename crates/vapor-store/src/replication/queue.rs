@@ -41,7 +41,6 @@ fn facet_key(pk: &str) -> bool {
     })
 }
 
-// spec[impl sync.never.prompt]
 pub(crate) fn queued_op(row: &SqlRow) -> Result<SyncOp, &'static str> {
     let columns: Vec<String> = row.json(7).map_err(|_| "invalid queued columns")?;
     let mut envelope: Value = row.json(8).map_err(|_| "invalid queued envelope")?;

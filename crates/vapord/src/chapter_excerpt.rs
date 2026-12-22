@@ -96,7 +96,6 @@ impl Reply {
     }
 }
 
-// spec[impl summary.final.fallback] spec[impl session.timeline.from-trail]
 pub(super) async fn read(
     state: &DaemonState,
     bin: &Path,
@@ -142,7 +141,6 @@ pub(super) async fn shorten(state: &DaemonState, mut full: String) -> Option<Str
 mod tests {
     use super::*;
 
-    // spec[verify summary.final.fallback]
     #[test]
     fn select_only_the_last_reply_of_the_same_completed_turn() {
         let sid = "codex:22635b11502532f4bbc60355";

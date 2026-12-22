@@ -1469,7 +1469,6 @@ async fn issued_trash_preserves_live_references_requires_current_ownership_and_c
     assert!(!manifest::purge_due(&mut s.db, &id, cycle.cycle, at + 40 * 86400).unwrap());
 }
 
-// spec[verify files.ingest.bytes-not-paths]
 #[tokio::test]
 async fn dispatch_capture_imports_reviewed_bytes_without_a_device_path() {
     use base64::{Engine, engine::general_purpose::STANDARD};

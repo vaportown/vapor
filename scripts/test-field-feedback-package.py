@@ -13,7 +13,6 @@ import tempfile
 import time
 
 
-# spec[verify app.install.binding]
 def check_app(tools, home, env, own, other):
     """Render identical pins from two homes with the signed app fixture."""
     def field(*args, data=None, **context):

@@ -224,7 +224,6 @@ fn parts(body: Wrapped<'_>, sections: Option<Sections>, area: Rect) -> Vec<Part<
     parts
 }
 
-// spec[impl ui.navigation.compact-detail]
 pub(crate) fn draw(
     frame: &mut Frame,
     state: &TuiState,
@@ -403,7 +402,6 @@ mod tests {
             .collect()
     }
 
-    // spec[verify ui.navigation.compact-detail]
     #[test]
     fn paging_back_from_the_end_reaches_the_rows_hidden_by_a_preview() {
         for width in [30, 54] {
@@ -441,7 +439,6 @@ mod tests {
         }
     }
 
-    // spec[verify ui.navigation.compact-detail]
     #[test]
     fn a_pending_original_keeps_the_confirmed_pair_in_the_scrollable_detail() {
         for width in [30, 54] {
@@ -491,7 +488,6 @@ mod tests {
         }
     }
 
-    // spec[verify ui.navigation.compact-detail]
     #[test]
     fn pending_text_and_its_replacement_are_readable_at_both_compact_widths() {
         for width in [30, 54] {

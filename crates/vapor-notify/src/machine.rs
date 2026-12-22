@@ -188,7 +188,6 @@ pub fn step(
         return match command {
             // A repeated resolve, or a timer that fires late, changes nothing.
             Command::Resolve { .. } | Command::Due => Ok((next, Effect::Nothing)),
-            // spec[impl notification.answer.first-wins]
             _ => Err(Refusal::Resolved(resolution.clone())),
         };
     }
@@ -267,7 +266,6 @@ pub fn step(
                 Effect::Nothing
             }
         }
-        // spec[impl notification.answer.seen-version]
         Command::Answer { seen, .. } if seen.is_some_and(|seen| seen != life.updated) => {
             return Err(Refusal::Stale);
         }
@@ -360,7 +358,6 @@ mod tests {
         }
     }
 
-    // spec[verify notification.answer.first-wins]
     #[test]
     fn the_first_answer_applies_and_the_second_learns_which() {
         let c = content();
@@ -395,7 +392,6 @@ mod tests {
         assert_eq!(applied.reason, Reason::Answered);
     }
 
-    // spec[verify notification.answer.seen-version]
     #[test]
     fn an_answer_to_a_version_the_record_left_is_refused() {
         let c = content();
@@ -453,7 +449,6 @@ mod tests {
 
     // Acknowledged means seen: the record stays open, and it is reminded until it
     // resolves.
-    // spec[verify notification.needs-you.reminds+2]
     #[test]
     fn acknowledging_keeps_the_record_open_and_reminded() {
         let c = content();
@@ -498,7 +493,6 @@ mod tests {
         }
     }
 
-    // spec[verify notification.needs-you.reminds+2]
     #[test]
     fn an_open_record_is_reminded_on_a_widening_schedule() {
         let c = content();

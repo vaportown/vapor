@@ -192,7 +192,6 @@ impl TuiState {
             height: area.height - 1,
             ..area
         };
-        // spec[impl library.reader.open]
         let body = if full.show_source {
             body
         } else {

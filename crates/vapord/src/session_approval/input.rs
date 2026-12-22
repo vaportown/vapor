@@ -86,7 +86,6 @@ pub(super) struct Offer {
     prompt_revision: u64,
 }
 
-// spec[impl summary.turn.automatic] spec[impl helper.headroom]
 // Only the enrolled terminal can report an empty prompt. The target changes
 // with the wrapper, child, or lease. A busy frame changes the prompt revision.
 #[derive(Clone, PartialEq, Eq)]
@@ -605,7 +604,6 @@ impl Offer {
                     steer_turn: self.steer_turn.clone(),
                 }))
             }
-            // spec[impl session.live.steer]
             Action::Send(send, remote) if send.timing == Timing::Steer => {
                 if send.target.subject != self.target.subject {
                     return Err(Error::CONFLICT);
@@ -694,7 +692,6 @@ impl Offer {
                 self.last = Instant::now();
                 self.poll = p.poll;
                 self.prompt_revision = p.prompt_revision;
-                // spec[impl session.live.queue]
                 self.idle = p.idle
                     && prompt
                     && self
@@ -941,7 +938,6 @@ mod tests {
     };
     use tower::ServiceExt;
 
-    // spec[verify session.commands.durable+2]
     #[tokio::test]
     async fn session_input_bound_to_the_selected_wrapper_until_one_submission() {
         use super::*;
@@ -1060,7 +1056,6 @@ mod tests {
         assert_eq!(offered["idle"], false);
         let id = "a".repeat(32);
         assert_eq!(offered["prompt_revision"], 1);
-        // spec[verify session.live.steer]
         let turn = "7".repeat(32);
         let advertised = |mut frame: Value| {
             frame["steer_turn"] = json!(turn);
@@ -1128,7 +1123,6 @@ mod tests {
             call("receive", &second, &frame(false, 1)).await.1,
             Value::Null
         );
-        // spec[verify library.capture.prompt-links+2]
         use vapor_store::reading::{Filter, Scope};
         let db = state.vapor_store().unwrap();
         let scope = Scope {
@@ -1306,7 +1300,6 @@ mod tests {
                 (StatusCode::OK, Value::Null)
             );
         }
-        // spec[verify session.live.queue]
         // The same idle prompt may appear in several polls, even after
         // successful submission. A second message waits for a new turn.
         let queued = |request: &str, text: &str| {

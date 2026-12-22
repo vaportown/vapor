@@ -1145,7 +1145,6 @@ mod tests {
         )
     }
 
-    // spec[verify forum.compat.v1-routes]
     #[tokio::test]
     async fn a_forum_reply_cannot_cross_projects_or_reveal_the_destination() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
@@ -1602,7 +1601,6 @@ mod tests {
     /// (the statement's old form, here served by the new daemon). It does so from an
     /// index that followed the log after every write, and from `vapor.db` before
     /// upkeep has seeded the index.
-    // spec[verify search.cli.old-form]
     #[tokio::test]
     async fn forum_search_route_returns_the_bytes_it_returned_before_search_db() {
         let expected = std::fs::read_to_string(forum_search_fixture::fixture_path()).unwrap();

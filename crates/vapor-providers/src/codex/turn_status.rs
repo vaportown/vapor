@@ -798,7 +798,6 @@ impl TurnStatus {
     }
 }
 
-// spec[impl session.rotation.at-limit]
 /// Only a top-level user reply resolves an asynchronous form. A synchronous
 /// tool has to return the corresponding answers, not just an acknowledgement.
 #[must_use]

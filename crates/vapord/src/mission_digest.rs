@@ -87,7 +87,6 @@ fn excerpt(text: &str, limit: usize) -> String {
     format!("{}{GAP}{}", &text[..start], &text[end..])
 }
 
-// spec[impl summary.media.context]
 // Each validated attachment supplies one scrubbed line. Keep the full label
 // locally. Give each line room in the helper input, including the middle ones.
 fn caption_context(captions: &str, limit: usize) -> String {
@@ -305,7 +304,6 @@ async fn cleaned(state: &DaemonState, text: &str) -> Result<String, &'static str
         .map_err(|_| "withheld")
 }
 
-// spec[impl summary.turn.automatic]
 // A login or quota reset can arrive after the last session event. Only defer
 // before admission. An explicit hold, rejected model or bad receipt is not a
 // reason to try a provider call again.
@@ -446,7 +444,6 @@ pub(crate) async fn qualified_helper(
     let choice = automatic.unwrap_or(&default);
     let mut eligible = false;
     for mut route in free.into_iter().chain(shared) {
-        // spec[impl helper.no-step-up]
         if family == ModelFamily::Sonnet {
             if !choice.accepts(&route.model) || !route.summary_efforts().any(|e| e == choice.effort)
             {
@@ -529,7 +526,6 @@ pub(crate) struct Headroom {
     pub(crate) quote: CapacityQuote,
 }
 
-// spec[impl helper.headroom]
 async fn headroom(
     state: &DaemonState,
     db: &VaporStore,
@@ -598,7 +594,6 @@ struct SummaryLimit<'a> {
     max: u64,
 }
 
-// spec[impl helper.headroom] spec[impl summary.turn.automatic]
 // A new login has no calibrated fuel conversion. For small automatic summaries
 // use the live subscription bars, counting all local helper charges since the
 // reading. Keep a second call's allowance free for interactive work. A price,
@@ -714,7 +709,6 @@ fn current_buckets(fit: &Value, quote: CapacityQuote, now: u64) -> Option<Vec<&V
     Some(applicable)
 }
 
-// spec[verify helper.headroom] spec[verify summary.turn.automatic]
 #[test]
 fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
     use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
@@ -1260,7 +1254,6 @@ impl Job<'_> {
         .await
     }
 
-    // spec[impl summary.final.fallback]
     // A paid call with no usable output must not strand all later turns.
     // Revalidate the source and entire prefix, preserve the last chapter and
     // label the short local extract explicitly. Never resend the failed input.
@@ -1421,7 +1414,6 @@ impl Job<'_> {
                 let grant = self.grant.clone();
                 let effort = route.effort.clone();
                 let identity = meter.identity.clone();
-                // spec[impl helper.headroom] spec[impl summary.turn.automatic]
                 // Probe the native seat after the terminal has answered. Open
                 // the index here so that no file setup runs under the pool locks.
                 let confirm = async {
@@ -1649,7 +1641,6 @@ fn long_replies_preserve_the_ask_and_captions() {
     );
 }
 
-// spec[verify summary.media.context]
 #[test]
 fn every_attachment_reaches_the_helper_even_between_two_long_captions() {
     let labels = (1..=32)
@@ -1704,7 +1695,6 @@ fn account(readiness: AccountReadiness) -> AccountRecord {
     }
 }
 
-// spec[verify summary.turn.automatic]
 #[test]
 fn only_a_login_or_quota_gap_defers_admission() {
     let held = account(vapor_core::ranking::hold_readiness("Paused".into(), None));
@@ -1737,7 +1727,6 @@ fn only_a_login_or_quota_gap_defers_admission() {
     ]));
 }
 
-// spec[verify summary.turn.automatic]
 #[tokio::test]
 async fn admission_rechecks_login_after_reading_the_turn() {
     let home = tempfile::tempdir().unwrap();

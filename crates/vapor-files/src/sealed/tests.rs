@@ -203,8 +203,6 @@ fn admission() -> Admission<'static> {
     }
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
-// spec[verify files.cache.eviction-not-deletion]
 #[test]
 fn twelve_blocks_resume_after_seven_then_recover_without_the_origin() {
     let member = Member::default();
@@ -310,9 +308,6 @@ impl PreviewAuthority for Pair {
     }
 }
 
-// spec[verify files.preview.host-reference]
-// spec[verify files.preview.secret-held]
-// spec[verify files.preview.range-encrypted]
 #[test]
 fn previews_check_scope_revision_screening_and_both_expiry_limits() {
     let dir = tempfile::tempdir().unwrap();
@@ -456,7 +451,6 @@ fn synthetic_manifest(data: &[u8], size: u64) -> (Member, Anchor, manifest::Mani
     (member, anchor, manifest, relay)
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
 #[test]
 fn failed_staging_discards_only_the_new_blocks_and_preserves_the_earlier_upload() {
     let dir = tempfile::tempdir().unwrap();
@@ -506,7 +500,6 @@ fn failed_staging_discards_only_the_new_blocks_and_preserves_the_earlier_upload(
     assert_eq!(inventory().len(), 4);
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
 #[test]
 fn reopening_skips_live_staging_and_keeps_unknown_and_replaced_bytes() {
     use crate::objects::hex;
@@ -566,7 +559,6 @@ fn reopening_skips_live_staging_and_keeps_unknown_and_replaced_bytes() {
     }
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
 #[test]
 fn staging_recovery_reaches_later_blocks_past_missing_directories() {
     use crate::objects::hex;
@@ -748,7 +740,6 @@ fn a_restored_manifest_needs_a_verified_replacement_before_repair() {
     );
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
 #[test]
 fn a_missing_root_and_a_page_with_damaged_refs_recover_together() {
     let (member, anchor, manifest, mut relay) = synthetic_manifest(b"two parts", 8);
@@ -935,7 +926,6 @@ fn a_published_file_with_no_local_field_commit_remains_pending_after_restart() {
     ));
 }
 
-// spec[verify files.cache.eviction-not-deletion]
 #[test]
 fn phone_eviction_requires_all_exact_readbacks_and_a_fresh_full_replica_signature() {
     let (mut member, anchor, manifest, mut relay) = synthetic_manifest(b"two blocks", 8);
@@ -980,7 +970,6 @@ fn phone_eviction_requires_all_exact_readbacks_and_a_fresh_full_replica_signatur
     assert_eq!(cache.state(&member, &anchor).unwrap(), CacheState::Evicted);
 }
 
-// spec[verify files.cache.eviction-not-deletion]
 #[test]
 fn eviction_preserves_substituted_bytes_even_after_verified_readback() {
     use crate::objects::hex;
@@ -1006,7 +995,6 @@ fn eviction_preserves_substituted_bytes_even_after_verified_readback() {
     assert_eq!(result, Err(Error::Invalid));
 }
 
-// spec[verify crypto.sync.opaque-keys-and-blobs]
 #[test]
 fn paged_metadata_preserves_order_and_authenticates_the_outer_graph() {
     let data = vec![7; 1024];

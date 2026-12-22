@@ -33,7 +33,6 @@ fn prefix(body: &str, mut left: usize) -> (usize, usize) {
 
 /// A thread starts at the named post, including it. Posts are immutable, so a
 /// new reply cannot shift the anchor as it would with a numeric row offset.
-// spec[impl forum.view.documents]
 pub fn thread_state(
     db: &VaporStore,
     project: &str,
@@ -153,7 +152,6 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    // spec[verify forum.view.documents]
     #[test]
     fn equal_time_replies_continue_beyond_the_snapshot_even_after_an_append() {
         let core = crate::AppCoreStore::new_in_memory("fixture").unwrap();
@@ -206,7 +204,6 @@ mod tests {
             .unwrap();
         assert!(!db.forum_snapshot("demo").unwrap().posts.contains(&post));
         let (_, page, _) = core.present_forum_page("demo", Some(&other.id)).unwrap();
-        // spec[verify forum.compat.v1-routes]
         assert_eq!(
             json!(page),
             json!({

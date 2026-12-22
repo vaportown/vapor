@@ -80,7 +80,6 @@ fn earlier_art(conn: &crate::SqliteConn, id: &str, hash: &str) {
     .unwrap();
 }
 
-// spec[verify sync.facets.typed-fields]
 #[test]
 fn upgrade_recovers_an_icon_behind_the_cursor_without_another_session_write() {
     let bytes = b"session icon from the first page";
@@ -251,7 +250,6 @@ fn discovery_and_its_checkpoint_roll_back_together_and_resume_on_the_same_entity
     }
 }
 
-// spec[verify sync.facets.relay-same]
 #[test]
 fn a_historical_missing_icon_does_not_block_the_rest_of_a_page() {
     let db = VaporStore::open_in_memory("reader").unwrap();

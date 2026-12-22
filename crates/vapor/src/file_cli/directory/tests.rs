@@ -40,7 +40,6 @@ fn call(v: &mut Visit, request: Value) -> Option<Value> {
 }
 
 #[test]
-// spec[verify files.preview.directory]
 fn one_visit_matches_the_picker_contract_and_retires_replaced_content() {
     if !SUPPORTED {
         return;
@@ -121,7 +120,6 @@ fn one_visit_matches_the_picker_contract_and_retires_replaced_content() {
 }
 
 #[test]
-// spec[verify files.preview.directory]
 fn pages_and_blocks_are_bounded_and_cursors_stay_with_their_directory() {
     if !SUPPORTED {
         return;
@@ -215,7 +213,6 @@ async fn local_context_rejects_wrapped_and_paired_roles_before_reading_a_folder(
 }
 
 #[tokio::test]
-// spec[verify files.preview.directory]
 async fn the_live_adapter_checks_its_local_person_before_and_after_every_request() {
     use std::{io::Write, process::Stdio};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};

@@ -561,11 +561,9 @@ main() {
         return
     fi
     [ "$#" -eq 1 ] && [ "$1" = --open ] || err "Run the installer with --open or without options."
-    # spec[impl onboarding.commands.never-delayed]
     [ -t 0 ] && [ -t 1 ] || err "Opening Vapor requires a terminal. Omit --open to install without starting Vapor."
 
     # Finish the installer's EXIT trap before the TUI takes over the terminal.
-    # spec[ref onboarding.first-run.cli]
     (install_vapor --open)
     PATH="$INSTALL_DIR:$PATH" exec "$INSTALL_DIR/vapor"
 }

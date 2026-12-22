@@ -114,7 +114,6 @@ pub enum WithdrawalStage {
 }
 
 impl WithdrawalStage {
-    // spec[impl health.review.outcomes]
     fn observed(timing: Option<ReviewTiming>, reached_person: bool) -> Self {
         if reached_person {
             return Self::AfterHandoff;
@@ -138,7 +137,6 @@ impl WithdrawalStage {
 
 /// Only an Auto decision with a known outcome can establish eligibility.
 /// Ambiguous screens, fixed rules and voluntary takeovers are separate counts.
-// spec[impl health.review.outcomes] spec[impl health.sample.evidence]
 #[derive(Debug, Default, Serialize)]
 pub struct TechnicalHandoffs {
     pub numerator: u64,
@@ -324,7 +322,6 @@ pub enum FuelGap {
     MissionWorkUntagged,
 }
 
-// spec[impl health.sample.evidence]
 /// One row per recovery attempt, including retries. A closed question
 /// means the panel disappeared. It does not imply an answer or approval.
 #[derive(Debug, Default, Serialize)]
@@ -458,7 +455,6 @@ impl Window {
                         account.verified += 1;
                         series.verified.push(elapsed_ms);
                     }
-                    // spec[impl health.lifecycle.stages]
                     AccountOutcome::Failed | AccountOutcome::WrongAccount => {
                         if outcome == AccountOutcome::WrongAccount {
                             account.wrong_account += 1;
@@ -639,7 +635,6 @@ impl Window {
                 }
                 approvals.untimed += u64::from(review_ms.is_none());
                 if let Some(timing) = timing {
-                    // spec[impl health.review.outcomes]
                     if timing.request_to_write_ms.is_some() || timing.verdict_to_write_ms.is_some()
                     {
                         match (outcome, cause) {
@@ -838,7 +833,6 @@ impl Window {
         let f = &mut self.fuel;
         let classified = f.user_microfuel.saturating_add(f.system_microfuel);
         let total = classified.saturating_add(f.unknown_microfuel);
-        // spec[impl health.fuel.purpose]
         // Only the Mission ID can select both settlement and summary charges.
         if total > 0 && scope.session.is_some() {
             f.ratios_unavailable = Some(FuelGap::DifferentSessionIds);

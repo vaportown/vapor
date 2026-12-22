@@ -158,7 +158,6 @@ pub(super) struct Review {
     confirm: Option<(Choice, Arc<()>)>,
 }
 
-// spec[impl library.reader.summary]
 impl Review {
     pub(super) fn start(value: &Value, page: usize) -> Option<Page> {
         Self {

@@ -201,7 +201,6 @@ pub fn is_question_reply(text: &str) -> bool {
 
 /// Builds the judge prompt only if the current task, request, final
 /// response and matched choices all fit after redaction.
-// spec[impl session.rotation.at-limit]
 #[must_use]
 pub fn followup_prompt(context: &FollowupContext<'_>) -> Option<String> {
     // A restriction or a question can appear anywhere. Share the review
@@ -361,7 +360,6 @@ pub fn parse_followup_verdict(output: &str) -> Result<FollowupVerdict, FollowupV
     if has_hidden_text(&raw.rationale) || has_hidden_text(&raw.prompt) {
         return Err(FollowupVerdictError::HiddenText);
     }
-    // spec[impl typed-prompt.one-line]
     // A closing condition can change the meaning of an instruction. Refuse
     // the whole verdict before stripping a prefix or collapsing whitespace.
     if raw.rationale.chars().count() > MAX_RATIONALE_CHARS
@@ -796,7 +794,6 @@ mod tests {
         assert!(prompt.contains("[redacted]"));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn reviewer_gets_every_matched_choice_or_no_prompt() {
         let mut texts:Vec<_>=(0..7).map(|i|format!(
@@ -830,7 +827,6 @@ mod tests {
         assert!(review(&texts).is_none());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn reviewer_keeps_the_end_of_a_long_request_and_task() {
         let long = format!(
@@ -857,7 +853,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_review_must_keep_constraints_in_the_middle_of_each_current_field() {
         let middle = |before, after| {
@@ -904,7 +899,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recent_context_cannot_crowd_out_a_current_answer() {
         let history = "b".repeat(1500);
@@ -952,7 +946,6 @@ mod tests {
         assert!(clipped.chars().count() < 8_200);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn verdict_never_truncates_a_qualification_or_accepts_conflicting_fields() {
         let instruction = format!(

@@ -143,7 +143,6 @@ impl Passage {
     }
 }
 
-// spec[ref search.index.local]
 // One approved checkout and embedding model. Replace every location and
 // review decision on each scan, even if all vectors have reusable keys.
 struct Guide {
@@ -327,7 +326,6 @@ fn start_pass(db: &VaporStore) -> String {
     run.id
 }
 
-// spec[verify field.agents.visibility+2]
 // The host selects pins and purpose. A passage cannot supply a reference,
 // change the purpose, or authorize the reader.
 fn field(guide: &Guide, revoke: bool) {
@@ -464,7 +462,6 @@ fn field(guide: &Guide, revoke: bool) {
     assert_eq!(matched.rows[0].receipt, claim);
     assert_eq!(matched.rows[0].witnesses, page.rows[0].witnesses);
 
-    // spec[verify field.agents.visibility+2]
     // The third pin is the only match. Ranked results begin with it, but
     // the continuation depends on the number of pins, even for an empty page.
     query.order = EvidenceOrder::Relevance;
@@ -509,7 +506,6 @@ fn field(guide: &Guide, revoke: bool) {
     assert!(guide.find("Latercanary").is_empty());
 }
 
-// spec[ref field.memory.record]
 // Vary both sides of the guide's claim. Use distinct saved observations so
 // an invalid reference or a duplicate cannot stand in for the count limit.
 fn check_evidence_limit(observation: &MemoryWrite, claim: &MemoryWrite) {
@@ -583,7 +579,6 @@ fn check_evidence_limit(observation: &MemoryWrite, claim: &MemoryWrite) {
     }
 }
 
-// spec[ref field.memory.record]
 // Decode the two published requests as data. Never run a guide command or
 // send a write to the person's host.
 fn guide_writes() {

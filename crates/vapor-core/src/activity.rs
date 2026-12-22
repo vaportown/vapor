@@ -472,8 +472,6 @@ const fn p(
 
 /// The phrase table. MCP calls and unknown tools use `Other`, with `{o}` the server and
 /// tool name, or the native name.
-// spec[impl session.activity.standard-phrases]
-// spec[impl session.activity.unknown-tool]
 pub const PHRASES: &[Phrases] = &[
     p(
         ToolKind::Read,
@@ -679,11 +677,6 @@ const MORE_KEY_PREFIXES: &[&str] = &[
 
 /// The activity line for the open turn's steps. Its `rev` is zero; pass it through
 /// [`revise`] with the line shown before to number it and to hold a thinking headline.
-// spec[impl session.activity.no-model]
-// spec[impl session.activity.deterministic]
-// spec[impl session.activity.bounded]
-// spec[impl session.activity.thinking-first]
-// spec[impl session.activity.tools-summarized]
 #[must_use]
 pub fn build(input: &ActivityInput<'_>) -> ActivityText {
     let headline = headline(input.steps, input.now_ms);
@@ -1450,7 +1443,6 @@ fn elapsed(ms: i64) -> String {
 /// subcommand and the argument reads as one, with
 /// "+{n}" for further pipeline stages. Never an argument value, a flag, a path, or an
 /// environment assignment. At most [`COMMAND_LIMIT`] characters.
-// spec[impl session.activity.no-arguments]
 #[must_use]
 pub fn command_display(command: Option<&str>, label: Option<&str>) -> Option<String> {
     if let Some(label) = label_display(within_cap(label)) {
@@ -1897,8 +1889,6 @@ fn sanitize(text: &str) -> String {
 /// file name, and secrets redacted. Credentials written in prose with no `=` or `:`
 /// ("the password is hunter2") are beyond these rules; they are caught only when they
 /// look random or carry a known key prefix.
-// spec[impl session.activity.no-arguments]
-// spec[impl session.activity.redacted]
 fn clean(text: &str) -> String {
     // URLs first, so a credential name in a URL's user part cannot swallow its `@`; then
     // named values, while their quotes mark where they end; then paths and hosts written

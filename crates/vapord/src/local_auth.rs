@@ -61,7 +61,6 @@ use axum::{
 };
 use std::sync::Arc;
 
-// spec[ref field.agents.visibility+2]
 pub(crate) async fn person_only(
     State(state): State<DaemonState>,
     Extension(guard): Extension<Arc<Guard>>,

@@ -168,7 +168,6 @@ mod tests {
 
     mod writing;
 
-    // spec[verify ui.action.check-before-repeat]
     #[test]
     fn rejection_leads_with_the_result_and_timeout_requires_review() {
         let error = LaunchFailure::http(400, b"Choose a project.\n");

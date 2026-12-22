@@ -186,7 +186,6 @@ def check_person_mailbox(vapor, project, environment, host_id):
         assert json.loads(settled.stdout) == result
 
 
-# spec[verify files.preview.directory]
 def check_person_directory(vapor, home, environment):
     """Exercise the real default loopback admission and one process-bound handle."""
     root = home / "sample"
@@ -500,7 +499,6 @@ def run(directory, parent_namespace):
                     "Vapor: " + PASSAGE
                 ]
                 assert ADJACENT.encode() not in (home / "input").read_bytes()
-                # spec[verify list.one]
                 if person_cli:
                     # Keep this synthetic wrapper only after its disclosure is settled.
                     code, tasks = request("/v1/tasks", bearer=token)

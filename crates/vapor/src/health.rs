@@ -131,7 +131,6 @@ impl Request {
         let health = Development::local().ok_or("Cannot find the local Vapor state folder")?;
         match self {
             Self::Development(enabled) => {
-                // spec[impl health.development.local]
                 crate::client::require_person_context("Changing Health capture").map_err(|reason| {
                     format!("{reason}. In Vapor for Mac, look for local measurements under Settings > General. You can also use a terminal outside a Vapor session.")
                 })?;
@@ -175,7 +174,6 @@ struct Snapshot {
     development: Report,
 }
 
-// spec[impl health.sample.evidence] spec[impl health.session.work]
 #[derive(Serialize)]
 struct ScreenLabelCoverage {
     classified_share: Fraction,
@@ -289,7 +287,6 @@ fn bounded_latency(lower: &Distribution, upper: &Distribution) -> String {
     }
 }
 
-// spec[impl health.development.revisions]
 fn approval_change(change: &Comparison) -> Option<String> {
     let (name, suffix) = match change.metric {
         Metric::AutoReviewIntervention => ("Handoffs in Auto", "%"),
@@ -328,7 +325,6 @@ fn comparison_line(change: &Comparison, name: &str, suffix: &str) -> String {
     )
 }
 
-// spec[impl health.sample.evidence]
 fn recovery_text(text: &mut String, report: &Report) {
     if report.current.recovery.is_empty() {
         return;
@@ -504,7 +500,6 @@ impl Snapshot {
                 older.build, older.observations
             );
         }
-        // spec[impl health.review.outcomes]
         const NO_APPROVALS: &str = "No matching approval measurements. Vapor measures approvals in sessions you start after turning on measurements.";
         if current.observations == 0 {
             let _ = writeln!(
@@ -519,7 +514,6 @@ impl Snapshot {
             current.observations
         );
         // The failure denominator excludes refusals and changes the client could not confirm.
-        // spec[impl health.delivery.outcomes]
         let changes = &current.account_changes;
         if changes.failure.denominator > 0 || changes.refused > 0 || changes.unconfirmed > 0 {
             let _ = writeln!(text, "Sign-in failure rate  {}", percent(&changes.failure));
@@ -533,7 +527,6 @@ impl Snapshot {
                 "  {} failed, {} wrong {unit}, {} refused, {} unconfirmed",
                 changes.failed, changes.wrong_account, changes.refused, changes.unconfirmed
             );
-            // spec[impl health.lifecycle.stages]
             if let Some(stages) = &changes.last_stage_on_failure {
                 let _ = writeln!(
                     text,
@@ -819,7 +812,6 @@ impl Snapshot {
             dispatches.unconfirmed,
             dispatches.rejected
         );
-        // spec[impl health.delivery.outcomes] spec[impl health.sample.evidence]
         if dispatches.output > 0 || dispatches.attached > 0 {
             let _ = writeln!(
                 text,
@@ -878,7 +870,6 @@ impl Snapshot {
                 );
             }
         }
-        // spec[impl health.fuel.purpose]
         let fuel = &current.fuel;
         match fuel.ratios_unavailable {
             Some(ref gap) => {
@@ -932,7 +923,6 @@ mod tests {
         }
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn codex_comparison_reports_only_turns_with_both_clocks() {
         let mut report = snapshot();
@@ -960,7 +950,6 @@ mod tests {
         }
     }
 
-    // spec[verify health.fuel.purpose]
     #[test]
     fn show_filtered_fuel_without_claiming_a_share_of_mission_work() {
         let mut report = snapshot();
@@ -980,7 +969,6 @@ mod tests {
         assert!(!text.contains("100.0%"));
     }
 
-    // spec[verify health.sample.evidence] spec[verify health.session.work]
     #[test]
     fn screen_label_coverage_distinguishes_absence_ambiguity_and_observed_zero() {
         use serde_json::{json, to_value};
@@ -1078,7 +1066,6 @@ mod tests {
         assert_eq!(read(&report).unwrap()["current"], missing["current"]);
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn screen_label_coverage_rejects_an_overflowing_total() {
         let mut report = snapshot();
@@ -1106,7 +1093,6 @@ mod tests {
         assert!(!text.contains("Calls pending"));
     }
 
-    // spec[verify health.delivery.outcomes]
     #[test]
     fn health_reports_sign_in_outcomes_and_withdrawn_switches_separately() {
         let mut report = snapshot();
@@ -1178,7 +1164,6 @@ mod tests {
         assert!(!text.contains("Sign-in verification"));
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn health_distinguishes_free_pages_from_available_memory() {
         let mut report = snapshot();
@@ -1191,7 +1176,6 @@ mod tests {
         assert!(report.text().contains("3.0 GiB memory available"));
     }
 
-    // spec[verify health.development.revisions]
     #[test]
     fn recovery_separates_silent_submissions_from_decisions_and_human_input() {
         let mut report = snapshot();
@@ -1260,7 +1244,6 @@ mod tests {
         );
     }
 
-    // spec[verify health.development.revisions]
     #[test]
     fn auto_comparisons_keep_handoffs_separate_from_errors_and_omit_sparse_rates() {
         use vapor_store::local_health::Unit;
@@ -1314,7 +1297,6 @@ mod tests {
         assert_eq!(recovery_change(&change), None);
     }
 
-    // spec[verify health.review.outcomes]
     #[test]
     fn unreadable_choices_show_the_reason_for_handoff() {
         let mut report = snapshot();
@@ -1335,7 +1317,6 @@ mod tests {
         assert!(text.contains("  Unreadable choice  5\n    Ambiguous line breaks  2\n    Hidden lines  1\n    Other reasons  1\n    No detail recorded  1"));
     }
 
-    // spec[verify health.review.outcomes]
     #[test]
     fn withdrawals_show_the_last_stage_even_without_a_measured_answer() {
         let mut current = vapor_store::local_health::Window {
@@ -1380,7 +1361,6 @@ mod tests {
         assert!(latency(&d).ends_with("(1 sample)"));
     }
 
-    // spec[verify health.review.outcomes]
     #[test]
     fn empty_approval_history_explains_which_sessions_contribute() {
         let mut report = snapshot();
@@ -1404,7 +1384,6 @@ mod tests {
         assert!(!report.text().contains("No matching approval measurements."));
     }
 
-    // spec[verify health.review.outcomes] spec[verify health.scope.denominated]
     #[test]
     fn distinguish_reviewer_activity_from_approval_and_show_the_technical_rate() {
         let mut snapshot = snapshot();
@@ -1445,7 +1424,6 @@ mod tests {
         }
     }
 
-    // spec[verify health.delivery.outcomes] spec[verify health.sample.evidence]
     #[test]
     fn a_wrapper_and_an_unrelated_client_turn_do_not_supply_launch_timing() {
         let mut report = snapshot();
@@ -1468,7 +1446,6 @@ mod tests {
         assert!(!text.contains("Pane startup"));
     }
 
-    // spec[verify health.delivery.outcomes] spec[verify health.sample.evidence]
     #[test]
     fn launch_stages_preserve_each_origin_and_both_first_token_bounds() {
         use vapor_store::local_health::{DispatchOutcome, Interval, Sample};

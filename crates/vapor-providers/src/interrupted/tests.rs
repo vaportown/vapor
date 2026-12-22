@@ -70,7 +70,6 @@ fn only_a_fresh_terminal_error_can_corroborate_the_final_screen_on_exit() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn late_records_from_a_closed_turn_cannot_erase_an_active_refusal() {
     let event =
@@ -118,7 +117,6 @@ fn late_records_from_a_closed_turn_cannot_erase_an_active_refusal() {
     assert!(codex_turn_failure(&(raw + &lines(&[work, echo]))).is_none());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_refusal_cannot_reopen_an_aborted_or_different_codex_turn() {
     let event =
@@ -279,7 +277,6 @@ fn a_refusal_cannot_reopen_an_aborted_or_different_codex_turn() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_late_error_stays_rejected_through_empty_completions_and_request_echoes() {
     let context = json!({"type":"turn_context","payload":{"turn_id":"current"}});
@@ -354,7 +351,6 @@ fn a_late_error_stays_rejected_through_empty_completions_and_request_echoes() {
     check(&[start, user, abort, next, echo, unnamed], true);
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn the_native_abort_message_and_conflicting_error_ids_block_refusal_replay() {
     let request = codex(
@@ -393,7 +389,6 @@ fn the_native_abort_message_and_conflicting_error_ids_block_refusal_replay() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_disputed_answer_allows_a_visible_limit_to_recap_without_resuming() {
     let end = |message| {
@@ -497,7 +492,6 @@ fn prior_command_exit(ago_ms: u64, process: u32) -> Value {
     )
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn late_codex_command_exits_keep_the_same_turns_usage_limit() {
     let mut rows = vec![
@@ -521,7 +515,6 @@ fn late_codex_command_exits_keep_the_same_turns_usage_limit() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn late_codex_command_exits_allow_rollout_write_skew_and_failed_exit_status() {
     let mut skewed = prior_command_exit(500, 7);
@@ -550,7 +543,6 @@ fn late_codex_command_exits_allow_rollout_write_skew_and_failed_exit_status() {
     assert!(codex_turn_failure(&bad_tail).is_none());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn late_codex_command_exits_require_a_matching_complete_refusal_and_prior_start() {
     let end = codex_quota_end();
@@ -801,7 +793,6 @@ fn codex_response_items_can_supersede_a_refusal_without_a_user_event() {
     );
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn activity_after_a_completion_invalidates_both_failure_and_followup() {
     let completed = codex(
@@ -841,7 +832,6 @@ fn a_codex_failure_waits_for_its_record_terminator() {
     assert!(codex_turn_failure(&format!("{row}\n")).is_some());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn only_a_fresh_interrupted_recap_with_commentary_can_keep_its_review() {
     let prompt = "You are continuing an active coding session in demo after Vapor switched this session to another harness. Recap the last final answer for the person, including results, links, pending work, and any question. Stop after the recap.";
@@ -1324,7 +1314,6 @@ fn claude_recent(rows: &[Value]) -> Option<u32> {
     transient(claude_turn_failure(&lines(rows)))
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn wide_claude_results_cannot_hide_a_question_from_the_retry_reader() {
     let dir = temp_dir("question");
@@ -1360,7 +1349,6 @@ fn wide_claude_results_cannot_hide_a_question_from_the_retry_reader() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn transient_failure_does_not_answer_an_open_claude_form() {
     let failure = api_error(1000, "server_error", Value::Null, json!(503));
@@ -2546,7 +2534,6 @@ fn check(failure: Option<TurnFailure>, now_ms: u64) {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn only_an_ordered_suffix_of_prior_command_exits_preserves_a_refusal(
         times in prop::collection::vec((1_950u64..4_000, 10u64..2_100), 1..6),

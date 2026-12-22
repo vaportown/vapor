@@ -231,7 +231,6 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             break;
         };
-        // spec[impl session.rotation.at-limit]
         // A request, reply, pending question or tool can arrive without a new
         // turn-start event. Use the same activity fence as the failure reader.
         if !found_end {
@@ -542,7 +541,6 @@ impl TurnTail {
 
 /// Widen only when a turn boundary is missing. Never splice two reads
 /// of a changing conversation.
-// spec[impl session.rotation.at-limit]
 pub fn read_turn_tail(provider: ProviderKind, path: &Path) -> std::io::Result<TurnTail> {
     read_window(provider, path, false)
 }
@@ -708,7 +706,6 @@ mod tests {
         assert!(!texts.contains("not public"), "{texts}");
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn native_form_context_binds_visible_answers_only_once() {
         let q = json!([{"id":"first","question":"Which target?"},{"id":"second","question":"Which tests?"}]);
@@ -743,7 +740,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn native_form_context_never_accepts_a_failed_or_ambiguous_result() {
         let ask = |q: Value| json!({"type":"event_msg","payload":{"type":"request_user_input","call_id":"c","questions":q}});
@@ -767,7 +763,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn claude_form_context_requires_answers_to_all_declared_questions() {
         let start =
@@ -851,7 +846,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn native_questions_need_answers_for_the_same_call_and_every_item() {
         let args = json!({"questions":[{"id":"first"},{"id":"second"}]});
@@ -877,7 +871,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn marked_or_unbound_answers_stay_out_of_both_readers() {
         let done = json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Ready."}});
@@ -955,7 +948,6 @@ mod tests {
         check(vec![ask, completion]);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_marked_copy_cannot_be_republished_by_a_second_record() {
         let user =
@@ -990,7 +982,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_public_block_cannot_expose_a_marked_reply_or_its_echo() {
         let user =
@@ -1034,7 +1025,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recovery_keeps_only_matched_choices_across_replayed_messages() {
         let mut rows = vec![
@@ -1092,7 +1082,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn an_async_answer_preserves_the_instructions_that_opened_the_form() {
         let start =
@@ -1163,7 +1152,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn an_async_reply_on_the_next_turn_must_retain_its_request_or_wait() {
         let start =
@@ -1249,7 +1237,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn accepting_a_question_is_not_a_persons_reply() {
         let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"choice","arguments":
@@ -1302,7 +1289,6 @@ mod tests {
         ]));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn malformed_input_after_an_answer_blocks_fallback_to_that_answer() {
         for message in [Value::Null, json!(" "), json!({"unexpected":true})] {
@@ -1316,7 +1302,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn stale_completion_cannot_outrank_new_work_or_an_unanswered_question() {
         let completed = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"Should I run the tests?"}});
@@ -1339,8 +1324,6 @@ mod tests {
         assert!(codex_completed_turn(&lines(&[completed, usage])).is_some());
     }
 
-    // spec[verify session.rotation.at-limit]
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn claude_question_waits_for_a_matching_result_or_a_new_persons_turn() {
         for name in ["AskUserQuestion", "ExitPlanMode"] {
@@ -1445,7 +1428,6 @@ mod tests {
         assert!(claude_completed_turn(&bg).unwrap().has_active_background);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_replay_cannot_replace_a_final_stored_outside_the_completion() {
         let end = |answer: Option<&str>| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","last_agent_message":answer}});
@@ -1472,7 +1454,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn delayed_records_do_not_change_a_completed_request_or_its_recap() {
         let event = |payload: Value| json!({"type":"event_msg","payload":payload});
@@ -1513,7 +1494,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_new_submission_after_abort_does_not_inherit_the_cancelled_question() {
         let event = |payload: Value| json!({"type":"event_msg","payload":payload});
@@ -1535,7 +1515,6 @@ mod tests {
         assert!(!crate::codex::turn_status(&raw).waiting());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_delayed_replay_cannot_replace_a_more_recent_turn_or_claim_new_input() {
         let end = |id: &str, text: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":text}});
@@ -1605,7 +1584,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_disputed_completion_holds_automatic_resume_and_keeps_the_proven_answer() {
         let end = |message: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"abc","last_agent_message":message}});
@@ -1620,7 +1598,6 @@ mod tests {
         assert!(!crate::codex::turn_status(&log).waiting());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_completion_replay_does_not_refresh_the_turn_or_lose_its_answer() {
         let start = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}});
@@ -1675,7 +1652,6 @@ mod tests {
         assert_eq!(turns.last().unwrap().text, "New result.");
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_replayed_answer_cannot_turn_an_unrelated_completion_into_a_persons_request() {
         let start =
@@ -1720,7 +1696,6 @@ mod tests {
         assert!(!turn.recent_turns.iter().any(|t| t.text.contains("Desktop")));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_marked_restatement_of_the_question_blocks_the_native_result() {
         let end = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","last_agent_message":"Build passed."}});
@@ -1750,7 +1725,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn unrelated_completion_cannot_borrow_an_answer_or_request_from_a_different_turn() {
         let start = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"one"}});
@@ -1760,7 +1734,6 @@ mod tests {
         assert!(codex_completed_turn(&lines(&[start, user, answer, end])).is_none());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_replayed_marker_in_a_clipped_tail_does_not_prove_the_turn_start() {
         let start =
@@ -1782,7 +1755,6 @@ mod tests {
         assert!(known(&[end("a"), start("b")]));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn large_outputs_preserve_the_whole_exchange_for_review() {
         let path =
@@ -1857,7 +1829,6 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_rejected_end_retracts_its_answer_from_the_review_too() {
         let path =
@@ -1902,7 +1873,6 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_large_last_tool_result_can_finish_writing_before_a_visible_limit() {
         let path =
@@ -1940,7 +1910,6 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_long_rollout_cannot_make_an_evicted_completion_new_again() {
         use std::io::Write;
@@ -1985,7 +1954,6 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_clipped_replay_cannot_attach_to_a_newer_request() {
         let path =
@@ -2046,7 +2014,6 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_wide_turn_still_pairs_the_question_and_the_request_with_its_answer() {
         let path = std::env::temp_dir().join(format!("vapor-wide-{}.jsonl", rand::random::<u64>()));
@@ -2113,7 +2080,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn codex_completion_binds_a_request_recorded_only_in_response_items() {
         let mut data = lines(&[
             json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check the build."}]}}),
@@ -2128,7 +2094,6 @@ mod tests {
         assert!(codex_completed_turn(&data).is_none());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn codex_completion_never_borrows_a_request_from_an_earlier_turn() {
         let rows = [
@@ -2142,7 +2107,6 @@ mod tests {
         assert_eq!(turn.assistant_response, "Current result.");
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn codex_completion_accepts_a_final_response_item_without_an_agent_event() {
         let mut rows = [
@@ -2228,7 +2192,6 @@ mod tests {
 
     mod antigravity;
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn corrections_retain_the_current_requests_in_order_outside_the_history_limit() {
         let start =
@@ -2266,7 +2229,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
-        // spec[verify session.rotation.at-limit]
         #[test]
         fn a_rejected_form_cannot_be_reopened_by_a_replayed_reply(
             cancelled in any::<bool>(), delayed in any::<bool>(),

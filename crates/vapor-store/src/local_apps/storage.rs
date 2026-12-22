@@ -125,7 +125,6 @@ fn load(db: &Connection) -> Result<Library> {
     })
 }
 
-// spec[impl app.revision.update]
 pub fn check_version(db: &Connection, release: &AppRelease) -> Result<()> {
     let previous: Option<(u32, String)> = db
         .query_row(

@@ -40,7 +40,6 @@ pub(super) enum WriteKind<'a> {
 // Time in the queue counts toward the write limit. On shutdown, cap
 // approvals, switches and recovery observations at the same deadline. A retry already in progress
 // can use the remaining drain time, even if it started before shutdown.
-// spec[impl health.review.outcomes]
 pub(super) fn write_queued(
     mut append: impl FnMut() -> Result<bool, String>,
     elapsed: impl Fn() -> Duration,
@@ -74,7 +73,6 @@ pub(super) fn write_queued(
 /// wrappers. Retry only a typed busy result before attaching the PTY.
 /// A disabled or unreadable store still means no observer. No samples
 /// exist until this process acquires the current opt-in generation.
-// spec[impl health.development.local] spec[impl health.sample.evidence]
 pub(super) fn open_for_session<T>(
     mut open: impl FnMut() -> Result<Option<T>, String>,
     elapsed: impl Fn() -> Duration,

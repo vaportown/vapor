@@ -91,7 +91,6 @@ async fn fixture(dir: &Path, persist: bool) -> (DaemonState, AccountRecord, Leas
     (state, account, lease)
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom] spec[verify helper.leased+2]
 #[tokio::test]
 async fn automatic_summary_can_share_only_a_verified_idle_login() {
     let dir = tempfile::tempdir().unwrap();
@@ -129,7 +128,6 @@ async fn automatic_summary_can_share_only_a_verified_idle_login() {
     assert!(automatic(None).await.is_none(), "unverified listener");
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn restart_requires_the_same_login_a_fresh_meter_and_a_live_wrapper() {
     let dir = tempfile::tempdir().unwrap();
@@ -206,7 +204,6 @@ async fn restart_requires_the_same_login_a_fresh_meter_and_a_live_wrapper() {
     );
 }
 
-// spec[verify helper.headroom] spec[verify summary.turn.automatic]
 #[tokio::test]
 async fn the_last_holder_to_go_idle_allows_the_summary_and_changes_the_forecast_evidence() {
     let dir = tempfile::tempdir().unwrap();
@@ -258,7 +255,6 @@ async fn the_last_holder_to_go_idle_allows_the_summary_and_changes_the_forecast_
     );
 }
 
-// spec[verify helper.headroom]
 #[tokio::test]
 async fn missing_or_invalid_login_evidence_does_not_make_an_open_lease_available() {
     let dir = tempfile::tempdir().unwrap();
@@ -292,7 +288,6 @@ async fn missing_or_invalid_login_evidence_does_not_make_an_open_lease_available
     assert!(!local.same_summary_owner(&changed, &binding));
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn missing_attention_is_not_an_explicit_idle_prompt() {
     let dir = tempfile::tempdir().unwrap();
@@ -315,7 +310,6 @@ async fn missing_attention_is_not_an_explicit_idle_prompt() {
     );
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test]
 async fn a_turn_starting_during_consent_cannot_reserve_fuel() {
     let dir = tempfile::tempdir().unwrap();
@@ -365,7 +359,6 @@ async fn a_turn_starting_during_consent_cannot_reserve_fuel() {
     assert_eq!(result, Err("capacity"));
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn a_new_lease_during_the_final_prompt_check_defers_the_reservation() {
     let dir = tempfile::tempdir().unwrap();
@@ -407,7 +400,6 @@ async fn a_new_lease_during_the_final_prompt_check_defers_the_reservation() {
     assert_eq!(admitted, Ok("reserved"));
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn idle_status_can_arrive_before_the_empty_prompt_report() {
     let dir = tempfile::tempdir().unwrap();
@@ -430,7 +422,6 @@ async fn idle_status_can_arrive_before_the_empty_prompt_report() {
     );
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn a_prompt_in_flight_between_approval_polls_can_complete_the_forecast() {
     let dir = tempfile::tempdir().unwrap();
@@ -447,7 +438,6 @@ async fn a_prompt_in_flight_between_approval_polls_can_complete_the_forecast() {
     assert!(capacity.is_some(), "missed the in-flight empty prompt");
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn a_withdrawal_during_prompt_confirmation_prevents_the_call() {
     check_prompt_change(true).await;
@@ -534,7 +524,6 @@ async fn check_prompt_change(forget: bool) {
     assert_eq!(outcome, Err("withdrawn"));
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn a_stale_idle_prompt_needs_a_new_authenticated_poll_before_the_forecast() {
     use crate::session_approval::input::expire_test_prompt;

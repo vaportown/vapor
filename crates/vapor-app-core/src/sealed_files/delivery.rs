@@ -49,8 +49,6 @@ impl Client<'_> {
     }
 
     /// Seal one admitted file offline. No request is made until send_file.
-    // spec[impl files.sync.only-vapor-files]
-    // spec[impl files.sync.encrypted-blocks+2]
     pub fn stage_file(
         &self,
         origin: Origin<'_>,
@@ -170,7 +168,6 @@ impl Client<'_> {
     /// Publish this transfer and reconcile one journal turn. Reuse the same
     /// anchor after an interruption. If a writer has an earlier pending edit,
     /// send that edit first and retry. A later edit stays queued.
-    // spec[impl crypto.sync.opaque-keys-and-blobs]
     pub fn send_file(
         &self,
         origin: Origin<'_>,

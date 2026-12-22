@@ -1712,7 +1712,6 @@ impl LivePty {
             // screen at the start. On close, compare the full menu or the
             // client's work state again. A split cursor control can also
             // leave a grid unchanged outside synchronized updates.
-            // spec[impl approval-request.reread]
             if self.approval_progress.as_ref().is_some_and(|frame| {
                 match self.screen.synchronized_since() {
                     Some(epoch) => frame.epoch != epoch,
@@ -1766,7 +1765,6 @@ impl LivePty {
         }
     }
 
-    // spec[impl health.review.outcomes]
     fn start_review_clock(
         &self,
         health: &health::Health,
@@ -2108,8 +2106,6 @@ impl LivePty {
         }
     }
 
-    // spec[impl notification.needs-you.withdrawn]
-    // spec[impl approval-request.review-not-needs-you]
     fn sync_permission<W: Write>(
         &self,
         tracker: &mut StatusTracker,
@@ -2368,7 +2364,6 @@ impl LivePty {
         }
     }
 
-    // spec[impl session.rotation.at-limit]
     fn limit_activity_allows(&self, cls: ScreenClassification) -> bool {
         if self.provider == ProviderKind::Claude
             && matches!(
@@ -3789,7 +3784,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Codex draws an idle editor before it has configured the session.
         // Enter on that screen queues even a /btw command as a follow-up.
         // A prompt supplied at launch owns the first turn.
-        // spec[impl session.commands.durable+2]
         let mut awaiting_codex_launch = !adopted
             && active.provider == ProviderKind::Codex
             && self
@@ -3920,7 +3914,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Whether the client's output reached its end after the client exited.
         let mut output_ended = true;
         let exit_code = loop {
-            // spec[impl mission.fuel.stop]
             // Only this wrapper owns the child handles. Stop even while
             // the client is busy, before forwarding input or a follow-up.
             if self.config.fuel_stop_due(&mut fuel_check) {
@@ -6362,7 +6355,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let agy_id = (active.provider == ProviderKind::Antigravity)
             .then(|| vapor_vt::antigravity_limit_id(&active.screen))
             .flatten();
-        // spec[impl session.rotation.at-limit]
         // A limit on one Claude model stays with the session: a harness whose meter for
         // that model is full would stop it again at once.
         // Only a model limit restricts the replacement. Claude's all-model menu names no
@@ -6386,7 +6378,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // A canceled switch can reflect another write to the log, a
                 // key, or even EOF. Keep cleanup, but don't announce recovery
                 // over the same refusal or after the terminal closed.
-                // spec[impl session.rotation.at-limit]
                 RotationEffect::EmitOsc7501 { .. } | RotationEffect::ShowInlineNotice { .. }
                     if outcome == WalkOutcome::Withdrawn
                         && (active.eof_seen
@@ -7406,7 +7397,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .then(|| provider_config_dir(&account, ProviderKind::Claude))
             .flatten()
             .map(|profile| claude::conversation_ids(&profile, &self.config.cwd));
-        // spec[impl files.agents.scoped-access]
         // The first report enrolls the wrapper. Finish launch checks first, then
         // give the initial client the same session identity as a replacement.
         // A child cannot inherit an environment change after spawn.
@@ -7851,7 +7841,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 home.as_deref().map(Path::new),
             );
         }
-        // spec[impl naming.compat.features]
         // Choose one reviewer for this child. A reconnect can affect the next
         // launch, but a prompt the installed hook deferred stays with the person.
         let mut review_route = if owned_auto_review
@@ -7891,7 +7880,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 /// `extra_args` on replacement launches so a rotated client opens at an empty prompt and
 /// takes Vapor's staged handoff instead of replaying the first turn's prompt or failing to
 /// resume another profile's conversation ID.
-// spec[impl session.rotation.at-limit]
 fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<String>> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum CodexSubcommand {
@@ -8095,7 +8083,6 @@ impl ScreenView {
         self.dialog == Some(vapor_vt::ClientDialog::Question)
     }
 
-    // spec[impl approval-request.reread]
     /// Even a queued frame can contain the first bytes of a question.
     /// Start tracking before supervision. Only confirmed progress or
     /// leaving this client clears the input boundary.
@@ -9344,7 +9331,6 @@ fn is_codex_warning(cls: ScreenClassification) -> bool {
 /// Count time with a complete picker. Pause through short split redraws,
 /// preserving the original input boundary. A different menu or a longer
 /// disappearance must earn the full settle time again.
-// spec[impl session.rotation.at-limit]
 struct WarningSelection {
     generation: u64,
     since: Instant,
@@ -9578,7 +9564,6 @@ enum SwitchMiss {
     ModelChange,
 }
 
-// spec[impl session.rotation.none-left]
 fn rotation_wait_notice(wait: Duration, misses: &[(String, SwitchMiss)]) -> String {
     let why = if misses
         .iter()
@@ -9591,7 +9576,6 @@ fn rotation_wait_notice(wait: Duration, misses: &[(String, SwitchMiss)]) -> Stri
     format!("\r\n[vapor] {why} {}.\r\n", wait_words(wait))
 }
 
-// spec[impl session.rotation.none-left]
 /// What a session that stays at its limit tells the person: the limit, what became of each
 /// harness the rotation tried, and, for a limit on one model, that another model still
 /// works on this harness.
@@ -10047,7 +10031,6 @@ mod tests {
 
     #[test]
     fn a_policy_change_during_account_lookup_retires_the_queued_judge() {
-        // spec[verify approval-request.reread]
         for lookup_failed in [false, true] {
             for updates in [&[][..], &[false], &[false, true]] {
                 let gate = SessionApproval::new(true);
@@ -10086,7 +10069,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn retired_review_does_not_queue_a_late_result() {
         for change_policy in [false, true] {
@@ -10126,7 +10108,6 @@ mod tests {
 
     #[test]
     fn only_a_pending_request_can_start_a_judge_after_lookup() {
-        // spec[verify approval-request.reread]
         let gate = SessionApproval::new(true);
         let pending = std::cell::Cell::new(true);
         let result = judge_with_accounts(
@@ -10440,7 +10421,6 @@ mod tests {
 
     #[test]
     fn codex_writer_retries_survive_only_a_split_redraw_of_the_same_limit() {
-        // spec[verify session.rotation.at-limit]
         let screen = ScreenClassification::Codex;
         let refusal = screen(CodexState::UsageLimitRefusal);
         let partial = screen(CodexState::Unknown);
@@ -10627,7 +10607,6 @@ mod tests {
         ]
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn an_antigravity_quota_refusal_starts_rotation() {
         let mut screen = VtScreen::new(12, 54, SCREEN_SCROLLBACK);
@@ -10933,7 +10912,6 @@ mod tests {
     #[test]
     fn a_request_answered_just_before_the_client_exits_is_reported_approved() {
         // The client takes Vapor's Enter, shows its prompt, and exits at once.
-        // spec[verify health.review.outcomes]
         let dir = tempfile::tempdir().unwrap();
         let store = vapor_store::local_health::Development::in_state(dir.path());
         store.configure(true).unwrap();
@@ -11027,7 +11005,6 @@ mod tests {
 
     #[test]
     fn an_enter_whose_write_failed_is_not_reported_approved() {
-        // spec[verify health.review.outcomes]
         use vapor_store::local_health::{Development, ReviewCause, Scope};
         let dir = tempfile::tempdir().unwrap();
         let store = Development::in_state(dir.path());
@@ -11282,7 +11259,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify notification.needs-you.detected]
     fn named_status_clear_preserves_an_unrelated_question() {
         let dir = tempfile::tempdir().unwrap();
         let question = "\x1b]7501;state=blocked:kind=question:id=checks/ask:msg=Q29uZmlybT8=\x07";
@@ -11414,7 +11390,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn claude_handoff_never_uses_a_neighbours_only_recent_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -11475,7 +11450,6 @@ mod tests {
         assert_eq!(reader.resolve_path(Instant::now()), None);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn an_antigravity_replacement_keeps_the_current_conversations_work() {
         let dir = tempfile::tempdir().unwrap();
@@ -11605,7 +11579,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn an_interrupted_antigravity_switch_waits_for_a_different_refusal() {
         let mut limit = AntigravityLimit::default();
@@ -11757,7 +11730,6 @@ mod tests {
 
     #[test]
     fn health_reports_an_expired_answer_without_a_write_latency() {
-        // spec[verify health.review.outcomes]
         let dir = tempfile::tempdir().unwrap();
         let store = vapor_store::local_health::Development::in_state(dir.path());
         store.configure(true).unwrap();
@@ -11819,7 +11791,6 @@ mod tests {
         )
     }
 
-    // spec[verify health.review.outcomes]
     #[test]
     fn health_times_the_next_request_from_its_first_complete_frame() {
         use crate::approvals::ApprovalMode;
@@ -11898,7 +11869,6 @@ mod tests {
         ]
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn reread_progress_before_a_quick_follow_up_after_input() {
         use crate::approvals::{ApprovalMode, ApproverStep};
@@ -11951,7 +11921,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
     #[test]
     fn confirmed_progress_between_identical_requests_requires_a_fresh_review() {
         use crate::approvals::{ApprovalMode, ApproverStep};
@@ -11995,7 +11964,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
     #[test]
     fn a_complete_reply_seen_before_the_deadline_can_finish_its_reread() {
         use crate::approvals::ApproverStep;
@@ -12034,7 +12002,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
     #[test]
     fn a_late_or_changing_reply_cannot_extend_the_answer_deadline() {
         use crate::approvals::ApproverStep;
@@ -12071,7 +12038,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
     #[test]
     fn the_next_command_can_confirm_an_on_time_reply_without_reusing_its_verdict() {
         use crate::approvals::ApproverStep;
@@ -12099,7 +12065,6 @@ mod tests {
         assert_ne!(done.judge.unwrap().0, done.records[0].approval_id);
     }
 
-    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
     #[test]
     fn a_progress_wake_cannot_confirm_a_flash_or_spin_on_queued_output() {
         use crate::approvals::ApproverStep;
@@ -12147,10 +12112,8 @@ mod tests {
         assert!(approver.current_record().is_some());
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn synchronized_redraws_cannot_starve_an_unchanged_menu_or_its_confirmation() {
-        // spec[verify health.review.outcomes]
         use crate::approvals::{ApprovalMode, ApproverStep};
         let (mut pty, _reader, _written, pace) = idle_handoff_client();
         for (provider, menu, work, idle) in approval_screens() {
@@ -12193,7 +12156,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn a_redraw_cannot_hide_a_visible_change_before_it_started() {
         use crate::approvals::{ApprovalMode, ApproverStep};
@@ -12225,7 +12187,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn a_hidden_clear_starts_the_gap_only_when_the_clear_is_visible() {
         use crate::approvals::{ApprovalMode, ApproverStep};
@@ -12266,7 +12227,6 @@ mod tests {
             .replace("   ls\r", "   cargo check\r")
     }
 
-    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
     #[test]
     fn unconfirmed_progress_keeps_input_on_a_settling_menu() {
         use crate::approvals::ApprovalMode;
@@ -12356,7 +12316,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn a_status_counter_cannot_starve_a_stable_replacement() {
         use crate::approvals::{ApprovalMode, ApproverStep};
@@ -12401,7 +12360,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.once-only]
     #[test]
     fn a_fleeting_second_menu_cannot_confirm_an_answer_or_restore_a_verdict() {
         use crate::approvals::{ApprovalMode, ApproverStep};
@@ -12461,7 +12419,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn a_queued_or_coalesced_clear_cannot_lose_control_of_a_menu() {
         use crate::approvals::{ApprovalMode, ApproverStep};
@@ -12549,7 +12506,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn a_queued_frame_cannot_confirm_enter_by_showing_a_different_menu() {
         use crate::approvals::{ApprovalMode, ApproverStep};
@@ -12594,7 +12550,6 @@ mod tests {
         }
     }
 
-    // spec[verify health.review.outcomes]
     #[test]
     fn split_controls_do_not_starve_an_unchanged_work_screen() {
         use crate::approvals::ApproverStep;
@@ -12643,7 +12598,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn hidden_work_cannot_confirm_an_answer_or_start_an_identical_review() {
         use crate::approvals::{ApprovalMode, ApproverStep};
@@ -12700,7 +12654,6 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn split_menu_redraws_keep_one_review_until_a_settled_work_frame() {
         use crate::approvals::{ApprovalMode, ApproverStep};
@@ -12763,7 +12716,6 @@ mod tests {
         assert_eq!(written.text(), "");
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn launch_questions_retire_a_review_even_when_the_client_never_redraws_again() {
         use vapor_vt::samples::{CLAUDE_ACCOUNT_COPY_QUESTION, CLAUDE_FOLDER_QUESTION};
@@ -12783,7 +12735,6 @@ mod tests {
 
     #[test]
     fn an_empty_redraw_before_the_approval_write_keeps_one_answer() {
-        // spec[verify approval-request.reread]
         let (mut pty, reader, written, _) = idle_handoff_client();
         let start = Instant::now();
         let mut approver = approved_sample(&mut pty, start, Pace::default().faster(5));
@@ -12822,7 +12773,6 @@ mod tests {
 
     #[test]
     fn menu_input_after_reading_the_choice_stops_the_write() {
-        // spec[verify approval-request.reread]
         let (pty, _reader, written, _) = idle_handoff_client();
         let router = InputRouter::new(Arc::clone(&pty.writer));
         for (input, person) in [
@@ -12917,7 +12867,6 @@ mod tests {
 
     #[test]
     fn progress_while_the_replacement_asks_for_capabilities_keeps_the_original() {
-        // spec[verify session.rotation.at-limit]
         struct Reply(Option<Box<dyn FnOnce() + Send>>);
         impl Write for Reply {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -13216,7 +13165,6 @@ mod tests {
 
     #[test]
     fn claude_limit_dialog_with_native_dialog_open_rotates_and_steps_to_wait() {
-        // spec[verify session.rotation.at-limit]
         // Claude Code emits `OSC 7501 state=blocked:app=claude-code:msg=dialog open`
         // (base64 `ZGlhbG9nIG9wZW4=`) when its modal limit dialog is visible.
         const DIALOG_OPEN: &[u8] =
@@ -13374,7 +13322,6 @@ mod tests {
 
     #[test]
     fn claude_limit_menu_outlasts_background_work_after_the_grace_period() {
-        // spec[verify session.rotation.at-limit]
         // Regression: a Claude session stopped at its model limit while background agents
         // and shells kept reporting work. Every agent had stopped at the same limit, yet the
         // working report held the session on the menu with a harness free to take over.
@@ -13446,7 +13393,6 @@ mod tests {
 
     #[test]
     fn codex_limit_notice_outlasts_background_work_after_the_grace_period() {
-        // spec[verify session.rotation.at-limit]
         // Regression: two Codex sessions stopped at a weekly limit mid-turn while sub-agents
         // and a background terminal kept sending `state=working`. The screen read as the
         // usage-limit notice, yet each report marked the frame stale and the session waited
@@ -13504,7 +13450,6 @@ mod tests {
 
     #[test]
     fn claude_client_reset_wait_outlasts_background_work_after_the_grace_period() {
-        // spec[verify session.rotation.at-limit]
         // Regression: Claude Code 2.1.332+ draws `ClientResetWait` instead of `LimitDialog`
         // at a usage limit, so background workflows/agents sending `state=working` held the
         // session indefinitely because only `LimitDialog` had the grace override.
@@ -13543,7 +13488,6 @@ mod tests {
 
     #[test]
     fn claude_dialog_open_still_blocks_idle_composer_limits_and_non_dialog_blocks() {
-        // spec[verify session.rotation.at-limit]
         const DIALOG_OPEN: &[u8] =
             b"\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07";
         const WORKING_BG: &[u8] = b"\x1b]7501;state=working:id=bg\x07";
@@ -13851,7 +13795,6 @@ mod tests {
 
     #[test]
     fn a_new_transcript_limit_after_native_progress_needs_no_redraw() {
-        // spec[verify session.rotation.at-limit]
         let (mut pty, _tx, _, _) = idle_handoff_client();
         pty.provider = ProviderKind::Codex;
         pty.draw(b"\x1b[2J\x1b[HUnrecognized layout");
@@ -13867,7 +13810,6 @@ mod tests {
 
     #[test]
     fn the_last_replacement_check_consumes_output_queued_while_reading_the_original() {
-        // spec[verify session.rotation.at-limit]
         for late in [
             PtyEvent::Output(b"\x1b]7501;state=working\x07".to_vec()),
             PtyEvent::Output(b"\x1b]7501;state=blocked:kind=question\x07".to_vec()),
@@ -13896,7 +13838,6 @@ mod tests {
         }
     }
 
-    // spec[verify mission.fuel.stop]
     #[test]
     fn a_fuel_stop_interrupts_admission_before_the_replacement_is_ready() {
         let (mut pty, sender, written, _) = idle_handoff_client();
@@ -13925,7 +13866,6 @@ mod tests {
 
     #[test]
     fn replacement_admission_waits_for_the_clients_busy_or_blocked_report_to_clear() {
-        // spec[verify session.rotation.at-limit]
         for state in ["working", "blocked:kind=question"] {
             for recovers in [false, true] {
                 let (mut pty, tx, output, _) = idle_handoff_client();
@@ -14272,7 +14212,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// spec[verify session.primer.given]
     #[test]
     fn a_wrapped_client_gets_the_primer_unless_it_is_switched_off() {
         let dir = unique_temp_dir("claude-primer");
@@ -14491,7 +14430,6 @@ mod tests {
         }
     }
 
-    // spec[verify naming.compat.features]
     #[test]
     fn a_session_switch_without_hook_capability_keeps_terminal_review() {
         let claude = claude_account(
@@ -15777,7 +15715,6 @@ fi
                 .join(format!("{}.jsonl", source.id))
         );
 
-        // spec[verify mission.fuel.stop]
         // A started, B could not exec, and C started. Only A and C have
         // transcripts to price. Use the same isolated home and model offer.
         let pool = LocalPoolStore::in_memory();
@@ -15829,7 +15766,6 @@ fi
 
     #[test]
     fn codex_writer_rechecks_an_interrupted_tree_once_and_respects_a_complete_scan() {
-        // spec[verify session.rotation.at-limit]
         let dir = unique_temp_dir("codex-writer");
         let sessions = dir.join("sessions");
         fs::create_dir_all(&sessions).unwrap();
@@ -16449,7 +16385,6 @@ esac
 
     #[test]
     fn codex_resume_and_fork_args_are_dropped_on_replacement_spawn() {
-        // spec[verify session.rotation.at-limit]
         let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
         let cases: &[(&[&str], Option<&[&str]>)] = &[
             (
@@ -16643,7 +16578,6 @@ esac
 
     #[test]
     fn codex_resume_session_rotates_to_alternate_codex_harness_without_resume_args() {
-        // spec[verify session.rotation.at-limit]
         let dir = unique_temp_dir("codex-resume-rotation");
         let cfg_a = dir.join("codex-a");
         let cfg_b = dir.join("codex-b");
@@ -16779,7 +16713,6 @@ esac
     /// became of each harness tried, and the way out a model limit leaves open.
     #[test]
     fn a_failed_rotation_says_what_each_harness_did_and_how_to_keep_working() {
-        // spec[verify session.rotation.none-left]
         let fable = LimitedModel::Named("Fable".into());
         let tried = |pairs: &[(&str, SwitchMiss)]| -> Vec<(String, SwitchMiss)> {
             pairs.iter().map(|(l, m)| ((*l).to_string(), *m)).collect()

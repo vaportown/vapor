@@ -40,7 +40,6 @@ time.sleep(8)
 """
 
 
-# spec[verify view.browser.pin]
 def replay(vapor, home, env, account, frame, request, running, person):
     assert env["VAPOR_DAEMON_URL"] == "unix://" + str(home / "host.sock")
     assert request("/v1/accounts", account)[0] // 100 == 2

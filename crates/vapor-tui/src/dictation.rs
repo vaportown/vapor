@@ -651,7 +651,6 @@ echo '{"kind":"final","text":"the build"}'"#;
         assert_eq!(body["transcript"], "First discussion.");
     }
 
-    // spec[verify app.notes.transcribe]
     #[test]
     fn the_meeting_helper_receives_start_and_finish_and_sends_only_confirmed_words() {
         use crate::app::panel::Request;

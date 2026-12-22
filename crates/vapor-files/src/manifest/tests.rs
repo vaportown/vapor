@@ -85,7 +85,6 @@ fn durable_notice(db: &mut Connection, id: &FileId, updated_ms: i64) -> i64 {
     cycle
 }
 
-// spec[verify files.delete.person-or-rule] spec[verify files.reference.revives]
 #[test]
 fn independent_field_versions_and_device_pins_protect_the_bytes() {
     let mut db = database();
@@ -112,7 +111,6 @@ fn independent_field_versions_and_device_pins_protect_the_bytes() {
     assert!(get(&db, id).unwrap().unwrap().trash.is_none());
 }
 
-// spec[verify files.delete.through-trash]
 #[test]
 fn only_a_durably_shown_current_cycle_ages_into_a_local_tombstone() {
     let mut db = database();
@@ -147,7 +145,6 @@ fn only_a_durably_shown_current_cycle_ages_into_a_local_tombstone() {
     );
 }
 
-// spec[verify files.delete.mass-pause]
 #[test]
 fn the_pause_captures_a_burst_and_an_old_confirmation_cannot_authorize_the_next_file() {
     let mut db = database();

@@ -8,7 +8,6 @@ use vapor_search::vector::{cosine_similarity_int8, hamming_distance_256, two_pas
 type Candidate<'a> = (&'a str, &'a [i8; 256], &'a [u8; 32]);
 
 // Keep a full stable sort as an independent reference at the pool boundary.
-// spec[verify search.rank.fused]
 fn compare(rows: &[Candidate<'_>], q: &[i8; 256], bits: &[u8; 32], cap: usize) {
     let mut order: Vec<_> = (0..rows.len()).collect();
     order.sort_by_key(|&i| (hamming_distance_256(bits, rows[i].2), rows[i].0));

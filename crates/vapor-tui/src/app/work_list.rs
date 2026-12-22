@@ -62,7 +62,6 @@ pub fn scheduled_in_display_order(missions: &[Mission]) -> impl Iterator<Item = 
 }
 
 /// The CLI expands the schedule when no pending work takes precedence.
-// spec[impl mission.reader.latest]
 pub fn scheduled_status(m: &Mission) -> Option<&'static str> {
     use vapor_proto::missions::MissionStatus;
     Some(match m.status {
@@ -290,7 +289,6 @@ impl TuiState {
     }
 }
 
-// spec[impl list.one]
 impl TuiState {
     pub(crate) fn work_rows(&self) -> impl Iterator<Item = Row<'_>> {
         self.work

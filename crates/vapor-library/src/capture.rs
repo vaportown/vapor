@@ -26,7 +26,6 @@ pub struct Selection {
     pub items: Vec<SavedAddress>,
 }
 
-// spec[impl library.capture.not-private] spec[impl library.capture.no-side-effects]
 // Check the submitted spelling before removing tracking fields or credentials.
 // This is a conservative storage filter. A future fetch still needs its own
 // destination and redirect checks, including the resolved network address.
@@ -158,7 +157,6 @@ pub fn eligible(text: &str) -> Option<SavedAddress> {
     if rest.contains("sign-in") || rest.contains("log-in") || rest.contains("opt-out") {
         return None;
     }
-    // spec[impl library.capture.not-forge-objects]
     if parsed.path().split('/').any(|part| {
         matches!(
             part.to_ascii_lowercase().as_str(),
@@ -205,8 +203,6 @@ fn looks_like_log(line: &str) -> bool {
         && (token.contains(':') || token.contains('-')))
 }
 
-// spec[impl library.capture.persons-writing-only] spec[impl library.capture.prompt-links+2]
-// spec[impl library.capture.not-code-or-logs] spec[impl library.capture.per-writing-limit]
 pub fn select(text: &str, source: Source, enabled: bool) -> Selection {
     use std::collections::HashSet;
     let mut result = Selection {
@@ -290,7 +286,6 @@ pub fn select(text: &str, source: Source, enabled: bool) -> Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // spec[verify library.capture.persons-writing-only] spec[verify library.capture.prompt-links+2]
     #[test]
     fn only_committed_writing_can_contribute() {
         let text = "Read <https://www.example.com/start?utm_source=app> and [the same](https://example.com/start#section).";
@@ -306,7 +301,6 @@ mod tests {
         }
     }
     #[test]
-    // spec[verify library.capture.not-code-or-logs]
     fn code_and_logs_stay_out() {
         let text = "Read https://example.net/intro.\n`https://example.net/code`\n~~~sh\nhttps://example.net/code\n~~~\n    https://example.net/block\n[ERROR] https://example.net/log\n2026-12-16T01:01:10Z GET https://example.net/data\nsee https://example.net/final.pdf";
         let s = select(text, Source::SentByPerson, true);
@@ -316,7 +310,6 @@ mod tests {
         );
     }
     #[test]
-    // spec[verify library.capture.not-private] spec[verify library.capture.no-side-effects]
     fn check_input_before_normalization() {
         for address in [
             "http://127.1/x",
@@ -346,7 +339,6 @@ mod tests {
         }
     }
     #[test]
-    // spec[verify library.capture.per-writing-limit]
     fn review_the_entire_batch_above_five() {
         let mut writing = (0..5)
             .map(|i| format!("https://example.org/{i} "))

@@ -32,7 +32,6 @@ def correct(home, source, rows):
     assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
 
 
-# spec[verify mission.fuel.stop]
 def settle(home, run, view, history, eventually):
     def pending():
         passes = history()

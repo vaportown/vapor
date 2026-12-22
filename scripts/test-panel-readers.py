@@ -7,9 +7,6 @@ import tempfile
 import uuid
 
 
-# spec[verify app.notes.save]
-# spec[verify library.reader.markdown]
-# spec[verify library.reader.summary]
 def verify(api, host, session):
     subject = {"host_id":host, "kind":"session", "id":session}
 
@@ -22,7 +19,6 @@ def verify(api, host, session):
     def links(op, **data):
         return request("links/" + op, {"subject":subject, **data})
 
-    # spec[verify writing.meeting.recovery]
     capabilities = {f["name"] for f in api("GET", "/v2/meta")["features"]}
     assert {"notes-v1", "notes-library-v1"} <= capabilities
     assert request("notes/library", {"host_id":host}) == {"notes":[]}
@@ -102,7 +98,6 @@ def verify(api, host, session):
     silent = links("save", url=item["url"] + "-other", summary="", markdown=item["summary"])
     assert silent["summary"] == ""
 
-    # spec[verify library.reader.chip]
     # A terminal chip searches the local index, then opens by exact URL and ID.
     # A similarly named article also matches the search. Never take the first hit.
     found = links("search", semantic=False, filter={"q":item["url"], "limit":100})

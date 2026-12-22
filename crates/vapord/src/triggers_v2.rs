@@ -297,7 +297,6 @@ fn starts_on(triggers: &[Armed], event: &Event) -> bool {
 /// event is about. Such a trigger never fires on its own session's events, whatever
 /// their trust or cause: a cause the log lost (a busy store, a removed record, or
 /// retention) would otherwise let it start a session for each of them.
-// spec[impl trigger.loop.self]
 fn own_session(trigger: &Armed, starter: Option<&str>) -> bool {
     trigger.definition.starts() && starter == Some(trigger.id.as_str())
 }
@@ -341,7 +340,6 @@ pub(crate) fn action_append(
 /// The events an action list of `emit` and `notify` records for one firing, and the
 /// result it reports. A list with a `run` action runs on its own task instead (see
 /// `trigger_runs`), so its commands never run on the pass.
-// spec[impl trigger.action.chain]
 fn effects(
     host: &str,
     firing: &FiringRow,
@@ -489,7 +487,6 @@ pub(crate) fn unfinished(
 /// One evaluator pass, on the calling thread: finish what a crash left starting,
 /// then read the log from the cursor to its end, recording firings and running
 /// their actions. Returns how many firings it recorded.
-// spec[impl trigger.fire.once]
 pub(crate) fn pass(state: &DaemonState) -> Result<usize, String> {
     let notes = state.triggers();
     let _one = notes.pass.lock().unwrap_or_else(|e| e.into_inner());
@@ -690,7 +687,6 @@ async fn read(State(state): State<DaemonState>, uri: Uri) -> Response {
 /// or tests a trigger in this version: a wrapper token is for its session's reports,
 /// and a session token's owner rules for agents are not built yet, so both are
 /// refused here with the reason rather than acting as the person.
-// spec[impl trigger.write.token]
 async fn write(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
@@ -834,7 +830,6 @@ fn request_id(map: &serde_json::Map<String, Value>) -> Result<String, Refusal> {
 }
 
 /// Reads a command body into a store command, taking the owner from the writer.
-// spec[impl trigger.owner.from-token]
 fn parse_command(
     state: &DaemonState,
     writer: &Writer,
@@ -967,7 +962,6 @@ fn parse_command(
     Ok((cmd, warnings))
 }
 
-// spec[impl trigger.write.token]
 // The writer was admitted with the local token the daemon issues at each start,
 // or with the operator's `--auth-token` value when the daemon runs with one. The
 // operator chose that token rather than Vapor issuing it; the pull request lists
@@ -1041,7 +1035,6 @@ pub(crate) fn command(
     Ok(response)
 }
 
-// spec[impl trigger.manual.fire]
 fn fire(
     state: &DaemonState,
     db: &VaporStore,
@@ -1116,7 +1109,6 @@ fn fire(
 
 /// What a recorded event would do to a trigger, with nothing recorded or run. The
 /// trigger is tested as if enabled and created before the event.
-// spec[impl trigger.manual.test]
 fn test(state: &DaemonState, db: &VaporStore, id: &str, body: &Bytes) -> Result<Value, Refusal> {
     let seq = body_object(body)?
         .get("event")
@@ -1270,7 +1262,6 @@ pub(crate) mod tests {
     // The daemon stops after a firing is recorded and before its action runs. The
     // next start finishes it from the stored firing: one emitted event, not zero,
     // and starting again after that adds none.
-    // spec[ref trigger.fire.effect-once]
     #[tokio::test]
     async fn a_crash_between_a_firing_and_its_action_yields_one_effect() {
         let dir = temp_dir("crash");
@@ -1338,7 +1329,6 @@ pub(crate) mod tests {
 
     // One fire of a reentrant, parallel trigger with three emits would multiply
     // without end; the per-root bound stops it however the passes split it.
-    // spec[verify trigger.loop.depth]
     #[tokio::test]
     async fn one_root_event_causes_a_bounded_number_of_firings() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
@@ -1513,7 +1503,6 @@ pub(crate) mod tests {
     // The same events give the same firings whether one pass decides them or one
     // pass each: with emit and notify nothing is unfinished when an event is
     // decided, so even `skip` fires on every event.
-    // spec[verify trigger.overlap.policy]
     #[tokio::test]
     async fn firings_do_not_depend_on_how_passes_split_the_log() {
         let spec = json!({"name": "once", "on": [{"event": "session.ended"}], "overlap": "skip", "do": [{"notify": "x"}]});
@@ -1684,7 +1673,6 @@ pub(crate) mod tests {
         evaluator.abort();
     }
 
-    // spec[verify trigger.manual.fire]
     #[tokio::test]
     async fn a_manual_fire_replays_finishes_and_names_a_removed_trigger() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);

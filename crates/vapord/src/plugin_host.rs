@@ -464,7 +464,6 @@ type RenderOutput = Result<(String, String), String>;
 /// The blocking caller can outlive Tokio's I/O and timer drivers. Give the
 /// runtime ownership of the child and its timeout so shutdown drops both
 /// together. The caller only polls the join handle.
-// spec[impl plugin.isolation.out-of-process]
 fn wait_for_render(work: impl Future<Output = RenderOutput> + Send + 'static) -> RenderOutput {
     let runtime = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
     match runtime.block_on(crate::spawn_background(work)) {

@@ -468,7 +468,6 @@ mod tests {
         assert!(pass_page(&data, None).is_none());
     }
 
-    // spec[verify mission.reference.host-qualified+2]
     #[test]
     fn pass_pages_include_every_route_and_reject_stalled_or_forged_boundaries() {
         let routes = (1..=128)
@@ -522,7 +521,6 @@ mod tests {
         assert!(pass_page(&data, None).is_none());
     }
 
-    // spec[verify mission.reference.host-qualified+2]
     #[tokio::test]
     async fn pass_continuations_stay_on_one_mission_and_retry_only_interruptions() {
         use std::time::Duration;
@@ -581,7 +579,6 @@ mod tests {
         }
     }
 
-    // spec[verify mission.reference.host-qualified+2]
     #[tokio::test]
     async fn pass_history_belongs_to_one_mission_on_one_host() {
         let client = VaporClient::new("http://127.0.0.1:1", None).unwrap();

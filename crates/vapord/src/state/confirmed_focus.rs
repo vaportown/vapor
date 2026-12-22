@@ -37,7 +37,6 @@ pub(crate) struct ConfirmedFocus {
 }
 
 impl ConfirmedFocus {
-    // spec[impl mission.reader.target]
     fn matches(&self, row: &TaskRecord, host: &HostId) -> bool {
         let hash = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
         self.host_id == *host
@@ -138,7 +137,6 @@ mod tests {
 
     // These digests come from the phone's UTF-8 request. The second prompt
     // contains a combining accent, distinct from a precomposed é.
-    // spec[verify mission.reader.target]
     #[test]
     fn phone_receipts_match_dispatches_before_and_after_registration() {
         let host = HostId("studio".into());

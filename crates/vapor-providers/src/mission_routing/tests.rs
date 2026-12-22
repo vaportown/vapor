@@ -237,7 +237,6 @@ fn account_limit_excludes_both_claude_families_until_reset() {
     assert_eq!(routes(account).len(), 2);
 }
 
-// spec[verify routing.explain.output]
 #[test]
 fn preview_does_not_query_unrelated_or_unavailable_logins() {
     use vapor_core::ranking::{LIMIT_SEEN, METER_LIMIT, hold_readiness};
@@ -449,7 +448,7 @@ printf 'gemini-9-carbon-high\tGemini Carbon\ngemini-9-neon-low\tNeon\ngemini-9-n
     assert_eq!(chosen[3].effort, "high");
     assert_eq!(chosen[2].effort, "ultra");
     assert_eq!(routes(WorkClass::Complex)[0].family, Astra);
-    // spec[verify routing.explain.output] A limit leaves the offered model visible
+    // A limit leaves the offered model visible
     // to the person and out of the list that a session can select.
     let mut capped = accounts.clone();
     let until = SystemTime::now()
@@ -861,7 +860,6 @@ fn codex_astra_defaults_to_persistent_while_effort_order_keeps_max_and_ultra_abo
     assert_eq!(without_persistent[0].effort, "ultra");
 }
 
-// spec[verify helper.no-tools+3] spec[verify harness.slot.exclusive-switching]
 #[test]
 fn summary_probes_skip_a_held_or_switching_slot_even_with_a_ready_account() {
     let env = Installation::new();
@@ -884,7 +882,6 @@ fn summary_probes_skip_a_held_or_switching_slot_even_with_a_ready_account() {
     }
 }
 
-// spec[verify helper.no-step-up]
 #[test]
 fn picker_reuses_one_probe_but_saving_and_launching_recheck_all_sonnet_releases() {
     let env = Installation::new();
@@ -946,7 +943,6 @@ esac
     assert_eq!(fs::read(profile.join("checks")).unwrap(), b"xxx");
 }
 
-// spec[verify helper.small-tier+2] spec[verify helper.no-step-up]
 #[test]
 fn sonnet_options_are_the_advertised_efforts_for_the_selected_release() {
     let catalog = serde_json::json!({"response":{"response":{"models":[
@@ -964,7 +960,6 @@ fn sonnet_options_are_the_advertised_efforts_for_the_selected_release() {
     assert_eq!(offers[1].efforts, ["medium"]);
 }
 
-// spec[verify routing.config.conditional-write+2]
 #[test]
 fn routing_save_releases_the_lock_while_an_inherited_copy_is_open() {
     let home = Installation::new();
@@ -991,7 +986,6 @@ fn routing_save_releases_the_lock_while_an_inherited_copy_is_open() {
     drop(inherited);
 }
 
-// spec[verify routing.config.conditional-write+2]
 #[test]
 fn two_routing_editors_cannot_replace_each_others_order() {
     let home = Installation::new();

@@ -217,7 +217,6 @@ def replay(vapor, home, env, account, _frame, request, _running, _person):
             fixture["pinned_host"] = "local"
         assert request("/v1/accounts", fixture)[0] // 100 == 2
 
-    # spec[verify harness.slot.exclusive-switching]
     # Two local names point to one login. The legacy name sorts first and
     # uses a different spelling of the local host than the active slot.
     installation = request("/v2/meta")[1]["host"]

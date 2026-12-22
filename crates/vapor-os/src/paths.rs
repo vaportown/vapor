@@ -272,7 +272,6 @@ mod tests {
         false
     }
 
-    // spec[verify ui.terminal.parity]
     #[test]
     fn local_client_uses_one_profile_for_the_host_and_history() {
         let root = std::env::current_dir().unwrap();

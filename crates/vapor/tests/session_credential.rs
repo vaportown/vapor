@@ -137,7 +137,6 @@ async fn empty_session_credential_env_blocks_local_token_fallback_and_person_com
     );
 }
 
-// spec[verify files.agents.scoped-access]
 #[tokio::test]
 async fn link_alone_cannot_grant_access_or_become_the_person() {
     let home = tempfile::tempdir().unwrap();

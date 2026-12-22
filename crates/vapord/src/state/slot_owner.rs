@@ -75,9 +75,6 @@ async fn sample(s: &DaemonState, home: &Path, exclude: bool) -> Value {
     observed
 }
 
-// spec[verify harness.slot.exclusive-switching]
-// spec[verify routing.router.single]
-// spec[ref harness.slot.partial-group-limit]
 #[tokio::test]
 #[ignore = "after the timed run: catalog, meter, and test binary run as children (scripts/long-tests.sh)"]
 async fn preview_admission_and_lease_agree_across_a_restart() {

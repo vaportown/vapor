@@ -170,7 +170,6 @@ impl TuiState {
                 .is_some_and(|p| Arc::ptr_eq(p, query))
     }
 
-    // spec[impl view.browser.expand]
     pub(in crate::app::panel) fn browser_key(&mut self, key: Key) -> bool {
         if !self.browser_expanded() {
             if key != Key::Char('e') || !self.panel_focused() {

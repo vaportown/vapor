@@ -110,7 +110,6 @@ fn step<const N: usize>(client: &JournalSync<'_>, now: u64, calls: [Call; N]) ->
     outcome
 }
 
-// spec[verify files.placement.by-kind]
 #[test]
 fn ordinary_sync_cannot_publish_a_staged_file_after_permission_changed() {
     let (chain, a, b) = fixture::cutover_pair();
@@ -131,7 +130,6 @@ fn ordinary_sync_cannot_publish_a_staged_file_after_permission_changed() {
     assert_eq!(db.pending_sealed(&a, 1).unwrap(), [pending]);
 }
 
-// spec[verify files.placement.by-kind]
 #[test]
 fn an_ordinary_push_stops_at_a_mission_or_forum_attachment() {
     let (chain, a, b) = fixture::cutover_pair();
@@ -164,7 +162,6 @@ fn an_ordinary_push_stops_at_a_mission_or_forum_attachment() {
     }
 }
 
-// spec[verify crypto.sync.column-sealed]
 #[test]
 fn concurrent_writer_delays_last_echo_and_an_empty_poll_releases_the_held_value() {
     let (chain, a, b) = fixture::cutover_pair();
@@ -619,7 +616,6 @@ impl<F: FnMut()> RelayHttp for DuringPull<F> {
     }
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 fn check_every_signed_member_and_recheck_the_pin_and_policy_after_io() {
     let (chain, a, b) = fixture::cutover_pair();
@@ -720,7 +716,6 @@ fn reject_credentials_for_another_store_even_if_both_stores_have_the_same_reader
     assert_eq!(client.step(&mut http, NOW), Err(Error::Denied));
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 fn advertisements_alone_cannot_start_the_sealed_pilot() {
     let (chain, a, b) = fixture::pair();
@@ -732,7 +727,6 @@ fn advertisements_alone_cannot_start_the_sealed_pilot() {
     assert!(JournalSync::new(&db, &writer, &Gate(Cell::new(true)), &ads).is_err());
 }
 
-// spec[verify crypto.sync.column-sealed]
 #[test]
 fn a_local_only_edit_is_copied_once_after_review_and_does_not_stall_the_new_writer() {
     let (chain, a, b) = fixture::cutover_pair();

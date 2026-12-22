@@ -60,8 +60,6 @@ impl Fixture {
 }
 
 #[test]
-// spec[verify crypto.device.hybrid-box]
-// spec[verify crypto.sync.column-sealed]
 fn a_removed_member_cannot_open_the_new_epoch() {
     let mut f = Fixture::new();
     let before = f.chain.clone();
@@ -82,7 +80,6 @@ fn a_removed_member_cannot_open_the_new_epoch() {
 }
 
 #[test]
-// spec[verify crypto.sync.opaque-keys-and-blobs]
 fn field_membership_and_detached_references_are_authenticated() {
     let f = Fixture::new();
     let mut a = f.field(12);
@@ -132,7 +129,6 @@ fn values_with_a_retirement_setting_stay_out_of_the_immutable_journal() {
 }
 
 #[test]
-// spec[verify sync.sealed.companion-cutover]
 fn every_member_including_an_idle_phone_must_sign_at_the_same_head() {
     let f = Fixture::new();
     let first = f.writer().advertise();

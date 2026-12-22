@@ -113,7 +113,6 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
     }
 }
 
-// spec[impl mission.edit.chat]
 pub fn run(
     account: &AccountRecord,
     route: &ModelRoute,

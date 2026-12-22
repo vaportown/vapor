@@ -21,7 +21,6 @@ const DUE: &str = "SELECT data FROM mission_records WHERE host=?1 AND due IS NOT
 // save() sets waiting_question only for an eligible, unconsumed question.
 // Look up only that question in the guarded answer view. A left join can
 // materialize the whole Forum even when reading a single Mission.
-// spec[ref field.forum.discussions]
 const MISSION_READ: &str = "SELECT m.data,
     CASE WHEN json_extract(m.data,'$.mission.brief.wake.kind')='event' THEN EXISTS(
         SELECT 1 FROM _vapor_mission_mailboxes b WHERE b.key=json_extract(m.data,'$.mission.brief.wake.key') AND b.host=m.host
@@ -1026,7 +1025,6 @@ impl VaporStore {
             .collect())
     }
 
-    // spec[impl mission.fuel.stop]
     /// Record the first crossing without settling the pass. A grant, refill
     /// or prior settlement during pricing must be visible to this decision.
     pub fn mission_request_fuel_stop(
@@ -1440,7 +1438,6 @@ impl VaporStore {
     }
 
     /// Keep the catalog supplied by the receipt that first settled the measured charge.
-    // spec[impl fuel.price.basis]
     pub fn mission_settle_receipt(
         &self,
         host: &str,

@@ -222,7 +222,6 @@ mod tests {
             signed_in_page: false,
         }
     }
-    // spec[verify files.store.checked]
     #[test]
     fn a_backup_locks_publication_and_detects_a_removed_or_replaced_object() {
         use crate::backup::Capture;

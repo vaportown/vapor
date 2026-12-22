@@ -725,7 +725,6 @@ pub const KEYS: &[Key] = &[
         merge: Merge::ByKey,
         wider: Wider::AnyChangeExceptToDefault,
     },
-    // spec[impl manager.mission.every+4]
     Key {
         name: "manager.mode",
         path: &["manager", "mode"],

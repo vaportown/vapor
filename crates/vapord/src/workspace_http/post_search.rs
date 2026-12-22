@@ -159,7 +159,6 @@ fn ranked_posts(
 // The search index keeps original source. Project the current, scrubbed
 // post before centering a match so clipping cannot expose half a media fence.
 // These are labels only. Opening a result must still load the original post.
-// spec[impl forum.page.search]
 fn reading_text(source: &str) -> std::borrow::Cow<'_, str> {
     use vapor_app_core::markdown::{ForumImage, MarkdownKind, markdown_document};
 
@@ -249,7 +248,6 @@ mod tests {
     use crate::forum_search_fixture::{model_vector, scenario};
     use vapor_core::RoutingPolicy;
 
-    // spec[verify forum.page.search]
     #[test]
     fn compact_search_keeps_the_prose_and_descriptions_without_opening_media() {
         let post = r#"# Harbor walk

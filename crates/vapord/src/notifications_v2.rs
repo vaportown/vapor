@@ -165,8 +165,6 @@ fn detected(task: &TaskRecord, need: Need, message: &str) -> Content {
 /// same call that applies the report, before the change is broadcast, so a reader
 /// that hears of the session finds its record. A pending terminal request
 /// takes priority while the Browser action stays available in the session.
-// spec[impl notification.needs-you.detected]
-// spec[impl notification.system.single]
 pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
     if task
         .host_id
@@ -241,8 +239,6 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
 /// Serialize with wrapper reports. A Browser poll may finish after the
 /// person has answered a terminal request or the session has ended.
 /// The tab is the only place that accepts the browser action.
-// spec[impl session.turn.pause-notification+3]
-// spec[impl notification.needs-you.through-triggers]
 pub(crate) fn browser_changed(state: &DaemonState, id: &str) {
     let _reports = state.report_lock();
     if let Some(task) = state.get_task(id)
@@ -339,7 +335,6 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
 /// Writes each built-in trigger that delivers records with owner `core` when it is
 /// missing, at every start. A person can disable one, which is kept; no route
 /// renames, edits, or removes one.
-// spec[impl notification.interrupt.built-in-trigger]
 pub(crate) fn seed_built_in_triggers(state: &DaemonState) -> Result<usize, String> {
     use vapor_store::triggers::{CORE, TriggerChange, TriggerCommand};
     let db = state.vapor_store().map_err(|e| e.to_string())?;
@@ -508,10 +503,6 @@ pub(crate) fn deliver(
 /// share, so no window or sound appears on a screen others may see. Only the choice
 /// of the phone says anything about presence, and it stays in this host's log until
 /// a phone surface reads it.
-// spec[impl person.ask.away-to-phone]
-// spec[impl person.ask.quiet]
-// spec[impl person.ask.away-bit]
-// spec[impl person.ask.away-bit-by-surface]
 /// The session that opened a record, from its key (`session/<id>/...`), or `None`
 /// for the person's own programs.
 fn asker_session(id: &str, db: &VaporStore) -> Option<String> {
@@ -608,8 +599,6 @@ fn query_pairs(raw: Option<&str>) -> Result<Vec<(&str, &str)>, Refused> {
 
 /// `GET /v2/notifications`: the records and the needs-you count, or with
 /// `count_only` the count alone.
-// spec[impl notification.inbox.always]
-// spec[ref notification.count.same-everywhere+3]
 async fn list(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Response {
     let mut query = ListQuery {
         limit: 100,
@@ -696,7 +685,6 @@ async fn show(
         let mut deliveries = db.notification_deliveries(&id).map_err(unavailable)?;
         // A quiet delivery says the person is on a call, sharing, or busy with another
         // program. That stays on this host.
-        // spec[impl person.ask.away-bit]
         if !local {
             for delivery in &mut deliveries {
                 if delivery["reason"] == "quiet" {
@@ -713,7 +701,6 @@ async fn show(
 /// `GET /v2/notifications/<id>/answer?wait=<secs>`: the asker's long poll. Answers
 /// at once when the record is resolved, else when it resolves or the wait ends. It
 /// only reads: the clock expires requests.
-// spec[impl notification.answer.reaches-asker]
 async fn wait(
     State(state): State<DaemonState>,
     Path((id, verb)): Path<(String, String)>,
@@ -846,9 +833,6 @@ struct OpenBody {
 /// says, and its key sits under that session. A write with the local token that
 /// names a session is that session's, recorded as declared with the session as its
 /// source, never as the person's.
-// spec[impl notification.needs-you.declared]
-// spec[impl notification.needs-you.question]
-// spec[impl notification.report.declared]
 async fn open(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
@@ -985,7 +969,6 @@ struct ChangeBody {
 }
 
 /// `POST /v2/notifications/<id>/<verb>`: answer, acknowledge, snooze, or resolve.
-// spec[impl notification.answer.not-agent]
 pub(crate) async fn change(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
@@ -1210,7 +1193,6 @@ mod tests {
     // The wrapper reports a permission prompt: the record is there when the report
     // call returns, before any later report, and the session's v1 attention is as it
     // always was. The person answers in the terminal: the record resolves as cleared.
-    // spec[verify notification.needs-you.detected]
     #[tokio::test]
     async fn a_permission_report_opens_a_record_and_the_terminal_answer_clears_it() {
         let (state, task) = adopted("s1").await;
@@ -1311,9 +1293,6 @@ mod tests {
     // declared request is delivered where the person is; a detected one is listed and
     // counted and delivers nothing. A reminder, a snooze that ends, and a rise in
     // urgency each deliver it again, acknowledged or not, until it resolves.
-    // spec[verify notification.interrupt.built-in-trigger]
-    // spec[verify notification.needs-you.reminds+2]
-    // spec[verify notification.needs-you.through-triggers]
     #[tokio::test]
     async fn built_in_triggers_deliver_declared_records_and_their_reminders() {
         let (state, task) = adopted("s1").await;
@@ -1562,11 +1541,6 @@ mod tests {
 
     // A question delivered to wherever the person is follows presence: to the phone
     // while the person is away, and quiet on this host during a call or a share.
-    // spec[verify person.ask.away-to-phone]
-    // spec[verify person.ask.quiet]
-    // spec[verify person.ask.away-bit-by-surface]
-    // spec[verify person.ask.away-bit]
-    // spec[verify person.ask.quiet-when-held]
     #[tokio::test]
     async fn present_deliveries_follow_presence() {
         use vapor_events::presence::{Reading, State as P};

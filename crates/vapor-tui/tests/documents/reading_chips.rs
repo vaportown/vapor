@@ -75,7 +75,6 @@ fn open_reply(provider: vapor_proto::ProviderKind, text: String) -> (TuiState, I
     (state, now)
 }
 
-// spec[verify markdown.client.every-form] spec[verify markdown.text.control]
 #[test]
 fn each_supported_session_reads_the_same_mixed_reply_without_following_its_links() {
     use vapor_proto::ProviderKind;
@@ -146,7 +145,6 @@ fn article() -> serde_json::Value {
         "markdown":"Saved article text","kept":true,"revision":1})
 }
 
-// spec[verify library.reader.open] spec[verify library.reader.chip]
 #[test]
 fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
     let (mut state, now) = open_turn();
@@ -276,7 +274,6 @@ fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
             json!("First page\u{c}# Harbor\n\n**Second page** near the *lighthouse*.");
         Some(value)
     });
-    // spec[verify library.reader.markdown]
     let pdf = checkpoint(&state, 132, "chip-pdf.svg");
     assert!(
         pdf.contains("Harbor")
@@ -332,7 +329,6 @@ fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
     );
 }
 
-// spec[verify library.reader.open]
 #[test]
 fn a_chip_never_guesses_or_displays_another_article_on_mismatch() {
     let (mut state, now) = open_turn();
@@ -372,7 +368,6 @@ fn a_chip_never_guesses_or_displays_another_article_on_mismatch() {
     );
 }
 
-// spec[verify library.reader.open]
 #[test]
 fn a_withdrawn_turn_closes_its_reader_before_a_late_article_arrives() {
     let (mut state, now) = open_turn();
@@ -403,7 +398,6 @@ fn a_withdrawn_turn_closes_its_reader_before_a_late_article_arrives() {
     assert!(reply.contains("Check the index later"), "{reply}");
 }
 
-// spec[verify library.reader.open] spec[verify library.reader.chip]
 #[test]
 fn a_mission_citation_reads_the_latest_result_and_retires_a_late_read() {
     let mut state = TuiState::new(

@@ -166,7 +166,7 @@ esac
         send(&mut wire, "other-studio", "hydrogen", prompt).await.0,
         409
     );
-    // spec[ref routing.explain.output] The composer can offer another choice
+    // The composer can offer another choice
     // after a refusal, but cannot send a pinned prompt to the available client.
     let (status, reason) = send(&mut wire, &host.0, "astra", prompt).await;
     assert_eq!(status, 422, "{reason}");
@@ -196,7 +196,7 @@ esac
 "#,
         0o700,
     );
-    // spec[ref routing.explain.output] A release can disappear and return without a CLI update.
+    // A release can disappear and return without a CLI update.
     std::fs::write(home.join("withdrawn"), "").unwrap();
     // A missing family, a confirmed offer at its limit, and a failed probe
     // each need different advice. None may open a pane or switch providers.

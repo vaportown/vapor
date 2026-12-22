@@ -965,7 +965,6 @@ impl<'a> SessionLine<'a> {
     }
 }
 
-// spec[impl session.grid.activity] spec[impl ui.chip.project-label]
 fn session_context(line: &mut Line<'_>, width: u16, provider: &str, mission: bool, project: &str) {
     use unicode_width::UnicodeWidthStr;
 
@@ -1003,14 +1002,12 @@ fn session_context(line: &mut Line<'_>, width: u16, provider: &str, mission: boo
     }
 }
 
-// spec[impl session.title.automatic]
 fn session_title(state: &TuiState, task: &vapor_proto::TaskRecord, slot: &str) -> String {
     // A changing chapter is still searchable and available in the reader.
     // Both headings stay with the session while its summary refreshes.
     projected(state, Some(task), slot, &task.title)
 }
 
-// spec[impl session.activity.thinking-first]
 // Only the current public label is eligible. The current response summary
 // stays beside it in the grid and detail even with just a working signal.
 fn live_activity(task: &vapor_proto::TaskRecord) -> &'static str {
@@ -1020,7 +1017,6 @@ fn live_activity(task: &vapor_proto::TaskRecord) -> &'static str {
         .label()
 }
 
-// spec[impl session.grid.activity]
 pub(crate) fn session_status<'a>(
     state: &'a TuiState,
     row: &PresentedSessionRow,
@@ -1057,7 +1053,6 @@ pub(crate) fn session_status<'a>(
     }
 }
 
-// spec[impl session.summary.generated+2] spec[impl summary.pending.original]
 fn session_sections(
     state: &TuiState,
     row: &SessionSummary,
@@ -1114,7 +1109,6 @@ fn session_sections(
     })
 }
 
-// spec[impl summary.pending.original]
 fn summary_line(state: &TuiState, text: &str, pending: bool) -> Line<'static> {
     style_summary(state, crate::forum_panel::clean(text, false), pending)
 }
@@ -1148,7 +1142,6 @@ struct SessionLayout<'a> {
     lines: Vec<(Rect, SessionLine<'a>)>,
 }
 
-// spec[impl ui.terminal.responsive] spec[impl session.grid.activity]
 impl<'a> SessionLayout<'a> {
     fn new(area: Rect, state: &'a TuiState) -> Self {
         let regular = ViewportClass::from_terminal_cols(area.width) == ViewportClass::Regular;
@@ -1369,7 +1362,6 @@ pub(crate) fn visible_icons(state: &TuiState, screen: Rect) -> Vec<(u16, u16, &s
         .collect()
 }
 
-// spec[impl ui.navigation.compact-detail]
 fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     let title = if state.sessions.query.is_empty() {
         "Sessions".into()
@@ -1567,7 +1559,6 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     };
     let t = &row.task;
-    // spec[impl session.timeline.composer]
     // Reserve the reply below the conversation before laying out pinned tabs.
     let detail_area = state.reply_area(frame, detail_area);
     let detail_area = state.mission_jump_area(frame, detail_area);
@@ -1617,7 +1608,6 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
             Line::default(),
         ])
     };
-    // spec[impl session.live.freshness]
     // A state change can carry the last activity in the headline. Keep the
     // detail and list in sync without hiding a question or an attention card.
     if t.state == vapor_proto::TaskState::Working {

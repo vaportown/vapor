@@ -54,7 +54,6 @@ impl Info {
         }
     }
 
-    // spec[impl app.notes.open] spec[impl writing.meeting.recovery]
     pub(super) fn details(self, title: &str, subject: &Subject, summary: String) -> Box<Details> {
         let mut doc = Document::default();
         let plain = Style::new();

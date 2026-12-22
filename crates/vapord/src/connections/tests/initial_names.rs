@@ -285,7 +285,6 @@ impl SecretStore for HeldRead {
     }
 }
 
-// spec[verify session.title.regenerated] spec[verify session.title.fallback-scrubbed]
 #[tokio::test]
 async fn a_terminal_with_only_a_block_gets_the_full_session_title() {
     let state = daemon(true);
@@ -318,7 +317,6 @@ async fn a_terminal_with_only_a_block_gets_the_full_session_title() {
     );
 }
 
-// spec[verify session.grid.stable-order]
 #[tokio::test]
 async fn rex_receives_an_order_once_even_when_labels_refresh_and_the_grid_reopens() {
     let state = daemon(true);

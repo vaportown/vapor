@@ -233,7 +233,6 @@ impl Ledger {
         })
     }
 
-    // spec[impl routing.filter.extra-billing]
     pub fn reserve(
         &mut self,
         connection: &str,

@@ -104,7 +104,6 @@ async fn handle(
     body: Bytes,
 ) -> Result<Response, StatusCode> {
     let writer = guard.authenticated_writer(&headers).map_err(|e| e.0)?;
-    // spec[impl field.agent.own-session-only]
     let context = uri.path() == "/v1/panel/context";
     let publication = uri.path() == "/v1/panel/forum";
     if context

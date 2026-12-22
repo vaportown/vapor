@@ -140,7 +140,6 @@ fn bind(db: &VaporStore, reader: &Reader<'_>) {
     db.pin_sealed_head(reader, None).unwrap();
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
 #[test]
 fn a_staged_attachment_survives_rotation_and_restart() {
     let (chain, a, b) = fixture::pair();
@@ -321,20 +320,16 @@ fn a_staged_attachment_survives_rotation_and_restart() {
     assert_eq!(out, bytes);
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
-// spec[verify crypto.sync.column-sealed]
 #[test]
 fn a_signed_attachment_requires_an_exact_review_and_a_different_writer_after_rotation() {
     signed_attachment(HeadChange::Rotate);
 }
 
-// spec[verify crypto.sync.column-sealed]
 #[test]
 fn enrollment_without_rotation_allows_only_reviewed_attachment_reissue() {
     signed_attachment(HeadChange::Enroll);
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
 #[test]
 fn an_exact_signed_echo_repairs_an_interrupted_attachment_receipt_after_rotation() {
     signed_attachment(HeadChange::LostReceipt);
@@ -663,7 +658,6 @@ fn signed_attachment(change: HeadChange) {
     );
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
 #[test]
 fn desktop_and_phone_use_a_verified_field_and_survive_lost_replies() {
     let (chain, first, second) = fixture::pair();
@@ -1007,7 +1001,6 @@ impl PreviewTransport for Link {
     }
 }
 
-// spec[verify files.preview.range-encrypted]
 #[test]
 fn paired_preview_crosses_a_block_and_checks_host_even_on_a_cache_hit() {
     let dir = tempfile::tempdir().unwrap();

@@ -33,7 +33,6 @@ impl SavedAddress {
     /// Take an already parsed address, for example after checking whether it may be saved.
     /// The returned canonical URL identifies the item. Fetches must use the independently
     /// checked original address, whose host may differ from the key.
-    // spec[impl library.item.canonical-key]
     pub fn from_url(mut address: Url) -> Option<Self> {
         if address.as_str().len() > MAX_ADDRESS_BYTES
             || !matches!(address.scheme(), "https" | "http")
@@ -123,7 +122,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify library.item.canonical-key]
     fn canonical_key_keeps_query_order_and_escapes_and_discards_only_tracking() {
         let a=SavedAddress::parse("HTTPS://reader:fixture@www.example.org:443/one/../two?x=%2F&%75tm_source=ignored&x=+&flag&GCLID=t#chapter").unwrap();
         assert_eq!(a.key(), "https://example.org/two?x=%2F&x=+&flag");
@@ -172,7 +170,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify library.item.provider-id]
     fn supported_addresses_name_the_same_work() {
         for (expected, forms) in [
             (

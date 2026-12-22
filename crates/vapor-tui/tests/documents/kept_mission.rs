@@ -76,7 +76,6 @@ fn queued(request: &Request) -> Response {
     })
 }
 
-// spec[verify mission.keep.no-copy]
 #[test]
 fn keep_uses_the_current_wrapper_and_replays_only_that_request() {
     let mut s = session(30);
@@ -129,7 +128,6 @@ fn keep_uses_the_current_wrapper_and_replays_only_that_request() {
     assert!(!screen(&s, 128, 22).contains("F8 Keep"));
 }
 
-// spec[verify mission.domain.prompt-into] spec[verify list.create-target]
 #[test]
 fn a_prompt_goes_to_the_painted_mission_and_survives_a_stale_revision() {
     let mut s = session(128);
@@ -206,7 +204,6 @@ fn a_prompt_goes_to_the_painted_mission_and_survives_a_stale_revision() {
     assert!(s.draft.is_empty());
 }
 
-// spec[verify mission.keep.no-copy]
 #[test]
 fn keeping_a_session_needs_one_live_local_identity_until_confirmation() {
     for width in [30, 128] {
@@ -273,7 +270,6 @@ fn choose(s: &mut TuiState) {
     assert!(screen(s, 30, 22).contains("Ctrl+S Send"));
 }
 
-// spec[verify mission.keep.no-copy] spec[verify mission.domain.prompt-into]
 #[test]
 fn short_receipts_and_prompt_errors_are_still_readable_after_the_origin_closes() {
     let mut keep = session(30);
@@ -328,7 +324,6 @@ fn short_receipts_and_prompt_errors_are_still_readable_after_the_origin_closes()
     assert_eq!(submit(&mut blocked), None);
 }
 
-// spec[verify mission.domain.prompt-into] spec[verify ui.action.check-before-repeat]
 #[test]
 fn uncertain_prompt_never_falls_through_to_a_new_session() {
     let mut s = session(30);
@@ -381,7 +376,6 @@ fn uncertain_prompt_never_falls_through_to_a_new_session() {
     assert!(s.draft.is_empty());
 }
 
-// spec[verify mission.domain.prompt-into] spec[verify ui.action.check-before-repeat]
 #[test]
 fn losing_access_cannot_redirect_a_pending_or_unconfirmed_prompt() {
     let mut s = session(30);
@@ -442,7 +436,6 @@ fn losing_access_cannot_redirect_a_pending_or_unconfirmed_prompt() {
     }
 }
 
-// spec[verify mission.domain.prompt-into]
 #[test]
 fn host_and_page_membership_survive_navigation_or_disable_confirmation() {
     let mut s = session(30);
@@ -530,7 +523,6 @@ fn host_and_page_membership_survive_navigation_or_disable_confirmation() {
     assert_eq!(s.draft, PROMPT);
 }
 
-// spec[verify list.create-target] spec[verify mission.domain.prompt-into]
 #[test]
 fn the_feature_and_plain_text_are_required_before_loading_any_mission() {
     for width in [30, 128] {
@@ -567,7 +559,6 @@ fn the_feature_and_plain_text_are_required_before_loading_any_mission() {
     }
 }
 
-// spec[verify mission.keep.no-copy]
 #[test]
 fn resizing_preserves_the_subject_but_a_mismatched_keep_receipt_never_confirms_it() {
     let mut s = session(128);
@@ -603,7 +594,6 @@ fn resizing_preserves_the_subject_but_a_mismatched_keep_receipt_never_confirms_i
     }
 }
 
-// spec[verify mission.domain.prompt-into]
 #[test]
 fn a_late_read_untitled_target_or_newer_draft_cannot_change_the_prompt_destination() {
     let mut s = session(30);

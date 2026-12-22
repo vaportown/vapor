@@ -76,7 +76,6 @@ fn find_session_then_recover_from_empty_search() {
     state.handle_key(KeyCode::Esc);
 }
 
-// spec[verify ui.terminal.responsive] spec[verify session.grid.activity]
 #[test]
 fn session_preview_marks_only_clipped_text_and_keeps_the_full_reader() {
     use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
@@ -149,7 +148,6 @@ fn session_preview_marks_only_clipped_text_and_keeps_the_full_reader() {
     assert!(session_frame(&state).contains("Testing one cart in two tabs."));
 }
 
-// spec[verify session.activity.tools-summarized] spec[verify session.live.freshness]
 #[test]
 fn local_commands_stay_with_the_selected_working_turn() {
     let mut row = host_session("studio");
@@ -195,7 +193,6 @@ fn local_commands_stay_with_the_selected_working_turn() {
     );
 }
 
-// spec[verify session.timeline.chapter-reader]
 #[test]
 fn a_short_expanded_chapter_keeps_both_directions_and_the_current_turn() {
     use super::{
@@ -265,7 +262,6 @@ fn a_short_expanded_chapter_keeps_both_directions_and_the_current_turn() {
     }
 }
 
-// spec[verify session.timeline.live-history] spec[verify session.live.freshness]
 #[test]
 fn chapter_activity_updates_without_moving_the_reader_or_showing_private_messages() {
     let (mut state, read, _) = super::earlier_chapter();

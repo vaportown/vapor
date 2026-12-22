@@ -251,7 +251,6 @@ pub struct RetrieverRanks {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-// spec[impl search.query.mergeable]
 pub struct HitScore {
     /// The fused score after priors, comparable only within one page.
     pub fused: f64,
@@ -343,7 +342,6 @@ pub struct SearchCoverage {
 
 /// What a query returns, locally or from a remote host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-// spec[impl search.query.class-and-partial]
 pub struct SearchPage {
     pub hits: Vec<SearchHit>,
     #[serde(default)]
@@ -484,7 +482,6 @@ mod tests {
         }
     }
 
-    // spec[verify search.query.class-and-partial]
     #[test]
     fn forum_text_is_searched_at_every_class_and_trail_text_up_to_the_query_class() {
         use DataClass::*;

@@ -61,7 +61,6 @@ fn mask(kinds: &[UploadKind]) -> Result<i64, String> {
     Ok(bits)
 }
 
-// spec[impl sync.sealed.companion-cutover]
 // Also runs in binaries without sealed-sync. An older pin has no verified
 // legacy decision. A signed head must permit legacy writes before resuming.
 fn legacy(conn: &SqliteConn) -> Result<(bool, Option<String>), String> {
@@ -546,7 +545,6 @@ fn preview(conn: &SqliteConn, upto: Option<i64>) -> Result<(UploadPreview, i64),
 impl VaporStore {
     /// The live and durable senders share a one-way cutover. A build without
     /// the optional verifier must honor the last verified decision too.
-    // spec[impl sync.sealed.companion-cutover]
     pub fn legacy_content_allowed(&self) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let _snapshot = guard.conn.read_snapshot()?;

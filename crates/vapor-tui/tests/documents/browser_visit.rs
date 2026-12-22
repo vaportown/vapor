@@ -79,7 +79,6 @@ fn finish_preview(state: &mut TuiState, read: Arc<Request>, task: &TaskRecord) {
     assert!(!state.pending_browser(&read));
 }
 
-// spec[verify view.browser.expand]
 #[test]
 fn expand_browser_tab_and_recover_from_a_changed_page() {
     let (mut state, now, task, _) = pinned();

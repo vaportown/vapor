@@ -384,7 +384,6 @@ impl RunNotes {
     /// Notes a failed attempt at a firing's store work, as [`Self::note_waiting`]
     /// when the error is [`transient`] and nothing of the firing is in flight, and
     /// as [`Self::note_trouble`] otherwise.
-    // spec[impl trigger.fire.wait-for-store]
     fn note_failed_write(&self, firing: &FiringRow, err: &StoreError) -> Duration {
         if transient(err) && !in_flight(firing) {
             self.note_waiting(&firing.id, err)
@@ -522,8 +521,6 @@ fn prepare_folder(dir: &std::path::Path) -> Result<(), String> {
 /// trigger's folder as its root, then executes the program. The environment holds
 /// only `PATH` and the firing's own variables, never a token. The command runs in
 /// a process group of its own, which its deadline, or dropping this future, stops.
-// spec[ref plugin.isolation.sandbox+2]
-// spec[impl plugin.isolation.out-of-process]
 async fn run_in_sandbox(job: Job) -> Ran {
     let Some(dir) = job.dir else {
         return Ran::ended(Ended::Failed(
@@ -678,7 +675,6 @@ fn ended_event(
 
 /// The event for the end of the action at `index`, of `kind` `run` or `start`. A
 /// start's names the session and its outcome, never the prompt.
-// spec[impl event.content.no-prompt-text]
 fn action_event(
     host: &str,
     firing: &FiringRow,
@@ -756,9 +752,6 @@ fn interrupted(n: u64) -> Value {
 ///   `trigger.action.failed` event with the outcome `unknown` reports it.
 ///
 /// Returns whether the firing was settled; `false` when it waits again.
-// spec[impl trigger.fire.unknown-reported]
-// spec[impl trigger.fire.unknown-no-repeat]
-// spec[impl trigger.action.chain-stops]
 fn recover(
     state: &DaemonState,
     db: &VaporStore,
@@ -1432,7 +1425,6 @@ impl DaemonState {
     /// When the wait first reaches [`RETRY_MAX`] in a run of failures, the daemon's
     /// log says so once, as an error line, which `vapor doctor` lists among its recent
     /// issues.
-    // spec[impl trigger.fire.retry-admission]
     fn admit_again_after_failure(&self) {
         let notes = &self.triggers().runs;
         if notes.live().stopping || tokio::runtime::Handle::try_current().is_err() {
@@ -1597,7 +1589,6 @@ impl DaemonState {
     /// Runs one firing's actions in order, from where an earlier attempt stopped,
     /// recording each command's start and end. A failure, a timeout, a change to the
     /// trigger, or shutdown stops the chain.
-    // spec[impl trigger.action.chain-stops]
     async fn run_chain(&self, id: &str, mut stop: watch::Receiver<bool>) -> Result<(), StoreError> {
         let db = with_fault(|| self.vapor_store().map_err(|e| e.to_string()))?;
         let host = self.host_id().0.clone();
@@ -1844,7 +1835,6 @@ impl DaemonState {
     /// record was written. Once the record is written, a launch Rex does not
     /// acknowledge is `unknown`, as a command whose end was lost is, and its record
     /// counts as running until its session reports or [`LAUNCH_DEADLINE`] passes.
-    // spec[impl trigger.fire.effect-once]
     async fn start_session(
         &self,
         at: Start<'_>,
@@ -2220,8 +2210,6 @@ mod tests {
     // log serves it, and the firing's id, and nothing that is a token. Each action
     // runs in order: the emit before the command is recorded when it starts, and
     // the one after only once it ends. The output stays on the firing.
-    // spec[ref trigger.action.kinds+2]
-    // spec[verify trigger.action.chain]
     #[tokio::test]
     async fn a_command_gets_its_event_and_its_end_is_recorded_on_the_firing() {
         let (state, mut started) = with_trigger(runner_spec("r", json!({}))).await;
@@ -2271,7 +2259,6 @@ mod tests {
         assert_eq!(finished.data["outcome"], "exited");
     }
 
-    // spec[verify trigger.action.chain-stops]
     #[tokio::test]
     async fn a_failed_command_stops_the_actions_after_it() {
         let (state, mut started) = with_trigger(runner_spec("r", json!({}))).await;
@@ -2291,7 +2278,6 @@ mod tests {
     // same whether one page decides them all or a page each: a page is decided
     // against the store as the pages before it left it, and a waiting firing counts
     // as unfinished as a running one does.
-    // spec[verify trigger.overlap.policy]
     #[tokio::test]
     async fn overlap_decides_what_events_do_while_a_command_runs() {
         let cases = [
@@ -2448,7 +2434,6 @@ mod tests {
     // A store error in the admission that follows a command's end, as its scan
     // begins or as its work starts on the blocking pool, is tried again after a
     // wait: the waiting firing runs, once, with no evaluator pass to rescue it.
-    // spec[verify trigger.fire.retry-admission]
     #[tokio::test]
     async fn a_failed_admission_is_tried_again_and_the_waiting_firing_runs_once() {
         for at in [FailAt::Scan, FailAt::Start] {
@@ -2684,7 +2669,6 @@ mod tests {
     // MAX_ATTEMPTS, leaves its firing waiting, never failed, since retrying a firing
     // whose command has not started is always safe; it runs once when the store
     // answers. The other passing kinds take the same path (see the test above).
-    // spec[verify trigger.fire.wait-for-store]
     #[tokio::test]
     async fn a_claim_that_keeps_meeting_a_passing_store_error_waits_then_runs_once() {
         for fault in [StoreFault::Busy] {
@@ -2810,7 +2794,6 @@ mod tests {
     // faster than that.
     #[tokio::test]
     async fn admissions_after_a_failure_wait_out_the_floor() {
-        // spec[verify trigger.fire.retry-admission]
         let (state, _started) = with_trigger(runner_spec("r", json!({}))).await;
         let notes = &state.triggers().runs;
         let ms = Duration::from_millis;
@@ -2938,8 +2921,6 @@ mod tests {
     // it finished, so it records the firing unknown, reports it with an event, and
     // runs neither it nor the actions after it. A command marked safe to repeat
     // runs again instead.
-    // spec[verify trigger.fire.unknown-reported]
-    // spec[verify trigger.fire.unknown-no-repeat]
     #[tokio::test]
     async fn a_command_left_running_by_an_earlier_process_is_unknown_unless_safe() {
         for safe in [false, true] {
@@ -3138,7 +3119,6 @@ mod tests {
     // A command marked safe to repeat that a crash interrupted resumes on its own:
     // the command before it, which finished, never runs again, and its end and
     // result stay. After MAX_INTERRUPTIONS such restarts its result is unknown.
-    // spec[verify trigger.fire.unknown-no-repeat]
     #[tokio::test]
     async fn a_safe_command_resumes_without_running_the_finished_ones_again() {
         let first = DaemonState::new(RoutingPolicy::default(), None, None);
@@ -3511,7 +3491,6 @@ mod tests {
     // the command's end could not be recorded: its run entry is unknown, the end is
     // reported as unknown, and the reason says why. A change to the trigger
     // meanwhile does not hide that.
-    // spec[verify trigger.fire.unknown-reported]
     #[tokio::test]
     async fn a_firing_given_up_with_its_command_in_flight_is_unknown() {
         for changed in [false, true] {
@@ -3918,10 +3897,6 @@ mod tests {
     // prompt and nothing from the event, written with the key derived from the
     // firing, and the session is launched once. Its event names the session and the
     // outcome; no event, result, or reason holds the prompt.
-    // spec[verify trigger.fire.effect-once]
-    // spec[verify event.content.no-prompt-text]
-    // spec[ref trigger.action.kinds+2]
-    // spec[ref trigger.external.no-authority]
     #[tokio::test]
     async fn a_start_launches_its_fixed_prompt_once_with_a_key_from_the_firing() {
         let label = "start-once";
@@ -4046,8 +4021,6 @@ mod tests {
     // a record whose pane was never reported open, the session may yet open: the
     // firing is unknown, the record stays launching and holds its coalescing
     // trigger, and when its session attaches late it is the only one running.
-    // spec[verify trigger.fire.effect-once]
-    // spec[verify trigger.fire.unknown-reported]
     #[tokio::test]
     async fn a_start_left_by_an_earlier_process_settles_from_its_record() {
         // No record: the firing is claimed and nothing more.
@@ -4160,8 +4133,6 @@ mod tests {
     // it as busy: `coalesce` keeps one waiting firing and starts it when the
     // session ends, `skip` suppresses, and `parallel 2` starts a second. The
     // session's own end does not fire the trigger that started it.
-    // spec[verify trigger.overlap.policy]
-    // spec[verify trigger.loop.self]
     #[tokio::test]
     async fn a_trigger_starts_no_more_sessions_than_its_policy_allows_while_one_runs() {
         let cases = [
@@ -4320,7 +4291,6 @@ mod tests {
     // report. So every event of the session leads back to the firing's root and
     // grows deeper, and the depth bound ends any chain of triggers on them. A
     // trigger on `session.updated` fires on them; the start trigger does not.
-    // spec[verify trigger.loop.self]
     #[tokio::test]
     async fn a_started_sessions_reports_lead_back_through_its_firing_one_level_deeper_each() {
         let (state, rex) = with_start("start-depth", json!({})).await;
@@ -4377,7 +4347,6 @@ mod tests {
     // the first firing, is a new firing: its session's record id comes from its
     // own `trigger.fired` event, so it starts its own session and never reports
     // the first one's.
-    // spec[verify trigger.fire.effect-once]
     #[tokio::test]
     async fn a_firing_by_hand_with_a_request_id_used_before_starts_its_own_session() {
         let (state, rex) = with_start("start-refire", json!({})).await;
@@ -4484,7 +4453,6 @@ mod tests {
     // start's record is written, settles the start from the record: started when
     // its pane opened, and otherwise unknown, its record left launching. Never
     // failed as though nothing launched, and never started again.
-    // spec[verify trigger.fire.unknown-reported]
     #[tokio::test]
     async fn a_firing_given_up_or_changed_during_its_start_settles_it_from_the_record() {
         for (case, opened) in [("give-up", false), ("give-up", true), ("changed", false)] {
@@ -4637,8 +4605,6 @@ mod tests {
         assert_eq!(waiting, vec![1, 1]);
     }
 
-    // spec[verify trigger.overlap.policy]
-    // spec[ref trigger.overlap.no-second-session+2]
     // Exercise the executor's one-slot and two-slot policies independently
     // of Mission event wakes. Definitions still reject Mission targets.
     #[tokio::test]
@@ -4747,7 +4713,6 @@ mod tests {
     // and the wrapper then reported its end, when the table could not map the
     // wrapper's session to its record, or when the event came through the released
     // emit route.
-    // spec[verify trigger.loop.self]
     #[tokio::test]
     async fn a_start_trigger_never_fires_on_its_own_sessions_events_when_their_cause_is_lost() {
         for case in ["unlinked", "removed", "unmapped", "legacy"] {

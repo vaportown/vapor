@@ -16,7 +16,6 @@ fn composer(prompt: &str) -> TuiState {
     state
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn a_new_mission_copies_a_prompt_instead_of_sending_it() {
     let prompt = "Cover the rainy route.";
@@ -45,7 +44,6 @@ fn a_new_mission_copies_a_prompt_instead_of_sending_it() {
     );
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn rejected_send_keeps_mission_and_close_visible_at_the_wrap_boundary() {
     let mut state = composer("Check the release");
@@ -129,7 +127,6 @@ fn click(view: &str, label: &str) -> MouseEvent {
     }
 }
 
-// spec[verify ui.action.check-before-repeat]
 #[test]
 fn manual_creation_reviews_the_full_draft_and_retries_only_the_same_request() {
     let prompt = format!(
@@ -311,7 +308,6 @@ fn the_missions_tab_names_the_separate_interview() {
     assert!(screen.contains("interview"), "{screen}");
 }
 
-// spec[verify ui.action.check-before-repeat]
 #[test]
 fn a_rejected_project_needs_a_fresh_choice_and_a_new_confirmation() {
     for width in [30, 54, 110] {
@@ -370,7 +366,6 @@ fn a_rejected_project_needs_a_fresh_choice_and_a_new_confirmation() {
     }
 }
 
-// spec[verify ui.action.check-before-repeat]
 #[test]
 fn changed_folder_after_a_lost_reply_keeps_the_original_request() {
     let mut state = review(composer("Test the crossing."));
@@ -398,7 +393,6 @@ fn changed_folder_after_a_lost_reply_keeps_the_original_request() {
     assert_eq!(state.reviewed_mission().unwrap(), first);
 }
 
-// spec[verify mission.reference.host-qualified+2]
 #[test]
 fn project_reload_cannot_switch_hosts_or_reuse_a_confirmation_after_cancel() {
     let mut state = review(composer("Keep this prompt."));
@@ -420,7 +414,6 @@ fn project_reload_cannot_switch_hosts_or_reuse_a_confirmation_after_cancel() {
     assert!(state.reviewed_mission().is_none());
 }
 
-// spec[verify ui.action.check-before-repeat]
 #[test]
 fn an_empty_or_interrupted_reload_keeps_the_mission_draft() {
     for width in [30, 54, 110] {

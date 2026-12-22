@@ -83,7 +83,6 @@ impl Microphone {
 }
 
 impl Reader {
-    // spec[impl app.notes.transcribe]
     // Starting requires a new confirmation even when resuming the same draft.
     pub(super) fn meeting_key(&mut self, key: Key, mods: Mods) -> bool {
         if self.mic.confirmation.is_some() {

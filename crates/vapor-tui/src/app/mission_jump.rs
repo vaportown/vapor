@@ -205,7 +205,6 @@ impl TuiState {
     }
 
     // A stale pointer event must not become a keypress in a different pane.
-    // spec[impl mission.reader.target] spec[impl mission.reference.host-qualified+2]
     pub(crate) fn follow_mission_jump(&mut self, shown: &Jump) -> Option<TuiAction> {
         let (jump, _) = self.mission_jump()?;
         if &jump != shown {

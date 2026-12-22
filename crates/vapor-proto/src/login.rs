@@ -32,7 +32,6 @@ pub fn login_plan_code(raw: &str) -> Option<&str> {
 
 impl AccountRecord {
     /// The verified email is an aid to recognition. Commands address the harness by ID.
-    // spec[impl harness.identity.not-fungible]
     pub fn login_email(&self) -> Option<&str> {
         if self.readiness == AccountReadiness::SignedOut {
             return None;

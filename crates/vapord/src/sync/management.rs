@@ -313,7 +313,6 @@ mod tests {
     };
     use tower::ServiceExt;
 
-    // spec[verify ui.local.origin-check+2]
     #[tokio::test]
     async fn a_private_answer_choice_requires_a_current_version_and_local_authority() {
         let state = DaemonState::new(Default::default(), None, None);
@@ -448,7 +447,6 @@ mod tests {
         assert_eq!(done["unresolved_answers"], json!([]));
     }
 
-    // spec[verify ui.local.origin-check+2]
     #[tokio::test]
     async fn upload_review_is_private_and_covers_only_the_previewed_queue() {
         let state = DaemonState::new(Default::default(), None, None);
@@ -604,7 +602,6 @@ mod tests {
         );
     }
 
-    // spec[verify sync.sealed.companion-cutover]
     #[tokio::test]
     async fn status_reads_a_signed_cutover_even_before_the_next_relay_send() {
         let r = review(Some("owner"));
@@ -726,7 +723,6 @@ mod tests {
         );
     }
 
-    // spec[verify sync.sealed.companion-cutover]
     #[tokio::test]
     async fn a_choice_after_the_encrypted_cutover_is_refused_as_encrypted() {
         let review = review(Some("owner"));
@@ -832,7 +828,6 @@ mod tests {
         assert!(moved.state.sync_activity().relay_content);
     }
 
-    // spec[verify ui.local.origin-check+2]
     #[tokio::test]
     async fn queue_is_local_private_and_disabled_by_default() {
         let state = DaemonState::new(Default::default(), None, None);

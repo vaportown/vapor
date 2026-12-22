@@ -5,7 +5,6 @@
 
 use super::*;
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_handoff_waits_for_the_current_read_to_be_classified() {
     let colour = b"\x1b]11;rgb:ffff/ffff/ffff\x07";
@@ -44,7 +43,6 @@ fn a_handoff_waits_for_the_current_read_to_be_classified() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn only_complete_terminal_replies_preserve_the_handoff() {
     let reports: &[&[u8]] = &[
@@ -125,7 +123,6 @@ fn only_complete_terminal_replies_preserve_the_handoff() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_changed_codex_prefix_cannot_authorize_a_later_matching_draft() {
     let prompt = "You are continuing an active session with a pending request";
@@ -179,7 +176,6 @@ fn a_changed_codex_prefix_cannot_authorize_a_later_matching_draft() {
     }
 }
 
-// spec[verify session.rotation.none-left]
 #[test]
 fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
     use vapor_vt::samples::{CLAUDE_FOLDER_QUESTION, CLAUDE_LIMIT_MENU, CLAUDE_WORKING};
@@ -240,7 +236,6 @@ fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
     }
 }
 
-// spec[verify approval-request.reread] spec[verify session.rotation.at-limit]
 #[test]
 fn only_an_advertised_approval_key_can_leave_the_editor_after_confirmed_work() {
     let (mut pty, _reader, _written, _) = idle_handoff_client();
@@ -307,7 +302,6 @@ fn only_an_advertised_approval_key_can_leave_the_editor_after_confirmed_work() {
     assert_eq!(router.conversation_resets(provider), 1);
 }
 
-// spec[verify approval-request.reread] spec[verify session.rotation.at-limit]
 #[test]
 fn a_refusal_can_replace_work_before_the_approval_reread() {
     use vapor_vt::samples::{CODEX_RATE_WARNING, CODEX_USAGE_LIMIT};
@@ -448,7 +442,6 @@ fn a_refusal_can_replace_work_before_the_approval_reread() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn only_a_flushed_submission_advances_the_limit_menu_boundary() {
     let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
@@ -476,7 +469,6 @@ fn only_a_flushed_submission_advances_the_limit_menu_boundary() {
     assert_eq!(turns.first(router.selection(), Some(0)), 6);
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_menu_selection_cannot_become_a_request_when_the_editor_reappears() {
     for split in 0..=2 {
@@ -497,7 +489,6 @@ fn a_menu_selection_cannot_become_a_request_when_the_editor_reappears() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_return_to_the_editor_retires_only_the_escape_that_dismissed_the_menu() {
     let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
@@ -516,7 +507,6 @@ fn a_return_to_the_editor_retires_only_the_escape_that_dismissed_the_menu() {
     assert_eq!(router.enters(), 2);
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_failed_write_never_counts_as_a_submission_for_limit_navigation() {
     struct Refuse;
@@ -534,7 +524,6 @@ fn a_failed_write_never_counts_as_a_submission_for_limit_navigation() {
     assert!(!router.selection().current());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn picker_settle_excludes_gaps_and_preserves_navigation_through_a_split_frame() {
     let start = Instant::now();
@@ -737,8 +726,6 @@ fn a_dialog_above_the_echo_never_receives_a_handoff_enter() {
     );
 }
 
-// spec[verify notification.needs-you.withdrawn]
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
     const CODEX: &str = "\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\n  Choose one option.\r\n  › 1. Yes, proceed  Do it.\r\n    2. No            Stop.\r\n  tab to add notes | enter to submit answer | esc to interrupt";
@@ -1017,7 +1004,6 @@ fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
     }
 }
 
-// spec[verify session.rotation.at-limit] spec[verify health.sample.evidence]
 #[test]
 fn an_overdue_handoff_sees_the_receipt_before_the_next_idle_poll() {
     for signal in ["silent", "redraw", "idle_reader"] {
@@ -1110,7 +1096,6 @@ fn an_overdue_handoff_sees_the_receipt_before_the_next_idle_poll() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_logged_limit_must_wait_for_the_first_visible_frame() {
     let (mut pty, _tx, _, _) = idle_handoff_client();
@@ -1124,7 +1109,6 @@ fn a_logged_limit_must_wait_for_the_first_visible_frame() {
     assert!(!pty.transcript_limit_current(u64::MAX));
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_known_full_writer_prevents_screen_review_while_the_preview_is_missing() {
     let dir = tempfile::tempdir().unwrap();
@@ -1169,7 +1153,6 @@ fn a_known_full_writer_prevents_screen_review_while_the_preview_is_missing() {
     ));
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_newer_full_step_vetoes_an_antigravity_retry_at_paste_and_enter() {
     let dir = tempfile::tempdir().unwrap();
@@ -1214,7 +1197,6 @@ fn a_newer_full_step_vetoes_an_antigravity_retry_at_paste_and_enter() {
     ));
 }
 
-// spec[verify session.rotation.at-limit] spec[verify health.sample.evidence]
 #[test]
 fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
     let dir = tempfile::tempdir().unwrap();
@@ -1274,7 +1256,6 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
     assert!(written.text().is_empty());
 }
 
-// spec[verify session.commands.durable+2] spec[verify session.rotation.at-limit]
 #[test]
 fn resetting_the_goal_discards_queued_and_partly_drawn_titles() {
     let mut config = RunnerConfig::new(ProviderKind::Codex, ".");
@@ -1300,7 +1281,6 @@ fn resetting_the_goal_discards_queued_and_partly_drawn_titles() {
     assert_eq!(context.followup_goal(), Some("New task"));
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn the_session_goal_survives_title_changes_and_respects_private_mailboxes() {
     let mut config = RunnerConfig::new(ProviderKind::Claude, ".");
@@ -1327,7 +1307,6 @@ fn the_session_goal_survives_title_changes_and_respects_private_mailboxes() {
     assert!(goal(&config).is_none());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn the_first_writer_can_close_while_the_terminal_is_still_busy() {
     let dir = tempfile::tempdir().unwrap();
@@ -1372,7 +1351,6 @@ fn the_first_writer_can_close_while_the_terminal_is_still_busy() {
     assert!(written.text().is_empty());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn only_a_submission_can_shorten_a_missing_writer_retry() {
     let (mut pty, _tx, written, _) = idle_handoff_client();
@@ -1401,7 +1379,6 @@ fn only_a_submission_can_shorten_a_missing_writer_retry() {
     assert!(written.text().is_empty());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_late_write_to_a_verified_log_after_close_wakes_once_without_new_input() {
     let dir = tempfile::tempdir().unwrap();
@@ -1440,7 +1417,6 @@ fn a_late_write_to_a_verified_log_after_close_wakes_once_without_new_input() {
     assert!(written.text().is_empty());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_same_length_replacement_with_the_same_timestamp_invalidates_failure_cache() {
     let dir = unique_temp_dir("refusal-cache");
@@ -1470,7 +1446,6 @@ fn a_same_length_replacement_with_the_same_timestamp_invalidates_failure_cache()
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
     let (mut pty, _tx, _, _) = idle_handoff_client();
@@ -1498,7 +1473,6 @@ fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
     assert!(reader.probed_output.is_none() && reader.last.is_none());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_title_at_the_writer_lock_does_not_strand_the_handoff() {
     for typed in [false, true] {
@@ -1566,7 +1540,6 @@ fn a_title_at_the_writer_lock_does_not_strand_the_handoff() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_rollout_check_rejects_an_old_worker_after_changing_files_or_appending() {
     use std::io::Write as _;
@@ -1759,7 +1732,6 @@ fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
         "pre-existing UsageLimit from before launch must not trigger rotation"
     );
 
-    // spec[verify session.rotation.at-limit]
     // A command started before the refusal fails one second later. Its
     // rollout row arrives another eight milliseconds after the exit.
     let refusal_ms = initial_failure.at_ms + 7_000;
@@ -1863,7 +1835,6 @@ fn codex_in_flight_probe_returns_pending_not_no_transcript() {
     ));
 }
 
-// spec[verify notification.needs-you.detected]
 #[test]
 fn idle_mission_after_a_confirmed_switch_needs_no_person_input() {
     let dir = tempfile::tempdir().unwrap();
@@ -1918,7 +1889,6 @@ fn idle_mission_after_a_confirmed_switch_needs_no_person_input() {
     }) if note.kind == AttentionKind::Error));
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_conflict_cannot_hide_behind_idle_before_a_paste_or_enter() {
     let idle = vapor_vt::samples::CLAUDE_IDLE;
@@ -1955,7 +1925,6 @@ fn a_conflict_cannot_hide_behind_idle_before_a_paste_or_enter() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_blank_between_two_codex_editor_frames_is_not_a_failed_replacement() {
     let idle = vapor_vt::samples::CODEX_IDLE;
@@ -1993,7 +1962,6 @@ fn a_blank_between_two_codex_editor_frames_is_not_a_failed_replacement() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_conflict_cannot_hide_behind_idle_in_one_read_after_admission() {
     let idle = vapor_vt::samples::CLAUDE_IDLE;
@@ -2073,7 +2041,6 @@ fn a_conflict_cannot_hide_behind_idle_in_one_read_after_admission() {
 
 const MODEL_CHANGE: &str = "\x1b[2J\x1b[H\r\n  GPT-5.4 is no longer available\r\n\r\n  Codex now uses GPT-6 Sol in place of GPT-5.4. Switch to GPT-6 Sol to continue.\r\n  enter/esc continue · ⌃c quit";
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question() {
     for (enabled, allowed) in [(true, "/other"), (false, "/tmp/vapor-fixture/project")] {
@@ -2102,7 +2069,6 @@ fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question()
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_newer_frame_can_clear_a_hidden_replacements_folder_question() {
     let (mut pty, reader, written, pace) = idle_handoff_client();
@@ -2126,7 +2092,6 @@ fn a_newer_frame_can_clear_a_hidden_replacements_folder_question() {
     assert!(written.0.lock().unwrap().is_empty());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_queued_redraw_cannot_turn_a_hidden_advisory_into_a_quota_refusal() {
     use vapor_vt::samples::{CODEX_IDLE, CODEX_RATE_WARNING};
@@ -2157,7 +2122,6 @@ fn a_queued_redraw_cannot_turn_a_hidden_advisory_into_a_quota_refusal() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn codex_model_change_on_the_hidden_replacement_cannot_be_answered() {
     let (mut pty, reader, written, _) = idle_handoff_client();
@@ -2180,8 +2144,6 @@ fn codex_model_change_on_the_hidden_replacement_cannot_be_answered() {
     );
 }
 
-// spec[verify notification.needs-you.withdrawn]
-// spec[verify session.commands.durable+2]
 #[test]
 fn codex_model_change_waits_for_the_person_and_clears_at_the_editor() {
     let (mut pty, _reader, written, pace) = idle_handoff_client();
@@ -2241,7 +2203,6 @@ fn codex_model_change_waits_for_the_person_and_clears_at_the_editor() {
 
 #[test]
 fn a_completed_read_before_enqueue_withholds_a_paste_or_enter() {
-    // spec[verify session.rotation.at-limit]
     for typed in [false, true] {
         let (mut pty, reader, written, pace) = idle_handoff_client();
         let target = Arc::clone(&pty.writer);

@@ -7,7 +7,6 @@ use vapor_app_core::local_apps::{AppsCommand, AppsRequest, execute};
 use vapor_proto::panel::{App, Panel, Tab};
 use vapor_tui::app::panel::{Answer, Request};
 
-// spec[verify app.panel.custom]
 #[test]
 fn review_a_session_app_proposal_and_retry_a_lost_pin() {
     use KeyCode::{Char, End, Enter, Esc};

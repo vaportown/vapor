@@ -50,7 +50,6 @@ fn render(index: usize) -> Option<KittyImage> {
     KittyImage::new(3 + index as u8, &image)
 }
 
-// spec[impl harness.provider.grouping-everywhere]
 pub(crate) fn append(out: &mut Overlay, marks: &[Mark]) {
     static ICONS: LazyLock<[Option<KittyImage>; 6]> = LazyLock::new(|| std::array::from_fn(render));
     for mark in marks {

@@ -72,7 +72,6 @@ fn refuse_replaced(tx: &SqliteConn, subject: &str, target: &str) -> Result<()> {
     Ok(())
 }
 
-// spec[ref session.commands.durable+2]
 impl VaporStore {
     /// Retire undeliverable turns when a replacement first registers, even
     /// when it is busy or no one sends it another message.
@@ -377,7 +376,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.live.steer]
     #[test]
     fn steering_never_enters_the_queue_and_cannot_replay() {
         let db = VaporStore::open_in_memory("host").unwrap();

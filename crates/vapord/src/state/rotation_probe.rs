@@ -16,7 +16,6 @@ const SEAT_CHECK_GRACE: Duration = Duration::from_secs(1);
 pub(super) type Candidates = BTreeMap<AccountId, u64>;
 
 impl DaemonState {
-    // spec[impl session.rotation.at-limit]
     async fn rotation_candidates(&self, req: &AcquireLeaseRequest) -> Candidates {
         let now = Self::now_secs();
         let mut preview = {
@@ -85,7 +84,6 @@ impl DaemonState {
             .collect()
     }
 
-    // spec[impl session.rotation.at-limit]
     pub(super) async fn probe_before_cross_provider(&self, req: &AcquireLeaseRequest) {
         let refresh = async {
             let mut ids = self.rotation_candidates(req).await;
@@ -213,7 +211,6 @@ mod tests {
         (state, req, id)
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn a_legacy_alias_cannot_reopen_an_exclusive_login() {
         use vapor_core::ranking::hold_readiness;
@@ -310,7 +307,6 @@ mod tests {
         state.ledger().read().await.verify_invariants().unwrap();
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn slot_placement_keeps_the_wrappers_host_and_other_providers_pins() {
         use vapor_proto::{EXCLUSIVE_SLOT_FACET, HostId, ProviderKind::Antigravity};
@@ -365,7 +361,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[tokio::test(start_paused = true)]
     async fn a_replacement_joins_the_running_probe_without_reserving_a_fallback() {
         for scoped in [false, true] {
@@ -404,7 +399,6 @@ mod tests {
         ));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[tokio::test(start_paused = true)]
     async fn a_recovered_login_can_finish_its_seat_check_before_the_switch() {
         let (state, req, id) = fixture().await;
@@ -433,7 +427,6 @@ mod tests {
         state.ledger().read().await.verify_invariants().unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[tokio::test(start_paused = true)]
     async fn only_an_eligible_seat_check_gets_extra_time_and_timeout_cannot_approve_it() {
         for held in [false, true] {
@@ -472,7 +465,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[tokio::test(start_paused = true)]
     async fn a_busy_probe_cannot_block_fallback_or_delay_a_remote_caller() {
         for local in [false, true] {

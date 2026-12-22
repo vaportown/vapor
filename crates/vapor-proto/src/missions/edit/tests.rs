@@ -8,7 +8,6 @@ fn sample() -> Value {
     serde_json::from_str(include_str!("../../../fixtures/mission-edit-v1.json")).unwrap()
 }
 
-// spec[verify mission.edit.chat]
 #[test]
 fn wire_keeps_prompt_and_confirmation_separate() {
     let wire = sample();

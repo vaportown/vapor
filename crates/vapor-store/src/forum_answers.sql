@@ -81,7 +81,6 @@ WHERE q.answer IS NOT NULL AND q.requested_decision IS q.promoted_decision_id
       )
   );
 
--- spec[impl sync.sealed.companion-cutover]
 -- Both a new selection and a waiting Mission need the same answer. A deferred
 -- choice can reach the relay on retry. A choice for another account, or one
 -- made local by a signed cutover, cannot.

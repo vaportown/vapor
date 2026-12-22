@@ -84,7 +84,6 @@ fn version_reply(data: &[u8]) -> bool {
 /// A narrow subset of terminal reports cannot edit a prompt. Never
 /// discount a split report, a mouse event, an arbitrary OSC string,
 /// or even one extra byte in a read containing a valid reply.
-// spec[impl session.rotation.at-limit]
 #[must_use]
 pub fn handoff_replies_only(mut bytes: &[u8]) -> bool {
     if bytes.is_empty() {
@@ -166,7 +165,6 @@ mod tests {
     use proptest::prelude::*;
 
     proptest! {
-        // spec[verify session.rotation.at-limit]
         #[test]
         fn a_keystroke_inside_or_next_to_reports_always_interrupts(
             row in 2..=65535u16, column in 1..=65535u16, mode in 0..=31u8,

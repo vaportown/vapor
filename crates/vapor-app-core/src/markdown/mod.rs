@@ -83,9 +83,6 @@ impl MarkdownBlock {
     }
 }
 
-// spec[impl markdown.rich.shared]
-// spec[impl markdown.source.utf8]
-// spec[impl markdown.budget.degrade]
 #[cfg_attr(feature = "surface", uniffi::export)]
 pub fn markdown_document(source: &str) -> Vec<MarkdownBlock> {
     let doc = if source.len() <= MAX_BYTES {
@@ -103,8 +100,6 @@ pub fn markdown_source(source: &str) -> String {
     visible(source, true)
 }
 
-// spec[impl markdown.text.control]
-// spec[impl markdown.text.invisible-shown]
 fn visible(source: &str, exact: bool) -> String {
     let mut out = String::with_capacity(source.len());
     for ch in source.chars() {

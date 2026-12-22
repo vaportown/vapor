@@ -201,7 +201,6 @@ fn pause_kinds_that_need_the_person() {
     );
 }
 
-// spec[verify session.state.unknown]
 #[test]
 fn unknown_activity_shows_as_working_and_never_needs_you() {
     let row = row(&session_shaped(ChildActivity::Unknown), CLOCK);
@@ -244,7 +243,6 @@ fn a_pause_with_its_decision_counts_once() {
     );
 }
 
-// spec[verify mission.status.one-vocabulary]
 #[test]
 fn a_repeated_pause_counts_once_but_separate_decisions_each_count() {
     let mut input = session_shaped(paused(PauseKind::Permission));
@@ -483,7 +481,6 @@ fn every_pair_of_states_shows_the_higher_or_excludes() {
     assert_eq!(super::state(&input), RowState::Ready);
 }
 
-// spec[verify mission.status.needs-you-first]
 #[test]
 fn needs_you_beats_a_fuel_stop() {
     let mut input = kept(vec![child("task-1", paused(PauseKind::Budget))]);

@@ -676,7 +676,6 @@ fn start(announce: bool) -> Result<(), String> {
 }
 
 /// Restarts the managed local service after checking its live work.
-/// spec[impl update.daemon.restart-when-idle]
 pub async fn restart_daemon(force: bool) -> Result<(), String> {
     let action = restart::requested_action(force).await?;
     if action == restart::ServiceAction::Start {

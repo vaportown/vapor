@@ -57,7 +57,6 @@ pub fn two_pass(
     })
 }
 
-// spec[impl search.rank.fused]
 pub(crate) fn rank_candidates<T>(
     candidates: &[(&str, T, &[u8; 32])],
     query_bits: &[u8; 32],

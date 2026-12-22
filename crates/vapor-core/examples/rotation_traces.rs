@@ -57,8 +57,6 @@ fn step(word: &str) -> Option<Action> {
     })
 }
 
-// spec[verify session.rotation.at-limit]
-// spec[verify session.switch.no-stale-stop]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use Action::*;
     let mut args = std::env::args_os().skip(1);

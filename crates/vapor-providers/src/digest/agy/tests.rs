@@ -44,7 +44,6 @@ fn encode(frames: &[Value]) -> String {
     frames.iter().map(|f| format!("{f}\n")).collect()
 }
 
-// spec[verify helper.metered] spec[verify helper.tiers]
 #[test]
 fn one_matching_turn_keeps_usage_even_when_its_digest_is_unusable() {
     for (answer, valid) in [(sample(), true), ("{}".into(), false)] {
@@ -150,7 +149,6 @@ printf '%s' '{output}'
     helper
 }
 
-// spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
 #[test]
 fn withdrawal_during_live_agent_startup_prevents_the_user_event() {
     let dir = PrivateTempDir::create().unwrap();
@@ -175,7 +173,6 @@ fn withdrawal_during_live_agent_startup_prevents_the_user_event() {
     );
 }
 
-// spec[verify helper.one-per-turn] spec[verify summary.final.harness-model+2]
 #[test]
 fn trial_and_real_process_check_independent_workspaces_before_input() {
     let dir = PrivateTempDir::create().unwrap();
@@ -300,7 +297,6 @@ fn account(profile: &Path) -> AccountRecord {
     }
 }
 
-// spec[verify helper.headroom] spec[verify helper.small-tier+2] spec[verify helper.no-step-up]
 #[test]
 fn only_the_bound_low_hydrogen_route_and_live_gemini_headroom_can_qualify() {
     let dir = PrivateTempDir::create().unwrap();

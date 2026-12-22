@@ -92,7 +92,6 @@ fn schedule(m: &Mission, now: u64) -> Vec<String> {
     }
 }
 
-// spec[impl mission.reader.latest]
 pub(super) fn lines(
     m: &Mission,
     width: usize,

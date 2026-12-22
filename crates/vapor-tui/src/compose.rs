@@ -257,7 +257,6 @@ impl ComposerEdit {
         self.tokens.get(i).filter(|t| t.span.contains(&byte))
     }
 
-    // spec[impl compose.chip.inline]
     fn expanded(&self, range: Range<usize>) -> Range<usize> {
         if range.is_empty() {
             return range;
@@ -408,7 +407,6 @@ impl ComposerEdit {
         )
     }
 
-    // spec[impl compose.paste.long-fenced]
     pub fn paste(&mut self, body: &mut String, text: &str) -> bool {
         self.sync(body);
         // Even entirely CRLF input loses at most half its bytes to normalization.
@@ -808,7 +806,6 @@ impl ComposerEdit {
         }
     }
 
-    // spec[impl compose.editor.round-trip]
     pub fn view(&self, body: &str, width: u16, height: u16) -> EditorView {
         if width == 0 || height == 0 {
             return EditorView {
@@ -884,7 +881,6 @@ impl ComposerEdit {
 
     /// True if the editor owns the key, including motion at the edge and edits at
     /// the byte cap. Send, cancel, external editing and voice retain their outer bindings.
-    // spec[impl compose.terminal.edit]
     pub fn key(&mut self, body: &mut String, key: KeyCode, mods: Mods, width: u16) -> bool {
         self.sync(body);
         self.viewport.get_mut().detached = false;
@@ -1143,7 +1139,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify compose.paste.long-fenced]
     fn folded_paste_uses_a_safe_fence_and_undo_and_delete_are_atomic() {
         let mut e = ComposerEdit::default();
         let mut body = String::from("left right");
@@ -1196,8 +1191,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify compose.chip.inline]
-    // spec[verify compose.editor.round-trip]
     fn chips_roundtrip_canonical_markdown_and_never_consume_ordinary_links_or_code() {
         let mut body="![Screen](att:a1) [doc](att:a2) [title](vapor://trail/t) [web](https://example.org) `[literal](att:a8)`\n```md\n[code](att:a8)\n```".to_owned();
         let mut e = ComposerEdit::default();

@@ -532,7 +532,7 @@ mod scenario_tests;
 mod tests {
     use super::*;
 
-    // spec[ref routing.router.single] A preview is advisory even for an unpinned Mission.
+    // A preview is advisory even for an unpinned Mission.
     #[tokio::test]
     #[ignore = "after the timed run: re-runs this binary as a child (scripts/long-tests.sh)"]
     async fn mission_selection_uses_the_release_available_after_preview() {

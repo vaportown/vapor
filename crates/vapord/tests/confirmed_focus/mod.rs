@@ -48,7 +48,6 @@ async fn confirmed_focus_checks_rex_coordinates_and_keeps_the_session_label_loca
     assert_eq!(post().await.0, 412);
 }
 
-// spec[verify mission.reader.target]
 #[tokio::test]
 async fn confirmed_focus_opens_only_the_dispatched_chat_that_the_phone_reviewed() {
     let rex = Arc::new(MockRexClient::new());

@@ -336,7 +336,6 @@ impl SummaryRead {
             })
     }
 
-    // spec[impl session.timeline.chapter-reader]
     /// A prompt can return before Trail has indexed the reply. Check the
     /// conversation that stopped working, even if the rows moved.
     pub fn needs_completion_recheck(
@@ -416,7 +415,6 @@ fn same_menu_target(shown: &TaskRecord, current: &TaskRecord) -> bool {
 }
 
 /// Only the same live conversation in the same pane can receive a focus request.
-// spec[impl ui.action.gesture]
 pub fn same_rex_target(shown: &TaskRecord, current: &TaskRecord) -> bool {
     can_focus(shown) && can_focus(current) && same_menu_target(shown, current)
 }
@@ -600,7 +598,6 @@ impl TuiState {
     }
 
     /// Rank within each provider using the same snapshot as the router.
-    // spec[impl harness.provider.grouping-everywhere]
     pub fn ranked_accounts(&self) -> Vec<&AccountRecord> {
         // Rerank with a host update. A clock tick must not change the selected row.
         let ranked = rank_accounts(&self.snapshot.accounts, self.snapshot.generated_at_secs);
@@ -742,7 +739,6 @@ impl TuiState {
     }
 
     /// Arrows move by screen position. j and k keep their linear order.
-    // spec[impl ui.focus.navigation]
     pub(crate) fn move_grid(&mut self, key: KeyCode) -> bool {
         let columns = self.frame.borrow().grid_columns;
         if self.sessions.viewport != ViewportClass::Regular
@@ -1382,7 +1378,6 @@ impl TuiState {
         }
     }
 
-    // spec[impl compose.draft.recover]
     fn open_composer(&mut self) {
         self.editor = InputMode::Composer;
         self.clear_session_summaries();
@@ -1411,7 +1406,6 @@ impl TuiState {
     }
 
     /// A second Enter may already be waiting in the terminal input queue.
-    // spec[impl ui.action.gesture]
     pub fn start_dispatch(&mut self) {
         if !self.sending() {
             self.dispatch = Dispatch::Sending(self.composer.revision);
@@ -1430,7 +1424,6 @@ impl TuiState {
 
     /// A connection can close after Rex has started work. Keep the text
     /// and require a deliberate retry instead of accepting a buffered Enter.
-    // spec[impl ui.action.check-before-repeat]
     pub fn dispatch_unconfirmed(&mut self, sent: &str) {
         let Dispatch::Sending(revision) = self.dispatch else {
             return;
@@ -2411,7 +2404,6 @@ impl TuiState {
                 self.status_message = Some(PROBING_POOL.into());
                 Some(TuiAction::ProbeNow)
             }
-            // spec[impl ui.action.gesture]
             KeyCode::Char('r') if self.active_pane == ActivePane::Pool => self.try_open_reset_url(),
             KeyCode::Char('o')
                 if modifiers.is_empty() && self.opencode == crate::OpenCodeLaunch::Offered =>
@@ -2505,7 +2497,6 @@ mod side_panel {
         (state, area)
     }
 
-    // spec[verify summary.media.render]
     #[test]
     fn visible_icons_include_a_valid_ninth_candidate_on_idle_refresh() {
         use sha2::{Digest, Sha256};
@@ -2611,7 +2602,6 @@ mod side_panel {
         })).unwrap()
     }
 
-    // spec[verify session.grid.activity]
     #[test]
     fn working_rows_can_trade_places_without_dropping_a_pending_summary() {
         let (mut state, area) = working_list();
@@ -2645,7 +2635,6 @@ mod side_panel {
         assert!(!replaced.is_current(&state));
     }
 
-    // spec[verify session.grid.activity]
     #[test]
     fn working_rows_stay_bound_when_the_selection_is_outside_the_read() {
         let mut unbound = working_row("a", 39);
@@ -2679,7 +2668,6 @@ mod side_panel {
         }
     }
 
-    // spec[verify session.grid.activity]
     #[test]
     fn summary_reads_follow_rows_without_repeating_on_idle_paints() {
         let mut state = TuiState::new(

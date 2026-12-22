@@ -494,7 +494,6 @@ impl ApprovalState {
 
 /// What closed an approval request without a confirmed answer.
 /// This is separate from the stage it reached and any earlier handoff.
-// spec[impl health.review.outcomes]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum WithdrawalEvent {
@@ -573,7 +572,6 @@ pub struct ApprovalRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
     /// What closed a withdrawn request. The reviewer's reason stays in `rationale`.
-    // spec[impl timeline.approval.shown]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn_on: Option<WithdrawalEvent>,
     pub requested_at_secs: u64,
@@ -1847,7 +1845,6 @@ pub struct SyncPushRequest {
 
 /// The outcome of one operation, in request order. A stale claim has to be
 /// reconciled even when the rest of its batch committed.
-// spec[impl forum.hold.stale-fence]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncOpStatus {
@@ -2105,7 +2102,6 @@ pub struct MlIconResponse {
 
 /// Capability permission scopes declared by a `.vpkg` or local Vapor plugin.
 /// Every accepted field must participate in the signed permission review.
-// spec[ref plugin.permission.scopes]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginPermissions {
@@ -2274,7 +2270,6 @@ pub struct HybridSearchHit {
 
 #[cfg(test)]
 mod tests {
-    // spec[verify timeline.approval.shown]
     #[test]
     fn approval_withdrawal_keeps_the_closing_event_separate_from_review() {
         use super::*;

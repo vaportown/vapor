@@ -118,7 +118,6 @@ fn ensure_schema(db: &SqliteConn) -> Result<(), String> {
             db.exec_batch(&format!("ALTER TABLE samples ADD COLUMN {column} {ty};"))?;
         }
     }
-    // spec[impl health.local.bounded-records]
     // Keep the bound in SQLite. Wrappers from before an update still insert
     // v1 rows and apply their old pruning rule only if the table is too big.
     // Pick the oldest dispensable row across four indexed queues.
@@ -467,7 +466,6 @@ impl Development {
 /// A dispatch and its first turn can arrive in either order. Join only
 /// one fresh client on the same build, session, and harness, and retain
 /// the timing uncertainty of its wall clock in the resulting report.
-// spec[impl health.sample.evidence]
 fn with_native_output(mut event: Sample, timing: Option<Sample>) -> Sample {
     if let Sample::Dispatch {
         outcome,
@@ -714,7 +712,6 @@ impl Permit {
     ) {
         // Keep the consent interval and timestamp across attempts. Release
         // the host's mutex before sleeping so other measurements can finish.
-        // spec[impl health.review.outcomes]
         if matches!(sample, Sample::Approval { .. }) {
             let mut connection = None;
             let version = build();
@@ -764,7 +761,6 @@ impl Permit {
         self.record_codex_turn(scope, operation, Some(first_token_ms), launch, false);
     }
 
-    // spec[impl health.sample.evidence]
     pub fn record_codex_turn(
         &self,
         scope: Scope<'_>,

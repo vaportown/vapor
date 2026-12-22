@@ -1212,7 +1212,6 @@ fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
 
 /// A legacy exchange may only say that the dialog closed. A structured
 /// question requires each answer before the next automatic review.
-// spec[impl session.rotation.at-limit]
 #[derive(Default)]
 struct ClaudeForms {
     calls: std::collections::HashMap<(Option<String>, String), Option<crate::questions::Form>>,
@@ -3062,7 +3061,6 @@ mod tests {
         assert!(err.contains("ClaudeAdapter"));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn handoff_and_completion_agree_on_the_last_claude_answer() {
         use crate::completed_turn::claude_completed_turn;
@@ -3098,7 +3096,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recovery_groups_only_public_claude_fragments_even_when_the_last_one_is_empty() {
         use crate::completed_turn::claude_completed_turn;
@@ -3183,7 +3180,6 @@ mod tests {
         assert_eq!(turns[2].text, "Verifying.");
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn handoff_keeps_the_final_answer_ahead_of_a_refused_request() {
         let rows = concat!(
@@ -3209,7 +3205,6 @@ mod tests {
         assert_eq!(turns[1].text, "Check the package.");
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn handoff_keeps_all_parts_of_the_final_answer_after_a_long_turn() {
         let mut rows = concat!(

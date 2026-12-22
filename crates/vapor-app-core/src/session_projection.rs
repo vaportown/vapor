@@ -204,7 +204,6 @@ impl Cache {
 }
 
 impl AppCoreStore {
-    // spec[impl ui.app.shared-contracts]
     pub(crate) fn project_sessions(
         &self,
         base: Option<u64>,

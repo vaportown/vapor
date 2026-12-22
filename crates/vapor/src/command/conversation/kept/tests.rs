@@ -35,7 +35,6 @@ fn prompt() -> Request {
     )
 }
 
-// spec[verify mission.keep.no-copy] spec[verify mission.domain.prompt-into]
 #[tokio::test]
 async fn person_only_origin_has_no_wrapper_or_overrides() {
     const CASE: &str = "VAPOR_KEPT_PERSON_FIXTURE";
@@ -76,7 +75,6 @@ async fn person_only_origin_has_no_wrapper_or_overrides() {
     }
 }
 
-// spec[verify mission.keep.no-copy] spec[verify mission.domain.prompt-into]
 #[tokio::test]
 async fn local_feature_session_and_prompt_use_exact_routes_and_only_a_person_token() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -205,7 +203,6 @@ async fn local_feature_session_and_prompt_use_exact_routes_and_only_a_person_tok
     .unwrap();
 }
 
-// spec[verify mission.domain.prompt-into] spec[verify mission.keep.no-copy]
 #[test]
 fn a_lost_or_malformed_result_is_not_a_refusal_or_acceptance() {
     let queued =

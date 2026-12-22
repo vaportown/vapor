@@ -325,7 +325,6 @@ async fn revocation_ends_delivery_and_session_requests_remain_denied() {
     assert_eq!(reply.status, 401);
 }
 
-// spec[verify ui.action.check-before-repeat]
 #[tokio::test]
 async fn losing_relay_access_after_dispatch_does_not_refuse_an_accepted_launch() {
     for (status, path) in [

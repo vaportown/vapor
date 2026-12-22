@@ -435,7 +435,6 @@ fn write_result(path: &str, status: u16, reply: &[u8]) -> Result<Value, String> 
 
 // A changed question and an expired one also return 409. Only report a winner
 // when the host supplied the same answer on the exact record we tried to answer.
-// spec[impl notification.answer.first-wins]
 fn answered_elsewhere(path: &str, reply: &[u8]) -> Option<Value> {
     let id = path
         .strip_prefix("/v2/notifications/")?
@@ -527,7 +526,6 @@ async fn execute(plan: Plan) -> Result<i32, String> {
             // Wait for the turn at most a minute, or the whole --wait when shorter. If
             // another program keeps it, the question opens anyway and the host delivers
             // it quietly, without sound or focus.
-            // spec[impl person.ask.open-without-attention]
             let turn_wait = wait.map_or(TURN_WAIT_SECS, |w| w.min(TURN_WAIT_SECS));
             let turn = Turn::take(
                 &client,
@@ -591,7 +589,6 @@ impl Turn {
     /// without the line, or another program keeping the turn past `wait`. The
     /// question then opens anyway, and the daemon delivers it quietly while another
     /// program holds the turn.
-    // spec[impl person.ask.takes-attention]
     async fn take(
         client: &VaporClient,
         wait: Option<u64>,
@@ -674,7 +671,6 @@ impl Turn {
 
     /// Extends the hold while the question waits, and gives the turn up once it has
     /// lasted the longest hold.
-    // spec[impl person.ask.hold-limit]
     async fn renew(&self, client: &VaporClient) {
         if self.granted.elapsed().as_secs() >= vapor_events::attention::MAX_HOLD_SECS {
             self.release(client).await;
@@ -687,7 +683,6 @@ impl Turn {
         let _ = crate::attention_cli::ask_once(client, &self.token, &ask).await;
     }
 
-    // spec[impl person.ask.release]
     async fn release(&self, client: &VaporClient) {
         let _ = crate::attention_cli::release(client, &self.token, &self.id).await;
     }
@@ -815,7 +810,6 @@ mod turn_tests {
             .collect()
     }
 
-    // spec[verify person.ask.takes-attention]
     #[tokio::test]
     async fn a_question_takes_the_free_turn_and_names_its_session_and_process() {
         let (client, seen) = daemon(vec![answer("held", "available", 0)]).await;
@@ -837,7 +831,6 @@ mod turn_tests {
         assert_eq!(body["pid"], std::process::id());
     }
 
-    // spec[verify person.ask.open-without-attention]
     #[tokio::test]
     async fn away_or_busy_gives_the_request_back_and_opens_without_a_turn() {
         for (presence, ahead) in [("away", 0), ("on_call", 0), ("available", 1)] {
@@ -860,8 +853,6 @@ mod turn_tests {
         }
     }
 
-    // spec[verify person.ask.release]
-    // spec[verify person.ask.hold-limit]
     #[tokio::test]
     async fn a_hold_is_renewed_until_the_longest_hold_then_given_up() {
         let (client, seen) = daemon(vec![
@@ -937,7 +928,6 @@ mod tests {
         assert!(ask(&args("Ready? --expires-at 2026-02-31T00:00:00.000Z")).is_err());
     }
 
-    // spec[verify notification.answer.first-wins]
     #[test]
     fn losing_an_answer_race_reports_the_recorded_answer() {
         let (path, _) = write(notification(&args("answer ntf_1 --choose Postgres")).unwrap());

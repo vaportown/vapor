@@ -553,7 +553,6 @@ pub(crate) fn codex_failure_candidate(tail: &str) -> bool {
 /// only a contiguous suffix of those exits directly after a structured
 /// refusal on that turn. Every command must predate the refusal. Keep the
 /// records for activity, replay, and completion checks everywhere else.
-// spec[impl session.rotation.at-limit]
 fn before_late_codex_exits(tail: &str) -> Option<&str> {
     let mut turn = None::<String>;
     let mut latest_start = 0;
@@ -842,7 +841,6 @@ pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
 /// original review only for a dated, exact request followed by commentary
 /// alone. This cannot authorize replay of an interrupted task. Unknown rows,
 /// tool calls, new turns, questions and even an unphased reply close the path.
-// spec[impl session.rotation.at-limit]
 #[must_use]
 pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> bool {
     if !crate::stage::is_recap_prompt(prompt)

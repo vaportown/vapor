@@ -36,7 +36,6 @@ fn task_base(id: &str) -> Option<&str> {
 /// Older outbox rows can carry the exact scrubbed spelling of their primary key.
 /// After this step, the outbox calls `blank_task_envelope` on every send to
 /// clear the local title and pin without losing this identity.
-// spec[impl sync.compat.released-apps+2]
 pub(crate) fn scrub_task_envelope(pk: &str, envelope: &mut Value) {
     let base = task_base(pk).filter(|_| {
         envelope["id"]
@@ -132,8 +131,6 @@ pub const UNSENT_TASK_TEXT: &[&str] = &["prompt", "cwd", "project", "headline", 
 /// names, and attention message of a `core_tasks` envelope in place, leaving every key
 /// where released decoders expect it. A queued title from an older client gets
 /// the same neutral text. Apply this only to what leaves the device.
-// spec[impl sync.never.prompt]
-// spec[impl sync.compat.released-apps+2]
 pub fn blank_task_envelope(envelope: &mut Value) {
     let Some(fields) = envelope.as_object_mut() else {
         return;
@@ -283,10 +280,6 @@ fn sent_art(fields: &serde_json::Map<String, Value>) -> Value {
 /// they are, and every other namespace as `{}`, so released apps still decode its key. A
 /// landing or art value that is not an object, or is an upload reference, leaves as `{}`.
 /// The relay applies the same rule; both read `session_facet_blanking.json`.
-// spec[impl sync.facets.readable-blank]
-// spec[impl sync.facets.allow-list]
-// spec[impl sync.facets.typed-fields]
-// spec[impl sync.facets.relay-same]
 pub fn blank_session_facet(namespace: &str, value: &mut Value) {
     let typed = match namespace {
         LANDING_NAMESPACE => Some(sent_landing as fn(&serde_json::Map<String, Value>) -> Value),

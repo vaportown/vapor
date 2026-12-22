@@ -102,8 +102,6 @@ impl Selection {
     }
 }
 
-// spec[impl files.preview.host-reference]
-// spec[impl files.preview.secret-held]
 pub(super) async fn read(
     State(state): State<DaemonState>,
     Extension(caller): Extension<Caller>,

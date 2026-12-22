@@ -1,6 +1,6 @@
 --------------------------- MODULE MissionOverlap ---------------------------
 (*
- * Design check for spec[ref trigger.overlap.no-second-session+2]. The tests
+ * Design check. The tests
  * exercise Mission event wakes and trigger starts separately, including a
  * lost launch reply. This model also includes the proposed link between
  * a Mission's trigger firings and those commands.

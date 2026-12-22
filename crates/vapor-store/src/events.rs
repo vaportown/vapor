@@ -225,8 +225,6 @@ impl VaporStore {
     /// Positions are assigned under the store's lock and committed in that order, so
     /// a reader that asks after any position never misses a later commit with a
     /// smaller position.
-    // spec[impl event.log.single]
-    // spec[impl event.envelope.identity]
     pub fn append_event(&self, append: &Append) -> Result<Option<Event>, String> {
         let mut appended = self.append_events(std::slice::from_ref(append), None)?;
         Ok(appended.pop().flatten())
@@ -248,7 +246,6 @@ impl VaporStore {
     }
 
     /// [`Self::append_events`], giving up at `deadline` when there is one.
-    // spec[impl event.log.order]
     pub fn append_events_until(
         &self,
         appends: &[Append],
@@ -284,7 +281,6 @@ impl VaporStore {
 
     /// Whether an event with this source and id was recorded, including one that
     /// retention has removed since.
-    // spec[impl event.envelope.identity]
     pub fn event_id_known(&self, source: &str, id: &str) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(!guard
@@ -326,8 +322,6 @@ impl VaporStore {
     ///
     /// When retention removed positions after `after`, the page names that gap and
     /// starts after it.
-    // spec[impl event.log.single]
-    // spec[impl event.log.order]
     pub fn events_after(
         &self,
         host: &str,
@@ -723,7 +717,6 @@ mod tests {
         assert_eq!(page.events, vec![second]);
     }
 
-    // spec[verify event.envelope.identity]
     #[test]
     fn a_repeated_producer_id_is_recorded_once_even_after_pruning() {
         let store = VaporStore::open_in_memory("h").unwrap();
@@ -1262,7 +1255,6 @@ mod tests {
         // A reader that holds only its cursor, across daemon restarts (the store is
         // closed and reopened from the file) and retention, receives every retained
         // event once and in order, and learns of each removed one through a gap.
-        // spec[verify event.log.single]
         #[test]
         fn a_cursor_reader_survives_restarts_and_retention(steps in prop::collection::vec(step(), 1..40)) {
             let path = temp_db("cursor");

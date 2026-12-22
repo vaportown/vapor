@@ -10,7 +10,6 @@ fn antigravity_last_possible_answer_ms(path: &Path) -> Option<u64> {
     AntigravityLimitSnapshot::read(&revision)?.answer_ms
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn an_antigravity_answer_in_the_launch_second_can_prevent_replay_only() {
     let path = std::env::temp_dir().join(format!("vapor-time-{}.jsonl", rand::random::<u64>()));
@@ -35,7 +34,6 @@ fn an_antigravity_answer_in_the_launch_second_can_prevent_replay_only() {
     fs::remove_file(path).unwrap();
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_full_answer_ahead_of_the_preview_prevents_replay_without_authorizing_review() {
     let dir = std::env::temp_dir().join(format!("vapor-agy-{}", rand::random::<u64>()));
@@ -83,7 +81,6 @@ fn a_full_answer_ahead_of_the_preview_prevents_replay_without_authorizing_review
     fs::remove_dir(dir).unwrap();
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn both_antigravity_files_must_stay_current_through_admission() {
     let dir = std::env::temp_dir().join(format!("vapor-agy-{}", rand::random::<u64>()));
@@ -130,7 +127,6 @@ fn both_antigravity_files_must_stay_current_through_admission() {
     fs::remove_dir(dir).unwrap();
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_native_antigravity_limit_can_follow_an_answer_but_cannot_complete_it() {
     let dir = std::env::temp_dir().join(format!("vapor-agy-{}", rand::random::<u64>()));
@@ -184,7 +180,6 @@ fn a_native_antigravity_limit_can_follow_an_answer_but_cannot_complete_it() {
     fs::remove_dir(dir).unwrap();
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn the_full_antigravity_log_can_invalidate_a_stale_compact_answer() {
     let dir = std::env::temp_dir().join(format!("vapor-agy-{}", rand::random::<u64>()));
@@ -254,7 +249,6 @@ fn the_full_antigravity_log_can_invalidate_a_stale_compact_answer() {
     fs::remove_dir(dir).unwrap();
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_wide_antigravity_result_cannot_hide_the_request_or_replay_the_answer() {
     let dir = std::env::temp_dir().join(format!("vapor-agy-{}", rand::random::<u64>()));
@@ -309,7 +303,6 @@ fn a_wide_antigravity_result_cannot_hide_the_request_or_replay_the_answer() {
     fs::remove_dir(dir).unwrap();
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_short_antigravity_preview_cannot_authorize_work_or_hide_a_question() {
     let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",

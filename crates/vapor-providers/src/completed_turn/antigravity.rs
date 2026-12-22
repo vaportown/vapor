@@ -189,7 +189,6 @@ fn reconcile_latest<'a>(
 /// A transient error in the preview can authorize a retry only while the
 /// full log has no newer step. A quota error here also supersedes the retry.
 /// The caller has verified the preview error at this exact revision.
-// spec[impl session.rotation.at-limit]
 #[must_use]
 pub fn antigravity_retry_current(primary: &TranscriptRevision) -> bool {
     let sibling = primary.path().with_file_name("transcript_full.jsonl");
@@ -289,7 +288,6 @@ pub struct AntigravityLimitSnapshot {
 }
 
 impl AntigravityLimitSnapshot {
-    // spec[impl session.rotation.at-limit]
     #[must_use]
     pub fn read(primary: &TranscriptRevision) -> Option<Self> {
         let path = primary.path();
@@ -332,7 +330,6 @@ impl AntigravityLimitSnapshot {
 /// Extracts an Antigravity turn for automatic review. A shortened
 /// request or answer needs its matching full text before it can authorize
 /// a decision. A missing or disputed row can conceal a question.
-// spec[impl session.rotation.at-limit]
 #[must_use]
 pub fn antigravity_completed_turn(
     steps_text: &str,
@@ -466,7 +463,6 @@ pub(super) fn read(path: &Path) -> Option<CompletedTurn> {
     (primary.unchanged() && sibling_revision(&sibling)? == before).then_some(turn)
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn equal_metadata_does_not_hide_a_rewritten_antigravity_tail() {
     let dir = crate::claude_usage::test_dir();

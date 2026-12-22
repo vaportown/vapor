@@ -77,7 +77,6 @@ pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {
         .route("/session-views/revoke", post(manage))
         .layer(DefaultBodyLimit::max(8192))
         .merge(fuel::management())
-        // spec[impl grant.acting-session]
         .merge(fuel_field::routes())
         .route_layer(middleware::from_fn_with_state(state, person))
 }
@@ -216,7 +215,6 @@ pub(crate) fn readers(rule: HostRule) -> Router<DaemonState> {
         .layer(DefaultBodyLimit::max(4096))
         .route_layer(middleware::from_fn_with_state(rule, reader_transport))
 }
-// spec[impl ui.local.origin-check+2]
 async fn reader_transport(State(rule): State<HostRule>, req: Request, next: Next) -> Response {
     let mut result = if let Err((status, _)) =
         crate::events_v2::check_page_headers(rule, req.method(), req.headers())
@@ -530,7 +528,6 @@ mod tests {
         }
     }
 
-    // spec[verify grant.acting-session]
     #[tokio::test]
     async fn field_fuel_receipts_require_an_independent_local_person_operation() {
         let person = "fixture-person";
@@ -743,7 +740,6 @@ mod tests {
         }
     }
 
-    // spec[verify ui.local.origin-check+2]
     #[tokio::test]
     async fn paired_grant_ids_are_recoverable_only_by_the_local_person() {
         let state = DaemonState::new(Default::default(), None, None)
@@ -904,7 +900,6 @@ mod tests {
         );
     }
 
-    // spec[verify ui.local.origin-check+2]
     #[tokio::test]
     async fn reader_and_subscription_routes_enforce_origin_fetch_site_and_transport_host() {
         let state = DaemonState::new(Default::default(), None, None)

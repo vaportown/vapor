@@ -265,7 +265,6 @@ fn exercise(paired: bool) {
     assert!(link.viewer.step(4, &[]).is_none());
 }
 
-// spec[verify view.browser.embedded]
 #[test]
 fn same_webrtc_picture_and_signed_input_on_local_and_paired_tabs() {
     if !vapor_os::watch::SUPPORTED {

@@ -2779,7 +2779,6 @@ for line in sys.stdin:
     }
 }
 
-// spec[verify helper.headroom]
 #[test]
 fn summary_meter_requires_complete_dated_windows_even_when_only_the_weekly_bar_exists() {
     let mut limits = json!({"rateLimits":{"planType":"pro","primary":{"usedPercent":24.0,"windowDurationMins":10080,"resetsAt":600000},"secondary":null}});

@@ -135,7 +135,6 @@ pub struct Page {
     pub used_vectors: bool,
 }
 
-// spec[impl search.content.scrubbed]
 pub fn scrub(text: &str) -> String {
     let (text, _) = vapor_store::scrub_text_secrets(text);
     vapor_telemetry::scrub::scrub_search_text(&text)
@@ -336,7 +335,6 @@ impl SearchIndex {
             .map_err(SearchError::from_index)
     }
 
-    // spec[impl search.content.forget]
     pub fn history_forget(&self, host: &str, session: &str) -> Result<usize, SearchError> {
         if !valid_session(session) {
             return Err(invalid("Invalid history session"));
@@ -774,8 +772,6 @@ mod tests {
         }
     }
     #[test]
-    // spec[verify search.content.scrubbed]
-    // spec[verify search.content.forget]
     fn history_filters_and_forgets_without_storing_raw_paths_urls_or_credentials() {
         let db = SearchIndex::open_in_memory().unwrap();
         let text = format!(

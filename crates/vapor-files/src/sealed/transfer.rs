@@ -278,7 +278,6 @@ impl Cache<'_> {
     /// Recover only a committed graph's local receipt. The caller authenticates
     /// its encrypted destination against the exact signed journal revision.
     /// A historical read grant cannot publish, restage, or acknowledge a PUT.
-    // spec[impl files.sync.encrypted-blocks+2]
     pub fn recover_link<T>(
         &self,
         auth: &impl Authority,

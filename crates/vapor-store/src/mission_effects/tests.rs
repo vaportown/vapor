@@ -444,7 +444,6 @@ fn keyed_start(store: &VaporStore, request_id: &str, kept: bool) -> MissionEffec
         .unwrap()
 }
 
-// spec[verify mission.fuel.parts] spec[verify mission.fuel.daily-weekly]
 #[test]
 fn a_session_start_leaves_the_summary_allowance_to_the_summary() {
     // A grant can be fully reserved for a pending call, or large enough to

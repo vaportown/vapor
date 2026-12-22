@@ -11,7 +11,6 @@ fn args() -> serde_json::Value {
         "columns":{"id":"Invoice","filter":"Month","amount":"Cents"},"equals":"2026-10"})
 }
 
-// spec[verify journal.key-stable]
 #[test]
 fn browser_receipt_is_observed_after_restart_and_a_changed_request_cannot_replace_it() {
     let fixture = crate::mission_shadow::tests::Fixture::new();

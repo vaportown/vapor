@@ -67,7 +67,6 @@ impl Field {
         Ok(())
     }
 
-    // spec[impl crypto.sync.opaque-keys-and-blobs]
     // References belong to this field version. Replacing a sibling field
     // changes neither this encoding nor its AEAD tag.
     fn aad(&self, group: &str, epoch: &str) -> Vec<u8> {
@@ -146,7 +145,6 @@ impl Item {
 }
 
 impl Writer<'_> {
-    // spec[impl crypto.sync.column-sealed]
     pub fn seal(&self, field: Field, clear: &[u8], ictr: u64, prev: &str) -> Result<Item, String> {
         if clear.len() > MAX_CLEAR || !digest(prev) || !(1..=MAX_COUNTER).contains(&ictr) {
             return Err(INVALID.into());
@@ -237,7 +235,6 @@ impl Reader<'_> {
         crypto::decrypt(&key, &aad, &cipher)
     }
 
-    // spec[impl sync.sealed.companion-cutover]
     /// An idle or windowed replica is still a member. Consent is specific to
     /// this group head. Never infer a capability from an empty cursor set.
     pub fn all_support_sealing(&self, members: &[Advertisement]) -> bool {

@@ -169,7 +169,6 @@ fn with_wrapper(mut data: Value, wrapper: &str) -> Value {
 /// `Snapshot` maps to nothing: it is a full copy that the v1 socket sends to catch a
 /// reader up, and the log's reader catches up by cursor instead. A record that names
 /// an id the envelope cannot carry (empty, or holding whitespace) is skipped.
-// spec[impl event.content.no-prompt-text]
 pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
     let session_refs = |harness: Option<&str>| Refs {
         session: record.map(str::to_owned),
@@ -432,7 +431,6 @@ pub fn question_state(question: &ForumQuestion) -> &'static str {
 /// The data holds the post's reference, `kind`, the two states, and the Mission:
 /// never the question, the answer, or who answered. A question whose id the
 /// envelope cannot carry maps to nothing.
-// spec[impl event.content.no-prompt-text]
 pub fn forum_question_changed(
     question: &ForumQuestion,
     from_state: Option<&str>,
@@ -513,8 +511,6 @@ mod tests {
     // Every v1 broadcast in the pinned fixture maps to registered types with
     // well-formed subjects, and only `snapshot` maps to nothing. Resolving the
     // wrapper's session changes the subject only for events about that session.
-    // spec[verify event.log.single]
-    // spec[verify event.envelope.subject]
     #[test]
     fn every_fixture_pool_event_maps_to_registered_events() {
         let events = fixture_events();
@@ -586,7 +582,6 @@ mod tests {
 
     // A session activity report that arrives before the record names the wrapper
     // session. Once resolved, it shares the session record's subject.
-    // spec[verify event.envelope.subject]
     #[test]
     fn a_wrapper_report_without_a_record_is_not_a_session_subject() {
         let events = fixture_events();
@@ -603,7 +598,6 @@ mod tests {
     // records carry: titles, headlines, attention messages, folders, transcript
     // paths, labels, limit reasons, or claim links. A Forum question's event holds
     // neither the question nor its answer, nor who wrote either.
-    // spec[verify event.content.no-prompt-text]
     #[test]
     fn no_built_in_event_holds_prompt_text_or_other_session_content() {
         let fixtures: Value = serde_json::from_str(V1).unwrap();

@@ -338,7 +338,6 @@ async fn the_local_router_lives_for_one_test_daemon() {
     );
 }
 
-// spec[verify connection.test.no-real-store]
 #[tokio::test]
 async fn a_test_build_uses_the_memory_store() {
     const _: () = assert!(

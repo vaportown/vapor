@@ -362,7 +362,6 @@ pub fn check_mailbox_form(
 
 impl Content {
     /// Whether the record counts toward the needs-you count while it is open.
-    // spec[ref notification.count.same-everywhere+3]
     pub fn counts(&self) -> bool {
         self.kind == Kind::NeedsYou && self.urgency != Urgency::Passive
     }
@@ -700,7 +699,6 @@ mod tests {
         assert_eq!(Request::open_only().answer_path, AnswerPath::None);
     }
 
-    // spec[verify needs-you.item.answer-kind]
     #[test]
     fn an_answer_kind_carries_options_only_where_it_has_them() {
         let mut one = choice();

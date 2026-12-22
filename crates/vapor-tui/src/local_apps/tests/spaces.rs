@@ -66,8 +66,6 @@ fn viewport_scrolls_the_spaces_list_without_activating_a_row() {
     );
 }
 
-// spec[verify shared-space.reader]
-// spec[verify shared-space.post.address]
 #[test]
 fn reading_a_post_without_an_app_checks_the_address_and_grants_nothing() {
     let dir = folder();
@@ -99,7 +97,6 @@ fn reading_a_post_without_an_app_checks_the_address_and_grants_nothing() {
     );
 }
 
-// spec[verify shared-space.membership]
 #[test]
 fn joining_and_owner_actions_each_need_a_distinct_confirmation() {
     let dir = folder();
@@ -129,8 +126,6 @@ fn joining_and_owner_actions_each_need_a_distinct_confirmation() {
     assert!(frame(&t, 80, 24).contains("Archive space"));
 }
 
-// spec[verify shared-space.post.preview]
-// spec[verify shared-space.private.choices]
 #[test]
 fn only_the_reviewed_copy_leaves_and_a_lost_reply_reuses_its_bytes() {
     static FIRST: Mutex<Option<Vec<u8>>> = Mutex::new(None);
@@ -215,7 +210,6 @@ fn only_the_reviewed_copy_leaves_and_a_lost_reply_reuses_its_bytes() {
     assert_eq!(app(&t).items[0].values.title, "Private title");
 }
 
-// spec[verify shared-space.access]
 #[test]
 fn stale_membership_discards_details_and_old_confirmation() {
     fn stale(request: SpaceRequest<'_>) -> Result<(u16, Vec<u8>), String> {
@@ -257,7 +251,6 @@ fn stale_membership_discards_details_and_old_confirmation() {
     );
 }
 
-// spec[verify shared-space.post.preview]
 #[test]
 fn the_same_membership_can_recover_a_draft_but_must_review_the_new_audience() {
     fn changed(request: SpaceRequest<'_>) -> Result<(u16, Vec<u8>), String> {
@@ -291,7 +284,6 @@ fn the_same_membership_can_recover_a_draft_but_must_review_the_new_audience() {
     );
 }
 
-// spec[verify app.share.definition]
 #[test]
 fn offer_requires_review_and_signs_the_design_without_its_items() {
     fn offer(request: SpaceRequest<'_>) -> Result<(u16, Vec<u8>), String> {
@@ -342,7 +334,6 @@ fn offer_requires_review_and_signs_the_design_without_its_items() {
     assert!(frame(&t, 80, 24).contains("Change saved"));
 }
 
-// spec[verify shared-space.copy.empty]
 #[test]
 fn an_empty_copy_carries_only_the_name_and_the_new_owners_label() {
     fn create(request: SpaceRequest<'_>) -> Result<(u16, Vec<u8>), String> {
@@ -376,7 +367,6 @@ fn an_empty_copy_carries_only_the_name_and_the_new_owners_label() {
     assert!(frame(&t, 80, 24).contains("Change saved"));
 }
 
-// spec[verify shared-space.membership]
 #[test]
 fn final_departure_warns_before_deleting_an_archived_space() {
     fn archived(request: SpaceRequest<'_>) -> Result<(u16, Vec<u8>), String> {

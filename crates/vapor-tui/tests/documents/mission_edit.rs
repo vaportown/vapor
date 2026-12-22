@@ -59,7 +59,6 @@ fn answer(r: &Request, key: &str) -> Reply {
     serde_json::from_value(x).unwrap()
 }
 
-// spec[verify mission.edit.chat]
 #[test]
 fn read_the_metered_edit_before_confirming_the_same_paused_schedule() {
     let mut s = draft();

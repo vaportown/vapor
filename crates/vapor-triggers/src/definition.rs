@@ -55,7 +55,6 @@ pub const PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 
 /// What a firing does while an earlier firing of the same trigger has not finished
 /// its actions.
-// spec[impl trigger.overlap.policy]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Overlap {
     /// Merge into the unfinished firing that has not started its command, which
@@ -118,7 +117,6 @@ pub enum Types {
 
 impl Types {
     /// Resolves a source's `event` value, or says why it names no event type.
-    // spec[impl trigger.match.unknown-type]
     pub fn parse(value: &str) -> Result<Self, String> {
         if let Some(stem) = value.strip_suffix(".*") {
             let prefix = format!("{stem}.");
@@ -658,7 +656,6 @@ pub fn is_name(value: &str) -> bool {
 }
 
 /// A checked trigger definition.
-// spec[impl trigger.definition+2]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Definition {
     pub name: String,
@@ -699,7 +696,6 @@ impl Definition {
             .as_object()
             .ok_or("a trigger definition is a JSON object")?;
         if field(map, "owner").is_some() {
-            // spec[impl trigger.owner.from-token]
             return Err("owner is not part of a definition: it comes from the token that writes the trigger".into());
         }
         for (key, why) in LATER_KEYS {
@@ -914,7 +910,6 @@ mod tests {
         Definition::parse(&value)
     }
 
-    // spec[verify trigger.definition+2]
     #[test]
     fn a_definition_binds_sources_to_actions_with_one_overlap_policy() {
         let parsed = def(json!({
@@ -937,7 +932,6 @@ mod tests {
                 data: Some(json!({"n": 1}))
             }
         );
-        // spec[verify trigger.overlap.policy]
         assert_eq!(
             parsed.overlap,
             Overlap::Coalesce,
@@ -962,7 +956,6 @@ mod tests {
         }
     }
 
-    // spec[verify trigger.match.unknown-type]
     #[test]
     fn an_unknown_event_type_is_refused_and_a_former_name_or_user_name_resolves() {
         let err = def(
@@ -1036,7 +1029,6 @@ mod tests {
         def(json!({"name": "r", "on": [{"event": "session.ended"}], "do": [action]}))
     }
 
-    // spec[ref trigger.action.kinds+2]
     #[test]
     fn a_run_action_is_an_argument_list_within_its_limits() {
         let parsed = run_action(json!({"run": ["./notify.sh", "--quiet"]})).unwrap();
@@ -1110,7 +1102,6 @@ mod tests {
     // A start action holds a fixed prompt, a plain absolute folder, and an optional
     // provider; every limit is refused with a message that names it, and so are the
     // keys this version does not build.
-    // spec[ref trigger.action.kinds+2]
     #[test]
     fn a_start_action_is_a_fixed_prompt_and_a_plain_folder_within_its_limits() {
         let parsed = run_action(json!({"start": {"prompt": "Review the diff.\n\tThen stop.", "project": "/work/app", "provider": "codex"}})).unwrap();

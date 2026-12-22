@@ -12,7 +12,6 @@ fn refs(packets: &[Vec<u8>]) -> Vec<&[u8]> {
     packets.iter().map(Vec::as_slice).collect()
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 fn import_needs_the_exact_paired_history_and_signed_capabilities() {
     let (prior, a, b) = pair();
@@ -103,7 +102,6 @@ fn import_needs_the_exact_paired_history_and_signed_capabilities() {
     );
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 fn suspension_retires_cached_file_access_even_after_another_sign_in() {
     let (prior, a, b) = pair();
@@ -159,7 +157,6 @@ fn suspension_retires_cached_file_access_even_after_another_sign_in() {
     assert!(db.sealed_next_stamp(&fresh, 999).is_ok());
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 fn removal_retires_a_cached_reader_without_the_new_epoch_key() {
     let (prior, a, b) = pair();

@@ -223,7 +223,6 @@ impl SurfaceCore {
 mod registry_tests {
     use super::*;
 
-    // spec[verify plugin.region.compose-data]
     #[test]
     fn a_badge_extension_also_requires_device_projection() {
         let core = SurfaceCore::open("mobile".into(), None).unwrap();

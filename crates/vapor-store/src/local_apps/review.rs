@@ -44,7 +44,6 @@ impl Library {
         Ok(())
     }
 
-    // spec[impl app.share.definition]
     pub fn share(
         &mut self,
         db: &Connection,
@@ -213,7 +212,6 @@ impl Library {
         Ok((review, None))
     }
 
-    // spec[impl app.install.binding]
     fn install(
         &mut self,
         index: Option<usize>,

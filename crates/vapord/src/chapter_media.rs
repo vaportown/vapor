@@ -167,7 +167,6 @@ fn signature(media_type: &str, data: &[u8]) -> bool {
     }
 }
 
-// spec[impl summary.media.extract] spec[impl summary.media.context]
 async fn read<T: serde::de::DeserializeOwned>(
     bin: &Path,
     q: &TurnQuery,
@@ -189,7 +188,6 @@ async fn read<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).ok()
 }
 
-// spec[impl summary.reader.recovery] spec[impl session.timeline.not-stored]
 async fn fetch(
     state: &DaemonState,
     q: &TurnQuery,

@@ -52,7 +52,6 @@ struct OpenTurn {
     calls: Option<spans::Calls>,
 }
 
-// spec[impl health.sample.evidence] spec[impl health.measurement.content]
 // The Codex rollout policy keeps RawResponseCompleted with Guardian
 // attribution. GuardianAssessment is transient. Neither tool text nor a
 // successful command establishes a native decision.
@@ -187,8 +186,6 @@ impl CodexTiming {
     /// Read only a bounded tail from the unique active rollout. Hold no line
     /// buffers between polls. Drop continuity across a truncation or large
     /// backlog, and leave a half-written final record for the next sample.
-    // spec[impl health.sample.evidence]
-    // spec[impl health.measurement.content]
     pub fn sample(
         &mut self,
         input: &mut (impl Read + Seek),
@@ -455,7 +452,6 @@ mod tests {
             .unwrap()
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn a_rollout_that_grows_during_rewind_waits_for_the_next_sample() {
         use std::io::SeekFrom;
@@ -485,7 +481,6 @@ mod tests {
         assert!(sample().is_empty());
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn consume_complete_lines_once_and_preserve_the_native_endpoint() {
         let mut cursor = CodexTiming::default();
@@ -533,7 +528,6 @@ mod tests {
         }
     }
 
-    // spec[verify health.measurement.content] spec[verify health.sample.evidence]
     #[test]
     fn only_an_attributed_reviewer_response_in_a_complete_turn_proves_activity() {
         let event = r#"{"type":"event_msg","payload":{"type":"raw_response_completed","response_id":"resp_1","guardian":{"model":"hidden-model","parent_turn_id":"t1","incomplete_error":true},"other":"private response"}}"#;
@@ -588,7 +582,6 @@ mod tests {
         assert_eq!(read(&mut CodexTiming::default(), &text).len(), 1);
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn bound_first_output_by_both_seconds_without_rounding_to_a_point() {
         let mut reader = CodexTiming::default();
@@ -633,7 +626,6 @@ mod tests {
         format!("{value}\n")
     }
 
-    // spec[verify health.inference.throughput]
     #[test]
     fn a_conflicting_model_invalidates_the_rate_without_erasing_turn_latency() {
         let first = message("m1", 10400, 10700, 12);
@@ -667,7 +659,6 @@ mod tests {
         turns[0].output
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn native_message_rate_excludes_tools_and_time_between_items() {
         let mut feed = message("m1", 10400, 10700, 12);
@@ -699,7 +690,6 @@ mod tests {
         );
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn unpaired_or_incomplete_output_cannot_become_a_generation_rate() {
         let row = message("m1", 10400, 10700, 12);
@@ -752,7 +742,6 @@ mod tests {
         timing
     }
 
-    // spec[ref health.intervals.active-union] spec[verify health.session.work]
     #[test]
     fn merged_calls_and_messages_preserve_overlaps_and_gaps() {
         let a = tool("function_call", "secret-a", 10500);
@@ -769,7 +758,6 @@ mod tests {
         );
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn unusable_tool_clocks_leave_independent_generation_and_latency_intact() {
         let call = tool("function_call", "a", 10900);

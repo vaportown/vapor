@@ -154,7 +154,6 @@ def exercise_terminal(root, env, cli, endpoint, provider):
         assert cli('tasks', 'rename', 'session-demo', 'Manual').returncode != 0
         # A terminal sends only changed cells. Moving from Working through
         # Thinking changes every column before the Reading files update.
-        # spec[verify session.live.freshness]
         # Send one event at a time. The next event cannot wake the terminal
         # or satisfy an earlier sample. Include the local HTTP round trip.
         samples = []

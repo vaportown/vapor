@@ -101,7 +101,6 @@ impl<'a> JournalSync<'a> {
         Ok(client)
     }
 
-    // spec[impl sync.sealed.companion-cutover]
     pub fn read_only(
         db: &'a VaporStore,
         reader: &'a Reader<'a>,
@@ -188,7 +187,6 @@ impl<'a> JournalSync<'a> {
         Ok(response)
     }
 
-    // spec[impl crypto.sync.column-sealed]
     fn pull(
         &self,
         http: &mut impl RelayHttp,
@@ -355,7 +353,6 @@ impl Client<'_> {
     /// Before posting, verify the exact local destination, winning version,
     /// placement, and live permission for each attachment in the page.
     /// A standalone file requires an explicit [Client::send_file] call.
-    // spec[impl files.placement.by-kind]
     pub fn sync_attachments(
         &self,
         origin: Origin<'_>,

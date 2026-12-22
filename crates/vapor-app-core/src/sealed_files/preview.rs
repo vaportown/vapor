@@ -105,8 +105,6 @@ impl PreviewReader {
         Ok(())
     }
 
-    // spec[impl files.preview.range-encrypted]
-    // spec[impl files.preview.no-library-copy]
     pub fn read_preview_range(
         &mut self,
         auth: &impl PairAuthority,

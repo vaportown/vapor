@@ -143,7 +143,6 @@ fn observer_failure_during_first_lookup_keeps_search_available_and_never_resampl
     );
 }
 
-// spec[verify field.agents.visibility+2]
 #[test]
 fn withdrawing_a_pass_grant_closes_its_outstanding_feedback_invitation() {
     let (db, run, q) = fixture();

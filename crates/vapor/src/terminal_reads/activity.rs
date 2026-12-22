@@ -73,7 +73,6 @@ impl Activity {
 
 // The registered wrapper supplies a hashed turn only while the native thread
 // is working and clear of dialogs. A legacy or disconnected wrapper has none.
-// spec[impl session.activity.tools-summarized] spec[impl session.activity.no-arguments]
 async fn probe<F: Future<Output = Option<Availability>>>(
     read: &ToolRead,
     previous: Option<Arc<Proof>>,

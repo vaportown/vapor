@@ -119,7 +119,6 @@ fn items(def: &AppDefinition, rows: &[Item<'_>]) -> Result<String, &'static str>
     Ok(out)
 }
 
-// spec[impl app.share.definition]
 pub(super) fn inspect(app: &VerifiedApp) -> String {
     let release = app.release();
     let def = &release.definition;
@@ -157,7 +156,6 @@ pub(super) fn inspect(app: &VerifiedApp) -> String {
     out
 }
 
-// spec[impl app.install.binding]
 pub(super) fn render(
     app: &VerifiedApp,
     query: &EvidenceSearch,
@@ -207,7 +205,6 @@ mod tests {
         .unwrap()
     }
 
-    // spec[verify app.install.binding]
     // Two people use the same reference and app. Each host decides what the person may see.
     #[test]
     fn two_stores_render_their_own_pins_and_recheck_access_after_an_update() {
@@ -263,7 +260,6 @@ mod tests {
         ]})
     }
 
-    // spec[verify app.share.definition]
     #[test]
     fn inspect_uses_sample_rows_and_identifies_the_release_and_grouping() {
         let app = app("update");
@@ -286,7 +282,6 @@ mod tests {
         assert!(!preview.contains("observation/first#r1"));
     }
 
-    // spec[verify app.install.binding]
     #[test]
     fn reuse_is_required_even_when_the_result_is_empty() {
         // A disposable signing key signed this non-reusable example.

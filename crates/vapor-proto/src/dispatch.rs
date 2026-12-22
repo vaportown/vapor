@@ -252,7 +252,6 @@ mod tests {
 
     #[test]
     fn only_an_auto_receipt_for_one_host_can_name_a_provider() {
-        // spec[ref writing.send.once-per-request]
         let mut body = json!({"prompt":"hello","host_id":"studio","route":{"choice":"auto","ultra":false},
             "receipt":{"id":"0123456789abcdef0123456789abcdef","action":"check"}});
         let unpinned: RoutedDispatchRequest = from_value(body.clone()).unwrap();

@@ -298,7 +298,6 @@ fn print<T: serde::Serialize>(value: &T, text: String, json: bool) -> Result<(),
 const NO_ROUTE: &str = "The daemon has no attention line. Attention is read on its own host only, and an older daemon needs `vapor daemon restart` after you install this version.";
 
 /// Runs `vapor attention ...` and returns the exit code.
-// spec[impl person.attention.request]
 pub async fn run(args: &[String]) -> Result<i32, String> {
     let command = parse(args)?;
     if command == Command::Help {

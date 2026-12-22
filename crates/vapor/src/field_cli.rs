@@ -120,7 +120,6 @@ fn read_app(path: &str) -> Result<VerifiedApp, String> {
     verify_release(&data).map_err(String::from)
 }
 
-// spec[impl app.install.binding]
 // One invocation binds one reviewed file to an independent search from stdin.
 // The app cannot supply pins, a project, credentials, or a destination.
 fn check_binding(app: &VerifiedApp, digest: &str) -> Result<(), &'static str> {
@@ -262,7 +261,6 @@ mod tests {
         verify_release(&serde_json::to_vec(&file).unwrap()).unwrap()
     }
 
-    // spec[verify app.install.binding]
     #[test]
     fn app_requires_the_reviewed_digest_for_this_search() {
         let app = sample_app("release");

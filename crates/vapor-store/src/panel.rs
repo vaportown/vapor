@@ -13,7 +13,6 @@ pub enum ResultPanel {
     Denied,
 }
 
-// spec[impl field.agent.tabs+2]
 impl VaporStore {
     pub fn conversation_panel(
         &self,
@@ -192,7 +191,6 @@ fn only_a_reviewed_person_edit_can_replace_a_session_proposal() {
 }
 
 #[test]
-// spec[verify field.agent.tabs+2]
 fn pins_survive_restart_and_reject_stale_edits_and_unrelated_sessions() {
     let fixture = crate::mission_shadow::tests::Fixture::new();
     let path = fixture.path();

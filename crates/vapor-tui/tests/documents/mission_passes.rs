@@ -34,8 +34,6 @@ fn page(first: usize, next: Option<&str>) -> Page {
     }
 }
 
-// spec[verify mission.reference.host-qualified+2]
-// spec[verify ui.terminal.reflow]
 #[test]
 fn pass_history_scrolls_both_ways_and_retries_only_on_request() {
     let mut state = mission(&"Review the guide. ".repeat(80));
@@ -134,7 +132,6 @@ fn pass_history_scrolls_both_ways_and_retries_only_on_request() {
     assert_eq!(state.handle_key(Key::Char('[')), action);
 }
 
-// spec[verify mission.reference.host-qualified+2]
 #[test]
 fn mission_list_ticks_never_retry_a_failed_pass_read() {
     for failure in [Failure::Interrupted, Failure::Unavailable] {
@@ -171,7 +168,6 @@ fn mission_list_ticks_never_retry_a_failed_pass_read() {
     }
 }
 
-// spec[verify mission.reference.host-qualified+2]
 #[test]
 fn pass_history_drops_denied_pages_and_ignores_closed_or_revised_visits() {
     let mut state = mission("Read the guide.");

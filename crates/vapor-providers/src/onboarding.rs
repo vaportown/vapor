@@ -16,7 +16,6 @@ use vapor_proto::{
 
 /// Pick the first available ID while the caller holds the ledger write lock.
 /// A new exclusive slot must not displace a live peer on its host.
-// spec[impl harness.identity.not-fungible]
 pub fn prepare_add(
     ledger: &mut PoolLedger,
     record: &mut AccountRecord,
@@ -51,7 +50,6 @@ pub fn prepare_add(
         slot.apply_to_record(record);
         // A lone legacy profile owns the slot implicitly. Make that ownership
         // explicit before a second row makes the local login ambiguous.
-        // spec[impl harness.slot.exclusive-switching]
         if on_this_host
             && slot.state == ExclusiveSlotState::Parked
             && let Some(mut owner) =
@@ -334,7 +332,6 @@ pub fn discover_local_inventory(
     discover_local_inventory_for_host(home, existing, loaded_host.as_ref(), Reconcile::Import)
 }
 
-// spec[impl harness.identity.not-fungible]
 fn discover_local_inventory_for_host(
     home: &Path,
     existing: &[AccountRecord],
@@ -408,7 +405,6 @@ fn discover_local_inventory_for_host(
         let managed_by_vapor = path.is_some_and(|p| p.starts_with(&root));
         let mut use_address = |record: &mut AccountRecord, email: &str| {
             // Keep an enrolled directory's ID across sign-outs and account changes.
-            // spec[impl harness.identity.not-fungible]
             if enrollment(existing, record).is_none()
                 && let Some(base) = crate::import::default_harness_id(record.provider, email)
             {
@@ -624,7 +620,6 @@ impl LocalAccountInventory {
         // Native commands ran outside the ledger lock. Discard a conflicting or
         // stale observation before it can vouch for another seat, change an
         // enrollment, or bring back a profile removed during an import.
-        // spec[impl harness.identity.not-fungible]
         let mut rejected = BTreeSet::new();
         let conflicts = |row: &AccountRecord, record: &AccountRecord| {
             !local(row)

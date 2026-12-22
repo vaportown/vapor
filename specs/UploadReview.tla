@@ -50,7 +50,6 @@
  * queue at the time of the choice. The ready index is a scheduling aid and
  * is left out, except that the "retry" fault treats it as authority.
  *)
-\* spec[verify sync.sealed.companion-cutover]
 EXTENDS Naturals
 
 CONSTANTS Fault, Acts, Recs, MaxSeq, MaxGen

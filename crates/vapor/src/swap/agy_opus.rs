@@ -109,7 +109,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         Ok(a.usage.filter(|_| eligible))
     }
 
-    // spec[impl session.rotation.at-limit]
     pub(super) fn retry_with_opus<W: Write>(
         &self,
         pty: &mut LivePty,

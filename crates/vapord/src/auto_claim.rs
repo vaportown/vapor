@@ -235,7 +235,6 @@ done
         }
     }
 
-    // spec[verify harness.identity.not-fungible]
     #[tokio::test]
     #[ignore = "after the timed run: starts mock Codex profiles (scripts/long-tests.sh)"]
     async fn login_display_keeps_distinct_unix_profile_names_separate() {
@@ -266,7 +265,6 @@ done
         }
     }
 
-    // spec[verify harness.identity.not-fungible]
     #[tokio::test]
     #[ignore = "after the timed run: starts mock Codex profiles (scripts/long-tests.sh)"]
     async fn login_display_uses_the_effective_store_and_onboarding_comparison() {
@@ -311,7 +309,6 @@ done
         }
     }
 
-    // spec[verify harness.identity.not-fungible]
     #[tokio::test]
     #[ignore = "after the timed run: starts a local Codex usage probe (scripts/long-tests.sh)"]
     async fn managed_login_is_local_and_follows_the_profile_that_was_probed() {
@@ -429,7 +426,6 @@ done
         assert_eq!(row.facets["vapor-native-login"]["plan"], "pro");
     }
 
-    // spec[verify harness.identity.not-fungible]
     #[tokio::test]
     #[ignore = "after the timed run: starts the mock app-server for reset checks (scripts/long-tests.sh)"]
     async fn sessions_at_the_same_limit_share_only_the_outstanding_check() {

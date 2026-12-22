@@ -111,7 +111,6 @@ impl Setup {
     }
 }
 
-// spec[verify files.preview.from-paired-host]
 #[tokio::test]
 async fn two_paired_viewers_need_distinct_approval_to_open_the_session_image() {
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -175,8 +174,6 @@ async fn two_paired_viewers_need_distinct_approval_to_open_the_session_image() {
     assert_eq!(std::fs::read(path).unwrap(), png);
 }
 
-// spec[verify files.preview.host-reference]
-// spec[verify files.preview.range-encrypted]
 #[tokio::test]
 async fn approved_id_crosses_two_encrypted_blocks_and_rechecks_cached_bytes() {
     let text = b"Camera notes.\n".repeat(PREVIEW_BLOCK / 14 + 2);

@@ -353,7 +353,6 @@ fn only_a_local_person_can_open_apps_and_typing_does_not_send_session_keys() {
     assert!(state.showing_sessions());
 }
 
-// spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
 #[test]
 fn removal_prompts_scroll_without_changing_or_confirming_the_target() {
     let folder = folder();
@@ -484,8 +483,6 @@ fn stale_editor_preserves_the_unsaved_text_and_reload_observes_the_other_writer(
     assert_eq!(app(&first).view.name, "Books by author");
 }
 
-// spec[verify app.revision.update]
-// spec[verify app.revision.proposal]
 #[test]
 fn accept_only_reviewed_bytes_and_keep_personal_choices_across_a_round_trip() {
     let temp = folder();

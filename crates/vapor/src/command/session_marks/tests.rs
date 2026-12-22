@@ -136,7 +136,6 @@ fn an_inherited_descriptor_does_not_extend_a_terminal_write() {
     drop(inherited);
 }
 
-// spec[verify session.grid.pin] spec[verify session.archive.reversible+2]
 #[test]
 fn private_marks_survive_restarts_and_do_not_overwrite_another_terminal() {
     let temp = fixture();
@@ -205,7 +204,6 @@ fn malformed_or_oversize_records_remain_untouched() {
     }
 }
 
-// spec[verify session.archive.stop-before-close] spec[verify session.archive.close-owned-pane]
 #[tokio::test]
 async fn unconfirmed_or_superseded_actions_never_hide_a_session() {
     let temp = fixture();

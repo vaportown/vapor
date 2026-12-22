@@ -392,7 +392,6 @@ impl VaporStore {
     /// Snapshot the row and the identities together, before publishing the
     /// notice. Read wrapper IDs from a session table already locked by the
     /// caller. The wrapper saved at registration can predate recovery.
-    // spec[impl session.commands.durable+2]
     pub fn landing_with_readers<'a>(
         &self,
         id: &str,
@@ -442,7 +441,6 @@ impl VaporStore {
 
     /// A reset while the forge was reading the pull request mutes the
     /// registration. A late reply must also leave a fresh registration alone.
-    // spec[impl session.commands.durable+2]
     pub fn landing_join_after_lookup(
         &self,
         new: &NewLanding<'_>,
@@ -748,7 +746,6 @@ impl VaporStore {
 
     /// Store the line and its delivery mode together. A duplicate keeps both
     /// the original line and its original routing.
-    // spec[impl session.commands.durable+2]
     pub fn inbox_put_with_meta(
         &self,
         put: &InboxPut<'_>,
@@ -761,7 +758,6 @@ impl VaporStore {
     /// A conversation reset can mute the recipient while the host is
     /// publishing the result. Serialize the registration check and insert
     /// with the reset so neither ordering can leave a stale notice queued.
-    // spec[impl session.commands.durable+2]
     pub fn inbox_put_checked(
         &self,
         put: &InboxPut<'_>,
@@ -911,7 +907,6 @@ impl VaporStore {
             }
             // Expire before choosing a carrier, including after a lost claim.
             // The original row stays available with its delivery outcome.
-            // spec[impl session.commands.durable+2]
             let mut expired = Vec::new();
             waiting.retain(|row| {
                 if InboxMessage::live_deadline(&row.id, row.delivery_mode, row.created)
@@ -1355,7 +1350,6 @@ mod tests {
         assert!(left.contains(&"a".to_owned()) && left.contains(&"d".to_owned()));
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn late_session_messages_stay_in_history_without_blocking_the_next_claim() {
         use MessageDeliveryMode::{BtwSideChat, MainTurn, UrgentInterrupt};
@@ -1386,7 +1380,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_lost_claim_cannot_extend_an_urgent_messages_lifetime() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -1409,7 +1402,6 @@ mod tests {
         assert_eq!(rows[0].outcome.as_deref(), Some("expired"));
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_failed_side_message_cannot_reappear_as_a_main_turn() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -1932,7 +1924,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_landing_notice_must_match_its_recipient() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -1961,7 +1952,6 @@ mod tests {
         assert!(store.inbox("record-1").unwrap().is_empty());
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_detached_fallback_cannot_enter_a_new_conversation_with_the_same_record() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -1995,7 +1985,6 @@ mod tests {
         assert_eq!(queue(&fresh), Queued::AlreadyQueued);
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_late_forge_reply_cannot_overwrite_a_new_readers_registration() {
         let store = VaporStore::open_in_memory(HOST).unwrap();

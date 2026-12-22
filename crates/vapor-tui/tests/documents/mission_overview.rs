@@ -29,7 +29,6 @@ fn report() -> TuiState {
     s
 }
 
-// spec[verify mission.reader.latest] spec[verify mission.reader.composer]
 #[test]
 fn a_daily_report_shows_the_outcome_before_settings_and_keeps_the_question() {
     let mut s = report();
@@ -92,7 +91,6 @@ fn a_daily_report_shows_the_outcome_before_settings_and_keeps_the_question() {
     assert_eq!(s.missions[0], m);
 }
 
-// spec[verify mission.reader.latest] spec[verify mission.reader.composer]
 #[test]
 fn exhaustion_and_ended_work_never_promise_another_pass() {
     let mut s = report();
@@ -131,7 +129,6 @@ fn exhaustion_and_ended_work_never_promise_another_pass() {
     assert_eq!(s.handle_key(Key::Char('w')), None);
 }
 
-// spec[verify mission.reader.latest]
 #[test]
 fn an_open_pass_is_visible_until_the_host_releases_it() {
     for width in [30, 128] {
@@ -159,7 +156,6 @@ fn an_open_pass_is_visible_until_the_host_releases_it() {
     }
 }
 
-// spec[verify mission.reader.latest]
 #[test]
 fn a_private_reply_wait_hides_the_event_key_and_disables_manual_wake() {
     for width in [30, 128] {

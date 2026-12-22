@@ -8,8 +8,6 @@ fn words(runs: &[MarkdownRun]) -> String {
     runs.iter().map(|r| r.text.as_str()).collect()
 }
 
-// spec[verify markdown.rich.shared]
-// spec[verify markdown.source.utf8]
 #[test]
 fn a_brief_has_readable_steps_and_copyable_code() {
     let input = "## Café 🪶\n\nVerify **every** change.\n\n1. Run `cargo test`.\n2. Review *all* failures.\n   - [x] Capture ~one~ example.\n\n```sh\n  echo '**literal**'\n```\n";
@@ -36,7 +34,6 @@ fn a_brief_has_readable_steps_and_copyable_code() {
     assert_eq!(words(&doc[5].runs), "  echo '**literal**'\n");
 }
 
-// spec[verify markdown.rich.shared]
 #[test]
 fn tight_and_loose_items_keep_their_parents_and_following_paragraphs() {
     let source = "> 3. *Start*\n>    1. Child\n> 4. Finish\n\n---\n\n- One\n\n  Recheck.\n\n- Two\n\nNotes\nwrap here.";
@@ -50,7 +47,6 @@ fn tight_and_loose_items_keep_their_parents_and_following_paragraphs() {
     assert_eq!(words(&doc.last().unwrap().runs), "Notes wrap here.");
 }
 
-// spec[verify markdown.table.narrow]
 #[test]
 fn tables_keep_each_cell_including_empty_cells_and_escaped_pipes() {
     let doc = markdown_document("| Tool | State |\n| --- | --- |\n| `x` | A\\|B |\n| | ok |\n");
@@ -63,7 +59,6 @@ fn tables_keep_each_cell_including_empty_cells_and_escaped_pipes() {
     assert_eq!(words(&doc[2].cells[1].runs), "ok");
 }
 
-// spec[verify markdown.text.control]
 #[test]
 fn every_link_and_image_is_inert_and_its_destination_is_visible() {
     let s = "[shown](javascript:run) ![alt](https://cdn.invalid/p) [**review**](https://exa\u{202e}mple.invalid) <https://safe.invalid>\n\n<img src='x'>\n\n`a\u{1b}b\u{200d}c`";
@@ -84,7 +79,6 @@ fn every_link_and_image_is_inert_and_its_destination_is_visible() {
     );
 }
 
-// spec[verify markdown.budget.degrade]
 #[test]
 fn budgets_preserve_the_whole_source_without_prefix_parsing() {
     for source in [
@@ -107,7 +101,6 @@ fn budgets_preserve_the_whole_source_without_prefix_parsing() {
     }
 }
 
-// spec[verify markdown.source.utf8]
 #[test]
 fn tight_items_include_closing_delimiters_but_exclude_nested_children() {
     let body = "- **Review**\n- *one*\n  - ~test~\n- **[two](dest)**";
@@ -121,7 +114,6 @@ fn tight_items_include_closing_delimiters_but_exclude_nested_children() {
     );
 }
 
-// spec[verify markdown.table.narrow]
 #[test]
 fn ragged_tables_never_silently_lose_a_trailing_cell() {
     for source in [
@@ -141,7 +133,6 @@ fn ragged_tables_never_silently_lose_a_trailing_cell() {
     assert_eq!(words(&doc[2].cells[1].runs), "ok");
 }
 
-// spec[verify markdown.budget.degrade]
 #[test]
 fn expensive_single_leaves_are_readable_in_bounded_slices() {
     for body in [
@@ -177,7 +168,6 @@ fn expensive_single_leaves_are_readable_in_bounded_slices() {
     }
 }
 
-// spec[verify markdown.rich.shared]
 #[test]
 fn definitions_that_look_like_work_notes_are_not_hidden() {
     for s in [
@@ -191,7 +181,6 @@ fn definitions_that_look_like_work_notes_are_not_hidden() {
     }
 }
 
-// spec[verify markdown.text.invisible-shown]
 #[test]
 fn commands_show_invisible_unicode_and_prose_preserves_emoji() {
     let src = "👩‍🚀\n\n$ git ad\u{200d}d -A\n\n`x\u{034f}y\u{fe0f}\u{2028}\u{2029}`";
@@ -201,7 +190,6 @@ fn commands_show_invisible_unicode_and_prose_preserves_emoji() {
     assert_eq!(words(&doc[2].runs), "x⟦U+034F⟧y⟦U+FE0F⟧⟦U+2028⟧⟦U+2029⟧");
 }
 
-// spec[verify markdown.source.utf8]
 #[test]
 fn tight_autolinks_keep_their_closing_angle_bracket() {
     for source in ["- <https://example.invalid>", "- <someone@example.invalid>"] {
@@ -210,7 +198,6 @@ fn tight_autolinks_keep_their_closing_angle_bracket() {
     }
 }
 
-// spec[verify markdown.rich.shared]
 #[test]
 fn a_list_prefix_cannot_hide_a_status_or_duplicate_definition() {
     for source in [
@@ -234,7 +221,6 @@ fn a_list_prefix_cannot_hide_a_status_or_duplicate_definition() {
     }
 }
 
-// spec[verify markdown.text.invisible-shown]
 #[test]
 fn consecutive_commands_and_output_stay_on_separate_lines() {
     for source in [
@@ -251,7 +237,6 @@ fn consecutive_commands_and_output_stay_on_separate_lines() {
     }
 }
 
-// spec[verify markdown.text.invisible-shown]
 #[test]
 fn commands_span_style_runs_and_entities_but_not_new_lines_or_cells() {
     for source in [
@@ -276,7 +261,6 @@ fn commands_span_style_runs_and_entities_but_not_new_lines_or_cells() {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
-    // spec[verify markdown.source.utf8]
     #[test]
     fn uncertain_text_has_ordered_utf8_ranges_and_bounded_output(
         source in prop::collection::vec(prop_oneof![

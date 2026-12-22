@@ -51,7 +51,6 @@ impl<'a> ConversationContext<'a> {
 
     // A typed reset and a native conversation change retire exactly
     // the same decisions, including those awaiting an echo or a judge.
-    // spec[impl session.commands.durable+2]
     pub(super) fn reset(
         &mut self,
         inbox: &mut InboxAtExit<'_>,

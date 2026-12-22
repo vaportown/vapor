@@ -271,7 +271,6 @@ mod tests {
 
     const NO_ARGUMENTS: [&str; 5] = ["wake", "pause", "resume", "end", "disable_spare_capacity"];
 
-    // spec[verify mission.compat.earlier-apps]
     #[test]
     fn argument_free_actions_keep_their_wire_bytes() {
         for kind in NO_ARGUMENTS {

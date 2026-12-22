@@ -272,7 +272,6 @@ const RECORD_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Keep the activity marker for ordinary work. Messages, questions and
 /// subagent state need their own records, as do all exits after a refusal.
-// spec[impl session.rotation.at-limit]
 fn compact_review_row(row: &mut Value, ordinary_output: bool) -> ReviewRowKind {
     use ReviewRowKind::{Keep, Metadata, OrdinaryWork};
     fn retain_fields(value: &mut Value, keys: &[&str]) {
@@ -1317,7 +1316,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn rollout_checks_follow_only_complete_appends_and_restart_on_a_rewrite() {
         use std::io::Write;
@@ -1441,7 +1439,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn handoff_keeps_the_last_answer_and_request_through_many_progress_updates() {
         let mut rows = concat!(
@@ -1467,7 +1464,6 @@ mod tests {
         assert!(extract_public_turns(&rows, 0).is_empty());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn handoff_keeps_the_final_answer_even_when_only_the_completion_carries_it() {
         let dir = unique_temp_dir("final-answer");
@@ -1519,7 +1515,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recovery_keeps_form_answers_as_context_for_the_original_request() {
         use serde_json::json;
@@ -1586,7 +1581,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn refreshed_agents_md_instructions_are_excluded_from_public_turns_and_active_prompt() {
         use serde_json::json;
@@ -1629,7 +1623,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn rollout_check_retains_long_turn_across_bulk_tool_and_reasoning_rows() {
         use serde_json::json;
@@ -1722,7 +1715,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn an_ordinary_request_after_an_async_form_restores_review() {
         use serde_json::json;
@@ -1818,7 +1810,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recovery_keeps_a_form_across_repeated_starts_but_not_a_new_request() {
         use serde_json::json;
@@ -1875,7 +1866,6 @@ mod tests {
         assert!(!next.has_pending_question);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recovery_marks_an_unlabelled_codex_answer_only_at_its_clean_completion() {
         use serde_json::json;

@@ -104,7 +104,6 @@ impl Cache<'_> {
     }
 }
 
-// spec[impl files.cache.eviction-not-deletion]
 pub(super) fn verify(
     auth: &impl ReplicaAuthority,
     anchor: &Anchor,

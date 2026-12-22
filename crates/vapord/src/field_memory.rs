@@ -249,7 +249,6 @@ mod tests {
     use tower::ServiceExt;
     use vapor_providers::mission_receipts;
 
-    // spec[ref field.memory.access] spec[ref field.memory.record]
     #[test]
     fn memory_actions_match_the_cli_for_person_and_pass_requests() {
         for case in include_str!("../../vapor-proto/fixtures/field-memory-actions.txt").lines() {

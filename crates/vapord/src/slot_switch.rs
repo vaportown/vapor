@@ -518,7 +518,6 @@ impl DaemonState {
     }
 
     /// Testable exclusive-slot switcher with injectable driver, Vapor Browser client, and email observer.
-    // spec[impl harness.slot.exclusive-switching]
     pub(crate) async fn switch_exclusive_slot_with<F, O>(
         &self,
         target_id: &AccountId,
@@ -929,7 +928,6 @@ mod tests {
         AcquireLeaseRequest, BasisPoints, HostId, ModelTier, QuotaWindow, SessionId, UsageSnapshot,
     };
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn switching_stages_stop_at_the_driver_and_probe_replies() {
         use vapor_store::local_health::{AccountOutcome, Sample};
@@ -1131,7 +1129,6 @@ mod tests {
         state.upsert_account(row).await.unwrap();
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn switching_away_from_an_unregistered_local_owner_preserves_the_login() {
         let dir = tempfile::tempdir().unwrap();
@@ -1182,7 +1179,6 @@ mod tests {
         );
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn a_hold_refuses_a_switch_before_signing_out() {
         let dir = tempfile::tempdir().unwrap();
@@ -1248,7 +1244,6 @@ mod tests {
         }
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn a_hold_during_verification_survives_success_and_wrong_account() {
         let deadline = Some(DaemonState::now_secs() + 3_600);
@@ -1309,7 +1304,6 @@ mod tests {
         }
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn a_failed_switch_keeps_the_previous_hold_and_records_the_sign_out() {
         use DummyBrowser::{Offline, Online};
@@ -1346,7 +1340,6 @@ mod tests {
         }
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn a_switch_cannot_commit_to_a_reused_account_id() {
         // Verify a new target, retry the current login, or replace the
@@ -1443,7 +1436,6 @@ mod tests {
         (state, a, b, imported)
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn a_failed_first_write_restores_the_live_pool_without_a_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -1472,7 +1464,6 @@ mod tests {
         );
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn a_failed_preflight_keeps_an_ambiguous_slot_unchanged() {
         let dir = tempfile::tempdir().unwrap();
@@ -1498,7 +1489,6 @@ mod tests {
         }
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn a_switch_blocks_every_local_name_even_without_a_unique_owner() {
         let dir = tempfile::tempdir().unwrap();
@@ -1540,7 +1530,6 @@ mod tests {
         }
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn an_import_during_a_switch_parks_only_the_local_login() {
         let dir = tempfile::tempdir().unwrap();
@@ -1574,13 +1563,11 @@ mod tests {
         assert_eq!(slot_meta(&stored).state, ExclusiveSlotState::Active);
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn editing_the_profile_during_sign_in_cannot_leave_it_switching() {
         edit_during_switch(false).await;
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn adding_a_login_during_sign_in_cannot_activate_it() {
         edit_during_switch(true).await;

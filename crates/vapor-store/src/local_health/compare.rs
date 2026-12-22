@@ -148,7 +148,6 @@ impl Comparisons {
                 review_ms,
                 ..
             } => {
-                // spec[impl health.development.revisions]
                 if let Some(withdrawn) = outcome.withdrawal() {
                     add(AutoReviewWithdrawal, u64::from(withdrawn));
                 }

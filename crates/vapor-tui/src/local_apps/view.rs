@@ -554,7 +554,6 @@ impl Preview {
             "Item label · {}",
             clean(&design.item_label, false)
         )));
-        // spec[impl app.share.definition]
         if self.source
             && let Ok(source) = serde_json::to_string_pretty(design)
         {

@@ -8,7 +8,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use vapor_proto::session_approval::ReviewerStartup;
 
-// spec[impl health.measurement.content] spec[impl health.progress.no-effect]
 #[derive(Default, Clone)]
 pub struct ReviewClock(Arc<OnceLock<First>>);
 
@@ -97,7 +96,6 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn startup_does_not_mix_processes_or_assign_an_absent_first_byte() {
         let clock = ReviewClock::default();

@@ -126,7 +126,6 @@ fn add_trash(db: &Connection, id: &FileId, by: &TrashBy<'_>, at: i64) -> io::Res
     })
 }
 
-// spec[impl files.delete.person-or-rule]
 pub fn trash(
     db: &mut Connection,
     id: &FileId,
@@ -190,7 +189,6 @@ pub fn trash_holder(
     tx.commit().map_err(sql)
 }
 
-// spec[impl files.delete.mass-pause]
 fn update_mass_pause(
     db: &Connection,
     at: i64,
@@ -435,7 +433,6 @@ pub fn record_notice_attempt(
 
 /// A local logical tombstone. This function never removes object bytes and never
 /// produces a signed cross-device deletion. The caller must name the exact cycle.
-// spec[impl files.delete.through-trash]
 pub fn purge_due(db: &mut Connection, id: &FileId, cycle: i64, now: i64) -> io::Result<bool> {
     if now < 0 {
         return Err(invalid("negative purge timestamp"));

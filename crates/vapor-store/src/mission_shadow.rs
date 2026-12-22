@@ -75,9 +75,6 @@ fn local(task: &TaskRecord, host: &str) -> bool {
 
 /// A first flush and a repair use the same membership check. A retired record may
 /// have only a stay, after a continuation replaced the current child reference.
-// spec[impl mission.ephemeral.from-prompt]
-// spec[impl mission.record.legacy-untouched]
-// spec[impl mission.child.one-parent]
 fn enroll(conn: &SqliteConn, host: &str, task: &TaskRecord, repair: bool) -> Result<(), String> {
     if !local(task, host) || task.facets.contains_key("vapor.mission") {
         return Ok(());
@@ -568,7 +565,6 @@ impl ShadowWorker {
 
 /// The last local record keeps an ephemeral actor alive. A removed predecessor must
 /// leave its continuation's child and open stay intact.
-// spec[impl mission.ephemeral.lifetime]
 pub(super) fn remove_record(conn: &SqliteConn, id: &str) -> Result<(), String> {
     let child = format!("session/{id}");
     let args = [child.as_str().into()];
@@ -702,7 +698,6 @@ impl ShadowWorker {
 
     /// Compute from a snapshot and commit only while its claim, revision and entry
     /// still match. After three races, prepare once under the write transaction.
-    // spec[ref mission.step.atomic]
     pub fn step_one(&self) -> Result<bool, String> {
         for _ in 0..3 {
             let Some(step) = PendingStep::oldest(&self.conn, self.execute_commands, &self.host)?

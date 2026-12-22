@@ -112,7 +112,6 @@ fn on_end_emit() -> Value {
 
 // The pull request's worked example: a trigger on a session ending emits an event,
 // and its firing shows what ran.
-// spec[verify trigger.action.chain]
 #[tokio::test]
 async fn a_trigger_on_a_session_ending_emits_an_event_and_records_its_firing() {
     let state = crate::refusing_state();
@@ -149,7 +148,6 @@ async fn a_trigger_on_a_session_ending_emits_an_event_and_records_its_firing() {
         json!([{"emit": "user.session-finished"}, {"notify": "A session ended", "recorded": true}])
     );
     // Nothing a session said reaches what the trigger wrote.
-    // spec[verify event.content.no-prompt-text]
     for event in fired.iter().chain(&emitted) {
         let text = event.data.to_string();
         assert!(
@@ -161,7 +159,6 @@ async fn a_trigger_on_a_session_ending_emits_an_event_and_records_its_firing() {
     assert_eq!(state.run_triggers().await.unwrap(), 0);
 }
 
-// spec[verify trigger.match.no-legacy]
 #[tokio::test]
 async fn a_forged_session_ended_through_the_v1_emit_route_fires_no_trigger() {
     let state = crate::refusing_state();
@@ -208,8 +205,6 @@ async fn a_forged_session_ended_through_the_v1_emit_route_fires_no_trigger() {
     );
 }
 
-// spec[verify trigger.write.page-guard]
-// spec[verify trigger.write.token]
 #[tokio::test]
 async fn a_web_page_cannot_create_change_or_fire_a_trigger() {
     let state = crate::refusing_state();
@@ -281,8 +276,6 @@ async fn a_web_page_cannot_create_change_or_fire_a_trigger() {
     );
 }
 
-// spec[verify trigger.owner.from-token]
-// spec[ref trigger.owner.required+2]
 #[tokio::test]
 async fn the_owner_comes_from_the_token_and_never_from_the_request() {
     let state = crate::refusing_state();
@@ -310,7 +303,6 @@ async fn the_owner_comes_from_the_token_and_never_from_the_request() {
     assert_eq!(created_event.data["owner"], "user");
 }
 
-// spec[verify trigger.manual.fire]
 #[tokio::test]
 async fn a_repeated_idempotency_id_fires_once() {
     let state = crate::refusing_state();
@@ -334,7 +326,6 @@ async fn a_repeated_idempotency_id_fires_once() {
     assert_eq!(firings(addr, "on-end").await.len(), 2);
 }
 
-// spec[verify trigger.manual.test]
 #[tokio::test]
 async fn a_test_evaluates_a_recorded_event_and_runs_nothing() {
     let state = crate::refusing_state();
@@ -369,7 +360,6 @@ async fn a_test_evaluates_a_recorded_event_and_runs_nothing() {
     assert!(firings(addr, id).await.is_empty());
 }
 
-// spec[verify trigger.loop.self]
 #[tokio::test]
 async fn a_trigger_does_not_fire_on_events_its_own_action_caused() {
     let state = crate::refusing_state();
@@ -397,7 +387,6 @@ async fn a_trigger_does_not_fire_on_events_its_own_action_caused() {
     assert!(events_of(addr, "trigger.suppressed").await.is_empty());
 }
 
-// spec[verify trigger.fire.once]
 #[tokio::test]
 async fn the_evaluator_resumes_from_its_cursor_after_a_restart() {
     let dir = temp_dir("restart");
@@ -490,7 +479,6 @@ async fn commands_are_idempotent_revisioned_and_refuse_parts_not_built() {
 
 // A reentrant trigger that fires on its own emitted events stops at the depth
 // limit with one suppressed firing, and the evaluator goes quiet.
-// spec[verify trigger.loop.depth]
 #[tokio::test]
 async fn a_reentrant_loop_stops_at_the_depth_limit() {
     let state = crate::refusing_state();
@@ -694,8 +682,6 @@ async fn update_checks_its_revision_and_definition_and_keeps_the_rest() {
 // folder, and can write its `data` folder; its output is kept up to the limit with
 // a mark; its exit status fails the firing; and its output never reaches an event.
 // The one test that starts a process: one helper and one shell, builtins only.
-// spec[ref plugin.isolation.sandbox+2]
-// spec[ref trigger.external.no-authority]
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "after the timed run: runs in a copy of this binary laid out as installed (see long_run)"]

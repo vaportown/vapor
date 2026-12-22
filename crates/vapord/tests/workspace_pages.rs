@@ -275,7 +275,6 @@ async fn only_the_pinned_and_locally_granted_forum_owner_receives_the_snapshot()
     assert_eq!(unscoped["label"], "minimal");
 }
 
-// spec[verify forum.view.documents]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forum_pages_walk_an_oversize_post_and_bind_the_cursor_to_one_thread() {
     if rerun_in_installed_layout(

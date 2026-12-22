@@ -137,7 +137,6 @@ impl<'a> Reader<'a> {
         self.version(prior_head).is_some()
     }
 
-    // spec[impl sync.sealed.companion-cutover]
     pub fn legacy_ended(&self) -> bool {
         legacy_ended(self.chain)
     }

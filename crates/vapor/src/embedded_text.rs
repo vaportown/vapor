@@ -75,7 +75,6 @@ mod tests {
         );
     }
 
-    // spec[verify field.agent.instructed+2]
     #[test]
     fn guide_uses_session_authorship_and_a_separate_mission_panel() {
         use vapor_proto::panel::{App, Kind, Panel, Publication, Subject, Tab};

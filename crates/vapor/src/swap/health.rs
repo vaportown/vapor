@@ -85,7 +85,6 @@ impl Health {
         self.with(|state| state.model = model.map(String::from));
     }
 
-    // spec[impl health.review.outcomes]
     pub(super) fn approval_context(
         &self,
         record: &vapor_proto::ApprovalRecord,
@@ -213,7 +212,6 @@ impl Health {
     }
 }
 
-// spec[impl health.sample.evidence]
 /// Independently track the question, transient retry, handoff and follow-up.
 /// Lifetime and outcome are observations. They never authorize input.
 #[derive(Default)]
@@ -516,7 +514,6 @@ impl Review {
         (timing != ReviewTiming::default()).then_some(timing)
     }
 
-    // spec[impl health.review.outcomes]
     fn sample(
         &mut self,
         state: ApprovalState,
@@ -661,7 +658,6 @@ impl Session {
         }
     }
 
-    // spec[impl health.session.work]
     fn refresh_activity(&mut self, tracker: &crate::autopilot::StatusTracker, now: Instant) {
         // A blank screen interrupts the interval. A redraw or a closed review
         // can resume the same activity without a status event. Neither proves
@@ -950,7 +946,6 @@ mod tests {
         health
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn a_check_keeps_its_origin_and_retries_until_verified_or_interrupted() {
         use vapor_store::local_health::Development;
@@ -1009,7 +1004,6 @@ mod tests {
         assert_eq!(row.problem.denominator, 0);
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn a_start_is_separate_from_the_context_in_the_saved_handoff() {
         use vapor_store::local_health::Development;
@@ -1035,7 +1029,6 @@ mod tests {
         assert!(row.detected_by.is_empty());
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn a_second_judge_counts_as_a_retry_only_for_its_own_review() {
         use vapor_store::local_health::Development;
@@ -1072,7 +1065,6 @@ mod tests {
         );
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn only_a_matching_receipt_can_correct_both_overdue_samples() {
         use vapor_store::local_health::Development;
@@ -1290,7 +1282,6 @@ mod tests {
         }
     }
 
-    // spec[verify health.session.work]
     #[test]
     fn approval_notice_closing_without_activity_cannot_confirm_a_switch_or_count_work() {
         use vapor_store::local_health::Development;
@@ -1325,7 +1316,6 @@ mod tests {
         assert_eq!((work.tool_ms, work.model_ms, work.unknown_ms), (0, 0, 0));
     }
 
-    // spec[verify health.session.work]
     #[test]
     fn codex_activity_counts_observed_work_around_a_queue_and_a_reset() {
         use crate::autopilot::{Pace, Status, StatusTracker};
@@ -1388,7 +1378,6 @@ mod tests {
         );
     }
 
-    // spec[verify health.session.work]
     #[test]
     fn a_reset_gap_is_not_work_even_if_the_next_frame_repeats_the_last_one() {
         use crate::autopilot::{Pace, Status, StatusTracker};
@@ -1441,7 +1430,6 @@ mod tests {
         }
     }
 
-    // spec[verify health.review.outcomes]
     #[test]
     fn clipped_request_keeps_its_display_reason_after_handoff() {
         use crate::approvals::SessionFacts;
@@ -1497,7 +1485,6 @@ mod tests {
         assert_eq!(a.unreadable_by_reason[&UnreadableReason::HiddenLines], 1);
     }
 
-    // spec[verify health.review.outcomes]
     #[test]
     fn auto_excludes_requests_opened_with_session_approval_off() {
         use crate::autopilot::Pace;
@@ -1534,7 +1521,6 @@ mod tests {
         );
     }
 
-    // spec[verify health.session.work]
     #[test]
     fn review_pauses_work_until_the_tracker_confirms_its_effective_status() {
         use crate::autopilot::{Pace, Status, StatusTracker};
@@ -1592,7 +1578,6 @@ mod tests {
         }
     }
 
-    // spec[verify health.review.outcomes]
     #[test]
     fn approval_stages_follow_the_request_across_handoffs_and_late_workers() {
         use ApprovalState::*;
@@ -1698,7 +1683,6 @@ mod tests {
         assert!(!disabled.enabled());
     }
 
-    // spec[verify health.review.outcomes]
     #[test]
     fn a_closing_event_only_describes_a_withdrawal() {
         let now = Instant::now();

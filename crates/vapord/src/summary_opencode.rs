@@ -82,7 +82,6 @@ async fn exchange(
     }
 }
 
-// spec[impl helper.small-tier+2]
 async fn check(port: u16, item: &Installed) -> Option<LocalModel> {
     // The settlement identity also contains the "ollama:" prefix.
     if item.id.len() > 128 {
@@ -276,7 +275,6 @@ pub(crate) async fn prepare<'a>(
     prepare_at(PORT, model, max_microfuel, input).await
 }
 
-// spec[impl helper.no-tools+3] spec[impl summary.final.harness-model+2]
 async fn prepare_at<'a>(
     port: u16,
     model: &'a LocalModel,

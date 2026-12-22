@@ -26,7 +26,6 @@ impl TuiState {
         })
     }
 
-    // spec[impl library.reader.open]
     pub(in crate::app) fn open_reading_chip(&mut self, target: Target) {
         if !self.can_open_reading_chip() {
             return;

@@ -45,7 +45,6 @@ async fn preferences(State(state): State<DaemonState>) -> Reply {
     Ok(Json(json!({"host": state.host_id(), "preferences": prefs})))
 }
 
-// spec[impl routing.config.visible] spec[impl routing.decision.no-prompt-text]
 // Example for a standard text turn after any earned reset. Do not reserve
 // a login or send a prompt. Only the person sees the eligible login count.
 async fn review(
@@ -131,7 +130,6 @@ struct Edit {
     preferences: MissionRoutingPreferences,
 }
 
-// spec[impl routing.config.conditional-write+2]
 async fn save(
     State(state): State<DaemonState>,
     Extension(g): Extension<Arc<Guard>>,
@@ -253,7 +251,6 @@ async fn preview(State(state): State<DaemonState>, Json(request): Json<Preview>)
     }
 }
 
-// spec[verify harness.slot.exclusive-switching]
 #[tokio::test]
 async fn review_shows_only_the_local_native_owner_and_respects_a_hostname_pin() {
     use axum::body::Body;

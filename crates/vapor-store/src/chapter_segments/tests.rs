@@ -72,7 +72,6 @@ fn earlier(db: &VaporStore, sid: &str) -> Vec<String> {
         .unwrap()
 }
 
-// spec[verify session.timeline.one-across-harnesses]
 #[test]
 fn one_wrapper_keeps_prior_sources_across_restart_without_repeating_a_returned_conversation() {
     let dir = std::env::temp_dir().join(format!("vapor-segments-{}", std::process::id()));

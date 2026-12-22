@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! A manual Mission is a copy of a local prompt. Only an explicit Create can write it.
-// The new Mission choice of spec[ref list.create-target].
-// spec[impl ui.action.check-before-repeat]
+// The new Mission choice of.
 
 use super::{TuiAction, TuiState};
 use crate::{

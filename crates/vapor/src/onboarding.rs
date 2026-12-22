@@ -16,7 +16,6 @@ use vapor_os::{
 use vapor_proto::{AccountReadiness, PoolSnapshot, ProviderKind};
 use vapor_tui::onboarding::{Action, Step, SummarySetup};
 
-// spec[impl onboarding.upgrade.complete]
 pub(crate) fn eligible(client: &VaporClient, personal: bool, daemon: &str) -> bool {
     personal
         && daemon.trim_end_matches('/') == client::DEFAULT_DAEMON_URL
@@ -103,7 +102,6 @@ fn service_step(home: &Path) -> Step {
     }
 }
 
-// spec[impl onboarding.first-run.cli]
 async fn run(client: &VaporClient, home: &Path, action: Action) -> Result<Step, &'static str> {
     if matches!(
         action,
@@ -160,7 +158,6 @@ async fn run(client: &VaporClient, home: &Path, action: Action) -> Result<Step, 
     Ok(next(home, action, pool))
 }
 
-// spec[impl summary.turn.automatic] spec[impl helper.no-step-up]
 fn setup_models(host: &str, catalog: &serde_json::Value) -> Option<SummarySetup> {
     use vapor_core::mission_routing::ModelFamily;
     use vapor_proto::chapters::SUMMARY_EFFORTS;
@@ -287,7 +284,6 @@ async fn summaries(client: &VaporClient, home: &Path, action: Action) -> Option<
         .then_some(Step::Workspace)
 }
 
-// spec[impl onboarding.upgrade.complete]
 fn next(home: &Path, action: Action, pool: PoolSnapshot) -> Step {
     if pool.accounts.is_empty() {
         return if action == Action::Import {
@@ -388,7 +384,6 @@ mod tests {
         }
     }
 
-    // spec[verify onboarding.upgrade.complete]
     #[test]
     fn only_an_empty_personal_install_uses_setup() {
         let fresh =
@@ -429,7 +424,6 @@ mod tests {
         }
     }
 
-    // spec[verify onboarding.first-run.cli]
     #[test]
     fn first_run_waits_for_the_local_antigravity_observation() {
         let home = tempfile::tempdir().unwrap();
@@ -493,7 +487,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "custom settings");
     }
 
-    // spec[verify onboarding.first-run.cli]
     #[tokio::test]
     async fn reopening_an_unfinished_import_offers_another_attempt() {
         let dir = tempfile::tempdir().unwrap();
@@ -566,9 +559,6 @@ mod tests {
         }
     }
 
-    // spec[verify onboarding.first-run.cli]
-    // spec[verify onboarding.harness.several]
-    // spec[verify routing.config.visible]
     #[tokio::test]
     async fn only_confirmed_import_writes_and_lost_reply_rechecks_the_pool() {
         let dir = tempfile::tempdir().unwrap();

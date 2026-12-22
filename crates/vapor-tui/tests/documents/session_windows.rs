@@ -152,9 +152,6 @@ fn save(state: &mut TuiState, marks: &mut Marks, request: &Arc<Request>) {
     state.finish_session_mark(request, Some(marks.clone()), "Saved");
 }
 
-// spec[verify ui.terminal.parity] spec[verify platform.launch.mvp]
-// spec[verify session.grid.pin] spec[verify session.archive.reversible+2]
-// spec[verify session.archive.close-owned-pane] spec[verify session.archive.stop-before-close]
 #[test]
 fn find_session_then_recover_the_invoice_draft_after_resizing_and_an_unconfirmed_close() {
     let sample: Value = serde_json::from_str(include_str!("session-windows.json")).unwrap();

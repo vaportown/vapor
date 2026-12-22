@@ -1064,7 +1064,6 @@ mod tests {
         ));
     }
 
-    // spec[verify harness.identity.not-fungible]
     #[test]
     fn holiday_usage_dialog_on_chat_has_two_reset_buttons() {
         let mut obs: PageObservation = serde_json::from_value(json!({

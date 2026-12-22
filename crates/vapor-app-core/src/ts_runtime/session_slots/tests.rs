@@ -11,7 +11,6 @@ fn row(id: &str) -> (String, Value) {
     (id.to_owned(), json!({"id":id}))
 }
 
-// spec[verify plugin.region.compose-data]
 #[test]
 fn repeated_builtin_visuals_use_bounded_evaluations_with_identical_results() {
     let mut engine = TsPluginEngine::new();
@@ -136,7 +135,6 @@ fn session_art_matches_the_interpreter_at_input_boundaries() {
     }
 }
 
-// spec[verify plugin.region.compose-data]
 #[test]
 fn a_large_combined_result_retries_in_smaller_groups() {
     let mut engine = TsPluginEngine::new();
@@ -201,7 +199,6 @@ fn edited_namer_starts_fresh_for_each_row_even_with_the_same_id() {
     assert_eq!(result["last"][VISUAL]["size_pt"], 21);
 }
 
-// spec[verify plugin.permission.scopes]
 #[test]
 fn custom_limits_grants_and_advice_keep_the_ordinary_path() {
     let mut engine = TsPluginEngine::new();

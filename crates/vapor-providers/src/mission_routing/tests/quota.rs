@@ -27,7 +27,6 @@ fn reading(at: u64, gemini: Option<u64>) -> UsageSnapshot {
     }
 }
 
-// spec[verify routing.explain.output]
 #[test]
 fn preview_and_admission_follow_the_model_across_resets_and_sign_out() {
     let env = Installation::new();

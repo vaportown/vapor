@@ -13,7 +13,6 @@
 //! has, because an installed daemon can be older than this CLI and rejects a key it does
 //! not know.
 //!
-//! spec[impl naming.compat.alias]
 
 /// Where on the command line a retired name can appear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +93,6 @@ mod tests {
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
-    // spec[verify naming.compat.alias]
     #[test]
     fn compat_retired_names_map_to_glossary_names() {
         assert_eq!(command("pool"), "harness");

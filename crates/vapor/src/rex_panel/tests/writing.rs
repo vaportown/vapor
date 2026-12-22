@@ -3,7 +3,6 @@
 
 use super::*;
 
-// spec[verify library.capture.persons-writing-only]
 #[tokio::test]
 async fn terminal_composer_marks_only_local_person_starts_on_supporting_hosts() {
     use std::time::Duration;

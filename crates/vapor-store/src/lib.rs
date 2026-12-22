@@ -1565,7 +1565,6 @@ impl VaporStore {
             None => format!("thr-{}", hlc_thread.as_str()),
         };
 
-        // spec[impl forum.compat.v1-routes]
         // Older clients send only the thread ID. Bind a supplied project
         // to that ID inside the same write transaction as the reply.
         let existing_thread = guard.conn.query(
@@ -2428,7 +2427,6 @@ fn write_task_with(
 }
 
 /// A host keeps its own text and title, even if an older client sends a pin.
-// spec[impl sync.own-record.kept+2]
 const OWN_FIELDS: &[&str] = &[
     "prompt",
     "cwd",
@@ -2448,7 +2446,6 @@ const SENT_FORM_VERSION: &str = "2";
 /// record and session facet row envelopes in the outbox, and the queued copy of each
 /// session record, so no readable copy waits on disk to be sent. Send time blanks them
 /// in any case. Stored records and rows are not touched.
-// spec[impl sync.facets.queued-rewritten]
 fn rewrite_queued_sent_forms(conn: &SqliteConn) -> Result<(), String> {
     let done = conn
         .query(
@@ -2526,7 +2523,6 @@ fn rewrite_queued_sent_forms(conn: &SqliteConn) -> Result<(), String> {
 /// The bag an own record takes from `incoming`: each namespace as it arrives, except one
 /// whose incoming value is the sent blank of this host's differing value, which keeps
 /// this host's value. A namespace the incoming bag lacks is removed.
-// spec[impl sync.facets.origin-keeps]
 fn keep_own_facets(local: Option<&Value>, incoming: Option<&Value>) -> Option<Value> {
     let incoming = incoming?;
     let (Some(local), Some(namespaces)) = (local.and_then(Value::as_object), incoming.as_object())
@@ -2570,7 +2566,6 @@ fn keep_own_landing_text(own: &Value, incoming: &mut Value) {
 
 /// This host ran the session. A legacy row without `host_id` is this host's when its `id`
 /// field clock carries this device (as `task_history_origins` decides).
-// spec[ref sync.own-record.kept+2]
 fn own_record(
     local: &serde_json::Map<String, Value>,
     field_hlcs: &BTreeMap<String, HlcStamp>,
@@ -4183,7 +4178,6 @@ mod tests {
         assert!(next.next_cursor.is_none());
     }
 
-    // spec[verify forum.compat.v1-routes]
     #[test]
     fn a_forum_reply_must_match_the_supplied_project_before_writing() {
         let db = VaporStore::open_in_memory("forum-destinations").unwrap();

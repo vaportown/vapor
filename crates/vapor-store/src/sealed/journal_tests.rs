@@ -4,7 +4,6 @@
 use super::*;
 use crate::sealed::tests::Fixture;
 
-// spec[verify crypto.sync.opaque-keys-and-blobs]
 #[test]
 fn detached_primary_cannot_keep_authorizing_sealed_access() {
     let fixture = Fixture::new();
@@ -29,7 +28,6 @@ fn detached_primary_cannot_keep_authorizing_sealed_access() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 fn verified_cutover_blocks_legacy_in_the_same_transaction_as_the_head() {
     use crate::replication::UploadKind;
@@ -96,7 +94,6 @@ fn store(f: &Fixture) -> VaporStore {
     db
 }
 
-// spec[verify files.sync.encrypted-blocks+2]
 #[test]
 fn only_the_winning_file_in_a_verified_prefix_is_delivered() {
     let f = Fixture::new();
@@ -169,7 +166,6 @@ fn peer(f: &Fixture, ms: u64, previous: Option<&Item>) -> Item {
         .unwrap()
 }
 
-// spec[verify crypto.sync.column-sealed]
 #[test]
 fn commit_seals_once_and_a_retry_after_restart_reuses_every_byte() {
     let f = Fixture::new();
@@ -538,7 +534,6 @@ fn a_duplicate_stamp_cannot_substitute_a_blob_or_the_ciphertext() {
     assert_eq!(db.sealed_progress(&f.reader()).unwrap().cursor, 0);
 }
 
-// spec[verify crypto.sync.opaque-keys-and-blobs]
 #[test]
 fn a_bad_local_edit_cannot_enter_either_sync_queue() {
     let f = Fixture::new();
@@ -556,7 +551,6 @@ fn a_bad_local_edit_cannot_enter_either_sync_queue() {
     assert_eq!(db.outbox_len().unwrap(), 0);
 }
 
-// spec[verify sync.sealed.companion-cutover]
 #[test]
 fn protected_edits_cannot_feed_or_change_the_plaintext_queue() {
     let f = Fixture::new();
@@ -736,7 +730,6 @@ fn protected_requests_must_match_the_exact_bound_origin_account_and_group() {
     assert!(!db.sealed_origin_matches(&f.reader(), origin, "test"));
 }
 
-// spec[verify crypto.sync.column-sealed]
 #[test]
 fn a_reviewed_local_edit_can_survive_rotation_without_forking_the_writer() {
     use crate::sealed::fixture::{clock, cutover_pair};
@@ -834,7 +827,6 @@ fn a_reviewed_local_edit_can_survive_rotation_without_forking_the_writer() {
     assert_eq!(db.outbox_len().unwrap(), 0);
 }
 
-// spec[verify crypto.sync.opaque-keys-and-blobs]
 #[test]
 fn copying_a_reviewed_attachment_requires_a_new_graph_and_a_current_approval() {
     use crate::sealed::fixture::{clock, cutover_pair};

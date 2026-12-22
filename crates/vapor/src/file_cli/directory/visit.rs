@@ -239,7 +239,6 @@ impl Visit {
         Some(())
     }
 
-    // spec[impl files.preview.directory]
     pub(super) fn list(&mut self, id: &str, after: Option<&str>) -> Option<Page> {
         if self.issued(id)?.children.is_none() {
             self.scan(id)?;

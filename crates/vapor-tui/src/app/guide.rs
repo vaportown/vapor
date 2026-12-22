@@ -36,7 +36,6 @@ impl TuiState {
             && (!self.panel_focused() || self.can_show_tab_keys())
     }
 
-    // spec[impl ui.focus.navigation]
     pub(super) fn guide_key(&mut self, key: Key, modifiers: Mods) -> bool {
         // An action can change under the guide (for example pause becomes
         // resume). Discard queued input until its target is on screen again.
@@ -98,7 +97,6 @@ impl TuiState {
         row
     }
 
-    // spec[impl ui.action.gesture]
     fn guide_button(&self, frame: &mut Frame, row: Rect, label: &str, id: WidgetId) {
         let width = label.len() as u16;
         let hit = Rect::new(row.right() - width - 1, row.y, width, 1);

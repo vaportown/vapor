@@ -364,7 +364,6 @@ impl Document {
     }
 }
 
-// spec[impl forum.page.diagrams]
 pub(super) fn draw(
     doc: &mut Document,
     block: &MarkdownBlock,

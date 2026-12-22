@@ -51,7 +51,6 @@ fn mission(instructions: &str) -> TuiState {
     state
 }
 
-// spec[verify ui.focus.navigation] spec[verify ui.action.gesture]
 #[test]
 fn mission_guide_never_offers_a_draft_in_place_of_setup() {
     use vapor_tui::TuiAction;
@@ -88,7 +87,6 @@ fn mission_guide_never_offers_a_draft_in_place_of_setup() {
     assert_eq!(state.draft, "Saved prompt");
 }
 
-// spec[verify ui.focus.navigation] spec[verify ui.action.gesture]
 #[test]
 fn mission_guide_dismissal_waits_for_the_refreshed_controls_before_resuming_input() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -133,7 +131,6 @@ fn mission_guide_dismissal_waits_for_the_refreshed_controls_before_resuming_inpu
     }
 }
 
-// spec[verify markdown.budget.degrade]
 #[test]
 fn mission_wraps_continuous_text_at_the_terminal_width_and_refreshes_the_last_row() {
     let mut state = mission(&format!("{}tail", "x".repeat(8192)));
@@ -155,7 +152,6 @@ fn mission_wraps_continuous_text_at_the_terminal_width_and_refreshes_the_last_ro
     assert_eq!(state.page_scroll.get(), 0);
 }
 
-// spec[verify ui.action.gesture]
 #[test]
 fn compact_mission_offers_source_and_scroll_before_status_controls() {
     let mut state = mission("**Instructions**");
@@ -177,8 +173,6 @@ fn compact_mission_offers_source_and_scroll_before_status_controls() {
     }
 }
 
-// spec[verify markdown.rich.shared]
-// spec[verify markdown.text.control]
 #[test]
 fn mission_keeps_goals_ahead_of_the_brief_and_never_executes_its_text() {
     let state_body = "## Checklist\n\nTry **every** step.\n\n```sh\necho '\u{1b}example'\n```";
@@ -209,9 +203,6 @@ fn mission_keeps_goals_ahead_of_the_brief_and_never_executes_its_text() {
     assert!(style("Revised").contains(Modifier::BOLD));
 }
 
-// spec[verify markdown.raw-markup.as-text]
-// spec[verify markdown.remote.no-fetch]
-// spec[verify markdown.text.control]
 #[test]
 fn forum_styles_survive_wrapping_and_native_failures_keep_the_fence() {
     let mut state = state('3');
@@ -256,7 +247,6 @@ fn forum_styles_survive_wrapping_and_native_failures_keep_the_fence() {
     assert!(raw.contains("⟦U+001B⟧") && raw.contains("⟦U+202E⟧"));
 }
 
-// spec[verify markdown.text.invisible-shown]
 #[test]
 fn mission_titles_and_pass_labels_stay_on_one_line() {
     let mut work = mission("Run the check.");
@@ -275,7 +265,6 @@ fn mission_titles_and_pass_labels_stay_on_one_line() {
     );
 }
 
-// spec[verify markdown.text.invisible-shown]
 #[test]
 fn mission_notices_cannot_break_the_footer_or_change_its_direction() {
     let mut work = mission("Run the check.");

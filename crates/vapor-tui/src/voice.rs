@@ -1931,7 +1931,6 @@ mod tests {
         );
     }
 
-    // spec[verify ui.action.check-before-repeat]
     #[test]
     fn keys_typed_after_enter_wait_for_the_next_prompt_in_order() {
         let t0 = Instant::now();

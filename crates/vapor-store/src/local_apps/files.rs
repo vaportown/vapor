@@ -40,7 +40,6 @@ pub fn edit(source: &str, current: &AppDefinition) -> Result<AppDefinition> {
     Ok(next)
 }
 
-// spec[impl app.revision.signed+3]
 pub fn release(publisher: &str, definition: AppDefinition) -> Result<AppRelease> {
     if !supported(&definition) {
         return Err("This design cannot be shared.");
@@ -179,7 +178,6 @@ pub struct Proposal {
     signature: String,
 }
 
-// spec[impl app.revision.proposal]
 impl Proposal {
     pub fn new(contributor: &str, base: &AppRelease, edits: Edits) -> Result<Self> {
         let body = Body {

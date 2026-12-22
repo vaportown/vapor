@@ -190,9 +190,6 @@ async fn ws_text(stream: &mut TcpStream) -> String {
 // marked legacy because it came through the released emit route. Changes it causes
 // carry its position and keep the mark. The two host-local reports are recorded and
 // never broadcast.
-// spec[verify event.compat.released-readers]
-// spec[verify event.log.single]
-// spec[verify event.trust.legacy]
 #[tokio::test]
 async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events() {
     let state = crate::refusing_state();
@@ -255,7 +252,6 @@ async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events()
 // The feature list is the one capability probe: `events` and `triggers` are on it,
 // with the log's identity and its latest position, and no open name space is
 // offered yet.
-// spec[verify naming.compat.features]
 #[tokio::test]
 async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let dir = temp_dir("meta");
@@ -464,9 +460,6 @@ async fn the_page_guard_holds_on_every_v2_route() {
 // A reader that holds only its position reads part of the log, the daemon stops and
 // starts again on the same files, and the reader resumes: it receives every later
 // event once, in order.
-// spec[verify event.log.single]
-// spec[verify event.log.order]
-// spec[verify event.cursor.resume]
 #[tokio::test]
 async fn a_reader_resumes_by_cursor_across_a_daemon_restart() {
     let dir = temp_dir("restart");
@@ -515,7 +508,6 @@ async fn a_reader_resumes_by_cursor_across_a_daemon_restart() {
 // The daemon recorded a harness change, then stopped before the pool file was
 // written. At the next start the pool file disagrees with the log, and the daemon
 // records exactly one correcting event.
-// spec[verify event.log.reconcile]
 #[tokio::test]
 async fn start_up_records_one_correction_for_a_lost_pool_write() {
     let dir = temp_dir("reconcile");
@@ -616,7 +608,6 @@ fn lease_request(state: &DaemonState, session: &str) -> AcquireLeaseRequest {
 // Two states the log once mistook for lost writes: session counts that a lease
 // changes with no `AccountUpdated`, and an unchanged harness whose last row retention
 // removed. Clean restarts record no correction for either.
-// spec[verify event.log.reconcile]
 #[tokio::test]
 async fn clean_restarts_record_no_corrections_after_leases_or_retention() {
     let dir = temp_dir("clean");
@@ -819,7 +810,6 @@ async fn shutdown_does_not_wait_on_an_open_page_wait_or_stream() {
 }
 
 // A reader behind retention meets one gap, on a page and on the stream, then reads on.
-// spec[verify event.cursor.resume]
 #[tokio::test]
 async fn a_reader_behind_retention_gets_a_gap_on_pages_and_the_stream() {
     let state = crate::refusing_state();
@@ -870,7 +860,6 @@ async fn a_reader_behind_retention_gets_a_gap_on_pages_and_the_stream() {
 // One session has one subject. The wrapper's reports name its own session id; the
 // log files them under the session record, as the record's own updates are, and
 // keeps the wrapper's id in `data.wrapper_session`.
-// spec[verify event.envelope.subject]
 #[tokio::test]
 async fn wrapper_reports_and_record_updates_share_the_session_subject() {
     let state = crate::refusing_state();

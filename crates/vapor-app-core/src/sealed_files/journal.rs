@@ -274,7 +274,6 @@ impl Client<'_> {
     /// Repair a lost cache receipt offline, even after a key rotation or
     /// a newer edit. Only the journal's exact signed destination can finish
     /// this transfer. The journal's delivery cursor and outbox stay intact.
-    // spec[impl crypto.sync.opaque-keys-and-blobs]
     pub fn reconcile_receipt(&self, anchor: &Anchor) -> Result<Option<Item>> {
         self.current().ok_or(Error::Denied)?;
         let prior = if anchor.epoch == self.epoch {
@@ -312,7 +311,6 @@ impl Client<'_> {
 
     /// A committed remote graph is necessary before the field can become
     /// visible. Replay the same destination on a crash between local commits.
-    // spec[impl crypto.sync.opaque-keys-and-blobs]
     pub fn publish(
         &self,
         origin: Origin<'_>,
@@ -425,8 +423,6 @@ impl Client<'_> {
 
     /// This queues evidence only. It cannot purge a local file, retire a
     /// graph on the relay, or authorize another device to delete a copy.
-    // spec[impl files.delete.through-trash]
-    // spec[impl files.reference.revives]
     pub fn queue_retirement(
         &self,
         writer: &Writer<'_>,

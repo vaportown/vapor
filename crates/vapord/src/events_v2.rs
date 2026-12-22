@@ -351,7 +351,6 @@ pub(crate) fn append_drafts(
 ///
 /// Callers must not hold the session table's lock: the lookup and the append can
 /// wait up to [`APPEND_BUSY`] for the store, in all.
-// spec[impl event.log.single]
 pub(crate) fn record_with(
     state: &DaemonState,
     event: &PoolEvent,
@@ -514,7 +513,6 @@ pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
 ///
 /// The session and harness families are appended after their in-memory change, so
 /// a crash between the two can leave them apart; this is what puts them back.
-// spec[impl event.log.reconcile]
 pub async fn reconcile_at_start(state: &DaemonState) -> Result<usize, String> {
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     let accounts = state.snapshot().await.accounts;
@@ -740,7 +738,6 @@ pub(crate) fn check_page_headers(
 }
 
 /// HTTP origin and Host guards shared with the one binary upload endpoint.
-// spec[impl ui.local.origin-check+2]
 pub(crate) fn check_transport_headers(rule: HostRule, headers: &HeaderMap) -> Result<(), Refused> {
     let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
     let forbidden = (StatusCode::FORBIDDEN, "web pages cannot reach this route");
@@ -862,7 +859,6 @@ pub(crate) fn routes(
         // The wrapper's reports sit behind the same guard, and take its token.
         .merge(crate::reports_v2::routes())
         // The trigger routes sit behind the same guard as the log.
-        // spec[impl trigger.write.page-guard]
         .merge(crate::triggers_v2::routes())
         // So do the notification routes.
         .merge(crate::notifications_v2::routes())
@@ -872,9 +868,7 @@ pub(crate) fn routes(
     let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         routes
             // Presence stays on the host: never through Cloud Relay or another interface.
-            // spec[impl person.presence.stays-on-host]
             .merge(crate::presence::routes())
-            // spec[impl person.attention.stays-on-host]
             .merge(crate::attention::routes())
             .merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
             .merge(
@@ -1077,7 +1071,6 @@ async fn meta(
             "links-v1",
             vapor_proto::search::HISTORY_HYBRID_FEATURE,
         ] {
-            // spec[impl naming.compat.features]
             let levels = if name == vapor_proto::session_approval::FEATURE {
                 vec![
                     vapor_events::registry::LAUNCH_CHOICE_LEVEL.into(),
@@ -1167,7 +1160,6 @@ fn filter(query: &PageQuery) -> EventFilter {
 /// Removes the events that stay on this host from a page read off it: presence
 /// changes never leave through Cloud Relay or a listener on another interface.
 /// `next` still moves past them, so the reader does not scan them again.
-// spec[impl person.presence.stays-on-host]
 fn withhold_host_only(rule: HostRule, page: &mut Page) {
     if !matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         page.events
@@ -1193,8 +1185,6 @@ async fn read_page(
     .map_err(|e| e.to_string())?
 }
 
-// spec[impl event.log.single]
-// spec[impl event.cursor.resume]
 async fn events_page(
     State(state): State<DaemonState>,
     axum::Extension(rule): axum::Extension<HostRule>,
@@ -1257,7 +1247,6 @@ async fn send(socket: &mut WebSocket, frame: &StreamFrame) -> Result<(), ()> {
 /// Replays the log after the reader's position, then sends each new event as it is
 /// recorded. The stream reads the log itself, so a slow reader only waits; it never
 /// skips an event or receives a substitute.
-// spec[impl event.cursor.resume]
 async fn stream(mut socket: WebSocket, state: DaemonState, rule: HostRule, query: PageQuery) {
     let filter = filter(&query);
     let mut after = query.after;
@@ -1402,7 +1391,6 @@ pub(crate) mod tests {
         map
     }
 
-    // spec[verify naming.compat.features]
     #[tokio::test]
     async fn while_shared_is_a_local_person_capability_only() {
         let home = tempfile::tempdir().unwrap();
@@ -1731,7 +1719,6 @@ pub(crate) mod tests {
         state.event_log().granted.lock().unwrap().clone()
     }
 
-    // spec[verify timeline.approval.shown]
     #[test]
     fn concurrent_approval_and_exit_publish_in_history_order() {
         use serde_json::{Value, json};

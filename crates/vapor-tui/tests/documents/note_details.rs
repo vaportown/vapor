@@ -30,7 +30,6 @@ fn saved(n: u64) -> Value {
     note
 }
 
-// spec[verify app.notes.open] spec[verify writing.meeting.recovery] spec[verify ui.terminal.reflow]
 #[test]
 fn same_name_notes_reveal_their_source_without_moving_the_transcript_or_reply() {
     let (mut s, now) = reading_panel(App::Notes);
@@ -134,7 +133,6 @@ fn same_name_notes_reveal_their_source_without_moving_the_transcript_or_reply() 
     assert!(s.panel_request(now, true).is_none());
 }
 
-// spec[verify app.notes.open]
 #[test]
 fn an_old_details_click_cannot_open_a_replacement_with_the_same_title() {
     let (mut s, now) = reading_panel(App::Notes);

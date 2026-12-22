@@ -652,7 +652,6 @@ fn pass_prompt(db: &VaporStore, run: &StoredMissionRun) -> Result<String, String
         "forum":forum, "prior_result":m.last_result, "goals":m.goals,
         "wake":m.brief.wake, "event":m.pending_event, "forum_answer":question
     });
-    // spec[impl field.agent.instructed+2]
     // The pass can address this Mission without listing other Missions. Panel
     // reads and writes still require this wrapper's active, uncheckpointed run.
     if !run.waits_for_mailbox() {
@@ -779,7 +778,6 @@ impl DaemonState {
             .await
     }
 
-    // spec[impl mission.supervision.unknown-no-restart]
     async fn recover_unclaimed_launch(
         &self,
         db: &VaporStore,
@@ -1081,7 +1079,6 @@ mod tests {
     use tower::ServiceExt;
     use vapor_core::RoutingPolicy;
 
-    // spec[verify mission.fuel.stop]
     #[test]
     fn an_ambiguous_receipt_cannot_stop_a_pass_or_settle_it() {
         let live = br#"{"observed_microfuel":1,"observed_microfuel":900,"basis":"live/v1"}"#;
@@ -1098,7 +1095,6 @@ mod tests {
         }
     }
 
-    // spec[verify mission.fuel.stop]
     #[test]
     fn an_observation_cannot_settle_a_mission_even_with_a_second_amount() {
         let read = |v| parse_reading(&serde_json::to_vec(&v).unwrap(), Reading::Live);
@@ -1736,7 +1732,6 @@ exit 1
         assert_eq!(db.mission_runs(&host, None, 4).unwrap().len(), 1);
         assert!(settled.price_basis.is_none());
         let measured = measured_receipt(br#"{"microfuel":23,"basis":"catalog/v1"}"#).unwrap();
-        // spec[verify health.sample.evidence]
         // Consent may change while the receipt tool is preparing its answer.
         // The debit must still settle, outside both observation windows.
         let local = vapor_store::local_health::Development::in_state(temp.path());

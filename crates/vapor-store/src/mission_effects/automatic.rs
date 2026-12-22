@@ -213,7 +213,6 @@ impl Policy {
             && self.used_microfuel.saturating_add(self.per_turn_microfuel) <= self.daily_microfuel
     }
 
-    // spec[impl summary.turn.automatic] spec[impl helper.vendor-setting]
     pub fn gate(&self, provider: &str) -> vapor_proto::chapters::SummaryGate {
         use vapor_proto::chapters::SummaryGate;
         if !self.enabled {
@@ -265,7 +264,6 @@ impl Approval {
     }
 }
 
-// spec[impl summary.turn.automatic]
 impl VaporStore {
     pub fn auto_summary_status(&self, host: &str, now: u64) -> Result<Policy, String> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -292,7 +290,6 @@ impl VaporStore {
         )
     }
 
-    // spec[impl summary.turn.automatic] spec[impl helper.vendor-setting]
     pub fn configure_auto_summary(
         &self,
         host: &str,
@@ -589,8 +586,6 @@ impl VaporStore {
             .is_empty())
     }
 
-    // spec[impl helper.leased+2]
-    // spec[impl summary.turn.automatic] spec[impl search.content.forget]
     pub fn reserve_summary<G>(
         &self,
         (approval, grant): (&Approval, &Request),
@@ -726,7 +721,6 @@ fn late_turn_keeps_the_entire_retry_window_after_catchup_and_capacity_waits() {
     assert_eq!(db.auto_summary_status(host, now).unwrap().used_microfuel, 0);
 }
 
-// spec[verify helper.call-cap]
 #[test]
 fn daily_allowance_seeks_to_midnight_and_counts_pending_calls_once() {
     let fixture = crate::mission_shadow::tests::Fixture::new();
@@ -782,7 +776,6 @@ fn daily_allowance_seeks_to_midnight_and_counts_pending_calls_once() {
     );
 }
 
-// spec[verify summary.turn.automatic]
 #[test]
 fn a_busy_session_keeps_new_events_and_deferred_work_rechecks_the_shared_allowance() {
     let fixture = crate::mission_shadow::tests::Fixture::new();
@@ -855,7 +848,6 @@ fn a_busy_session_keeps_new_events_and_deferred_work_rechecks_the_shared_allowan
     assert!(db.next_summary(host, 200).unwrap().is_none());
 }
 
-// spec[verify summary.turn.automatic]
 #[test]
 fn replaying_enabled_settings_preserves_consent_and_pending_work_until_a_real_change() {
     let fixture = crate::mission_shadow::tests::Fixture::new();
@@ -898,7 +890,6 @@ fn replaying_enabled_settings_preserves_consent_and_pending_work_until_a_real_ch
     }
 }
 
-// spec[verify summary.turn.automatic]
 #[test]
 fn a_decline_survives_a_lost_response_and_is_distinct_from_not_asked() {
     let fixture = crate::mission_shadow::tests::Fixture::new();
@@ -910,7 +901,6 @@ fn a_decline_survives_a_lost_response_and_is_distinct_from_not_asked() {
     assert_eq!((retry.epoch, retry.since), (1, 10));
 }
 
-// spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
 #[test]
 fn model_selection_is_fenced_across_restarts_and_a_change_in_the_same_second() {
     let fixture = crate::mission_shadow::tests::Fixture::new();
@@ -1019,7 +1009,6 @@ fn upgrading_a_legacy_grant_does_not_reset_its_eligibility() {
     assert_eq!(updated.source, "claude");
 }
 
-// spec[verify summary.turn.automatic] spec[verify search.content.forget]
 #[test]
 fn an_exclusion_after_selection_blocks_reservation_and_publication() {
     let host = "local-host";
@@ -1085,7 +1074,6 @@ fn an_exclusion_after_selection_blocks_reservation_and_publication() {
     );
 }
 
-// spec[verify summary.turn.automatic]
 #[test]
 fn an_earlier_conversation_rechecks_once_unless_a_new_event_wakes_it_first() {
     let fixture = crate::mission_shadow::tests::Fixture::new();

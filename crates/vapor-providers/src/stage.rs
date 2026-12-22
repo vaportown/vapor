@@ -569,7 +569,6 @@ impl HandoffAction {
     /// Keep the typed line and the stored prompt identical for the later receipt.
     /// When the full context would overrun the input queue, refer to the
     /// complete fields in the file. Never cut a path or a quoted screen block.
-    // spec[impl session.rotation.at-limit]
     pub(crate) fn save(self, dir: &Path, mut bundle: HandoffBundle) -> io::Result<HandoffBundle> {
         use vapor_core::typed_input::join_lines;
         if join_lines(&bundle.continuation_prompt).len() > MAX_HANDOFF_LINE {
@@ -767,7 +766,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_status_notice_alone_is_never_an_interrupted_request() {
         let mut history = HandoffHistory::new(6);
@@ -944,7 +942,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn saved_handoff_fits_a_canonical_line_and_preserves_the_complete_context() {
         use vapor_core::typed_input::typed_line;

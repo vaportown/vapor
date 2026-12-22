@@ -225,7 +225,6 @@ async fn setup(label: &str) -> (crate::TempDir, DaemonState, Subject, String, St
     (dir, state, subject, wrapper, agent)
 }
 
-// spec[verify event.envelope.identity]
 #[tokio::test]
 async fn both_presenters_need_one_current_wrapper_receipt() {
     let (dir, state, subject, wrapper, agent) = setup("wrapper-receipt").await;

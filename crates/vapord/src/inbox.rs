@@ -67,8 +67,6 @@ fn valid_key(key: &str) -> bool {
 }
 
 /// Refuse the whole line if it cannot be typed with its prefix.
-// spec[impl typed-prompt.refuse-control]
-// spec[impl typed-prompt.length]
 fn validate_exact_inline_line(raw: &str, mode: MessageDeliveryMode) -> Result<String, io::Error> {
     let checked = vapor_core::typed_input::typed_line(raw, false)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
@@ -394,7 +392,6 @@ impl DaemonState {
                 // A queue and its wrappers can both outlive an upgrade. Older
                 // wrappers type a prefix of an oversized line. Refuse it here
                 // and let the next deliverable message through in this poll.
-                // spec[impl typed-prompt.length]
                 let mut deliverable = Vec::with_capacity(waiting.len());
                 let mut refused = Vec::new();
                 for row in waiting {
@@ -652,7 +649,6 @@ mod tests {
             .unwrap()
     }
 
-    // spec[verify typed-prompt.refuse-control]
     #[test]
     fn text_is_stored_as_one_line_and_refuses_control_characters() {
         use vapor_core::typed_input::TypedTextRefused;
@@ -676,7 +672,6 @@ mod tests {
         assert!(!valid_key("") && !valid_key("a\nb") && !valid_key(&"k".repeat(MAX_KEY + 1)));
     }
 
-    // spec[verify typed-prompt.length]
     #[tokio::test]
     async fn a_plain_notice_must_fit_before_the_host_promises_delivery() {
         let (state, record) = adopted("wrapper-1").await;
@@ -805,7 +800,6 @@ mod tests {
         let (state, record) = adopted("wrapper-1").await;
         let unknown = state.queue_session_message("no-such-record", KEY, "A check failed.");
         assert_eq!(unknown.unwrap(), Queued::NoSession);
-        // spec[verify typed-prompt.refuse-control]
         for (key, text) in [
             ("", "text"),
             (KEY, " \n\t"),
@@ -874,8 +868,6 @@ mod tests {
         }
     }
 
-    // spec[verify typed-prompt.length]
-    // spec[verify typed-prompt.refusal-shown]
     #[tokio::test]
     async fn a_wrapper_that_would_clip_an_old_side_message_gets_the_next_whole_line() {
         let (state, record) = adopted("wrapper-1").await;

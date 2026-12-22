@@ -8,7 +8,6 @@ use std::{collections::VecDeque, sync::Mutex};
 use vapor_library::capture::{self, Decision, Selection, Source};
 use vapor_store::{VaporStore, reading::Scope};
 
-// spec[impl library.capture.persons-writing-only]
 // A marker distinguishes the composer from unattended clients using the same
 // dispatch endpoint. The handler separately authenticates the writer.
 pub(crate) fn attributed(
@@ -71,7 +70,6 @@ impl Pending {
         let _ = crate::blocking::run(move || self.save(&db, &owner, scope)).await;
     }
 
-    // spec[impl library.capture.prompt-links+2] spec[impl library.capture.per-writing-limit]
     pub(crate) fn save(self, db: &VaporStore, state: &DaemonState, scope: Scope) {
         // A storage failure cannot turn a successful send or note save into a retry.
         match self.selection.decision {

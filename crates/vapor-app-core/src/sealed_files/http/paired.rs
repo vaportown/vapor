@@ -27,7 +27,6 @@ pub struct FileAccount<'a> {
 impl<'a> FileAccount<'a> {
     /// Use the last accepted head on restart. Only initial enrollment uses
     /// None. Install the history before asking the platform for the key.
-    // spec[impl sync.sealed.companion-cutover]
     pub fn install(
         db: &'a VaporStore,
         trusted: Pairing<'_>,
@@ -131,7 +130,6 @@ impl PairedFiles<'_> {
 
     /// Prepare one approved library file. Retain its opaque key across a
     /// restart to resume without creating a second journal entry.
-    // spec[impl files.sync.only-vapor-files]
     pub fn stage(&self, origin: Origin<'_>, id: &FileId, now_ms: u64) -> Result<StagedFile> {
         self.client()?.stage_file(origin, &self.writer, id, now_ms)
     }
@@ -180,7 +178,6 @@ impl PairedFiles<'_> {
     }
 
     /// Resume the selected transfer, including after a lost receipt.
-    // spec[impl files.sync.encrypted-blocks+2]
     pub fn send(
         &self,
         origin: Origin<'_>,

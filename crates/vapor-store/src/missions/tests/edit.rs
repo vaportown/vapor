@@ -74,7 +74,6 @@ fn propose(db: &VaporStore, r: &Request) -> Request {
     }
 }
 
-// spec[verify mission.edit.chat]
 #[test]
 fn preview_is_read_only_and_exact_apply_keeps_first_deadline_pause_and_balance() {
     for paused in [false, true] {

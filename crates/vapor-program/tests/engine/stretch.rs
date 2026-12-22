@@ -129,7 +129,6 @@ fn rope(name: &str, bits: u32) -> String {
 #[test]
 #[ignore = "long run: scripts/long-tests.sh runs it after the timed run"]
 fn a_charged_step_costs_about_as_much_as_a_step_of_bytecode() {
-    // spec[verify program.charge.operand-length]
     const FACTOR: f64 = 4.0;
     let reference = per_step(
         "  const o = { k: 'abc' };",

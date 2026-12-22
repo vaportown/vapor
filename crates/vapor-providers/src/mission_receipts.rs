@@ -162,7 +162,6 @@ pub fn start_segment(home: &Path, run: &str, token: LeaseToken) -> io::Result<()
     mark(&segment(&run_dir(home, run)?, token))
 }
 
-// spec[impl mission.fuel.stop]
 /// Require a transcript before the child can run. Only a definite failure
 /// to start the child cancels that requirement. An interruption, or an
 /// error after spawn, leaves the segment in the pass.
@@ -358,7 +357,6 @@ pub enum WrapperState {
 
 /// Only the owning host can observe its wrapper. A different program may
 /// occupy the same terminal or PID. A live or unknown PID keeps the claim.
-// spec[impl mission.supervision.lost-observed]
 pub fn reconcile_wrapper(home: &Path, run: &str) -> io::Result<WrapperState> {
     let dir = run_dir(home, run)?;
     if completion(&dir)?.is_some() {
@@ -453,7 +451,6 @@ mod tests {
         }
     }
 
-    // spec[verify mission.supervision.lost-observed]
     #[test]
     fn recovery_preserves_the_first_outcome_and_refuses_broken_claims() {
         let home =
@@ -517,7 +514,6 @@ mod tests {
         assert!(result.is_err() && !wrote);
     }
 
-    // spec[verify mission.fuel.stop]
     #[test]
     fn only_a_definite_spawn_failure_can_release_its_own_segment() {
         let home =
@@ -579,7 +575,6 @@ mod tests {
         assert_eq!(invalid, [true, true]);
     }
 
-    // spec[verify mission.fuel.stop]
     #[test]
     fn a_fuel_stop_obeys_the_same_claim_as_wrapper_recovery() {
         let home = std::env::temp_dir().join(format!("vapor-stop-{:032x}", rand::random::<u128>()));
@@ -599,7 +594,6 @@ mod tests {
         assert!(!accepted);
     }
 
-    // spec[verify mission.fuel.stop]
     #[test]
     fn a_fuel_stop_only_reaches_the_wrapper_of_the_overdrawn_pass() {
         let home = std::env::temp_dir().join(format!("vapor-stop-{:032x}", rand::random::<u128>()));

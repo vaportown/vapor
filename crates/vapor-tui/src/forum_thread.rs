@@ -125,7 +125,6 @@ impl ThreadView {
             }
             // The native card profile can reject a fence. Preserve that post as
             // source, including malformed, over-budget, and partial envelopes.
-            // spec[impl forum.view.documents]
             // Marking invisible characters can expand the displayed bytes.
             // Beyond the page budget retain literal text with controls neutralized.
             let within_budget = post.body.len() <= prose_bytes;
@@ -203,7 +202,6 @@ impl ThreadView {
             .map_or(0, |p| p.end)
     }
 
-    // spec[impl ui.terminal.reflow]
     pub(crate) fn visible(&self, width: u16, height: u16) -> Vec<(Role, Line<'_>)> {
         if width == 0 || height == 0 {
             return Vec::new();
@@ -298,7 +296,6 @@ mod tests {
         }
     }
 
-    // spec[verify markdown.source.utf8]
     #[test]
     fn wrapping_and_styling_share_combining_and_emoji_boundaries() {
         let thread = ThreadView::new(
@@ -325,7 +322,6 @@ mod tests {
         }
     }
 
-    // spec[verify markdown.budget.degrade]
     #[test]
     fn literal_chunks_rejoin_without_inventing_line_breaks() {
         let body = format!("# {}終", "é".repeat(66_000));
@@ -335,7 +331,6 @@ mod tests {
         assert!(view.visible(28, 1)[0].1.to_string().ends_with('終'));
     }
 
-    // spec[verify markdown.table.narrow]
     #[test]
     fn tables_align_terminal_cells_then_keep_labels_with_values_on_resize() {
         let table = "| Project | Result |\n| --- | --- |\n| Café | Passed |\n| 東 | Tested |\n";
@@ -364,7 +359,6 @@ mod tests {
         assert_eq!(body(50), wide);
     }
 
-    // spec[verify forum.view.documents]
     #[test]
     fn neither_edge_of_a_partial_post_enters_the_reader() {
         let body = "**Partial**";
@@ -384,7 +378,6 @@ mod tests {
         assert!(!view.has_panels && view.has_reading());
     }
 
-    // spec[verify forum.page.rich]
     #[test]
     fn image_choices_exclude_partial_posts_and_stop_after_eight_descriptions() {
         const IMAGE: &str = r#"```vapor-image

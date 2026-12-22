@@ -109,7 +109,6 @@ fn a_short_panel_keeps_a_direct_return_and_its_guide() {
     }
 }
 
-// spec[verify ui.focus.navigation] spec[verify field.tab.several]
 #[test]
 fn panel_keys_return_to_the_same_tab_and_leave_the_title_to_the_editor() {
     use super::scrolling::screen;
@@ -197,7 +196,6 @@ fn panel_keys_return_to_the_same_tab_and_leave_the_title_to_the_editor() {
 
 // The Swift Browser client drives a real host in scripts/test-browser-panel.py.
 // Read its exact post-conflict revision here on every terminal platform.
-// spec[verify view.browser.pin]
 #[test]
 fn browser_tab_survives_a_racing_edit_and_preserves_the_session_strip() {
     use super::scrolling::screen;
@@ -256,7 +254,6 @@ fn browser_tab_survives_a_racing_edit_and_preserves_the_session_strip() {
     assert!(!screen(&state, 136, 24).contains("tab_17"));
 }
 
-// spec[verify field.tab.several] spec[verify field.agent.tabs+2]
 #[test]
 fn panel_keys_never_apply_a_buffered_edit_to_a_replacement_tab() {
     use super::scrolling::screen;
@@ -290,7 +287,6 @@ fn panel_keys_never_apply_a_buffered_edit_to_a_replacement_tab() {
     assert_eq!(&*edit, &Request::Set(panel));
 }
 
-// spec[verify field.tab.several] spec[verify field.agent.tabs+2]
 #[test]
 fn rename_the_same_tab_after_a_conflict_and_reconcile_a_lost_reply_once() {
     let (mut s, now, mut panel) = panel_with_review(false);
@@ -390,8 +386,6 @@ fn rename_the_same_tab_after_a_conflict_and_reconcile_a_lost_reply_once() {
     );
 }
 
-// spec[verify field.tab.forum-pinned+2] spec[verify app.panel.built-ins+2]
-// spec[verify app.panel.discovery] spec[verify app.panel.vocabulary]
 #[test]
 fn closing_the_last_forum_tab_leaves_apps_available_on_sessions_and_missions() {
     for mission in [false, true] {
@@ -442,7 +436,6 @@ fn closing_the_last_forum_tab_leaves_apps_available_on_sessions_and_missions() {
         s.handle_key(KeyCode::Esc);
         assert!(s.panel_request(now, true).is_none());
         if mission {
-            // spec[verify field.agent.visibility+2]
             s.handle_key(KeyCode::Char(' '));
             let collapsed = checkpoint(&s, width, "mission-title-collapsed.svg");
             assert!(
