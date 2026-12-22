@@ -1734,7 +1734,6 @@ done
         assert!(matches!(answer, Ok(None)));
     }
 
-    #[cfg(unix)]
     #[test]
     fn weekly_only_primary_is_a_weekly_meter() {
         let raw = json!({"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":5,"windowDurationMins":10080}},"spark":{"primary":{"usedPercent":9,"windowDurationMins":10080}}}});
