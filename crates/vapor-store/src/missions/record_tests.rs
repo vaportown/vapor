@@ -336,29 +336,83 @@ fn a_paused_mission_waits_and_an_archived_one_takes_its_questions_back() {
     assert_eq!(set(MissionAct::Reopen).status, Status::Active);
 }
 
-#[test]
-fn an_answer_reaches_the_log_with_the_question_that_it_closes() {
-    let db = store();
-    let mission = start(&db, "a");
-    let mut asks = step(&mission);
-    asks.asks = vec![question("db")];
-    db.step_mission(HOST, &asks, NOW).unwrap();
-    let row = open_questions(&db).remove(0);
+fn answer(db: &VaporStore, row: &NotificationRow, action: &str, value: Option<&str>) {
     let given = Given {
-        action: "choose".into(),
-        value: Some("SQLite".into()),
+        action: action.into(),
+        value: value.map(Into::into),
         text: None,
     };
     let answer = Step::Answer { given, seen: None };
     db.notification_step(by_vapor(HOST, NOW + 9), &row.id, &answer)
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn an_answer_reaches_the_log_with_the_question_that_it_closes() {
+    let db = store();
+    let mission = start(&db, "a");
+    let mut asks = step(&mission);
+    asks.asks = vec![question("db"), question("again")];
+    db.step_mission(HOST, &asks, NOW).unwrap();
+    let rows = open_questions(&db);
+    answer(&db, &rows[0], "choose", Some("SQLite"));
+    answer(&db, &rows[1], "dismiss", None);
     let seen = db.managed_mission(&mission.id).unwrap().unwrap();
-    let last = seen.unread.last().unwrap();
+    let [.., first, second] = seen.unread.as_slice() else {
+        panic!("{:?}", seen.unread)
+    };
     assert_eq!(
-        (&last.author, last.kind),
+        (&first.author, first.kind),
         (&Author::Person, EntryKind::Answer)
     );
-    assert_eq!(last.text, "Which database?\n\nAnswer: SQLite");
-    assert_eq!(last.at, NOW + 9);
+    assert_eq!(first.text, "Which database?\n\nAnswer: SQLite");
+    assert_eq!(first.at, NOW + 9);
+    assert!(second.text.ends_with("without an answer."));
+}
+
+// The hook runs in the transaction that keeps the person's answer, so it may never fail.
+#[test]
+fn an_answer_is_kept_when_there_is_no_mission_to_tell() {
+    let db = store();
+    for (key, mission) in [("a", None), ("b", Some("gone"))] {
+        let mut content = question("db").content("m");
+        content.refs.mission = mission.map(Into::into);
+        db.open_notification(by_vapor(HOST, NOW), &format!("ntf_{key}"), key, content)
+            .unwrap()
+            .unwrap();
+    }
+    for row in open_questions(&db) {
+        answer(&db, &row, "choose", Some("SQLite"));
+    }
+    assert!(open_questions(&db).is_empty());
+}
+
+#[test]
+fn a_question_outlives_the_session_that_asked_it() {
+    let db = store();
+    let id = start(&db, "a").id;
+    for (name, facet) in [("m-w1", true), ("other", false)] {
+        let mut task = session(&id, Role::Worker, name);
+        if !facet {
+            task.facets.clear();
+        }
+        db.upsert_task(&task).unwrap();
+        let mut content = question("db").content("m");
+        content.refs = Refs {
+            session: Some(name.into()),
+            ..Refs::default()
+        };
+        let key = format!("session/{name}/ask/db");
+        db.open_notification(by_vapor(HOST, NOW), &format!("ntf_{name}"), &key, content)
+            .unwrap()
+            .unwrap();
+        db.sync_session_needs(by_vapor(HOST, NOW), name, None, true)
+            .unwrap();
+    }
+    let open = open_questions(&db);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].content.refs.mission, Some(id.clone()));
+    db.set_mission(HOST, &id, MissionAct::Archive, NOW).unwrap();
+    assert!(open_questions(&db).is_empty());
 }

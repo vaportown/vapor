@@ -41,7 +41,8 @@ const COLUMNS: &str = concat!(
     "id,title,brief,folder,status,status_line,done,check_at,every_secs,run_at,
      (SELECT t.id FROM core_tasks t WHERE ",
     session!(mission),
-    "=missions.id AND ",
+    // The `+` drops the column's type, or SQLite wouldn't use the index.
+    "=+missions.id AND ",
     session!(role),
     "='chat' AND t.deleted=0 ORDER BY t.rowid DESC LIMIT 1),
      max_workers,models,read_to,revision,brief_revision,created,updated,
@@ -611,7 +612,7 @@ impl VaporStore {
             return Err("A mission has 1 to 16 workers.".into());
         }
         if let Some(Some((every, next))) = edit.schedule
-            && (every < 60 || every > 366 * 86_400 || next <= now)
+            && (!(60..=366 * 86_400).contains(&every) || next <= now)
         {
             return Err(
                 "A schedule repeats every minute to every year, from a time to come.".into(),
