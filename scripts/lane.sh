@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Steps of .github/workflows/lane.yml. Remove both before rex-first merges to main.
+set -euo pipefail
+out="${RUNNER_TEMP:?}/result.txt"
+skip=(--exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client)
+
+restore() { # part
+  local id base
+  id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=base-$1&per_page=20" \
+    --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first")][0].id // empty')
+  [[ -n "$id" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
+  gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/base.zip"
+  unzip -p "$RUNNER_TEMP/base.zip" base.tar.zst | tar --zstd -xf - -C "$HOME"
+  rm "$RUNNER_TEMP/base.zip"
+  # Cargo rebuilds a file that is newer than its last build. Make every file old,
+  # then mark the ones that differ from the saved commit as new.
+  base=$(cat target/.lane-base)
+  git fetch -q --no-tags --depth=1 origin "$base"
+  git ls-files -z | xargs -0 touch -h -d 2020-01-01
+  git diff --name-only --no-renames --diff-filter=d -z "$base" HEAD | xargs -0 -r touch -h
+  echo "Started from $base. Files changed since then: $(git diff --name-only "$base" HEAD | wc -l)"
+}
+
+pack() {
+  git rev-parse HEAD > target/.lane-base
+  tar --zstd -cf "$RUNNER_TEMP/base.tar.zst" -C "$HOME" \
+    "$(realpath --relative-to="$HOME" target)" .cargo/registry/cache .cargo/registry/index
+  ls -lh "$RUNNER_TEMP/base.tar.zst"
+}
+
+report() { # name, exit code, log
+  if [[ "$2" == 0 ]]; then echo "$1: passed" >> "$out"; else
+    echo "$1: FAILED" >> "$out"
+    grep -E '^(error|warning: unused|[^ ]+:[0-9]+:[0-9]+: (error|warning))|^Diff in |FAILED$|panicked at|^    [a-z_0-9:]+$|^test result: FAILED|could not compile|left:|right:' "$3" |
+      grep -v '^error: aborting' | awk '!seen[$0]++' | cut -c1-300 | head -160 >> "$out" || true
+  fi
+}
+
+step() { # name, command...
+  local name=$1 code=0 log; shift
+  log="$RUNNER_TEMP/$name.log"
+  "$@" > "$log" 2>&1 || code=$?
+  tail -n 400 "$log"
+  report "$name" "$code" "$log"
+  return "$code"
+}
+
+case "$1" in
+  restore) restore "$2" ;;
+  pack) pack ;;
+  lint)
+    : > "$out"; failed=0
+    step fmt cargo fmt --all -- --check || failed=1
+    step clippy cargo clippy --workspace "${skip[@]}" --all-targets --message-format=short -- -D warnings || failed=1
+    exit "$failed" ;;
+  test)
+    : > "$out"
+    step build cargo test --workspace "${skip[@]}" --no-run --message-format=short
+    step tests cargo test --workspace "${skip[@]}" --no-fail-fast ;;
+esac
