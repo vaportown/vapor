@@ -555,6 +555,28 @@ mod tests {
         }
     }
 
+    fn sql(db: &VaporStore, statement: &str) {
+        db.inner.lock().unwrap().conn.exec_batch(statement).unwrap();
+    }
+
+    fn rows(db: &VaporStore, query: &str) -> Vec<String> {
+        let guard = db.inner.lock().unwrap();
+        let found = guard.conn.query(query, &[]).unwrap();
+        found.iter().map(|row| format!("{:?}", row.0)).collect()
+    }
+
+    fn cursor_at(db: &VaporStore) -> u64 {
+        let guard = db.inner.lock().unwrap();
+        let found = guard
+            .conn
+            .query(
+                "SELECT seq FROM event_cursors WHERE consumer = ?1",
+                &[FORUM_WAKE_CONSUMER.into()],
+            )
+            .unwrap();
+        found[0].get_u64(0)
+    }
+
     // The event and the answer commit together: when recording the event fails, the
     // answer is not written either.
     #[test]
