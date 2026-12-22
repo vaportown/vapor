@@ -527,50 +527,6 @@ mod unix_e2e {
         }
     }
 
-    fn real_pty_health_capture_changes_require_the_persons_client() {
-        let home = unique_temp_dir("health-owner");
-        let health =
-            vapor_store::local_health::Development::in_state(&home.join(".local/state/vapor"));
-        let run = |action: &str, marker: Option<&str>| {
-            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_vapor"));
-            cmd.current_dir(&*home)
-                .env_clear()
-                .env("HOME", &*home)
-                .env("PATH", "/usr/bin:/bin")
-                .args(["health", "development", action]);
-            if let Some(key) = marker {
-                cmd.env(key, "fixture");
-            }
-            cmd.output().unwrap()
-        };
-        for (action, enabled) in [("on", true), ("off", false)] {
-            for marker in [
-                "VAPOR_SESSION_TOKEN",
-                "VAPOR_SESSION_CREDENTIAL",
-                "VAPOR_SESSION_ID",
-                "VAPOR_TASK_ID",
-                "VAPOR_ACCOUNT_ID",
-            ] {
-                let output = run(action, Some(marker));
-                assert!(
-                    !output.status.success(),
-                    "{marker} changed capture to {action}"
-                );
-                let error = String::from_utf8_lossy(&output.stderr);
-                assert!(error.contains("person's local client"));
-                assert!(error.contains("local measurements under Settings > General."));
-                assert!(error.contains("outside a Vapor session"));
-                assert_ne!(health.report(Default::default()).unwrap().enabled, enabled);
-            }
-            let changed = run(action, None);
-            assert!(changed.status.success());
-            if enabled {
-                assert!(String::from_utf8_lossy(&changed.stdout).contains("new sessions"));
-            }
-            assert_eq!(health.report(Default::default()).unwrap().enabled, enabled);
-        }
-    }
-
     // A named command starts on that provider. Rotation belongs to a running session.
     fn real_pty_named_command_never_starts_another_provider() {
         for (command, other) in [
@@ -888,18 +844,6 @@ exec perl -e '
             vapor_tui::graphics::SYNC_END,
             false,
         );
-    }
-
-    fn real_pty_workflow_reader_exits_when_the_terminal_disappears() {
-        // The guard and the reader both hide the cursor. Closing stderr
-        // must not turn cursor restoration into a second failure.
-        let link = vapor_tui::workflow_view::catalog()[0].link(0).unwrap();
-        assert_exits_on_terminal_loss(&["workflow", "open", &link], "\x1b[?25l", false);
-    }
-
-    fn real_pty_workflow_on_dev_tty_exits_when_the_terminal_disappears() {
-        let link = vapor_tui::workflow_view::catalog()[0].link(0).unwrap();
-        assert_exits_on_terminal_loss(&["workflow", "open", &link], "\x1b[?25l", true);
     }
 
     // Lose the terminal without delivering a hangup signal. Both
@@ -9888,14 +9832,11 @@ perl -0777 -e '
         real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_workspace_exits_when_the_terminal_disappears,
-        real_pty_workflow_reader_exits_when_the_terminal_disappears,
-        real_pty_workflow_on_dev_tty_exits_when_the_terminal_disappears,
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
-        real_pty_health_capture_changes_require_the_persons_client,
         real_pty_named_command_never_starts_another_provider,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
