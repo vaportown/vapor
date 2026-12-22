@@ -228,7 +228,6 @@ const COMMANDS: &[CommandSpec] = &[
             "--no-merge",
             "--merge",
             "--method",
-            "--forges",
             "--list",
             "--cancel",
             "-h",
