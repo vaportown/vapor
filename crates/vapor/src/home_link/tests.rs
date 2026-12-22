@@ -1,0 +1,258 @@
+//! A stand-in daemon on a loopback port of its own.
+
+use super::*;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc::{Receiver, channel};
+use vapor_proto::home::{Home, HomeChange};
+
+/// Only here so that a broken link fails the test instead of hanging it.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+fn link(at: SocketAddr) -> Daemon {
+    Daemon {
+        at: DaemonEndpoint::parse(&format!("http://{at}")).unwrap(),
+        token: Arc::new(|| Ok("person-token".into())),
+        start: None,
+        restarted: false,
+        reply_within: PATIENCE,
+        line_limit: 4096,
+    }
+}
+
+fn listener() -> (TcpListener, SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    (listener, at)
+}
+
+/// Accepts one request. Returns its socket, head, and body.
+fn accept(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
+    loop {
+        let (socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") && reader.read_line(&mut head).unwrap() > 0 {}
+        // A link without a token connects only to see whether the daemon runs.
+        if head.is_empty() {
+            continue;
+        }
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .map_or(0, |n| n.parse().unwrap());
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        return (reader.into_inner(), head, body);
+    }
+}
+
+fn all() -> String {
+    let event = HomeEvent::All(Box::new(Home::empty()));
+    format!("{}\n", serde_json::to_string(&event).unwrap())
+}
+
+fn change() -> String {
+    let event = HomeEvent::Change(Box::new(HomeChange {
+        version: 1,
+        ..Default::default()
+    }));
+    format!("{}\n", serde_json::to_string(&event).unwrap())
+}
+
+fn answer(socket: &mut TcpStream, status: u16, body: &str) {
+    write!(socket, "HTTP/1.0 {status} Status\r\n\r\n{body}").unwrap();
+}
+
+fn next(from: &Receiver<FromDaemon>) -> FromDaemon {
+    from.recv_timeout(PATIENCE).expect("the link went quiet")
+}
+
+fn offline(from: &Receiver<FromDaemon>) -> String {
+    match next(from) {
+        FromDaemon::Offline(words) => words,
+        other => panic!("expected Offline, got {other:?}"),
+    }
+}
+
+fn is_all(message: FromDaemon) -> bool {
+    matches!(message, FromDaemon::Event(HomeEvent::All(_)))
+}
+
+#[test]
+fn the_feed_carries_the_person_token_and_each_event() {
+    let (listener, at) = listener();
+    let (into, from) = channel();
+    link(at).listen(into);
+    let (mut socket, head, _) = accept(&listener);
+    assert!(
+        head.starts_with("GET /v1/home/feed?format=1 HTTP/1.0\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nAuthorization: Bearer person-token\r\n"),
+        "{head}"
+    );
+    answer(&mut socket, 200, &(all() + &change()));
+    assert!(is_all(next(&from)));
+    assert!(matches!(
+        next(&from),
+        FromDaemon::Event(HomeEvent::Change(_))
+    ));
+}
+
+#[test]
+fn a_dropped_cut_bad_or_long_line_says_offline_once_and_reads_again() {
+    let (listener, at) = listener();
+    let (into, from) = channel();
+    link(at).listen(into);
+    let (mut socket, ..) = accept(&listener);
+    answer(&mut socket, 200, &all());
+    assert!(is_all(next(&from)));
+    // The daemon restarts in the middle of a line.
+    socket.write_all(b"{\"type\":\"cha").unwrap();
+    drop(socket);
+    assert!(offline(&from).contains("Lost the daemon"));
+    for broken in [
+        "not json\n".to_owned(),
+        "x".repeat(5000) + "\n",
+        String::new(),
+    ] {
+        let (mut socket, ..) = accept(&listener);
+        // The link may hang up before all of a long line is written.
+        let _ = write!(socket, "HTTP/1.0 200 OK\r\n\r\n{broken}");
+    }
+    let (mut socket, ..) = accept(&listener);
+    answer(&mut socket, 200, &all());
+    // Nothing between: the outage was already reported.
+    assert!(is_all(next(&from)));
+}
+
+#[test]
+fn a_daemon_that_is_not_running_is_started_once_and_then_read() {
+    let (first, at) = listener();
+    drop(first);
+    let (started, starts) = channel();
+    let mut daemon = link(at);
+    daemon.start = Some(Arc::new(move || {
+        started.send(()).map_err(|e| e.to_string())
+    }));
+    // A daemon that never ran has not written the token yet.
+    let token = Arc::new(std::sync::Mutex::new(None::<String>));
+    let read = token.clone();
+    daemon.token = Arc::new(move || read.lock().unwrap().clone().ok_or("no token yet".into()));
+    let (into, from) = channel();
+    daemon.listen(into);
+    assert_eq!(offline(&from), "Starting Vapor's daemon.");
+    starts.recv_timeout(PATIENCE).unwrap();
+    // It comes up late, and writes its token.
+    let listener = TcpListener::bind(at).unwrap();
+    *token.lock().unwrap() = Some("person-token".into());
+    let (mut socket, ..) = accept(&listener);
+    answer(&mut socket, 200, &all());
+    assert!(is_all(next(&from)));
+    drop((socket, listener));
+    offline(&from);
+    assert!(starts.try_recv().is_err(), "started twice");
+}
+
+#[test]
+fn another_format_restarts_the_screen_but_not_forever() {
+    let (listener, at) = listener();
+    let (into, from) = channel();
+    link(at).listen(into);
+    let (mut socket, ..) = accept(&listener);
+    answer(&mut socket, 426, "");
+    assert_eq!(next(&from), FromDaemon::Restart);
+
+    // The copy that restarted meets the same daemon.
+    let (into, from) = channel();
+    let mut daemon = link(at);
+    daemon.restarted = true;
+    daemon.listen(into);
+    let (mut socket, ..) = accept(&listener);
+    answer(&mut socket, 426, "");
+    assert!(offline(&from).contains("vapor daemon restart"));
+    // Once it has read a feed, a later update restarts it again.
+    let (mut socket, ..) = accept(&listener);
+    answer(&mut socket, 200, &all());
+    assert!(is_all(next(&from)));
+    drop(socket);
+    offline(&from);
+    let (mut socket, ..) = accept(&listener);
+    answer(&mut socket, 426, "");
+    assert_eq!(next(&from), FromDaemon::Restart);
+}
+
+fn later() -> HomeRequest {
+    HomeRequest::Later { need: "n".into() }
+}
+
+fn refusal(message: FromDaemon) -> String {
+    match message {
+        FromDaemon::Reply(7, HomeReply::Refused { say, .. }) => say,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_request_travels_once_and_brings_its_reply() {
+    let (listener, at) = listener();
+    let (into, from) = channel();
+    link(at).ask(7, later(), into);
+    let (mut socket, head, body) = accept(&listener);
+    assert!(head.starts_with("POST /v1/home/act HTTP/1.0\r\n"), "{head}");
+    assert!(
+        head.contains("\r\nAuthorization: Bearer person-token\r\n"),
+        "{head}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<HomeRequest>(&body).unwrap(),
+        later()
+    );
+    answer(&mut socket, 200, r#"{"result":"done"}"#);
+    drop(socket);
+    assert_eq!(next(&from), FromDaemon::Reply(7, HomeReply::Done));
+}
+
+#[test]
+fn a_reply_that_never_comes_becomes_a_refusal_and_nothing_is_sent_again() {
+    let (listener, at) = listener();
+    let (into, from) = channel();
+    let mut daemon = link(at);
+    daemon.reply_within = Duration::from_millis(100);
+    daemon.ask(7, later(), into.clone());
+    let silent = accept(&listener);
+    assert!(refusal(next(&from)).contains("may still have happened"));
+
+    // A connection that drops after the request is no reason to send it again.
+    link(at).ask(7, later(), into);
+    drop(accept(&listener));
+    assert!(refusal(next(&from)).contains("may still have happened"));
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err(), "a request was sent twice");
+    drop(silent);
+}
+
+#[test]
+fn nothing_is_sent_without_a_daemon_or_a_token() {
+    let (first, at) = listener();
+    drop(first);
+    let (into, from) = channel();
+    link(at).ask(7, later(), into.clone());
+    assert!(refusal(next(&from)).contains("nothing was sent"));
+
+    let mut daemon = link(at);
+    daemon.token = Arc::new(|| Err(INSIDE.into()));
+    daemon.ask(7, later(), into);
+    assert_eq!(refusal(next(&from)), INSIDE);
+}
+
+#[test]
+fn the_wait_doubles_up_to_two_seconds() {
+    let waits: Vec<_> = std::iter::successors(Some(FIRST_WAIT), |w| Some(next_wait(*w)))
+        .take(8)
+        .map(|w| w.as_millis())
+        .collect();
+    assert_eq!(waits, [50, 100, 200, 400, 800, 1600, 2000, 2000]);
+}

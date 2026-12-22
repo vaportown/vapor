@@ -3871,16 +3871,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vapor-kernel"
-version = "0.7.84"
-dependencies = [
- "proptest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "vapor-library"
 version = "0.7.84"
 dependencies = [
@@ -3920,7 +3910,6 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
- "vapor-view",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -3985,11 +3974,9 @@ dependencies = [
  "serde_json",
  "vapor-core",
  "vapor-events",
- "vapor-kernel",
  "vapor-proto",
  "vapor-search",
  "vapor-store",
- "vapor-triggers",
  "vapor-tui",
  "vapor-vt",
 ]
@@ -4010,7 +3997,6 @@ dependencies = [
  "sha2 0.10.9",
  "vapor-device",
  "vapor-events",
- "vapor-kernel",
  "vapor-library",
  "vapor-notify",
  "vapor-os",
@@ -4158,7 +4144,6 @@ dependencies = [
  "vapor-core",
  "vapor-events",
  "vapor-files",
- "vapor-kernel",
  "vapor-library",
  "vapor-notify",
  "vapor-os",

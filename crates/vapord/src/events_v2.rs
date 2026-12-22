@@ -609,8 +609,6 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                         &stop,
                     )
                     .map_err(|e| format!("report id retention failed: {e}")),
-                    db.prune_mission_journal_until(at / 1000, &stop)
-                        .map_err(|e| format!("mission journal retention failed: {e}")),
                     crate::files::maintenance(&file_state)
                         .map(|()| 0)
                         .map_err(|e| format!("file retention failed: {e}")),
@@ -870,7 +868,6 @@ pub(crate) fn routes(
             // Presence stays on the host: never through Cloud Relay or another interface.
             .merge(crate::presence::routes())
             .merge(crate::attention::routes())
-            .merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
             .merge(
                 crate::session_approval::routes(enrollment).layer(axum::Extension(guard.clone())),
             )
@@ -1095,52 +1092,12 @@ async fn meta(
             levels: Vec::new(),
         });
     }
-    let local = state.clone();
-    let (shadow, effects, limits) = crate::blocking::run(move || {
-        local
-            .vapor_store()
-            .map(|db| {
-                (
-                    db.mission_shadow_enabled(),
-                    db.mission_effects_enabled(),
-                    db.mission_limit_edits_enabled(),
-                )
-            })
-            .unwrap_or_default()
-    })
-    .await
-    .unwrap_or_default();
-    if effects && matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        meta.features.push(vapor_events::Feature {
-            name: vapor_proto::missions::local::FEATURE.into(),
-            levels: Vec::new(),
-        });
-        if limits {
-            meta.features.push(vapor_events::Feature {
-                name: vapor_store::mission_effects::limits::FEATURE.into(),
-                levels: Vec::new(),
-            });
-        }
-    }
-    if shadow {
-        meta.features.push(vapor_events::Feature {
-            name: "missions".into(),
-            levels: vec!["shadow".into()],
-        });
-    }
-    if state.routing_scoped() {
-        meta.features.push(vapor_events::Feature {
-            name: crate::scoped_settings::ROUTING_SCOPED_FEATURE.to_owned(),
-            levels: Vec::new(),
-        });
-    }
     if state.connections_on() {
         meta.features.push(vapor_events::Feature {
             name: crate::connections::CONNECTIONS_FEATURE.to_owned(),
             levels: Vec::new(),
         });
     }
-    meta.routing_scoped_fallback = state.routing_scoped_fallback();
     meta.version = Some(env!("CARGO_PKG_VERSION").to_owned());
     meta.daemon_protocol = Some(vapor_events::DAEMON_PROTOCOL);
     meta.update_pending =
@@ -1389,34 +1346,6 @@ pub(crate) mod tests {
             map.append(*name, HeaderValue::from_str(value).unwrap());
         }
         map
-    }
-
-    #[tokio::test]
-    async fn while_shared_is_a_local_person_capability_only() {
-        let home = tempfile::tempdir().unwrap();
-        let state =
-            DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
-        for rule in [
-            HostRule::Socket,
-            HostRule::Loopback(7845),
-            HostRule::Remote,
-            HostRule::Relay,
-        ] {
-            let Json(reply) = meta(State(state.clone()), axum::Extension(rule), false).await;
-            assert_eq!(
-                reply.has_feature(vapor_files::preview::DIRECTORY_FEATURE),
-                vapor_os::import_file::directory::SUPPORTED
-                    && matches!(rule, HostRule::Socket | HostRule::Loopback(_))
-            );
-            assert_eq!(
-                reply
-                    .features
-                    .iter()
-                    .any(|f| f.name == crate::session_views::WHILE_SHARED_FEATURE),
-                cfg!(feature = "paired-session-input")
-                    && matches!(rule, HostRule::Socket | HostRule::Loopback(_))
-            );
-        }
     }
 
     #[test]

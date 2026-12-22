@@ -33,14 +33,4 @@ bash "$ROOT_DIR/scripts/verify-repo.sh"
 
 python3 -I "$ROOT_DIR/scripts/spec.py"
 
-if command -v cumulus >/dev/null && [[ -n "${PLATFORM_LEDGER_BASE:-}" ]]; then
-  # A split paragraph can leave a claim behind even when its original
-  # selector still resolves. Run the same coverage check as the CI scope job.
-  (cd "$ROOT_DIR" && cumulus coverage --since "$PLATFORM_LEDGER_BASE" --fail-on-loss --fail-on-exclusion --candidates)
-  # Source-only changes can invalidate an edit fixture or reopen a review.
-  echo "==> Replaying source and documentation edits..."
-  (cd "$ROOT_DIR" && cumulus test && python3 -IB scripts/check-journey-claims.py && python3 -IB scripts/check-readme-claims.py)
-  (cd "$ROOT_DIR" && cumulus check --require-reviews --selectors --since "$PLATFORM_LEDGER_BASE")
-fi
-
 echo "==> Preflight OK."

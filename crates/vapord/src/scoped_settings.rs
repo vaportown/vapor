@@ -17,8 +17,6 @@ use vapor_providers::mission_routing::{ModelRoute, RoutePreview};
 
 use crate::state::DaemonState;
 
-pub const ROUTING_SCOPED_FEATURE: &str = "routing.scoped";
-
 /// The facet on a session record that says which settings its routing read.
 pub(crate) const SETTINGS_FACET: &str = "vapor.settings";
 
@@ -60,10 +58,6 @@ impl ScopedNotes {
 impl DaemonState {
     pub fn routing_scoped(&self) -> bool {
         false
-    }
-
-    pub(crate) fn routing_scoped_fallback(&self) -> Option<String> {
-        None
     }
 
     pub(crate) async fn scoped_snapshot(&self) -> Option<Arc<Snapshot>> {

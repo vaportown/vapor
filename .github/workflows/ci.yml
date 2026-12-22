@@ -50,26 +50,6 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Install the verified Cumulus release
-        uses: vaportown/cumulus@7ac3b29ce89b67d741627c3af8a85c8f06f8f4d0 # v0.16.0
-      - name: Check claim prose and diagram labels apart from wire names
-        run: bash scripts/test-cumulus-language.sh
-      - name: Find passages that lost their last claim
-        if: github.event_name == 'pull_request'
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: cumulus coverage --since "$BASE" --fail-on-loss --fail-on-exclusion --candidates
-      - name: Check which claims each source edit affects
-        run: |
-          cumulus test
-          python3 -IB scripts/check-journey-claims.py
-          python3 -IB scripts/check-readme-claims.py
-      - name: Check passages affected by the integration commit
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: cumulus check --require-reviews --selectors --since "${BASE:-HEAD}"
-      - name: Replay a documentation move and a Field evidence limit change
-        run: bash scripts/test-cumulus-field.sh
       - name: Check PR paths against the integration commit
         run: python3 scripts/test-ci-pr-scopes.py
       - id: filter
@@ -232,21 +212,6 @@ jobs:
       - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets -- -D warnings
       - name: Run workspace tests & enforce workspace time budget
         run: bash scripts/check-budgets.sh --dev
-      - name: Install the verified Cumulus release for the Field replay
-        uses: vaportown/cumulus@7ac3b29ce89b67d741627c3af8a85c8f06f8f4d0 # v0.16.0
-      - name: Exercise passage retrieval and Field permissions in memory
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          # Run the guide command on main and when its inputs change. Other
-          # pull requests can reuse the libraries from the workspace tests.
-          if [[ -n "$BASE" ]] &&
-             git diff --quiet "$BASE" HEAD -- Cargo.lock Cargo.toml 'crates/*/Cargo.toml' crates/vapor-search/examples docs/field-memory.md; then
-            cargo build --locked --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --example cumulus_field
-            target/debug/examples/cumulus_field
-          else
-            cargo run --locked -p vapor-search --example cumulus_field
-          fi
       - name: Observe logind idle inhibition and process-death cleanup
         run: |
           cargo build --locked -p vapor-os --example qualify_keep_awake

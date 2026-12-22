@@ -37,8 +37,6 @@ terminal = ["dep:signal-hook"]
 test-store = ["secrets"]
 
 [dependencies]
-# Only the private Apple view bridge needs the system WebRTC provider.
-vapor-view = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 rusqlite = { version = "0.41", optional = true, features = ["blob"] }

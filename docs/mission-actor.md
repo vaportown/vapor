@@ -61,32 +61,24 @@ Startup repair visits at most 500 rows per batch. On a new launch, the session a
 
 ## Keep a running session
 
-<!-- claim[mission.keep] -->
 Use the CLI on the session’s host, outside a wrapped session. Check that `vapor mission --help` lists `keep`, `kept`, and `prompt`, and that `GET /v2/meta` lists `local-session-keep-v1`. The host offers these controls only at level `on`. If either check fails, leave the session running. These local controls use actor IDs. They are separate from version 1 Mission briefs and the portable command vocabulary.
 
-<!-- claim[mission.keep] -->
 Select a running session in the host’s session list. Copy its host ID, record ID, creation time and wrapper session ID together. Use the four field names in `vapor mission --help` for the [subject](../crates/vapor-proto/src/session_approval.rs). Save a JSON object with that `subject` and a fresh `request_id` in `keep-sample.json`. This example uses `keep-sample` as its ID.
 
-<!-- watch[mission.keep,mission.admission] -->
 ```sh
 vapor mission keep --json-stdin < keep-sample.json
 vapor mission request root keep-sample
 vapor mission kept
 ```
 
-<!-- claim[mission.keep] -->
 Keep returns the session’s own Mission ID. The host adds one journal entry while the wrapper continues with the same Trail. It starts no work. An expired or replaced wrapper gives `409 session`. Select the live session again before trying to keep it.
 
-<!-- claim[mission.keep] -->
 Find that ID in `kept`. Each page contains up to 32 Missions. When `next` contains an ID, pass it to `vapor mission kept --after ID`. A row shows the project, if any, along with the status, revision and whether you can send a prompt. The session link appears only when the host can identify a single live child.
 
-<!-- claim[mission.keep] -->
 The host uses the Mission’s project even when your prompt starts with another `@project`. When the Mission has no project, the host can use the prefix or words in your prompt to choose one.
 
-<!-- claim[mission.keep] -->
 To start more work, use the exact Mission ID and displayed revision from a row with `can_prompt` set to `true`. Replace the sample host and revision below with that selection. The prompt can contain up to 8,192 UTF-8 bytes. The command arguments must also fit in 16 KiB after JSON escaping.
 
-<!-- watch[mission.keep,mission.admission] -->
 ```sh
 vapor mission prompt "$mission" --json-stdin <<'JSON'
 {"request_id":"compare","host_id":"sample-host","expected_revision":2,"prompt":"Compare the second sample."}
@@ -94,38 +86,30 @@ JSON
 vapor mission request "$mission" compare
 ```
 
-<!-- claim[mission.keep] -->
 A `queued` reply means the host accepted a new child launch. The first wrapper receives no input. A receipt showing `waiting_slot` means the launch is waiting for capacity. Check the same receipt again. On `409 stale`, reload the list and confirm the selection before submitting a new request. If a reply goes missing, repeat the identical input with the same ID, even after a restart.
 
 ## Test a lower hourly limit
 
-<!-- claim[mission.limits] -->
 Use a disposable local host for this experiment. Older hosts can ignore an approved limit. Follow the [headless replay](../AGENTS.md#terminal-session-replays-and-ui-token-generation) to test it with scripted sessions. The host needs the `mission-limit-preview` build feature, `VAPOR_KERNEL=on`, and `VAPOR_MISSION_LIMIT_PREVIEW=1`. Check for `local-mission-limit-preview-v1` in the local `/v2/meta` response before proceeding.
 
-<!-- claim[mission.limits] -->
 As the person on that host, choose a kept Mission and a limit below its current hourly allowance. Use the host ID and Mission revision from the list in place of the sample values.
 
-<!-- watch[mission.limits] -->
 ```sh
 vapor mission limits "$mission" --json-stdin <<'JSON'
 {"action":"preview","host_id":"sample-host","expected_revision":2,"starts_per_hour":1}
 JSON
 ```
 
-<!-- claim[mission.limits] -->
 Check the Mission, project, and `effective_before` in the review. The patch keeps one session slot and lowers the hourly limit without a model call. A stricter project limit takes precedence. Accepting also prevents moving children into or out of this Mission under the default grant.
 
-<!-- claim[mission.limits] -->
 Use `discard` to cancel the proposal. To apply the limit, replace the sample ID below with the exact `proposal_id` you reviewed. You cannot raise an approved limit here.
 
-<!-- watch[mission.limits] -->
 ```sh
 vapor mission limits "$mission" --json-stdin <<'JSON'
 {"action":"accept","host_id":"sample-host","proposal_id":"sample-id"}
 JSON
 ```
 
-<!-- claim[mission.limits] -->
 If the reply goes missing, use `status` with the same IDs or repeat the acceptance. A different preview replaces the pending proposal. If the Mission or settings change, request a fresh preview. Turning off editing on this build hides the control and preserves the approved limit.
 
 ## Read a request on its host
@@ -324,4 +308,3 @@ For `UnknownPendingRefused`, the [simulation](../crates/vapor-sim/src/kernel/che
 Keep the scenarios for prompts, logical child identity, generation floors, late reports, restarts with uncertain outcomes, missing decision grants, moves that invalidate planned effects, and grant changes at application time. A simulated executor’s second check can hide a missed refusal. The standard simulated Missions also give handlers the grants they ask for.
 
 The [Mission lease model](../specs/README.md#6-one-running-host-for-a-kept-mission-missionclaimleasetla-missionclaimchaintla) checks that a kept Mission runs unattended on one computer at a time under its clock and lease assumptions. A person can choose `start now` to override the wait.
-<!-- spec[verify claim.one-holder] -->

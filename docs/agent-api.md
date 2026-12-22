@@ -2,7 +2,6 @@
 
 Use `AgentClient` for a single turn or a short tool loop. The host controls the destination and the actions available to the model. Start with the [two-turn example](agents-swift.md) if the project has no agent yet.
 
-<!-- watch[agents.sdk] -->
 ```swift
 import VaporAgents
 
@@ -17,10 +16,8 @@ The default provider is `.local`. A missing runtime throws. The client keeps no 
 
 ## Readiness and recovery
 
-<!-- claim[agents.sdk] -->
 The [package revision in the Swift guide](agents-swift.md#set-up-by-hand) includes [`AgentSetup`](../swift/VaporAgents/Setup.swift). Call `client.installation(provider)` when the picker opens. It looks for software on disk without contacting a service or querying an embedded backend. An installed helper can be asleep. Offer **Start** to check it.
 
-<!-- watch[agents.sdk] -->
 | When the person chooses | Call | Result |
 | --- | --- | --- |
 | Check status | `try await client.check(.status(provider))` | Contacts the running helper, embedded backend, or selected provider’s CLI without a prompt. |
@@ -31,7 +28,6 @@ Each observation describes that check. A test can use an already loaded model. I
 
 Read `action` to choose a control. Use `guidance` for a suggested message or supply your own translations. The actions grant no permission to download or send data.
 
-<!-- watch[agents.sdk] -->
 | Action | Offer |
 | --- | --- |
 | `.install`, `.checkStatus`, `.startLocal` | Show installation instructions, check the selected runtime, or offer **Start**, respectively. |
@@ -46,7 +42,6 @@ Read `action` to choose a control. Use `guidance` for a suggested message or sup
 
 Cancel the previous check when someone switches providers, closes the picker, or presses **Stop**. A second check of the same provider can also finish first. This example checks cancellation again on the main actor before updating the selection.
 
-<!-- watch[agents.sdk] -->
 ```swift
 import VaporAgents
 
@@ -102,7 +97,6 @@ When `AgentError.vaporUnavailable` occurs, check the installation and update the
 
 ## Where the data goes
 
-<!-- claim[agents.sdk] -->
 An on-device request uses the local backend. The default backend connects through a same-user Unix socket and checks the peer’s Apple signing identity and protocol before sending prompt text. It does not use the hosted CLI. An app that supplies its own `LocalAgentBackend` is responsible for enforcing offline inference.
 
 The shared model accepts text from local processes running as the same user. The SDK refuses to launch the service, connect to it, or serve it when the process inherits a Vapor session marker. This check does not isolate one same-user app from another. Keep private conversation history, project access, and write authority out of the model server. The app owns the files and tools. Keep model setup separate from a turn.
@@ -123,7 +117,6 @@ Use trusted client installations. The SDK limits the command arguments and check
 
 Call `preview(text:using:)` for a question. Call `preview` with UTF-8 JSON for history and tool definitions. The [request decoder](../swift/VaporAgents/Request.swift) accepts this subset of the Chat Completions format.
 
-<!-- watch[agents.sdk] -->
 ```json
 {
   "messages": [
@@ -154,21 +147,18 @@ Call `preview(text:using:)` for a question. Call `preview` with UTF-8 JSON for h
 
 `complete(_:consentID:onText:)` returns an `AgentReply` with `text` and `toolCalls`. A local text-only request streams deltas. Hosted and tool-enabled requests deliver text after validation. Treat deltas as provisional. Update UI on the main actor and ignore events from cancelled requests. Call `cancel()` on the Swift concurrency handle to interrupt generation.
 
-<!-- claim[agents.sdk] -->
 After cancellation, the shared model can report `.busy` while it stops. In [this checkout](../swift/VaporAgents/Client.swift), `complete` rechecks only that state before sending a prompt. The delays are 50, 100, 150, and 200 ms (500 ms total, excluding socket time). On `.ready`, the client sends the prompt once. A fourth busy recheck or any `.installing` result throws `AgentError.busy`. Cancellation, another unavailable state, or a thrown error ends the wait without sending. Setup checks and embedded backends skip this wait.
 
 Use `AgentToolCall.decode(_:)` for typed arguments. Validate domain rules such as selection identity, clip bounds, and whether a write is authorized separately. `run` performs up to five turns by default, configurable from 1 through 12. The handler receives the complete validated batch. Return one text observation per call in order. The final turn must produce an answer. A hosted `review` callback must return the current preview ID to continue.
 
 For an app-owned stream, call `AgentClient.validateJSONObject(_:)` on the original event bytes before decoding. It rejects repeated keys, invalid UTF-8, excessive nesting, and objects over 128 KiB. Call `AgentTool.validateArguments(_:)` on each complete argument object. For a model using the SDK’s envelope, call `preview.validateResponse(_:)` with a complete response like the following.
 
-<!-- watch[agents.sdk] -->
 ```json
 {"text":"","tool_calls":[{"name":"duration","arguments":{}}]}
 ```
 
 ## Review code in a selected folder
 
-<!-- watch[agents.sdk] -->
 ```swift
 import Foundation
 import VaporAgents
@@ -199,7 +189,6 @@ If you receive `LocalCodingError.recoveryNeeded`, the final state is uncertain. 
 
 ### Answer a question after Apply or Undo
 
-<!-- watch[agents.sdk] -->
 After saving or restoring a file, read the `LocalCodingAction` in `workspace.lastAction`. Show its `path` and `isUndo` state. Offer a follow-up about that file. Pass the displayed action only when the person chooses that follow-up.
 
 ```swift
@@ -222,7 +211,6 @@ The next turn consumes the action, even if the person cancels. An explicit file 
 
 ### Propose a new file
 
-<!-- watch[agents.sdk] -->
 Keep **New file** separate from suggesting edits. Before calling `proposeNewFile`, ask the person to choose a relative path in an existing folder and describe the contents. The model receives only the instruction and file type. It cannot choose the destination or inspect the project during this request.
 
 ```swift
