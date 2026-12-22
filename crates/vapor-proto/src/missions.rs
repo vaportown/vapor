@@ -1,12 +1,230 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Host-owned Mission records shared by the daemon and workspace clients.
-//! Fuel amounts use integer microfuel. Time fields use Unix seconds.
+//! What a mission is, what can be asked of it, and what its manager answers.
+//!
+//! A mission is a brief, a log, one chat, and some workers. While it is active it always has
+//! a next check, and that is what keeps it from stopping. Times are Unix seconds.
+
+use crate::TaskRecord;
+use crate::home::{Client, Effort, Family, Role, Secs};
 use serde::{Deserialize, Serialize};
 
 pub mod edit;
 pub mod local;
+
+/// Whether Vapor keeps a mission going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Active,
+    /// Running turns finish, and nothing new starts.
+    Paused,
+    /// Off the list. Reopening it brings its chat back.
+    Archived,
+}
+
+/// A mission as it is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionRecord {
+    pub id: String,
+    pub title: String,
+    pub brief: String,
+    /// An absolute path.
+    pub folder: String,
+    pub status: Status,
+    /// The manager's latest line on how the work is going.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status_line: String,
+    /// The manager found the brief met. It still checks, less often.
+    #[serde(default)]
+    pub done: bool,
+    /// When Vapor looks at it again. The database refuses an active mission without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_at: Option<Secs>,
+    /// A mission on a schedule starts a worker with its brief this often.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_secs: Option<u64>,
+    /// When the schedule starts its next worker. `check_at` is never later than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_at: Option<Secs>,
+    /// The session that the person talks to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    /// How many workers may be open at the same time.
+    pub max_workers: u32,
+    /// The models that the manager may choose. Empty means all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<Family>,
+    /// The newest log entry that the manager has read.
+    #[serde(default)]
+    pub read_to: u64,
+    /// The newest log entry.
+    #[serde(default)]
+    pub last_line: u64,
+    /// Rises with every change to the mission or its log.
+    pub revision: u64,
+    /// The `revision` that last changed the brief.
+    pub brief_revision: u64,
+    pub created: Secs,
+    pub updated: Secs,
+}
+
+/// The facet that ties a session to its mission. It is part of the session's own record, so a
+/// session that is resumed under a new record must take it along.
+pub const FACET: &str = "vapor.mission";
+
+pub fn facet(mission: &str, role: Role) -> serde_json::Value {
+    serde_json::json!({"mission_id": mission, "role": role})
+}
+
+/// The mission that a session belongs to. Sessions from before 0.8 name no role: they all
+/// did a mission's work.
+pub fn mission_of(session: &TaskRecord) -> Option<(&str, Role)> {
+    let facet = session.facets.get(FACET)?;
+    let role = match facet["role"].as_str() {
+        Some("chat") => Role::Chat,
+        _ => Role::Worker,
+    };
+    Some((facet["mission_id"].as_str()?, role))
+}
+
+/// Who wrote a log entry. Stored and sent as `person`, `manager`, `vapor`, `chat`, `worker`,
+/// or `mission:ID`. `Entry::session` says which session a chat or worker was.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub enum Author {
+    Person,
+    Manager,
+    /// Vapor's own program, without a model.
+    Vapor,
+    Chat,
+    Worker,
+    /// Another mission.
+    Mission(String),
+}
+
+impl From<Author> for String {
+    fn from(author: Author) -> Self {
+        match author {
+            Author::Person => "person".into(),
+            Author::Manager => "manager".into(),
+            Author::Vapor => "vapor".into(),
+            Author::Chat => "chat".into(),
+            Author::Worker => "worker".into(),
+            Author::Mission(id) => format!("mission:{id}"),
+        }
+    }
+}
+
+impl TryFrom<String> for Author {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        Ok(match text.as_str() {
+            "person" => Self::Person,
+            "manager" => Self::Manager,
+            "vapor" => Self::Vapor,
+            "chat" => Self::Chat,
+            "worker" => Self::Worker,
+            other => match other.strip_prefix("mission:") {
+                Some(id) if !id.is_empty() => Self::Mission(id.into()),
+                _ => return Err(format!("unknown author {other:?}")),
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    /// The whole brief, as it was from this moment.
+    Brief,
+    /// What a piece of work came to.
+    Result,
+    Note,
+    /// What the manager or the person decided, such as starting a worker.
+    Decision,
+    Question,
+    /// A question to the person, with its answer.
+    Answer,
+    /// From another mission.
+    Message,
+    Problem,
+}
+
+/// One entry of a mission's log. The log is only ever added to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Counts from 1 within the mission.
+    pub seq: u64,
+    pub at: Secs,
+    pub author: Author,
+    pub kind: EntryKind,
+    pub text: String,
+    /// The session it came from or is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The same key in the same mission is written once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// One thing that the manager, the chat, or the person asks Vapor to do.
+///
+/// `session` is a worker's short name, such as `w2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Act {
+    /// Starts a worker. It waits while the mission has as many as it may.
+    Start {
+        client: Client,
+        model: Family,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<Effort>,
+        brief: String,
+    },
+    Tell {
+        session: String,
+        text: String,
+    },
+    /// Closes a worker. Its conversation can be reopened.
+    Stop {
+        session: String,
+    },
+    /// Asks the person. Asking again with the same key changes the open question.
+    Ask {
+        key: String,
+        question: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        choices: Vec<String>,
+    },
+    /// Takes an open question back.
+    Withdraw {
+        key: String,
+    },
+    /// Writes to the log of another mission.
+    Message {
+        mission: String,
+        text: String,
+    },
+}
+
+/// What a model turn of the manager ends with. Vapor applies all of it or none of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagerAnswer {
+    /// One line for the person.
+    pub status: String,
+    /// Such as `2026-12-23T09:00:00Z`.
+    pub next_check: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Act>,
+}
+
+// ---- The Missions before 0.8. They go once the move is in place. ----
 
 /// The original tuple is the unmarked response for ordinary passes, including
 /// those launched on an older host. A private reply needs an aware wrapper.
