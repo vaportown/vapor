@@ -286,7 +286,7 @@ pub fn decide_confirm_action(candidates: &[CandidateControl]) -> Option<String> 
 const RESET_PAGE_JS: &str = include_str!("claude_reset.js");
 
 fn reset_page_js(action: &str, selector: Option<&str>, expected_email: Option<&str>) -> String {
-    reset_click_js(action, selector, expected_email, None)
+    reset_click_js(action, selector, expected_email, None, None)
 }
 
 fn reset_click_js(
@@ -294,8 +294,9 @@ fn reset_click_js(
     selector: Option<&str>,
     expected_email: Option<&str>,
     expires: Option<u64>,
+    expected_plan: Option<&str>,
 ) -> String {
-    let args = serde_json::json!([action, selector, expected_email, expires]);
+    let args = serde_json::json!([action, selector, expected_email, expires, expected_plan]);
     format!("({RESET_PAGE_JS})(...{args})")
 }
 
@@ -366,6 +367,7 @@ pub fn claim_claude_reset_via_browser(
     timeout: Duration,
     requester: crate::codex_rpc::ClaimRequester,
     eligibility: ResetEligibility,
+    personal_plan: &str,
 ) -> ClaudeResetClaimOutcome {
     let client = HttpBrowserClient::new(browser_url, browser_token);
     claim_claude_reset_with_transport(
@@ -378,6 +380,7 @@ pub fn claim_claude_reset_via_browser(
         timeout,
         requester,
         eligibility,
+        personal_plan,
     )
 }
 
@@ -392,6 +395,7 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
     timeout: Duration,
     requester: crate::codex_rpc::ClaimRequester,
     eligibility: ResetEligibility,
+    personal_plan: &str,
 ) -> ClaudeResetClaimOutcome {
     let started = client.now();
     let deadline = started + timeout;
@@ -555,6 +559,7 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
         Some(&selector),
         expected_email,
         Some(eligible_until),
+        Some(personal_plan),
     );
     let quota_expired = !still_exhausted();
     let denied = quota_expired
@@ -601,6 +606,7 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
                     Some(&confirm_selector),
                     expected_email,
                     Some(eligible_until),
+                    Some(personal_plan),
                 ),
                 deadline,
             );
@@ -1113,6 +1119,7 @@ mod tests {
                     Duration::from_secs(10),
                     requester,
                     exhausted_at(now),
+                    "max",
                 )
             };
             let now = 1_798_000_000;
@@ -1126,6 +1133,7 @@ mod tests {
                 Duration::from_secs(10),
                 ClaimRequester::Person,
                 ResetEligibility::default(),
+                "max",
             );
             assert_eq!(too_early.status, ClaimResetStatus::NotClaimed);
             assert_eq!(*first.opened.lock().unwrap(), 0);
@@ -1185,6 +1193,7 @@ mod tests {
             Duration::from_secs(5),
             crate::codex_rpc::ClaimRequester::Person,
             eligibility,
+            "max",
         );
         assert_eq!(response.status, ClaimResetStatus::NotClaimed);
         assert_eq!(*browser.clicks.lock().unwrap(), 1);
@@ -1287,6 +1296,7 @@ mod tests {
                 Duration::from_secs(10),
                 crate::codex_rpc::ClaimRequester::Person,
                 exhausted_at(1_796_538_905),
+                "max",
             );
             assert_eq!(result.status, ClaimResetStatus::NotClaimed);
             assert_eq!(*browser.clicks.lock().unwrap(), 0);
@@ -1306,6 +1316,7 @@ mod tests {
             Duration::from_secs(10),
             crate::codex_rpc::ClaimRequester::Person,
             exhausted_at(1_796_538_910),
+            "max",
         );
         assert_eq!(first.status, ClaimResetStatus::Submitted);
         assert_eq!(
@@ -1326,6 +1337,7 @@ mod tests {
             Duration::from_secs(10),
             crate::codex_rpc::ClaimRequester::Person,
             exhausted_at(1_796_538_910),
+            "max",
         );
         assert_eq!(second.status, ClaimResetStatus::NotClaimed);
         assert_eq!(*mock.clicks.lock().unwrap(), 1);

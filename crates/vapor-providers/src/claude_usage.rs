@@ -954,19 +954,52 @@ fn reset_meter_verified(
         match (window, lines.next(), lines.next()) {
             (None, None, None) => true,
             (Some(window), Some(body), None) => {
-                let reset = extract_reset_label(body)
-                    .and_then(|label| parse_utc_reset_label(label, observed, window.window_secs));
-                parse_percent_used(body) == Some(window.used)
-                    && reset == window.resets_at_secs
-                    && reset.is_some_and(|at| {
+                confirm_meter_line(section, body, window, observed).is_some()
+                    && window.resets_at_secs.is_some_and(|at| {
                         at > observed && at - observed <= window.window_secs.saturating_sub(60)
                     })
             }
             _ => false,
         }
     };
-    check(UsageSection::FiveHour, windows.five_hour.as_ref())
+    !text.lines().any(|line| {
+        line.to_ascii_lowercase().contains("% used")
+            && !matches!(
+                classify_section_header(line.trim()).0,
+                Some(
+                    UsageSection::FiveHour | UsageSection::WeeklyAll | UsageSection::WeeklyModel(_)
+                )
+            )
+    }) && check(UsageSection::FiveHour, windows.five_hour.as_ref())
         && check(UsageSection::WeeklyAll, windows.weekly.as_ref())
+}
+
+fn confirm_meter_line(
+    section: UsageSection,
+    body: &str,
+    window: &QuotaWindow,
+    observed: u64,
+) -> Option<()> {
+    let (percent, rest) = body.split_once("% used · ")?;
+    let label = if section == UsageSection::WeeklyAll
+        && let Some(day) = rest.strip_prefix("day ")
+    {
+        let (day, label) = day.split_once(" of 7 · ")?;
+        (1..=7)
+            .contains(&day.parse::<u8>().ok()?)
+            .then_some(label)?
+    } else {
+        rest
+    };
+    if !percent.bytes().all(|c| c.is_ascii_digit())
+        || parse_percent_to_bps(percent)? != window.used
+        || window.resets_at_secs? <= observed
+        || parse_utc_reset_label(label.strip_prefix("resets ")?, observed, window.window_secs)?
+            != window.resets_at_secs?
+    {
+        return None;
+    }
+    Some(())
 }
 
 // spec[impl session.rotation.at-limit]
@@ -999,27 +1032,8 @@ fn summary_windows(
     let subscription = lines.next_if_eq(&heading).is_some();
     let mut confirm = |section, window: &QuotaWindow| {
         let (header, body) = classify_section_header(lines.next()?);
-        let (percent, rest) = body.split_once("% used · ")?;
-        let label = if section == UsageSection::WeeklyAll
-            && let Some(day) = rest.strip_prefix("day ")
-        {
-            let (day, label) = day.split_once(" of 7 · ")?;
-            (1..=7)
-                .contains(&day.parse::<u8>().ok()?)
-                .then_some(label)?
-        } else {
-            rest
-        };
-        if header != Some(section)
-            || !percent.bytes().all(|c| c.is_ascii_digit())
-            || parse_percent_to_bps(percent)? != window.used
-            || window.resets_at_secs? <= observed
-            || parse_utc_reset_label(label.strip_prefix("resets ")?, observed, window.window_secs)?
-                != window.resets_at_secs?
-        {
-            return None;
-        }
-        Some(())
+        (header == Some(section)).then_some(())?;
+        confirm_meter_line(section, body, window, observed)
     };
     if let Some(session) = &windows.five_hour {
         confirm(UsageSection::FiveHour, session)?;
@@ -1476,6 +1490,14 @@ mod tests {
         assert!(!duplicate.reset_meter_verified);
         assert!(
             !read("Current week (all models): 100% used\nresets Wed at 3pm (UTC)")
+                .reset_meter_verified
+        );
+        assert!(
+            !read("Current week (all models): 100% used · 25% used · resets Wed at 3pm (UTC)")
+                .reset_meter_verified
+        );
+        assert!(
+            !read("Current week (all models): 100% used · resets Wed at 3pm (UTC)\n25% used")
                 .reset_meter_verified
         );
     }

@@ -6342,7 +6342,7 @@ impl DaemonState {
                     source: "native:claude-browser".into(),
                 });
             };
-            if !payer.personal_plan {
+            let Some(personal_plan) = payer.personal_plan else {
                 return Ok(ClaimResetResponse {
                     account_id: account.id,
                     provider: account.provider,
@@ -6352,7 +6352,7 @@ impl DaemonState {
                     claim_url: None,
                     source: "native:claude-browser".into(),
                 });
-            }
+            };
             if self.inner.ledger.read().await.account_revision(account_id) != Some(revision) {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -6379,6 +6379,7 @@ impl DaemonState {
                     Duration::from_secs(30),
                     requester,
                     eligibility,
+                    personal_plan,
                 )
             })
             .await

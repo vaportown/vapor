@@ -2818,6 +2818,7 @@
         {"path": "crates/vapor-providers/src/claude_reset.rs", "range": {"start": "pub fn is_eligible_reset_control(candidate: &CandidateControl) -> bool {", "end": "normalized == EXACT_OFFER_LABEL"}},
         {"path": "crates/vapor-providers/src/claude_reset.rs", "range": {"start": "pub fn decide_action(", "end": "reason: format!(\"Ambiguous page state: found {n} 'Reset for free' controls\"),"}},
         {"path": "crates/vapor-providers/src/claude_reset.js"},
+        {"path": "crates/vapor-providers/src/claude_usage.rs", "range": {"start": "fn reset_meter_verified(", "end": "fn summary_windows("}},
         {"path": "crates/vapor-providers/src/reset_eligibility.rs", "range": {"start": "pub fn from_native(usage: &UsageSnapshot, now: u64) -> Self {", "end": "weekly: valid_until(usage.weekly.as_ref()),"}},
         {"path": "crates/vapor-providers/src/claude_reset.rs", "line": "status: ClaimResetStatus::Submitted,"}
       ],

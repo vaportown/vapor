@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-(action, selector, expectedEmail, redeemBefore) => {
+(action, selector, expectedEmail, redeemBefore, expectedPlan) => {
   const normalize = (text) => (text || '').replace(/\s+/g, ' ').trim();
   const visible = (el) => {
     const style = getComputedStyle(el);
@@ -50,16 +50,16 @@
   }));
   const planLabels = [...document.querySelectorAll('[data-testid="user-menu-button"] bdi')]
     .map(text).filter(label => /^(Pro|Max|Ultra)( plan)?$/i.test(label));
-  const personalPlan = planLabels.length === 1;
+  const personalPlan = planLabels.length === 1 ? planLabels[0].toLowerCase().split(' ')[0] : null;
   const workspaceSwitch = [...document.querySelectorAll('[role="menuitemradio"], [data-testid*="workspace-switch"], [data-testid*="organization-switch"]')].some(visible);
   if (action === 'inspect') {
-    return JSON.stringify({url: location.href, hydrated, usageDialog: Boolean(usageDialog), signedInEmail, personalWorkspace: personalPlan && !workspaceSwitch,
+    return JSON.stringify({url: location.href, hydrated, usageDialog: Boolean(usageDialog), signedInEmail, personalWorkspace: Boolean(personalPlan) && !workspaceSwitch,
       isLoginPage, isChallengePage: hasChallenge, confirmationOpen: confirmations.length > 0, candidates});
   }
   if (action === 'inspectConfirm') return JSON.stringify(candidates);
 
   if (!Number.isFinite(redeemBefore) || Date.now() >= redeemBefore * 1000) return false;
-  if (!personalPlan || workspaceSwitch) return false;
+  if (!personalPlan || personalPlan !== expectedPlan || workspaceSwitch) return false;
   if (!expectedEmail || signedInEmail?.toLowerCase() !== expectedEmail.trim().toLowerCase()) return false;
   const selected = candidates.filter(candidate => confirm || candidate.testId !== duplicateCard);
   if (selected.length !== 1 || selected[0].selector !== selector) return false;

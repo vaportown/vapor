@@ -929,6 +929,19 @@ async fn claim_reset_dispatches_to_claude_capability_plugin() {
     };
     let profile = dir.join(".claude");
     std::fs::create_dir_all(&profile).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let session_reset = now + 2 * 3600;
+    let hour = (session_reset / 3600) % 24;
+    let minute = (session_reset / 60) % 60;
+    let meridiem = if hour < 12 { "am" } else { "pm" };
+    let clock = format!("{}:{minute:02}{meridiem} (UTC)", (hour + 11) % 12 + 1);
+    let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        [((session_reset / 86_400 + 6) % 7) as usize];
+    std::fs::write(dir.join("session-reset"), &clock).unwrap();
+    std::fs::write(dir.join("weekly-reset"), format!("{weekday} at {clock}")).unwrap();
     vapor_test_support::write_executable(
         dir.join("fixture-claude"),
         r#"#!/bin/sh
@@ -946,7 +959,7 @@ case "$*" in
       weekly=100
       rm "$root/exhausted"
     fi
-    printf '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"duration_api_ms":0,"total_cost_usd":0,"result":"Current session: %s%% used · resets 3pm (UTC)\nCurrent week (all models): %s%% used · resets Wed at 3pm (UTC)"}\n' "$session" "$weekly" ;;
+    printf '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"duration_api_ms":0,"total_cost_usd":0,"result":"Current session: %s%% used · resets %s\nCurrent week (all models): %s%% used · resets %s"}\n' "$session" "$(cat "$root/session-reset")" "$weekly" "$(cat "$root/weekly-reset")" ;;
   *) exit 1 ;;
 esac
 "#,
@@ -987,6 +1000,7 @@ printf '{"status":"submitted","reason":"clicked claim","claim_url":"https://clau
     .await;
     assert_eq!(status, 200);
 
+    std::fs::write(dir.join("weekly-only"), "").unwrap();
     let (status, body) = http_request(
         addr,
         "POST",

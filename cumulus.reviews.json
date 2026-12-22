@@ -560,8 +560,8 @@
   "reset.claude": {
     "assessment": "supported",
     "date": "2026-12-22",
-    "evidence": "Traced the matching personal account checks, an unambiguous native reading, and the exact free Usage action. The mock tests cover wrong account, ambiguity, and repeat submissions. The strict parser rejects duplicate or split bars. The expiry guard uses the covered windows and is checked again in the confirmation.",
-    "fingerprint": "3bee490967c03ea78b455ffe0e52e21258529ebd53f567927819bdf26dbd4a9b"
+    "evidence": "Traced the same native login and normalized personal plan through the provider Usage action and the Submitted follow-up. The shared meter grammar rejects split, duplicate, and conflicting usage bars. The quota deadline is checked at both the offer and confirmation. The state reads fresh usage before admitting the reset.",
+    "fingerprint": "e0cc218ff4cd14f472ed1631d363bbc8ce0c4392a141e23c4ff109c8338d232e"
   },
   "reset.window": {
     "assessment": "supported",
