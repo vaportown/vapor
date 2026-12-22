@@ -17,7 +17,7 @@ use vapor_os::local_reply::Listener;
 use vapor_os::secrets::{Zeroizing, fill_random};
 
 pub(crate) const LINK_ENV: &str = "VAPOR_SESSION_LINK_CREDENTIAL";
-pub(crate) const PENDING: &str = "The session is waiting for a session credential. Keep this session open and run 'vapor files ls' after the host connects.";
+pub(crate) const PENDING: &str = "The session is waiting for a session credential. Keep this session open and run the command again after the host connects.";
 pub(crate) const MISSING: &str = "This session started without access to the host. Delivery needs a session credential. Keep your work open and use a new Vapor session on this host for delivery.";
 const MISMATCH: &str = "Vapor could not verify this session’s connection to the host. Run the command from the original session on its host.";
 const MAX_PACKET: u64 = 256;

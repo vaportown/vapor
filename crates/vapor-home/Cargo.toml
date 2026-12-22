@@ -9,14 +9,14 @@ repository.workspace = true
 [dependencies]
 vapor-proto.workspace = true
 vapor-core.workspace = true
-vapor-os.workspace = true
-ratatui.workspace = true
-# The Unix mio reader retries EOF inside a read loop, past the poll deadline.
-# The tty reader returns to poll on an empty read and propagates I/O errors.
-crossterm = { workspace = true, features = ["use-dev-tty"] }
+vapor-os = { workspace = true, features = ["terminal"] }
 base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Splits $VISUAL and $EDITOR the way a shell does.
+shell-words = "1"
+# The private folder for the file that the editor opens.
+tempfile = "3"
 tiny-skia.workspace = true
 unicode-segmentation = "1"
 unicode-width = "0.2"

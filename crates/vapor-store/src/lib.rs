@@ -108,6 +108,7 @@ pub mod sync_blobs;
 pub mod sync_clock;
 pub mod sync_merge;
 pub mod triggers;
+pub mod usage_readings;
 pub mod vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -195,7 +196,6 @@ struct StoreInner {
     forum_events: Option<String>,
     mission_shadow_host: Option<String>,
     mission_effects_enabled: bool,
-    mission_limit_edits_enabled: bool,
     fuel_previews: fuel_field::Previews,
     landing_lookups: Vec<std::sync::Weak<landings::LandingRecipient>>,
 }
@@ -850,7 +850,6 @@ impl VaporStore {
                 forum_events: None,
                 mission_shadow_host: None,
                 mission_effects_enabled: false,
-                mission_limit_edits_enabled: false,
                 fuel_previews: Default::default(),
                 landing_lookups: Vec::new(),
             })),
@@ -888,7 +887,6 @@ impl VaporStore {
             conn,
             clock,
             fts5_enabled,
-            mission_shadow_host,
             ..
         } = &mut *guard;
         conn.with_tx(|conn| {
@@ -928,7 +926,7 @@ impl VaporStore {
                         )?,
                         &record,
                         0,
-                        mission_shadow_host.as_deref(),
+                        None,
                     )?;
                     count += 1;
                 }
@@ -1119,9 +1117,6 @@ impl VaporStore {
                     SqlVal::from(now_secs),
                 ],
             )?;
-            if guard.mission_shadow_host.is_some() {
-                mission_shadow::remove_record(&guard.conn, id)?;
-            }
             remove_doc_index_locked(&guard.conn, guard.fts5_enabled, &format!("task:{id}"))?;
             Ok(true)
         })
@@ -2213,14 +2208,7 @@ fn upsert_task_locked(
 ) -> Result<(), String> {
     guard.conn.with_tx(|conn| {
         let stamp = guard.stamp(now_ms)?;
-        write_task(
-            conn,
-            guard.fts5_enabled,
-            stamp,
-            task,
-            requested_fence,
-            guard.mission_shadow_host.as_deref(),
-        )
+        write_task(conn, guard.fts5_enabled, stamp, task, requested_fence, None)
     })
 }
 
@@ -2230,17 +2218,10 @@ fn write_task(
     hlc: HlcStamp,
     task: &TaskRecord,
     requested_fence: i64,
-    shadow_host: Option<&str>,
+    // Callers in files of other lanes still name the removed journal's host.
+    _: Option<&str>,
 ) -> Result<(), String> {
-    write_task_with(
-        conn,
-        fts_enabled,
-        hlc,
-        task,
-        requested_fence,
-        false,
-        shadow_host,
-    )
+    write_task_with(conn, fts_enabled, hlc, task, requested_fence, false)
 }
 
 const TASK_UPSERT: &str = "INSERT INTO core_tasks
@@ -2265,7 +2246,6 @@ fn write_task_with(
     task: &TaskRecord,
     requested_fence: i64,
     restamp_facets: bool,
-    shadow_host: Option<&str>,
 ) -> Result<(), String> {
     let existing = conn.query(
         "SELECT record_json, field_hlcs_json, fence, deleted FROM core_tasks WHERE id = ?1",
@@ -2405,12 +2385,6 @@ fn write_task_with(
             SqlVal::from(task.updated_at_secs),
         ],
     )?;
-
-    if let Some(host) = shadow_host
-        && stored.is_none()
-    {
-        mission_shadow::first_flush(conn, host, task)?;
-    }
 
     index_doc_locked(
         conn,
