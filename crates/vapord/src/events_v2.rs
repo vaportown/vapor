@@ -1021,12 +1021,6 @@ async fn meta(
                 levels: Vec::new(),
             });
         }
-        if state.mission_checkpoint_reminders() {
-            meta.features.push(vapor_events::Feature {
-                name: vapor_proto::session_approval::CHECKPOINT_FEATURE.into(),
-                levels: Vec::new(),
-            });
-        }
         if enrollment {
             meta.features.push(vapor_events::Feature {
                 name: vapor_proto::session_approval::ENROLL_FEATURE.into(),
@@ -1081,9 +1075,6 @@ async fn meta(
                 levels,
             });
         }
-    }
-    for spec in &mut meta.event_types {
-        spec.emitted = state.records_event_type(&spec.name);
     }
     // Clients gate local sign-in discovery, self-update, and archive on these features.
     for name in ["account-discovery", "update", "confirmed-session-archive"] {
