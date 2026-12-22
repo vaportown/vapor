@@ -34,15 +34,17 @@ fn adoption(session: &str, host_id: Option<HostId>) -> AdoptSessionRequest {
 }
 
 async fn tasks(state: &DaemonState) -> Value {
-    let (status, rows) = crate::relay::execute_rpc(
-        &crate::http::relay_router(state.clone()),
-        "GET",
-        "/v1/tasks",
-        None,
-    )
-    .await;
-    assert_eq!(status, 200);
-    rows
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+    let request = axum::http::Request::get("/v1/tasks")
+        .body(Body::empty())
+        .unwrap();
+    let reply = crate::http::router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    serde_json::from_slice(&to_bytes(reply.into_body(), usize::MAX).await.unwrap()).unwrap()
 }
 
 #[tokio::test]
