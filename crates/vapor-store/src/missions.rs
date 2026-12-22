@@ -6,7 +6,8 @@ mod checkpoint_reminder;
 pub mod edit;
 pub use checkpoint_reminder::{ReminderCheck, ReminderStep};
 pub use record::{
-    FIRST_CHECK_SECS, MAX_WORKERS, Managed, MissionStep, NewEntry, NewMission, NewQuestion,
+    FIRST_CHECK_SECS, Listed, MAX_WORKERS, Managed, MissionStep, NewEntry, NewMission,
+    NewQuestion,
 };
 pub(crate) use record::{of_session, settled};
 mod fuel_pool;

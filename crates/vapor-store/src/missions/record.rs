@@ -24,6 +24,9 @@ use vapor_proto::{TaskRecord, TaskState};
 pub const FIRST_CHECK_SECS: u64 = 120;
 /// How many workers a mission may have open at the same time, until somebody changes it.
 pub const MAX_WORKERS: u32 = 4;
+/// What the list says about a mission that came back from the archive.
+const RESUME: &str =
+    "It was archived, so it is paused. Resume it, and it goes on: vapor mission resume";
 /// The most unread entries that one read returns.
 const UNREAD: i64 = 200;
 const MAX_TEXT: usize = 64 * 1024;
@@ -93,6 +96,16 @@ pub struct Managed {
     pub manager: String,
     /// The entries after `read_to`, oldest first.
     pub unread: Vec<Entry>,
+}
+
+/// A mission, as the screen and the commands show it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub mission: MissionRecord,
+    /// See [`Managed::manager`].
+    pub manager: String,
+    /// The newest entries, in the order they were written.
+    pub log: Vec<Entry>,
 }
 
 /// What the manager changes in one go.
@@ -554,6 +567,31 @@ impl VaporStore {
         })
     }
 
+    /// One mission or every one, the one that changed last first, with the newest `lines` of
+    /// each log.
+    pub fn missions(&self, id: Option<&str>, lines: usize) -> Result<Vec<Listed>, String> {
+        let lines = i64::try_from(lines).unwrap_or(i64::MAX);
+        self.read_missions(|conn| {
+            conn.query_cached(
+                &format!(
+                    "SELECT {COLUMNS} FROM missions WHERE ?1 IS NULL OR id=?1
+                     ORDER BY updated DESC,id"
+                ),
+                &[id.map(str::to_owned).into()],
+            )?
+            .iter()
+            .map(|row| {
+                let mission = mission(row)?;
+                Ok(Listed {
+                    log: entries(conn, &mission.id, None, lines)?,
+                    manager: row.get_string(19),
+                    mission,
+                })
+            })
+            .collect()
+        })
+    }
+
     /// Every mission, the one that changed last first.
     pub fn mission_records(&self) -> Result<Vec<MissionRecord>, String> {
         self.read_missions(|conn| {
@@ -660,6 +698,9 @@ impl VaporStore {
     }
 
     /// Pauses, resumes, archives, or reopens a mission. Doing it twice changes nothing.
+    ///
+    /// Pausing an archived mission brings it back without a next check, so the person can look
+    /// at it and nothing runs.
     pub fn set_mission(
         &self,
         host: &str,
@@ -671,15 +712,21 @@ impl VaporStore {
             let old = get(conn, id)?;
             let (status, words) = match (act, old.status) {
                 (MissionAct::Pause, Status::Active) => (Status::Paused, "Paused."),
+                (MissionAct::Pause, Status::Archived) => (Status::Paused, "Opened, and paused."),
                 (MissionAct::Resume, Status::Paused) => (Status::Active, "Resumed."),
                 (MissionAct::Archive, Status::Active | Status::Paused) => {
                     (Status::Archived, "Archived.")
                 }
-                (MissionAct::Reopen, Status::Archived) => (Status::Active, "Reopened."),
-                (MissionAct::Pause | MissionAct::Resume, Status::Archived) => {
-                    return Err("This mission is archived. Reopen it first.".into());
+                (MissionAct::Reopen | MissionAct::Resume, Status::Archived) => {
+                    (Status::Active, "Reopened.")
                 }
                 _ => return Ok(old),
+            };
+            let status_line = match (old.status, status) {
+                (Status::Archived, Status::Paused) => RESUME,
+                // Its next line comes from the manager.
+                (Status::Paused, Status::Active) if old.status_line == RESUME => "",
+                _ => old.status_line.as_str(),
             };
             let run_at = match (old.run_at, old.every_secs) {
                 (Some(at), Some(every)) if status == Status::Active => {
@@ -687,22 +734,23 @@ impl VaporStore {
                 }
                 (at, _) => at,
             };
-            let check_at = match act {
-                MissionAct::Resume => Some(now),
-                // The person opened it to say something first.
-                MissionAct::Reopen => Some(now.saturating_add(FIRST_CHECK_SECS)),
-                MissionAct::Pause | MissionAct::Archive => None,
+            let check_at = match (old.status, status) {
+                // The person reopened it to say something first.
+                (Status::Archived, Status::Active) => Some(now.saturating_add(FIRST_CHECK_SECS)),
+                (_, Status::Active) => Some(now),
+                _ => None,
             };
             if status == Status::Archived {
                 withdraw_all(conn, host, id, now)?;
             }
             conn.execute_cached(
-                "UPDATE missions SET status=?2,check_at=?3,run_at=?4 WHERE id=?1",
+                "UPDATE missions SET status=?2,check_at=?3,run_at=?4,status_line=?5 WHERE id=?1",
                 &[
                     id.into(),
                     word(&status)?.into(),
                     or_null(check_at.map(|at| run_at.map_or(at, |run| at.min(run)))),
                     or_null(run_at),
+                    status_line.into(),
                 ],
             )?;
             note(conn, id, words, now)?;
@@ -851,7 +899,11 @@ impl VaporStore {
 /// The mission that a session's own record names.
 pub(crate) fn of_session(conn: &SqliteConn, session: &str) -> Result<Option<String>, String> {
     let rows = conn.query_cached(
-        concat!("SELECT ", session!(mission), " FROM core_tasks WHERE id=?1"),
+        concat!(
+            "SELECT coalesce((SELECT ",
+            session!(mission),
+            " FROM core_tasks WHERE id=?1),(SELECT mission_id FROM mission_runs WHERE id=?1))"
+        ),
         &[session.into()],
     )?;
     Ok(rows.first().and_then(|row| row.get_opt_string(0)))

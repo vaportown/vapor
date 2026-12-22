@@ -331,12 +331,48 @@ fn a_paused_mission_waits_and_an_archived_one_takes_its_questions_back() {
 
     set(MissionAct::Archive);
     assert!(open_questions(&db).is_empty());
-    assert!(db.set_mission(HOST, id, MissionAct::Resume, NOW).is_err());
     let mut quiet = step(&db.mission_record(id).unwrap().unwrap());
     quiet.busy = false;
     db.step_mission(HOST, &quiet, NOW).unwrap();
     assert!(db.managed_missions().unwrap().is_empty());
-    assert_eq!(set(MissionAct::Reopen).status, Status::Active);
+    let reopened = set(MissionAct::Reopen);
+    assert_eq!(reopened.status, Status::Active);
+    assert_eq!(reopened.check_at, Some(NOW + 60 + FIRST_CHECK_SECS));
+}
+
+// Looking at an old mission must not start anything.
+#[test]
+fn a_mission_that_comes_back_from_the_archive_to_be_read_stays_paused() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let set = |act| db.set_mission(HOST, &id, act, NOW).unwrap();
+    set(MissionAct::Archive);
+    let read = set(MissionAct::Pause);
+    assert_eq!((read.status, read.check_at), (Status::Paused, None));
+    assert_eq!(read.status_line, RESUME);
+    assert!(db.managed_missions().unwrap().is_empty());
+    assert_eq!(set(MissionAct::Pause), read, "looking twice is looking once");
+    let on = set(MissionAct::Resume);
+    assert_eq!((on.status, on.check_at), (Status::Active, Some(NOW)));
+    assert_eq!(on.status_line, "");
+}
+
+#[test]
+fn the_list_has_the_newest_lines_of_each_log() {
+    let db = store();
+    let (one, two) = (start(&db, "a"), start(&db, "b"));
+    for text in ["First.", "Second.", "Third."] {
+        let line = line(Author::Person, EntryKind::Note, text);
+        db.add_to_mission(&one.id, &line, NOW + 5).unwrap();
+    }
+    let lines = |of: &Listed| of.log.iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+    let all = db.missions(None, 2).unwrap();
+    assert_eq!(all[0].mission.id, one.id, "it changed last");
+    assert_eq!(lines(&all[0]), ["Second.", "Third."]);
+    assert_eq!(all[0].manager, "{}");
+    let found = db.missions(Some(&two.id), 2).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(lines(&found[0]), ["Ship the new version."]);
 }
 
 fn answer(db: &VaporStore, row: &NotificationRow, action: &str, value: Option<&str>) {

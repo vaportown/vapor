@@ -89,6 +89,16 @@ pub fn mission_of(session: &TaskRecord) -> Option<(&str, Role)> {
     Some((facet["mission_id"].as_str()?, role))
 }
 
+/// A session's short name within its mission: `w2`, or `chat`. A session that is opened again
+/// keeps it. Sessions from before 0.8 have none.
+pub fn short_name<'a>(mission: &str, session: &'a str) -> Option<&'a str> {
+    session
+        .strip_prefix(mission)?
+        .strip_prefix('-')?
+        .split('-')
+        .next()
+}
+
 /// Who wrote a log entry. Stored and sent as `person`, `manager`, `vapor`, `chat`, `worker`,
 /// or `mission:ID`. `Entry::session` says which session a chat or worker was.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
