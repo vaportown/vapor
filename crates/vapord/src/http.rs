@@ -1671,8 +1671,6 @@ mod tests {
             "/v1/forum/claims",
             "/v1/forum/claims/read",
             "/v1/fuel-pools/commands",
-            "/v2/missions",
-            "/v2/missions/a/commands",
         ] {
             let request = Request::post(path)
                 .header("authorization", "Bearer person")

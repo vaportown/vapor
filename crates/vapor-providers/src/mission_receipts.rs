@@ -1,13 +1,127 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Private host files join a wrapper's verified transcript identity to one Mission pass.
+//! One opening of a session runs one client.
+//!
+//! The daemon asks Rex for a pane, and it may never hear whether that pane opened. The pane
+//! can still appear much later. So the wrapper in the pane calls [`claim`] before it starts
+//! the client, and the daemon calls [`fence`] before it tries again. One of the two succeeds.
+//!
+//! The rest of this file belongs to the Missions before 0.8. It goes with its last callers.
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use vapor_os::private_file::{self, Create};
 use vapor_proto::LeaseToken;
+
+/// What the file of a stopped opening holds. A claimed one holds its wrapper's process ID.
+const VOID: &str = "void";
+
+/// Whether this wrapper may start the client of `session`. Call it on every start of a
+/// wrapper that belongs to a session, also after it replaced itself with a newer version.
+///
+/// One living process at a time gets a yes, and keeps it until it ends. A wrapper that Rex
+/// runs again after a restart gets it back. An opening that [`fence`] stopped gets a no.
+///
+/// When the file can't be used, the answer is yes. A session has to start on a full disk
+/// too, and there the daemon can't have stopped it either.
+pub fn claim(home: &Path, session: &str, pid: u32) -> bool {
+    match hold(home, session, pid) {
+        Ok(Some(lock)) => {
+            // The lock has to last as long as this process.
+            std::mem::forget(lock);
+            true
+        }
+        Ok(None) => false,
+        Err(error) => error.kind() != io::ErrorKind::InvalidInput,
+    }
+}
+
+/// Stops an opening that no wrapper has claimed. After a yes its pane may still appear, but
+/// the wrapper in it won't start a client. No means that a wrapper claimed it, even if that
+/// wrapper has ended since, or that the file can't be used.
+pub fn fence(home: &Path, session: &str) -> bool {
+    let stop = || {
+        let Some((mut file, mark)) = locked(home, session)? else {
+            return Ok(false);
+        };
+        if mark.is_empty() {
+            write_mark(&mut file, VOID)?;
+        }
+        io::Result::Ok(mark.is_empty() || mark == VOID)
+    };
+    stop().unwrap_or(false)
+}
+
+/// Lets a session be opened again, after [`fence`] stopped its last opening or its wrapper
+/// ended. No means that its wrapper is still running.
+pub fn allow(home: &Path, session: &str) -> io::Result<bool> {
+    let Some((mut file, _)) = locked(home, session)? else {
+        return Ok(false);
+    };
+    write_mark(&mut file, "")?;
+    Ok(true)
+}
+
+/// Removes what sessions left here that nobody has started for `age`.
+pub fn sweep(home: &Path, age: Duration) -> io::Result<()> {
+    for entry in fs::read_dir(starts(home))? {
+        let entry = entry?;
+        let old = entry.metadata()?.modified()?.elapsed().unwrap_or_default() >= age;
+        if old
+            && let Some(session) = entry.file_name().to_str()
+            && let Some(lock) = locked(home, session)?
+        {
+            fs::remove_file(entry.path())?;
+            drop(lock);
+        }
+    }
+    Ok(())
+}
+
+fn starts(home: &Path) -> PathBuf {
+    home.join(".local/state/vapor/starts")
+}
+
+fn hold(home: &Path, session: &str, pid: u32) -> io::Result<Option<File>> {
+    let Some((mut file, mark)) = locked(home, session)? else {
+        return Ok(None);
+    };
+    if mark == VOID {
+        return Ok(None);
+    }
+    write_mark(&mut file, &pid.to_string())?;
+    Ok(Some(file))
+}
+
+/// The session's file and what it holds, or nothing while another process has it.
+fn locked(home: &Path, session: &str) -> io::Result<Option<(File, String)>> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    if session.is_empty() || session.len() > 200 || !session.bytes().all(plain) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let dir = starts(home);
+    private_file::create_dir(&dir, true)?;
+    let mut file = private_file::open(&dir.join(session), Create::OpenOrCreate)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    let mut mark = String::new();
+    (&mut file).take(32).read_to_string(&mut mark)?;
+    Ok(Some((file, mark)))
+}
+
+fn write_mark(file: &mut File, mark: &str) -> io::Result<()> {
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(mark.as_bytes())?;
+    // Rex runs a pane's command again after a reboot, so a stopped opening must stay stopped.
+    file.sync_all()
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Source {
@@ -105,7 +219,7 @@ pub fn request_fuel_stop(home: &Path, run: &str) -> io::Result<()> {
     if completion(&dir)?.is_some() {
         return Ok(());
     }
-    let Claim::Owner(owner) = claim(&dir)? else {
+    let Claim::Owner(owner) = pass_claim(&dir)? else {
         return Err(io::Error::other("no active Mission wrapper"));
     };
     let bytes = format!("{run}/{owner}");
@@ -129,7 +243,7 @@ pub fn fuel_stop_requested(home: &Path, run: &str, pid: u32) -> bool {
         return false;
     }
     stop_marker_matches(&dir, run, pid)
-        && claim(&dir).ok() == Some(Claim::Owner(pid))
+        && pass_claim(&dir).ok() == Some(Claim::Owner(pid))
         && matches!(completion(&dir), Ok(None))
 }
 
@@ -142,7 +256,7 @@ pub fn recorded_fuel_stop(home: &Path, run: &str) -> bool {
     if !dir.join("fuel-stop").is_file() {
         return false;
     }
-    let Ok(Claim::Owner(pid)) = claim(&dir) else {
+    let Ok(Claim::Owner(pid)) = pass_claim(&dir) else {
         return false;
     };
     stop_marker_matches(&dir, run, pid)
@@ -293,7 +407,7 @@ fn read_marker_bounded(dir: &Path, name: &str, limit: usize) -> io::Result<Optio
     Ok(Some(bytes))
 }
 
-fn claim(dir: &Path) -> io::Result<Claim> {
+fn pass_claim(dir: &Path) -> io::Result<Claim> {
     match read_marker(dir, "wrapper")? {
         Some(bytes) => parse_claim(&bytes),
         None => Ok(Claim::Vacant),
@@ -301,7 +415,7 @@ fn claim(dir: &Path) -> io::Result<Claim> {
 }
 
 pub fn wrapper_claimed(home: &Path, run: &str) -> io::Result<bool> {
-    Ok(matches!(claim(&run_dir(home, run)?)?, Claim::Owner(_)))
+    Ok(matches!(pass_claim(&run_dir(home, run)?)?, Claim::Owner(_)))
 }
 
 /// Win the same immutable gate as /context, or recognize an earlier recovery
@@ -309,21 +423,23 @@ pub fn wrapper_claimed(home: &Path, run: &str) -> io::Result<bool> {
 /// a dead or reused one, always belongs to the original wrapper.
 pub fn fence_unstarted_wrapper(home: &Path, run: &str) -> io::Result<bool> {
     let dir = run_dir(home, run)?;
-    match claim(&dir)? {
+    match pass_claim(&dir)? {
         Claim::Fenced => return Ok(true),
         Claim::Owner(_) => return Ok(false),
         Claim::Vacant => {}
     }
     match publish(&dir.join("wrapper"), FENCED) {
         Ok(()) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(claim(&dir)? == Claim::Fenced),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            Ok(pass_claim(&dir)? == Claim::Fenced)
+        }
         Err(err) => Err(err),
     }
 }
 
 pub fn finish_wrapper(home: &Path, run: &str, pid: u32, success: bool) -> io::Result<()> {
     let dir = run_dir(home, run)?;
-    if claim(&dir)? != Claim::Owner(pid) {
+    if pass_claim(&dir)? != Claim::Owner(pid) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Mission pass has another wrapper",
@@ -362,7 +478,7 @@ pub fn reconcile_wrapper(home: &Path, run: &str) -> io::Result<WrapperState> {
     if completion(&dir)?.is_some() {
         return Ok(WrapperState::Finished);
     }
-    let Claim::Owner(pid) = claim(&dir)? else {
+    let Claim::Owner(pid) = pass_claim(&dir)? else {
         return Ok(WrapperState::Unclaimed);
     };
     if vapor_os::process::is_alive(pid) != Some(false) {
@@ -400,7 +516,7 @@ pub fn claim_checkpoint_reminder(
     ended_at_ms: u64,
 ) -> io::Result<bool> {
     let dir = run_dir(home, run)?;
-    if claim(&dir)? != Claim::Owner(pid)
+    if pass_claim(&dir)? != Claim::Owner(pid)
         || dir.join("checkpoint").try_exists()?
         || dir.join("finished").try_exists()?
     {
@@ -433,6 +549,81 @@ pub fn checkpoint_reminder_state(home: &Path, run: &str) -> Option<&'static str>
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn temporary(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("vapor-{name}-{:032x}", rand::random::<u128>()))
+    }
+
+    #[test]
+    fn one_opening_runs_one_client() {
+        let home = temporary("starts");
+        let (session, other) = ("docs-w1", "docs-w2");
+        let first = hold(&home, session, 11).unwrap();
+        assert!(first.is_some());
+        // A second pane, the daemon, and a new opening all find it taken.
+        assert!(hold(&home, session, 12).unwrap().is_none());
+        assert!(!claim(&home, session, 12));
+        assert!(!fence(&home, session));
+        assert!(!allow(&home, session).unwrap());
+        assert!(claim(&home, other, 12), "sessions don't share a claim");
+        // Rex runs the same command again after a restart, and the session comes back.
+        drop(first);
+        assert!(hold(&home, session, 13).unwrap().is_some());
+        // Its client ran, so this opening can't be called one that never started.
+        assert!(!fence(&home, session));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_late_pane_finds_its_opening_stopped() {
+        let home = temporary("late");
+        let session = "docs-w1";
+        assert!(fence(&home, session));
+        assert!(fence(&home, session), "asking again gives the same answer");
+        assert!(!claim(&home, session, 11));
+        assert!(!claim(&home, session, 12), "it stays stopped");
+        // The next opening works, and then only one of the two panes gets it.
+        assert!(allow(&home, session).unwrap());
+        assert!(claim(&home, session, 12));
+        assert!(!claim(&home, session, 11));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_reopened_session_can_be_stopped_before_it_starts() {
+        let home = temporary("again");
+        let session = "docs-w1";
+        drop(hold(&home, session, 11).unwrap());
+        assert!(!fence(&home, session));
+        assert!(allow(&home, session).unwrap());
+        assert!(fence(&home, session));
+        assert!(!claim(&home, session, 12));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn only_a_record_id_names_a_start() {
+        let home = temporary("names");
+        for bad in ["", "../docs", "a/b", "a b", "a_b", "é", &"a".repeat(201)] {
+            assert!(!claim(&home, bad, 11), "{bad:?}");
+            assert!(!fence(&home, bad), "{bad:?}");
+        }
+        assert!(!home.exists());
+    }
+
+    #[test]
+    fn old_starts_are_removed_unless_their_wrapper_runs() {
+        let home = temporary("sweep");
+        let running = hold(&home, "running", 11).unwrap();
+        drop(hold(&home, "ended", 12).unwrap());
+        sweep(&home, Duration::from_secs(3600)).unwrap();
+        assert!(starts(&home).join("ended").exists());
+        sweep(&home, Duration::ZERO).unwrap();
+        assert!(!starts(&home).join("ended").exists());
+        assert!(starts(&home).join("running").exists());
+        drop(running);
+        fs::remove_dir_all(home).unwrap();
+    }
 
     proptest! {
         #[test]
