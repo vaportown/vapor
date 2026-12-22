@@ -308,6 +308,15 @@ async fn a_chat_is_told_what_state_its_mission_is_in() {
 }
 
 #[test]
+fn a_chat_uses_the_persons_model_unless_the_mission_forbids_it() {
+    let (opus, sol, terra) = (Family::Opus, Family::Sol, Family::Terra);
+    assert_eq!(chat_model(&[], Some(sol)), sol);
+    assert_eq!(chat_model(&[terra, sol], Some(sol)), sol);
+    assert_eq!(chat_model(&[terra, sol], Some(opus)), terra);
+    assert_eq!(chat_model(&[], None), opus);
+}
+
+#[test]
 fn a_prompt_gives_a_short_title() {
     assert_eq!(title("\n# Fix the tests\nThen ship."), "Fix the tests");
     assert_eq!(title(" \n"), "Mission");
