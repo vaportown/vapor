@@ -7,8 +7,8 @@
 //! follow-up obligations once upstream pull requests merge.
 
 use vapor_proto::{
-    ForgeKind, MessageDeliveryMode, PrFollowupObligation, RevivalPacket, TrackedPrAction,
-    TrackedPrKind, TrackedPrRecord,
+    MessageDeliveryMode, PrFollowupObligation, RevivalPacket, TrackedPrAction, TrackedPrKind,
+    TrackedPrRecord,
 };
 
 use crate::landing::{PrState, sanitize_check_name};
@@ -344,6 +344,7 @@ pub fn evaluate_tracked_pr(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use vapor_proto::ForgeKind;
 
     fn sample_record(
         kind: TrackedPrKind,
