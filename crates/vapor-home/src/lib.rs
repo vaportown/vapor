@@ -1,0 +1,39 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Vapor's one screen: a prompt, what needs you, your sessions and missions, and your usage.
+//!
+//! Each part turns the daemon's state into lines and keys into requests ([`view::Part`]).
+//! Only the drawing files know about characters, colors, and pictures, so another host can
+//! draw the same lines later. [`link::Link`] is the only way out to the daemon.
+
+pub mod link;
+pub mod view;
+
+// The screen: loop, terminal, and drawing.
+pub mod bar;
+pub mod cursor;
+pub mod guard;
+pub mod motion;
+pub mod pictures;
+pub mod run;
+pub mod saved;
+pub mod targets;
+pub mod theme;
+
+// The parts, from top to bottom.
+pub mod names;
+pub mod picker;
+pub mod prompt;
+
+pub mod queue;
+
+pub mod find;
+pub mod sessions;
+
+pub mod missions;
+
+pub mod forecast;
+pub mod usage;
+
+pub mod first_run;

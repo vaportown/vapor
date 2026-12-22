@@ -11,6 +11,7 @@ pub mod field_feedback;
 pub mod field_memory;
 pub mod forum_claim;
 pub mod fuel_views;
+pub mod home;
 pub mod local_apps;
 mod login;
 pub use login::{NATIVE_LOGIN, login_address, login_plan_code};

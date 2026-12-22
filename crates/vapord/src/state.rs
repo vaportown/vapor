@@ -457,6 +457,8 @@ fn lifecycle_transitions(
 }
 
 struct RuntimeNotes {
+    /// Wakes the feed of every open screen.
+    home: crate::home::Signal,
     health: health::Health,
     file_upload_slots: Arc<tokio::sync::Semaphore>,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
@@ -551,6 +553,7 @@ struct RecentRexSessions {
 impl Default for RuntimeNotes {
     fn default() -> Self {
         Self {
+            home: crate::home::Signal::default(),
             health: health::Health::default(),
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
@@ -1293,6 +1296,10 @@ impl DaemonState {
             .reports
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn home_signal(&self) -> &crate::home::Signal {
+        &self.inner.runtime.home
     }
 
     /// Broadcasts `event` on the live event channel, updates any linked task record,

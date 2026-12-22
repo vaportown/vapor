@@ -1,0 +1,25 @@
+[package]
+name = "vapor-home"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+vapor-proto.workspace = true
+vapor-core.workspace = true
+vapor-os.workspace = true
+ratatui.workspace = true
+# The Unix mio reader retries EOF inside a read loop, past the poll deadline.
+# The tty reader returns to poll on an empty read and propagates I/O errors.
+crossterm = { workspace = true, features = ["use-dev-tty"] }
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tiny-skia.workspace = true
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[dev-dependencies]
+proptest.workspace = true

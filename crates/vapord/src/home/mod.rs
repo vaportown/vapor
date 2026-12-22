@@ -1,0 +1,132 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The daemon's half of Vapor's one screen. `vapor_proto::home` says what travels.
+//!
+//! Each file here reads one part of the screen and carries out that part's requests. When a
+//! part's data changes, its code calls [`touch`]. The feed then reads every part again and
+//! sends what differs, so no part needs to work out its own changes.
+
+pub(crate) mod actions;
+mod feed;
+pub(crate) mod missions;
+pub(crate) mod models;
+pub(crate) mod needs;
+pub(crate) mod sessions;
+pub(crate) mod usage;
+
+use crate::events_v2::Guard;
+use crate::state::DaemonState;
+use axum::{
+    Extension, Json, Router,
+    extract::{ConnectInfo, DefaultBodyLimit, State},
+    http::HeaderMap,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use std::sync::Arc;
+use vapor_proto::home::{self as wire, Home, HomeReply, HomeRequest, Refusal, Target};
+
+/// Wakes every open feed.
+#[derive(Debug)]
+pub(crate) struct Signal(tokio::sync::watch::Sender<u64>);
+
+impl Default for Signal {
+    fn default() -> Self {
+        Self(tokio::sync::watch::Sender::new(0))
+    }
+}
+
+impl Signal {
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.subscribe()
+    }
+}
+
+/// Something on the screen may have changed. It costs nothing while no screen is open.
+pub(crate) fn touch(state: &DaemonState) {
+    state.home_signal().0.send_modify(|n| *n += 1);
+}
+
+/// Reads every part. The feed sets the version.
+pub(crate) fn read(state: &DaemonState) -> Home {
+    let (groups, sessions, chapters) = sessions::read(state);
+    Home {
+        version: 0,
+        rex: crate::rex_link::status(state),
+        groups,
+        sessions,
+        chapters,
+        needs: needs::read(state),
+        missions: missions::read(state),
+        usage: usage::read(state),
+        models: models::read(state),
+        choices: models::choices(state),
+    }
+}
+
+/// Merge these behind `events_v2::guarded_read`, on the local listener only.
+pub(crate) fn routes() -> Router<DaemonState> {
+    Router::new().route(wire::FEED, get(feed::open)).route(
+        wire::ACT,
+        // A prompt may hold a pasted file.
+        post(act).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+    )
+}
+
+async fn act(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
+    headers: HeaderMap,
+    Json(request): Json<HomeRequest>,
+) -> Response {
+    // A session must never answer its own question or start work as the person.
+    let peer = peer.map(|p| p.0.0);
+    if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
+        return refused;
+    }
+    Json(carry_out(&state, request).await).into_response()
+}
+
+pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> HomeReply {
+    let result = match request {
+        HomeRequest::Start {
+            key,
+            prompt,
+            choice,
+        } => match choice.target {
+            Target::Model(family) => actions::start(state, key, prompt, family, choice).await,
+            Target::Mission => missions::start(state, key, prompt, choice.folder).await,
+        },
+        HomeRequest::Open { session, from } => actions::open(state, session, from).await,
+        HomeRequest::Answer { need, seen, given } => needs::answer(state, need, seen, given).await,
+        HomeRequest::Later { need } => needs::later(state, need).await,
+        HomeRequest::SetDefault { choice } => models::set_default(state, choice).await,
+        HomeRequest::Mission { id, act } => missions::act(state, id, act).await,
+        HomeRequest::Login { id, act } => usage::act(state, id, act).await,
+        HomeRequest::AddLogin { client } => usage::add(state, client).await,
+        HomeRequest::FindClosed { words } => sessions::find_closed(state, words).await,
+    };
+    result.unwrap_or_else(|no| HomeReply::Refused {
+        why: no.0,
+        say: no.1,
+    })
+}
+
+/// Why nothing happened, and the words to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct No(pub(crate) Refusal, pub(crate) String);
+
+impl No {
+    pub(crate) fn new(why: Refusal, say: impl Into<String>) -> Self {
+        Self(why, say.into())
+    }
+
+    /// For the parts that aren't built. Nothing may call it when `rex-first` merges to main.
+    pub(crate) fn not_built() -> Self {
+        Self::new(Refusal::Failed, "This part isn't built.")
+    }
+}
+
+pub(crate) type Reply = Result<HomeReply, No>;

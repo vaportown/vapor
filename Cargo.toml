@@ -16,6 +16,7 @@ members = [
     "crates/vapor-library",
     "crates/vapor-search",
     "crates/vapor-app-core",
+    "crates/vapor-home",
     "crates/vapor-tui",
     "crates/vapord",
     "crates/vapor",
@@ -55,6 +56,7 @@ vapor-device = { version = "0.7.84", path = "crates/vapor-device" }
 vapor-files = { version = "0.7.84", path = "crates/vapor-files" }
 vapor-search = { version = "0.7.84", path = "crates/vapor-search" }
 vapor-app-core = { version = "0.7.84", path = "crates/vapor-app-core" }
+vapor-home = { version = "0.7.84", path = "crates/vapor-home" }
 vapor-tui = { version = "0.7.84", path = "crates/vapor-tui" }
 vapor-view = { version = "0.7.84", path = "crates/vapor-view" }
 vapor-os = { version = "0.7.84", path = "crates/vapor-os" }
