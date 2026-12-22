@@ -50,13 +50,10 @@ The generation identifies the model revision, tokenizer, inference library, inpu
 
 ## Import native prompts
 
-<!-- claim[trail.bundle] -->
 Vapor ships with Trail 0.6.17. Run `vapor trail --version` to check the bundled reader.
 
-<!-- watch[trail.bundle] -->
 If you share an index, upgrade every reader before the first sync. [Trail 0.6.16](https://github.com/vaportown/vapor-trail/releases/tag/v0.6.16) reads older sources again and marks them with parser revision 6. Trail 0.6.15 and the reader bundled with Vapor 0.7.76 refuse to sync or rebuild those sources afterward. Usage totals can fall when a reply matches the mail filter.
 
-<!-- claim[history.import] -->
 Run the command on the host that owns the sessions. The importer verifies the reader's release checksum and checks that the local daemon accepts your request. It uses Python 3.9 or later with SQLite support for reading a write-ahead log (WAL) in read-only mode. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
 
 ```sh
@@ -65,16 +62,12 @@ vapor history import --after "$START_SECONDS" --before "$END_SECONDS"
 
 The default run compares proposed changes with entries in the index and your exclusions. It keeps candidate text in memory. Read the counts of eligible, suppressed, and temporarily unavailable exchanges. Add `--apply` to the same command to admit eligible prompts into this host's private index. The host checks caller identity and registered secrets. Trail verifies each source before supplying a human prompt.
 
-<!-- watch[history.import] -->
 A continued or changed source can be temporarily unavailable. Add `--refresh-changed-sources` to index changed sources once in the temporary snapshot and retry the original exchange IDs. After a rewrite or append, run `vapor trail sync` and import again to pick up new IDs.
 
-<!-- watch[history.import] -->
 Each page contains at most 64 exchanges. If the encoded JSON exceeds 5 MiB, the importer sends smaller requests in order. The host commits each request separately. If an import stops partway through, repeat it with the same time window. The host keeps completed changes and skips matching entries.
 
-<!-- watch[history.import] -->
 When Connections is on, the host also checks each prompt and project name for secrets. Each field must fit in 64 KiB as a JSON string, including quotes and escapes. A field over this limit stops the request with HTTP 503 before the host writes it. Splitting the page cannot shrink a single field.
 
-<!-- watch[history.import] -->
 If Python cannot open the temporary index in read-only mode, use a Python build with read-only SQLite WAL support. On Apple silicon, if you have Homebrew Python installed in its default location, prefix the preview command above with `PATH="/opt/homebrew/bin:$PATH"` and a space. Check the preview before applying changes.
 
 The source-checkout helper’s `--source-counts-only` option measures the native reader's coverage when a host is awaiting an upgrade. It does not create or update a search index. The source-checkout diagnostic and the installed import command print only counts.
@@ -266,13 +259,10 @@ An unavailable completion check returns `state: "unavailable"`. A forgotten sess
 
 ### Read across a switch
 
-<!-- claim[history.timeline] -->
 In Sessions, open the actions menu with the period key and choose **Read chapters**. Press Left to read earlier chapters and Right to return. The provider above an earlier chapter identifies the conversation that supplied its turns. Enter expands that chapter. Originals and attachments are available only for the active conversation.
 
-<!-- claim[history.timeline] -->
 For a client, add `timeline` to the chapter request. Set it to the current `trail_session_id` from the selected record. The reply keeps the active chapters at the top level. Its `earlier` array lists up to four verified local conversations, oldest first, with up to 128 chapters and 256 KiB across the array. Returning to a conversation puts it in the active position once.
 
-<!-- claim[history.timeline] -->
 Each conversation numbers its turns from one. To expand an earlier chapter, send its own `trail_session_id` as `earlier` and its `first_turn` as `expand`. Keep the current `timeline` value. The [example requests and replies](../crates/vapor-proto/fixtures/session-timeline-v1.json) include the result of losing access. Discard that page when its source becomes unavailable.
 
 ## Read summaries for visible sessions
