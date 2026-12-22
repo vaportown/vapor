@@ -62,7 +62,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - A manager's turn takes effect whole or not at all, and never when the brief or the log changed meanwhile. `[missions.turn]`
 - One start opens one pane, even after a crash. `[missions.start-once]`
 - A mission's sessions and its manager can run on any client. `[missions.any-client]`
-- The last login with room keeps 10% for managers. `[missions.reserve]`
+- While a mission is active, the last login with room keeps 10% for managers, and a session uses that only after you press Enter in it. `[missions.reserve]`
 - When every login is empty, missions wait and go on at the first reset. `[missions.wait]`
 - A paused or archived mission starts nothing. `[missions.stop]`
 
