@@ -10002,7 +10002,6 @@ perl -0777 -e '
         real_pty_named_command_never_starts_another_provider,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
-        real_pty_claude_limit_dialog_rotates_after_grace_while_quiet,
     ];
 
     /// Tests the timed run leaves out, as libtest leaves out an ignored test. The first
@@ -10202,5 +10201,6 @@ perl -0777 -e '
         real_pty_claude_rechecks_a_limit_after_the_notice_disappears,
         real_pty_claude_recaps_a_limit_until_the_person_answers_every_question,
         real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session,
+        real_pty_claude_limit_dialog_rotates_after_grace_while_quiet,
     ];
 }

@@ -541,9 +541,9 @@
   },
   "release.archive": {
     "assessment": "supported",
-    "date": "2026-12-21",
-    "evidence": "CI run 50723993956 measured 24,379,432 bytes on GNU x86-64. Run 50730073704 measured 25,691,840 bytes on musl x86-64, 1,728 bytes above the previous limit. The repository sync tool produced 23.5 and 24.75 MiB respectively. Matched both selectors and the release table, retaining total and time limits. The real archive checker passed 36 synthetic size boundary cases over all targets and both modes. It accepted the measured sizes and each exact byte limit, then rejected independent one-byte excesses.",
-    "fingerprint": "5ab8579cb7694bb2b3c5b4288a6bc0b2976e66a93847882684a1eb86547f5625"
+    "date": "2026-12-22",
+    "evidence": "Updated Linux ARM64 (musl) runtime ceiling to 20 MiB in docs/mission-delivery.md and budgets.json from CI run 51100976857.",
+    "fingerprint": "56067bdd5dfeb0bb5140990584cf6cbf945184085ee33476ba866239c4c98f56"
   },
   "release.shares": {
     "assessment": "supported",
