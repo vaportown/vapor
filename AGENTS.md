@@ -58,13 +58,9 @@ Before planning public guides, articles, comparisons, or marketing copy, read th
 
 ---
 
-## Names and required behaviour (`vapor-spec`)
+## What Vapor must do
 
-- [`vaportown/vapor-spec`](https://github.com/vaportown/vapor-spec) defines the name of each Vapor concept and the behaviour each product must show. `.spec/` pins one commit of it, and `.spec/repo.json` lists the components this repository implements: core, tui, plugins, trail, forum, ui, and trail-ui. Use the glossary's words in new code, interface text, and documents: a harness is one AI subscription set up on a machine, a session is one conversation with a harness, a trail is the portable record of a session, and fuel is the normalized cost.
-- Cite the statement a change implements or tests with a marker comment. The vapor-spec README shows the form. Run `cumulus spec show trail.identity.one-per-session` to read the pinned rule for a session’s trail.
-- With a trusted vapor-spec clone beside this repository, run `cumulus spec check --verify-pin ../vapor-spec --diff-base origin/main`. It compares `.spec/index.json` with the index at the commit in `.spec/lock.json`. A local checksum alone can miss a change to the commit.
-- CI runs the spec check on every pull request, in the `changes` job that `Required` depends on. It fails when a change adds a use of a name the glossary retired (the counts in `.spec/ledger.json` may only fall), cites a statement that does not exist, or edits the pinned copy. Before pushing, run `VAPOR_SPEC_REQUIRE_LEDGER=true VAPOR_SPEC_DIR=../vapor-spec sh ../vapor-spec/tool/ci-check.sh origin/main` with the trusted clone. This gate runs the checker from the pinned commit. Stage the changed files and run `cumulus spec ledger --tighten` to record newly verified statements and lower counts. Review the ledger diff. CI rejects a missing gain or the removal of a verified statement from the base ledger.
-- Never edit `.spec/index.json` or `.spec/lock.json` by hand, and never raise a count in `.spec/ledger.json`. An exception in `.spec/repo.json` needs a reason a reviewer would accept. The exceptions for `crates/`, `scripts/`, `proofs/`, the TLA+ models and their trace validator, and the example plugins end when the rename plan reaches their identifiers and wire names; documents stay counted.
+[`SPEC.md`](SPEC.md) says what Vapor does, in at most sixty sentences. Read it first. A change that makes a sentence false changes the sentence too. A test that proves a sentence names it in a comment, `// [queue.answer-once]`, or starts its own name with it, `queue_answer_once_after_a_lost_reply`. `python3 scripts/spec.py` lists the sentences without a test.
 
 ---
 
