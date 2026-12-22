@@ -248,18 +248,17 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(CertificateDer::from(
-                include_bytes!("../../vapor-view/tests/fixtures/turn-test-ca.der").to_vec(),
+                include_bytes!("../tests/fixtures/turn-test-ca.der").to_vec(),
             ))
             .expect("valid test CA");
         roots
     }
 
     fn test_server_config(provider: CryptoProvider) -> Arc<ServerConfig> {
-        let cert = CertificateDer::from(
-            include_bytes!("../../vapor-view/tests/fixtures/turn-test-leaf.der").to_vec(),
-        );
+        let cert =
+            CertificateDer::from(include_bytes!("../tests/fixtures/turn-test-leaf.der").to_vec());
         let key = PrivateKeyDer::Pkcs8(
-            include_bytes!("../../vapor-view/tests/fixtures/turn-test-leaf.key.der")
+            include_bytes!("../tests/fixtures/turn-test-leaf.key.der")
                 .to_vec()
                 .into(),
         );

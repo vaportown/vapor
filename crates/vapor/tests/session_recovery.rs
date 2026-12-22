@@ -77,7 +77,7 @@ async fn a_running_session_without_access_is_not_told_to_resume_itself() {
         .env("VAPOR_SESSION_ID", "fixture")
         .env("VAPOR_DAEMON_URL", "http://127.0.0.1:1")
         .current_dir(home.path())
-        .args(["files", "ls"])
+        .args(["history", "auto-summaries", "check"])
         .output()
         .await
         .unwrap();
