@@ -79,8 +79,6 @@ pub mod portable_app;
 pub mod reading;
 mod registry_store;
 pub mod replication;
-#[cfg(feature = "sealed-sync")]
-pub mod sealed;
 pub mod shepherd;
 #[cfg(target_env = "musl")]
 pub mod sqlite_alloc;
