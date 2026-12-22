@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vapor_home::link::{FromDaemon, Link};
 use vapor_home::run::{Options, run};
 use vapor_home::sample;
@@ -297,4 +297,48 @@ fn each_key_costs_one_small_frame_and_nothing_else_is_written() {
     assert!(each < 300, "{each} bytes for a frame");
     window.press(b"\x03");
     window.end().is_as_before("Ok(Quit)");
+}
+
+/// Prints the two times that `budgets.json` limits:
+/// `cargo test --release -p vapor-home --test terminal -- --ignored --nocapture`
+#[test]
+#[ignore = "It times the screen, which says nothing about a debug build."]
+fn time_the_first_frame_and_each_key() {
+    let folder = tempfile::tempdir().unwrap();
+    let saved = folder.path().join("screen.json");
+    let ask = |window: &mut Window| {
+        window.press(b"\x03");
+        window.until_shown(QUIT);
+    };
+    // The first run leaves a busy screen for the others.
+    let mut window = Window::open("busy", 80, 30, Some(&saved));
+    window.until_shown("missions");
+    ask(&mut window);
+    window.press(b"\x03");
+    window.end();
+    let (mut first, mut keys) = (Vec::new(), Vec::new());
+    for _ in 0..40 {
+        let start = Instant::now();
+        let mut window = Window::open("silent", 80, 30, Some(&saved));
+        window.until("a frame", |w| w.frames() == 1);
+        first.push(start.elapsed());
+        window.until("the questions", |w| w.count("a=q") == 1);
+        for _ in 0..10 {
+            ask(&mut window);
+            let (frames, start) = (window.frames(), Instant::now());
+            window.press(b"\x1b[C");
+            window.until("a frame", |w| w.frames() > frames);
+            keys.push(start.elapsed());
+        }
+        ask(&mut window);
+        window.press(b"\x03");
+        window.end();
+    }
+    let p95 = |mut times: Vec<Duration>| {
+        times.sort_unstable();
+        times[times.len() * 95 / 100].as_secs_f64() * 1_000.0
+    };
+    let (first, keys) = (p95(first), p95(keys));
+    println!("PERF_METRIC home_first_frame_ms_p95={first:.2}");
+    println!("PERF_METRIC home_key_to_frame_ms_p95={keys:.2}");
 }

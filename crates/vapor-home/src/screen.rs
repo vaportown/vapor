@@ -659,3 +659,5 @@ fn speak(head: &mut Vec<Line>, words: &str, width: u16) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod whole;
