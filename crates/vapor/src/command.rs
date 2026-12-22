@@ -2315,13 +2315,18 @@ async fn run_provider(
             return Err("This task does not name a native Claude resume.".into());
         }
         match resume_from(&task)? {
-            Some(_) if provider != ProviderKind::Claude => {
-                return Err("A native Claude resume requires the Claude provider.".into());
+            Some(_) if provider != task.provider => {
+                return Err("A resume requires the client that held the conversation.".into());
             }
             Some(resume) => {
-                // Resuming keeps the conversation on Claude, whichever account leases.
+                // The conversation stays with its client, whichever harness leases.
                 config.allow_cross_provider = false;
                 config.resume = Some(resume);
+                config.initial_prompt = task
+                    .facets
+                    .get(vapor_proto::RESUME_FACET)
+                    .and_then(|resume| resume["prompt"].as_str())
+                    .map(str::to_owned);
             }
             None => config.initial_prompt = Some(task.prompt),
         }
@@ -2874,6 +2879,7 @@ async fn run_provider(
 }
 
 /// The conversation a session record launched to resume another names, when it is one.
+/// Its `prompt`, when it has one, goes to the client after the resume.
 /// A record meant to resume that names none usable is refused rather than started on its
 /// placeholder prompt.
 fn resume_from(
@@ -2885,16 +2891,14 @@ fn resume_from(
     let id = facet.get("id").and_then(|v| v.as_str());
     let account = facet.get("account_id").and_then(|v| v.as_str());
     match (id, account) {
-        (Some(id), Some(account))
-            if task.provider == ProviderKind::Claude && vapor_proto::is_conversation_id(id) =>
-        {
+        (Some(id), Some(account)) if vapor_proto::is_conversation_id(id) => {
             Ok(Some(crate::swap::ResumeConversation {
                 id: id.to_owned(),
                 account: vapor_proto::AccountId(account.to_owned()),
             }))
         }
         _ => Err(format!(
-            "Session `{}` was opened to resume a Claude conversation it does not name",
+            "Session `{}` was opened to resume a conversation it does not name",
             task.id
         )),
     }
