@@ -125,6 +125,18 @@ fn closed(state: &DaemonState, words: &str) -> (Vec<Session>, Vec<Chapter>) {
     (sessions, chapters)
 }
 
+/// Every chapter of these sessions, closed ones too.
+pub(crate) fn chapters_of(state: &DaemonState, tasks: &[TaskRecord]) -> Vec<Chapter> {
+    let (sessions, ids): (Vec<_>, Vec<_>) = tasks
+        .iter()
+        .filter_map(|task| Some((&task.id, conversation(task)?)))
+        .unzip();
+    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+    let lanes = state.home_kept().lanes(state, &ids);
+    let each = sessions.into_iter().zip(&lanes);
+    each.flat_map(|(id, lane)| lane.chapters(id)).collect()
+}
+
 /// The title that people read for this session, wherever it appears.
 pub(crate) fn title(state: &DaemonState, task: &TaskRecord) -> String {
     Panes::of(rex_link::layout(state).as_deref()).title(task)
@@ -340,14 +352,18 @@ impl Lane {
         if !self.newest.is_empty() {
             session.summary = self.newest.clone();
         }
+        chapters.extend(self.chapters(&session.id));
+    }
+
+    fn chapters(&self, session: &str) -> impl Iterator<Item = Chapter> {
         let numbered = self.chapters.iter().zip(1..);
-        chapters.extend(numbered.map(|(chapter, number)| Chapter {
-            session: session.id.clone(),
+        numbered.map(move |(chapter, number)| Chapter {
+            session: session.to_owned(),
             number,
             title: chapter.title.clone(),
             summary: chapter.summary.clone(),
             at: chapter.at,
-        }));
+        })
     }
 
     /// Whether every word is in the title or in a chapter. In a title, the letters of a word
@@ -469,7 +485,7 @@ fn is_here(state: &DaemonState, task: &TaskRecord) -> bool {
         .is_none_or(|host| host == state.host_id())
 }
 
-fn state_of(task: &TaskRecord) -> SessionState {
+pub(crate) fn state_of(task: &TaskRecord) -> SessionState {
     // The program in a closed pane runs on for a minute, so that Rex can bring the pane back.
     if actions::ended(task).is_some() {
         return SessionState::Closed;

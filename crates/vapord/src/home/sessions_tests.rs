@@ -389,6 +389,21 @@ fn withdrawn_text_is_gone_at_the_next_read() {
 // ---- Closed sessions ----
 
 #[test]
+fn the_chapters_of_a_closed_session_can_be_read() {
+    let book = Book::new();
+    let mut worker = task("worker");
+    worker.state = TaskState::Exited;
+    let id = book.talk(&mut worker, 1);
+    book.write(&id, 1, "Find the race", None);
+    assert!(book.chapters().is_empty());
+
+    // The first one has no conversation so far.
+    let chapters = chapters_of(&book.state, &[task("new"), worker]);
+    let of: Vec<_> = chapters.iter().map(|c| (&*c.session, &*c.title)).collect();
+    assert_eq!(of, [("worker", "Find the race")]);
+}
+
+#[test]
 fn closed_sessions_are_found_by_title_and_chapter() {
     let book = Book::new();
     let add = |id: &str, title: &str, talk: u32, at: Secs, doing: TaskState| {
