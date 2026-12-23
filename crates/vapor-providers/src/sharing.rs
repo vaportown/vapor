@@ -374,8 +374,13 @@ impl<'a> Login<'a> {
             .iter()
             .any(|name| place == Path::new(name));
         if !usable || (!always && !there.exists()) {
+            let own = self.folder.join(BEFORE).join(place);
+            let comes_back = !usable && is_there(&own) && (ours || !is_there(&here));
             if ours {
-                return fs::remove_file(&here);
+                fs::remove_file(&here)?;
+            }
+            if comes_back {
+                return fs::rename(own, here);
             }
             if taken && usable && everything && !plugin {
                 return self.put_aside(place, BEFORE);
@@ -407,9 +412,22 @@ impl<'a> Login<'a> {
     }
 
     /// Whether both logins can have one thing at `place`. Settings of either that name an
-    /// account, a key, or another service stay with their login. An error when they can't be
-    /// read, because somebody writes them right now or made a mistake in them.
+    /// account, a key, or another service stay with their login, and so do settings that keep
+    /// conversations longer, and the hooks that they name. An error when they can't be read,
+    /// because somebody writes them right now or made a mistake in them.
     fn usable(&self, place: &Path) -> io::Result<bool> {
+        let (here, ours) = (self.folder.join(place), self.is_ours(place));
+        let own = match ours || !is_there(&here) {
+            true => self.folder.join(BEFORE).join(place),
+            false => here,
+        };
+        let is_hook = place == Path::new("hooks") || place == Path::new("hooks.json");
+        if is_hook && is_there(&own) {
+            return self.usable(Path::new(match self.client {
+                ProviderKind::Claude => "settings.json",
+                _ => "config.toml",
+            }));
+        }
         if !is_settings(place) {
             return Ok(true);
         }
@@ -433,7 +451,11 @@ impl<'a> Login<'a> {
                 return Ok(false);
             }
         }
-        Ok(true)
+        // Claude Code deletes conversations that are older than its settings say.
+        let first = days(&self.from.join(place)).unwrap_or(USUAL_DAYS);
+        let has_some = !ours && self.folder.join("projects").is_dir();
+        let own = days(&own).or(has_some.then_some(USUAL_DAYS));
+        Ok(self.client != ProviderKind::Claude || own.is_none_or(|own| own <= first))
     }
 
     /// Whether `place` has the link that [`share`] makes.
@@ -542,6 +564,15 @@ impl<'a> Login<'a> {
         let _ = fs::remove_dir(before.join(place));
         Ok(())
     }
+}
+
+/// After how many days Claude Code deletes a conversation without a word about it.
+const USUAL_DAYS: u64 = 30;
+
+fn days(settings: &Path) -> Option<u64> {
+    let text = fs::read_to_string(settings).ok()?;
+    let settings: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    Some(settings["cleanupPeriodDays"].as_u64().unwrap_or(USUAL_DAYS))
 }
 
 /// Whether the clients also write this file themselves.

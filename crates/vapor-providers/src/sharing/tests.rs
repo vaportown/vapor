@@ -868,6 +868,112 @@ fn a_memory_folder_that_the_person_chose_stays() {
     assert!(!added(&[], &["--settings", chosen]));
 }
 
+/// Claude Code deletes conversations after 30 days, or after as many as its settings say.
+#[test]
+fn a_login_keeps_its_conversations_as_long_as_before() {
+    let place = "settings.json";
+    let settings = |days: Option<u64>| {
+        let days = days.map(|days| ("cleanupPeriodDays", days));
+        serde_json::to_string(&BTreeMap::from_iter(days)).unwrap()
+    };
+    let shares = |two: &Two| two.links().contains(&place.to_owned());
+    for (own, first, one_file) in [
+        (Some(3_650), None, false),
+        (Some(20), Some(7), false),
+        (None, Some(7), false),
+        (Some(20), None, true),
+        (Some(90), Some(90), true),
+        (None, Some(365), true),
+    ] {
+        let (own, first) = (settings(own), settings(first));
+        let two = Two::claude(&[(place, &first)], &[(place, &own)]);
+        two.share().unwrap();
+        two.refresh();
+        assert_eq!(shares(&two), one_file, "{own} and {first}");
+        let counts = if one_file { &first } else { &own };
+        assert_eq!(read(&two.second, place), *counts);
+        two.undo();
+        assert_eq!(read(&two.second, place), own);
+    }
+
+    // Without settings of its own, it keeps them for 30 days, if it has any.
+    let first = settings(Some(7));
+    for (has, one_file) in [("projects/-work/a.jsonl", false), ("history.jsonl", true)] {
+        let two = Two::claude(&[(place, &first)], &[(has, "{}")]);
+        two.share().unwrap();
+        write(&two.second, &[("projects/-work/b.jsonl", "{}")]);
+        two.refresh();
+        assert_eq!(shares(&two), one_file, "{has}");
+    }
+
+    // An earlier version put the login's own settings aside.
+    let own = settings(Some(3_650));
+    let two = Two::claude(&[(place, "{}")], &[(place, "{}")]);
+    two.share().unwrap();
+    assert!(shares(&two));
+    fs::write(two.second.join("before-sharing").join(place), &own).unwrap();
+    two.refresh();
+    assert_eq!(read(&two.second, place), own);
+}
+
+/// Settings that stay with their login name scripts in its own folder.
+#[test]
+fn a_login_that_keeps_its_settings_keeps_its_hooks() {
+    let claude = [
+        r#"{"cleanupPeriodDays":365,"hooks":{}}"#,
+        r#"{"apiKeyHelper":"/bin/key","hooks":{}}"#,
+    ];
+    let codex = [
+        "model_provider = \"work\"",
+        "openai_base_url = \"https://work.test\"",
+    ];
+    for (client, settings, texts) in [
+        (ProviderKind::Claude, "settings.json", claude),
+        (ProviderKind::Codex, "config.toml", codex),
+    ] {
+        for own in texts {
+            let mine = [
+                (settings, own),
+                ("hooks/guard.sh", "Guard."),
+                ("hooks.json", "{}"),
+            ];
+            let hooks = [("hooks/other.sh", "Other."), ("hooks.json", "[]")];
+            for first in [&hooks[..], &[]] {
+                let two = Two::new(client, first, &mine);
+                two.share().unwrap();
+                for (place, text) in mine {
+                    assert_eq!(read(&two.second, place), text, "{own}");
+                }
+            }
+        }
+    }
+    // A login without hooks has those of the first one all the same.
+    let own = [("config.toml", codex[0])];
+    let two = Two::codex(&[("hooks.json", "[]")], &own);
+    two.share().unwrap();
+    assert_eq!(read(&two.second, "hooks.json"), "[]");
+}
+
+#[test]
+fn hooks_come_back_with_the_settings_that_name_them() {
+    let own = r#"{"hooks":{}}"#;
+    let first = [("settings.json", "{}"), ("hooks/other.sh", "Other.")];
+    let two = Two::claude(
+        &first,
+        &[("settings.json", own), ("hooks/guard.sh", "Guard.")],
+    );
+    let before = files(&two.second);
+    two.share().unwrap();
+    assert_eq!(read(&two.second, "hooks/other.sh"), "Other.");
+    let key = r#"{"apiKeyHelper":"/bin/key"}"#;
+    fs::write(two.first.join("settings.json"), key).unwrap();
+    two.refresh();
+    assert_eq!(read(&two.second, "settings.json"), own);
+    assert_eq!(read(&two.second, "hooks/guard.sh"), "Guard.");
+    two.undo();
+    assert_eq!(files(&two.second), before);
+}
+
 #[test]
 fn a_start_leaves_out_servers_that_would_end_it() {
     let good = r#"{"mcpServers": {"notes": {"command": "notes"}}}"#;
