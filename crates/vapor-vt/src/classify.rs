@@ -490,8 +490,8 @@ pub fn claude_limited_model_lines(lines: &[String]) -> Option<LimitedModel> {
     claude_screen::limited_model(lines)
 }
 
-/// Claude Code's limit menu, when the screen ends in it: where the pointer is and where
-/// the choice to wait here is. A screen between frames shows no menu.
+/// Where to move the pointer to wait for Claude Code's automatic continuation.
+/// A limit dialog can lack this choice. It then yields no keyboard action.
 #[must_use]
 pub fn read_claude_limit_menu(screen: &VtScreen) -> Option<LimitMenu> {
     if !settled(screen) {

@@ -808,10 +808,8 @@ fn limit_choice(line: &str) -> Option<(LimitChoice, Option<usize>)> {
     })
 }
 
-/// Claude's limit choices are distinguished by the two wait actions, numbered first and
-/// second. The choices after them vary with the plan (switching models, adding funds,
-/// upgrading), and there may be none. Only the final numbered menu is read, so quoted
-/// refusal text and the wording of a payment offer cannot trigger it.
+/// The first stop choice identifies Claude's limit menu even on plans without
+/// automatic continuation. Only read the final numbered menu and its key hints.
 pub(crate) fn model_limit_menu(lines: &[String]) -> bool {
     model_limit_parts(lines).is_some()
 }
@@ -839,9 +837,9 @@ impl LimitMenu {
     }
 }
 
-/// Claude's limit menu at the foot of the screen, read as [`LimitMenu`].
+/// Only a unique automatic wait choice gives Vapor a target for the keyboard.
 pub(crate) fn limit_menu(lines: &[String]) -> Option<LimitMenu> {
-    model_limit_parts(lines).map(|(_, selected)| LimitMenu { selected, wait: 1 })
+    model_limit_parts(lines)?.1
 }
 
 /// The model a limit stopped, as Claude's model-limit menu names it.
@@ -947,9 +945,8 @@ fn is_limit_menu_hint(footer: &[String]) -> bool {
     (2..=4).contains(&count) && has_confirm && has_cancel
 }
 
-/// The block of rows right above Claude's model-limit choices (empty when there is none)
-/// and the choice the pointer is on, when the screen ends in that menu.
-fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
+/// The heading above Claude's limit choices and, when available, the way to wait here.
+fn model_limit_parts(lines: &[String]) -> Option<(&[String], Option<LimitMenu>)> {
     const STOP: &str = "Stop and wait for limit to reset";
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     // Only the footer and its adjacent choices matter. A small window can wrap each label
@@ -961,11 +958,11 @@ fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
         return None;
     }
     let block = blocks.next()?;
-    let mut choices: Vec<LimitChoice> = Vec::with_capacity(LIMIT_CHOICES);
+    let mut choices: Vec<LimitChoice> = Vec::with_capacity(block.len());
     for line in block {
         let (row, number) = limit_choice(line)?;
         if let Some(number) = number {
-            if number != choices.len() + 1 || number > LIMIT_CHOICES {
+            if number != choices.len() + 1 {
                 return None;
             }
             choices.push(row);
@@ -980,19 +977,26 @@ fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
             previous.label.push_str(&row.label);
         }
     }
-    let [first, second, ..] = choices.as_slice() else {
+    let [first, _, ..] = choices.as_slice() else {
         return None;
     };
     let selected = choices.iter().position(|choice| choice.selected)?;
-    (choices.iter().all(|choice| choice.column == first.column)
-        && eq_norm_compact_rows(&[first.label.as_str()], STOP)
-        && waits_here(&second.label)
-        && choices.iter().filter(|choice| choice.selected).count() == 1)
-        .then(|| (blocks.next().unwrap_or(&[]), selected))
+    if !eq_norm_compact_rows(&[first.label.as_str()], STOP)
+        || choices.iter().any(|choice| choice.column != first.column)
+        || choices.iter().filter(|choice| choice.selected).count() != 1
+    {
+        return None;
+    }
+    let mut waits = choices
+        .iter()
+        .enumerate()
+        .filter(|(_, choice)| waits_here(&choice.label));
+    let menu = match (waits.next(), waits.next()) {
+        (Some((wait, _)), None) => Some(LimitMenu { selected, wait }),
+        _ => None,
+    };
+    Some((blocks.next().unwrap_or(&[]), menu))
 }
-
-/// The most choices Claude's limit menu offers: the two waits and up to three offers.
-const LIMIT_CHOICES: usize = 5;
 
 /// Claude's choice to wait at the limit and continue on its own, in each of the client's
 /// wordings: at a time it names, shortly, or when the limit resets.
@@ -1818,7 +1822,6 @@ mod tests {
         for (row, text) in [
             (2, "   1. Stop and wait for limit to reset"),
             (2, " ❯ 1. Stop"),
-            (3, "   2. Wait here, then continue automatically at"),
             (3, " ❯ 2. Wait here, then continue automatically at 10pm"),
             (4, "   4. Switch to usage credits"),
             (6, " Press any key"),
@@ -1851,7 +1854,8 @@ mod tests {
                 String::new(),
                 " Enter to confirm · Esc to cancel".to_string(),
             ]);
-            model_limit_menu(&rows)
+            assert!(model_limit_menu(&rows));
+            limit_menu(&rows).is_some()
         };
         let funds = ["   3. Add funds to continue with usage credits"];
         for wait in [
@@ -1863,7 +1867,7 @@ mod tests {
         ] {
             assert!(menu(wait, &funds), "{wait}");
         }
-        // The other choices depend on the plan: none, or as many as three.
+        // Other choices depend on the plan and can change with the client.
         let w = "Wait here, then continue automatically when the limit resets";
         assert!(menu(w, &[]));
         assert!(menu(
@@ -1874,7 +1878,7 @@ mod tests {
                 "   5. Upgrade your plan",
             ]
         ));
-        assert!(!menu(
+        assert!(menu(
             w,
             &[
                 "   3. Switch to Opus",
@@ -1883,7 +1887,7 @@ mod tests {
                 "   6. Something else",
             ]
         ));
-        // Cut-off or unknown wait wordings are not the menu.
+        // A cut-off or unknown label must never authorize a key.
         for wait in [
             "Wait here, then continue automatically",
             "Wait here, then continue automatically at",
@@ -1904,6 +1908,97 @@ mod tests {
             " Enter to confirm · Esc to cancel",
         ];
         assert!(model_limit_menu(&screen(&wrapped)));
+    }
+
+    #[test]
+    fn a_free_reset_among_the_choices_doesnt_hide_the_limit_menu() {
+        // Claude Code 2.1.357 adds its free resets to the choices.
+        let state = |choices: &[&str]| {
+            let mut rows = vec!["  What do you want to do?", ""];
+            rows.extend_from_slice(choices);
+            rows.extend_from_slice(&["", "  enter to confirm · esc to cancel"]);
+            crate::classify_claude_code_lines(&screen(&rows))
+        };
+        let stop = "  ❯ 1. Stop and wait for limit to reset";
+        let wait = "    2. Wait here, then continue automatically at Dec 26 at 1:45pm";
+        let limit = crate::ClaudeCodeState::LimitDialog;
+        assert_eq!(
+            state(&[stop, wait, "    3. Switch to usage credits"]),
+            limit
+        );
+        let without_wait = [
+            stop,
+            "    2. Use a weekly reset (1 left, until Jan 3)",
+            "    3. Switch to usage credits",
+        ];
+        let every_choice = [
+            stop,
+            wait,
+            "    3. Switch to Opus",
+            "    4. Use a weekly reset (1 left, until Jan 3)",
+            "    5. Switch to usage credits",
+            "    6. Upgrade your plan",
+        ];
+        for choices in [&without_wait[..], &every_choice[..]] {
+            assert_eq!(state(choices), limit, "{choices:?}");
+        }
+    }
+
+    /// Put Claude Code 2.1.357's admin, funding, and reset labels, then an
+    /// unfamiliar label, in the second position of the recorded menu.
+    #[test]
+    fn a_limit_menu_without_the_choice_to_wait_here_is_a_limit_menu() {
+        for second in [
+            "    2. Ask your admin for more usage",
+            "    2. Add funds to continue with usage credits",
+            "    2. Use a weekly reset (1 left, until Jan 3)",
+            "    2. Another option",
+        ] {
+            let rows = screen(&[
+                "❯ Now do the long task.",
+                "  ⎿  You've hit your weekly limit · resets Dec 26 at 1:45pm (UTC)",
+                "",
+                "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+                "  What do you want to do?",
+                "",
+                "  ❯ 1. Stop and wait for limit to reset",
+                second,
+                "",
+                "  enter to confirm · esc to cancel",
+            ]);
+            assert_eq!(
+                crate::classify_claude_code_lines(&rows),
+                crate::ClaudeCodeState::LimitDialog,
+                "{second}"
+            );
+            assert_eq!(limit_menu(&rows), None, "{second}");
+        }
+    }
+
+    #[test]
+    fn only_one_explicit_wait_choice_can_receive_enter() {
+        let mut rows = screen(&[
+            "  What do you want to do?",
+            "",
+            "    1. Stop and wait for limit to reset",
+            "  ❯ 2. Use a weekly reset (1 left, until Jan 3)",
+            "    3. Wait here, then continue automatically at 10pm",
+            "",
+            "  enter to confirm · esc to cancel",
+        ]);
+        assert_eq!(
+            limit_menu(&rows).unwrap().step_to_wait(),
+            crate::FolderStep::MoveDown
+        );
+        rows[3] = "    2. Use a weekly reset (1 left, until Jan 3)".into();
+        rows[4] = "  ❯ 3. Wait here, then continue automatically at 10pm".into();
+        assert_eq!(
+            limit_menu(&rows).unwrap().step_to_wait(),
+            crate::FolderStep::Confirm
+        );
+        rows[3] = "    2. Wait here, then continue automatically shortly".into();
+        assert!(model_limit_menu(&rows));
+        assert_eq!(limit_menu(&rows), None);
     }
 
     #[test]
@@ -2094,6 +2189,46 @@ mod tests {
             None
         );
         assert_eq!(limited_model(&[]), None);
+    }
+
+    /// Claude Code 2.1.357 names the model above the question, in the conversation.
+    #[test]
+    fn the_model_is_read_from_the_refusal_above_the_limit_menu() {
+        let menu = |refusal: &str, second: &str| {
+            limited_model(&screen(&[
+                "❯ Now do the long task.",
+                refusal,
+                "",
+                "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+                "  What do you want to do?",
+                "",
+                "  ❯ 1. Stop and wait for limit to reset",
+                second,
+                "    3. Switch to usage credits",
+                "",
+                "  enter to confirm · esc to cancel",
+            ]))
+        };
+        for second in [
+            "    2. Wait here, then continue automatically at Dec 25 at 1:46pm",
+            "    2. Ask your admin for more usage",
+        ] {
+            assert_eq!(
+                menu(
+                    "  ⎿  You've hit your Opus limit · resets Dec 25 at 1:46pm (UTC)",
+                    second
+                ),
+                Some(LimitedModel::Named("Opus".to_string()))
+            );
+            // A limit on the whole login names no model.
+            assert_eq!(
+                menu(
+                    "  ⎿  You've hit your weekly limit · resets Dec 25 at 1:46pm (UTC)",
+                    second
+                ),
+                None
+            );
+        }
     }
 
     #[test]
