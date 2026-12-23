@@ -453,6 +453,38 @@ async fn a_limit_in_a_session_uses_a_reset_if_the_week_is_what_ran_out() {
     }
 }
 
+// [limit.wait] An open session meter says nothing about the week.
+#[tokio::test(start_paused = true)]
+async fn only_a_verified_current_week_can_clear_the_limit() {
+    let scene = Scene::new(10_000).await;
+    scene.state.note_login_limit(&scene.id).await;
+    let row = scene.state.account(&scene.id).await.unwrap();
+    assert!(matches!(row.readiness, AccountReadiness::Limited { .. }));
+    let mut report = reading(&lock(&scene.account));
+    report.snapshot.five_hour = Some(QuotaWindow {
+        used: BasisPoints::ZERO,
+        resets_at_secs: Some(report.snapshot.observed_at_secs + HOUR),
+        window_secs: 5 * HOUR,
+    });
+    let mut missing = report.clone();
+    missing.snapshot.weekly = None;
+    let mut expired = report.clone();
+    expired.snapshot.weekly.as_mut().unwrap().resets_at_secs = Some(0);
+    report.snapshot.weekly.as_mut().unwrap().used = BasisPoints::ZERO;
+    report.reset_meter_verified = false;
+    for reply in [missing, expired, report] {
+        lock(&scene.state.resets().stand_in)
+            .as_mut()
+            .unwrap()
+            .reading = Arc::new(move || (ORG.into(), reply.clone()));
+        scene.state.confirm(&row, ORG, BasisPoints::FULL, "").await;
+        let after = scene.state.account(&scene.id).await.unwrap();
+        assert_eq!(after.readiness, row.readiness);
+        assert_eq!(after.usage, row.usage);
+        assert_eq!(scene.items().len(), 1);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_person_claims_when_they_like() {
     let scene = Scene::new(4_000).await;
