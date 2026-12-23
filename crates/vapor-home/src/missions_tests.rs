@@ -569,7 +569,7 @@ fn a_phone_shows_the_state_or_the_next_check() {
     let shown = draw(&part, &home, 38);
     assert!(shown.contains("Ship 0.8  1 worker\n"), "{shown}");
     assert!(shown.contains("Docs  check Thu 10am\n"), "{shown}");
-    let mut waits = |minutes| {
+    let mut waits = |minutes: Secs| {
         let until = Some(NOW + minutes * 60);
         home.missions[2].state = MissionState::WaitingForUsage { until };
         [draw(&part, &home, 38), draw(&part, &home, 76)]
