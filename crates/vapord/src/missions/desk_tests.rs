@@ -2168,6 +2168,123 @@ fn an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_whe
     assert!(!copy.exists());
 }
 
+// ---- A second look at the rules ----
+
+// [missions.recover]
+#[test]
+fn a_worker_whose_merged_worktree_is_gone_gets_one_again_for_its_next_work() {
+    let bed = Bed::new();
+    let app = repository(&bed);
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    let folder = || PathBuf::from(bed.stand.state.get_task(&worker).unwrap().cwd);
+    let copy = folder();
+    std::fs::write(copy.join("a.txt"), "new\n").unwrap();
+    git(&copy, &["add", "-A"]);
+    git(&copy, &["commit", "-qm", "Add a"]);
+    bed.finish(&worker, "Done.");
+    let end = json!([{"do": "stop", "session": "w1"}]);
+    bed.clients([says("w1 is done.", bed.now() + DAY, end)]);
+    bed.wait(60);
+    git(&app, &["merge", "-q", &format!("vapor/{id}/w1")]);
+    bed.wait(600);
+    assert!(!copy.exists(), "its work is merged");
+
+    let tell = Act::Tell {
+        session: "w1".into(),
+        text: "Add b too.".into(),
+    };
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell).unwrap();
+    bed.run();
+    assert_eq!(bed.panes().len(), 2, "it opens again");
+    let (to, said) = bed.stand.world().said.last().unwrap().clone();
+    assert!(to == worker && said.contains("Add b too."), "{to}: {said}");
+    assert!(
+        folder().join(".git").is_file(),
+        "Rex was asked for a pane in {:?}, which is gone",
+        folder()
+    );
+}
+
+/// What Claude Code says when a proxy answers with a page.
+#[test]
+fn a_manager_that_fails_with_a_web_page_waits_and_asks_the_person() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let page = "API Error: 502 <html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n\
+                <center><h1>502 Bad Gateway</h1></center>\r\n</body>\r\n</html>\r\n";
+    let page = json!({"type": "result", "subtype": "success", "is_error": true, "result": page});
+    bed.clients((0..20).map(|_| format!("cat <<'END'\n{page}\nEND")));
+    for _ in 0..30 {
+        bed.wait(60);
+    }
+    let asked = bed.db().mission_questions(&id).unwrap();
+    assert_eq!(
+        (bed.turns().len(), asked.len()),
+        (3, 1),
+        "after three failures it waits, and the person hears of it"
+    );
+}
+
+#[test]
+fn six_permission_choices_dont_keep_a_result_from_the_manager_for_an_hour() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    for _ in 0..6 {
+        bed.wait(5 * 60);
+        bed.db()
+            .mission_permission(&worker, true, bed.now())
+            .unwrap();
+    }
+    bed.wait(60);
+    let turns = bed.turns().len();
+    bed.finish(&worker, "The test passes.");
+    bed.wait(60);
+    bed.wait(60);
+    assert_eq!(bed.log(&id, EntryKind::Result), ["The test passes."]);
+    assert_eq!(
+        bed.turns().len(),
+        turns + 1,
+        "{turns} turns ran, and the result waits: {}",
+        bed.mission(&id).0.status_line
+    );
+}
+
+/// An update knows one more stage of a worker. It is rolled back, and comes again.
+#[test]
+fn a_mission_that_an_older_vapor_couldnt_read_goes_on_or_asks_the_person() {
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let mut bed = Bed::new();
+    let id = bed.works("Uploads");
+    let ours = bed.db().managed_mission(&id).unwrap().unwrap().manager;
+    let mut newer: Value = serde_json::from_str(&ours).unwrap();
+    newer["workers"][0]["stage"] = json!("resting");
+    let path = bed.desk.state.database_path().unwrap();
+    let write = |manager: &str| {
+        let sql = SqliteConn::open_file(&path).unwrap();
+        let change = "UPDATE missions SET manager=?1 WHERE id=?2";
+        sql.execute(change, &[manager.into(), id.as_str().into()])
+            .unwrap();
+    };
+    write(&newer.to_string());
+    bed.restart();
+    bed.wait(60);
+    write(&ours);
+    bed.restart();
+    for _ in 0..3 {
+        bed.wait(DAY);
+    }
+    let mission = bed.mission(&id).0;
+    let asked = bed.db().needs_you().unwrap();
+    assert!(
+        mission.status == Status::Active || !asked.is_empty(),
+        "it stopped for good, and nobody heard of it: {}",
+        mission.status_line
+    );
+}
+
 /// One turn of a real client, to see by hand whether its installed version takes our options and
 /// gives an answer that counts. The mission is made up and lives in a temporary folder, but the
 /// turn uses up a little of the login. VAPOR_TEST_TURN is `claude`, `codex`, or `antigravity`
