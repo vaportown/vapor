@@ -500,6 +500,9 @@ fn a_rollout_says_in_its_first_line_whom_it_helps() {
     write("c.jsonl", &[other]);
     write("d.jsonl.zst", &[]);
     write("e.jsonl", &[]);
+    // A folder that is as old as this isn't listed again without a reason.
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    File::open(&day).unwrap().set_modified(past).unwrap();
     let mut helpers = Helpers::default();
     let reader = Reader::new(Writer::Codex, OWN);
     let mut look = || {
