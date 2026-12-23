@@ -79,7 +79,16 @@ fn a_reply_from_another_window_is_the_persons_own_step() {
             action
         };
         step(&mut inbox, Duration::ZERO, true);
-        inbox.offer(InboxMessage::simple(id, "Go on."));
+        let mut message = InboxMessage::simple(id, "Go on.");
+        // The person's words name the client that they are for.
+        message.selection_binding =
+            theirs.then(|| vapor_proto::selection_effects::SelectionBinding {
+                pid: std::process::id(),
+                child_pid: 41,
+                provider: ProviderKind::Claude,
+                payer: "sample".into(),
+            });
+        inbox.offer(message);
         let typed = step(&mut inbox, pace.idle_settle, true);
         assert!(matches!(typed, InboxAction::Type(_)), "{typed:?}");
         assert!(!runner.limit_progress(&status()).unwrap().person_typed);

@@ -1285,7 +1285,8 @@ mod tests {
             let request = AdoptSessionRequest {
                 native_session_id: None,
                 pid,
-                host_id: None,
+                // The daemon only watches the programs of its own Mac.
+                host_id: Some(state.host_id().clone()),
                 session_id: SessionId(session.into()),
                 account_id: AccountId("claude:a".into()),
                 provider: ProviderKind::Claude,
