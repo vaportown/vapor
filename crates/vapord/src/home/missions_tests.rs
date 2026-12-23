@@ -855,7 +855,9 @@ async fn the_person_and_the_chat_start_and_stop_workers() {
         effort: None,
     };
     let named = |name: &str| Said::Worker { name: name.into() };
-    let tests = begin("Write the tests.", Some(Family::Sol));
+    let weak = begin("Write the tests.", Some(Family::Sol));
+    assert!(refused(&ask(&state, &chat, &weak).await));
+    let tests = begin("Write the tests.", Some(Family::Astra));
     assert!(refused(&ask(&state, &member, &tests).await));
     assert_eq!(ask(&state, &chat, &tests).await, named("w1"));
     let docs = begin("Write the docs.", None);
@@ -886,7 +888,7 @@ async fn the_person_and_the_chat_start_and_stop_workers() {
         .map(|e| (e.author, e.text))
         .collect();
     let expected = [
-        (Author::Chat, "w1 starts with Sol: Write the tests."),
+        (Author::Chat, "w1 starts with Astra: Write the tests."),
         (Author::Person, "w2 starts with Opus: Write the docs."),
         (Author::Chat, "Told w1: Run them too."),
         (Author::Chat, "Stopped w1."),
