@@ -22,6 +22,10 @@ const FACET: &str = "vapor.browser";
 const MAX_BODY: usize = 48 * 1024;
 const MAX_REQUESTS: usize = 64;
 const PERIOD: Duration = Duration::from_secs(3);
+/// The longest wait for one answer.
+const ANSWER: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
+const PORT: u16 = 7846;
 
 // Only the Mac can supply local Browser requests. Other hosts strip the
 // reserved facet but need no request locks or UI payloads. Tests inject
@@ -46,10 +50,12 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Link {
+    #[serde(skip_serializing_if = "Option::is_none")]
     task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
 }
 
@@ -152,6 +158,8 @@ impl Target {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Pending {
     target: Target,
+    /// As Browser wrote it. It only finds a request by the same words.
+    link: Link,
     kind: Kind,
     request_id: String,
     count: usize,
@@ -159,14 +167,40 @@ struct Pending {
     since_secs: u64,
 }
 
+/// What came of bringing a step's window forward.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Raised {
+    Yes,
+    /// The step is done, or another one waits.
+    Changed,
+    /// Vapor Browser is closed, or a version that can't do this.
+    No,
+}
+
 #[derive(Default)]
 pub(super) struct BrowserNeeds {
     // The Browser caps its snapshot at MAX_REQUESTS. Keep one compact
     // list with the task ID already stored on each pending request.
     waiting: RwLock<Vec<Pending>>,
+    /// A test has a stand-in here, and never asks the person's own browser.
+    #[cfg(test)]
+    pub(super) stand_in: std::sync::OnceLock<u16>,
 }
 
 impl BrowserNeeds {
+    #[cfg(test)]
+    fn port(&self) -> Option<u16> {
+        self.stand_in.get().copied()
+    }
+
+    /// Where Browser listens, when it is the one on this machine.
+    #[cfg(not(test))]
+    fn port(&self) -> Option<u16> {
+        let elsewhere = std::env::var_os("VAPOR_BROWSER_URL")
+            .is_some_and(|url| !url.to_str().is_some_and(endpoint_allowed));
+        (local_requests_supported() && !vapor_os::secrets::TEST_BUILD && !elsewhere).then_some(PORT)
+    }
+
     fn pending(&self, task: &TaskRecord, host: &HostId) -> Option<Pending> {
         if !local_requests_supported() {
             return None;
@@ -263,6 +297,7 @@ impl Poll {
                     // Prefer the shared tab, then the lowest digest. A change
                     // in listing order alone must not raise a second alert.
                     if (!request.shared, &request.request_id) < (!p.shared, &p.request_id) {
+                        p.link = request.link;
                         p.request_id = request.request_id;
                         p.kind = request.kind;
                         p.shared = request.shared;
@@ -271,6 +306,7 @@ impl Poll {
                 } else {
                     next.push(Pending {
                         target: target.clone(),
+                        link: request.link,
                         kind: request.kind,
                         request_id: request.request_id,
                         count: 1,
@@ -332,6 +368,39 @@ impl DaemonState {
             .then(|| need.kind.message())
     }
 
+    /// Names the step in Vapor Browser that this session waits for. Every step has its own name.
+    pub(crate) fn browser_step(&self, task: &TaskRecord) -> Option<String> {
+        let waits = self.inner.runtime.browser.pending(task, self.host_id())?;
+        Some(waits.request_id)
+    }
+
+    /// Brings the window of exactly this step forward. The agent goes on waiting for it.
+    pub(crate) async fn raise_browser_step(&self, task: &TaskRecord, step: &str) -> Raised {
+        let browser = &self.inner.runtime.browser;
+        let waits = browser.pending(task, self.host_id());
+        let Some(waits) = waits.filter(|waits| waits.request_id == step) else {
+            return Raised::Changed;
+        };
+        let Some(port) = browser.port() else {
+            return Raised::No;
+        };
+        #[derive(Deserialize)]
+        struct Reply {
+            ok: bool,
+        }
+        let ask = json!({"focusSessionRequest": {"link": waits.link, "requestId": step}});
+        let reply = tokio::time::timeout(ANSWER, call(port, ask.to_string())).await;
+        let reply = reply.ok().flatten();
+        if reply.is_some_and(|r| serde_json::from_slice(&r).is_ok_and(|r: Reply| r.ok)) {
+            return Raised::Yes;
+        }
+        // It gives one kind of answer for a step that is done and for a call it doesn't know.
+        match tokio::time::timeout(ANSWER, query(port)).await {
+            Ok(Some(left)) if left.iter().all(|left| left.request_id != step) => Raised::Changed,
+            _ => Raised::No,
+        }
+    }
+
     /// Reserve the facet on every outgoing row, including rows from a
     /// legacy event writer. It never grants access to a tab.
     pub(crate) fn present_browser(&self, task: &mut TaskRecord) {
@@ -381,6 +450,11 @@ fn endpoint_allowed(url: &str) -> bool {
 }
 
 async fn query(port: u16) -> Option<Vec<Request>> {
+    decode(&call(port, r#"{"sessionNeeds":{}}"#.into()).await?)
+}
+
+/// The answer to one request. A redirect or a long one counts as none.
+async fn call(port: u16, ask: String) -> Option<Bytes> {
     let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await
         .ok()?;
@@ -392,19 +466,15 @@ async fn query(port: u16) -> Option<Vec<Request>> {
         .header("host", format!("127.0.0.1:{port}"))
         .header("content-type", "application/json")
         .header("connection", "close")
-        .body(Full::new(Bytes::from_static(br#"{"sessionNeeds":{}}"#)))
+        .body(Full::new(Bytes::from(ask)))
         .ok()?;
     let result = async move {
         let response = sender.send_request(request).await.ok()?;
         if response.status() != hyper::StatusCode::OK {
             return None;
         }
-        let body = Limited::new(response.into_body(), MAX_BODY)
-            .collect()
-            .await
-            .ok()?
-            .to_bytes();
-        decode(&body)
+        let body = Limited::new(response.into_body(), MAX_BODY).collect();
+        Some(body.await.ok()?.to_bytes())
     };
     // Drive the connection here so a timeout also drops its socket.
     tokio::pin!(result);
@@ -416,13 +486,7 @@ async fn query(port: u16) -> Option<Vec<Request>> {
 
 impl DaemonState {
     pub(crate) fn start_browser_needs(&self) -> Option<tokio::task::JoinHandle<()>> {
-        if !local_requests_supported()
-            || vapor_os::secrets::TEST_BUILD
-            || std::env::var_os("VAPOR_BROWSER_URL")
-                .is_some_and(|url| !url.to_str().is_some_and(endpoint_allowed))
-        {
-            return None;
-        }
+        let port = self.inner.runtime.browser.port()?;
         let state = self.clone();
         Some(crate::spawn_background(async move {
             let mut poll = Poll::default();
@@ -436,7 +500,7 @@ impl DaemonState {
                 let snapshot = if active.is_empty() {
                     None
                 } else {
-                    tokio::time::timeout(Duration::from_secs(2), query(7846))
+                    tokio::time::timeout(ANSWER, query(port))
                         .await
                         .ok()
                         .flatten()

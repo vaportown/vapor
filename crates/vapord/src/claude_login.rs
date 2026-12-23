@@ -60,6 +60,8 @@ pub(crate) type BrowserFactory = Arc<dyn Fn() -> Box<dyn BrowserTransport> + Sen
 pub(crate) struct LoginNotes {
     readings: StdMutex<BTreeMap<AccountId, Reading>>,
     renewing: StdMutex<BTreeSet<AccountId>>,
+    /// The renewals whose window the person wants to see again.
+    again: StdMutex<BTreeSet<AccountId>>,
     /// The canonical profile folders a renewal holds, so two harness ids that name
     /// one folder never run two logins in it.
     profiles: StdMutex<BTreeSet<PathBuf>>,
@@ -95,6 +97,11 @@ impl LoginNotes {
                 json!({"expires_at_secs": r.expiry.latest, "observed_at_secs": r.observed_at_secs}),
             );
         }
+    }
+
+    /// Vapor tried to renew it and couldn't, so the client's own sign-in is left.
+    pub(crate) fn failed(&self, id: &AccountId) -> bool {
+        lock(&self.failed).contains_key(id)
     }
 
     #[cfg(test)]
@@ -147,6 +154,7 @@ pub(crate) struct RenewGuard {
 
 impl Drop for RenewGuard {
     fn drop(&mut self) {
+        lock(&self.state.claude_logins().again).remove(&self.id);
         lock(&self.state.claude_logins().renewing).remove(&self.id);
     }
 }
@@ -315,7 +323,7 @@ pub(crate) fn settle(state: &DaemonState, key: &str) {
 }
 
 /// What a person can do about any sign-in that Vapor can't renew.
-fn sign_in_yourself(id: &AccountId) -> String {
+pub(crate) fn sign_in_yourself(id: &AccountId) -> String {
     format!(
         "In Usage, open this login and press “Sign in again…”. Or run `vapor harness login {}`.",
         id.0
@@ -688,18 +696,7 @@ pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
     };
     let id = AccountId(harness.to_owned());
     match action {
-        RENEW_ACTION => {
-            let Some(guard) = begin(state, &id) else {
-                return;
-            };
-            let state = state.clone();
-            crate::spawn_background(async move {
-                let bin = vapor_providers::claude_auth::bin();
-                let _ = state
-                    .renew_with(&id, true, guard, bin, default_browser())
-                    .await;
-            });
-        }
+        RENEW_ACTION => renew_now(state, &id, default_browser()),
         "dismiss" => {
             if let Some(reading) = state.claude_logins().reading(&id) {
                 lock(&state.claude_logins().dismissed).insert(id, reading.expiry.latest);
@@ -707,6 +704,20 @@ pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
         }
         _ => {}
     }
+}
+
+/// Starts a renewal that may bring its window forward. If one runs, its window comes forward
+/// again.
+pub(crate) fn renew_now(state: &DaemonState, id: &AccountId, browser: BrowserFactory) {
+    let Some(guard) = begin(state, id) else {
+        lock(&state.claude_logins().again).insert(id.clone());
+        return;
+    };
+    let (state, id) = (state.clone(), id.clone());
+    crate::spawn_background(async move {
+        let bin = claude_auth::bin();
+        let _ = state.renew_with(&id, true, guard, bin, browser).await;
+    });
 }
 
 fn refused(id: &AccountId, reason: &str) -> RenewSignInResponse {
@@ -735,12 +746,14 @@ fn drive_login(
         let state = state.clone();
         move || state.event_log().is_closing()
     };
+    let again = || lock(&state.claude_logins().again).remove(id);
     let client = browser();
     let who = Renewal {
         profile: &id.0,
         label,
         email,
         interactive,
+        again: &again,
         cancelled: &cancelled,
     };
     // Vapor Browser answers, and the profile exists, before Claude Code starts.
