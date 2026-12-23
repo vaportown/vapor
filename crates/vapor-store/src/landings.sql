@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS landings (
     merge_sha TEXT,
     -- The enable event returned by GitHub for this request.
     merge_event TEXT DEFAULT NULL,
+    -- First failed withdrawal, so restarting cannot extend the retry period.
+    recall_started INTEGER DEFAULT NULL,
     -- What the landing reducer remembers between polls.
     state_json TEXT NOT NULL,
     created INTEGER NOT NULL,

@@ -59,16 +59,28 @@ fn changed(state: &DaemonState) {
     state.mission_wake().notify_one();
 }
 
-/// Brings over the Missions from before 0.8, when the daemon opens its database. A failure
-/// leaves them where they are, and the next start tries again.
+/// Check for changes made during a rollback before scheduling any work.
 pub(crate) fn move_old(state: &DaemonState, db: &VaporStore) {
-    let folder = state.database_path().map(|p| p.with_file_name("missions"));
-    let now = DaemonState::now_secs();
-    match db.move_old_missions(&state.host_id().0, folder.as_deref(), now) {
-        Ok(unread) => unread.iter().for_each(|line| eprintln!("vapord: {line}")),
-        Err(e) => eprintln!("vapord: the Missions from before 0.8 couldn't be moved: {e}"),
+    if !import(state, db, DaemonState::now_secs()) {
+        state.mission_memory().wait_for_import();
     }
     let _ = usage::managed(state, db);
+}
+
+pub(crate) fn import(state: &DaemonState, db: &VaporStore, now: Secs) -> bool {
+    let folder = state.database_path().map(|p| p.with_file_name("missions"));
+    match db.move_old_missions(&state.host_id().0, folder.as_deref(), now) {
+        Ok(unread) => {
+            for line in unread {
+                eprintln!("vapord: {line}");
+            }
+            true
+        }
+        Err(e) => {
+            eprintln!("vapord: the Missions from before 0.8 couldn't be moved: {e}");
+            false
+        }
+    }
 }
 
 // ---- What the screen shows ----
