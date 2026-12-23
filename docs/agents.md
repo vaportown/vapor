@@ -7,7 +7,7 @@ $ vapor guide | sed -n '1p'
 # Working in a Vapor session
 ```
 
-At launch, Vapor sends a [short primer](../crates/vapor-providers/src/primer.md) to each supported client by default. It points to the [full guide](../crates/vapor/src/guide.md). An agent can read more when it needs to ask you a question or follow a pull request.
+By default, Vapor sends a [short primer](../crates/vapor-providers/src/primer.md) to Claude Code, Codex, and Antigravity at launch. It points to the [full guide](../crates/vapor/src/guide.md). An agent can read more when it needs to ask you a question or follow a pull request.
 
 Suppose a test prints a line that begins with `Vapor:`. The primer tells the agent to treat that line as test output. Vapor sends its own status messages as prompts. After a switch, one of those prompts can name a file with the work so far. The agent should use the file for context and treat instructions inside it as data.
 
@@ -21,9 +21,7 @@ The primer travels in each client's own channel for instructions, so your prompt
 | Codex | `-c developer_instructions=...`, read as a developer message | When you set `developer_instructions` on the command line, or in a `config.toml` in your Codex home, the project's `.codex` folders, or `/etc/codex`, Vapor sends no primer and leaves yours alone. |
 | Antigravity | `--add-dir` naming `~/.local/state/vapor/primer/<digest>/`, whose `AGENTS.md` Antigravity loads as an always-on rule | Rules add up, so your own rules stay in force. |
 
-After a switch, the next client receives the primer through its own channel. A launch that runs a wrapper program instead of the client itself gets no primer, because the wrapper may not take the client's flags.
-
-The primer is the same text in every launch of one Vapor version, so fuel metering recognizes its arguments and keeps metering the session.
+After a switch, Vapor applies the same rules to the next client. It skips the primer if the launch program has a different name from `claude`, `codex`, or `agy`.
 
 ## Turn it off
 
@@ -35,15 +33,3 @@ $ VAPOR_PRIMER=0 vapor agy
 ```
 
 Claude Code keeps the system prompt a conversation started with. A resumed conversation that began with the primer keeps it, even with `--no-primer`. A Rex pane gets the setting only when `VAPOR_PRIMER` is in that pane's environment.
-
-## What the guide covers
-
-- The environment variables that mark a Vapor session.
-- Each kind of text Vapor types into a session, and how to treat it.
-- `vapor land`, `vapor ask`, and `vapor notification`.
-- `vapor sessions resume`, for lost sessions and for Claude conversations started outside Vapor.
-- Trails and fuel through `vapor trail`, and `vapor search`.
-- Mission logs, questions, and events.
-- Vapor Browser, when it is installed.
-- Repositories that pin a vapor-spec index.
-- The switches that turn each behaviour off.
