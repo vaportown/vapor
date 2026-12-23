@@ -5,7 +5,9 @@ use super::*;
 use crate::home::sessions::tests::task;
 use serde_json::{Value, json};
 use vapor_proto::home::Effort;
-use vapor_proto::{AccountReadiness, BasisPoints, ProviderKind, QuotaWindow, UsageSnapshot};
+use vapor_proto::{
+    AccountReadiness, BasisPoints, ProviderKind, QuotaWindow, TaskOrigin, TaskState, UsageSnapshot,
+};
 
 /// A daemon with its own folder.
 struct Place(tempfile::TempDir, DaemonState);
@@ -240,6 +242,7 @@ async fn a_start_is_the_first_recent_choice_and_folder_after_a_restart() {
     let mut old = task("old");
     old.cwd = "/src/old".into();
     old.host_id = Some(place.1.host_id().clone());
+    (old.state, old.origin) = (TaskState::Launching, TaskOrigin::Dispatch);
     place.1.add_session(old).await.unwrap();
     assert_eq!(last_folder(&place.1), "/src/old");
 
