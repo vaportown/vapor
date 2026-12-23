@@ -376,6 +376,7 @@ fn signing_in_reports_a_hold_set_while_the_browser_is_open() {
 }
 
 #[test]
+#[ignore = "waits for the screen to accept Enter (scripts/long-tests.sh)"]
 fn someone_new_signs_in_and_starts_a_session_in_three_steps() {
     let (_folder, daemon) = Daemon::start(false);
     let home = &daemon.home;
@@ -397,6 +398,7 @@ fn someone_new_signs_in_and_starts_a_session_in_three_steps() {
 }
 
 #[test]
+#[ignore = "waits for the screen to accept taps (scripts/long-tests.sh)"]
 fn someone_in_rex_who_uses_claude_code_already_starts_a_session_in_two_steps() {
     let (_folder, daemon) = Daemon::start(true);
     daemon.home.uses_claude("ann@example.com/1");
@@ -498,11 +500,13 @@ fn after_an_update_vapor_replaces_the_old_daemon_and_opens_in_its_group() {
 }
 
 #[test]
+#[ignore = "waits for the restart prompt and checks for an early restart (scripts/long-tests.sh)"]
 fn an_old_daemon_ends_its_work_first() {
     an_old_daemon(false);
 }
 
 #[test]
+#[ignore = "waits for the restart prompt and checks for an early restart (scripts/long-tests.sh)"]
 fn an_old_daemon_is_replaced_at_once_when_the_person_presses_enter() {
     an_old_daemon(true);
 }

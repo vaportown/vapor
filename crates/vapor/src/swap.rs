@@ -4040,6 +4040,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         router.menu_dismissed(before_display);
                     }
                     if active.native_progress != progress {
+                        self.own_wait.take();
                         writer_recheck = None;
                         park = None;
                         parked_transcript_failure = None;
@@ -4057,6 +4058,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             pending.submission = Submission::Submitted;
                         }
                         limit_input = None;
+                        self.own_wait.take();
                         park = None;
                         parked_transcript_failure = None;
                         // A working editor accepts the person's next draft.
@@ -4238,6 +4240,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let now = Instant::now();
                 let reserve = waiting.reserve_enter(&view, &active, input);
                 if !reserve && waiting.generation != input.generation {
+                    self.own_wait.take();
                     park = None;
                 } else if reserve
                     || now >= waiting.rewalk_at
@@ -4902,7 +4905,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 self.switch_misses.borrow_mut().clear();
                 // The session's own login is back. The usual walk would pass it over.
-                let (outcome, delivery, before_lease) = if self.take_own_login(&active.account.id)
+                let own = self.take_own_login(
+                    &active.account.id,
+                    enters_before,
+                    selection,
+                    Instant::now(),
+                );
+                let (outcome, delivery, before_lease) = if own
                     && action == stage::HandoffAction::Resume
                     && active.provider != ProviderKind::Antigravity
                 {
@@ -5002,6 +5011,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     );
                     router.set_at_limit(is_limit_state(view.classification).is_some());
                 } else if outcome == WalkOutcome::Committed {
+                    self.own_wait.take();
                     active.heartbeat = Some(Arc::clone(&heartbeat.shared));
                     reserve_notice = renewal::ReserveNotice::default();
                     agy_limit = AntigravityLimit::default();
@@ -5112,10 +5122,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if held == LimitHold::Release {
                         suppressed_limit_epoch = None;
                     } else if still_at_limit {
-                        self.wait_for_own_login(
-                            &active.account,
-                            router.enters() + active.enters_written.get(),
-                        );
                         let images = rotation.queued_prompts().iter().any(|p| p.has_images);
                         let (mut waiting, wait) = self.park_at_limit(
                             &active.account,
@@ -5123,11 +5129,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             selection.generation,
                             &before_lease,
                         );
+                        let retry_own = self.wait_for_own_login(
+                            &active.account,
+                            enters_before,
+                            &mut waiting,
+                            outcome,
+                            Instant::now(),
+                        );
                         let retry_start = limit
                             .startup_retry
                             .schedule(&mut waiting, &self.switch_misses.borrow());
                         park = Some(waiting);
-                        let notice = if retry_start {
+                        let notice = if let Some(reason) = &retry_own {
+                            format!("\r\n[vapor] {reason}\r\n")
+                        } else if retry_start {
                             "\r\n[vapor] A replacement failed to start. Vapor will check again in a few seconds.\r\n".to_owned()
                         } else {
                             rotation_wait_notice(wait, &self.switch_misses.borrow())
@@ -5138,11 +5153,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .map_err(|e| format!("failed to write wait notice: {e}"))?;
                         tracker.set_hold(Some(Status::needs_you(
                             AttentionKind::Limit,
-                            rotation_failed_headline(
-                                reason,
-                                claude_limited_model(&active.screen).as_ref(),
-                                &self.switch_misses.borrow(),
-                            ),
+                            retry_own.unwrap_or_else(|| {
+                                rotation_failed_headline(
+                                    reason,
+                                    claude_limited_model(&active.screen).as_ref(),
+                                    &self.switch_misses.borrow(),
+                                )
+                            }),
                         )));
                     }
                 }
@@ -8425,6 +8442,7 @@ enum WalkOutcome {
     Committed,
     Withdrawn,
     Exhausted,
+    RetryOwn(&'static str),
 }
 
 enum SwitchDelivery {
@@ -17132,6 +17150,127 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // [limit.wait] A failed lookup after the only reset must not cost the only retry.
+    #[test]
+    fn own_login_retries_a_lost_lookup_then_waits_for_new_meter_readings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let pool = dir.path().join("pool.json");
+        let store = LocalPoolStore::open(pool.clone()).unwrap();
+        let (mut active, _reader, written, _) = idle_handoff_client();
+        active.account.config_dir = Some(cwd.into());
+        active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let mut open = active.account.clone();
+        let mut full = open.clone();
+        full.readiness = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "limit".into(),
+        };
+        let runner = PtySessionRunner::new(RunnerConfig::new(active.provider, cwd), store);
+        let mut now = Instant::now();
+        let park = || runner.park_at_limit(&full, false, 0, &Default::default()).0;
+        let take = |at| runner.take_own_login(&full.id, 0, router.selection(), at);
+        assert!(
+            runner
+                .wait_for_own_login(&full, 0, &mut park(), WalkOutcome::Exhausted, now)
+                .is_none()
+        );
+        assert!(runner.own_login_returned(&full, std::slice::from_ref(&open), 100));
+        assert!(take(now));
+        assert!(!take(now));
+
+        let path = claude::conversation_path(dir.path(), cwd, active.native_id.as_ref().unwrap());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{}\n").unwrap();
+        let checkpoint = stage::TranscriptRevision::read(&path).unwrap().for_switch();
+        let reader = FailureReader::new(&active, cwd);
+        let evidence = WalkEvidence {
+            launch_request: None,
+            agy_snapshot: None,
+            forward: None,
+            checkpoint: Some(&checkpoint),
+            source: stage::HandoffSource {
+                path: Some(&path),
+                action: stage::HandoffAction::Resume,
+                previous: None,
+            },
+            warning: false,
+            failure_id: None,
+            reader: &reader,
+            use_reserve: false,
+            input_at_detection: 0,
+        };
+        let mut lease = renewal::test_renewal(None).lease;
+        lease.provider = active.provider;
+        lease.account_id = full.id.clone();
+        fs::write(&pool, "{").unwrap();
+        let mut failed_lookup = || {
+            runner
+                .restart_on_own_login(
+                    &mut active,
+                    Some(&lease),
+                    &router,
+                    &evidence,
+                    &mut io::sink(),
+                )
+                .unwrap()
+        };
+        for (secs, words) in [(30, "30 seconds"), (120, "2 minutes"), (600, "10 minutes")] {
+            let mut waiting = park();
+            let deadline = now + Duration::from_secs(secs);
+            waiting.rewalk_at = deadline + Duration::from_secs(1);
+            let notice = runner
+                .wait_for_own_login(&full, 0, &mut waiting, failed_lookup(), now)
+                .unwrap();
+            assert!(
+                notice.contains(words) && notice.contains("login"),
+                "{notice}"
+            );
+            assert_eq!(waiting.rewalk_at, deadline);
+            // A sample or a walk to another login cannot reset the delay.
+            open.usage.as_mut().unwrap().observed_at_secs += 1;
+            assert!(!runner.own_login_returned(&full, std::slice::from_ref(&open), 110));
+            assert!(!take(deadline - Duration::from_nanos(1)));
+            let mut again = park();
+            again.rewalk_at = deadline + Duration::from_secs(1);
+            assert!(
+                runner
+                    .wait_for_own_login(&full, 0, &mut again, WalkOutcome::Exhausted, now)
+                    .is_some()
+            );
+            assert_eq!(again.rewalk_at, deadline);
+            now = deadline;
+            assert!(take(now));
+        }
+        for at in [200, 300] {
+            let notice = runner
+                .wait_for_own_login(&full, 0, &mut park(), failed_lookup(), now)
+                .unwrap();
+            assert!(notice.contains("reading"), "{notice}");
+            assert!(!take(now + Duration::from_secs(3600)));
+            assert!(!runner.own_login_returned(&full, std::slice::from_ref(&open), at));
+            let mut held = open.clone();
+            held.readiness = AccountReadiness::SignedOut;
+            held.usage.as_mut().unwrap().observed_at_secs = at - 1;
+            assert!(!runner.own_login_returned(&full, &[held], at));
+            assert!(!runner.own_login_returned(&full, std::slice::from_ref(&open), at));
+            open.usage.as_mut().unwrap().observed_at_secs = at;
+            assert!(runner.own_login_returned(&full, std::slice::from_ref(&open), at));
+            assert!(take(now));
+        }
+        assert!(
+            runner
+                .wait_for_own_login(&full, 0, &mut park(), failed_lookup(), now)
+                .is_some()
+        );
+        router.forward(b"draft");
+        open.usage.as_mut().unwrap().observed_at_secs += 1;
+        assert!(runner.own_login_returned(&full, &[open], 301));
+        assert!(!take(now));
+        assert_eq!(written.text(), "draft");
+    }
+
     // [limit.safe] [limit.draft]
     #[test]
     fn own_login_keeps_the_original_until_the_same_conversation_is_ready() {
@@ -17277,6 +17416,11 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 router.forward_observed(key.try_recv().unwrap());
             }
             assert_eq!(outcome == WalkOutcome::Committed, committed, "{case}");
+            assert_eq!(
+                matches!(outcome, WalkOutcome::RetryOwn(_)),
+                !case.starts_with("key ") && !matches!(case, "original recovered" | "log changed"),
+                "{case}"
+            );
             assert_eq!(current.killed.load(Ordering::Relaxed), committed, "{case}");
             assert_eq!(child.killed.load(Ordering::Relaxed), !committed, "{case}");
             router.forward(b"y");

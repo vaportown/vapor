@@ -27,7 +27,7 @@ const WIDE: Cx = Cx {
 fn here(claude: Found, codex: Found, antigravity: Found) -> Here {
     Here {
         rex: Rex::Connected,
-        service: true,
+        startup: Startup::Automatic,
         login: false,
         clients: vec![
             (Client::Claude, claude),
@@ -53,7 +53,7 @@ fn it_shows_only_the_next_thing() {
     let shown = |home: &Home, here: Here| rows(&FirstRun::showing(here), home);
 
     let found = Here {
-        service: false,
+        startup: Startup::Install,
         ..here(SignedIn, SignedIn, NotInstalled)
     };
     let list = [
@@ -107,7 +107,7 @@ fn it_shows_only_the_next_thing() {
     let install = (2, "> Install the service".to_owned());
     assert_eq!(steps(&quiet, found.clone()), install);
     let mut done = found;
-    done.service = true;
+    done.startup = Startup::Automatic;
     assert_eq!(steps(&quiet, done.clone()), (0, String::new()));
     // A login that is there already, while the daemon doesn't run.
     done.login = true;
@@ -178,7 +178,7 @@ fn tab_goes_around_and_leaves_a_single_button_to_the_prompt() {
     assert_eq!([(); 3].map(|()| press(true)), [1, 4, 3]);
 
     let without_service = Here {
-        service: false,
+        startup: Startup::Install,
         ..here(SignedIn, SignedOut, NotInstalled)
     };
     let mut part = FirstRun::showing(without_service);
@@ -330,6 +330,28 @@ impl Stage {
     fn last(&self) -> String {
         rows(&self.part, &self.home).pop().unwrap()
     }
+}
+
+#[test]
+fn a_manual_daemon_needs_no_install_and_explains_the_next_restart_once() {
+    let mut found = here(SignedIn, NotInstalled, NotInstalled);
+    found.startup = Startup::Install;
+    let mut stage = Stage::new(sample::first_run(), found.clone());
+    stage.does(Err("Start the daemon in another pane."));
+    found.startup = Startup::Manual;
+    found.login = true;
+    assert!(found.is_ready());
+    stage.finds(found);
+    assert_eq!(stage.does(Ok(())), "add Claude Code");
+    stage.home = sample::quiet();
+    stage.part.changed(&stage.home, &WIDE);
+    assert_eq!(
+        rows(&stage.part, &stage.home),
+        ["> After you restart this computer, start Vapor's daemon again."]
+    );
+    stage.part.leave();
+    stage.part.enter(From::Above, &stage.home, &WIDE);
+    assert!(rows(&stage.part, &stage.home).is_empty());
 }
 
 #[test]

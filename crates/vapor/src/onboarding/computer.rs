@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use vapor_home::first_run::{Computer, Found, Here, Program};
+use vapor_home::first_run::{Computer, Found, Here, Program, Startup};
 use vapor_os::paths::Platform;
 use vapor_proto::ProviderKind;
 use vapor_proto::home::{self as wire, Client, HomeReply, HomeRequest, Rex};
@@ -124,34 +124,53 @@ impl ThisComputer {
         })
     }
 
-    /// Makes sure that the daemon answers, and that the system starts it at the next login.
+    /// An installation that failed halfway can leave its unit file on disk. The person
+    /// may have followed the advice to run the daemon in another pane instead.
+    async fn startup(&self) -> Startup {
+        let Some(service) = &self.service else {
+            return Startup::Manual;
+        };
+        if service.is_installed() {
+            return Startup::Automatic;
+        }
+        if let Ok(client) = VaporClient::local_from_env()
+            && client.health().await.unwrap_or(false)
+        {
+            return Startup::Manual;
+        }
+        Startup::Install
+    }
+
+    /// Use a running local daemon whoever started it. Starting a second one can also
+    /// make it compete with the first for the same socket.
     async fn daemon(&self) -> Result<VaporClient, String> {
         // The person's token goes to it.
         crate::client::local_endpoint()?;
         let client = VaporClient::from_env()?;
-        let mut answers = client.health_info().await?.is_some();
+        if client.health().await? {
+            return Ok(client);
+        }
         let Some(service) = &self.service else {
-            return answers
-                .then_some(client)
-                .ok_or_else(|| format!("Vapor's daemon isn't running. {FOREGROUND}"));
+            return Err(format!("Vapor's daemon isn't running. {FOREGROUND}"));
         };
         if !service.is_installed() {
             (service.install)().map_err(|why| {
                 let why = why.trim_end_matches('.');
                 format!("Vapor couldn't install its service. {why}. {FOREGROUND}")
             })?;
-        } else if !answers {
+        } else {
             (service.start)()?;
         }
         let until = Instant::now() + service.starts_within;
-        while !answers {
+        loop {
             if Instant::now() > until {
                 return Err(SILENT.into());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
-            answers = client.health_info().await?.is_some();
+            if client.health().await? {
+                return Ok(client);
+            }
         }
-        Ok(client)
     }
 
     /// Looks at everything once, and returns what `report` said last.
@@ -162,13 +181,13 @@ impl ThisComputer {
         });
         let known = wait(async {
             let rex = crate::doctor::ask_rex(crate::rex::find_rex_binary());
-            Ok(tokio::join!(rex, self.has_login()))
+            Ok(tokio::join!(rex, self.has_login(), self.startup()))
         });
-        let (rex, login) = known.unwrap_or((None, true));
+        let (rex, login, startup) = known.unwrap_or((None, true, Startup::Install));
         let mut here = Here {
             // A Rex that gives no answer may still start. The daemon says how that ends.
             rex: rex.unwrap_or(Rex::Connecting),
-            service: self.service.as_ref().is_none_or(Service::is_installed),
+            startup,
             login,
             clients: programs
                 .iter()
@@ -367,7 +386,7 @@ mod tests {
             home.uses_claude("ann@example.com/1");
             let here = |claude, codex| Here {
                 rex: Rex::Connected,
-                service: false,
+                startup: Startup::Install,
                 login: false,
                 clients: vec![
                     (Client::Claude, claude),
@@ -456,7 +475,7 @@ mod tests {
             assert!(
                 looks(&computer)
                     .iter()
-                    .all(|here| here.service && here.login)
+                    .all(|here| here.startup == Startup::Automatic && here.login)
             );
 
             // It is there, and somebody stopped it.
@@ -464,6 +483,32 @@ mod tests {
             assert_eq!(apart(|| computer.add(&[])), Ok(()));
             assert_eq!(home.calls("install the service"), 1);
             assert_eq!(home.calls("start the service"), 1);
+        });
+    }
+
+    #[test]
+    fn a_foreground_daemon_lets_setup_continue_after_service_installation_failed() {
+        alone(|home| async move {
+            home.uses_claude("ann@example.com/1");
+            fs::write(home.0.join("no-services"), "").unwrap();
+            let setup = computer(&home);
+            looks(&setup);
+            let add = || apart(|| setup.add(&[Client::Claude]));
+            assert!(add().unwrap_err().contains(FOREGROUND));
+            assert!(home.logins().is_empty());
+
+            // Follow the instructions in another pane, then retry without waiting for a look.
+            home.daemon_runs();
+            assert_eq!(add(), Ok(()));
+            assert_eq!(home.logins().len(), 1);
+            assert_eq!(apart(|| setup.sign_in(Client::Codex)), Ok(()));
+            assert_eq!(home.calls(r#"{"do":"add_login","client":"codex"}"#), 1);
+            let here = looks(&computer(&home));
+            assert_eq!(here.len(), 1);
+            assert!(here[0].login);
+            assert_eq!(here[0].startup, Startup::Manual);
+            assert_eq!(home.calls("install the service"), 1);
+            assert_eq!(home.calls("start the service"), 0);
         });
     }
 
@@ -493,7 +538,11 @@ mod tests {
             for message in [failed, stopped] {
                 assert!(message.contains(&command), "{message}");
             }
-            assert!(looks(&computer).iter().all(|here| here.service));
+            assert!(
+                looks(&computer)
+                    .iter()
+                    .all(|here| here.startup == Startup::Manual)
+            );
             home.daemon_runs();
             assert_eq!(apart(|| computer.add(&[])), Ok(()));
         });
