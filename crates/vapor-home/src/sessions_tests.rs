@@ -273,9 +273,30 @@ fn an_interrupted_session_keeps_its_mark_away_from_the_highlight() {
         let list = draw(&part, &home, width);
         assert!(list.contains("Cut off  Build"), "{list}");
         assert!(!list.contains("○ Build"), "{list}");
+        home.sessions[1].state = SessionState::NeedsYou;
+        let asking = draw(&part, &home, width);
+        assert!(asking.contains("◆ Build"), "{asking}");
+        home.sessions[1].state = SessionState::Done;
+        assert!(draw(&part, &home, width).contains("Cut off  Build"));
     }
     home.sessions[1].cut_off = false;
     assert!(draw(&part, &home, 40).contains("○ Build"));
+}
+
+/// Second look at start-fixes. The line is for a session that runs something else than the
+/// person chose.
+#[test]
+fn second_look_a_launch_that_changed_nothing_adds_no_line() {
+    let mut home = busy();
+    let part = opened(&home);
+    let before = draw(&part, &home, 75);
+    home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
+        client: vapor_proto::home::Client::Claude,
+        model: "claude-opus-5-6".into(),
+        effort: Some(vapor_proto::home::Effort::High),
+        changed: false,
+    });
+    assert_eq!(draw(&part, &home, 75), before);
 }
 
 #[test]

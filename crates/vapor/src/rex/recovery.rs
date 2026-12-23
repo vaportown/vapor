@@ -350,12 +350,9 @@ pub(crate) fn kept_options(task: &TaskRecord) -> Result<Option<Options>, String>
 }
 
 pub(crate) fn apply(config: &mut RunnerConfig, opts: &Options) -> Result<Permissions, String> {
-    config.extra_args = client_options::arguments(config.provider, opts)
+    let args = client_options::arguments(config.provider, opts)
         .ok_or("Vapor cannot verify the saved client options.")?;
-    if opts.model.is_some() {
-        // The client may have changed its model since the person picked one for the launch.
-        config.started = None;
-    }
+    config.use_saved_args(args);
     config.pin_initial_provider = true;
     config.native_auto_review &= opts.native_review;
     config.auto_approve_folder &= opts.launch_questions;
@@ -578,7 +575,10 @@ mod tests {
         apply(&mut config, &kept_options(&task).unwrap().unwrap()).unwrap();
         let args = ["--model", "claude-opus-9", "--permission-mode", "plan"];
         assert_eq!(config.extra_args, args);
-        assert!(config.started.is_none(), "it names two models");
+        assert_eq!(
+            config.started.unwrap().1.family,
+            vapor_proto::home::Family::Fable
+        );
         assert_eq!(config.approvals.mode, ApprovalMode::Off);
         assert!(!config.auto_approve_folder && !config.auto_continue);
     }
