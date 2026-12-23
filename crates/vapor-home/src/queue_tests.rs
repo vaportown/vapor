@@ -2814,7 +2814,7 @@ fn ctrl_c_takes_back_an_answer_that_waits_for_its_last_words() {
         screen.learned(2_500);
         press(&mut screen, Key::plain(Code::Enter));
         assert_eq!(voice.now().state, State::Finishing);
-        for code in moves {
+        if let Some(code) = moves {
             press(&mut screen, Key::plain(code));
         }
         let last_words = || {
