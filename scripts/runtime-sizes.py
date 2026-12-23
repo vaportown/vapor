@@ -50,7 +50,6 @@ def programs(stage):
     scripts = {
         script.relative_to(store).as_posix(): script.read_bytes()
         for script in sorted(store.rglob("*.sql"))
-        if script.parent != store / "sealed"  # Separate sealed-sync feature
     }
     for path in (cli, helper):
         data = path.read_bytes()
