@@ -1,14 +1,13 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Pictures through the Kitty graphics protocol: the round ends of a pill, usage bars, the
-//! marks of Vapor and of the clients, and the glow around a working dot.
+//! Pictures through the Kitty graphics protocol: the round ends of a pill, usage bars, and the
+//! marks of Vapor and of the clients.
 //!
 //! A picture lies under the text and never says something that the text doesn't. It is drawn
 //! at the terminal's own cell size, sent once, and after that only moved.
 
 use crate::curve::Slice;
-use crate::motion;
 use crate::theme::Rgb;
 use crate::view::Mark;
 use base64::Engine as _;
@@ -40,10 +39,6 @@ pub enum Picture {
         slice: Slice,
         ink: Rgb,
     },
-    /// Breathes behind the dot of something that works.
-    Glow {
-        color: Rgb,
-    },
 }
 
 /// Asks whether the terminal shows pictures. It answers `OK`, or not at all.
@@ -66,8 +61,7 @@ impl Picture {
             // Vapor's own mark is wider than its cell, and reaches into the spaces beside it.
             Self::Mark {
                 mark: Mark::Vapor, ..
-            }
-            | Self::Glow { .. } => 3,
+            } => 3,
             Self::Mark { mark, .. } => mark.cells(),
         }
     }
@@ -124,21 +118,12 @@ impl Picture {
                 }
                 None => Image::empty(size),
             },
-            // Halfway through a breath, for a drawing that doesn't move.
-            Self::Glow { color } => {
-                let mut frames = motion::glow(color, cell).frames;
-                frames.swap_remove(frames.len() / 2)
-            }
         }
     }
 
     /// Writes the commands that give the terminal this picture under a number.
     fn send(&self, id: u32, cell: (u16, u16), out: &mut String) {
-        if let Self::Glow { color } = self {
-            motion::play(out, id, motion::Times::Forever, &motion::glow(*color, cell));
-        } else {
-            transmit(out, "a=t", &format!("i={id}"), &self.draw(cell));
-        }
+        transmit(out, "a=t", &format!("i={id}"), &self.draw(cell));
     }
 }
 

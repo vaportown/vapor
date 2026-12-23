@@ -1,20 +1,11 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Small motion. Each one is sent once, and the terminal plays it, so Vapor sleeps while
-//! something moves. A terminal that can't play it shows nothing in its place.
+//! Small motion: the sign of whatever works, and the ring around a new start.
 
 use crate::pictures::{Image, transmit};
 use crate::theme::Rgb;
-use std::f32::consts::TAU;
 use std::fmt::Write;
-
-/// How often the terminal plays the frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Times {
-    Forever,
-    Once,
-}
 
 /// Frames, each shown for this many milliseconds.
 pub struct Film {
@@ -22,44 +13,29 @@ pub struct Film {
     pub frames: Vec<Image>,
 }
 
-/// Sends the frames under this number, and starts them. The picture under them is empty, so
-/// a terminal that can't move it shows nothing.
-pub fn play(out: &mut String, id: u32, times: Times, film: &Film) {
+/// Sends the frames under this number, and the terminal plays them once by itself. The picture
+/// under them is empty, so a terminal that can't move it shows nothing.
+pub fn play(out: &mut String, id: u32, film: &Film) {
     let size = film.frames.first().map_or((1, 1), |f| f.size);
     transmit(out, "a=t", &format!("i={id}"), &Image::empty(size));
     for frame in &film.frames {
         transmit(out, "a=f", &format!("i={id},z={}", film.each), frame);
     }
-    let times = if times == Times::Forever { 1 } else { 2 };
-    let _ = write!(out, "\x1b_Ga=a,i={id},s=3,v={times},q=2\x1b\\");
+    let _ = write!(out, "\x1b_Ga=a,i={id},s=3,v=2,q=2\x1b\\");
 }
 
-/// One breath of the glow behind a working dot, in milliseconds. About as slow as a person
-/// who sits still.
-const BREATH: u16 = 2_880;
-const STEPS: u16 = 24;
+/// Whatever works has this sign, a wisp of vapor that rises by one dot with each step. It always
+/// has four dots, so that a row doesn't flicker.
+const SIGN: [char; 4] = ['⢣', '⡱', '⡜', '⢎'];
+/// How long each step of it stands, in milliseconds.
+pub const STEP: u64 = 200;
+/// The same while the person works somewhere else.
+pub const SLOW: u64 = 1_000;
 
-/// A soft glow that swells and fades behind the dot. It covers three cells.
-pub fn glow(color: Rgb, cell: (u16, u16)) -> Film {
-    // It has no edges, so half the size looks the same and costs a quarter.
-    let half = |size: u16| (f32::from(size) / 2.0).max(1.0);
-    let size = (
-        (half(cell.0) * 3.0).round() as u32,
-        half(cell.1).round() as u32,
-    );
-    let (x0, y0) = (size.0 as f32 / 2.0, size.1 as f32 / 2.0);
-    let frame = |step: u16| {
-        let swell = 0.5 - 0.5 * (TAU * f32::from(step) / f32::from(STEPS)).cos();
-        let reach = y0 * (0.72 + 0.28 * swell);
-        Image::paint(size, |x, y| {
-            let near = 1.0 - (x - x0).hypot(y - y0) / reach;
-            vec![(color, 0.34 * swell * near.max(0.0).powf(0.8))]
-        })
-    };
-    Film {
-        each: BREATH / STEPS,
-        frames: (0..STEPS).map(frame).collect(),
-    }
+/// The sign at this step. Each row is a step ahead of the one above it, so that a list never
+/// blinks as a whole.
+pub fn sign(step: usize, row: u16) -> char {
+    SIGN[(step % SIGN.len() + usize::from(row)) % SIGN.len()]
 }
 
 /// How long the ripple of a new session takes, in milliseconds.
@@ -112,28 +88,21 @@ mod tests {
     }
 
     #[test]
-    fn a_breath_ends_where_it_began() {
-        let film = glow(Rgb([0; 3]), (10, 20));
-        assert_eq!(film.frames.len(), usize::from(STEPS));
-        let strength: Vec<f32> = film.frames.iter().map(strongest).collect();
-        assert!(strength[0] < 0.01);
-        let peak = strength[usize::from(STEPS) / 2];
-        assert!(
-            peak > 0.2 && strength.iter().all(|s| *s <= peak),
-            "{strength:?}"
-        );
-        // No step is large enough to be seen as one, also not the one back to the start.
-        for (i, now) in strength.iter().enumerate() {
-            let next = strength[(i + 1) % strength.len()];
-            assert!((now - next).abs() < 0.06, "{strength:?}");
+    fn the_sign_of_what_works_rises_and_always_has_four_dots() {
+        // Which side the dot is on, from the upper row to the lower one.
+        let sides = |sign: char| {
+            let dots = u32::from(sign) - 0x2800;
+            [(0, 3), (1, 4), (2, 5), (6, 7)].map(|(left, right)| {
+                let on = |dot: u32| dots >> dot & 1 == 1;
+                assert_ne!(on(left), on(right), "{sign}");
+                on(right)
+            })
+        };
+        for step in 0..8 {
+            let [now, next] = [step, step + 1].map(|step| sides(sign(step, 3)));
+            assert_eq!(now[1..], next[..3]);
         }
-        // It fades out before its edge, so nobody sees a box.
-        for frame in &film.frames {
-            let (width, height) = (i64::from(frame.size.0), i64::from(frame.size.1));
-            for x in 0..width {
-                assert!(frame.solid(x, 0).max(frame.solid(x, height - 1)) < 0.09);
-            }
-        }
+        assert_ne!(sign(0, 0), sign(0, 1), "a list doesn't blink as a whole");
     }
 
     #[test]
@@ -143,18 +112,11 @@ mod tests {
         assert!(strongest(&film.frames[film.frames.len() - 1]) < 0.01);
         assert!(strongest(&film.frames[0]) > 0.1);
         let mut out = String::new();
-        play(&mut out, 7, Times::Once, &film);
+        play(&mut out, 7, &film);
         assert!(
             out.ends_with("\x1b_Ga=a,i=7,s=3,v=2,q=2\x1b\\"),
             "plays once"
         );
         assert!(out.len() < 24_000, "{} bytes", out.len());
-    }
-
-    #[test]
-    fn a_glow_costs_little() {
-        let mut out = String::new();
-        play(&mut out, 1, Times::Forever, &glow(Rgb([230; 3]), (18, 38)));
-        assert!(out.len() < 16_000, "{} bytes", out.len());
     }
 }
