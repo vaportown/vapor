@@ -263,6 +263,13 @@ fn hire() -> Value {
     json!([{"do": "start", "client": "claude", "model": "opus", "brief": brief}])
 }
 
+/// A daemon on the database in this folder.
+fn daemon(home: &Path) -> DaemonState {
+    let pool = Some(home.join("pool.json"));
+    let state = DaemonState::load_or_new(Default::default(), pool, None).unwrap();
+    state.with_home_dir(home.into())
+}
+
 struct Bed {
     home: tempfile::TempDir,
     desk: Desk,
@@ -273,8 +280,7 @@ struct Bed {
 impl Bed {
     fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let state = DaemonState::new(Default::default(), None, None);
-        let state = state.with_home_dir(home.path().to_path_buf());
+        let state = daemon(home.path());
         let tokio = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -301,10 +307,8 @@ impl Bed {
 
     /// The daemon stops, and another one opens the same database.
     fn restart(&mut self) {
-        let old = self.desk.state.clone();
         self.desk.stop();
-        let state = old.restarted().with_home_dir(self.home.path().into());
-        state.reload_tasks();
+        let state = daemon(self.home.path());
         let (begins, begun) = mpsc::channel();
         let stand = Arc::new(Stand {
             state: state.clone(),
