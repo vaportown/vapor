@@ -9,6 +9,7 @@ use crate::names::{Word, last, words};
 use crate::view::{CHOICE, CellWidth, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
 use crate::{curve, usage};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
 use vapor_core::choice;
 use vapor_core::usage_outlook::{back, client_left, when};
 use vapor_proto::home::{
@@ -867,6 +868,8 @@ pub(crate) fn list(names: &[Word], at: usize, home: &Home, cx: &Cx, me: Option<&
 pub(crate) struct Folders {
     field: Field,
     at: usize,
+    /// Only this Tab can still add letters. Editing or closing the field drops it.
+    pending: Option<Arc<OnceLock<String>>>,
 }
 
 impl Folders {
@@ -874,19 +877,51 @@ impl Folders {
         Self {
             field: Field::one_line(),
             at: 0,
+            pending: None,
+        }
+    }
+
+    fn path(typed: &str, me: Option<&str>) -> Option<String> {
+        match (typed.strip_prefix('~'), me) {
+            (Some(rest), Some(me)) if rest.is_empty() || rest.starts_with('/') => {
+                Some(format!("{me}{rest}"))
+            }
+            _ => typed.starts_with('/').then(|| typed.to_owned()),
+        }
+    }
+
+    /// Tab on a search or on another highlighted row still picks that folder.
+    pub(crate) fn complete(
+        &mut self,
+        me: Option<&str>,
+        reader: Option<&mut crate::run::FolderReader>,
+    ) -> bool {
+        let typed = self.field.text();
+        let Some(path) = Self::path(typed, me).filter(|_| self.at == 0) else {
+            return false;
+        };
+        if self.field.at() != typed.len() || self.pending.is_some() {
+            return true;
+        }
+        if typed == "~" {
+            self.field.insert("/");
+        } else if let Some(reader) = reader {
+            self.pending = Some(reader.lookup(path));
+        }
+        true
+    }
+
+    pub(crate) fn completed(&mut self) {
+        if let Some(rest) = self.pending.as_ref().and_then(|p| p.get()) {
+            self.field.insert(rest);
+            self.pending = None;
         }
     }
 
     /// The path that was typed, if it is one, and then the folders that have these letters.
     fn matches(&self, home: &Home, me: Option<&str>) -> Vec<String> {
         let typed = self.field.text().trim();
-        let path = match (typed.strip_prefix('~'), me) {
-            (Some(rest), Some(me)) if rest.is_empty() || rest.starts_with('/') => {
-                Some(format!("{me}{rest}"))
-            }
-            _ => typed.starts_with('/').then(|| typed.to_owned()),
-        };
-        let path = path.map(|p| match p.trim_end_matches('/') {
+        let path = Self::path(typed, me).map(|p| match p.trim_end_matches('/') {
             "" => "/".to_owned(),
             p => p.to_owned(),
         });
@@ -898,15 +933,21 @@ impl Folders {
     }
 
     pub(crate) fn chosen(&self, home: &Home, me: Option<&str>) -> Option<String> {
+        // Enter arriving with Tab must not choose the unfinished path.
+        if self.pending.is_some() {
+            return None;
+        }
         self.matches(home, me).into_iter().nth(self.at)
     }
 
     pub(crate) fn paste(&mut self, text: &str) {
+        self.pending = None;
         self.field.paste(text);
         self.at = 0;
     }
 
     pub(crate) fn key(&mut self, key: Key, home: &Home, cx: &Cx, me: Option<&str>) {
+        self.pending = None;
         let len = self.matches(home, me).len();
         match key.code {
             Code::Up | Code::Down => self.at = around(self.at, len, key.code == Code::Down),
