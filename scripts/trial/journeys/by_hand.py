@@ -285,7 +285,8 @@ def summary(home):
     types(home, "Fix the upload")
     wrong.tries("title", me.sees, "1 done", "Fix the upload")
     me.picture("title")
-    summaries = comes(lambda: home.calls("summary"), 90)
+    # When the login is taken at that moment, Vapor puts the summary off by a minute. On a busy Mac that happened twice in a row.
+    summaries = comes(lambda: home.calls("summary"), 140)
     if not summaries:
         raise Miss("nobody asks Sonnet for a summary")
     wrong.tries("chapter", me.sees, summaries[0]["answer"]["chapter_title"], within=40)
