@@ -148,6 +148,7 @@ def claude_full(home):
                  "Write the letter": [["work", 1], ["say", "The letter is written."]], GOES_ON: [["work", 900]]})
     names = ["Fix the upload", "Sort the photos", "Test the door", "Write the letter"]
     me = home.screen()
+    me.sees("Cdx ana")  # The first login is called "Codex (default)" until Vapor has read whose it is. The line in the pane says the name.
     for name in names:
         home.start_session(name, "opus", "max")
     until(lambda: len(home.calls("prompt")) == 4 and any(r["step"] == "helpers" for r in home.calls("step")) and any(r["more"] == ["The letter is written."] for r in home.calls("step")),
