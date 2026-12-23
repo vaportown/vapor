@@ -222,7 +222,11 @@ pub(crate) fn read(state: &DaemonState) -> Settings {
             }
         })
         .collect();
-    Settings { confirmed, rows }
+    Settings {
+        confirmed,
+        rows,
+        quality: None,
+    }
 }
 
 fn failed(why: impl Into<String>) -> No {
@@ -516,6 +520,7 @@ mod tests {
         let (wrapper, agent) = state.tokens().issue(&session.0, "report").unwrap().unwrap();
         let change = HomeRequest::Set {
             to: [(ClaimResets, false)].into(),
+            quality: None,
             confirm: true,
         };
         let app = crate::http::router(state.clone());
