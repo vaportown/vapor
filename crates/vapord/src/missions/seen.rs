@@ -234,10 +234,9 @@ fn doing(task: &TaskRecord, since: Secs, opencode: bool) -> Doing {
             How::LaunchFailed(reason("its client didn't start"))
         }
         (Some(Ended::Lost), _) => How::Lost,
-        // TaskStore keeps the exit status in the headline. OpenCode reports an interrupt
-        // when the person cancels setup. Leave the worker closed, but don't archive a
-        // mission just because its chat didn't start.
-        (_, TaskState::Failed) if opencode && task.headline == "Exited with status 130" => {
+        // Canceling OpenCode setup closes the worker. Canceling chat setup
+        // leaves the mission open.
+        (_, TaskState::Failed) if opencode && crate::tasks::exit_code(task) == Some(130) => {
             match mission_of(task) {
                 Some((_, Role::Chat)) => How::Quit,
                 _ => How::Person,

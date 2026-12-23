@@ -30,7 +30,11 @@ const SCRIPTS: [&str; 12] = [
 fn mark(conn: &SqliteConn) -> Result<String, String> {
     static BUILD: OnceLock<String> = OnceLock::new();
     let build = BUILD.get_or_init(|| {
-        let scripts = Sha256::digest(SCRIPTS.concat());
+        // The summary queue is installed only on opt-in, but an existing
+        // queue still needs to migrate when its definition changes.
+        let mut source = SCRIPTS.concat();
+        source.push_str(include_str!("automatic_summaries.sql"));
+        let scripts = Sha256::digest(source);
         format!("{}-{scripts:x}", env!("CARGO_PKG_VERSION"))
     });
     let rows = conn.query("PRAGMA main.schema_version", &[])?;
@@ -83,6 +87,7 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
                 tx.exec_batch(script)?;
             }
             landings::migrate(tx)?;
+            crate::summaries::automatic::migrate_queue(tx)?;
             record(tx)
         })?;
         #[cfg(test)]

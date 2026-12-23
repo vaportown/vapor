@@ -827,11 +827,11 @@ impl AutoFollowup {
             return FollowupAction::Nothing;
         }
 
-        // An automatic status update does not authorize a follow-up.
+        // News of a merge asks for nothing, so its answer leaves nothing open.
         if turn
             .user_prompt
             .as_deref()
-            .is_some_and(|p| p.trim_start().starts_with("Vapor:"))
+            .is_some_and(vapor_core::messaging::is_notice)
         {
             self.clear_review();
             self.remember_evaluated(turn.id);
@@ -844,7 +844,7 @@ impl AutoFollowup {
                     && turn.user_prompt.as_deref() == Some(&recap.prompt)
                     && source.user_prompt.as_deref().is_some_and(|request| {
                         !request.trim().is_empty()
-                            && !request.trim_start().starts_with("Vapor:")
+                            && !vapor_core::messaging::is_notice(request)
                             && !vapor_providers::stage::is_recap_prompt(request)
                     })
                     && !source.has_active_background
@@ -1439,29 +1439,33 @@ mod tests {
     }
 
     #[test]
-    fn review_evidence_never_treats_a_status_notice_as_a_new_request() {
-        let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
-        let mut f = base_frame(Instant::now(), 12_000);
-        af.turn_seen = true;
-        let turn = sample_turn(
-            "notification",
-            12_000,
-            Some("Vapor: Pull request merged."),
-            "Should I publish?",
-        );
-        for _ in 0..4 {
-            assert_eq!(
-                tick_turn(
+    fn a_task_from_vapor_is_checked_for_work_left_and_news_of_a_merge_is_not() {
+        for (line, checked) in [
+            ("Vapor: Pull request example/repo#7 merged.", false),
+            (
+                "Vapor: The check build failed on pull request example/repo#7 at commit 358e171. Fix it and push.",
+                true,
+            ),
+            ("Vapor: [from manager] Move the parser.", true),
+        ] {
+            let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
+            let mut f = base_frame(Instant::now(), 12_000);
+            af.turn_seen = true;
+            let turn = sample_turn("message", 12_000, Some(line), "Should I publish?");
+            let mut judged = false;
+            for _ in 0..4 {
+                let action = tick_turn(
                     &mut af,
                     f,
                     &sample_facts(),
                     &TermModes::default(),
                     TurnRead::Ready(turn.clone()),
-                    &mut |_| false
-                ),
-                FollowupAction::Nothing
-            );
-            f.seen.now += Duration::from_secs(2);
+                    &mut |_| false,
+                );
+                judged |= action != FollowupAction::Nothing;
+                f.seen.now += Duration::from_secs(2);
+            }
+            assert_eq!(judged, checked, "{line}");
         }
     }
 

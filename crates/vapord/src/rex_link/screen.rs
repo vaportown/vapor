@@ -160,7 +160,10 @@ async fn open(state: &DaemonState, instead: Option<String>) -> Result<String, No
         group: OurGroup::Screen,
         title: OurGroup::Screen.name().into(),
         folder: home.to_string_lossy().into_owned(),
-        command: state.rex_client().vapor_command(&["--here"]),
+        command: state
+            .rex_client()
+            .try_vapor_command(&["--here"])
+            .map_err(|why| No::new(Refusal::Failed, why))?,
         instead,
         closes: Closes::Always,
     };

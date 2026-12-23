@@ -168,17 +168,69 @@ impl ReviewWindow {
             self.boundary = 0;
         }
         if self.records.len() + line.len() > RECORD_LIMIT {
-            self.invalidate();
-            return;
+            self.thin();
+            // Without room to spare, every row that follows would do this again.
+            if self.records.len() + line.len() > RECORD_LIMIT / 4 * 3 {
+                self.invalidate();
+                return;
+            }
         }
         if kind == ReviewRowKind::OrdinaryWork {
             self.last_work_start = Some(self.records.len());
         }
         self.records.push_str(line);
     }
+
+    /// A turn of several days outgrows the window. Its requests, questions, and
+    /// subagents stay, and so does everything new. What was said on the way goes.
+    fn thin(&mut self) {
+        let records = std::mem::take(&mut self.records);
+        let recent = records.len().saturating_sub(RECORD_LIMIT / 4);
+        let (carried, answer) = (self.carried_start, self.first_answer);
+        let mut at = 0;
+        // Either offset can also name the row that comes next, after the last one.
+        for line in records.split_inclusive('\n').chain([""]) {
+            if carried == Some(at) {
+                self.carried_start = Some(self.records.len());
+            }
+            if answer == Some(at) {
+                self.first_answer = Some(self.records.len());
+            }
+            let old = at < recent;
+            at += line.len();
+            if !old || !serde_json::from_str(line).is_ok_and(is_progress) {
+                self.records.push_str(line);
+            }
+        }
+    }
 }
 
 const RECORD_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Cut a picture or a sound that stands in a record. It says nothing about what
+/// was asked or done, and a few of them outweigh the rest of a long turn.
+fn drop_media(value: &mut Value) -> bool {
+    match value {
+        Value::String(text) => {
+            const MARK: &str = ";base64,";
+            let Some(at) = text.find(MARK).filter(|at| {
+                text.starts_with("data:") && !text[..*at].contains(char::is_whitespace)
+            }) else {
+                return false;
+            };
+            let cut = text.len() > at + MARK.len();
+            text.truncate(at + MARK.len());
+            cut
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |cut, item| drop_media(item) | cut),
+        Value::Object(fields) => fields
+            .values_mut()
+            .fold(false, |cut, field| drop_media(field) | cut),
+        _ => false,
+    }
+}
 
 /// Keep the activity marker for ordinary work. Messages, questions and
 /// subagent state need their own records, as do all exits after a refusal.
@@ -274,16 +326,32 @@ fn compact_review_row(row: &mut Value, ordinary_output: bool) -> ReviewRowKind {
     OrdinaryWork
 }
 
+/// What the agent did, said, or heard from another agent on the way to its answer.
+fn is_progress(mut row: Value) -> bool {
+    let item = &row["payload"];
+    let answer = item["phase"] == "final_answer";
+    match (row["type"].as_str(), item["type"].as_str()) {
+        (Some("response_item"), Some("message")) if item["role"] == "assistant" => !answer,
+        (Some("response_item" | "event_msg"), Some("agent_message")) => !answer,
+        (Some("event_msg"), Some("item_started" | "item_completed"))
+            if item["item"]["type"] == "AgentMessage" =>
+        {
+            true
+        }
+        _ => {
+            let emptied = item["output"].is_null();
+            compact_review_row(&mut row, emptied) != ReviewRowKind::Keep
+        }
+    }
+}
+
 fn read_records(turns: &mut CodexHistory, input: impl std::io::Read) -> std::io::Result<()> {
     use std::io::{BufRead, BufReader, Read};
     // An ordinary tool result can be much bigger than the decision
-    // window. Read one bounded row at a time and keep the activity and
-    // timestamp, never its bulk output. Question results stay intact.
-    let limit = if turns.review.is_some() {
-        8 * RECORD_LIMIT
-    } else {
-        RECORD_LIMIT
-    };
+    // window, and so can the pictures of a request. Read one bounded row at a
+    // time and keep the activity and timestamp, never its bulk output.
+    // Question results stay intact.
+    let limit = 32 * RECORD_LIMIT;
     let mut reader = BufReader::new(input);
     let mut line = Vec::new();
     loop {
@@ -313,19 +381,20 @@ fn read_records(turns: &mut CodexHistory, input: impl std::io::Read) -> std::io:
             }
             continue;
         };
+        let cut = drop_media(&mut row);
         let mut kind = ReviewRowKind::Keep;
         if turns.review.is_some() {
             let ordinary_output = !turns.forms.expects_output(&row["payload"]);
             kind = compact_review_row(&mut row, ordinary_output);
-            if kind != ReviewRowKind::Keep {
-                line.clear();
-                serde_json::to_writer(&mut line, &row)?;
-                line.push(b'\n');
-                if turns.completed {
-                    // Never collapse rows across or after a completed turn.
-                    kind = ReviewRowKind::Keep;
-                }
-            }
+        }
+        if cut || kind != ReviewRowKind::Keep {
+            line.clear();
+            serde_json::to_writer(&mut line, &row)?;
+            line.push(b'\n');
+        }
+        if turns.completed {
+            // Never collapse rows across or after a completed turn.
+            kind = ReviewRowKind::Keep;
         }
         if line.len() > RECORD_LIMIT {
             if let Some(window) = &mut turns.review {
@@ -471,6 +540,8 @@ struct CodexHistory {
     public: HandoffHistory,
     active_prompt: Option<String>,
     completed: bool,
+    /// The person stopped the newest request, and nothing was asked since.
+    stopped: bool,
     last_user_was_item: Option<bool>,
     turn_id: Option<String>,
     interrupted: bool,
@@ -487,6 +558,7 @@ impl CodexHistory {
             public: HandoffHistory::new(limit),
             active_prompt: None,
             completed: false,
+            stopped: false,
             last_user_was_item: None,
             turn_id: None,
             interrupted: false,
@@ -532,6 +604,7 @@ impl CodexHistory {
             }
             return;
         }
+        self.stopped |= self.completions.aborted;
         if disposition == turn_status::Disposition::NewRequestAfterAbort {
             // An accepted new request after cancellation is a new exchange,
             // even on clients that skip the start marker. Keep public turns,
@@ -592,6 +665,15 @@ impl CodexHistory {
             self.last_user_was_item = None;
             self.completed = false;
             self.turn_id = None;
+        }
+        if record["type"] == "response_item"
+            && matches!(
+                kind,
+                Some("custom_tool_call" | "function_call" | "local_shell_call" | "web_search_call")
+            )
+            && self.public.ran_tool()
+        {
+            self.active_prompt = self.public.last_request();
         }
         // Older logs put the final text on an unlabelled agent event.
         // Keep it as progress until this same turn has a clean completion.
@@ -654,12 +736,19 @@ impl CodexHistory {
                 return;
             }
             self.last_user_was_item = Some(response_item);
-            self.active_prompt = Some(turn.text.clone());
             self.completed = false;
-        } else {
-            self.last_user_was_item = None;
+            if std::mem::take(&mut self.stopped) {
+                let role = "user".to_owned();
+                let text = format!("{}]", crate::stage::STOPPED);
+                self.public.push(PublicTurn { role, text }, false);
+            }
+            self.public.push(turn, false);
+            // News of a merge, or Vapor's word to go on, names an earlier one.
+            self.active_prompt = self.public.last_request();
+            return;
         }
-        if complete && !end && turn.role == "assistant" {
+        self.last_user_was_item = None;
+        if complete && !end {
             self.provisional = Some(turn);
         } else {
             self.public.push(turn, complete);
@@ -1685,6 +1774,109 @@ mod tests {
         assert!(reviewed.contains("exec_command_begin"));
         assert!(crate::interrupted::codex_turn_failure(&reviewed).is_none());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What the readers of a decision and the next client are told of `rows`.
+    fn read_back(label: &str, rows: &[Value]) -> (Option<String>, CodexHistory) {
+        let dir = unique_temp_dir(label);
+        let path = dir.join("rollout.jsonl");
+        let data: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&path, data).unwrap();
+        let mut check = RolloutCheck::default();
+        check.refresh(&path).unwrap();
+        let window = match check.current(&Revision::read(&path).unwrap()) {
+            std::task::Poll::Ready(window) => window.map(str::to_owned),
+            std::task::Poll::Pending => panic!("the whole file was read"),
+        };
+        let history = read_public_turns(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        (window, history)
+    }
+
+    fn started() -> Value {
+        serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}})
+    }
+
+    fn ended(answer: Option<&str>) -> Value {
+        let limit = serde_json::json!({"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"});
+        let error = answer.map_or(limit, |_| Value::Null);
+        serde_json::json!({"timestamp":"2026-12-18T10:03:00.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":answer,"error":error}})
+    }
+
+    #[test]
+    fn pictures_never_hide_what_was_asked_before_a_limit() {
+        let asked = |text: &str, size: usize| {
+            let picture = format!("data:image/png;base64,{}", "A".repeat(size));
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+                {"type":"input_text","text":text},{"type":"input_image","image_url":picture}]}})
+        };
+        let (window, history) = read_back(
+            "three-pictures",
+            &[
+                started(),
+                asked("Match the page to these pictures.", 900_000),
+                asked("This is the second one.", 900_000),
+                asked("And here is the third.", 900_000),
+                ended(None),
+            ],
+        );
+        let window = window.expect("the turn fits once its pictures are cut");
+        assert!(window.contains("Match the page to these pictures.") && window.len() < 4096);
+        let failure = crate::interrupted::codex_turn_failure(&window).unwrap();
+        assert_eq!(failure.kind, crate::interrupted::FailureKind::UsageLimit);
+        let newest = Some("And here is the third.");
+        assert_eq!(history.active_prompt.as_deref(), newest);
+
+        // One picture alone can be larger than the longest row that is kept.
+        let request = asked("Copy this drawing.", 3 * 1024 * 1024);
+        let (window, history) = read_back("large-picture", &[started(), request, ended(None)]);
+        assert!(window.is_some_and(|rows| rows.contains("Copy this drawing.")));
+        assert_eq!(history.active_prompt.as_deref(), Some("Copy this drawing."));
+    }
+
+    #[test]
+    fn a_turn_of_days_keeps_its_requests_and_subagents_when_its_progress_goes() {
+        use serde_json::json;
+        let asked = |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+        let agent = |kind: &str| json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","agent_thread_id":"a","kind":kind,"id":"call-a"}}});
+        let mut rows = vec![
+            started(),
+            asked("Rebuild the index."),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call-a","arguments":"{}"}}),
+            agent("interacted"),
+        ];
+        for n in 0..90 {
+            let words = format!("{n} {}", "x".repeat(8_000));
+            rows.extend([
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":words}]}}),
+                json!({"type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":words}}),
+                json!({"type":"response_item","payload":{"type":"agent_message","author":"/root/a","content":[{"type":"input_text","text":words}]}}),
+                json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"m","content":[{"type":"Text","text":words}]}}}),
+            ]);
+            if n == 10 {
+                rows.push(asked("Keep the old names."));
+            }
+        }
+        let mut limited = rows.clone();
+        limited.push(ended(None));
+        let (window, _) = read_back("days-to-a-limit", &limited);
+        let window = window.expect("the turn is still known from its start");
+        assert!(window.len() < RECORD_LIMIT);
+        let failure = crate::interrupted::codex_turn_failure(&window).unwrap();
+        assert_eq!(failure.kind, crate::interrupted::FailureKind::UsageLimit);
+        for kept in ["Rebuild the index.", "Keep the old names.", "\"89 x"] {
+            assert!(window.contains(kept), "{kept}");
+        }
+        assert!(!window.contains("\"0 x"), "the oldest progress goes first");
+        assert!(turn_status(&window).has_active_background);
+
+        rows.extend([agent("completed"), ended(Some("The index is new."))]);
+        let (window, _) = read_back("days-to-an-answer", &rows);
+        let turn = crate::completed_turn::codex_completed_turn(&window.unwrap()).unwrap();
+        assert_eq!(turn.user_prompt.as_deref(), Some("Keep the old names."));
+        assert_eq!(turn.earlier_requests, ["Rebuild the index."]);
+        assert_eq!(turn.assistant_response, "The index is new.");
+        assert!(!turn.has_active_background);
     }
 
     #[test]

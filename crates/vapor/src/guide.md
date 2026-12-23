@@ -65,7 +65,7 @@ Only the person can run `vapor history chapters --query-stdin` and `vapor histor
 
 ## Text Vapor types into this session
 
-Only the person can run `vapor settings`, outside a session. They can check the default for new sessions with `vapor settings model-quality` and choose `best` or `balanced`.
+Only the person can run `vapor settings`, outside a session. They can check the default for new sessions with `vapor settings model-quality` and choose `best` or `balanced`. If sessions wait an hour without a new summary, `vapor settings summarize-sessions` explains why and when Vapor will try again.
 
 With **Continue incomplete turns** off, Vapor sends no automatic retry, recap, or follow-up to a session the person started. A mission follows its manager.
 
@@ -86,7 +86,7 @@ With **Approve routine permissions** on, Vapor can answer the question about tru
 - `VAPOR_SESSION_ID` stays the same across switches. `VAPOR_ACCOUNT_ID` names the current harness. `VAPOR_TASK_ID` is set in sessions Vapor started in a Rex pane.
 - `vapor doctor` checks the daemon, Rex, the logins, the last updates of Antigravity and Codex, and the settings files. It names the fix for each problem. With `--json`, read each check's `status`, because the command exits 0 even when it finds a problem. `vapor doctor codex` checks the Codex package.
 - `vapor sessions resume` lists sessions lost to a crash or reboot, and `vapor sessions resume <id>` reopens one. Run it only when the person asks.
-- Reopening a session keeps its model, effort, and limits on automatic help even when Rex recovery is off. If an older session has no saved settings for automatic help, Vapor leaves it off.
+- Reopening a session keeps its model, effort, and limits on automatic help even when Rex recovery is off. If Vapor 0.7.85 saved no limits for that session, the preview says it will run with the person's current settings.
 - The person can switch automatic help off. `--no-primer` or `VAPOR_PRIMER=0` drops the note that points here. `--no-auto-approve`, `--no-auto-continue`, and `--no-auto-followup` stop the matching behavior. `--approvals review` asks the person about each request, and `--approvals off` asks without a judge. Either flag also stops follow-ups for that session.
 
 ## Vapor Browser

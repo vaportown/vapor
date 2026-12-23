@@ -130,7 +130,7 @@ impl<'a> Current<'a> {
             .map_err(Clone::clone)
     }
 
-    fn value(&self, setting: Setting) -> Result<Option<bool>, String> {
+    fn value(&self, setting: Setting) -> Result<(Option<bool>, Option<String>), String> {
         if let Some(why) = disabled_by(setting, self.env) {
             return Err(why);
         }
@@ -184,22 +184,46 @@ impl<'a> Current<'a> {
     }
 
     /// Only summaries have a third state. Suggest yes, but wait for the answer.
-    fn stored(&self, setting: Setting) -> Result<Option<bool>, String> {
-        match setting {
-            Setting::ApprovePermissions => Ok(Some(self.approvals()?.0)),
-            Setting::SummarizeSessions => sessions::summary_choice(self.state)
-                .map_err(|_| "Vapor couldn't read the summary setting in vapor.db.".into()),
-            Setting::OtherClients if !self.state.policy().allow_cross_provider => {
-                Err("The Vapor service only allows the same client.".into())
+    fn stored(&self, setting: Setting) -> Result<(Option<bool>, Option<String>), String> {
+        let on = match setting {
+            Setting::ApprovePermissions => self.approvals()?.0,
+            Setting::SummarizeSessions => {
+                let state = self.state;
+                let unreadable = "Vapor couldn't read the summary setting in vapor.db.";
+                let db = state.vapor_store().map_err(|_| unreadable)?;
+                let (on, issue) = db
+                    .summary_setting(&state.host_id().0, DaemonState::now_secs())
+                    .map_err(|_| unreadable)?;
+                return Ok((on, issue.as_deref().map(summary_note)));
             }
-            Setting::OtherClients => Ok(Some(!self.state.usage_notes().same_client())),
-            _ => Ok(self.saved()?.is_on(setting)),
-        }
+            Setting::OtherClients if !self.state.policy().allow_cross_provider => {
+                return Err("The Vapor service only allows the same client.".into());
+            }
+            Setting::OtherClients => !self.state.usage_notes().same_client(),
+            _ => return Ok((self.saved()?.is_on(setting), None)),
+        };
+        Ok((Some(on), None))
     }
 }
 
+fn summary_note(issue: &str) -> String {
+    let reason = match issue {
+        "budget" => {
+            return "The next summary would exceed the daily limit. Vapor retries at 00:00 UTC."
+                .into();
+        }
+        "price" => "Trail has no price for this model family.",
+        "login" => "Vapor needs a Claude login with usage left.",
+        "meter" => "Vapor needs a current usage reading for the login.",
+        "model" => "No login offers the selected summary model and effort.",
+        "capacity" => "Vapor needs a free login with enough usage left.",
+        _ => "Vapor needs a complete turn and its cost estimate.",
+    };
+    format!("{reason} Vapor retries every minute.")
+}
+
 pub(crate) fn is_on(state: &DaemonState, setting: Setting) -> bool {
-    Current::new(state).value(setting) == Ok(Some(true))
+    matches!(Current::new(state).value(setting), Ok((Some(true), _)))
 }
 
 pub(crate) fn report(state: &DaemonState) {
@@ -228,11 +252,15 @@ fn list(current: &Current<'_>) -> Settings {
     let rows = Setting::ALL
         .into_iter()
         .map(|setting| {
-            let value = current.value(setting);
+            let (on, note, fixed) = match current.value(setting) {
+                Ok((on, note)) => (on.unwrap_or(!confirmed), note, None),
+                Err(why) => (false, None, Some(why)),
+            };
             Row {
                 setting,
-                on: value.as_ref().is_ok_and(|on| on.unwrap_or(!confirmed)),
-                fixed: value.err(),
+                on,
+                note,
+                fixed,
             }
         })
         .collect();
@@ -278,7 +306,7 @@ fn prepare(
             }
             continue;
         }
-        if current.stored(setting).map_err(failed)? == Some(on) {
+        if current.stored(setting).map_err(failed)?.0 == Some(on) {
             continue;
         }
         match setting {
@@ -431,6 +459,37 @@ mod tests {
         assert!(!ApprovalSettings::path(&dir).exists());
         let saved = fs::read_to_string(dir.join(Saved::FILE)).unwrap();
         assert!(Saved::read(Some(&saved)).unwrap().confirmed.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_summary_delay_explains_the_retry_and_leaves_the_switch_editable() {
+        let dir = crate::TempDir::new("summary-setting");
+        let state = daemon(&dir);
+        let db = state.vapor_store().unwrap();
+        db.set_auto_summary(&state.host_id().0, "all", 20, 2, 1)
+            .unwrap();
+        let raw =
+            vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+        raw.execute_batch(
+            "UPDATE automatic_summary_options SET last_issue='price';
+             INSERT INTO automatic_summary_queue(host,task,seq,due,queued)
+             SELECT host,'task',1,120,60 FROM automatic_summaries;",
+        )
+        .unwrap();
+        let settings = read(&state);
+        let row = settings.row(SummarizeSessions).unwrap();
+        assert!(row.on && row.fixed.is_none());
+        assert_eq!(
+            row.says(),
+            "Trail has no price for this model family. Vapor retries every minute."
+        );
+        set(&state, [(SummarizeSessions, false)].into(), false)
+            .await
+            .unwrap();
+        let settings = read(&state);
+        let row = settings.row(SummarizeSessions).unwrap();
+        assert!(!row.on && row.note.is_none());
+        assert_eq!(row.says(), SummarizeSessions.says());
     }
 
     #[tokio::test]

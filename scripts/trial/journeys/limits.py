@@ -58,7 +58,7 @@ def other_client(home):
     moved(home, first, "codex")
     home.front("Continued", picture="continued")
     line = next(line for line in home.app.text().splitlines() if "Continued" in line)
-    home.check("Codex" in line, f"the line in the pane doesn't name the new client: {line}", finding=71)
+    home.check("Codex" in line, f"the line in the pane doesn't name the new client: {line}")
     me.sees("Codex")
     me.picture("after")
 
@@ -136,11 +136,11 @@ def no_login(home):
     first_reset = re.search(r"No login has room until (\S+)", text)[1]
     home.check(first_reset in text.split("Codex ana", 1)[1][:80], f"the item says {first_reset}, and the row of Codex another time")
     row = text.split("Sessions Fix the upload", 1)[-1][:160]
-    home.check(first_reset in row, f"the session doesn't name the first reset, {first_reset}: {row}", finding=62)
+    home.check(first_reset in row, f"the session doesn't name the first reset, {first_reset}: {row}")
     me.tap("Fix the upload")
     shown = home.front("automatically at", picture="pane")
-    home.check("mission reserve" not in shown, "the pane offers the reserve for missions, and there is none", finding=67)
-    home.check("harness" not in shown, "the pane says “harness” where the screen says “login”", finding=67)
+    home.check("mission reserve" not in shown, "the pane offers the reserve for missions, and there is none")
+    home.check("harness" not in shown, "the pane says “harness” where the screen says “login”")
 
 
 @journey("limit.wait", "usage.forecast", limit=270)
@@ -157,7 +157,7 @@ def free_reset(home):
     claimed = until(lambda: home.calls("reset claimed"), "it doesn't claim the reset", 60)[0]["at"]
     me.picture("claimed")
     said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "the session doesn't go on after the claimed reset", 200)[0]["at"]
-    home.check(said - claimed < 45, f"the session goes on {said - claimed:.0f} s after the claimed reset, with the next reading of every login", finding=76)
+    home.check(said - claimed < 45, f"the session goes on {said - claimed:.0f} s after the claimed reset, with the next reading of every login")
     me.sees("1 done", "100%", within=60)
     me.misses("No login has room", "free reset")
     me.picture("after")

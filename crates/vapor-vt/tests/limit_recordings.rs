@@ -4,15 +4,69 @@
 //! Antigravity CLI 1.6.3 and Claude Code 2.1.357 against a stand-in service with made-up names.
 
 use vapor_vt::{
-    AntigravityState, ClaudeCodeState, FolderStep, LimitedModel, VtScreen, antigravity_limit_id,
-    classify_antigravity, classify_claude_code, claude_limit_in_history, claude_limited_model,
-    offers_paid_usage, read_claude_limit_menu, samples,
+    AntigravityState, ClaudeCodeState, ClaudeLimitNotice, FolderStep, LimitedModel, PromptEcho,
+    ProviderKind, VtScreen, antigravity_limit_id, antigravity_limit_started, classify_antigravity,
+    classify_claude_code, claude_limit_in_history, claude_limited_model,
+    has_empty_working_composer, offers_paid_usage, prompt_echo, prompt_echo_while_working,
+    read_claude_limit_menu, samples, shows_draft,
 };
 
 fn replay(bytes: &[u8]) -> VtScreen {
     let mut screen = VtScreen::new(40, 120, 0);
     screen.feed(bytes);
     screen
+}
+
+#[test]
+fn a_long_title_in_the_rule_hides_neither_the_prompt_nor_the_limit() {
+    let wide = include_bytes!("fixtures/limits/claude-copied-wide.raw");
+    let narrow = include_bytes!("fixtures/limits/claude-copied-narrow.raw");
+    let cut = include_bytes!("fixtures/limits/claude-copied-cut.raw");
+    for (bytes, rows, cols, at) in [
+        (&wide[..], 40, 120, 6_466),
+        (&narrow[..], 24, 80, 6_338),
+        (&cut[..], 24, 80, 6_086),
+    ] {
+        let mut screen = VtScreen::new(rows, cols, 0);
+        screen.feed(&bytes[..at]);
+        assert_eq!(
+            classify_claude_code(&screen),
+            ClaudeCodeState::EmptyInputBox,
+            "byte {at}"
+        );
+        screen.feed(&bytes[at..]);
+        assert_eq!(
+            classify_claude_code(&screen),
+            ClaudeCodeState::ClientResetWait,
+            "byte {}",
+            bytes.len()
+        );
+    }
+}
+
+#[test]
+fn a_title_spans_the_editor_in_terminal_columns() {
+    let provider = ProviderKind::ClaudeCode;
+    for cols in [40, 80, 120, 220] {
+        let rule = "─".repeat(cols);
+        // Each fragment occupies five columns, even when it uses fewer characters.
+        for fragment in ["a ─ b", "a ❯ b", "東京1"] {
+            let title = format!(" {fragment}{} ─", "x".repeat(cols - 8));
+            let mut screen = VtScreen::new(12, cols, 0);
+            screen.feed(format!("{title}\r\n❯ \r\n{rule}\r\n  ? for shortcuts").as_bytes());
+            assert_eq!(
+                classify_claude_code(&screen),
+                ClaudeCodeState::EmptyInputBox,
+                "{title}"
+            );
+            screen.feed(b"\x1b[2;3HContinue");
+            assert!(shows_draft(provider, &screen), "{title}");
+            assert_eq!(
+                prompt_echo(provider, &screen, "Continue"),
+                Some(PromptEcho::Complete)
+            );
+        }
+    }
 }
 
 #[test]
@@ -23,6 +77,7 @@ fn claude_quotes_in_answers_and_tool_output_are_not_refusals() {
         "❯ You've hit your Opus limit · resets 10pm",
         "⏺ You've hit your Opus limit · resets 10pm",
         "⏺ Now using usage credits",
+        "⏺ Usage limit reached · brief included wrap-up, then usage credits",
         "⏺ Bash(cat notice.txt)\r\n  ⎿  You've hit your usage limit",
         "⏺ Bash(cat notice.txt)\r\n  ⎿  Now using usage credits",
         &format!("⏺ The client printed this line.\r\n\r\n{notice}"),
@@ -153,6 +208,11 @@ fn a_reset_wait_ends_without_spending_credits() {
         let screen = replay(&bytes[..at]);
         assert_eq!(classify_claude_code(&screen), state, "byte {at}");
         assert_eq!(
+            offers_paid_usage(&screen),
+            state == LimitDialog,
+            "byte {at}"
+        );
+        assert_eq!(
             screen
                 .claude_limit_notice()
                 .map(|notice| notice.using_credits()),
@@ -164,6 +224,7 @@ fn a_reset_wait_ends_without_spending_credits() {
 
 #[test]
 fn claude_can_spend_credits_while_still_working() {
+    let provider = ProviderKind::ClaudeCode;
     // Synthetic status rows. The recordings above only show offers to switch.
     for notice in [
         "Now using usage credits",
@@ -171,6 +232,7 @@ fn claude_can_spend_credits_while_still_working() {
         "You’re now using extra usage · Your weekly limit resets Wed 8pm",
         "Now using extra usage",
         "Continuing with usage credits",
+        "⚠ Usage limit reached · brief included wrap-up, then usage credits",
     ] {
         let frame = format!(
             "\x1b[?2026h──────────────\r\n❯ \r\n──────────────\r\n  {notice}\r\n  esc to interrupt"
@@ -179,22 +241,42 @@ fn claude_can_spend_credits_while_still_working() {
         assert!(screen.claude_limit_notice().is_none());
         screen.feed(b"\x1b[?2026l");
         assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Working);
+        assert!(!has_empty_working_composer(provider, &screen));
+        assert!(!offers_paid_usage(&screen));
         assert!(
             screen.claude_limit_notice().unwrap().using_credits(),
             "{notice}"
         );
         screen.feed(b"\r\x1b[2K");
+        assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Unknown);
+        assert_eq!(
+            screen.claude_limit_notice(),
+            Some(ClaudeLimitNotice::UsageCredits)
+        );
+        screen.feed(b"\x1b[4;1H\x1b[2K");
+        assert_eq!(screen.claude_limit_notice(), None);
         assert_eq!(
             classify_claude_code(&screen),
             ClaudeCodeState::EmptyInputBox
         );
-        assert!(screen.claude_limit_notice().unwrap().using_credits());
     }
-    let paid = replay(
+    let mut paid = replay(
         "  ⎿  You've hit your weekly limit · resets 10pm\r\n──────────────\r\n❯ \r\n──────────────\r\n  Now using usage credits".as_bytes(),
     );
-    assert_eq!(classify_claude_code(&paid), ClaudeCodeState::EmptyInputBox);
+    assert_eq!(classify_claude_code(&paid), ClaudeCodeState::Unknown);
     assert!(paid.claude_limit_notice().unwrap().using_credits());
+    assert!(!claude_limit_in_history(&paid.visible_lines()));
+    paid.feed(b"\x1b[3;3Hkeep this");
+    assert!(shows_draft(provider, &paid));
+    assert_eq!(
+        paid.claude_limit_notice(),
+        Some(ClaudeLimitNotice::UsageCredits)
+    );
+    assert_eq!(prompt_echo(provider, &paid, "keep this"), None);
+    assert_eq!(
+        prompt_echo_while_working(provider, &paid, "keep this"),
+        None
+    );
 }
 
 #[test]
@@ -206,6 +288,7 @@ fn antigravitys_refusals_for_claude_and_gpt_models_are_limits_too() {
         // The editor is visible before the client finishes the synchronized update.
         let (partial, end) = bytes.split_at(bytes.len() - b"\x1b[?2026l".len());
         let mut screen = replay(partial);
+        assert!(antigravity_limit_started(&screen, None));
         assert!(screen.antigravity_limit().is_none());
         assert!(antigravity_limit_id(&screen).is_none());
         screen.feed(end);
@@ -213,7 +296,8 @@ fn antigravitys_refusals_for_claude_and_gpt_models_are_limits_too() {
             classify_antigravity(&screen),
             AntigravityState::UsageLimitRefusal
         );
-        assert!(antigravity_limit_id(&screen).is_some());
+        let id = antigravity_limit_id(&screen).unwrap();
+        assert!(!antigravity_limit_started(&screen, Some(&id)));
         let limit = screen.antigravity_limit().unwrap();
         assert!(limit.third_party_only());
         assert!(!limit.model_only());
