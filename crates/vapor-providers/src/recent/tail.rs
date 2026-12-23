@@ -39,8 +39,9 @@ type Stamp = (Option<(u64, u64)>, u64, Option<SystemTime>);
 
 #[derive(Default)]
 pub(super) struct Tail {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     seen: Option<Stamp>,
+    pending: bool,
     /// How far back the next looks go.
     steps: Iter<'static, u64>,
     /// Everything before this byte was read.
@@ -69,13 +70,14 @@ impl Tail {
     /// the same any more starts over.
     pub(super) fn read(&mut self, shelf: &mut Shelf, take: Take) -> io::Result<()> {
         let meta = std::fs::symlink_metadata(&self.path)?;
-        let seen = Some((file_identity(&meta), meta.len(), meta.modified().ok()));
-        if self.seen == seen && !self.more() {
+        let seen = (file_identity(&meta), meta.len(), meta.modified().ok());
+        if self.seen == Some(seen) && !self.pending && !self.more() {
             return Ok(());
         }
         let mut file = open_regular(&self.path)?;
         let len = file.metadata()?.len();
-        if self.at > len || self.before(&mut file)? != self.mark {
+        let replaced = self.seen.is_some_and(|old| old.0 != seen.0);
+        if replaced || self.at > len || self.before(&mut file)? != self.mark {
             self.steps = BACK.iter();
         }
         if let Some(back) = self.steps.next() {
@@ -97,7 +99,8 @@ impl Tail {
         self.mark = self.before(&mut file)?;
         // A partial last row starts again at its first byte. If we hit the limit, the
         // rest can already be on disk, so the next look must run even with the same stamp.
-        self.seen = if remaining > LIMIT { None } else { seen };
+        self.pending = remaining > LIMIT;
+        self.seen = Some(seen);
         Ok(())
     }
 
