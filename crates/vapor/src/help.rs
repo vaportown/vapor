@@ -11,7 +11,9 @@ pub fn help_text() -> String {
 vapor {VERSION} · subscription router and in-place PTY swap wrapper
 
 USAGE:
-  vapor                                   Launch the interactive TUI
+  vapor [--here]                          Open Vapor's screen
+      In Rex it has a group of its own, and `vapor` goes there from every pane. With
+      --here it opens in this pane.
   vapor tui [--no-graphics | --graphics]  Launch the interactive TUI with a graphics override
   vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
@@ -117,6 +119,8 @@ USAGE:
   vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback
       Install the newest signed release beside this one and switch to it (alias: self-update)
   vapor rex status
+  vapor rex key                           Print the lines that make Cmd+J go to the screen
+  vapor rex open                          Open the screen in Rex, and print its group's ID
   vapor rex recovery on [--continue]
       Reopen saved conversations when Rex restarts. Add the printed rule to Rex's init.lua.
       With --continue, ask a client to finish a turn interrupted while it was working.

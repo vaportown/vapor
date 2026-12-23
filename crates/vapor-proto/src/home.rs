@@ -334,6 +334,68 @@ pub enum Summaries {
 /// The most that summaries use in a day. One fuel is one US cent at the price of the API.
 pub const SUMMARY_FUEL: u32 = 20;
 
+// ---- What a session did last ----
+
+/// The most moments that travel for one session.
+pub const MOMENTS: usize = 40;
+
+/// What a session did last, from its client's own record of the conversation. The daemon sends
+/// it for the sessions that a screen looks at, and keeps it only in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recent {
+    pub session: String,
+    /// Rises with every change, so the same number means the same words.
+    pub seq: u64,
+    /// Oldest first, at most [`MOMENTS`]. Empty when the client recorded nothing yet.
+    pub moments: Vec<Moment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moment {
+    pub at: Secs,
+    pub kind: MomentKind,
+    /// The words, the command, or the file. For any other tool, its name and what it was given.
+    /// A line break is its only control character.
+    pub text: String,
+    /// The end of the output, or the lines that an edit changed. Empty while a command runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<MomentLine>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MomentKind {
+    /// The person, or a mission, asked for something.
+    Asked,
+    /// The agent wrote something.
+    Said,
+    /// It ran a command.
+    Ran,
+    /// It read a file.
+    Read,
+    /// It changed a file.
+    Edited,
+    /// It used any other tool.
+    Used,
+}
+
+/// One line without its line break.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MomentLine {
+    pub kind: LineKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineKind {
+    Plain,
+    Added,
+    Removed,
+    /// From a command or a tool that failed.
+    Failed,
+}
+
 // ---- Needs you ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -606,9 +668,13 @@ pub struct Home {
     pub usage: Usage,
     pub models: Vec<ModelRow>,
     pub choices: Choices,
+    /// What the sessions in view did last. Empty until this screen sends a
+    /// [`HomeRequest::Look`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<Recent>,
 }
 
-/// Short lists travel whole. Sessions and chapters travel one by one.
+/// Short lists travel whole. Sessions, chapters, and what a session did last travel one by one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HomeChange {
@@ -639,6 +705,9 @@ pub struct HomeChange {
     pub models: Option<Vec<ModelRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub choices: Option<Choices>,
+    /// New words of the sessions in view. An earlier screen passes over them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<Recent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -682,6 +751,7 @@ impl Home {
                 recent: Vec::new(),
                 folders: Vec::new(),
             },
+            recent: Vec::new(),
         }
     }
 
@@ -700,6 +770,7 @@ impl Home {
         if !change.gone.is_empty() {
             self.sessions.retain(|s| !change.gone.contains(&s.id));
             self.chapters.retain(|c| !change.gone.contains(&c.session));
+            self.recent.retain(|r| !change.gone.contains(&r.session));
         }
         for chapter in change.chapters {
             let same =
@@ -707,6 +778,12 @@ impl Home {
             match self.chapters.iter_mut().find(same) {
                 Some(old) => *old = chapter,
                 None => self.chapters.push(chapter),
+            }
+        }
+        for recent in change.recent {
+            match self.recent.iter_mut().find(|r| r.session == recent.session) {
+                Some(old) => *old = recent,
+                None => self.recent.push(recent),
             }
         }
         fn put<T>(old: &mut T, new: Option<T>) {
@@ -768,6 +845,12 @@ impl Home {
             usage: new(&self.usage, &next.usage),
             models: new(&self.models, &next.models),
             choices: new(&self.choices, &next.choices),
+            recent: next
+                .recent
+                .iter()
+                .filter(|r| self.recent(&r.session).map(|old| old.seq) != Some(r.seq))
+                .cloned()
+                .collect(),
         };
         let nothing = HomeChange {
             version: change.version,
@@ -778,6 +861,11 @@ impl Home {
 
     pub fn session(&self, id: &str) -> Option<&Session> {
         self.sessions.iter().find(|s| s.id == id)
+    }
+
+    /// What this session did last, once a screen looked at it.
+    pub fn recent(&self, session: &str) -> Option<&Recent> {
+        self.recent.iter().find(|r| r.session == session)
     }
 }
 
@@ -872,6 +960,21 @@ pub enum HomeRequest {
     Summaries {
         on: bool,
     },
+    /// The sessions whose tile or preview is in view, open or closed. It replaces the last one,
+    /// and an empty one stops the reading. The feed then has a [`Recent`] for each of them.
+    ///
+    /// The daemon forgets it with the feed, so a screen sends it again after each
+    /// [`HomeEvent::All`]. An earlier daemon refuses it, which a screen needn't mention.
+    Look {
+        sessions: Vec<String>,
+    },
+    /// Makes sure that Vapor's own screen is open in Rex.
+    Show {
+        /// The Rex block that asks. The app that shows it goes to the screen. Without one no
+        /// app moves, because Rex's own key brings the screen forward.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
 }
 
 /// Why nothing happened. `HomeReply::Refused` carries the words to show.
@@ -904,6 +1007,13 @@ pub enum HomeReply {
     Found {
         sessions: Vec<Session>,
         chapters: Vec<Chapter>,
+    },
+    /// Vapor's screen is open in this Rex group.
+    Shown {
+        group: String,
+        /// Why Rex still shows another group, in words for the person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        say: Option<String>,
     },
     Refused {
         why: Refusal,
@@ -1015,6 +1125,65 @@ mod tests {
             serde_json::to_string(&answer).unwrap(),
             r#"{"do":"answer","need":"n","seen":"s","given":{"one":"allow_once"}}"#
         );
+    }
+
+    #[test]
+    fn what_a_session_did_travels_by_itself_and_leaves_with_it() {
+        let wire: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/home-recent-v1.json")).unwrap();
+        let look: HomeRequest = serde_json::from_value(wire["look"].clone()).unwrap();
+        let sessions = vec!["s0".into(), "s13".into()];
+        assert_eq!(look, HomeRequest::Look { sessions });
+        assert_eq!(serde_json::to_value(&look).unwrap(), wire["look"]);
+        let event: HomeEvent = serde_json::from_value(wire["event"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), wire["event"]);
+
+        let mut home = Home::empty();
+        home.version = 1;
+        home.sessions = vec![session("s0", "Fix the flaky upload test")];
+        let HomeEvent::Change(change) = event else {
+            panic!()
+        };
+        home.apply(*change).unwrap();
+        let first = home.recent("s0").unwrap();
+        for kind in [
+            MomentKind::Asked,
+            MomentKind::Said,
+            MomentKind::Ran,
+            MomentKind::Read,
+            MomentKind::Edited,
+            MomentKind::Used,
+        ] {
+            assert!(first.moments.iter().any(|m| m.kind == kind), "{kind:?}");
+        }
+
+        // Only the words that changed travel, and they replace the last ones.
+        let mut next = home.clone();
+        next.recent[0].seq += 1;
+        next.recent[0].moments.pop();
+        let change = home.change_to(&next).expect("something changed");
+        assert_eq!(change.recent, next.recent[..1]);
+        home.apply(change).unwrap();
+        next.version += 1;
+        assert_eq!(home, next);
+
+        // A closed session isn't in the list, and keeps its words until the feed ends.
+        next.sessions.clear();
+        next.recent.remove(0);
+        home.apply(home.change_to(&next).unwrap()).unwrap();
+        assert!(home.recent("s0").is_none() && home.recent("s13").is_some());
+    }
+
+    #[test]
+    fn a_screen_passes_over_what_a_newer_daemon_adds() {
+        let line = r#"{"change":{"version":1,"later":[{"session":"a","seq":1}],"gone":["b"]}}"#;
+        let HomeEvent::Change(change) = serde_json::from_str(line).unwrap() else {
+            panic!()
+        };
+        let mut home = Home::empty();
+        home.sessions = vec![session("a", "One"), session("b", "Two")];
+        home.apply(*change).unwrap();
+        assert_eq!((home.version, home.sessions.len()), (1, 1));
     }
 
     #[test]
