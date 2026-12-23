@@ -499,3 +499,23 @@ fn antigravitys_usage_indicators_do_not_hide_its_editor() {
         );
     }
 }
+
+/// With a message in its queue the client's last row names no key that stops the turn.
+#[test]
+fn antigravity_works_while_a_message_waits_in_its_queue() {
+    let agy = ProviderKind::Antigravity;
+    let bytes = include_bytes!("fixtures/limits/agy-queued.raw");
+    for (at, empty) in [(9_328, false), (10_370, true), (10_739, false)] {
+        let screen = replay(&bytes[..at]);
+        assert_eq!(
+            classify_antigravity(&screen),
+            AntigravityState::Working,
+            "byte {at}"
+        );
+        assert_eq!(has_empty_working_composer(agy, &screen), empty, "byte {at}");
+    }
+    assert_eq!(
+        prompt_echo_while_working(agy, &replay(bytes), "My draft."),
+        Some(PromptEcho::Complete)
+    );
+}

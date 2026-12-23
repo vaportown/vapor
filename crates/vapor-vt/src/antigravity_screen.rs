@@ -10,8 +10,8 @@
 //! No rule here needs ink: every one is about which rows are where.
 
 use crate::rows::{
-    eq_norm_str, eq_norm_words, eq_norm_words_iter, hint_eq_clauses, hint_starts_with_clauses,
-    is_hint_separator, reach, starts_with_ci, strip_prefix_norm_words,
+    contains_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter, hint_eq_clauses,
+    hint_starts_with_clauses, is_hint_separator, reach, starts_with_ci, strip_prefix_norm_words,
 };
 
 /// Rows of the screen's tail a control is read from.
@@ -76,6 +76,14 @@ fn footer_model(row: &str) -> Option<(&str, &str)> {
             before = part;
             found
         })
+}
+
+/// Whether the client's last row names the key that stops a turn. With a message in its queue
+/// it names the key that edits the message instead, while the turn goes on.
+fn works(footer: &str) -> bool {
+    strip_prefix_norm_words(footer, "esc to cancel").is_some()
+        || strip_prefix_norm_words(footer, "press")
+            .is_some_and(|rest| contains_ci(rest, "to edit queued"))
 }
 
 /// The client's keys can stand to the left of the mode.
@@ -243,7 +251,7 @@ pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
     let (tail, from) = tail_n::<COMPOSER_TAIL_ROWS>(lines);
     let rows = &tail[from..];
     let footer = *rows.last()?;
-    let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
+    let working = works(footer);
     let has_client_footer = strip_prefix_norm_words(footer, "? for shortcuts").is_some()
         || working
         || model_footer(footer);
@@ -276,11 +284,10 @@ pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
 }
 
 fn contains_ctrl_k(row: &str) -> bool {
-    crate::rows::contains_ci(row, "ctrl+k") || crate::rows::contains_ci(row, "ctrl-k")
+    contains_ci(row, "ctrl+k") || contains_ci(row, "ctrl-k")
 }
 
 fn has_inline_ctrl_k_cue(row: &str) -> bool {
-    use crate::rows::contains_ci;
     contains_ci(row, "· ctrl+k")
         || contains_ci(row, "· ctrl-k")
         || contains_ci(row, "ctrl+k approve")
@@ -292,7 +299,6 @@ fn has_inline_ctrl_k_cue(row: &str) -> bool {
 }
 
 fn is_subagent_approval_text(row: &str) -> bool {
-    use crate::rows::contains_ci;
     contains_ci(row, "needs approval")
         || contains_ci(row, "waiting for approval")
         || contains_ci(row, "pending approval")
@@ -737,7 +743,7 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
     let rows = &lines[start..end];
     let footer = rows.last()?.trim();
     let shortcuts = strip_prefix_norm_words(footer, "? for shortcuts").is_some();
-    let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
+    let working = works(footer);
     let known_footer = shortcuts || working || mode_footer(footer);
     let shown_footer = known_footer || ends_with_the_rule(rows);
     let [body @ .., end] = &rows[..rows.len() - usize::from(shown_footer)] else {
@@ -1221,6 +1227,20 @@ mod tests {
             read(&["⣷  Generating...", RULE, "> /btw Vapor: hi", RULE, WORKING]),
             Some(Composer::WorkingDraft)
         );
+        // A narrow terminal has room for the keys only, or for the start of them.
+        for queued in [
+            "  Press up to edit queued messages     auto · Gemini 4 Carbon · medium",
+            "  Press up to edit queued messages            Gemini 4 Carbon · medium",
+            "  Press ctrl+e to edit queued messages",
+            "  Press up to edit queued mess",
+        ] {
+            for (draft, state) in [
+                (">", Composer::WorkingEmpty),
+                ("> And one more.", Composer::WorkingDraft),
+            ] {
+                assert_eq!(read(&[RULE, draft, RULE, queued]), Some(state), "{queued}");
+            }
+        }
         for draft in [
             &[RULE, "> fix the build", RULE, FOOTER][..],
             &[RULE, ">", "", RULE, FOOTER],
