@@ -716,6 +716,13 @@ fn wait_for_answers(needs: &[Need], sessions: &mut [Session]) {
     }
 }
 
+/// Whether a session waits until a login has room.
+pub(crate) fn any_waits(state: &DaemonState) -> bool {
+    let waits = |task: &TaskRecord| is_here(state, task) && state_of(task) == WAITS;
+    let found = state.with_tasks(|tasks| tasks.records().any(waits));
+    found.unwrap_or(false)
+}
+
 /// The table may hold records of another machine.
 fn is_here(state: &DaemonState, task: &TaskRecord) -> bool {
     task.host_id

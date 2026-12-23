@@ -11,9 +11,6 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use vapor_core::PoolLedger;
 use vapor_core::exclusive_slot::{SlotSwitchPlan, plan_slot_switch};
-use vapor_core::fuel_governor::{
-    FuelGovernorConfig, ScheduledMissionDemand, evaluate_pool_horizon,
-};
 use vapor_core::health::{LONG_HEALTH_WINDOW_SECS, summarize_harness_health};
 use vapor_core::ranking::operator_hold;
 use vapor_events::Trust;
@@ -23,8 +20,7 @@ use vapor_notify::{
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta,
     ExclusiveSlotState, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
-    HealthComparisonReport, PoolEvent, PoolFuelHorizon, ProviderConcurrency, ProviderKind,
-    SwitchSlotResponse,
+    HealthComparisonReport, PoolEvent, ProviderConcurrency, ProviderKind, SwitchSlotResponse,
 };
 use vapor_providers::agy_login::{
     AgySlotAuthDriver, SlotAuthDriver, SlotSwitchTarget, SwitchFailure,
@@ -215,35 +211,7 @@ fn default_browser_client() -> Box<dyn BrowserTransport> {
     Box::new(HttpBrowserClient::new(&url, token.as_deref()))
 }
 
-fn fuel_governor_config_from_env() -> FuelGovernorConfig {
-    let mut cfg = FuelGovernorConfig::default();
-    if let Ok(raw) = std::env::var("VAPOR_INTERACTIVE_RESERVE_FUEL")
-        && let Ok(fuel) = raw.trim().parse::<i64>()
-        && fuel >= 0
-    {
-        cfg.interactive_reserve_microfuel = fuel.saturating_mul(1_000_000);
-    }
-    cfg
-}
-
 impl DaemonState {
-    /// Computes the live pool fuel horizon across active and parked harnesses and scheduled Missions.
-    pub async fn pool_fuel_horizon(
-        &self,
-        provider_filter: Option<ProviderKind>,
-    ) -> PoolFuelHorizon {
-        let now = Self::now_secs();
-        let accounts = self.snapshot().await.accounts;
-        let demands = self.scheduled_mission_demands();
-        let cfg = fuel_governor_config_from_env();
-        evaluate_pool_horizon(&accounts, provider_filter, &demands, &cfg, now)
-    }
-
-    /// None. A mission's next check says nothing about what it will use.
-    fn scheduled_mission_demands(&self) -> Vec<ScheduledMissionDemand> {
-        Vec::new()
-    }
-
     /// Loads summarized health metrics for every harness in `accounts` from `vapor-store`.
     pub(crate) fn load_health_summaries(
         &self,
@@ -263,7 +231,7 @@ impl DaemonState {
         map
     }
 
-    /// Builds a side-by-side health comparison report across all enrolled harnesses plus the live fuel horizon.
+    /// Builds a side-by-side health comparison report across all enrolled harnesses.
     pub async fn health_comparison_report(
         &self,
         provider_filter: Option<ProviderKind>,
@@ -276,11 +244,9 @@ impl DaemonState {
             .filter(|acc| provider_filter.is_none_or(|p| acc.provider == p))
             .filter_map(|acc| summaries.get(&acc.id).cloned())
             .collect();
-        let pool_horizon = self.pool_fuel_horizon(provider_filter).await;
         HealthComparisonReport {
             generated_at_secs: now,
             harnesses,
-            pool_horizon,
         }
     }
 
@@ -1519,7 +1485,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_report_and_pool_horizon_reflect_recorded_signals() {
+    async fn the_health_report_reflects_recorded_signals() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = DaemonState::new(
             vapor_core::RoutingPolicy::default(),
@@ -1545,10 +1511,5 @@ mod tests {
             .await;
         assert_eq!(report.harnesses.len(), 1);
         assert_eq!(report.harnesses[0].ttft_p50_ms, Some(1_500));
-        assert_eq!(
-            report.pool_horizon.pressure,
-            vapor_proto::FuelPressureBand::ProtectedReserve
-        );
-        assert!(!report.pool_horizon.missions_admitted);
     }
 }
