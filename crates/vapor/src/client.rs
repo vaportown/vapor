@@ -1890,9 +1890,6 @@ impl VaporClient {
 
     /// Marks a persisted revival packet acknowledged (`POST /v1/prs/revivals/{event_key}/ack`).
     pub async fn ack_pr_revival(&self, event_key: &str) -> Result<bool, String> {
-        if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
-            return Err("pull request tracking requires a local vapord".to_owned());
-        }
         let path = format!("/v1/prs/revivals/{}/ack", encode_path_segment(event_key));
         let (status, resp_body) =
             crate::shared::send(self, "POST", &path, None, IO_TIMEOUT).await?;
@@ -1922,9 +1919,6 @@ impl VaporClient {
 
     /// Removes a tracked pull request (`DELETE /v1/prs/{id}`).
     pub async fn untrack_pr(&self, id: &str) -> Result<bool, String> {
-        if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
-            return Err("pull request tracking requires a local vapord".to_owned());
-        }
         let path = format!("/v1/prs/{}", encode_path_segment(id));
         let (status, resp_body) =
             crate::shared::send(self, "DELETE", &path, None, IO_TIMEOUT).await?;
@@ -2139,16 +2133,6 @@ pub(crate) fn encode_path_segment(raw: &str) -> String {
 impl PoolTransport for VaporClient {
     fn trail_binding(&self, token: LeaseToken) -> Option<vapor_proto::TrailLeaseBinding> {
         let endpoint = self.endpoint.as_ref()?;
-        match endpoint {
-            DaemonEndpoint::Tcp {
-                host, base_path, ..
-            } if base_path.is_empty()
-                && matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") => {}
-            #[cfg(unix)]
-            DaemonEndpoint::Unix { path, base_path }
-                if path.is_absolute() && base_path.is_empty() => {}
-            _ => return None,
-        }
         let home = vapor_os::paths::local_client_home()?;
         let local_id = vapor_providers::host_identity::load_host_id(&home)?;
         let res = self
