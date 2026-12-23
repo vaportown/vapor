@@ -409,8 +409,7 @@ fn answered_elsewhere(path: &str, reply: &[u8]) -> Option<Value> {
     Some(json!({"id": id, "disposition": "already_resolved_elsewhere", "resolution": resolution}))
 }
 
-/// How long a question waits for a daemon that is away. An update restarts the daemon, and
-/// the question stays in its database.
+/// Without an explicit wait, allow two minutes for an update to restart the daemon.
 const AWAY: Duration = Duration::from_secs(120);
 
 /// Permission requests verify the full record after the wait, even if the poll failed.
@@ -465,7 +464,9 @@ where
                 away = None;
                 answer(status, &reply)?
             }
-            _ if left != Some(0) && away.get_or_insert_with(Instant::now).elapsed() < AWAY => {
+            _ if left != Some(0)
+                && (limit.is_some() || away.get_or_insert_with(Instant::now).elapsed() < AWAY) =>
+            {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
@@ -474,8 +475,8 @@ where
         };
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| format!("The daemon's answer was not JSON: {e}."))?;
-        // A new question under the same key keeps its ID. Its answer belongs
-        // to callers that opened the new version.
+        // Older daemons reused the id for a changed question. Keep checking
+        // the version for waits that span a rollback.
         if let Some(opened) = updated {
             if value["id"] != id {
                 return Err("The daemon returned a different question.".into());
@@ -491,7 +492,8 @@ where
                 }));
             }
         }
-        if value["state"] == "resolved" || left.is_some_and(|l| l <= wait) {
+        // Shutdown can end a long poll early with the still-open record.
+        if value["state"] == "resolved" || limit.is_some_and(|l| started.elapsed().as_secs() >= l) {
             return Ok(value);
         }
     }
@@ -661,6 +663,28 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_short_open_reply_before_restart_does_not_finish_a_timed_wait() {
+        let mut waits = Vec::new();
+        let mut replies = [
+            Ok((200, br#"{"state":"open"}"#.to_vec())),
+            Err("Restarting".to_owned()),
+            Ok((
+                200,
+                br#"{"state":"resolved","resolution":{"reason":"answered"}}"#.to_vec(),
+            )),
+        ]
+        .into_iter();
+        let result = settle("ntf_1", None, Some(45), |wait| {
+            waits.push(wait);
+            std::future::ready(replies.next().unwrap())
+        })
+        .await
+        .unwrap();
+        assert_eq!(waits, [45, 45, 44]);
+        assert_eq!(ask_exit(&result), 0);
+    }
+
     // Regression: an update restarted the daemon, and every question that waited for an
     // answer failed.
     #[tokio::test(start_paused = true)]
@@ -703,7 +727,9 @@ mod tests {
         );
         assert_eq!(tries.replace(0), 121);
         assert!(settle(id, updated, Some(5), gone).await.is_err());
-        assert_eq!(tries.get(), 6);
+        assert_eq!(tries.replace(0), 6);
+        assert!(settle(id, updated, Some(125), gone).await.is_err());
+        assert_eq!(tries.get(), 126);
         // A refusal is an answer.
         let refused = |_| std::future::ready(Ok((404, b"{}".to_vec())));
         assert!(settle(id, updated, None, refused).await.is_err());

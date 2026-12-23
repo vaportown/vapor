@@ -13,6 +13,14 @@ use vapor_proto::home::{LoginState, Outlook, Secs, Usage};
 
 /// The time work resumes can be the end of a reserve, an hour before the reset.
 pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<String> {
+    if let Outlook::Stale { read } = usage.outlook
+        && usage
+            .logins
+            .iter()
+            .any(|login| login.read.is_some_and(|at| at > read))
+    {
+        return Some(format!("A login was last read {} ago", age(now, read)));
+    }
     if matches!(usage.outlook, Outlook::TooSoon { .. })
         && usage.logins.iter().all(|login| login.speed.is_none())
         && let Some(read) = usage.logins.iter().filter_map(|login| login.read).max()
@@ -43,23 +51,41 @@ pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<St
             _ => {}
         }
     }
-    if let Outlook::Depleted { at, resets, .. } = usage.outlook {
-        let reserved = usage.logins.iter().any(|login| {
-            login.state == LoginState::Kept
-                || login.windows.iter().any(|window| {
+    let reserve_ends = |back, empty: bool| {
+        usage.logins.iter().any(|login| {
+            (!empty || login.state == LoginState::Empty)
+                && login.windows.iter().any(|window| {
                     window.only.is_none()
-                        && window.resets.zip(resets).is_some_and(|(reset, back)| {
-                            reset.saturating_sub(back) == RESERVE_ENDS_SECS
-                        })
+                        && (!empty || (1..=10).contains(&window.left))
+                        && window
+                            .resets
+                            .is_some_and(|reset| reset.saturating_sub(back) == RESERVE_ENDS_SECS)
                 })
-        });
-        if reserved && at > now {
-            let at = about(at, now, utc_offset);
-            return Some(match resets {
-                Some(end) => format!("Sessions pause {at}, back {}", when(end, now, utc_offset)),
-                None => format!("Sessions pause {at}"),
-            });
+        })
+    };
+    match usage.outlook {
+        // A five-hour reset can free only the managers' share of the week.
+        Outlook::Empty {
+            resets: Some(back), ..
+        } if reserve_ends(back, true) => {
+            return Some(format!("Sessions paused {}", until(back, now, utc_offset)));
         }
+        Outlook::Depleted { at, resets, .. } if at > now => {
+            let kept = usage
+                .logins
+                .iter()
+                .any(|login| login.state == LoginState::Kept);
+            if kept || resets.is_some_and(|back| reserve_ends(back, false)) {
+                let at = about(at, now, utc_offset);
+                return Some(match resets {
+                    Some(end) => {
+                        format!("Sessions pause {at}, back {}", when(end, now, utc_offset))
+                    }
+                    None => format!("Sessions pause {at}"),
+                });
+            }
+        }
+        _ => {}
     }
     line(usage.outlook, now, utc_offset)
 }
@@ -143,6 +169,42 @@ mod tests {
             to_claim: 0,
         };
         assert_eq!(for_logins(&usage, NOW, 0).unwrap(), "At limit, retry 4pm");
+    }
+
+    // Finding 4. [usage.line]
+    #[test]
+    fn the_first_reset_can_leave_only_the_managers_share() {
+        let mut usage = crate::sample::quiet().usage;
+        usage.logins.truncate(1);
+        let login = &mut usage.logins[0];
+        login.state = LoginState::Empty;
+        login.windows[0].left = 8;
+        login.windows[0].resets = Some(NOW + 9 * HOUR);
+        login.windows[1].left = 0;
+        login.windows[1].resets = Some(NOW + 4 * HOUR);
+        usage.outlook = Outlook::Empty {
+            resets: Some(NOW + 8 * HOUR),
+            to_claim: 0,
+        };
+        assert_eq!(
+            for_logins(&usage, NOW, 0).unwrap(),
+            "Sessions paused until 11pm"
+        );
+    }
+
+    // Finding 7. [usage.line]
+    #[test]
+    fn one_stale_login_does_not_date_the_others() {
+        let mut usage = crate::sample::quiet().usage;
+        usage.logins.truncate(2);
+        let read = NOW - 10 * HOUR;
+        usage.logins[0].read = Some(read);
+        usage.logins[1].read = Some(NOW);
+        usage.outlook = Outlook::Stale { read };
+        assert_eq!(
+            for_logins(&usage, NOW, 0).unwrap(),
+            "A login was last read 10h ago"
+        );
     }
 
     // [usage.line]
