@@ -370,6 +370,52 @@ pub enum LimitKind {
     Model,
 }
 
+/// A session at its limit that did not go on with another login. The wrapper tries again
+/// for as long as it takes, and reports each reason once per limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchMissed {
+    pub session_id: SessionId,
+    /// The login at its limit. The session stays on it.
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    /// The login that was tried last, if there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_account: Option<AccountId>,
+    pub why: SwitchMissedWhy,
+    pub at_secs: u64,
+}
+
+/// Why a switch failed or was called off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchMissedWhy {
+    /// No other login has room.
+    NoRoom,
+    /// The next login's client did not get ready.
+    NotStarted,
+    /// The daemon did not say which login has room.
+    NoAnswer,
+    /// The session's folder is gone.
+    Folder,
+    /// The person typed.
+    Person,
+    /// The client went on, or drew something else.
+    Client,
+    /// The client's record of the conversation changed.
+    Record,
+}
+
+impl SwitchMissedWhy {
+    /// `false` for a switch that was called off.
+    #[must_use]
+    pub const fn failed(self) -> bool {
+        matches!(
+            self,
+            Self::NoRoom | Self::NotStarted | Self::NoAnswer | Self::Folder
+        )
+    }
+}
+
 /// Push events streamed over `vapord`'s WebSocket endpoint (`/v1/events`)
 /// and dispatched to subscribed lifecycle plugins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +491,7 @@ pub enum PoolEvent {
     /// Vapor had a client copy a native session from another login. Older daemons and
     /// apps do not know this event and pass over it.
     NativeSessionCopied(NativeSessionCopy),
+    SwitchMissed(SwitchMissed),
 }
 
 impl PoolEvent {
@@ -1484,6 +1531,54 @@ mod tests {
         assert!(!event.is_host_local());
         assert!(ApprovalState::Approved.is_final());
         assert!(!ApprovalState::Escalated.is_final());
+    }
+
+    #[test]
+    fn switch_missed_has_a_stable_wire_shape() {
+        let mut miss = SwitchMissed {
+            session_id: SessionId("wrap-1".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            to_account: Some(AccountId("claude:b".into())),
+            why: SwitchMissedWhy::NotStarted,
+            at_secs: 100,
+        };
+        let wire = |miss: &SwitchMissed| {
+            let event = PoolEvent::SwitchMissed(miss.clone());
+            let value = serde_json::to_value(&event).unwrap();
+            let read: PoolEvent = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(read, event);
+            assert!(!event.is_host_local());
+            value
+        };
+        assert_eq!(
+            wire(&miss),
+            serde_json::json!({
+                "type": "switch_missed",
+                "session_id": "wrap-1",
+                "account_id": "claude:a",
+                "provider": "claude",
+                "to_account": "claude:b",
+                "why": "not_started",
+                "at_secs": 100
+            })
+        );
+        miss.to_account = None;
+        for (why, name, failed) in [
+            (SwitchMissedWhy::NoRoom, "no_room", true),
+            (SwitchMissedWhy::NotStarted, "not_started", true),
+            (SwitchMissedWhy::NoAnswer, "no_answer", true),
+            (SwitchMissedWhy::Folder, "folder", true),
+            (SwitchMissedWhy::Person, "person", false),
+            (SwitchMissedWhy::Client, "client", false),
+            (SwitchMissedWhy::Record, "record", false),
+        ] {
+            miss.why = why;
+            let value = wire(&miss);
+            assert_eq!(value["why"], name);
+            assert_eq!(value.get("to_account"), None);
+            assert_eq!(why.failed(), failed, "{name}");
+        }
     }
 
     #[test]

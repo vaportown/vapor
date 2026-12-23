@@ -1290,7 +1290,7 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
     use HandoffProgress::{Advanced, PromptOnly, Unknown};
     use vapor_proto::ProviderKind;
     let prompt = "Read the handoff.";
-    for (provider, request, action, refusal) in [
+    let claude_refuses = |refusal: Value| {
         (
             ProviderKind::Claude,
             claude(
@@ -1301,8 +1301,21 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
                 7_000,
                 json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use"}]}}),
             ),
-            usage_limit(),
-        ),
+            refusal,
+        )
+    };
+    for (provider, request, action, refusal) in [
+        claude_refuses(usage_limit()),
+        claude_refuses(api_error(
+            5_000,
+            "authentication_failed",
+            Value::Null,
+            json!(401),
+        )),
+        claude_refuses(worded(
+            api_error(5_000, "unknown", Value::Null, json!(403)),
+            CLAUDE_ACCOUNT_HELD,
+        )),
         (
             ProviderKind::Codex,
             codex(8_000, json!({"type":"user_message","message":prompt})),
@@ -1345,6 +1358,58 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
             handoff_progress(provider, &acted, prompt, NOW_MS - 6_000),
             Unknown
         );
+    }
+}
+
+#[test]
+fn work_shows_behind_a_row_that_says_nothing() {
+    use HandoffProgress::{Advanced, PromptOnly, Unknown};
+    use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+    let prompt = "Read the handoff.";
+    let now = NOW_MS / 1000;
+    let said = |row: Value, text: &str| with(row, "content", json!(text));
+    for (provider, handoff, work, refusal, nothing) in [
+        (
+            Claude,
+            claude(
+                7_000,
+                json!({"type":"user","message":{"role":"user","content":prompt}}),
+            ),
+            claude(
+                8_000,
+                json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use"}]}}),
+            ),
+            usage_limit(),
+            claude(
+                4_000,
+                json!({"type":"user","isMeta":true,"message":{"role":"user","content":"A note."}}),
+            ),
+        ),
+        (
+            Codex,
+            codex(7_000, json!({"type":"user_message","message":prompt})),
+            codex(8_000, json!({"type":"exec_command_end"})),
+            failed(5_000, json!("usage_limit_exceeded")),
+            codex(4_000, json!({"type":"thread_name_updated"})),
+        ),
+        (
+            Antigravity,
+            said(step(2, now - 7, "USER_INPUT", "USER_EXPLICIT"), prompt),
+            said(step(1, now - 8, "GENERIC", "MODEL"), "Edited parser.rs"),
+            agy_failed(3, now - 5, "Individual quota reached."),
+            said(step(4, now - 4, "EPHEMERAL_MESSAGE", "SYSTEM"), "A note."),
+        ),
+    ] {
+        let read = |rows: &[&Value]| {
+            let rows: Vec<Value> = rows.iter().map(|row| (*row).clone()).collect();
+            handoff_progress(provider, &lines(&rows), prompt, NOW_MS - 10_000)
+        };
+        // The handoff itself can be too far back to be read.
+        assert_eq!(read(&[&work, &refusal, &nothing]), Advanced, "{provider:?}");
+        assert_eq!(read(&[&refusal, &nothing]), Unknown, "{provider:?}");
+        // What was done before the handoff says nothing about it.
+        assert_eq!(read(&[&work, &handoff, &refusal]), PromptOnly);
+        assert_eq!(read(&[&work, &handoff, &refusal, &nothing]), Unknown);
     }
 }
 

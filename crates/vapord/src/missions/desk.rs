@@ -10,7 +10,7 @@ use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
 use crate::home::actions::{NewSession, Settled, conversation, ended, session_id};
-use crate::home::{No, usage};
+use crate::home::{No, missions, models, usage};
 use crate::state::DaemonState;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,12 +19,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::missions::{
     Do, Doing, Folder, How, Line, Manager, Outcome, Pane, Question, Room, Seen, SeenSession, Stage,
-    Step, Turn, View, Worker, group,
+    Step, Turn, View, Worker, available_worker, group, weaker_notice, worker_start,
 };
 use vapor_core::naming::title_from_intent;
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Effort, Refusal, Role, Secs, Session};
+use vapor_proto::home::{Choices, Effort, Refusal, Role, Secs, Session};
 use vapor_proto::missions::{Author, EntryKind, MissionRecord, Status};
+use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, TaskRecord, TaskState};
 use vapor_providers::manager_turn::{Call, Facts, Job};
 use vapor_providers::{mission_receipts, model_cache};
@@ -211,6 +212,7 @@ impl Desk {
                     continue;
                 }
             };
+            self.tell_chat(&known, clock);
             sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
             let todo = known.view(clock).todo();
@@ -293,6 +295,31 @@ impl Desk {
             }
         }
         Err("The missions don't come to rest.".into())
+    }
+
+    /// The chat may have no wrapper yet. Keep the first notice until the
+    /// inbox accepts it, using one durable key even across a lost reply.
+    fn tell_chat(&self, known: &Known, clock: Clock) {
+        use vapor_store::landings::Queued;
+        let mission = &known.managed.mission;
+        let chat = &known.manager.chat;
+        if mission.status != Status::Active || chat.weaker_queued {
+            return;
+        }
+        let (Some(id), Some(text)) = (&mission.chat, &chat.weaker) else {
+            return;
+        };
+        let key = format!("mission/{}/weaker", mission.id);
+        match self.state.queue_session_message(id, &key, text) {
+            Ok(Queued::Queued | Queued::AlreadyQueued) => {
+                let step = known.view(clock).weaker_queued();
+                if let Err(why) = self.store(known, step, clock) {
+                    eprintln!("vapord: mission {}: {why}", mission.id);
+                }
+            }
+            Ok(Queued::NoSession) => {}
+            Err(why) => eprintln!("vapord: mission {}: {why}", mission.id),
+        }
     }
 
     /// Changes a mission by a rule. Says whether anything changed.
@@ -398,7 +425,7 @@ impl Desk {
             },
             rex: self.hands.rex(),
             folder,
-            usual: self.hands.usual(),
+            usual: missions::mission_choice(&self.state, mission).family,
         };
         // Settle a paused opening like a lost reply. Even after a restart,
         // a fence tells us it was cancelled and costs no worker retry.
@@ -760,20 +787,35 @@ impl Desk {
         if let Some(session) = session {
             return self.hands.reopen(session, &worker.key, Some(prompt));
         }
+        let choices = models::choices(&self.state);
+        let wish = self.wish(mission, &choices);
+        let wanted = worker_start(&wish, choices.quality, worker.model, worker.effort);
+        let rows = self.hands.worker_models();
+        let start = available_worker(&wish, choices.quality, &wanted, &rows, &mission.models);
         let title = title_from_intent(&worker.brief).unwrap_or_default();
         self.hands.begin(NewSession {
             key: worker.key.clone(),
             prompt,
             title: Some(format!("{}: {title}", worker.name)),
-            family: worker.model,
-            effort: worker.effort,
-            ultra: false,
+            family: start.family,
+            effort: start.effort,
+            ultra: start.ultra == Some(true),
             folder: copy.map_or(mission.folder.clone(), |copy| {
                 copy.folder.to_string_lossy().into_owned()
             }),
             login: None,
             mission: Some((mission.id.clone(), Role::Worker)),
         })
+    }
+
+    /// The mission chat keeps the person's choice even when the client has moved.
+    fn wish(&self, mission: &MissionRecord, choices: &Choices) -> Started {
+        let mut wish = missions::mission_choice(&self.state, mission);
+        if wish.effort.is_none() {
+            wish.effort =
+                vapor_core::choice::saved_level(choices, wish.family).filter(|e| e.is_step());
+        }
+        wish
     }
 
     /// Runs one turn of the manager, and returns what came of it.
@@ -867,6 +909,7 @@ impl Desk {
             .map(Path::new)
             .filter(|place| *place != folder && git::can_read(folder, place));
         let folders: Vec<_> = std::iter::once(folder).chain(copies).collect();
+        let wish = self.wish(mission, &shown.choices);
         // Other turns can use up the login while this one waits or reads Git.
         // Save the charge against the same mission revision as the prompt.
         let repairs = if turn.repair { manager.repairs } else { 0 };
@@ -883,13 +926,14 @@ impl Desk {
         };
         let offer = model_cache::offer(&home, &turn.login, turn.model);
         let offer = offer.ok_or_else(|| format!("This login has no {}.", turn.model.name()))?;
+        let start = manager_start(&wish, shown.choices.quality, &offer, repairs);
         if stop.load(Ordering::Relaxed) || !self.store(known, step, clock)? {
             return Ok(None);
         }
         self.hands
             .client(&Job {
                 login: &login,
-                model: &offer.args(&Started::new(turn.model, Some(Effort::High))),
+                model: &offer.args(&start),
                 dir,
                 folders: &folders,
                 prompt: &prompt,
@@ -905,7 +949,31 @@ impl Desk {
         match news {
             News::Nothing | News::Again => {}
             News::Pane { mission, key, pane } => {
-                self.changes(&mission, clock, |view| view.opened(&key, pane.clone()));
+                self.changes(&mission, clock, |view| {
+                    let mut step = view.opened(&key, pane.clone())?;
+                    // The list and the next turn should see the effort the worker
+                    // got, even if its instructions left the level open.
+                    if let Some(worker) = step.manager.workers.iter_mut().find(|w| w.key == key)
+                        && let Some(id) = worker.session.as_deref()
+                        && let Some(task) = self.state.get_task(id)
+                        && let Some(start) = Started::of(&task)
+                    {
+                        if worker.weaker.is_none() {
+                            let choices = models::choices(&self.state);
+                            let wish = self.wish(view.mission, &choices);
+                            if let Some(why) =
+                                weaker_notice(&wish, choices.quality, &start, &view.mission.models)
+                            {
+                                let line = format!("{} {why}", worker.name);
+                                step.manager.chat.weaker.get_or_insert_with(|| line.clone());
+                                worker.weaker = Some(line);
+                            }
+                        }
+                        worker.model = start.family;
+                        worker.effort = start.effort;
+                    }
+                    Some(step)
+                });
             }
             News::Thought {
                 mission,
@@ -1021,6 +1089,25 @@ impl Desk {
         let row = db.landing_for_pr(host, &landing.repo, landing.pr).ok()??;
         crate::landing::merged_head(&row, session, &landing).map(git::Merge::GitHub)
     }
+}
+
+/// Only the level travels to the manager. It never asks for helpers or an open turn.
+fn manager_start(
+    wish: &Started,
+    quality: Quality,
+    offer: &model_cache::Offer,
+    repairs: u32,
+) -> Started {
+    let family = offer.family;
+    let effort = if repairs >= 2 {
+        Some(Effort::Max)
+    } else {
+        vapor_core::strength::counterpart(wish, family.client(), quality, |model| {
+            (model == family).then(|| offer.efforts.clone())
+        })
+        .and_then(|choice| choice.runs.effort)
+    };
+    Started::new(family, effort)
 }
 
 /// The turn of a mission that runs, or waits to run.

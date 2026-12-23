@@ -533,6 +533,9 @@ pub struct Answer {
     /// What a lasting permission covers, in the client's own words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covers: Option<String>,
+    /// It opens the window where the person goes on. The item stays until the step is done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opens: bool,
 }
 
 /// How the person can answer.

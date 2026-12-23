@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 use vapor_core::missions::{
-    Doing, Folder, Manager, Question, Seen, Stage, Why, Worker, for_a_model,
+    Doing, Folder, Manager, Question, Seen, Stage, Why, Worker, for_a_model, may_hire,
 };
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::home::{
@@ -99,7 +99,11 @@ impl Facts<'_> {
                 clients.push(family.client());
             }
         }
-        let mut efforts: Vec<Value> = Effort::ALL.iter().map(|e| json!(e)).collect();
+        let mut efforts: Vec<Value> = Effort::ALL
+            .iter()
+            .filter(|e| e.is_step())
+            .map(|e| json!(e))
+            .collect();
         efforts.push(Value::Null);
         let acts = [
             object(&[
@@ -147,17 +151,22 @@ impl Facts<'_> {
 
     /// The models that a worker may get.
     fn families(&self) -> Vec<Family> {
-        let listed = self.models.iter().flat_map(|row| &row.models);
-        let mut families: Vec<Family> = listed
+        let chosen = &self.mission.models;
+        let fits = |model: &Family| may_hire(chosen, self.seen.usual, *model);
+        if !chosen.is_empty() {
+            return chosen.iter().copied().filter(fits).collect();
+        }
+        let mut families: Vec<_> = self
+            .models
+            .iter()
+            .flat_map(|row| &row.models)
             .filter(|model| model.room != Room::NoLogin)
             .map(|model| model.family)
+            .filter(fits)
             .collect();
+        // A turn still needs a valid schema before the first login report.
         if families.is_empty() {
-            families = Family::ALL.into();
-        }
-        let chosen = &self.mission.models;
-        if !chosen.is_empty() {
-            families = chosen.clone();
+            families.extend(Family::ALL.into_iter().filter(fits));
         }
         families
     }
@@ -192,11 +201,9 @@ impl Facts<'_> {
                 "The folder isn't under git, so Vapor lets one worker at a time work in it."
             }
         };
-        let limited = if mission.models.is_empty() {
-            "Choose the model by the work and by what has room."
-        } else {
-            "The person limited the models of this mission to those in `usage.md`."
-        };
+        let worker = self.families()[0];
+        let client = word(&worker.client());
+        let model = word(&worker);
         let (tools, rest) = if self.reads() {
             let rest = "Read one there when it is cut off here.";
             (
@@ -234,7 +241,7 @@ How to decide:
 - `[redacted]` stands for what looks like a password, key, or token. It can also be a checksum or an ordinary word behind a name such as `token`, so it doesn't show that somebody committed a secret. The worker's own files and answers have the real text.
 - When work is missing and nobody does it, start a worker, or tell one to go on. When everything that is needed is under way, start nothing.
 - A worker knows its brief and nothing else. Give it one piece of work that it can finish by itself. Say what to do, where to look, what must not change, and how to check it. It reads the repository's own rules, such as AGENTS.md, by itself. If neither they nor the brief say how work is delivered, it commits to its branch and merges nothing. Vapor tells every worker how to report.
-- {place} At most {most} workers are open at a time, and more wait for a place. {limited}
+- {place} At most {most} workers are open at a time, and more wait for a place. Choose a model from `usage.md` at least as strong as the person's choice (the first model on another client), leave `effort` null to inherit the mission's level unless you need a higher one, and let Vapor choose a weaker fallback only if no login has room at that strength.
 - Results go in the mission's log, long reports go in a file that the log names, and questions go through this answer. Vapor Forum and checkpoints are gone. If the brief names them, use the log.
 - When a worker failed, find out why before you try again. Then change its brief, its model, or its client.
 - When the person closed a worker, ask before its work starts again.
@@ -250,7 +257,7 @@ Your answer is one JSON object and nothing else:
 - `done` is true when the brief is met and you checked it. Vapor then looks again after 1, 2, 4, and 7 days.
 - `actions` happen in this order. Leave the list empty when nothing has to change.
 
-{{"do": "start", "client": "codex", "model": "sol", "effort": "high", "brief": "…"}} starts a worker. `effort` can be null.
+{{"do": "start", "client": "{client}", "model": "{model}", "effort": null, "brief": "…"}} starts a worker. `effort` can be null.
 {{"do": "tell", "session": "w2", "text": "…"}} tells a worker something. It keeps its conversation, also after it ended.
 {{"do": "stop", "session": "w1"}} closes a worker.
 {{"do": "ask", "key": "release", "question": "…", "choices": ["Yes", "No"]}} asks the person. The same key changes a question that is open. `choices` is empty or has 2 to 8.
@@ -522,7 +529,12 @@ Your answer is one JSON object and nothing else:
                     Room::UsedUp { until: at } => format!("is used up{}", until(at)),
                     Room::NoLogin => "has no login".into(),
                 };
-                let efforts: Vec<_> = model.efforts.iter().map(|e| e.name()).collect();
+                let efforts: Vec<_> = model
+                    .efforts
+                    .iter()
+                    .filter(|e| e.is_step())
+                    .map(|e| e.name())
+                    .collect();
                 let _ = writeln!(
                     text,
                     "- {} {}: {room}. Efforts: {}",

@@ -1045,7 +1045,8 @@ mod tests {
 
     #[test]
     fn retry_only_a_failed_start_once_without_replacing_the_reset_wait() {
-        use SwitchMiss::{DidNotStart, Limited, ModelChange, StartupFailed};
+        use SwitchMiss::{Asks, DidNotStart, Limited, StartupFailed};
+        let asks = Asks(StartQuestion::Hooks, "codex".into());
         let runner = runner();
         let a = account("a");
         let (mut park, _) = runner.park_at_limit(&a, false, 7, &Snapshot::default());
@@ -1061,9 +1062,9 @@ mod tests {
             vec![],
             vec![Limited],
             vec![DidNotStart],
-            vec![ModelChange],
+            vec![asks.clone()],
             vec![StartupFailed, DidNotStart],
-            vec![ModelChange, StartupFailed],
+            vec![asks, StartupFailed],
         ] {
             assert!(!launch.schedule(&mut park, &misses(&ineligible)));
             assert_eq!(park.rewalk_at, normal);

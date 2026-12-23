@@ -139,6 +139,7 @@ pub fn wrapper_session(event: &PoolEvent) -> Option<&str> {
         PoolEvent::HandoffCommitted(receipt) => Some(&receipt.session_id.0),
         PoolEvent::ApprovalUpdated(approval) => Some(&approval.session_id.0),
         PoolEvent::NativeSessionCopied(copy) => Some(&copy.session_id.0),
+        PoolEvent::SwitchMissed(miss) => Some(&miss.session_id.0),
         _ => None,
     }
 }
@@ -292,6 +293,25 @@ pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
                     "to_provider": receipt.to_provider.as_str(),
                 }),
                 &receipt.session_id.0,
+            ),
+        ),
+        PoolEvent::SwitchMissed(miss) => draft(
+            if miss.why.failed() {
+                "session.switch.failed"
+            } else {
+                "session.switch.cancelled"
+            },
+            reported(&miss.session_id.0, record),
+            session_refs(Some(&miss.account_id.0)),
+            Some(Timestamp::from_secs(miss.at_secs)),
+            with_wrapper(
+                json!({
+                    "provider": miss.provider.as_str(),
+                    "harness": miss.account_id.0,
+                    "to_harness": miss.to_account.as_ref().map(|id| &id.0),
+                    "why": snake(&miss.why),
+                }),
+                &miss.session_id.0,
             ),
         ),
         PoolEvent::ResetEligible {
@@ -556,6 +576,14 @@ mod tests {
             task.cwd.clone(),
         ];
         let mut events: Vec<PoolEvent> = fixture_events().into_values().collect();
+        events.push(PoolEvent::SwitchMissed(vapor_proto::SwitchMissed {
+            session_id: vapor_proto::SessionId("sess-01".into()),
+            account_id: vapor_proto::AccountId("claude:work".into()),
+            provider: vapor_proto::ProviderKind::Claude,
+            to_account: Some(vapor_proto::AccountId("codex:work".into())),
+            why: vapor_proto::SwitchMissedWhy::Client,
+            at_secs: 1,
+        }));
         // A record whose every text field is a marker that must not reach the log.
         let mut marked = task.clone();
         marked.prompt = "PROMPT-MARKER refactor the payment flow".into();

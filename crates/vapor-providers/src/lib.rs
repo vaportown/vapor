@@ -43,6 +43,7 @@ pub mod session_options;
 pub mod sharing;
 pub mod stage;
 pub mod trail;
+pub mod used;
 
 pub use antigravity::AntigravityAdapter;
 pub use claude::ClaudeAdapter;
