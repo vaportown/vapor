@@ -1191,6 +1191,12 @@ impl DaemonState {
         self.inner.tasks.write().unwrap()
     }
 
+    /// Whether somebody may read the session table now. Nobody may while a change waits for it.
+    #[cfg(test)]
+    pub(crate) fn tasks_can_be_read(&self) -> bool {
+        self.inner.tasks.try_read().is_ok()
+    }
+
     fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
         self.event_log()
             .order
