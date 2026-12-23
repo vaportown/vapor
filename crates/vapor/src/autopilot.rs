@@ -3048,11 +3048,6 @@ mod tests {
                 "Working",
             ),
             (
-                Claude,
-                "✻ Compacting conversation… (12s)\n\n───\n❯\n───\n  auto mode on\n\n  ⏺ main\n  ◯ general-purpose  Sort the menu",
-                "Compacting the conversation",
-            ),
-            (
                 Codex,
                 "• Compacting context (54s • esc to interrupt)",
                 "Compacting the conversation",
@@ -3071,6 +3066,11 @@ mod tests {
                 Codex,
                 "• Running old\n• Working (1m · esc to interrupt)\n› Thinking…",
                 "Working",
+            ),
+            (
+                Claude,
+                "✻ Compacting conversation… (12s)\n\n───\n❯\n───\n  auto mode on\n\n  ⏺ main\n  ◯ general-purpose  Sort the menu",
+                "Compacting the conversation",
             ),
         ] {
             let grid: Vec<Vec<_>> = rows.lines().map(|line| line.chars().collect()).collect();
