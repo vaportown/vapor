@@ -20,7 +20,8 @@ use vapor_proto::home::{
 
 /// Rows of a tile above what its session said: the title, two rows of summary, and a blank one.
 const HEAD: usize = 4;
-/// A ground needs a row of words and a blank one on each side. A lower tile has only its head.
+/// A ground of its own needs a row of words and a blank one on each side. A lower tile has only
+/// its head, and the ground lies behind that.
 const LOWEST: usize = HEAD + 3;
 /// The verbs stand in a column of their own, so that what they are about lines up.
 const VERB: usize = 8;
@@ -40,6 +41,9 @@ pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) ->
     if height >= LOWEST {
         rows.resize(HEAD, Line::blank());
         rows.extend(body(session, past(session, recent), cx, height - HEAD));
+    } else if height > 2 {
+        rows.resize(height, Line::blank());
+        rows = on(ground(session), 0, rows);
     }
     rows.truncate(height);
     for row in &mut rows {
@@ -49,16 +53,24 @@ pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) ->
     rows
 }
 
+fn ground(session: &Session) -> Ground {
+    match session.state {
+        SessionState::NeedsYou => Ground::Alarm,
+        SessionState::Working => Ground::Soft,
+        _ => Ground::None,
+    }
+}
+
 /// What a session said last and what it did since, on the ground that shows its state.
 fn body(session: &Session, moments: &[Moment], cx: &Cx, height: usize) -> Vec<Line> {
     // One cell stays free at the right end of the ground.
     let width = under(cx).saturating_sub(1);
-    let (ground, said) = match session.state {
-        SessionState::NeedsYou => (Ground::Alarm, 6),
-        // What it does matters more than what it said.
-        SessionState::Working => (Ground::Soft, 3),
-        _ => return gist(moments, width, 6, height, Tone::Dim),
-    };
+    let ground = ground(session);
+    if ground == Ground::None {
+        return gist(moments, width, 6, height, Tone::Dim);
+    }
+    // While it works, what it does matters more than what it said.
+    let said = if ground == Ground::Soft { 3 } else { 6 };
     let mut rows = vec![Line::blank()];
     rows.extend(gist(moments, width, said, height - 2, Tone::Quiet));
     rows.resize(height, Line::blank());
