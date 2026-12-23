@@ -629,17 +629,20 @@ mod tests {
     }
 
     #[test]
-    fn second_look_lines_that_rex_refused_are_no_key() {
+    fn a_key_rex_refused_stays_missing_after_vapor_restarts_until_rex_loads_it() {
         alone_in_rex(|home| async move {
             // Rex finds an error, and at the same time an editor saves the file.
             let rex = r#"#!/bin/sh
 case "$*" in
 *" config check") echo "path: $HOME/.config/rex/init.lua" ;;
 *" keymap --json")
-    [ ! -f "$HOME/fixed" ] || key='{"keys":["cmd+j"],"action":"vapor"}'
+    [ ! -f "$HOME/loaded" ] || key='{"keys":["cmd+j"],"action":"vapor"}'
     echo "{\"bindings\":[$key]}" ;;
 *" config reload")
-    [ ! -f "$HOME/fixed" ] || exit 0
+    if [ -f "$HOME/fixed" ]; then
+        : > "$HOME/loaded"
+        exit 0
+    fi
     echo "-- newer" >> "$HOME/.config/rex/init.lua"
     echo "line 1" >&2
     exit 1 ;;
@@ -647,7 +650,7 @@ case "$*" in
 esac
 "#;
             vapor_test_support::write_executable(home.0.join("bin/rex"), rex, 0o755);
-            let computer = computer(&home);
+            let computer = this_computer(false).unwrap();
             let why = computer.add_key().unwrap_err();
             assert!(why.contains("remove only Vapor's lines"), "{why}");
             // The key doesn't work. So the question and its answer have to stay on the screen.
@@ -657,12 +660,20 @@ esac
             );
             assert!(computer.add_key().is_err());
             assert!(computer.lacks_key());
+            drop(computer);
+
+            // The editor kept the binding, but the running Rex still has no key.
             let settings = home.0.join(".config/rex/init.lua");
-            let before = fs::read(&settings).unwrap();
+            let before = fs::read_to_string(&settings).unwrap();
+            assert_eq!(before.matches(r#"rex.bind("cmd+j", "vapor")"#).count(), 1);
+            let restarted = this_computer(false).unwrap();
+            assert!(restarted.lacks_key());
             fs::write(home.0.join("fixed"), "").unwrap();
-            computer.add_key().unwrap();
-            assert!(!computer.lacks_key());
-            assert_eq!(fs::read(settings).unwrap(), before);
+            assert!(restarted.lacks_key());
+            restarted.add_key().unwrap();
+            assert!(!restarted.lacks_key());
+            assert!(!this_computer(false).unwrap().lacks_key());
+            assert_eq!(fs::read_to_string(settings).unwrap(), before);
         });
     }
 

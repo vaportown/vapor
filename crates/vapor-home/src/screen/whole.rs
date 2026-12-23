@@ -637,6 +637,19 @@ fn the_list_has_the_screen_until_somebody_keeps_it() {
 
 // [settings.first-run]
 #[test]
+fn a_terminal_of_24_rows_shows_the_whole_list() {
+    for cols in [54, 80, 156] {
+        let mut screen = opened(sample::defaults(), true, cols, 24);
+        let shown = text(&mut screen);
+        for words in ["Model quality", "Money,", "cents a day.", "Keep these"] {
+            assert!(shown.contains(words), "{words} at {cols}\n{shown}");
+        }
+        keeps(&press(&mut screen, Code::Enter, 1_000));
+    }
+}
+
+// [settings.first-run]
+#[test]
 fn the_shade_in_the_list_is_behind_one_item() {
     let mut screen = opened(sample::defaults(), true, 80, 30);
     let shaded = |screen: &mut Screen| {
@@ -938,18 +951,63 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     };
     assert!(!requests(&before).is_empty());
     assert_eq!(requests(after), requests(&before));
-    assert_eq!(after.rows[after.target().unwrap()].y, mission.y);
+    // The list of logins has no shorter form, so the mission may go up into the empty rows.
+    let moved = mission.y - after.rows[after.target().unwrap()].y;
+    assert!(moved <= 1, "it moved by {moved} rows");
     assert!(
         after
             .rows
             .iter()
             .filter(main)
-            .any(|r| r.which == Which::Usage && r.key == "usage")
+            .any(|r| r.which == Which::Usage && r.key == "claude-b")
     );
     let text = Canvas::new(after, 60, &Theme::default()).grid.text();
-    for words in ["Pause", "Archive", "Claude B"] {
+    for words in ["Pause", "Archive", " clb "] {
         assert!(text.contains(words), "{words} missing\n{text}");
     }
+}
+
+// [screen.rows] [sessions.count]
+#[test]
+fn a_few_sessions_stay_in_view_in_every_low_pane() {
+    let sizes = [(54, 38), (104, 39), (54, 40), (99, 45)];
+    let asked = sizes.map(|at| (at, true));
+    let quiet = [(54, 24), (80, 30)].into_iter().chain(sizes);
+    for ((cols, rows), asked) in asked.into_iter().chain(quiet.map(|at| (at, false))) {
+        let mut home = sample::busy();
+        if !asked {
+            home.needs.clear();
+        }
+        let ids: Vec<_> = home.sessions.iter().map(|s| s.id.clone()).collect();
+        let mut screen = opened(home, true, cols, rows);
+        let main = filled(screen.frame()).filter(|row| row.region == Region::Main);
+        let keys: HashSet<_> = main.map(|row| row.key.clone()).collect();
+        let shown = ids.iter().filter(|id| keys.contains(*id)).count();
+        let text = text(&mut screen);
+        assert!(shown >= 4, "{shown} at {cols}x{rows}\n{text}");
+        assert_eq!(text.contains("Allow once"), asked, "{cols}x{rows}\n{text}");
+        assert!(text.contains("USAGE"), "{cols}x{rows}\n{text}");
+    }
+}
+
+// [screen.wide]
+#[test]
+fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
+    let asks = |cols, rows| {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        screen.frame();
+        screen.settle(1_000);
+        let mut effects = screen.effects().into_iter();
+        let look = effects.find_map(|effect| match effect {
+            Effect::Ask(_, HomeRequest::Look { sessions, rows }) => Some((sessions, rows)),
+            _ => None,
+        });
+        let (sessions, rows) = look.unwrap();
+        let has = |ids: &[String]| ["s0", "s7"].map(|id| ids.iter().any(|has| has == id));
+        (has(&sessions), has(&rows))
+    };
+    assert_eq!(asks(156, 82), ([false; 2], [true; 2]));
+    assert_eq!(asks(360, 93), ([true; 2], [false; 2]));
 }
 
 #[test]
