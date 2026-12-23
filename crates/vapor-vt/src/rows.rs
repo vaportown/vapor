@@ -336,6 +336,50 @@ pub(crate) fn strip_box_frame(line: &str) -> &str {
     s
 }
 
+/// Whether `row` is a rule as wide as `rule` with the session's title set into it, as Claude
+/// Code draws it: `──────── Dinner plans ─`. A long title leaves only the last dash. Programs
+/// disagree about the width of some symbols, so each one in the title may be off by a column.
+pub(crate) fn is_title_rule(row: &str, rule: &str) -> bool {
+    let row = row.trim_end();
+    let odd = row
+        .chars()
+        .filter(|c| !c.is_ascii() && !matches!(c, '─' | '…'))
+        .count();
+    row.strip_suffix(" ─")
+        .is_some_and(|title| !title.trim_matches(['─', ' ']).is_empty())
+        && text_width(row).abs_diff(text_width(rule.trim_end())) <= odd
+}
+
+/// The client repeats one character from the first column across the dialog.
+pub(crate) fn is_frame_rule(line: &str, glyph: char) -> bool {
+    line.chars().count() >= 8 && line.chars().all(|c| c == glyph)
+}
+
+/// `lines` without the title rule that Claude Code's classic renderer leaves directly under a
+/// dialog, as the screen's last row. It is the top of the editor that the dialog replaces, so
+/// it says nothing about the dialog. When the dialog's own rules are off the screen, any row
+/// in the shape of a title rule counts.
+pub(crate) fn above_title_rule(lines: &[String]) -> &[String] {
+    let Some(last) = lines.iter().rposition(|row| !is_blank(row)) else {
+        return lines;
+    };
+    let above = &lines[..last];
+    let rule = above
+        .iter()
+        .rev()
+        .find(|row| {
+            ['─', '▔', '╌']
+                .iter()
+                .any(|glyph| is_frame_rule(row.trim_end(), *glyph))
+        })
+        .unwrap_or(&lines[last]);
+    if above.last().is_some_and(|row| !is_blank(row)) && is_title_rule(&lines[last], rule) {
+        above
+    } else {
+        lines
+    }
+}
+
 /// A row of rules and box corners only.
 pub(crate) fn is_decorative(line: &str) -> bool {
     let trimmed = line.trim();

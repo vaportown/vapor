@@ -89,7 +89,7 @@ def used_up(home):
     home.login("claude", five=100, five_resets=1.5)
     home.begin()
     me = home.screen()
-    me.sees("0%")
+    me.sees("5h limit")
     me.type("Fix the upload")
     me.key("enter")
     me.sees("No login has room for", "Fix the upload")
