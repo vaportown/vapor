@@ -1495,11 +1495,9 @@ impl DaemonState {
         session: &vapor_proto::SessionId,
         account: &AccountId,
         now: u64,
-    ) -> Option<(ProviderKind, vapor_proto::ModelTier)> {
-        self.inner
-            .ledger
-            .read()
-            .await
+    ) -> Option<(ProviderKind, Option<vapor_proto::ModelTier>)> {
+        let ledger = self.inner.ledger.read().await;
+        ledger
             .leases()
             .filter(|lease| {
                 &lease.session_id == session
@@ -1507,7 +1505,10 @@ impl DaemonState {
                     && lease.expires_at_secs > now
             })
             .max_by_key(|lease| lease.token.0)
-            .map(|lease| (lease.provider, lease.tier))
+            .map(|lease| (lease.provider, Some(lease.tier)))
+            // A registration retried after an outage can outlive its lease.
+            // The login still identifies the client, but not the model tier.
+            .or_else(|| ledger.get_account(account).map(|row| (row.provider, None)))
     }
 
     /// Attaches a live `vapor` PTY process and session to a dispatched task.
@@ -1619,7 +1620,7 @@ impl DaemonState {
             .registration_route(&req.session_id, &req.account_id, now)
             .await
             .filter(|(provider, _)| *provider == req.provider)
-            .map(|(_, tier)| tier);
+            .and_then(|(_, tier)| tier);
         let (task, invalidated) = {
             let mut store = self
                 .inner
@@ -3573,6 +3574,39 @@ impl DaemonState {
         }
     }
 
+    /// A session can hit the limit while Claude processes the press.
+    /// A new session pause on that same login must not discard the answer.
+    fn reset_current(ledger: &PoolLedger, account: &AccountRecord, revision: u64) -> bool {
+        if ledger.account_revision(&account.id) == Some(revision) {
+            return true;
+        }
+        let Some(current) = ledger.get_account(&account.id) else {
+            return false;
+        };
+        let now = Self::now_secs();
+        account.provider == ProviderKind::Claude
+            && current.provider == account.provider
+            && current.config_dir == account.config_dir
+            && current.label == account.label
+            && current.host_id == account.host_id
+            && current.pinned_host == account.pinned_host
+            && current.supports_images == account.supports_images
+            && current.usage == account.usage
+            && vapor_proto::ExclusiveSlotMeta::from_record(current)
+                == vapor_proto::ExclusiveSlotMeta::from_record(account)
+            && vapor_core::lease::provider_readiness(current)
+                == vapor_core::lease::provider_readiness(account)
+            && vapor_core::lease::session_limit_noted_at(account, now).is_none()
+            && vapor_core::lease::session_limit_noted_at(current, now)
+                .flatten()
+                .is_some()
+    }
+
+    pub(crate) async fn claim_current(&self, account: &AccountRecord, revision: u64) -> bool {
+        let ledger = self.inner.ledger.read().await;
+        Self::reset_current(&ledger, account, revision)
+    }
+
     /// Records a reset that the provider has confirmed, with the reading that shows it. Returns
     /// `false` when the login has changed since `revision`, so that another one never gets it.
     pub(crate) async fn finish_reset(
@@ -3583,7 +3617,7 @@ impl DaemonState {
     ) -> io::Result<bool> {
         let (committed, recheck, claimed) = {
             let mut ledger = self.inner.ledger.write().await;
-            if ledger.account_revision(&account.id) != Some(revision) {
+            if !Self::reset_current(&ledger, account, revision) {
                 return Ok(false);
             }
             let mut updated = ledger
@@ -3740,9 +3774,27 @@ impl DaemonState {
         {
             self.probe_before_cross_provider(&req).await;
         }
+        let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let now = Self::now_secs();
+            // A live lease identifies a move even for wrappers predating the
+            // setting. Initial placement can also have exclusions.
+            if !switching
+                && let Some(own) = ledger
+                    .leases()
+                    .find(|lease| lease.session_id == req.session_id && lease.expires_at_secs > now)
+            {
+                if req.provider != own.provider || req.exclude_accounts.contains(&own.account_id) {
+                    return Ok(None);
+                }
+                req.allow_cross_provider = false;
+                req.exclude_accounts = ledger
+                    .accounts()
+                    .filter(|account| account.id != own.account_id)
+                    .map(|account| account.id.clone())
+                    .collect();
+            }
             if self.usage_notes().same_client() {
                 // Older wrappers request another provider directly, with fallback off.
                 if ledger.leases().any(|lease| {
@@ -4037,16 +4089,33 @@ impl DaemonState {
             return Ok(0);
         }
         let (dead, closed_panes, saved) = self.inspect_lost_sessions(dead, check_panes).await?;
-        // When the machine last started: pid 1 has run since then.
-        let booted_at = if closed_panes.is_empty() {
-            None
-        } else {
-            crate::blocking::run(|| vapor_os::process::age_secs(1))
-                .await
-                .ok()
-                .flatten()
-                .map(|age| now.saturating_sub(age))
-        };
+        let home = self.effective_home_dir();
+        let check_boot = !closed_panes.is_empty();
+        let (dead, booted_at) = crate::blocking::run(move || {
+            // A wrapper that couldn't report its exit may have left the code on disk.
+            let dead = dead
+                .into_iter()
+                .map(|task| {
+                    let code = task
+                        .session_id
+                        .as_ref()
+                        .zip(task.pid)
+                        .and_then(|(session, pid)| {
+                            vapor_providers::mission_receipts::exit_code(&home, session, pid)
+                        });
+                    (task, code)
+                })
+                .collect::<Vec<_>>();
+            // When the machine last started: pid 1 has run since then.
+            let booted_at = if check_boot {
+                vapor_os::process::age_secs(1).map(|age| now.saturating_sub(age))
+            } else {
+                None
+            };
+            (dead, booted_at)
+        })
+        .await
+        .map_err(io::Error::other)?;
         let mut ended_sessions = Vec::new();
         let settled: Vec<PoolEvent> = {
             let mut store = self
@@ -4054,8 +4123,8 @@ impl DaemonState {
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            dead.iter()
-                .filter_map(|t| {
+            dead.into_iter()
+                .filter_map(|(t, code)| {
                     // Re-read under the write lock: while Rex was asked, the session may
                     // have ended on its own or registered again with a live process.
                     let current = store.get(&t.id)?;
@@ -4077,6 +4146,12 @@ impl DaemonState {
                         .filter(|item| rex_recovery::eligible(&current, item));
                     let task = if pane_closed {
                         store.close(&t.id, CLOSED_IN_REX, now)?
+                    } else if let Some(code) = code {
+                        let task = store.session_ended(&t.id, code, now)?;
+                        if task.origin == TaskOrigin::Terminal {
+                            store.remove(&t.id);
+                        }
+                        task
                     } else if let Some(item) = pending {
                         store.lost_with_recovery(&item.session, now, Some(&item.conversation))?
                     } else {
@@ -4594,6 +4669,54 @@ mod tests {
                     .contains_key("mission_reserve")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn switch_logins_off_keeps_old_wrappers_on_their_login_but_allows_new_sessions() {
+        use vapor_proto::settings::Setting::SwitchLogins;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            DaemonState::new(Default::default(), None, None).with_home_dir(dir.path().to_owned());
+        let now = DaemonState::now_secs();
+        let own = metered_account(&state, "codex:a", now).await;
+        let mut req = AcquireLeaseRequest {
+            session_id: vapor_proto::SessionId("existing".into()),
+            host_id: state.host_id().clone(),
+            provider: ProviderKind::Codex,
+            tier: vapor_proto::ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        state.acquire_lease(req.clone()).await.unwrap().unwrap();
+        let spare = metered_account(&state, "codex:b", now).await;
+        crate::settings::set(&state, [(SwitchLogins, false)].into(), false)
+            .await
+            .unwrap();
+        req.exclude_accounts.push(own.id);
+        assert!(state.acquire_lease(req.clone()).await.unwrap().is_none());
+        assert!(
+            state
+                .acquire_from(req.clone(), true, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut new = req.clone();
+        new.session_id = vapor_proto::SessionId("new".into());
+        let lease = state.acquire_lease(new).await.unwrap().unwrap();
+        assert_eq!(lease.account_id, spare.id);
+        state.release_lease(lease.token).await.unwrap();
+        crate::settings::set(&state, [(SwitchLogins, true)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.acquire_lease(req).await.unwrap().unwrap().account_id,
+            spare.id
+        );
     }
 
     #[tokio::test]

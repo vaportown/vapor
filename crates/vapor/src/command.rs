@@ -2422,7 +2422,7 @@ async fn run_provider(
                         ..
                     } => std::time::Duration::from_millis(100),
                     _ => {
-                        let _ = event_tx.send(ToDaemon::Event(Box::new(event), None));
+                        let _ = event_tx.send(ToDaemon::event(event));
                         return;
                     }
                 };
@@ -2511,7 +2511,7 @@ async fn run_provider(
     }
 
     // Let pending lifecycle events reach the daemon even when the runner exits with an error.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), event_sender).await;
+    to_daemon::finish(event_sender).await;
     Ok(outcome?.exit_code)
 }
 

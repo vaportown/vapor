@@ -17,8 +17,9 @@
 //! default. Nothing the daemon sends is ever written to the terminal.
 //!
 //! Each call waits through at most one timeout. A timed-out `/v2/meta` probe
-//! pauses further probes for [`PROBE_PAUSE`]. Only immediate failures such as
-//! a reset connection or HTTP 503 get quick retries within the call.
+//! pauses further probes for [`PROBE_PAUSE`]. One-off events get quick retries
+//! on immediate failures such as a reset connection or HTTP 503. The session
+//! sender schedules its own retries of the latest state.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -289,6 +290,8 @@ pub(crate) struct Reports {
     // Other wrapper requests can span a successful report that renewed its role.
     wrapper_generation: Arc<AtomicU64>,
     wrapper_changed: tokio::sync::Notify,
+    /// One sender restores the session when the daemon forgets a known wrapper.
+    pub(super) restarted: tokio::sync::Notify,
     /// The waits before retrying a report that failed at once.
     retries: Vec<Duration>,
     /// The session token issued with the wrapper token, and its session, for the
@@ -318,6 +321,21 @@ pub(crate) enum Sent {
     Unsupported,
     /// Send it through `POST /v1/events/emit`.
     UseV1,
+}
+
+impl super::VaporClient {
+    /// The daemon binds its socket or replaces its local file on each start.
+    /// Only the directory entry is needed, even if reports use v1.
+    pub(crate) fn daemon_marker(&self) -> Option<&Path> {
+        match self.endpoint()? {
+            #[cfg(unix)]
+            DaemonEndpoint::Unix { path } => Some(path),
+            DaemonEndpoint::Tcp { .. } if !self.reports.in_session => {
+                self.reports.token_file.as_deref()
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Reports {
@@ -366,6 +384,7 @@ impl Reports {
             next: AtomicU64::new(1),
             wrapper_generation: Arc::default(),
             wrapper_changed: tokio::sync::Notify::new(),
+            restarted: tokio::sync::Notify::new(),
             retries,
             session_token: std::sync::Mutex::new(None),
             connect_timeout: CONNECT_TIMEOUT,
@@ -523,6 +542,11 @@ impl Reports {
     }
 
     fn forget_roles(&self, state: &mut State, retrying: Option<&str>) {
+        if state.wrapper.is_some() {
+            // The approval watch can discover this while the client is idle.
+            // Keep a wakeup even if the sender is finishing another report.
+            self.restarted.notify_one();
+        }
         if let Some((_, session)) = state.wrapper.take()
             && let Some(attempt) = &mut state.enrollment
             && attempt.session == session
@@ -678,9 +702,8 @@ impl Reports {
             })
     }
 
-    #[cfg(test)]
-    async fn send(&self, ep: &DaemonEndpoint, event: &PoolEvent) -> Sent {
-        self.send_with_id(ep, event, &mut None).await
+    pub(super) async fn send(&self, ep: &DaemonEndpoint, event: &PoolEvent) -> Sent {
+        self.send_with_id(ep, event, &mut None, &self.retries).await
     }
 
     /// A lost reply can follow a successful write. Keep the ID the daemon saw
@@ -690,6 +713,7 @@ impl Reports {
         ep: &DaemonEndpoint,
         event: &PoolEvent,
         retry_id: &mut Option<String>,
+        retries: &[Duration],
     ) -> Sent {
         if !reported(event) {
             return Sent::UseV1;
@@ -810,7 +834,7 @@ impl Reports {
         }
         let mut body = None;
         let mut refused = false;
-        let mut retries = self.retries.iter();
+        let mut retries = retries.iter();
         loop {
             let (token, kind) = match self.token(&state, session) {
                 Ok(found) => found,
@@ -1155,6 +1179,7 @@ mod tests {
             bearer_token: Some("cloud-token".into()),
             reports: Arc::new(Reports::new(Some(cloud.path()), false, None, vec![])),
         };
+        assert_eq!(client.daemon_marker(), Some(cloud.as_ref()));
         let before = seen.lock().unwrap().len();
         client.emit_event(&started("s3")).await.unwrap();
         assert_eq!(
@@ -1277,7 +1302,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_later_attempt_keeps_the_report_id_until_the_daemon_acknowledges_it() {
-        let answers = Mutex::new([503, 500, 1, 200, 200].into_iter());
+        let answers = Mutex::new([503, 500, 1, 200, 200, 503, 200].into_iter());
         let (ep, seen) = mock(Arc::new(move |request: &Seen| {
             meta(request).unwrap_or_else(|| {
                 assert!(request.line.starts_with("POST /v2/events/reports "));
@@ -1290,7 +1315,12 @@ mod tests {
             endpoint: Some(ep),
             fallback: None,
             bearer_token: None,
-            reports: Arc::new(Reports::new(Some(file.path()), false, None, vec![])),
+            reports: Arc::new(Reports::new(
+                Some(file.path()),
+                false,
+                None,
+                vec![Duration::ZERO],
+            )),
         };
         let status = PoolEvent::SessionStatus {
             session_id: SessionId("s1".into()),
@@ -1299,6 +1329,8 @@ mod tests {
             detail: None,
         };
         let mut id = None;
+        // Even with quick retries enabled, give the sender a chance to
+        // replace an obsolete status after each failure.
         for expected in [Sent::Retry, Sent::Retry, Sent::Retry, Sent::Accepted] {
             assert_eq!(
                 client.report_event(&status, &mut id).await.unwrap(),
@@ -1309,11 +1341,14 @@ mod tests {
             client.report_event(&status, &mut None).await.unwrap(),
             Sent::Accepted
         );
+        // A one-off event has no sender waiting to retry it.
+        client.emit_event(&started("s2")).await.unwrap();
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 6);
+        assert_eq!(seen.len(), 8);
         assert!(seen[1].body["id"].is_string());
         assert!(seen[2..=4].iter().all(|r| r.body == seen[1].body));
         assert_ne!(seen[5].body["id"], seen[1].body["id"]);
+        assert_eq!(seen[6].body, seen[7].body);
     }
 
     #[tokio::test]
@@ -1353,6 +1388,7 @@ mod tests {
     // report through v1 and says why.
     #[tokio::test]
     async fn older_and_restarted_daemons_and_lost_answers() {
+        use futures_util::FutureExt;
         let (old, _) = mock(Arc::new(|_: &Seen| (404, json!({})))).await;
         let reports = Reports::new(None, false, None, vec![]);
         assert_eq!(reports.send(&old, &started("s1")).await, Sent::UseV1);
@@ -1393,6 +1429,7 @@ mod tests {
         let reports = Reports::new(Some(file.path()), false, None, vec![Duration::ZERO]);
         assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Accepted);
         let first_role = reports.wrapper_generation();
+        assert!(reports.restarted.notified().now_or_never().is_none());
         assert!(reports.session_token_for("s1").is_some());
         // The daemon restarts: it forgets w-1 and writes a new local token.
         std::fs::write(&file, "local-2").unwrap();
@@ -1402,12 +1439,14 @@ mod tests {
         };
         assert_eq!(reports.send(&ep, &titled).await, Sent::Accepted);
         assert_ne!(reports.wrapper_generation(), first_role);
+        assert!(reports.restarted.notified().now_or_never().is_some());
         // The old long poll can finish after this replacement. It cannot
         // invalidate either the replacement or a different session's pair.
         let renewed = reports.wrapper_generation();
         reports.refused_wrapper("s1", "w-1").await;
         reports.refused_wrapper("s2", "w-2").await;
         assert_eq!(reports.wrapper_generation(), renewed);
+        assert!(reports.restarted.notified().now_or_never().is_none());
         assert!(reports.holds_wrapper_token().await);
         // A replacement that did not issue a session role cannot reuse the old one.
         assert!(reports.session_token_for("s1").is_none());
@@ -1465,6 +1504,8 @@ mod tests {
         );
         // Debug output never shows the wrapper token.
         assert!(!format!("{reports:?}").contains("w-2"));
+        reports.refused_wrapper("s1", "w-2").await;
+        assert!(reports.restarted.notified().now_or_never().is_some());
         let _ = std::fs::remove_file(file);
     }
 

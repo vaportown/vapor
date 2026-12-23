@@ -8,7 +8,7 @@ use std::io;
 use std::path::Path;
 use vapor_store::VaporStore;
 
-use crate::home::needs::lost::BEGAN;
+use crate::home::needs::lost::{BEGAN, RETRY};
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttachTaskRequest, HostId, LOST_FACET, ModelTier,
     NATIVE_SESSION_FACET, PoolEvent, ProviderKind, SessionActivity, SessionId, TaskOrigin,
@@ -50,6 +50,21 @@ pub(crate) fn back_in_rex(task: &mut TaskRecord) {
 pub(crate) fn seen(task: &mut TaskRecord, block: &str) {
     if task.rex_block.as_deref() == Some(block) && !task.facets.contains_key(LOST_FACET) {
         task.facets.remove(CUT_OFF);
+    }
+}
+
+/// Either the registration or the handoff can arrive first. Clear the
+/// previous login's question and tier only once.
+fn continued_on(task: &mut TaskRecord, account: &AccountId) {
+    if task.account_id.as_ref() == Some(account) {
+        return;
+    }
+    task.account_id = Some(account.clone());
+    task.tier = None;
+    if !matches!(task.state, TaskState::Exited | TaskState::Failed) {
+        task.state = TaskState::Working;
+        task.attention = None;
+        task.headline = format!("Continued on {}", account.0);
     }
 }
 
@@ -283,7 +298,7 @@ impl TaskStore {
             id,
             req,
             host,
-            tier.map(|tier| (provider, tier)),
+            tier.map(|tier| (provider, Some(tier))),
             now_secs,
             None,
         )
@@ -294,7 +309,7 @@ impl TaskStore {
         id: &str,
         req: &AttachTaskRequest,
         host: Option<&HostId>,
-        route: Option<(ProviderKind, ModelTier)>,
+        route: Option<(ProviderKind, Option<ModelTier>)>,
         now_secs: u64,
         launch: Option<&vapor_proto::dispatch::Launched>,
     ) -> Option<TaskRecord> {
@@ -312,10 +327,14 @@ impl TaskStore {
             return None;
         }
 
-        // The same session registering again (after an account switch) changes whose
-        // process and account it is, not what the task was last doing.
+        // Repeating a registration for the current login preserves newer activity.
         let registering_again = task.session_id.as_ref() == Some(&req.session_id);
         let same_login = registering_again && task.account_id.as_ref() == Some(&req.account_id);
+        if registering_again {
+            continued_on(task, &req.account_id);
+        } else {
+            task.account_id = Some(req.account_id.clone());
+        }
         if let Some(ran) = launch {
             task.facets
                 .insert(Launched::FACET.into(), serde_json::json!(ran));
@@ -324,12 +343,11 @@ impl TaskStore {
         }
         task.pid = watched_pid(req.pid, req.host_id.as_ref(), host);
         task.session_id = Some(req.session_id.clone());
-        task.account_id = Some(req.account_id.clone());
-        // Registration can reach us even when the handoff receipt did not.
-        // The matching lease identifies the client that owns the native ID.
+        // Only registration proves the wrapper started in the new pane.
+        task.facets.remove(RETRY);
         if let Some((provider, tier)) = route {
             task.provider = provider;
-            task.tier = Some(tier);
+            task.tier = tier.or(task.tier);
         }
         // A resume may already have registered its conversation before the child ran.
         if launch.is_none() || !same_login || req.native_session_id.is_some() {
@@ -420,7 +438,7 @@ impl TaskStore {
         {
             task.title = title;
             task.pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
-            task.account_id = Some(req.account_id.clone());
+            continued_on(task, &req.account_id);
             task.provider = req.provider;
             note_conversation(
                 task,
@@ -561,6 +579,30 @@ impl TaskStore {
         removed
     }
 
+    /// Apply the wrapper's exit, whether reported live or found after a daemon outage.
+    pub(crate) fn session_ended(
+        &mut self,
+        id: &str,
+        exit_code: i32,
+        now_secs: u64,
+    ) -> Option<TaskRecord> {
+        let task = self.tasks.get_mut(id)?;
+        // Closing the pane can cause the hangup. Keep the person's action in that case.
+        if is_closed(task) {
+            return None;
+        }
+        task.state = if exit_code == 0 {
+            TaskState::Exited
+        } else {
+            TaskState::Failed
+        };
+        task.attention = None;
+        task.headline = format!("Exited with status {exit_code}");
+        task.updated_at_secs = now_secs;
+        self.dirty.insert(task.id.clone());
+        Some(task.clone())
+    }
+
     /// Applies a `PoolEvent` (`LeaseAcquired`, `SessionStarted`, `LimitHit`, `HandoffCommitted`,
     /// `SessionStatus`, `SessionEnded`) to any matching task (by `session_id`), returning the
     /// updated `TaskRecord` if changed.
@@ -677,16 +719,8 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(&receipt.session_id))?;
-                // The receipt names the new harness. Registration supplies
-                // its tier, which can differ from the original client's.
-                if task.account_id.as_ref() != Some(&receipt.to_account) {
-                    task.tier = None;
-                }
-                task.account_id = Some(receipt.to_account.clone());
+                continued_on(task, &receipt.to_account);
                 task.provider = receipt.to_provider;
-                task.state = TaskState::Working;
-                task.attention = None;
-                task.headline = format!("Continued on {}", receipt.to_account.0);
                 task.updated_at_secs = receipt.committed_at_secs.max(now_secs);
                 self.dirty.insert(task.id.clone());
                 Some(task.clone())
@@ -696,26 +730,8 @@ impl TaskStore {
                 exit_code,
                 ..
             } => {
-                let task = self
-                    .tasks
-                    .values_mut()
-                    .find(|t| t.session_id.as_ref() == Some(session_id))?;
-                // Closed (from Vapor or in Rex), then the wrapper reported the hangup that
-                // closing sent it: keep what the person did, not the signal's status. Any
-                // other settled state may still be corrected by the real exit.
-                if is_closed(task) {
-                    return None;
-                }
-                task.state = if *exit_code == 0 {
-                    TaskState::Exited
-                } else {
-                    TaskState::Failed
-                };
-                task.attention = None;
-                task.headline = format!("Exited with status {exit_code}");
-                task.updated_at_secs = now_secs;
-                self.dirty.insert(task.id.clone());
-                Some(task.clone())
+                let id = self.id_for_session(&session_id.0)?;
+                self.session_ended(&id, *exit_code, now_secs)
             }
             _ => None,
         }
@@ -1009,6 +1025,37 @@ mod tests {
             rex_session: Some("  ".into()),
             rex_block: Some("blk-7".into()),
         }
+    }
+
+    #[test]
+    fn a_late_handoff_preserves_the_new_clients_question() {
+        let mut store = TaskStore::new();
+        let first = adopt_request("sess-1", "claude:a");
+        let next = adopt_request("sess-1", "claude:b");
+        store.adopt(&first, Some(this_host()), Some(ModelTier::Frontier), 110);
+        let wait = status(
+            SessionActivity::NeedsYou,
+            Some((AttentionKind::Question, "Which file?")),
+            None,
+        );
+        store.apply_pool_event(&wait, 111).unwrap();
+        let moved = store.adopt(&next, Some(this_host()), None, 112);
+        assert_eq!(moved.state, TaskState::Working);
+        assert_eq!(moved.tier, None);
+        assert_eq!(moved.attention, None);
+        let current = store.apply_pool_event(&wait, 113).unwrap();
+        let late = PoolEvent::HandoffCommitted(HandoffReceipt {
+            session_id: next.session_id,
+            swap_epoch: SwapEpoch(1),
+            from_account: first.account_id,
+            to_account: next.account_id,
+            to_provider: next.provider,
+            committed_at_secs: 112,
+            reason: None,
+        });
+        let after = store.apply_pool_event(&late, 114).unwrap();
+        assert_eq!(after.attention, current.attention);
+        assert_eq!(after.state, TaskState::Waiting);
     }
 
     #[test]
