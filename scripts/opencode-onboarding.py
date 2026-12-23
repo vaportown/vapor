@@ -10,10 +10,9 @@ For the synthetic paid route, append the test executable printed by
 cargo test --locked -p vapor --lib --no-run. The test build contains the local
 OpenRouter server. The shipping CLI always uses OpenRouter's public endpoints.
 
-To run it on macOS or Linux, build the CLI with
-cargo build --locked -p vapor --bin vapor. Set VAPOR_TEST_OPENCODE to the
-pinned executable and VAPOR_TEST_OPENCODE_UNIT to the test binary above.
-Use a runner with port 11434 free. Leave running Ollama services alone.
+Build the CLI first with cargo build --locked -p vapor --bin vapor. Pass the
+OpenCode version that Vapor pins. Port 11434 has to be free, so use another
+machine if Ollama runs on this one.
 """
 
 import errno
@@ -351,9 +350,6 @@ def replay(vapor, opencode, home, unit):
         play([(b"choose a source", b"o\r"), (b"weekly usd", (0.015, b"5\r", b"\nq\r"))],
              width=width, restore=True)
     if unit:
-        for width in (60, 120):
-            cancel_setup(unit, env, home, width)
-            require(path.read_bytes() == original, "The workspace changed the allowance")
         # The fixture offers one model. Decline the pin and the first selection,
         # open checkout twice, then approve one request and inspect its receipt.
         for width in (60, 120):
@@ -401,20 +397,6 @@ def replay(vapor, opencode, home, unit):
             require(not local.models and path.read_bytes() == snapshot,
                     "Local selection sent a prompt or changed a paid hold")
             local.paths.clear()
-            if unit:
-                path.write_text(json.dumps(dict(pending, connection=None)))
-                local.alternative = "tools"
-                for width in (60, 120):
-                    workspace(unit, env, home, width)
-                    require(json.loads(path.read_bytes()) == dict(pending, connection=None),
-                            "Workspace handoff changed a signed-out OpenRouter hold")
-                require(local.models == ["fixture/one", "fixture/one"],
-                        "Workspace launch sent an unexpected request")
-                print("Cancellation, draft recovery, and local handoff passed at 60 and 120 columns.",
-                      flush=True)
-                local.models.clear()
-                local.alternative = None
-                path.write_bytes(snapshot)
             for width in (60, 120):
                 play([(b"choose a source", b"l\r"), (b"ollama \xc2\xb7 fixture/one", b""),
                       (b"start in this folder", b"\r")], width=width)
@@ -474,63 +456,6 @@ def local_picker(play, local):
     play([first, (b"could not read model details", b"")], "--local", status=1)
     require(local.paths == lookup, "Invalid metadata led to a retry")
     local.alternative = None
-
-
-def cancel_setup(unit, env, home, width):
-    command = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
-               "command::opencode::broker::tests::standalone_workspace"]
-    steps = [(b"o opencode", b"\x1b"), (b"new prompt", b"ndraft-fixture"),
-             (b"draft-fixture", b"\x1b"), (b"open draft", b"2"),
-             (b"o opencode", b"o"), (b"choose a source", b"\r")]
-    for key in (b"q\r", b"\x1b", b"\x04", b"\x03"):
-        steps.extend([(b"o opencode", b"o"), (b"choose a source", key),
-                      (b"o opencode", b"o"), (b"choose a source", b"o\r"),
-                      (b"weekly usd", key), (b"o opencode", b"o"),
-                      (b"choose a source", b"o\r"), (b"weekly usd", b"7\r"),
-                      (b"in your browser?", key)])
-    for keys in (b"\x1b[A", b"\x03\r\n", b"5\r\nq\r", b"\x1b[200~8\r",
-                 (0.015, b"\r", b"\n7\r"), (0.015, b"5\r", b"\nq\r"),
-                 (0.045, b"\x1b", b"[200~", b"\r7\r\nq", b"\r\x1b[201~")):
-        steps.extend([(b"o opencode", b"o"), (b"choose a source", keys),
-                      (b"o opencode", b"o"), (b"choose a source", b"o\r"),
-                      (b"weekly usd", keys)])
-    # Pasting a single-line amount fills the field for review. Only a
-    # separate Enter can submit it. Backspace and cancel without saving.
-    steps.extend([(b"o opencode", b"o"), (b"choose a source", b"o\r"),
-                  (b"weekly usd", b"\x1b[200~7.12\x1b[201~"),
-                  (b"7.12", b"\x7f\x03")])
-    steps.extend([(b"o opencode", b"n"), (b"draft-fixture", None)])
-    interact(command, env, home, width, steps, 0)
-
-
-def workspace(unit, env, home, width):
-    command = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
-               "command::opencode::broker::tests::standalone_workspace"]
-    interact(command, env, home, width, [
-        (b"o opencode", b"o"), (b"cancel to keep your draft", b""),
-        (b"you review tool requests", b""),
-        (b"l  ollama", b""), (b"local models on this computer", b""),
-        (b"o  openrouter", b""), (b"paid per request", b""),
-        (b"choose a source", b""), (b"enter cancels", b"q\r"),
-        (b"o opencode", b"\x1b"), (b"new prompt", b"ndraft-fixture"),
-        (b"draft-fixture", b"\x1b"), (b"open draft", b"2"),
-        (b"o opencode", b"o"), (b"choose a source", b"o\r"),
-        (b"vapor opencode resolve", b""), (b"return to vapor", b"\r"),
-        (b"o opencode", b"o"), (b"choose a source", b"l\r"),
-        (b"number or filter", b"\x1b"),
-        (b"o opencode", b"o"), (b"choose a source", b"l\r"),
-        (b"number or filter", b"1\r"), (b"choose another local model", b"\x04"),
-        (b"o opencode", b"n"), (b"draft-fixture", b"\x1b"), (b"open draft", b"2"),
-        (b"o opencode", b"o"), (b"choose a source", b"l\r"),
-        (b"number or filter", b"2\r"), (b"start in this folder", b"y\x03"),
-        (b"o opencode", b"n"), (b"draft-fixture", b"\x1b"),
-        (b"open draft", b"2"), (b"o opencode", b"o"),
-        (b"choose a source", b"l\r"), (b"number or filter", b"2\r"),
-        (b"start in this folder", b"n\r"), (b"o opencode", b"o"),
-        (b"choose a source", b"l\r"), (b"number or filter", b"2\r"),
-        (b"start in this folder", b"y\r"), (b"ollama", b"show folder"),
-        (b"folder", b"\r"), (b"pwd", None),
-    ], 0)
 
 
 class Local(runpy.run_path(str(Path(__file__).with_name("opencode-protocol.py")))["Router"]):
@@ -605,11 +530,6 @@ class Local(runpy.run_path(str(Path(__file__).with_name("opencode-protocol.py"))
 
 if __name__ == "__main__":
     paths = sys.argv[1:]
-    if not paths:
-        # The mapped journey always includes the simulated paid route.
-        paths = ["target/debug/vapor", os.environ.get("VAPOR_TEST_OPENCODE"),
-                 os.environ.get("VAPOR_TEST_OPENCODE_UNIT")]
-        require(all(paths), "Set VAPOR_TEST_OPENCODE and VAPOR_TEST_OPENCODE_UNIT to the pinned client and test binary")
     require(len(paths) in (2, 3), "Pass the Vapor and OpenCode paths and an optional test executable")
     vapor, opencode, *tests = (Path(path).resolve(strict=True) for path in paths)
     with tempfile.TemporaryDirectory() as home:

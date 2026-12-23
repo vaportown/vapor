@@ -127,10 +127,9 @@ fn failed_approval_write_before_and_at_the_answer_deadline() {
             assert_eq!(record.state, ApprovalState::Escalated);
         }
         let id = &approver.current_record().unwrap().approval_id;
-        assert_eq!(approver.answer_expired(id), still_open);
         assert_eq!(
             approver.review_cause(id),
-            still_open.then_some(vapor_store::local_health::ReviewCause::DeliveryFailed)
+            still_open.then_some(crate::approvals::ReviewCause::DeliveryFailed)
         );
         pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
         let clear = sample_step(

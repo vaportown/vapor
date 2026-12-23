@@ -493,53 +493,22 @@ pub(crate) struct Tracker {
     previous: Option<Observation>,
     native_conversation: Option<String>,
     first_payer: Option<(vapor_proto::LeaseToken, String, bool)>,
-    executable: Option<std::path::PathBuf>,
-    timing: Option<crate::health::NativeTiming>,
+    executable: std::path::PathBuf,
 }
 
 impl Tracker {
-    pub fn new(timing: Option<crate::health::NativeTiming>) -> Option<Self> {
-        let executable = vapor_providers::trail::executable_path().ok();
-        if executable.is_none() && timing.is_none() {
-            return None;
-        }
+    /// None without the program that keeps the record.
+    pub fn new() -> Option<Self> {
         Some(Self {
-            timing,
             previous: None,
             native_conversation: None,
             first_payer: None,
-            executable,
+            executable: vapor_providers::trail::executable_path().ok()?,
         })
     }
 
     pub fn take_native_conversation(&mut self) -> Option<String> {
         self.native_conversation.take()
-    }
-
-    /// A turn can finish between the periodic Trail observations. Reuse
-    /// their source and lease checks without moving a billing boundary or
-    /// changing the conversation the terminal can open.
-    pub fn sample_completed_turn<T: vapor_core::PoolTransport>(
-        &mut self,
-        transport: &T,
-        token: vapor_proto::LeaseToken,
-        session: &vapor_proto::SessionId,
-        source: &NativeSource,
-    ) {
-        let Some(timing) = self.timing.take() else {
-            return;
-        };
-        let mut probe = Self {
-            previous: None,
-            native_conversation: None,
-            first_payer: self.first_payer.clone(),
-            executable: None,
-            timing: Some(timing),
-        };
-        probe.sample(transport, token, session, source);
-        self.timing = probe.timing;
-        // Keep a payer change this sample saw, so the periodic sample honours it too.
-        self.first_payer = probe.first_payer;
     }
 
     /// Observe both ends. Nothing before the first sample, after a swap, or on a
@@ -553,14 +522,6 @@ impl Tracker {
     ) {
         self.native_conversation = None;
         let previous = self.previous.take();
-        if self.executable.is_none()
-            && self
-                .timing
-                .as_ref()
-                .is_none_or(|timing| !timing.accepts(source.kind))
-        {
-            return;
-        }
         let Some(binding) = transport.trail_binding(token) else {
             return;
         };
@@ -579,10 +540,7 @@ impl Tracker {
         };
         // The child owns the unique writable transcript in this lease's profile.
         // Knowing which conversation to open needs no cost or funding inference.
-        // Enabling Health cannot affect which conversation opens from a task.
-        if self.executable.is_some() {
-            self.native_conversation = Some(receipt.0.clone());
-        }
+        self.native_conversation = Some(receipt.0.clone());
         let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
             return;
         };
@@ -605,14 +563,6 @@ impl Tracker {
         if *changed {
             return;
         }
-        if let Some(recorder) = &mut self.timing {
-            recorder.sample(token, &binding, source, &receipt, now as u64);
-        }
-        // The timing reader can operate without a Trail executable. It
-        // never triggers an authentication probe or a sync on its own.
-        let Some(executable) = self.executable.as_deref() else {
-            return;
-        };
         // Recheck the child's own profile and working directory at each boundary. The
         // daemon deliberately uses isolated, first-party probe options which can differ.
         if previous
@@ -646,7 +596,7 @@ impl Tracker {
         if !path.is_file() {
             return;
         }
-        let ok = Self::command(executable)
+        let ok = Self::command(&self.executable)
             .args([
                 "bind-window",
                 "--account",
@@ -1139,7 +1089,7 @@ mod tests {
                 assert!(version().is_none());
                 std::fs::remove_file(&path).unwrap();
             }
-            std::fs::copy(&aside, &path).unwrap();
+            std::fs::write(&path, std::fs::read(&aside).unwrap()).unwrap();
             assert_ne!(version(), first);
             std::fs::rename(&aside, &path).unwrap();
             src.profile_key = "replacement".into();
@@ -1154,139 +1104,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_health_only_reader_cannot_link_tasks_and_stops_at_opt_out() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use vapor_proto::{
-            AccountRecord, AcquireLeaseRequest, Lease, LeaseToken, SessionId, TrailLeaseBinding,
-        };
-
-        struct Probe(TrailLeaseBinding, AtomicUsize);
-        impl vapor_core::PoolTransport for Probe {
-            fn acquire_lease(&self, _: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
-                unreachable!()
-            }
-            fn renew_lease(&self, _: LeaseToken, _: u64) -> Result<bool, String> {
-                unreachable!()
-            }
-            fn release_lease(&self, _: LeaseToken) -> Result<(), String> {
-                unreachable!()
-            }
-            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
-                unreachable!()
-            }
-            fn trail_binding(&self, _: LeaseToken) -> Option<TrailLeaseBinding> {
-                self.1.fetch_add(1, Ordering::Relaxed);
-                Some(self.0.clone())
-            }
-        }
-
-        let directory = tempfile::tempdir().unwrap();
-        let profile = directory.path().canonicalize().unwrap();
-        let health = vapor_store::local_health::Development::in_state(&profile);
-        health.configure(true).unwrap();
-        let timing = crate::health::NativeTiming::new(health.permit().unwrap(), None);
-        let mut tracker = Tracker {
-            native_conversation: None,
-            previous: None,
-            first_payer: None,
-            executable: None,
-            timing: Some(timing),
-        };
-        let id = vapor_providers::trail::new_claude_id(&[]).unwrap();
-        std::fs::create_dir(profile.join("sessions")).unwrap();
-        use std::io::Write;
-        let path = profile.join(format!("sessions/rollout-example-{id}.jsonl"));
-        let mut writer = std::fs::File::create(&path).unwrap();
-        let writer_scope = writer_for(0, Some(path.clone()));
-        writeln!(writer, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai","cwd":"/"}})).unwrap();
-        let source = NativeSource {
-            harness: "test".into(),
-            kind: ProviderKind::Codex,
-            bin: "mock".into(),
-            cwd: "/".into(),
-            explicit_id: None,
-            pid: 0,
-            profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
-            profile,
-        };
-        assert_eq!(source.receipt_source().unwrap().0, id);
-        let session = SessionId("test".into());
-        let transport = Probe(
-            TrailLeaseBinding {
-                provider: source.kind,
-                session_id: session.clone(),
-                profile_key: source.profile_key.clone(),
-                daemon_host: vapor_proto::HostId("example".into()),
-                account: "a".repeat(64),
-                acquired_at: 10,
-                observed_at: 11,
-            },
-            AtomicUsize::new(0),
-        );
-        tracker.sample(&transport, LeaseToken(1), &session, &source);
-        assert_eq!(tracker.take_native_conversation(), None);
-        // A short turn can finish well before the next billing tick.
-        writeln!(
-            writer,
-            "{}",
-            serde_json::json!({"type":"event_msg","payload":{
-                "type":"task_started","turn_id":"quick","started_at":12
-            }})
-        )
-        .unwrap();
-        writeln!(
-            writer,
-            "{}",
-            serde_json::json!({"type":"event_msg","payload":{
-                "type":"task_complete","turn_id":"quick","started_at":12,
-                "completed_at":13,"duration_ms":1000,"time_to_first_token_ms":110
-            }})
-        )
-        .unwrap();
-        let count = || {
-            health
-                .report(Default::default())
-                .unwrap()
-                .current
-                .output
-                .first_token_ms
-                .count
-        };
-        assert_eq!(count(), 0);
-        // An idle update cannot consume a pending conversation notification,
-        // advance paid metering, or require a Trail install.
-        tracker.native_conversation = Some("pending".into());
-        {
-            let _late = writer_for(source.pid, None);
-            tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
-            assert_eq!(count(), 0);
-            assert_eq!(tracker.native_conversation.as_deref(), Some("pending"));
-            assert!(tracker.previous.is_none());
-        }
-        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
-        assert_eq!(count(), 1);
-        assert_eq!(
-            tracker.take_native_conversation().as_deref(),
-            Some("pending")
-        );
-        assert!(tracker.previous.is_none());
-        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
-        assert_eq!(count(), 1);
-        health.configure(false).unwrap();
-        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
-        tracker.sample(&transport, LeaseToken(1), &session, &source);
-        drop(writer_scope);
-        assert_eq!(writable_files(source.pid), Some(Vec::new()));
-        assert_eq!(transport.1.load(Ordering::Relaxed), 4);
-    }
-
     /// A lease's payer is fixed at its first verified sample. A different payer under the
-    /// same lease, seen by a periodic sample or by a completed turn, stops attribution for
-    /// that lease, even if the first payer returns.
+    /// same lease stops attribution for that lease, even if the first payer returns.
     #[test]
     fn a_payer_change_under_one_lease_stops_attribution_for_that_lease() {
-        use std::io::Write;
         use std::sync::Mutex;
         use vapor_proto::{
             AccountRecord, AcquireLeaseRequest, Lease, LeaseToken, SessionId, TrailLeaseBinding,
@@ -1313,91 +1134,55 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let profile = directory.path().canonicalize().unwrap();
-        let health = vapor_store::local_health::Development::in_state(&profile);
-        health.configure(true).unwrap();
-        let timing = crate::health::NativeTiming::new(health.permit().unwrap(), None);
-        let mut tracker = Tracker {
-            native_conversation: None,
-            previous: None,
-            first_payer: None,
-            executable: None,
-            timing: Some(timing),
-        };
-        let id = vapor_providers::trail::new_claude_id(&[]).unwrap();
-        std::fs::create_dir(profile.join("sessions")).unwrap();
-        let path = profile.join(format!("sessions/rollout-example-{id}.jsonl"));
-        let mut writer = std::fs::File::create(&path).unwrap();
-        let _writer_scope = writer_for(0, Some(path.clone()));
-        writeln!(writer, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai","cwd":"/"}})).unwrap();
+        // The client is signed in with the first payer's login all the time.
+        let auth = serde_json::json!({
+            "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
+            "orgId": "org-fixture", "email": "first@example.com",
+        });
+        let client = profile.join("client");
+        vapor_test_support::write_executable(&client, format!("#!/bin/sh\necho '{auth}'\n"), 0o755);
+        let subject = vapor_providers::trail::claude_subject(&auth, &profile).unwrap();
+        let first = vapor_providers::trail::account_key(ProviderKind::Claude, &subject);
         let source = NativeSource {
             harness: "test".into(),
-            kind: ProviderKind::Codex,
-            bin: "mock".into(),
+            kind: ProviderKind::Claude,
+            bin: client.to_string_lossy().into_owned(),
             cwd: "/".into(),
-            explicit_id: None,
+            explicit_id: vapor_providers::trail::new_claude_id(&[]),
             pid: 0,
             profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
             profile,
         };
         let session = SessionId("test".into());
-        let binding = |account: char| TrailLeaseBinding {
+        let binding = |account: String| TrailLeaseBinding {
             provider: source.kind,
             session_id: session.clone(),
             profile_key: source.profile_key.clone(),
             daemon_host: vapor_proto::HostId("example".into()),
-            account: account.to_string().repeat(64),
+            account,
             acquired_at: 10,
             observed_at: 11,
         };
-        let transport = Probe(Mutex::new(binding('a')));
-        let turn = |writer: &mut std::fs::File, name: &str| {
-            for (kind, extra) in [
-                ("task_started", serde_json::json!({})),
-                (
-                    "task_complete",
-                    serde_json::json!({"completed_at":13,"duration_ms":1000,"time_to_first_token_ms":110}),
-                ),
-            ] {
-                let mut payload = serde_json::json!({"type":kind,"turn_id":name,"started_at":12});
-                payload
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(extra.as_object().unwrap().clone());
-                writeln!(
-                    writer,
-                    "{}",
-                    serde_json::json!({"type":"event_msg","payload":payload})
-                )
-                .unwrap();
-            }
+        let transport = Probe(Mutex::new(binding(first.clone())));
+        let mut tracker = Tracker {
+            native_conversation: None,
+            previous: None,
+            first_payer: None,
+            executable: "/usr/bin/true".into(),
         };
-        let count = || {
-            health
-                .report(Default::default())
-                .unwrap()
-                .current
-                .output
-                .first_token_ms
-                .count
+        let mut attributed = |lease| {
+            tracker.sample(&transport, LeaseToken(lease), &session, &source);
+            tracker.previous.is_some()
         };
-        tracker.sample(&transport, LeaseToken(1), &session, &source);
-        turn(&mut writer, "first");
-        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
-        assert_eq!(count(), 1, "the first payer's turn is measured");
-
-        // Another sign-in is seen only by the completed-turn sample.
-        *transport.0.lock().unwrap() = binding('b');
-        turn(&mut writer, "second");
-        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
-        *transport.0.lock().unwrap() = binding('a');
-        turn(&mut writer, "third");
-        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
-        tracker.sample(&transport, LeaseToken(1), &session, &source);
-        assert_eq!(
-            count(),
-            1,
+        assert!(attributed(1));
+        *transport.0.lock().unwrap() = binding("b".repeat(64));
+        assert!(!attributed(1));
+        *transport.0.lock().unwrap() = binding(first);
+        assert!(
+            !attributed(1),
             "nothing after the payer changed under the lease"
         );
+        assert!(attributed(2), "a new lease starts over");
     }
 
     #[test]
