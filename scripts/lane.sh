@@ -36,8 +36,8 @@ pack() {
 report() { # name, exit code, log
   if [[ "$2" == 0 ]]; then echo "$1: passed" >> "$out"; else
     echo "$1: FAILED" >> "$out"
-    grep -E '^(error|warning: unused|[^ ]+:[0-9]+:[0-9]+: (error|warning))|^Diff in |FAILED$|panicked at|^    [a-z_0-9:]+$|^test result: FAILED|could not compile|left:|right:|Test failed: |minimal failing input|^[A-Za-z.]+(Error|Expired):' "$3" |
-      grep -v '^error: aborting' | awk '!seen[$0]++ {print substr($0, 1, /failing input|Test failed/ ? 4000 : 300)}' | head -160 >> "$out" || true
+    grep -E '^(error|warning: unused|[^ ]+:[0-9]+:[0-9]+: (error|warning))|^Diff in |FAILED$|panicked at|^    [a-z_0-9:]+$|^test result: FAILED|could not compile|^assertion |left:|right:|Test failed: |minimal failing input|^[A-Za-z.]+(Error|Expired):' "$3" |
+      grep -v '^error: aborting' | awk '!seen[$0]++ {print substr($0, 1, /failing input|Test failed|^assertion / ? 4000 : 300)}' | head -160 >> "$out" || true
   fi
 }
 
