@@ -612,6 +612,7 @@ impl Part for Queue {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        self.rest = false;
         let items = self.items(home, cx);
         if tap.0 == "rest" {
             let open = !self.open;
@@ -661,7 +662,7 @@ impl Part for Queue {
             if field.tap(tap, cell, &drawn) {
                 let choices = self.shown(need, cx).choices;
                 self.on = choices.iter().position(|c| *c == Choice::Write);
-                self.writing = true;
+                (self.writing, self.rest) = (true, false);
                 return Did::Done;
             }
         }

@@ -132,6 +132,21 @@ fn press(queue: &mut Queue, home: &Home, codes: &[Code]) -> Did {
     did
 }
 
+/// Taps the first thing on screen that says this.
+fn tap(queue: &mut Queue, home: &Home, words: &str) -> Did {
+    let lines = queue.lines(home, &cx(WIDE));
+    let hit = lines.iter().find_map(|line| {
+        let mut pieces = line.left.iter().chain(&line.right);
+        pieces.find_map(|piece| match piece {
+            Piece::Text { text, tap, .. } if text.trim() == words => {
+                tap.as_ref().or(line.tap.as_ref())
+            }
+            _ => None,
+        })
+    });
+    queue.tap(hit.expect(words), home, &cx(WIDE))
+}
+
 fn answer(id: &str, given: Given) -> Did {
     ask(HomeRequest::Answer {
         need: id.into(),
@@ -253,6 +268,30 @@ fn other_opens_a_field_for_the_answer() {
         let sent = answer("store", Given::Text("SQL".into()));
         assert_eq!(press(&mut queue, &home, &[Code::Enter]), sent);
     }
+}
+
+#[test]
+fn a_tap_takes_the_highlight_to_what_it_hit() {
+    let home = home([keys(), store(), login()]);
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &[Code::Down]);
+    assert!(draw(&queue, &home, WIDE).ends_with(">2 more need you"));
+    assert_eq!(tap(&mut queue, &home, "Rotate the signing keys"), Did::Done);
+    assert!(first_row(&queue, &home).starts_with('>'));
+
+    tap(&mut queue, &home, "2 more need you");
+    tap(&mut queue, &home, "Add rate limits");
+    assert!(draw(&queue, &home, WIDE).contains(">Add rate limits"));
+    // This opens the field, and nothing goes out.
+    assert_eq!(tap(&mut queue, &home, "Other…"), Did::Done);
+    assert!(draw(&queue, &home, WIDE).contains("\n_"));
+    let postgres = answer("store", Given::One("1".into()));
+    assert_eq!(tap(&mut queue, &home, "Postgres"), postgres);
+    let open = ask(HomeRequest::Open {
+        session: "login-session".into(),
+        from: None,
+    });
+    assert_eq!(tap(&mut queue, &home, "Open"), open);
 }
 
 #[test]
