@@ -489,13 +489,20 @@ fn heading(pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Line {
     Line::heading(LIST, "Models").right(words)
 }
 
-/// `Opus max Ultra`, with the name that the list has for the model.
+/// `Opus max Ultra`, with the name that the list has for the model, and with the login if the
+/// person chose one.
 fn listed(choice: &Choice, home: &Home) -> String {
-    let words = words(choice);
-    match choice.target {
-        Target::Model(family) => words.replacen(family.name(), &picker::name(family, home), 1),
-        Target::Mission => words,
+    let mut words = words(choice);
+    if let Target::Model(family) = choice.target {
+        words = words.replacen(family.name(), &picker::name(family, home), 1);
     }
+    let chosen = choice
+        .login
+        .as_ref()
+        .and_then(|_| ends::login(choice, home));
+    chosen.map_or(words.clone(), |login| {
+        format!("{words} {}", ends::code(login))
+    })
 }
 
 /// The last different choices, each with the digit that takes it.

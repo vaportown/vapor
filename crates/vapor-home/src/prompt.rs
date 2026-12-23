@@ -639,6 +639,7 @@ impl Prompt {
             Code::Tab => self.pick.raise(home),
             Code::Esc => match mem::take(&mut self.under) {
                 Under::Models(models) => self.pick = models.before,
+                _ if self.field.is_empty() && self.pick.login.is_some() => self.pick.login = None,
                 _ => return Did::Pass,
             },
             // Nothing stands to the right of an empty prompt but the tiles.
@@ -1211,7 +1212,7 @@ mod tests {
     use crate::view::{CHOICE, CellWidth};
     use proptest::prelude::*;
     use std::collections::{BTreeMap, HashSet};
-    use vapor_proto::home::{Client, Effort, Family, Refusal, Room};
+    use vapor_proto::home::{Client, Effort, Family, LoginState, Refusal, Room};
 
     const TEXT: &str = "Fix the flaky upload test ";
 
@@ -1758,6 +1759,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             effort: Some(Effort::Max),
             ultra: false,
             folder: Some("/work".into()),
+            login: None,
         };
         let draft = || HomeReply::Draft {
             prompt: "Check @opus".into(),
@@ -1798,6 +1800,7 @@ Claude A   1 session                    resets Mon 7pm   71%
                 effort: Some(Effort::High),
                 ultra: false,
                 folder: Some("/work".into()),
+                login: None,
             },
         };
         t.prompt.reply_to(&open, draft, &t.home, &t.cx);
@@ -2308,6 +2311,32 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(rows(&t), 2);
     }
 
+    #[test]
+    fn a_chosen_login_stands_in_the_heading_until_esc() {
+        let mut t = Try::empty();
+        t.prompt.pick.login = Some("claude-a".into());
+        assert!(t.head().contains("cla 62%"), "{}", t.head());
+        assert!(t.foot().contains("~/src/api"));
+        t.press("tab");
+        assert!(t.foot().contains("Claude A"), "{}", t.foot());
+        // The login goes with the models that it runs, and the list stays.
+        t.press("down");
+        assert!(!t.head().contains("cla"), "{}", t.head());
+        t.press("esc esc");
+        assert_eq!(t.prompt.pick.login, None);
+        assert_eq!(t.press("esc"), Did::Pass);
+
+        t.press("fix space it");
+        t.prompt.pick.login = Some("claude-a".into());
+        assert_eq!(t.press("esc"), Did::Pass, "the text is for this login");
+        let login = t.home.usage.logins.iter_mut().find(|l| l.id == "claude-a");
+        login.unwrap().state = LoginState::Empty;
+        assert!(t.head().ends_with("cla no room"), "{}", t.head());
+        t.press("enter");
+        assert!(t.sent.is_empty());
+        assert_eq!(t.line(), "Claude A has no room for Opus.");
+    }
+
     // ---- Earlier prompts ----
 
     #[test]
@@ -2510,6 +2539,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             effort: Some(vapor_proto::home::Effort::Max),
             ultra: true,
             folder: None,
+            login: None,
         };
         assert_eq!(t.sent, [HomeRequest::SetDefault { choice }]);
         t.reply(HomeReply::Done);

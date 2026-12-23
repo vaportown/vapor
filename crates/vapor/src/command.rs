@@ -2592,6 +2592,8 @@ fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> O
         said == Some(value)
     };
     config.pin_initial_provider = says("vapor.initial_provider", true);
+    let login = task.facets.get(vapor_proto::FIRST_LOGIN);
+    config.first_login = login.and_then(|id| Some(AccountId(id.as_str()?.to_owned())));
     config.native_auto_review = !says("vapor.native_auto_review", false);
     // The manager of a mission says what its sessions do next. A follow-up from somebody else
     // would come between.
@@ -2974,6 +2976,25 @@ mod tests {
         assert_eq!(behavior(&task), (false, true));
         task.facets.insert(FACET.into(), facet("m-1", Role::Worker));
         assert_eq!(behavior(&task), (false, false));
+    }
+
+    #[test]
+    fn a_record_can_name_the_login_that_its_session_starts_on() {
+        let first = |facets: serde_json::Value| {
+            let task: vapor_proto::TaskRecord = serde_json::from_value(serde_json::json!({
+                "id": "t", "title": "t", "prompt": "p", "cwd": "/w", "provider": "claude",
+                "project": "w", "rex_session": "w", "headline": "",
+                "state": "launching", "created_at_secs": 1, "updated_at_secs": 1,
+                "facets": facets,
+            }))
+            .unwrap();
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/w");
+            follow_record(&mut config, &task);
+            config.first_login.map(|login| login.0)
+        };
+        assert_eq!(first(serde_json::json!({})), None);
+        let named = serde_json::json!({ vapor_proto::FIRST_LOGIN: "claude:b" });
+        assert_eq!(first(named).as_deref(), Some("claude:b"));
     }
 
     #[test]

@@ -301,6 +301,7 @@ fn chat(mission: &str, key: &str) -> NewSession {
         effort: None,
         ultra: false,
         folder: "/".into(),
+        login: None,
         mission: Some((mission.into(), Role::Chat)),
     }
 }

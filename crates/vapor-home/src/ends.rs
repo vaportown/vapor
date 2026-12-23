@@ -8,7 +8,7 @@ use crate::fit::{Token, table};
 use crate::forecast;
 use crate::picker::{self, Hit, Pick};
 use crate::view::{CHOICE, CellWidth, Cx, Foot, Head, Line, Piece, Tone, Which};
-use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, Room, Target};
+use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, LoginState, Room, Target};
 
 /// From this width on, keys are words, such as `Shift+Tab`.
 const WORDS: u16 = 63;
@@ -16,15 +16,29 @@ const WORDS: u16 = 63;
 /// With less than this left, the percentage stands out.
 const LITTLE: u8 = 25;
 
-/// The login that the daemon would take. Without it in the list, nobody says a name, because
-/// a wrong one is worse than none.
+/// The login that the person chose for this start, or else the one that the daemon would take.
+/// Without it in the list, nobody says a name, because a wrong one is worse than none.
 pub(crate) fn login<'a>(choice: &Choice, home: &'a Home) -> Option<&'a Login> {
     let Target::Model(family) = choice.target else {
         return None;
     };
-    let order = picker::find(home, family)?.order_for(choice.effort, choice.ultra);
-    let first = order.first()?;
+    let first = match &choice.login {
+        Some(chosen) => chosen,
+        None => {
+            let order = picker::find(home, family)?.order_for(choice.effort, choice.ultra);
+            order.first()?
+        }
+    };
     home.usage.logins.iter().find(|login| login.id == *first)
+}
+
+/// Up to three letters for a login, or its name while nobody gave it any.
+pub(crate) fn code(login: &Login) -> &str {
+    if login.code.is_empty() {
+        &login.name
+    } else {
+        &login.code
+    }
 }
 
 /// `max`, or `max  Ultra`, which is `max·u` where there is little room.
@@ -83,12 +97,7 @@ fn what(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
 
 /// `alx 43% ~14h`: who takes it, what is left there, and how long that lasts.
 fn left_on(login: &Login, family: Family, cx: &Cx) -> Vec<Token> {
-    let code = if login.code.is_empty() {
-        &login.name
-    } else {
-        &login.code
-    };
-    let mut words = vec![Token::new(Tone::Dim, code).or(50, "")];
+    let mut words = vec![Token::new(Tone::Dim, code(login)).or(50, "")];
     let Some(limit) = forecast::lasts(login, Some(family), cx.now) else {
         return words;
     };
@@ -111,6 +120,23 @@ fn who(choice: &Choice, home: &Home, cx: &Cx, wait: Tone) -> Vec<Token> {
     let Target::Model(family) = choice.target else {
         return Vec::new();
     };
+    if choice.login.is_some()
+        && let Some(login) = login(choice, home)
+    {
+        // Another login with room doesn't help, because the person chose this one.
+        let why = match login.state {
+            LoginState::SignedOut => Some((Tone::Low, "signed out")),
+            LoginState::OnHold { .. } => Some((wait, "on hold")),
+            LoginState::Empty | LoginState::Kept => Some((wait, "no room")),
+            _ => None,
+        };
+        let mut words = match why {
+            Some((tone, why)) => vec![Token::none(), Token::new(tone, why).gap(" ")],
+            None => left_on(login, family, cx),
+        };
+        words[0] = Token::new(Tone::Changed, code(login));
+        return words;
+    }
     if let Some(back) = picker::away(choice.target, home, cx) {
         let tone = match picker::room(choice.target, home) {
             Room::NoLogin => Tone::Low,

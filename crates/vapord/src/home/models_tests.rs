@@ -111,6 +111,7 @@ fn choice(family: Family, effort: Effort, folder: &str) -> Choice {
         effort: Some(effort),
         ultra: false,
         folder: Some(folder.into()),
+        login: None,
     }
 }
 
@@ -372,7 +373,7 @@ async fn a_used_up_model_says_when_the_first_login_returns() {
         place.login("claude:d", ProviderKind::Claude, paused).await;
         assert_eq!(place.board(), until(first));
     }
-    let no = launch(&place.1, Family::Opus).unwrap_err();
+    let no = launch(&place.1, Family::Opus, None).unwrap_err();
     assert_eq!(no, No::new(Refusal::UsedUp, "No login has room for Opus."));
 
     // One login with room is enough.
@@ -380,7 +381,7 @@ async fn a_used_up_model_says_when_the_first_login_returns() {
         .login("claude:c", ProviderKind::Claude, AccountReadiness::Ready)
         .await;
     assert_eq!(place.board(), ["Claude: Opus claude-opus-5-6 Ready"]);
-    assert_eq!(launch(&place.1, Family::Opus), Ok(()));
+    assert_eq!(launch(&place.1, Family::Opus, None), Ok(()));
 }
 
 #[tokio::test]
@@ -418,8 +419,53 @@ async fn a_signed_out_login_keeps_its_row_and_starts_nothing() {
     place.answers(&[("claude:a", "opus", "claude-opus-5-6")]);
     assert_eq!(place.board(), ["Claude: Opus claude-opus-5-6 NoLogin"]);
     let say = "No signed-in login offers Opus.";
-    let no = launch(&place.1, Family::Opus).unwrap_err();
+    let no = launch(&place.1, Family::Opus, None).unwrap_err();
     assert_eq!(no, No::new(Refusal::SignedOut, say));
+}
+
+#[tokio::test]
+async fn a_chosen_login_starts_the_model_itself_or_says_why_not() {
+    let place = Place::new();
+    let soon = DaemonState::now_secs() + 3_600;
+    place.week("claude:full", BasisPoints::FULL, soon).await;
+    for (id, readiness) in [
+        ("claude:free", AccountReadiness::Ready),
+        ("claude:older", AccountReadiness::Ready),
+        ("claude:out", AccountReadiness::SignedOut),
+    ] {
+        place.login(id, ProviderKind::Claude, readiness).await;
+    }
+    place.answers(&[
+        ("claude:free", "opus", "claude-opus-5-6"),
+        ("claude:full", "opus", "claude-opus-5-6"),
+        ("claude:out", "opus", "claude-opus-5-6"),
+        ("claude:older", "sonnet", "claude-sonnet-5-6"),
+    ]);
+    // Another login has room the whole time, and it never takes the place of the chosen one.
+    let on = |id: &str| launch(&place.1, Family::Opus, Some(id));
+    assert_eq!(on("claude:free"), Ok(()));
+    for (id, why, say) in [
+        (
+            "claude:full",
+            Refusal::UsedUp,
+            "Claude full has no room for Opus.",
+        ),
+        (
+            "claude:out",
+            Refusal::SignedOut,
+            "Claude out is signed out.",
+        ),
+        (
+            "claude:older",
+            Refusal::SignedOut,
+            "Claude older doesn't offer Opus.",
+        ),
+        ("claude:gone", Refusal::Gone, "That login is gone."),
+    ] {
+        assert_eq!(on(id), Err(No::new(why, say)));
+    }
+    let other_client = launch(&place.1, Family::Astra, Some("claude:free"));
+    assert_eq!(other_client.unwrap_err().0, Refusal::Gone);
 }
 
 #[tokio::test]
@@ -458,7 +504,7 @@ fn local_is_the_default_when_it_is_the_only_model() {
     let default = choices(&place.1).default;
     assert_eq!(default.target, Target::Model(Family::Local));
     assert_eq!(default.effort, None);
-    launch(&place.1, Family::Local).unwrap();
+    launch(&place.1, Family::Local, None).unwrap();
 }
 
 // [prompt.default]
@@ -552,6 +598,7 @@ async fn a_prompt_for_a_mission_becomes_its_brief() {
             effort: None,
             ultra: false,
             folder: Some(folder.clone().into()),
+            login: None,
         },
     };
     let reply = carry_out(&place.1, start).await;
