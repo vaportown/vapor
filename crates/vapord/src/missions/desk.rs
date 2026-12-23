@@ -330,7 +330,7 @@ impl Desk {
         }
         let active = mission.status == Status::Active;
         let seen = Seen {
-            sessions: self.sessions(mission, &manager, clock),
+            sessions: self.sessions(mission.chat.as_deref(), &manager, clock),
             turn: turn_of(&lock(&self.turns), &mission.id),
             room: if active {
                 self.hands.room(&manager, clock.now)
@@ -372,7 +372,7 @@ impl Desk {
 
     fn sessions(
         &self,
-        mission: &MissionRecord,
+        chat: Option<&str>,
         manager: &Manager,
         clock: Clock,
     ) -> BTreeMap<String, SeenSession> {
@@ -383,10 +383,10 @@ impl Desk {
                 .into_iter()
                 .find(|login| &login.id == id)
         };
-        let workers = manager.workers.iter().filter_map(|w| w.session.as_ref());
+        let workers = manager.workers.iter().filter_map(|w| w.session.as_deref());
         let mut eyes = lock(&self.eyes);
         workers
-            .chain(&mission.chat)
+            .chain(chat)
             .filter_map(|id| self.state.get_task(id))
             .map(|task| {
                 let seen = eyes.session(&task, &home, login, clock);
@@ -404,19 +404,15 @@ impl Desk {
         if lock(&self.eyes).has_commit(folder, clock) != Some(false) {
             return Folder::Own;
         }
-        let Ok(all) = self.db().and_then(|db| db.managed_missions()) else {
+        // A worker can still be writing here even if we can't read its mission's log.
+        let Ok(others) = self.db().and_then(|db| db.other_mission_managers(mission)) else {
             return Folder::Shared { taken: true };
         };
-        let same = |m: &Managed| m.mission.id != mission.id && m.mission.folder == mission.folder;
-        let works = |m: Managed| {
-            let manager = Manager::read(&m.manager, 0).0;
-            let sessions = self.sessions(&m.mission, &manager, clock);
-            manager.works(&sessions)
-        };
-        let mut others = all.into_iter().filter(same);
-        Folder::Shared {
-            taken: others.any(works),
-        }
+        let taken = others.iter().any(|json| {
+            let manager = Manager::read(json, 0).0;
+            manager.works(&self.sessions(None, &manager, clock))
+        });
+        Folder::Shared { taken }
     }
 
     // ---- Carrying out ----
@@ -663,7 +659,7 @@ impl Desk {
             mission,
             manager,
             seen: &known.seen,
-            log: &db.mission_log(&mission.id, LOG.max(known.managed.unread.len()))?,
+            log: &db.mission_turn_log(&known.managed, turn.read, LOG)?,
             open: &open,
             chapters: &crate::home::sessions::chapters_of(&self.state, &tasks),
             repository: &git::describe(folder, &places),

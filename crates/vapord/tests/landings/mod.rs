@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tower::ServiceExt;
 use vapor_core::RoutingPolicy;
-use vapor_core::landing::{Bucket, Check, PrState, PrView};
+use vapor_core::landing::{Bucket, Check, CommitChecks, PrState, PrView, ReviewBlock};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, LandRequest, LandingPhase,
     PoolEvent, ProviderKind, SessionId,
@@ -64,8 +64,6 @@ struct Answers {
     merge_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// How often the pull request was read.
     reads: usize,
-    /// How often the required check names were read.
-    required_reads: usize,
     /// The repository each read of the pull request named.
     repos: Vec<String>,
     /// A read of the checks says it began on the first and waits for the second.
@@ -82,6 +80,7 @@ fn view(sha: &str) -> PrView {
         labels: Vec::new(),
         auto_merge: false,
         conflicting: false,
+        review: None,
     }
 }
 
@@ -111,7 +110,6 @@ impl FakeForge {
             recalls: Vec::new(),
             merge_gate: None,
             reads: 0,
-            required_reads: 0,
             repos: Vec::new(),
             gate: None,
         })))
@@ -140,10 +138,6 @@ impl FakeForge {
     fn reads(&self) -> usize {
         self.0.lock().unwrap().reads
     }
-
-    fn required_reads(&self) -> usize {
-        self.0.lock().unwrap().required_reads
-    }
 }
 
 impl Forge for FakeForge {
@@ -151,34 +145,52 @@ impl Forge for FakeForge {
         let mut answers = self.0.lock().unwrap();
         answers.reads += 1;
         answers.repos.push(repo.to_owned());
-        let first = answers.reads == 1 || answers.pr_again.is_none();
-        let answer = match answers.pr_again.take() {
-            Some(again) if !first => Ok(again),
-            other => {
-                answers.pr_again = other;
-                answers.pr.clone()
-            }
-        };
+        let answer = answers.pr.clone();
         Box::pin(async move { answer })
     }
-    fn checks<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, Vec<Check>> {
-        let (answer, gate) = {
-            let answers = self.0.lock().unwrap();
-            (answers.checks.clone(), answers.gate.clone())
+
+    fn reviewed_pr_for_url<'a>(
+        &'a self,
+        _: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, PrView> {
+        Box::pin(async move {
+            let view = self.pr(repo, pr).await?;
+            Ok(self.0.lock().unwrap().pr_again.take().unwrap_or(view))
+        })
+    }
+
+    fn head_and_checks<'a>(
+        &'a self,
+        _: &'a str,
+        repo: &'a str,
+        _: u64,
+    ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
+        let (view, checks, required, gate) = {
+            let mut answers = self.0.lock().unwrap();
+            answers.reads += 1;
+            answers.repos.push(repo.to_owned());
+            (
+                answers.pr.clone(),
+                answers.checks.clone(),
+                answers.required.clone(),
+                answers.gate.clone(),
+            )
         };
         Box::pin(async move {
             if let Some((began, release)) = gate {
                 began.notify_one();
                 release.notified().await;
             }
-            answer
+            let view = view?;
+            let reply = CommitChecks {
+                sha: view.head_sha.clone(),
+                checks: checks?,
+                required: required?,
+            };
+            Ok((view, reply))
         })
-    }
-    fn required<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, Vec<String>> {
-        let mut answers = self.0.lock().unwrap();
-        answers.required_reads += 1;
-        let answer = answers.required.clone();
-        Box::pin(async move { answer })
     }
     fn run_head<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, String> {
         let answer = self.0.lock().unwrap().run_head.clone();
@@ -711,7 +723,6 @@ async fn a_forge_that_cannot_be_read_neither_fails_nor_passes_a_check() {
     world.forge.set(|a| {
         a.pr = Ok(view(SHA_A));
         a.pr_again = Some(view(SHA_B));
-        a.reads = 0;
     });
     world.now += 3600;
     world.tick().await;
@@ -1688,6 +1699,56 @@ async fn a_web_page_and_a_request_without_the_token_reach_no_landing_route() {
     assert_eq!(send("POST", "/v1/landings".into(), own).await, 200);
 }
 
+#[tokio::test]
+async fn neither_registration_route_can_upgrade_a_watch_on_another_host() {
+    let mut world = World::new("different-host").await;
+    world.session("w1").await;
+    world.session("w2").await;
+    let enterprise = "https://git.example/vaportown/vapor/pull/84";
+    let watch = json!({
+        "repo": REPO, "pr": PR, "url": enterprise, "session_id": "w1", "merge": false
+    });
+    let (status, body) = world.call("POST", "/v1/landings", Some(watch)).await;
+    assert_eq!(status, 200, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["landing"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let db = world.state.vapor_store().unwrap();
+    let before = db.landing(&id).unwrap().unwrap();
+    let reads = world.forge.reads();
+    let mut request = json!({
+        "repo": REPO, "pr": PR, "session_id": "w2",
+        "merge": true, "upgrade_merge": true, "merge_method": "rebase"
+    });
+    for route in ["/v1/landings", "/v1/landings/wait"] {
+        for url in [
+            "",
+            "https://github.com/vaportown/vapor/pull/84",
+            "https://other.example/vaportown/vapor/pull/84",
+        ] {
+            request["url"] = url.into();
+            let (status, body) = world.call("POST", route, Some(request.clone())).await;
+            assert_eq!(status, 409, "{route} {url}: {body}");
+            assert!(body.contains("host"), "{body}");
+            assert_eq!(db.landing(&id).unwrap().unwrap(), before);
+        }
+    }
+    assert_eq!(world.forge.reads(), reads);
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    assert!(world.forge.merges().is_empty());
+
+    request["url"] = "https://GIT.example/VaporTown/Vapor/pull/84/files".into();
+    request["session_id"] = "w1".into();
+    let (status, body) = world.call("POST", "/v1/landings", Some(request)).await;
+    assert_eq!(status, 200, "{body}");
+    let after = db.landing(&id).unwrap().unwrap();
+    assert!(after.merge);
+    assert_eq!(after.url, enterprise);
+    assert_eq!(after.merge_method, "rebase");
+}
+
 // One pull request has one landing, however its repository's name is typed.
 #[tokio::test]
 async fn a_repository_typed_in_another_case_joins_the_same_landing() {
@@ -1766,8 +1827,43 @@ async fn a_repository_typed_in_another_case_joins_the_same_landing() {
     );
 }
 
-// The forge is asked as little as the reducer needs: the required names once per
-// head commit, and a failed landing nobody can fix only every five minutes.
+#[tokio::test]
+async fn a_late_requirement_and_a_review_on_the_same_head_both_block_merging() {
+    let mut world = World::new("late-requirement").await;
+    let record = world.session("w1").await;
+    world.land("w1").await;
+    world.tick().await;
+
+    // A previously unseen requirement arrives as the original check passes.
+    world.forge.set(|a| {
+        a.required = Ok(vec!["Required".into(), "Late".into()]);
+        a.checks = Ok(vec![
+            check("Required", Bucket::Pass),
+            check("Late", Bucket::Pending),
+        ]);
+    });
+    world.tick().await;
+    assert!(world.forge.merges().is_empty());
+
+    // Both checks pass, but the final read now shows requested changes.
+    world.forge.set(|a| {
+        a.checks = Ok(vec![
+            check("Required", Bucket::Pass),
+            check("Late", Bucket::Pass),
+        ]);
+        a.pr_again = Some(PrView {
+            review: Some(ReviewBlock::ChangesRequested),
+            ..view(SHA_A)
+        });
+    });
+    world.tick().await;
+    assert!(world.forge.merges().is_empty());
+    assert!(world.phase(&record).1.contains("requested changes"));
+
+    world.tick().await;
+    assert_eq!(world.forge.merges(), [(REPO.into(), PR, SHA_A.into())]);
+}
+
 #[tokio::test]
 async fn the_forge_is_read_sparingly() {
     let mut world = World::new("sparing").await;
@@ -1780,22 +1876,6 @@ async fn the_forge_is_read_sparingly() {
         world.tick().await;
     }
     assert_eq!(world.forge.reads(), registered + 6);
-    assert_eq!(world.forge.required_reads(), 1);
-
-    // A new head commit has its own required names. An empty answer is asked
-    // again, since a check can register late.
-    world.forge.head(SHA_B, Bucket::Pending);
-    world.forge.set(|a| a.required = Ok(Vec::new()));
-    world.tick().await;
-    world.tick().await;
-    assert_eq!(world.forge.required_reads(), 3);
-    world
-        .forge
-        .set(|a| a.required = Ok(vec!["Required".into()]));
-    world.tick().await;
-    world.tick().await;
-    assert_eq!(world.forge.required_reads(), 4);
-
     // A failed check rules a merge out, so the pull request is read once.
     world.forge.head(SHA_B, Bucket::Fail);
     let before = world.forge.reads();

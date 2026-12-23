@@ -14770,14 +14770,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 fs::rename(&other, &saved).unwrap();
                 let duplicate =
                     saved.with_file_name(format!("rollout-2026-12-22T00-01-00-{id}.jsonl"));
-                fs::copy(&saved, &duplicate).unwrap();
+                fs::write(&duplicate, fs::read(&saved).unwrap()).unwrap();
                 refused(&account);
                 fs::remove_file(duplicate).unwrap();
             } else {
                 fs::write(&saved, "conversation").unwrap();
                 let other = home.join("other");
                 fs::create_dir_all(other.join("conversations")).unwrap();
-                fs::copy(&saved, other.join(&file)).unwrap();
+                fs::write(other.join(&file), fs::read(&saved).unwrap()).unwrap();
                 let mut mismatched = account.clone();
                 mismatched.config_dir = Some(other.to_string_lossy().into_owned());
                 refused(&mismatched);
