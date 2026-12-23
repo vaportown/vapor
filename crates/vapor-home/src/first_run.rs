@@ -1,15 +1,16 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What is left to set up, one thing at a time: Rex, a first login, the service, and whether
-//! Vapor may write summaries. It shows nothing once that is done.
+//! What is left to set up, one thing at a time: Rex, a first login, the service, whether Vapor
+//! may write summaries, and a key in Rex. It shows nothing once that is done.
 //!
 //! Most of it has to work before the daemon ever ran. So this part asks the computer itself,
 //! through [`Computer`], and never on the thread that draws.
 
 use crate::view::{Code, Cx, Did, From, Key, Line, Part, Piece, Tap, Then, Tone, wrap};
+use serde_json::json;
 use std::fmt::{self, Debug};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use vapor_proto::home::{
     Client, Home, HomeReply, HomeRequest, LoginState, Outlook, Rex, SUMMARY_FUEL, Summaries,
 };
@@ -62,6 +63,10 @@ pub trait Computer: Debug + Send + Sync {
     fn sign_in(&self, client: Client) -> Result<(), String>;
     /// Opens the page that says how to install it.
     fn show_page(&self, program: Program) -> Result<(), String>;
+    /// This screen runs in Rex, and Rex has no key that goes to it.
+    fn lacks_key(&self) -> bool;
+    /// Adds that key to the person's settings for Rex.
+    fn add_key(&self) -> Result<(), String>;
 }
 
 /// What keeps Vapor from opening sessions in Rex, and what the person does about it.
@@ -91,6 +96,7 @@ enum Act {
     Install(Program),
     Service,
     Summaries(bool),
+    Key(bool),
 }
 
 impl Act {
@@ -110,7 +116,8 @@ impl Act {
                     name(*client)
                 )),
             }),
-            Self::Summaries(_) => Ok(None),
+            Self::Key(true) => computer.add_key().map(|()| None),
+            Self::Key(false) | Self::Summaries(_) => Ok(None),
         }
     }
 
@@ -123,6 +130,7 @@ impl Act {
             Self::Add(clients) => format!("Adding {}…", names(clients)),
             Self::SignIn(_) | Self::Install(_) => "Opening…".into(),
             Self::Service => "Installing the service…".into(),
+            Self::Key(_) => "Adding the key…".into(),
             Self::Summaries(_) => words.into(),
         }
     }
@@ -159,6 +167,8 @@ struct Local {
     running: Option<Act>,
     /// What came of the last action.
     said: Option<(Tone, String)>,
+    /// Rex could have a key that goes to this screen.
+    lacks_key: bool,
 }
 
 impl Local {
@@ -180,7 +190,9 @@ impl Local {
     }
 
     fn end(&mut self, came: Result<Option<String>, String>) {
-        self.running = None;
+        if self.running.take() == Some(Act::Key(true)) {
+            self.lacks_key = came.is_err();
+        }
         self.said = match came {
             Ok(words) => words.map(|words| (Tone::Text, words)),
             Err(why) => Some((Tone::Low, why)),
@@ -190,6 +202,19 @@ impl Local {
 
 fn lock(local: &Mutex<Local>) -> MutexGuard<'_, Local> {
     local.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `with`, unless the screen closed or a newer look began. Returns whether it did.
+fn note(local: &Weak<Mutex<Local>>, look: u64, with: impl FnOnce(&mut Local)) -> bool {
+    let Some(local) = local.upgrade() else {
+        return false;
+    };
+    let mut now = lock(&local);
+    let newest = now.looks == look;
+    if newest {
+        with(&mut now);
+    }
+    newest
 }
 
 /// The computer, and the call that draws the screen again.
@@ -215,6 +240,8 @@ pub struct FirstRun {
     set_up: bool,
     /// The person said yes or no to summaries. The daemon learns it in a moment.
     answered: bool,
+    /// The person doesn't want the key in Rex.
+    no_key: bool,
 }
 
 impl FirstRun {
@@ -235,6 +262,13 @@ impl FirstRun {
         part
     }
 
+    /// The same in a Rex without the key.
+    pub fn without_key(here: Here) -> Self {
+        let part = Self::showing(here);
+        lock(&part.local).lacks_key = true;
+        part
+    }
+
     /// Does this, and looks at the computer again. Both take a while, so they get a thread.
     fn start(&self, act: Option<Act>) {
         let mut now = lock(&self.local);
@@ -251,32 +285,38 @@ impl FirstRun {
         let local = Arc::downgrade(&self.local);
         std::thread::spawn(move || {
             let mut came = act.map(|act| act.run(&*computer));
+            let mut ready = false;
             computer.look(&mut |here| {
-                let Some(local) = local.upgrade() else {
-                    return false;
-                };
-                let mut now = lock(&local);
-                if now.looks != number {
-                    return false;
+                ready = here.is_ready();
+                let newest = note(&local, number, |now| {
+                    now.learn(here);
+                    if let Some(came) = came.take() {
+                        now.end(came);
+                    }
+                });
+                if newest {
+                    wake();
                 }
-                let ready = here.is_ready();
-                now.learn(here);
-                if let Some(came) = came.take() {
-                    now.end(came);
-                }
-                drop(now);
-                wake();
-                !ready
+                newest && !ready
             });
+            if ready {
+                let lacks_key = computer.lacks_key();
+                if note(&local, number, |now| now.lacks_key = lacks_key) {
+                    wake();
+                }
+            }
         });
     }
 
     fn act(&mut self, act: Act) -> Did {
-        if let Act::Summaries(on) = act {
-            self.answered = true;
-            return Did::And(Then::Ask(HomeRequest::Summaries { on }));
+        match act {
+            Act::Summaries(on) => {
+                self.answered = true;
+                return Did::And(Then::Ask(HomeRequest::Summaries { on }));
+            }
+            Act::Key(false) => self.no_key = true,
+            act => self.start(Some(act)),
         }
-        self.start(Some(act));
         Did::Done
     }
 
@@ -314,6 +354,18 @@ impl FirstRun {
             page.buttons(&[(Act::Service, "Install the service")]);
         } else if home.summaries == Summaries::NotAsked && !self.answered {
             page.summaries(home);
+        } else if is_set_up(home) && local.lacks_key && !self.no_key {
+            page.words(
+                Tone::Text,
+                "Should Cmd+J bring you to Vapor from anywhere in Rex?",
+            );
+            page.words(
+                Tone::Dim,
+                "Vapor adds this key to your Rex settings. Option+Cmd+[ takes you back, and Rex \
+                 has that key already.",
+            );
+            page.gap();
+            page.buttons(&[(Act::Key(true), "Add the key"), (Act::Key(false), "No")]);
         }
         if let Some((tone, words)) = &local.said
             && !page.lines.is_empty()
@@ -580,6 +632,15 @@ impl Part for FirstRun {
             }
             _ => Did::Done,
         }
+    }
+
+    fn save(&self) -> serde_json::Value {
+        // Nobody is asked twice.
+        self.no_key.then(|| json!({"no_key": true})).into()
+    }
+
+    fn restore(&mut self, saved: serde_json::Value) {
+        self.no_key = saved["no_key"] == true;
     }
 }
 

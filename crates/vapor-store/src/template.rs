@@ -5,7 +5,7 @@
 //! instead of running every script for every test. A database that already exists is still
 //! migrated in place.
 
-use super::{SqliteConn, VaporStore, session_views};
+use super::{SqliteConn, VaporStore};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -29,47 +29,36 @@ pub(super) fn in_memory(device_id: &str) -> Result<VaporStore, String> {
 
 /// Fills `path`, where there is no database yet.
 pub(super) fn file(path: &Path, device_id: &str) -> Result<VaporStore, String> {
-    static EMPTY: Once<[Vec<u8>; 2]> = OnceLock::new();
-    let [main, witness] = EMPTY
-        .get_or_init(empty_files)
+    static EMPTY: Once<Vec<u8>> = OnceLock::new();
+    let empty = EMPTY
+        .get_or_init(empty_file)
         .as_ref()
         .map_err(Clone::clone)?;
     // Another opener can be faster. Then its database is the one that counts.
-    if !SqliteConn::seed_bytes_to_file(path, main)? {
+    if !SqliteConn::seed_bytes_to_file(path, empty)? {
         return VaporStore::from_conn(SqliteConn::open_durable(path)?, device_id);
     }
     let conn = SqliteConn::open_existing_unsynced(path)?;
     own_event_log(&conn)?;
-    conn.exec_batch("PRAGMA main.synchronous=FULL;")?;
-    if let Some(beside) = session_views::witness_path(&conn)?
-        && std::fs::symlink_metadata(&beside).is_err()
-    {
-        SqliteConn::seed_bytes_to_file(&beside, witness)?;
-    }
+    conn.exec_batch("PRAGMA synchronous=FULL;")?;
     Ok(VaporStore::with_conn(conn, device_id))
 }
 
-/// A migrated database without rows, and its witness.
-fn empty_files() -> Result<[Vec<u8>; 2], String> {
+/// A migrated database without rows.
+fn empty_file() -> Result<Vec<u8>, String> {
     let dir = std::env::temp_dir().join(format!("vapor-store-seed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join("vapor.db");
-    let files = (|| {
+    let file = (|| {
         let conn = SqliteConn::open_file(&path)?;
         conn.exec_batch("PRAGMA synchronous=OFF;")?;
-        let store = VaporStore::from_conn(conn, "")?;
-        let beside = {
-            let db = store.lock();
-            db.conn
-                .exec_batch("PRAGMA main.wal_checkpoint(TRUNCATE);")?;
-            session_views::witness_path(&db.conn)?.ok_or("the database has no path")?
-        };
-        drop(store);
-        let read = |path: &Path| std::fs::read(path).map_err(|e| e.to_string());
-        Ok([read(&path)?, read(&beside)?])
+        super::schema::migrate(&conn)?;
+        conn.exec_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        drop(conn);
+        std::fs::read(&path).map_err(|e| e.to_string())
     })();
     let _ = std::fs::remove_dir_all(&dir);
-    files
+    file
 }
 
 /// Each database needs an event log of its own.
@@ -93,13 +82,10 @@ mod tests {
     fn contents(store: &VaporStore) -> Vec<String> {
         let db = store.lock();
         let query = |sql: &str| db.conn.query(sql, &[]).unwrap();
-        let mut out: Vec<_> = query(
-            "SELECT 'main', type, name, sql FROM main.sqlite_schema UNION ALL
-             SELECT 'witness', type, name, sql FROM view_witness.sqlite_schema ORDER BY 1, 3, 2",
-        )
-        .iter()
-        .map(|row| format!("{row:?}"))
-        .collect();
+        let mut out: Vec<_> = query("SELECT type, name, sql FROM sqlite_schema ORDER BY 2, 1")
+            .iter()
+            .map(|row| format!("{row:?}"))
+            .collect();
         for pragma in ["journal_mode", "synchronous", "foreign_keys"] {
             out.push(format!("{pragma} {:?}", query(&format!("PRAGMA {pragma}"))));
         }
@@ -151,6 +137,6 @@ mod tests {
         let db = second.lock();
         let number = |sql: &str| db.conn.query(sql, &[]).unwrap()[0].get_i64(0);
         assert_eq!(number("SELECT value FROM winner"), 42);
-        assert_eq!(number("PRAGMA main.synchronous"), 2);
+        assert_eq!(number("PRAGMA synchronous"), 2);
     }
 }

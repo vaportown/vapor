@@ -1,8 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Local automatic summaries have separate authority from observation grants.
-//! Only the receipt and deduplication ledger are shared with manual calls.
+//! Which sessions get summaries, what the summaries may cost, and one receipt for each call.
 use super::{
     SqliteConn, VaporStore,
     digest::{self, CapacityQuote, Measured, Request, Reserved},
@@ -225,22 +224,6 @@ impl Policy {
             SummaryGate::Enabled
         }
     }
-
-    pub fn allows_mission_summary(&self, started: u64, claude_only: bool) -> bool {
-        self.enabled
-            && started > self.since
-            && (self.source == "all" || (self.source == "claude" && claude_only))
-    }
-}
-
-pub(crate) fn mission_permitted(
-    db: &SqliteConn,
-    host: &str,
-    started: u64,
-    claude_only: bool,
-    now: u64,
-) -> bool {
-    policy(db, host, now).is_ok_and(|p| p.allows_mission_summary(started, claude_only))
 }
 
 impl Approval {
@@ -253,12 +236,6 @@ impl Approval {
             && p.fallbacks == job.policy.fallbacks
             && p.since < now
             && self.binding.wrapper.is_some()
-            // Observation grants can withdraw before the history write.
-            // Automatic summaries also work without the observation tables.
-            && (!table(db, "summary_scope_exclusions")? || db.query_cached(
-                "SELECT 1 FROM summary_scope_exclusions WHERE host=?1 AND sid=?2",
-                &[job.host.as_str().into(), self.session.as_str().into()],
-            )?.is_empty())
             && chapter_binding_from(db, device, &job.host, &job.record)?.as_ref()
                 == Some(&self.binding))
     }
@@ -568,8 +545,7 @@ impl VaporStore {
         })
     }
 
-    /// Only an automatic reservation for this exact source and predecessor can
-    /// recover via an excerpt. Manual and observation grants are separate.
+    /// Only a reservation for this exact source and predecessor can recover via an excerpt.
     pub fn attempted_summary(
         &self,
         host: &str,
@@ -683,8 +659,7 @@ impl VaporStore {
 
 #[test]
 fn late_turn_keeps_the_entire_retry_window_after_catchup_and_capacity_waits() {
-    let fixture = crate::mission_shadow::tests::Fixture::new();
-    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    let db = VaporStore::open_in_memory("fixture").unwrap();
     let host = "fixture";
     db.set_auto_summary(host, "all", 20, 2, 10).unwrap();
     db.inner.lock().unwrap().conn.execute_cached(
@@ -722,8 +697,7 @@ fn late_turn_keeps_the_entire_retry_window_after_catchup_and_capacity_waits() {
 
 #[test]
 fn daily_allowance_seeks_to_midnight_and_counts_pending_calls_once() {
-    let fixture = crate::mission_shadow::tests::Fixture::new();
-    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    let db = VaporStore::open_in_memory("fixture").unwrap();
     db.set_auto_summary("fixture", "all", 5, 1, 1).unwrap();
     {
         let guard = db.inner.lock().unwrap();
@@ -777,8 +751,7 @@ fn daily_allowance_seeks_to_midnight_and_counts_pending_calls_once() {
 
 #[test]
 fn a_busy_session_keeps_new_events_and_deferred_work_rechecks_the_shared_allowance() {
-    let fixture = crate::mission_shadow::tests::Fixture::new();
-    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    let db = VaporStore::open_in_memory("fixture").unwrap();
     let host = "fixture";
     db.set_auto_summary(host, "all", 2, 1, 10).unwrap();
     let event = |record: &str| {
@@ -849,8 +822,7 @@ fn a_busy_session_keeps_new_events_and_deferred_work_rechecks_the_shared_allowan
 
 #[test]
 fn replaying_enabled_settings_preserves_consent_and_pending_work_until_a_real_change() {
-    let fixture = crate::mission_shadow::tests::Fixture::new();
-    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    let db = VaporStore::open_in_memory("fixture").unwrap();
     let host = "fixture";
     let set =
         |source, daily, turn, now| db.set_auto_summary(host, source, daily, turn, now).unwrap();
@@ -891,8 +863,7 @@ fn replaying_enabled_settings_preserves_consent_and_pending_work_until_a_real_ch
 
 #[test]
 fn a_decline_survives_a_lost_response_and_is_distinct_from_not_asked() {
-    let fixture = crate::mission_shadow::tests::Fixture::new();
-    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    let db = VaporStore::open_in_memory("fixture").unwrap();
     assert_eq!(db.auto_summary_status("fixture", 9).unwrap().epoch, 0);
     let decline = db.set_auto_summary("fixture", "off", 0, 0, 10).unwrap();
     let retry = db.set_auto_summary("fixture", "off", 0, 0, 11).unwrap();
@@ -902,9 +873,10 @@ fn a_decline_survives_a_lost_response_and_is_distinct_from_not_asked() {
 
 #[test]
 fn model_selection_is_fenced_across_restarts_and_a_change_in_the_same_second() {
-    let fixture = crate::mission_shadow::tests::Fixture::new();
+    let dir = crate::TestDir::new("vapor-summaries");
+    let path = dir.join("vapor.db");
     let host = "fixture";
-    let db = VaporStore::open(&fixture.path(), host).unwrap();
+    let db = VaporStore::open(&path, host).unwrap();
     let selected = |epoch, model: &str, effort: &str| Settings {
         source: "all",
         daily: 20,
@@ -946,7 +918,7 @@ fn model_selection_is_fenced_across_restarts_and_a_change_in_the_same_second() {
         "older clients must fail closed"
     );
     drop(db);
-    let db = VaporStore::open(&fixture.path(), host).unwrap();
+    let db = VaporStore::open(&path, host).unwrap();
     let after = db
         .configure_auto_summary(host, selected(1, model, "medium"), 11)
         .unwrap();
@@ -982,8 +954,7 @@ fn model_selection_is_fenced_across_restarts_and_a_change_in_the_same_second() {
 
 #[test]
 fn upgrading_a_legacy_grant_does_not_reset_its_eligibility() {
-    let fixture = crate::mission_shadow::tests::Fixture::new();
-    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    let db = VaporStore::open_in_memory("fixture").unwrap();
     db.set_auto_summary("fixture", "claude", 20, 2, 5).unwrap();
     db.inner
         .lock()
@@ -1009,11 +980,9 @@ fn upgrading_a_legacy_grant_does_not_reset_its_eligibility() {
 }
 
 #[test]
-fn an_exclusion_after_selection_blocks_reservation_and_publication() {
+fn a_session_that_left_the_history_gets_no_reservation() {
     let host = "local-host";
     let db = VaporStore::open_in_memory(host).unwrap();
-    db.enable_mission_shadow(host).unwrap();
-    db.enable_mission_effects().unwrap();
     let mut task = crate::tests::sample_task("task", "review", 12);
     task.host_id = Some(vapor_proto::HostId(host.into()));
     task.session_id = Some(vapor_proto::SessionId("wrapper".into()));
@@ -1036,47 +1005,21 @@ fn an_exclusion_after_selection_blocks_reservation_and_publication() {
         binding: db.task_chapter_binding(host, &task.id).unwrap().unwrap(),
         session: grant.session_id.clone(),
     };
-    let current = || {
-        db.with_summary_approval(&approval, 15, || ())
-            .unwrap()
-            .is_some()
-    };
-    assert!(current());
     let quote = db.summary_capacity(host, 12).unwrap();
-    db.exclude_summary_scope("claude:111111111111111111111111")
-        .unwrap();
-    assert!(current());
-    let reserve = |permitted: bool| {
-        db.reserve_summary(
-            (&approval, &grant),
-            (1, 0),
-            ("claude-sonnet-4", "low"),
-            quote,
-            15,
-            |h, sid| {
-                assert_eq!((h, sid), (host, grant.session_id.as_str()));
-                Ok(permitted.then_some(()))
-            },
-        )
-        .unwrap()
-    };
-    assert!(matches!(reserve(false), Reserved::Refused("withdrawn")));
-    assert!(current());
-    db.exclude_summary_scope(&approval.session).unwrap();
-    let result = reserve(true);
-    assert!(matches!(result, Reserved::Refused("withdrawn")));
-    assert!(!current());
+    let model = ("claude-sonnet-4", "low");
+    let result = db.reserve_summary((&approval, &grant), (1, 0), model, quote, 15, |h, sid| {
+        assert_eq!((h, sid), (host, grant.session_id.as_str()));
+        Ok(None::<()>)
+    });
+    assert!(matches!(result.unwrap(), Reserved::Refused("withdrawn")));
     assert!(!db.attempted_summary(host, &grant, 1, 0).unwrap());
-    assert_eq!(
-        db.auto_summary_status(host, 15).unwrap().reserved_microfuel,
-        0
-    );
+    let status = db.auto_summary_status(host, 15).unwrap();
+    assert_eq!(status.reserved_microfuel, 0);
 }
 
 #[test]
 fn an_earlier_conversation_rechecks_once_unless_a_new_event_wakes_it_first() {
-    let fixture = crate::mission_shadow::tests::Fixture::new();
-    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    let db = VaporStore::open_in_memory("fixture").unwrap();
     let host = "fixture";
     db.set_auto_summary(host, "all", 20, 2, 10).unwrap();
     let publish = || {

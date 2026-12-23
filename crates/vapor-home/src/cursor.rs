@@ -752,6 +752,9 @@ mod tests {
         focused: true,
         now: 0,
         utc_offset: 0,
+        room: None,
+        tiles: false,
+        beside: None,
     };
 
     fn with(text: &str) -> Field {

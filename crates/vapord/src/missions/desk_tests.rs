@@ -14,7 +14,10 @@ use tokio::runtime::Runtime;
 use vapor_core::missions::Login;
 use vapor_proto::home::{Client, Family};
 use vapor_proto::missions::{Author, EntryKind, FACET, facet};
-use vapor_proto::{AccountId, AccountReadiness, AccountRecord, NATIVE_SESSION_FACET, ProviderKind};
+use vapor_proto::{
+    AccountId, AccountReadiness, AccountRecord, NATIVE_SESSION_FACET, ProviderKind, SessionId,
+};
+use vapor_providers::rex_recovery::{Checkpoint, Options, eligible};
 use vapor_store::missions::NewMission;
 use vapor_telemetry::time::rfc3339;
 
@@ -718,6 +721,34 @@ fn a_mission_goes_on_through_all_of_it_and_ends_once_with_its_chat() {
 }
 
 // ---- The rest ----
+
+/// After it restarts, Rex can bring back a session by itself. Those of a mission come back
+/// through the mission, so Rex has to leave them alone, or one would run twice.
+// [missions.start-once]
+#[test]
+fn rex_brings_back_no_session_of_a_mission_by_itself() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    let mut task = bed.stand.state.get_task(&worker).unwrap();
+    task.session_id = Some(SessionId(worker));
+    task.host_id = Some(bed.desk.state.host_id().clone());
+    task.account_id = Some(AccountId("claude:a".into()));
+    (task.pid, task.rex_block) = (Some(1), Some("pane".into()));
+    task.facets.retain(|name, _| name == FACET);
+    let saved: Checkpoint = serde_json::from_value(json!({
+        "session": task.session_id, "host": task.host_id, "block": task.rex_block,
+        "wrapper": task.pid, "account": task.account_id, "provider": task.provider,
+        "cwd": task.cwd, "generation": "", "server": null, "replacement": null,
+        "wrapper_birth": "", "child": 2, "child_birth": "", "saved": T0, "cwd_key": "",
+        "profile_key": "", "conversation": "", "relative_file": "", "working": true,
+        "options": Options::default(),
+    }))
+    .unwrap();
+    assert!(!eligible(&task, &saved));
+    task.facets.clear();
+    assert!(eligible(&task, &saved), "only the mission stood in the way");
+}
 
 #[test]
 fn a_session_opens_again_once_the_program_in_its_old_pane_is_gone() {

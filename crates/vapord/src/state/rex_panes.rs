@@ -89,8 +89,7 @@ impl DaemonState {
         let row = record.clone();
         crate::blocking::run(move || {
             let db = state.vapor_store()?;
-            db.create_local_session_task(&state.host_id().0, &row)
-                .map_err(std::io::Error::other)
+            db.add_task(&row).map_err(std::io::Error::other)
         })
         .await
         .map_err(std::io::Error::other)??;
