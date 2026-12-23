@@ -152,6 +152,16 @@ impl Dictation {
             .filter(|now| now.state != State::Finishing || self.sends())
     }
 
+    /// Enter starts what somebody typed or chose while the last words are on their way, so it
+    /// waits for them. False when nothing is on its way.
+    pub fn wait(&mut self) -> bool {
+        let Some(spoken) = &mut self.spoken else {
+            return false;
+        };
+        spoken.send = true;
+        true
+    }
+
     // ---- Keys ----
 
     /// Opens the microphone, or closes it for a moment and opens it again. F2 does this.
