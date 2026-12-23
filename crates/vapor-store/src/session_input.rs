@@ -1,30 +1,31 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Host-only receipts. The body lives in the queue only until withdrawal or the
-//! irreversible claim. No prompt enters task metadata, sync, or a receipt.
+//! What a person sends to a session, until its wrapper has typed it. The text is here only
+//! until then. A receipt never has it.
 
-use crate::{SqliteConn, VaporStore, selection_effects::Refusal};
+use crate::{SqliteConn, VaporStore, normalize_device_hex16};
 use sha2::{Digest, Sha256};
 use vapor_proto::{
     selection_effects::{SelectionBinding, WrapperObservation, request_id},
     session_input::*,
 };
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Refusal {
+    Unavailable,
+    Conflict,
+    Storage,
+}
+
+impl From<String> for Refusal {
+    fn from(_: String) -> Self {
+        Self::Storage
+    }
+}
+
 type Result<T> = std::result::Result<T, Refusal>;
 const MAX_QUEUED: u64 = 8;
-
-pub(super) fn migrate(conn: &SqliteConn) -> std::result::Result<(), String> {
-    conn.exec_batch(
-        "CREATE TABLE IF NOT EXISTS _vapor_session_input(
-        host TEXT NOT NULL, request TEXT NOT NULL, subject TEXT NOT NULL,
-        target TEXT NOT NULL, digest TEXT NOT NULL, expires INTEGER NOT NULL,
-        phase TEXT NOT NULL, body TEXT, UNIQUE(host,request),
-        CHECK ((phase='queued')=(body IS NOT NULL)));
-        CREATE INDEX IF NOT EXISTS input_waiting ON _vapor_session_input(subject)
-        WHERE phase='queued';",
-    )
-}
 
 fn encoded(value: &impl serde::Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|_| Refusal::Storage)
@@ -73,10 +74,29 @@ fn refuse_replaced(tx: &SqliteConn, subject: &str, target: &str) -> Result<()> {
 }
 
 impl VaporStore {
+    /// What a refusal has written, such as a receipt, is kept. An error of the database takes
+    /// everything back. A daemon whose database file was replaced takes nothing, because the
+    /// new file doesn't know what this one has typed already.
+    fn input_tx<T>(&self, host: &str, work: impl FnOnce(&SqliteConn) -> Result<T>) -> Result<T> {
+        let db = self.lock();
+        if normalize_device_hex16(host) != db.clock.device_hex16() {
+            return Err(Refusal::Unavailable);
+        }
+        db.conn.with_tx(|tx| {
+            if !tx.view_files_current()? {
+                return Ok(Err(Refusal::Unavailable));
+            }
+            match work(tx) {
+                Err(Refusal::Storage) => Err("the database refused a session's input".to_owned()),
+                result => Ok(result),
+            }
+        })?
+    }
+
     /// Retire undeliverable turns when a replacement first registers, even
     /// when it is busy or no one sends it another message.
     pub fn register_input_target(&self, target: &Target, now: u64) -> Result<()> {
-        self.selection_tx(target.subject.host_id.as_str(), |tx, _| {
+        self.input_tx(target.subject.host_id.as_str(), |tx| {
             expire(tx, now)?;
             refuse_replaced(tx, &encoded(&target.subject)?, &encoded(target)?)
         })
@@ -124,7 +144,7 @@ impl VaporStore {
             return Err(Refusal::Unavailable);
         }
         let digest = format!("{:x}", Sha256::digest(encoded(send)?));
-        self.selection_tx(host, |tx, _| {
+        self.input_tx(host, |tx| {
             expire(tx, now)?;
             let rows = tx.query_cached(
                 "SELECT digest,phase FROM _vapor_session_input WHERE host=?1 AND request=?2",
@@ -182,7 +202,7 @@ impl VaporStore {
     /// and a committed claim keep their own outcome.
     pub fn refuse_interrupted_reply(&self, target: &Target, id: &str, now: u64) -> Result<()> {
         let host = target.subject.host_id.as_str();
-        self.selection_tx(host, |tx, _| {
+        self.input_tx(host, |tx| {
             expire(tx, now)?;
             tx.execute_cached(
                 "UPDATE _vapor_session_input SET phase='refused',body=NULL
@@ -196,7 +216,7 @@ impl VaporStore {
     pub fn input_status(&self, key: &InputKey, now: u64, cancel: bool) -> Result<Receipt> {
         let host = key.subject.host_id.as_str();
         let id = key.request_id.as_str();
-        self.selection_tx(host,|tx,_|{
+        self.input_tx(host,|tx|{
             expire(tx,now)?;
             let rows=tx.query_cached("SELECT phase FROM _vapor_session_input WHERE host=?1 AND request=?2 AND subject=?3",
                 &[host.into(),id.into(),encoded(&key.subject)?.as_str().into()])?;
@@ -218,7 +238,7 @@ impl VaporStore {
         now: u64,
     ) -> Result<Option<ClaimedInput>> {
         let host = target.subject.host_id.as_str();
-        self.selection_tx(host, |tx, _| {
+        self.input_tx(host, |tx| {
             expire(tx, now)?;
             let subject = encoded(&target.subject)?;
             refuse_replaced(tx, &subject, &encoded(target)?)?;
@@ -253,7 +273,7 @@ impl VaporStore {
     pub fn settle_input(&self, target: &Target, done: &SettleInput) -> Result<Receipt> {
         let host = target.subject.host_id.as_str();
         let id = done.request_id.as_str();
-        self.selection_tx(host, |tx, _| {
+        self.input_tx(host, |tx| {
             let rows = tx.query_cached(
                 "SELECT phase FROM _vapor_session_input WHERE host=?1 AND request=?2 AND target=?3",
                 &[host.into(), id.into(), encoded(target)?.as_str().into()],
@@ -282,7 +302,8 @@ impl VaporStore {
 
 #[cfg(test)]
 mod tests {
-    use crate::{VaporStore, selection_effects::Refusal};
+    use super::Refusal;
+    use crate::VaporStore;
     use vapor_proto::{
         ProviderKind,
         selection_effects::{SelectionBinding, WrapperObservation},

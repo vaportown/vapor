@@ -404,6 +404,13 @@ pub(crate) fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
     known.is_some_and(|known| known["id"] == id)
 }
 
+/// Which login has a client's one slot is all that a login shows besides its own fields.
+fn only_slot(account: &mut AccountRecord) {
+    account
+        .facets
+        .retain(|name, _| name == vapor_proto::EXCLUSIVE_SLOT_FACET);
+}
+
 fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {
     state_path.map(|p| p.with_file_name("tasks.json"))
 }
@@ -501,27 +508,18 @@ impl DaemonState {
             return Ok(db.clone());
         }
         let db = match &self.inner.tasks_path {
-            None => VaporStore::open_in_memory_with_search_log(&self.inner.host_id.0),
+            None => VaporStore::open_in_memory(&self.inner.host_id.0),
             Some(legacy) => {
                 let path = self
                     .database_path()
                     .ok_or_else(|| io::Error::other("missing database path"))?;
-                if std::fs::symlink_metadata(legacy).is_ok() {
-                    VaporStore::open(&path, &self.inner.host_id.0).and_then(|db| {
-                        db.import_legacy_tasks_json_once(legacy)?;
-                        Ok(db)
-                    })
-                } else {
-                    VaporStore::open_with_search_log(&path, &self.inner.host_id.0)
-                }
+                VaporStore::open(&path, &self.inner.host_id.0).and_then(|db| {
+                    db.import_legacy_tasks_json_once(legacy)?;
+                    Ok(db)
+                })
             }
         }
         .map_err(io::Error::other)?;
-        // The daemon follows the search log; a store without it still serves everything
-        // but search.
-        if let Err(err) = db.enable_search_log() {
-            eprintln!("vapord: search is unavailable: the search log could not be made: {err}");
-        }
         crate::home::missions::move_old(self, &db);
         *slot = Some(db.clone());
         Ok(db)
@@ -1270,21 +1268,7 @@ impl DaemonState {
         let scanned = crate::blocking::run(move || scan_src_git_repos(&home, &host_for_scan))
             .await
             .unwrap_or_default();
-        let mut projects = cap_listed_projects(merge_running(scanned, &running, &host_id));
-        let home = self.effective_home_dir();
-        for project in &mut projects {
-            project.facet_id = vapor_store::facets::project_id(Path::new(&project.path), &home);
-        }
-        let mut bags = self
-            .entity_facets(
-                "project",
-                projects.iter().map(|p| p.facet_id.clone()).collect(),
-            )
-            .await;
-        for project in &mut projects {
-            project.facets = bags.remove(&project.facet_id).unwrap_or_default();
-        }
-        projects
+        cap_listed_projects(merge_running(scanned, &running, &host_id))
     }
 
     /// The project and the folder of each session that runs on this host.
@@ -1890,44 +1874,21 @@ impl DaemonState {
 
     /// Captures a point-in-time `PoolSnapshot`.
     pub async fn snapshot(&self) -> PoolSnapshot {
-        let snapshot = self.inner.ledger.read().await.snapshot(Self::now_secs());
-        self.snapshot_with_facets(snapshot).await
-    }
-
-    async fn snapshot_with_facets(&self, mut snapshot: PoolSnapshot) -> PoolSnapshot {
-        let mut bags = self
-            .entity_facets(
-                "account",
-                snapshot.accounts.iter().map(|a| a.id.0.clone()).collect(),
-            )
-            .await;
-        for account in &mut snapshot.accounts {
-            let slot_facet = account
-                .facets
-                .get(vapor_proto::EXCLUSIVE_SLOT_FACET)
-                .cloned();
-            account.facets = bags.remove(&account.id.0).unwrap_or_default();
-            // Plugins cannot supply a provider's sign-in.
-            account.facets.remove(vapor_proto::NATIVE_LOGIN);
-            if let Some(slot) = slot_facet {
-                account
-                    .facets
-                    .insert(vapor_proto::EXCLUSIVE_SLOT_FACET.into(), slot);
-            }
-        }
+        let mut snapshot = self.inner.ledger.read().await.snapshot(Self::now_secs());
+        snapshot.accounts.iter_mut().for_each(only_slot);
         snapshot
     }
 
-    /// Local presentation only; the relay, plugin, persistence and ranking snapshots retain their own scope.
+    /// For the screen on this computer, with what only this computer may show.
     pub(crate) async fn local_snapshot(&self) -> PoolSnapshot {
-        let (snapshot, revisions) = {
+        let (mut snapshot, revisions) = {
             let ledger = self.inner.ledger.read().await;
             (
                 ledger.snapshot(Self::now_secs()),
                 ledger.account_revisions(),
             )
         };
-        let mut snapshot = self.snapshot_with_facets(snapshot).await;
+        snapshot.accounts.iter_mut().for_each(only_slot);
         snapshot
             .metadata
             .insert(panel::SNAPSHOT_KEY.into(), "1".into());
@@ -2005,47 +1966,12 @@ impl DaemonState {
         None
     }
 
-    async fn populate_account_facets(&self, account: &mut AccountRecord) {
-        let slot_facet = account
-            .facets
-            .get(vapor_proto::EXCLUSIVE_SLOT_FACET)
-            .cloned();
-        let mut facets = self
-            .entity_facets("account", vec![account.id.0.clone()])
-            .await;
-        account.facets = facets.remove(&account.id.0).unwrap_or_default();
-        if let Some(slot) = slot_facet {
-            account
-                .facets
-                .insert(vapor_proto::EXCLUSIVE_SLOT_FACET.into(), slot);
-        }
-    }
-
-    pub(crate) async fn populate_event_facets(&self, event: &mut PoolEvent) {
+    pub(crate) fn present_event(&self, event: &mut PoolEvent) {
         match event {
-            PoolEvent::AccountUpdated(account) => self.populate_account_facets(account).await,
+            PoolEvent::AccountUpdated(account) => only_slot(account),
             PoolEvent::TaskUpdated(task) => self.present_browser(task),
             _ => {}
         }
-    }
-
-    async fn entity_facets(
-        &self,
-        kind: &'static str,
-        ids: Vec<String>,
-    ) -> std::collections::BTreeMap<String, vapor_store::facets::FacetBag> {
-        if ids.is_empty() {
-            return Default::default();
-        }
-        let state = self.clone();
-        crate::blocking::run(move || {
-            let db = state.vapor_store().map_err(|e| e.to_string())?;
-            db.record_facets(kind, ids.iter())
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default()
     }
 
     /// Inserts or updates an account, persists state, and broadcasts `PoolEvent::AccountUpdated`.
@@ -2105,10 +2031,10 @@ impl DaemonState {
 
         self.persist().await?;
         if let Some(mut owner) = promoted {
-            self.populate_account_facets(&mut owner).await;
+            only_slot(&mut owner);
             self.emit_event(PoolEvent::AccountUpdated(owner));
         }
-        self.populate_account_facets(&mut stored).await;
+        only_slot(&mut stored);
         self.publish_meter(&stored, revision, MeterUpdate::Enrollment, |event| {
             self.emit_event(event)
         })
