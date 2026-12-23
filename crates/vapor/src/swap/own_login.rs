@@ -84,12 +84,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .usage
             .as_ref()
             .filter(|usage| {
-                usage.five_hour.is_some()
-                    || usage.weekly.is_some()
-                    || usage
-                        .groups
-                        .iter()
-                        .any(|g| g.five_hour.is_some() || g.weekly.is_some())
+                // A confirmed Claude reset can arrive as just the receipt time.
+                (provider == ProviderKind::Claude && usage.groups.is_empty())
+                    || availability::windows(usage).next().is_some()
             })
             .map(|usage| usage.observed_at_secs);
         wait.available =
@@ -331,12 +328,12 @@ impl LivePty {
         if !self.queue_continuation(input, Duration::ZERO) {
             return Ok(false);
         }
-        let pastes = self.pastes_written.get();
         let entered = self.send_continuation(host, input, config)?;
+        let pasted_on = self.paste_screen.take();
         if self.blocked_handoff.is_some() {
             self.keeper = None;
         } else if let Some(keep) = &mut self.keeper {
-            keep.wrote(self.pastes_written.get() != pastes, entered, Instant::now());
+            keep.wrote(pasted_on, entered, Instant::now());
         }
         Ok(entered)
     }
