@@ -105,16 +105,22 @@ pub fn runs(home: &Path, session: &str) -> bool {
     }
 }
 
+// Reading takes no lock, so it never keeps another wrapper from its claim.
+fn read_mark(home: &Path, session: &str) -> io::Result<String> {
+    let mut mark = String::new();
+    let file = private_file::open_regular(&path(home, session)?)?;
+    file.take(32).read_to_string(&mut mark)?;
+    Ok(mark)
+}
+
+/// Whether the daemon stopped this opening before its wrapper claimed it.
+pub fn fenced(home: &Path, session: &str) -> bool {
+    read_mark(home, session).is_ok_and(|mark| mark == VOID)
+}
+
 /// Whether the wrapper that claimed this session is the process `pid`, and still runs.
 pub fn holds(home: &Path, session: &str, pid: u32) -> bool {
-    // Reading takes no lock, so it never keeps another wrapper from its claim.
-    let read = || {
-        let mut mark = String::new();
-        let file = private_file::open_regular(&path(home, session)?)?;
-        file.take(32).read_to_string(&mut mark)?;
-        io::Result::Ok(mark)
-    };
-    read().is_ok_and(|mark| mark == pid.to_string()) && runs(home, session)
+    read_mark(home, session).is_ok_and(|mark| mark == pid.to_string()) && runs(home, session)
 }
 
 /// Closing the file would release it too, but not at once: a program that the daemon starts
@@ -273,11 +279,13 @@ mod tests {
         let session = "docs-w1";
         assert!(fence(&home, session));
         assert!(fence(&home, session), "asking again gives the same answer");
+        assert!(fenced(&home, session));
         prepare(&home, session).unwrap();
         assert!(!claim(&home, session, 11));
         assert!(!claim(&home, session, 12), "it stays stopped");
         // The next opening works, and then only one of the two panes gets it.
         assert!(allow(&home, session).unwrap());
+        assert!(!fenced(&home, session));
         assert!(claim(&home, session, 12));
         assert!(!claim(&home, session, 11));
         fs::remove_dir_all(home).unwrap();
