@@ -4,6 +4,7 @@
 //! What is left on each login, the forecast, and login maintenance.
 
 mod acts;
+mod files;
 pub(crate) mod items;
 mod rows;
 
@@ -42,6 +43,8 @@ pub(crate) struct Notes {
     pub(crate) settings: crate::settings::Notes,
     /// Only writers wait here. A lease reads the reserve while holding the ledger.
     mission_changes: Mutex<()>,
+    /// One look at the logins' files at a time, and none between an answer and its record.
+    files: tokio::sync::Mutex<()>,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
     /// What was changed last about each login, or nothing until the event log has been read.
     changed: Mutex<Option<BTreeMap<AccountId, Change>>>,

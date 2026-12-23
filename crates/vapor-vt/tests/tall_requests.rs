@@ -429,6 +429,38 @@ fn every_recorded_request_still_waits_when_its_top_is_off_the_screen() {
 /// Claude Code 2.1.357 in auto mode, when it can't check actions: "No" comes first, and the
 /// choices have no numbers. The names in the recording are made up.
 // [queue.unsure]
+/// A recording of Claude Code 2.1.357 in a pane whose size changes under the request. The
+/// client draws on the alternate screen, and after a change it erases row by row.
+#[test]
+fn claude_code_shows_the_whole_request_in_a_pane_that_grew() {
+    let recording = include_bytes!("fixtures/claude-tall-request-80x24.raw");
+    let read = |screen: &VtScreen| read_approval_request(ClaudeCode, screen);
+    let mut screen = VtScreen::new(24, 80, 0);
+    let mut drawn = 4625;
+    screen.feed(&recording[..drawn]);
+    let end = read(&screen).expect("the end of the request");
+    assert!(end.part.is_some() && end.once_choice().is_none());
+    for (cols, rows, until) in [(80, 60, 9127), (120, 60, 14606), (80, 24, 16502)] {
+        screen.resize(rows, cols);
+        assert_eq!(
+            read(&screen),
+            None,
+            "the client has drawn nothing for {cols}x{rows}"
+        );
+        screen.feed(&recording[drawn..until]);
+        drawn = until;
+        let seen = read(&screen).expect("the request");
+        if rows == 24 {
+            assert_eq!(seen, end);
+        } else {
+            assert!(seen.once_choice().is_some(), "{cols}x{rows}: {seen:?}");
+            assert!(seen.part.is_none() && end.could_be(&seen));
+            assert!(seen.shown.unwrap().text.starts_with("python3 - <<'EOF'"));
+        }
+    }
+    assert_eq!(drawn, recording.len());
+}
+
 #[test]
 fn a_permission_menu_with_no_first_waits_for_the_person() {
     let bytes = include_bytes!("fixtures/limits/claude-menu-no-first.raw");

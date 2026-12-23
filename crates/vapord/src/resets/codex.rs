@@ -67,42 +67,43 @@ impl DaemonState {
         // An undated credit can outlast this limit. Ask once for this week.
         Some((why, ends, ends.unwrap_or(reset).min(reset)))
     }
+
+    /// Whether the person said yes to the offer that stands now.
+    fn approved(&self, row: &AccountRecord) -> bool {
+        let last = self.vapor_store().ok();
+        let last = last.and_then(|db| db.newest_notification(&key(ASK, &row.id)).ok()?);
+        last.is_some_and(|last| {
+            let yes = last.life.resolution.and_then(|r| r.action).as_deref() == Some(YES);
+            let end = last.content.request.and_then(|r| r.expires);
+            let now = self.codex_question(row, Self::now_secs());
+            yes && now
+                .zip(end)
+                .is_some_and(|((_, _, until), end)| same_end(end, Timestamp::from_secs(until)))
+        })
+    }
 }
 
-/// An approval is for the offer the person saw. Check it again before starting Codex.
+/// An approval is for the offer the person saw. Check it again before starting Codex, and say
+/// when nothing came of it, because the question doesn't come back.
 pub(super) fn approve(state: &DaemonState, id: AccountId) {
     let state = state.clone();
     crate::spawn_background(async move {
-        let (row, revision) = {
+        let found = {
             let ledger = state.ledger().read().await;
-            let Some(row) = ledger.get_account(&id) else {
-                return;
-            };
-            let Some(revision) = ledger.account_revision(&id) else {
-                return;
-            };
-            (row.clone(), revision)
+            let row = ledger.get_account(&id).cloned();
+            row.zip(ledger.account_revision(&id))
         };
-        let Some((_, _, until)) = state.codex_question(&row, DaemonState::now_secs()) else {
-            return;
-        };
-        let Ok(db) = state.vapor_store() else { return };
-        let Ok(Some(last)) = db.newest_notification(&key(ASK, &id)) else {
-            return;
-        };
-        if last.life.resolution.and_then(|r| r.action).as_deref() != Some(YES)
-            || last.content.request.and_then(|r| r.expires) != Some(Timestamp::from_secs(until))
-        {
-            return;
-        }
-        let bin = crate::probe::resolve_codex_bin();
-        let answer = state
-            .claim_codex_reset(row.clone(), revision, &bin, ClaimRequester::Person)
-            .await;
-        if let Ok(answer) = answer {
-            crate::events_v2::record_reset_claimed_by_person(&state, &answer);
-            if answer.status == ClaimResetStatus::Restored {
-                return;
+        let Some((row, revision)) = found else { return };
+        if state.approved(&row) {
+            let bin = crate::probe::resolve_codex_bin();
+            let answer = state
+                .claim_codex_reset(row.clone(), revision, &bin, ClaimRequester::Person)
+                .await;
+            if let Ok(answer) = answer {
+                crate::events_v2::record_reset_claimed_by_person(&state, &answer);
+                if answer.status == ClaimResetStatus::Restored {
+                    return;
+                }
             }
         }
         let title = format!("Vapor couldn't confirm the free reset of {}", name(&row));

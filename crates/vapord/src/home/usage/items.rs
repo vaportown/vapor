@@ -42,6 +42,8 @@ struct Item {
 /// Brings these items up to date after a pass over the logins, or after a change of one.
 pub(crate) fn refresh(state: &DaemonState) {
     let state = state.clone();
+    let files = state.clone();
+    crate::spawn_background(async move { super::files::look(&files).await });
     crate::spawn_background(crate::blocking::run(move || {
         if let Err(error) = look(&state, DaemonState::now_secs()) {
             eprintln!("vapord: could not bring the queue's items about usage up to date: {error}");
@@ -266,6 +268,7 @@ pub(crate) fn sign_in_needed(state: &DaemonState, login: &AccountRecord) {
 
 /// The person answered an item.
 pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
+    super::files::answered(state, key, action);
     if action != YES {
         return;
     }
