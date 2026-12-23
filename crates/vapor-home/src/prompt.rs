@@ -478,6 +478,8 @@ impl Prompt {
                 Under::Board(board) => self.pick = board.before,
                 _ => return Did::Pass,
             },
+            // Nothing stands to the right of an empty prompt but the tiles.
+            Code::Right if plain && cx.tiles && self.free() => return Did::Pass,
             _ if ctrl('s') => return self.make_default(home),
             _ if ctrl('g') => return Did::And(Then::Edit(self.field.text().into())),
             _ => {
@@ -1558,6 +1560,17 @@ mod tests {
         t.press("tab down enter");
         assert!(matches!(t.prompt.under, Under::Nothing) && t.sent.is_empty());
         assert!(t.line().starts_with("Codex  Sol  high"), "{}", t.line());
+    }
+
+    #[test]
+    fn right_leads_from_an_empty_prompt_to_the_tiles() {
+        let mut t = Try::empty();
+        assert_eq!(t.press("right"), Did::Done, "there are no tiles");
+        t.cx.tiles = true;
+        assert_eq!(t.press("right"), Did::Pass);
+        assert_eq!(t.press("tab right"), Did::Done);
+        assert!(t.line().starts_with("Claude  Sonnet"), "{}", t.line());
+        assert_eq!(t.press("esc a right"), Did::Done, "the text comes first");
     }
 
     #[test]
