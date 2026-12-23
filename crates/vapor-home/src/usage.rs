@@ -10,7 +10,7 @@
 //! The last row adds a login and opens the settings, which take the place of the logins.
 
 use crate::curve;
-use crate::forecast::{self, about, until, when};
+use crate::forecast::{self, Lasts, about, until, when};
 use crate::layout::is_blank;
 use crate::run::Event;
 use crate::settings::{self, Chosen, Item, List};
@@ -20,7 +20,7 @@ use crate::view::{
 };
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use vapor_core::ranking::RESERVE_ENDS_SECS;
-use vapor_core::usage_outlook::{LATE, curves::empty_at};
+use vapor_core::usage_outlook::LATE;
 use vapor_proto::home::{
     Changed, Client, FIVE_HOURS, Home, HomeReply, HomeRequest, Login, LoginAct, LoginState,
     Outlook, Refusal, Secs, Session, SessionState, Window,
@@ -309,8 +309,11 @@ fn summary(login: &Login, cx: &Cx) -> String {
     };
     let says = match &login.state {
         LoginState::Ready => {
-            let empty = login.week.as_ref().and_then(empty_at);
-            let empty = empty.filter(|at| late.is_none() && *at > cx.now).map(|at| {
+            let empty = week.and_then(|week| match forecast::limit(login, week, cx.now).lasts {
+                Lasts::Until(at) if at > cx.now => Some(at),
+                _ => None,
+            });
+            let empty = empty.map(|at| {
                 let about = about(at, cx.now, cx.utc_offset);
                 let word = if about.starts_with("in ") {
                     ""

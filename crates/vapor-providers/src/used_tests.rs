@@ -1,0 +1,316 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The rows here have the shape of what Claude Code 2.1.357, Codex 0.180.0, and Antigravity
+//! 1.6.3 write. Everything in them is made up.
+
+use super::*;
+use proptest::prelude::*;
+use serde_json::{Value, json};
+
+const OWN: &str = "019b0000-0000-7000-8000-000000000001";
+const NOON: &str = "2026-12-20T12:00:00.250Z";
+
+fn read(writer: Writer, rows: &[Value]) -> Vec<Answer> {
+    let mut memory = Memory::default();
+    let lines = rows.iter().map(Value::to_string);
+    lines
+        .filter_map(|line| writer.read(line.as_bytes(), OWN, &mut memory))
+        .collect()
+}
+
+fn claude_row(request: &str, block: &str) -> Value {
+    json!({
+        "parentUuid": "u-0", "isSidechain": false, "type": "assistant", "uuid": block,
+        "timestamp": NOON, "sessionId": OWN, "version": "2.1.357", "requestId": request,
+        "message": {
+            "id": format!("msg-{request}"), "type": "message", "role": "assistant",
+            "model": "claude-opus-5-6", "content": [{"type": "text", "text": block}],
+            "usage": {
+                "input_tokens": 3, "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": 50_000, "output_tokens": 700,
+                "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0},
+                "service_tier": "standard", "speed": "standard",
+                "cache_creation": {
+                    "ephemeral_1h_input_tokens": 900, "ephemeral_5m_input_tokens": 100
+                },
+                "iterations": [{"type": "message", "input_tokens": 3, "output_tokens": 700}]
+            }
+        }
+    })
+}
+
+#[test]
+fn every_line_of_an_answer_has_the_same_id_and_the_same_numbers() {
+    let rows = [
+        claude_row("req-1", "a"),
+        json!({"type": "user", "timestamp": NOON, "message": {"role": "user", "content": "\"usage\""}}),
+        claude_row("req-1", "b"),
+        claude_row("req-2", "c"),
+    ];
+    let answers = read(Writer::Claude, &rows);
+    assert_eq!(answers.len(), 3);
+    assert_eq!(answers[0], answers[1]);
+    assert_ne!(answers[0].id, answers[2].id);
+    let tokens = Tokens {
+        input: 3,
+        cache_read: 50_000,
+        cache_write: 100,
+        cache_write_hour: 900,
+        output: 700,
+    };
+    assert_eq!(answers[0].tokens, Some(tokens));
+    assert_eq!(answers[0].model, "claude-opus-5-6");
+    assert_eq!(answers[0].at, 1_797_768_000);
+}
+
+#[test]
+fn what_a_fork_copied_and_what_claude_code_wrote_itself_used_nothing() {
+    let mut copied = claude_row("req-1", "a");
+    copied["forkedFrom"] = json!({"sessionId": "other", "messageUuid": "a"});
+    let mut own_error = claude_row("req-2", "b");
+    own_error["message"]["model"] = json!("<synthetic>");
+    assert_eq!(read(Writer::Claude, &[copied, own_error]), []);
+}
+
+#[test]
+fn a_shortened_conversation_or_an_answer_without_numbers_says_that_something_is_missing() {
+    let boundary = json!({
+        "type": "system", "subtype": "compact_boundary", "uuid": "c-1", "timestamp": NOON,
+        "compactMetadata": {"trigger": "auto", "preTokens": 190_000, "postTokens": 9_000}
+    });
+    let mut silent = claude_row("req-1", "a");
+    silent["message"]["usage"].take();
+    let answers = read(Writer::Claude, &[boundary, silent]);
+    assert_eq!(answers.len(), 2);
+    assert!(answers.iter().all(|answer| answer.tokens.is_none()));
+}
+
+/// One call that shortens a conversation: the model, what it was asked, and what came.
+fn call(name: &str, came: Value) -> [Value; 3] {
+    let row = |uuid: String, parent: String, attachment: Value| json!({"uuid": uuid, "parentUuid": parent, "timestamp": NOON, "attachment": attachment});
+    let call =
+        |key: &str, what: Value| json!({"type": "model_call", "source": "compact", key: what});
+    let asked = json!({
+        "type": "user", "uuid": format!("{name}-2"), "parentUuid": format!("{name}-1"),
+        "timestamp": NOON, "message": {"role": "user", "content": "made up"}
+    });
+    [
+        row(
+            format!("{name}-1"),
+            "x".into(),
+            call("sent", json!({"model": "claude-opus-5-6"})),
+        ),
+        asked,
+        row(format!("{name}-3"), format!("{name}-2"), call("came", came)),
+    ]
+}
+
+#[test]
+fn a_call_that_shortens_a_conversation_has_the_model_it_was_sent_to() {
+    let usage = json!({
+        "input_tokens": 20, "cache_read_input_tokens": 150_000,
+        "cache_creation_input_tokens": 0, "output_tokens": 9_000
+    });
+    let [a1, a2, a3] = call(
+        "a",
+        json!({"requestId": "req-9", "isAnswered": true, "usage": usage}),
+    );
+    let [b1, b2, b3] = call("b", json!({"isSent": true}));
+    // It was stopped, and what it had written by then still cost.
+    let [c1, c2, c3] = call(
+        "c",
+        json!({"requestId": "req-8", "isAborted": true, "usage": usage}),
+    );
+    // Calls run at the same time, so their rows are mixed.
+    let answers = read(Writer::ClaudeCalls, &[a1, b1, c1, c2, a2, b2, a3, b3, c3]);
+    assert_eq!(answers.len(), 2);
+    for answer in &answers {
+        assert_eq!(answer.model, "claude-opus-5-6");
+        assert_eq!(answer.tokens.unwrap().cache_read, 150_000);
+        assert_eq!(answer.tokens.unwrap().output, 9_000);
+    }
+    // If Claude Code ever writes such a call into the conversation too, it is the same answer.
+    let there = read(Writer::Claude, &[claude_row("req-9", "a")]);
+    assert_eq!(there[0].id, answers[0].id);
+}
+
+#[test]
+fn a_call_that_names_no_row_has_no_model() {
+    let [_, _, came] = call(
+        "a",
+        json!({"requestId": "req-9", "usage": {"output_tokens": 5}}),
+    );
+    let answers = read(Writer::ClaudeCalls, &[came]);
+    assert_eq!(answers[0].model, "");
+}
+
+fn codex_record(thread: &str, response: &str, input: u64, cached: u64, output: u64) -> Value {
+    let usage = |times: u64| {
+        json!({
+            "input_tokens": input * times, "cached_input_tokens": cached * times,
+            "cache_write_input_tokens": 0, "output_tokens": output * times,
+            "reasoning_output_tokens": 10, "total_tokens": (input + output) * times
+        })
+    };
+    json!({"ordinal": 7, "timestamp": NOON, "type": "token_usage_record", "payload": {
+        "thread_id": thread, "turn_id": "t-1", "session_id": OWN, "root_turn_id": "t-1",
+        "response_id": response, "model": "gpt-6.3-astra", "usage": usage(1),
+        "turn_token_usage": usage(2), "thread_token_usage": usage(3)
+    }})
+}
+
+fn codex_total(input: u64) -> Value {
+    let usage = json!({
+        "input_tokens": input, "cached_input_tokens": 0, "output_tokens": 50,
+        "reasoning_output_tokens": 0, "total_tokens": input + 50
+    });
+    json!({"ordinal": 8, "timestamp": NOON, "type": "event_msg", "payload": {
+        "type": "token_count", "rate_limits": null,
+        "info": {"total_token_usage": usage, "last_token_usage": usage, "model_context_window": 272_000}
+    }})
+}
+
+fn codex_meta(id: &str, parent: Option<&str>) -> Value {
+    json!({"ordinal": 1, "timestamp": NOON, "type": "session_meta", "payload": {
+        "id": id, "session_id": OWN, "parent_thread_id": parent, "forked_from_id": parent,
+        "thread_source": if parent.is_some() { "subagent" } else { "user" },
+        "cwd": "/w/app", "cli_version": "0.180.0"
+    }})
+}
+
+#[test]
+fn a_forked_rollout_counts_its_own_answers_and_no_running_total() {
+    let rows = [
+        codex_meta(OWN, Some("parent")),
+        codex_meta("parent", None),
+        codex_record("parent", "resp-0", 9_000, 0, 900),
+        codex_record(OWN, "resp-1", 1_000, 800, 40),
+        codex_total(10_000),
+        codex_record(OWN, "resp-2", 1_100, 1_000, 60),
+        codex_total(11_100),
+    ];
+    let answers = read(Writer::Codex, &rows);
+    let tokens = |input, cache_read, output| {
+        Some(Tokens {
+            input,
+            cache_read,
+            output,
+            ..Tokens::default()
+        })
+    };
+    let found: Vec<_> = answers.iter().map(|answer| answer.tokens).collect();
+    assert_eq!(found, [tokens(200, 800, 40), tokens(100, 1_000, 60)]);
+    assert_eq!(answers[0].model, "gpt-6.3-astra");
+}
+
+#[test]
+fn a_codex_that_only_writes_totals_leaves_one_gap() {
+    let answers = read(
+        Writer::Codex,
+        &[codex_meta(OWN, None), codex_total(500), codex_total(900)],
+    );
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[0].id, answers[1].id);
+    assert_eq!(answers[0].tokens, None);
+    // Before its first answer, Codex tells about the limits alone.
+    let mut empty = codex_total(0);
+    empty["payload"]["info"].take();
+    assert_eq!(read(Writer::Codex, &[empty]), []);
+}
+
+#[test]
+fn antigravity_numbers_each_step_of_a_conversation() {
+    let step = |index: u64, kind: &str, more: Value| {
+        let mut row = json!({
+            "step_index": index, "source": "MODEL", "type": kind, "status": "DONE",
+            "created_at": NOON, "content": "made up"
+        });
+        row.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        row
+    };
+    let used = json!({"input_tokens": 400, "cache_read_tokens": 9_000, "output_tokens": 30});
+    let mut planned = used.clone();
+    planned["model"] = json!("gemini-4-neon-xhigh");
+    let rows = [
+        step(1, "USER_INPUT", json!({})),
+        step(2, "PLANNER_RESPONSE", planned),
+        // The client shortened the conversation and doesn't say with which model.
+        step(3, "CHECKPOINT", used),
+    ];
+    let answers = read(Writer::Antigravity, &rows);
+    let models: Vec<_> = answers.iter().map(|answer| answer.model.as_str()).collect();
+    assert_eq!(models, ["gemini-4-neon-xhigh", ""]);
+    let tokens = Tokens {
+        input: 400,
+        cache_read: 9_000,
+        output: 30,
+        ..Tokens::default()
+    };
+    assert_eq!(answers[0].tokens, Some(tokens));
+    let mut memory = Memory::default();
+    let line = rows[1].to_string();
+    let other = Writer::Antigravity.read(line.as_bytes(), "another", &mut memory);
+    assert_ne!(other.unwrap().id, answers[0].id);
+}
+
+const WRITERS: [Writer; 4] = [
+    Writer::Claude,
+    Writer::ClaudeCalls,
+    Writer::Codex,
+    Writer::Antigravity,
+];
+
+fn any_value() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::from),
+        any::<i64>().prop_map(Value::from),
+        any::<u64>().prop_map(Value::from),
+        any::<f64>().prop_map(Value::from),
+        "[a-z\"\\\\é]{0,8}".prop_map(Value::from),
+    ];
+    leaf.prop_recursive(2, 8, 4, |inner| {
+        prop::collection::vec(inner, 0..4).prop_map(Value::from)
+    })
+}
+
+proptest! {
+    #[test]
+    fn any_bytes_are_read_without_a_panic(line in prop::collection::vec(any::<u8>(), 0..200)) {
+        for writer in WRITERS {
+            writer.read(&line, OWN, &mut Memory::default());
+        }
+    }
+
+    /// Wherever a client writes something else than today, the rest of the file still counts.
+    #[test]
+    fn a_field_of_another_type_is_no_panic(
+        row in 0..5usize, at in any::<prop::sample::Index>(), value in any_value(),
+    ) {
+        let [sent, _, came] = call("a", json!({"requestId": "r", "usage": {"output_tokens": 5}}));
+        let row = [claude_row("r", "a"), codex_record(OWN, "r", 9, 8, 7), codex_total(9), sent, came][row].clone();
+        let mut paths = Vec::new();
+        fields(&row, String::new(), &mut paths);
+        let mut changed = row.clone();
+        *changed.pointer_mut(at.get(&paths)).unwrap() = value;
+        for writer in WRITERS {
+            for row in [&changed, &row] {
+                writer.read(row.to_string().as_bytes(), OWN, &mut Memory::default());
+            }
+        }
+    }
+}
+
+fn fields(value: &Value, at: String, found: &mut Vec<String>) {
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    for (name, value) in object {
+        let at = format!("{at}/{name}");
+        fields(value, at.clone(), found);
+        found.push(at);
+    }
+}

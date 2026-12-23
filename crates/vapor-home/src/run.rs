@@ -360,6 +360,7 @@ impl Edits {
 /// One writer orders regular saves, starts, and the last save on exit. A newer draft
 /// can replace an older one, but a start must reach disk before it reaches the daemon.
 fn keep(path: PathBuf, saves: Receiver<Save>, link: &dyn Link, replies: Sender<FromDaemon>) {
+    Saved::remove_stale_restarts(&path);
     while let Ok(mut save) = saves.recv() {
         while save.start.is_none()
             && let Ok(newer) = saves.try_recv()
@@ -1911,6 +1912,60 @@ mod tests {
                 "{looks:?}: {sent:?}"
             );
         }
+    }
+
+    // [screen.restart]
+    #[test]
+    fn starting_a_screen_removes_only_abandoned_restart_files() {
+        use vapor_os::private_file::{self, Create};
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let path = dir.join("home-screen.json");
+        let mut fresh = Saved::new(None, Default::default(), None);
+        fresh.parts.insert("queue".into(), "answer".into());
+        fresh.write_restart(&path).unwrap();
+
+        let old = |name: &str| {
+            let file = dir.join(name);
+            private_file::open(&file, Create::New)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+            file
+        };
+        let pid = std::process::id() + 1;
+        let abandoned = old(&format!("home-screen.restart-{pid}.json"));
+        let keep = [
+            old("home-screen.restart-42.json.bak"),
+            old("home-screen.restart-.json"),
+            old("home-screen.restart-0.json"),
+            old("home-screen.restart-042.json"),
+            old("home-screen.restart-+42.json"),
+            old("home-screen.restart-4294967296.json"),
+            old("home-screen.restart-other.json"),
+        ];
+        #[cfg(unix)]
+        let links = {
+            let soft = dir.join(format!("home-screen.restart-{}.json", pid + 1));
+            let hard = dir.join(format!("home-screen.restart-{}.json", pid + 2));
+            std::os::unix::fs::symlink(&keep[0], &soft).unwrap();
+            std::fs::hard_link(&keep[1], &hard).unwrap();
+            (soft, hard)
+        };
+
+        let options = Options {
+            saved: Some(path.clone()),
+            ..Options::default()
+        };
+        play_with(&options, vec![], 1_000);
+        assert!(!abandoned.exists());
+        assert!(keep.iter().all(|file| file.exists()));
+        #[cfg(unix)]
+        assert!(links.0.is_symlink() && links.1.exists());
+        assert_eq!(
+            Saved::take_restart(&path, &Saved::restart_name()),
+            Some(fresh)
+        );
     }
 
     // An update starts every open screen again at the same moment.

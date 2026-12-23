@@ -307,8 +307,11 @@ fn need(id: &str, text: &str) -> vapor_proto::home::Need {
         mission: None,
         text: text.into(),
         detail: None,
+        held: None,
+        care: false,
         reply: Reply::Pane,
         since: 0,
+        until: None,
         seen: "1".into(),
     }
 }
@@ -470,7 +473,8 @@ fn the_parts_stand_in_their_order_and_an_empty_one_takes_no_row() {
     let mut stage = Stage::new();
     let words = |stage: &mut Stage| {
         let rows = stage.text().into_iter().map(|row| row.trim().to_owned());
-        rows.filter(|row| !row.is_empty()).collect::<Vec<_>>()
+        rows.filter(|row| !row.is_empty() && !row.starts_with(['━', '─']))
+            .collect::<Vec<_>>()
     };
     let rows = ["▎ text", "Claude  Opus", "count", "missions", "one", "two"];
     assert_eq!(words(&mut stage), rows);
@@ -487,19 +491,19 @@ fn a_heading_stands_above_the_rows_of_its_part_or_alone() {
         .right(vec![words("8 archived", "")]);
     stage.parts[MISSIONS].0.borrow_mut().head = Some(head);
     stage.screen.resize(60, 24);
-    let row = stage.row("❖ Missions · 1 active  ") as usize;
-    assert!(stage.text()[row].ends_with(" 8 archived"));
+    let row = stage.row("── ❖ MISSIONS · 1 active ──") as usize;
+    assert!(stage.text()[row].ends_with("── 8 archived ──"));
     assert_eq!(stage.text()[row + 1].trim(), "missions");
 
     // Without a row it can still have the highlight, and Enter still reaches the part.
     stage.parts[MISSIONS].show(&[]);
     stage.screen.resize(30, 24);
-    let row = stage.row("❖ Missions") as usize;
-    assert_eq!(stage.text()[row], "  ❖ Missions · 1");
+    let row = stage.row("❖ MISSIONS") as usize;
+    assert_eq!(stage.text()[row], format!("{:─<30}", "─ ❖ MISSIONS · 1 "));
     stage.press(Code::Down, 2_000);
     stage.press(Code::Down, 2_000);
     assert_eq!(stage.screen.focus, Which::Missions);
-    assert_eq!(stage.text()[row], "▎ ❖ Missions · 1");
+    assert_eq!(stage.text()[row], format!("{:━<30}", "━ ❖ MISSIONS · 1 "));
     stage.press(Code::Enter, 4_000);
     assert_eq!(stage.parts[MISSIONS].heard(), ["enter Above", "Enter"]);
 }
@@ -829,7 +833,7 @@ fn long_words_never_push_the_highlight_out_of_view() {
     }
     stage.screen.resize(80, 24);
     let words = stage.text().into_iter().filter(|row| row.contains("said"));
-    assert_eq!(words.count(), 16, "a third of the rows each");
+    assert_eq!(words.count(), 14, "a third of the rows each");
 }
 
 #[test]
@@ -936,7 +940,7 @@ fn someone_new_starts_at_the_button_and_ends_at_the_prompt() {
     let away = away("The daemon isn't installed.", true);
     stage.screen.daemon(away, 5);
     let words = "▎ text   The daemon isn't installed.";
-    assert_eq!(stage.text().concat().trim(), words);
+    assert!(stage.text().concat().trim().starts_with(words));
 
     // The daemon never ran, but setup knows this computer and says what to do.
     stage.parts[SETUP].show(&["Add Claude Code"]);
@@ -997,7 +1001,7 @@ fn opening_a_list_pushes_only_the_rows_below_it_down_when_everything_fits() {
             stage.parts[QUEUE].0.borrow_mut().needs = false;
             stage.parts[QUEUE].show(&["request"]);
             stage.parts[USAGE].show(&["login"]);
-            stage.screen.resize(cols, 14);
+            stage.screen.resize(cols, 16);
             let before = stage.text();
             let name = stage.parts[part].0.borrow().items[0];
             let at = usize::from(stage.row(name));
@@ -1006,11 +1010,11 @@ fn opening_a_list_pushes_only_the_rows_below_it_down_when_everything_fits() {
             stage.screen.stale = true;
             let after = stage.text();
             assert_eq!(after[..=at], before[..=at]);
-            assert_eq!(after[at + 3..], before[at + 1..12]);
+            assert_eq!(after[at + 3..14], before[at + 1..12]);
             assert_eq!(stage.row("last"), at as u16 + 2);
 
             // One row short, the list has the column. Growing it back restores the gaps.
-            stage.screen.resize(cols, 13);
+            stage.screen.resize(cols, 15);
             let frame = stage.screen.frame();
             assert!(
                 frame
@@ -1018,7 +1022,7 @@ fn opening_a_list_pushes_only_the_rows_below_it_down_when_everything_fits() {
                     .iter()
                     .all(|r| r.which == Which::Prompt || r.which as usize == part)
             );
-            stage.screen.resize(cols, 14);
+            stage.screen.resize(cols, 16);
             assert_eq!(stage.text(), after);
         }
     }
@@ -1033,13 +1037,14 @@ fn a_long_list_has_the_screen_under_the_prompt() {
     stage.ctrl('f', 1_000);
     stage.parts[SESSIONS].0.borrow_mut().open = true;
     assert_eq!(stage.screen.focus, Which::Sessions);
+    let heading = format!("{:━<80}", "━━ ◎ SESSIONS ");
     assert_eq!(
         stage.text()[..7],
         [
             "",
             "   text",
             "   Claude  Opus",
-            "",
+            &heading,
             " ▎ count",
             "   s1",
             "   s2"
@@ -1047,10 +1052,12 @@ fn a_long_list_has_the_screen_under_the_prompt() {
     );
     // A phone has no room for the choice line, but words that matter still show.
     stage.screen.resize(40, 12);
-    assert_eq!(stage.text()[1..5], ["  text", "", "▎ count", "  s1"]);
+    let heading = format!("{:━<40}", "━ ◎ SESSIONS ");
+    assert_eq!(stage.text()[1..5], ["  text", &heading, "▎ count", "  s1"]);
     stage.parts[SESSIONS].answer(Did::And(Then::Say("Rex isn't running.".into())));
     stage.press(Code::Enter, 2_000);
-    assert_eq!(stage.text()[1..4], ["  text", "  Rex isn't running.", ""]);
+    let told = "  Rex isn't running.";
+    assert_eq!(stage.text()[1..4], ["  text", told, &heading]);
 
     // From the prompt, Esc closes the list below it.
     stage.press(Code::Up, 3_000);
@@ -1251,17 +1258,17 @@ fn enter_answers_no_request_while_the_preview_shows_something_else() {
     stage.needs(2, vec![need("a", "ls"), need("b", "rm")], 1_000);
     stage.press(Code::Down, 2_000);
     assert_eq!(stage.screen.focus, Which::Queue);
-    let shown = |stage: &mut Stage| (stage.beside(), stage.beside_at(22));
-    assert_eq!(shown(&mut stage), ("a more 0".into(), "a more 21".into()));
+    let shown = |stage: &mut Stage| (stage.beside(), stage.beside_at(20));
+    assert_eq!(shown(&mut stage), ("a more 0".into(), "a more 19".into()));
 
     // The person reads about another request, and a row at the end says what Enter does.
     stage.point(Which::Queue, "b", 3_000);
     let foot = "Enter: show Rotate the keys".to_owned();
     assert_eq!(shown(&mut stage), ("b more 0".into(), foot));
-    assert_eq!(stage.beside_at(21), "", "and it stands apart");
+    assert_eq!(stage.beside_at(19), "", "and it stands apart");
     stage.parts[QUEUE].heard();
     stage.press(Code::Enter, 4_000);
-    assert_eq!(shown(&mut stage), ("a more 0".into(), "a more 21".into()));
+    assert_eq!(shown(&mut stage), ("a more 0".into(), "a more 19".into()));
     stage.press(Code::Enter, 4_399);
     assert_eq!(stage.parts[QUEUE].heard(), [""; 0], "a double press");
     stage.press(Code::Enter, 4_800);
@@ -1271,7 +1278,7 @@ fn enter_answers_no_request_while_the_preview_shows_something_else() {
     stage.press(Code::Esc, 5_000);
     stage.parts[PROMPT].heard();
     stage.point(Which::Queue, "b", 6_000);
-    assert_eq!(shown(&mut stage).1, "b more 21");
+    assert_eq!(shown(&mut stage).1, "b more 19");
     stage.press(Code::Enter, 6_000);
     assert_eq!(stage.parts[PROMPT].heard(), ["Enter"]);
 }
@@ -1294,7 +1301,7 @@ fn a_request_moves_nothing_in_a_large_window() {
         assert!(before.len() > 5, "{before:?}");
         let below = |region| before.iter().filter(move |place| place.0 == region);
         let last = below(Region::Main).map(|place| place.2).max();
-        assert_eq!(last, Some(rows - 2), "the last row stays empty");
+        assert_eq!(last, Some(rows - 4), "an empty row, and the foot");
         stage.needs(2, vec![need("a", "ls"), need("b", "rm")], 1_000);
         assert_eq!(places(&mut stage), before, "{cols}x{rows}");
         assert!(stage.text().concat().contains("Allow b"));
@@ -1319,7 +1326,7 @@ fn what_was_tapped_stays_under_the_finger_until_the_next_key() {
     );
     stage.press(Code::Right, 3_000);
     assert_eq!(stage.row("one"), before - 2);
-    assert_eq!(stage.row("two"), 38, "the last row stays empty");
+    assert_eq!(stage.row("two"), 36, "an empty row, and the foot");
 }
 
 // [screen.rows]
@@ -1481,9 +1488,9 @@ fn page_keys_turn_the_preview_unless_a_part_wants_them() {
         "it stays with what is being read"
     );
     stage.press(Code::PageDown, 1_000);
-    assert_eq!(stage.beside(), "beta more 18", "the end");
+    assert_eq!(stage.beside(), "beta more 20", "the end");
     stage.press(Code::PageUp, 1_000);
-    assert_eq!(stage.beside(), "beta more 0");
+    assert_eq!(stage.beside(), "beta more 2");
 }
 
 /// What the daemon was asked to read, if it was asked.

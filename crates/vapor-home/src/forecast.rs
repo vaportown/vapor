@@ -5,11 +5,123 @@
 //!
 //! A run-out is an estimate, so it shows the hour. A reset is scheduled, so it keeps its
 //! minutes within a day.
+//!
+//! [`lasts`] says how long one login lasts. Every part that shows this time asks there, so no
+//! two of them differ.
 
 use crate::view::{CellWidth, age};
 use vapor_core::ranking::RESERVE_ENDS_SECS;
-pub use vapor_core::usage_outlook::{about, day, until, when};
-use vapor_proto::home::{LoginState, Outlook, Secs, Usage};
+use vapor_core::usage_outlook::{LATE, curves::empty_at};
+pub use vapor_core::usage_outlook::{about, day, short, until, when};
+use vapor_proto::home::{
+    Curve, FIVE_HOURS, Family, Login, LoginState, Outlook, Secs, Usage, Window,
+};
+
+/// A limit of a login, and how long what is left of it is enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit<'a> {
+    pub window: &'a Window,
+    pub lasts: Lasts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lasts {
+    /// At the login's speed nothing is left then, and that is before it resets.
+    Until(Secs),
+    /// It resets before it is empty.
+    PastReset,
+    /// Nothing is left until this reset. Without a time nobody knows when it ends.
+    Empty(Option<Secs>),
+    /// There is no forecast: the history is too short, or the last reading is old.
+    Unknown,
+}
+
+impl Lasts {
+    /// In at most five cells: `~35m`, `~1h40`, `~22h`, `~3d`, or `lasts`. Nothing while it is
+    /// empty or unknown.
+    pub fn word(self, now: Secs) -> Option<String> {
+        match self {
+            Self::Until(at) => Some(roughly(at.saturating_sub(now))),
+            Self::PastReset => Some("lasts".into()),
+            Self::Empty(_) | Self::Unknown => None,
+        }
+    }
+}
+
+/// The limit that ends first for a session with this model, or with any model. A client that
+/// is paid by use has none.
+///
+/// ```text
+/// let first = forecast::lasts(login, Some(Family::Fable), now)?;
+/// first.window.left      // 21
+/// first.lasts.word(now)  // "~1h40"
+/// ```
+pub fn lasts(login: &Login, family: Option<Family>, now: Secs) -> Option<Limit<'_>> {
+    let (short, long): (Vec<_>, Vec<_>) = login
+        .windows
+        .iter()
+        .filter(|window| window.only.is_none() || window.only == family)
+        .partition(|window| window.name == FIVE_HOURS);
+    let week = long.into_iter().min_by_key(|window| window.left);
+    let limits = week.into_iter().chain(short);
+    let limits = limits.map(|window| limit(login, window, now));
+    limits.min_by_key(|limit| match limit.lasts {
+        // With two empty ones, work goes on after the later reset.
+        Lasts::Empty(resets) => (0, Secs::MAX - resets.unwrap_or(Secs::MAX)),
+        Lasts::Until(at) => (1, at),
+        Lasts::PastReset | Lasts::Unknown => (2, limit.window.left.into()),
+    })
+}
+
+/// How long this one of the login's limits lasts.
+pub fn limit<'a>(login: &Login, window: &'a Window, now: Secs) -> Limit<'a> {
+    let curve = match window.only {
+        _ if window.name == FIVE_HOURS => login.day.as_ref(),
+        None => login.week.as_ref(),
+        // Nobody measures how fast the limit of one model goes.
+        Some(_) => None,
+    };
+    let new = login
+        .read
+        .is_some_and(|read| now.saturating_sub(read) <= LATE);
+    let lasts = match curve {
+        _ if window.left == 0 => Lasts::Empty(window.resets.filter(|at| *at > now)),
+        Some(curve) if new && !curve.ahead.is_empty() => {
+            runs_out(curve, window.resets).map_or(Lasts::PastReset, Lasts::Until)
+        }
+        _ => Lasts::Unknown,
+    };
+    Limit { window, lasts }
+}
+
+/// When nothing is left, if that is before the reset. A curve reaches a few days ahead, and
+/// the use goes on in the same way after that.
+fn runs_out(curve: &Curve, resets: Option<Secs>) -> Option<Secs> {
+    let later = || {
+        let [.., before, last] = curve.ahead[..] else {
+            return None;
+        };
+        let used = before.checked_sub(last)?;
+        let end = curve.read + curve.ahead.len() as Secs * curve.step;
+        let more = (Secs::from(last) * curve.step).checked_div(used.into())?;
+        Some(end + more)
+    };
+    let at = empty_at(curve).or_else(later)?;
+    resets.is_none_or(|resets| at < resets).then_some(at)
+}
+
+/// In steps of five minutes below ten hours, so that it doesn't change with each reading.
+fn roughly(secs: Secs) -> String {
+    let (fives, hours) = ((secs + 150) / 300, (secs + 1_800) / 3_600);
+    match (fives, hours) {
+        (..=1, _) => "~5m".into(),
+        (..12, _) => format!("~{}m", fives * 5),
+        (..120, _) if fives % 12 == 0 => format!("~{}h", fives / 12),
+        (..120, _) => format!("~{}h{:02}", fives / 12, fives % 12 * 5),
+        (_, ..48) => format!("~{hours}h"),
+        _ => format!("~{}d", (hours + 12) / 24),
+    }
+}
 
 /// The time work resumes can be the end of a reserve, an hour before the reset.
 pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<String> {
@@ -158,6 +270,94 @@ mod tests {
         line(outlook, NOW, 0).unwrap()
     }
 
+    /// A login with only a week. This much is left of it now, and then after each hour, in
+    /// tenths of a percent.
+    fn login(week: &[u16], resets: Option<Secs>) -> Login {
+        let mut login = crate::sample::quiet().usage.logins.remove(0);
+        login.windows.truncate(1);
+        login.windows[0].left = (week[0] / 10) as u8;
+        login.windows[0].resets = resets;
+        login.week = Some(Curve {
+            read: NOW,
+            step: HOUR,
+            past: vec![week[0]],
+            ahead: week[1..].to_vec(),
+        });
+        (login.read, login.day) = (Some(NOW), None);
+        login
+    }
+
+    fn word(login: &Login, now: Secs) -> Option<String> {
+        lasts(login, None, now).unwrap().lasts.word(now)
+    }
+
+    #[test]
+    fn a_login_lasts_until_its_forecast_is_empty_or_past_its_reset() {
+        let resets = Some(NOW + 6 * DAY);
+        let fast = login(&[210, 90, 0], resets);
+        assert_eq!(word(&fast, NOW).as_deref(), Some("~1h45"));
+        assert_eq!(word(&fast, NOW + 8 * 60).as_deref(), Some("~1h35"));
+        assert_eq!(word(&fast, NOW + LATE + 1), None, "the reading is old");
+
+        let soon = Some(NOW + 2 * HOUR);
+        let saved = login(&[210, 90, 1_000], soon);
+        assert_eq!(word(&saved, NOW).as_deref(), Some("lasts"));
+        let unused = login(&[640; 105], resets);
+        assert_eq!(word(&unused, NOW).as_deref(), Some("lasts"));
+        assert_eq!(word(&login(&[640], resets), NOW), None, "it is on hold");
+
+        // The curve ends after 104 hours, with 16.8% or 58.4% left.
+        let steady = |used: u16, resets| {
+            let week: Vec<_> = (0..=104).map(|hour| 1_000 - hour * used).collect();
+            word(&login(&week, resets), NOW).unwrap()
+        };
+        assert_eq!(steady(8, resets), "~5d");
+        assert_eq!(steady(4, resets), "lasts");
+        assert_eq!(steady(4, None), "~10d");
+    }
+
+    #[test]
+    fn the_limit_that_ends_first_counts() {
+        let resets = NOW + 3 * DAY;
+        let mut login = login(&[430, 400, 370], Some(resets));
+        let window = |name: &str, left, only| Window {
+            name: name.into(),
+            left,
+            resets: Some(NOW + 4 * HOUR),
+            only,
+        };
+        let first = |login: &Login, family| {
+            let first = lasts(login, family, NOW).unwrap();
+            (first.window.name.clone(), first.lasts)
+        };
+        let week = "Week".to_owned();
+        assert!(matches!(first(&login, None), (name, Lasts::Until(_)) if name == week));
+
+        login.windows.push(window(FIVE_HOURS, 8, None));
+        login.day = Some(Curve {
+            read: NOW,
+            step: HOUR / 4,
+            past: vec![120, 80],
+            ahead: vec![40, 0],
+        });
+        let until = Lasts::Until(NOW + HOUR / 2);
+        assert_eq!(first(&login, None), (FIVE_HOURS.into(), until));
+
+        // A model with a limit of its own can end sooner on the same login.
+        let fable = Some(Family::Fable);
+        login.windows.push(window("Fable week", 0, fable));
+        assert_eq!(first(&login, Some(Family::Opus)).0, FIVE_HOURS);
+        let empty = Lasts::Empty(Some(NOW + 4 * HOUR));
+        assert_eq!(first(&login, fable), ("Fable week".into(), empty));
+        login.windows[2].left = 5;
+        assert_eq!(first(&login, fable).0, FIVE_HOURS);
+        login.windows.remove(1);
+        assert_eq!(first(&login, fable), ("Fable week".into(), Lasts::Unknown));
+
+        login.windows.clear();
+        assert_eq!(lasts(&login, None, NOW), None, "it is paid by use");
+    }
+
     // Finding 5. [usage.line]
     #[test]
     fn a_session_limit_names_the_retry_without_promising_a_reset() {
@@ -302,6 +502,12 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn how_long_a_login_lasts_fits_in_five_cells(secs in 0..60 * DAY) {
+            let word = roughly(secs);
+            prop_assert!(word.width() <= 5 && !word.contains("~0"), "{word}");
+        }
+
         #[test]
         fn every_line_fits_in_a_narrow_pane(
             outlook in outlooks(),
