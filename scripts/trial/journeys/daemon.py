@@ -66,8 +66,10 @@ def asked_while_away(home):
     me.misses("The daemon isn't running")
     allowed = comes(lambda: len([r for r in home.calls("step") if r["step"] == "say"]) == 2, 30)
     me.picture("asked")
-    why = [r["rationale"] for s in sessions for r in json.loads(home.ask(f"/v1/tasks/{s}/approvals"))["approvals"]]
-    home.check(allowed, f"the person has to answer what a judge would have allowed: {why}")
+    if not allowed:
+        why = [r.get("rationale") or r["state"] for s in sessions
+               for r in json.loads(home.ask(f"/v1/tasks/{s}/approvals"))["approvals"]]
+        home.check(False, f"the person has to answer what a judge would have allowed: {why}")
     home.check(len(home.calls("judge answers")) == 2, "each request needs exactly one judgment")
     manual = [r for r in home.calls("answered") if r["command"] == "make check-manual"]
     home.check(len(manual) == 1 and not manual[0]["choice"].startswith("Yes"), "the person's refusal was lost")

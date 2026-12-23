@@ -112,7 +112,7 @@ impl Setting {
             }
             Self::OtherClients => "When no login of the session's own client has room.",
             Self::RenewSignIns => {
-                "In Vapor Browser, at least a week before the latest end date for a Claude sign-in."
+                "For Claude in Vapor Browser, at least a week before the latest end date."
             }
         }
     }
