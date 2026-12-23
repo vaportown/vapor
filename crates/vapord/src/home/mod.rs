@@ -125,7 +125,13 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::Summaries { on } => sessions::set_summaries(state, on).await,
         // [`act`] knows which screen asks, so it has done this.
         HomeRequest::Look { .. } => Ok(HomeReply::Done),
-        HomeRequest::Show { from } => crate::rex_link::show(state, from).await,
+        HomeRequest::Show { from, folder } => {
+            // First, so that the prompt has the folder when the person arrives.
+            if let Some(folder) = folder {
+                models::typed_in(state, folder);
+            }
+            crate::rex_link::show(state, from).await
+        }
     };
     result.unwrap_or_else(|no| HomeReply::Refused {
         why: no.0,

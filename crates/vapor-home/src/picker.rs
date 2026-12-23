@@ -1,17 +1,19 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What a prompt will start: the choice line, the board of clients and models, and the lists
-//! of names and folders that take the board's place.
+//! What a prompt will start: the choice line, the board of clients and models with what the
+//! chosen one has left, and the lists of names and folders that take the board's place.
 
 use crate::cursor::{Field, Typed};
 use crate::names::{Word, last, words};
-use crate::view::{CHOICE, Code, Cx, Key, Line, Piece, Tap, Tone, cut};
+use crate::view::{CHOICE, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
 use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthStr;
 use vapor_core::choice;
 use vapor_core::usage_outlook::{client_left, when};
-use vapor_proto::home::{Choice, Client, Effort, Family, Home, Model, ModelRow, Room, Target};
+use vapor_proto::home::{
+    Choice, Client, Effort, Family, Home, Login, LoginState, Model, ModelRow, Room, Target, Window,
+};
 
 /// From this width on, the board has a column for usage and names the exact release.
 const WIDE: u16 = 75;
@@ -70,7 +72,7 @@ pub(crate) struct Pick {
     target: Option<Target>,
     /// The level they asked for. It stays while they look at a model that lacks it.
     effort: Option<Effort>,
-    folder: Option<String>,
+    pub(crate) folder: Option<String>,
 }
 
 /// The last different choices that can be made again, newest first. The default isn't one of
@@ -99,6 +101,15 @@ impl Pick {
             target: Some(choice.target),
             effort: choice.effort,
             folder: choice.folder.clone(),
+        }
+    }
+
+    /// What a start leaves for the next prompt: its folder. The daemon needs a moment to put
+    /// that first in its list, and the next Enter may come sooner.
+    pub(crate) fn after(started: &Choice) -> Self {
+        Self {
+            folder: started.folder.clone(),
+            ..Self::default()
         }
     }
 
@@ -576,6 +587,79 @@ pub(crate) fn board(pick: &Pick, home: &Home, cx: &Cx, text: bool, me: Option<&s
     lines
 }
 
+/// What the chosen model has left, for the column beside the board: the logins that can start
+/// it, in the order in which Vapor uses them.
+pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
+    let choice = pick.choice(home);
+    let mut lines = vec![Line::new("", vec![Piece::new(Tone::Title, words(&choice))])];
+    let about = |text: &str| {
+        let rows = wrap(text, cx.width.into(), 0).into_iter();
+        rows.map(|row| Line::new("", vec![Piece::new(Tone::Dim, row)]))
+    };
+    let Target::Model(family) = choice.target else {
+        lines.extend(about(
+            "A manager picks the models and keeps the work going.",
+        ));
+        return lines;
+    };
+    let release = find(home, family).and_then(|m| m.release.as_deref());
+    let release = release.map(|id| Piece::new(Tone::Dim, id));
+    lines[0].right.extend(release);
+
+    let logins = home.usage.logins.iter();
+    let logins: Vec<_> = logins.filter(|login| can_start(login, family)).collect();
+    let names: Vec<_> = logins.iter().map(|login| &*login.name).collect();
+    let who = match (refusal(pick, home, cx), &names[..]) {
+        (Some(why), _) => why,
+        (None, []) if pays(family) => "You pay for each use, so it has no limit.".into(),
+        (None, []) if family == Family::Local => "It runs here, so it has no limit.".into(),
+        (None, []) => String::new(),
+        (None, [only]) => format!("Uses {only}."),
+        (None, [first, then @ ..]) => format!("Uses {first} first, then {}.", then.join(", then ")),
+    };
+    lines.extend(about(&who));
+    for login in logins {
+        lines.push(Line::blank());
+        lines.extend(login_rows(login, family, cx));
+    }
+    lines
+}
+
+/// The limits of a login that count for this model, the one for every model first.
+fn limits(login: &Login, family: Family) -> impl Iterator<Item = &Window> {
+    let counts = move |limit: &&Window| limit.only.is_none_or(|only| only == family);
+    login.windows.iter().filter(counts)
+}
+
+fn can_start(login: &Login, family: Family) -> bool {
+    let open = matches!(login.state, LoginState::Ready | LoginState::Unknown);
+    open && login.client == family.client() && limits(login, family).all(|limit| limit.left > 0)
+}
+
+/// A row for each limit. The login's name takes the place of the first one's.
+fn login_rows(login: &Login, family: Family, cx: &Cx) -> Vec<Line> {
+    let dim = |text: String| Piece::new(Tone::Dim, text);
+    let row = |limit: &Window| {
+        let back = limit.resets.map(|at| when(at, cx.now, cx.utc_offset));
+        let mut right = Vec::from_iter(back.map(|at| dim(format!("resets {at}   "))));
+        right.push(Piece::new(Tone::Text, format!("{}%", limit.left)));
+        Line::new("", vec![dim(limit.name.clone())]).right(right)
+    };
+    let mut rows: Vec<_> = limits(login, family).map(row).collect();
+    if rows.is_empty() {
+        rows.push(Line::default().right(vec![dim("not read yet".into())]));
+    }
+    let head = &mut rows[0];
+    head.left = vec![Piece::new(Tone::Text, &*login.name)];
+    let many = if login.sessions == 1 { "" } else { "s" };
+    let sessions = dim(format!("   {} session{many}", login.sessions));
+    let all = width(&head.left) + sessions.width() + 2 + width(&head.right);
+    if login.sessions > 0 && all <= usize::from(cx.width) {
+        head.left.push(sessions);
+    }
+    rows
+}
+
 /// What stands at the end of a client's row.
 fn note(row: &ModelRow, target: Target, home: &Home, cx: &Cx) -> Option<Piece> {
     let chosen = row
@@ -886,7 +970,7 @@ pub(crate) mod tests {
         let me = Some("/Users/me");
         assert_eq!(short("/Users/me", me), "~");
         assert_eq!(short("/Users/me/src/api", me), "~/src/api");
-        assert_eq!(short("/Users/mean/api", me), "/Users/mean/api");
+        assert_eq!(short("/Users/mean", me), "/Users/mean");
         assert_eq!(
             tail("~/src/vapor/lanes/prompt", 24),
             "~/src/vapor/lanes/prompt"

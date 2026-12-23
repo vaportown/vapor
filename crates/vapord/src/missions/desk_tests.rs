@@ -187,7 +187,7 @@ impl Hands for Stand {
     fn reopen(&self, session: &str, key: &str, prompt: Option<String>) -> Result<String, No> {
         let task = self.state.get_task(session).unwrap();
         if ended(&task).is_some() {
-            if mission_receipts::runs(&self.state.effective_home_dir(), session) {
+            if !mission_receipts::allow(&self.state.effective_home_dir(), session).unwrap() {
                 return Err(No::new(Refusal::Failed, "This session is still closing."));
             }
             self.change(session, |task| {
@@ -205,6 +205,7 @@ impl Hands for Stand {
         if self.world().running.contains(session) {
             return Settled::Started(session.into());
         }
+        mission_receipts::fence(&self.state.effective_home_dir(), session);
         self.change(session, |task| task.state = TaskState::Failed);
         Settled::Never
     }
@@ -814,7 +815,7 @@ async fn settling_a_mission_closes_the_unclaimed_pane_only() {
 #[test]
 fn a_pause_on_either_side_of_the_reply_settles_only_an_unstarted_pane() {
     for (started, early) in [(false, true), (true, true), (false, false), (true, false)] {
-        let bed = Bed::new();
+        let mut bed = Bed::new();
         let id = bed.start("Uploads");
         let start = bed.pending_start();
         bed.stand.world().stuck = !started;
@@ -836,10 +837,41 @@ fn a_pause_on_either_side_of_the_reply_settles_only_an_unstarted_pane() {
         if !early {
             pause();
         }
+        if !early && !started {
+            let settle = bed
+                .desk
+                .look(bed.clock())
+                .unwrap()
+                .into_iter()
+                .find(|task| {
+                    matches!(
+                        task,
+                        Task::Do {
+                            what: Do::Settle { .. },
+                            ..
+                        }
+                    )
+                })
+                .expect("settle the paused opening");
+            let _lost = bed.desk.carry_out(&settle, bed.clock());
+            bed.restart();
+        }
         bed.run();
         assert_eq!(bed.stand.world().running.contains(&start.key()), started);
         let stage = if started { Stage::Open } else { Stage::Queued };
         assert_eq!(bed.worker(&id).stage, stage);
+        assert_eq!(bed.worker(&id).failed, 0, "a pause isn't a failed start");
+        bed.db()
+            .set_mission(
+                &bed.desk.state.host_id().0,
+                &id,
+                MissionAct::Resume,
+                bed.now(),
+            )
+            .unwrap();
+        bed.run();
+        assert_eq!(bed.worker(&id).stage, Stage::Open);
+        assert_eq!(bed.panes().len(), 1);
     }
 }
 
