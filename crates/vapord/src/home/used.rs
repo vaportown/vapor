@@ -99,17 +99,15 @@ pub(crate) async fn keep(state: DaemonState) {
 }
 
 /// Adds what a turn of a manager used, or that nobody knows. Such a turn keeps no conversation,
-/// so there is no file to read. `key` is another one for every run of a client.
+/// so there is no file to read. A turn that runs again on another login begins at another time.
 pub(crate) fn add_turn(
     state: &DaemonState,
-    mission: &str,
-    key: &str,
+    (mission, turn, now): (&str, u64, Secs),
     provider: ProviderKind,
     used: Option<&[(String, used::Tokens)]>,
 ) {
-    let now = DaemonState::now_secs();
     let answer = |model: &str, tokens| UsedAnswer {
-        id: used::id("manager", &format!("{mission}/{key}/{model}")),
+        id: used::id("manager", &format!("{mission}/{turn}/{now}/{model}")),
         day: day(now, offset(now)),
         client: client(provider),
         model: model.into(),
