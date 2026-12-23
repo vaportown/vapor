@@ -147,6 +147,13 @@ fn week(usage: Option<&UsageSnapshot>, now: u64) -> (BasisPoints, Option<u64>) {
     })
 }
 
+/// Claude can verify a page that shows only the five-hour meter.
+fn verified_week(report: &ClaudeUsageReport, now: u64) -> Option<&vapor_proto::QuotaWindow> {
+    report.snapshot.weekly.as_ref().filter(|week| {
+        report.reset_meter_verified && week.resets_at_secs.is_some_and(|at| at > now)
+    })
+}
+
 /// Several sessions use a few percent between two readings.
 fn nearly_empty(used: BasisPoints, sessions: u32) -> bool {
     used.0 >= if sessions > 1 { 9_700 } else { 9_900 }
@@ -476,21 +483,30 @@ impl DaemonState {
         self.reset_browser().ok_or(Stop::Page(Problem::NoBrowser))?;
         let (id, now) = (&row.id, Self::now_secs());
         let ends = self.usage_notes().offer(id, now).map(|(ends, _)| ends);
-        let (org, usage, within) = if by == ClaimRequester::Person {
+        let (org, before, within) = if by == ClaimRequester::Person {
             let org = self.signed_in(row, bin).await.ok_or(Stop::NoAnswer)?;
-            (org, row.usage.clone(), PERSON_WITHIN)
+            let before = row
+                .usage
+                .as_ref()
+                .map_or(BasisPoints::FULL, |usage| week(Some(usage), now).0);
+            (org, before, PERSON_WITHIN)
         } else {
             self.may_claim(row)?;
             let ends = ends.ok_or(Stop::Page(Problem::NoOffer))?;
             // The pool's numbers can be minutes old, and a reset can't be taken back.
-            let read = self.read_login(row, bin).await;
-            let exact = read.filter(|(_, report)| report.reset_meter_verified);
-            let (org, report) = exact.ok_or(Stop::NoAnswer)?;
-            let week = week(Some(&report.snapshot), now);
-            if !due(week, row.active_sessions, ends, now, utc_offset) {
+            let (org, report) = self.read_login(row, bin).await.ok_or(Stop::NoAnswer)?;
+            let now = Self::now_secs();
+            let week = verified_week(&report, now).ok_or(Stop::NoAnswer)?;
+            if !due(
+                (week.used, week.resets_at_secs),
+                row.active_sessions,
+                ends,
+                now,
+                utc_offset,
+            ) {
                 return Err(Stop::NotDue);
             }
-            (org, Some(report.snapshot), VISIT_WITHIN)
+            (org, week.used, VISIT_WITHIN)
         };
         let journal = self.reset_journal();
         let press = move |visit: &Visit<'_>| visit.claim(&journal, ends, by);
@@ -511,7 +527,6 @@ impl DaemonState {
         self.resets().note(id, |seen| seen.look = 0);
         settle(self, &key(ASK, id));
         crate::home::touch(self);
-        let before = usage.map_or(BasisPoints::FULL, |usage| week(Some(&usage), now).0);
         let (state, row, bin) = (self.clone(), row.clone(), bin.to_owned());
         crate::spawn_background(async move { state.confirm(&row, &org, before, &bin).await });
         Ok(())
@@ -525,11 +540,13 @@ impl DaemonState {
             let Some((payer, report)) = self.read_login(row, bin).await else {
                 continue;
             };
-            let mut usage = report.snapshot;
-            let used = week(Some(&usage), Self::now_secs()).0;
-            if payer != org || used.0 > before.0 / 2 {
+            let Some(week) = verified_week(&report, Self::now_secs()) else {
+                continue;
+            };
+            if payer != org || week.used.0 > before.0 / 2 {
                 continue;
             }
+            let mut usage = report.snapshot;
             let more = self.usage_notes().offer(&row.id, Self::now_secs());
             usage.earned_reset_available = more.is_some();
             let Some(revision) = self.ledger().read().await.account_revision(&row.id) else {
