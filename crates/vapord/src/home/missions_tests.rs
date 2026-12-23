@@ -325,10 +325,12 @@ async fn asking_twice_for_a_check_is_one_check() {
     };
     db.edit_mission(&id, &edit, Author::Person, None, now + 60)
         .unwrap();
-    assert_eq!(look(&db, &id, now + 60, None), 2);
+    let later = now + 600;
+    assert_eq!(look(&db, &id, later, None), 3, "the edit is news");
+    assert_eq!(look(&db, &id, later, Some(later + day)), 3);
     assert_eq!(mission().check_at, Some(run));
     check_now(&db, &id, run).unwrap();
-    assert_eq!(look(&db, &id, run, None), 3);
+    assert_eq!(look(&db, &id, run, None), 4);
 }
 
 // [missions.next-check]
