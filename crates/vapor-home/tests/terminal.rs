@@ -498,8 +498,11 @@ fn an_extra_frame_reports_the_step_and_the_rows_that_changed() {
 fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration>) {
     let folder = tempfile::tempdir().unwrap();
     let [kept, saved] = ["kept.json", "screen.json"].map(|name| folder.path().join(name));
-    // A wide pane also shows what 40 sessions did last. The daemon sends that each time.
-    let role = if cols < 100 { "busy" } else { "many" };
+    let (role, live) = if cols < 100 {
+        ("busy", COMMAND)
+    } else {
+        ("many", SAID)
+    };
     keep_screen(role, cols, rows, &kept);
     let kept = std::fs::read(&kept).unwrap();
     let (mut program, mut first, mut keys) = (Vec::new(), Vec::new(), Vec::new());
@@ -513,10 +516,12 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
         window.until("a frame", |w| w.frames() > 0);
         first.push(start.elapsed());
         window.until("the questions", |w| w.count("a=q") == 1);
+        // The daemon restores words missing from the saved screen in a frame of its own.
+        // Wait for that frame before timing the first key.
+        window.until_shown(live);
         // Letters change one row, and what comes after them changes nearly every row.
         let mut steps: Vec<Vec<u8>> = b"Fix the up".iter().map(|c| vec![*c]).collect();
         if role == "many" {
-            window.until_shown(SAID);
             // The preview follows the highlight, and then the pointer.
             steps.extend([b"\x1b[B", b"\x1b[B", b"\x1b[B", b"\x1b[A", b"\x1b[A"].map(Vec::from));
             let [login, mission, request] = ["Claude B", "Keep the test", "Rotate the signing"]

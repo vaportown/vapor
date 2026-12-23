@@ -803,7 +803,7 @@ impl Approver {
     /// withdraws it. `untouched` says that nobody has used the menu in the terminal.
     pub(crate) fn person_key(
         &mut self,
-        now: Instant,
+        now: impl FnOnce() -> Option<u64>,
         frame: ApprovalFrame<'_>,
         untouched: bool,
         modes: &TermModes,
@@ -2434,7 +2434,7 @@ mod tests {
             let frame = ApprovalFrame::Visible(&menu, Duration::from_secs(1));
             assert!(
                 rig.approver
-                    .person_key(rig.start, frame, true, &rig.modes)
+                    .person_key(|| Some(0), frame, true, &rig.modes)
                     .is_none()
             );
             assert!(rig.approver.offered_menu().is_none());

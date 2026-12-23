@@ -945,11 +945,12 @@ fn what_arrives_does_not_change_what_the_person_does() {
     press(&mut queue, &now, &[Code::Char('B')]);
     assert!(first_row(&queue, &now).starts_with(">Name the new page"));
     assert!(draw(&queue, &now, WIDE).contains("_AB"));
-    // The question reads differently. The answer so far stays.
+    // Even if the title stays the same, a new version ends the old question.
     now.needs[1].seen = "2".into();
     now.needs[1].text = "What should the tab be called?".into();
     queue.changed(&now, &cx(WIDE));
     assert!(draw(&queue, &now, WIDE).contains("_AB"));
+    assert_eq!(press(&mut queue, &now, &[Code::Enter]), Did::Done);
     // Someone else answered it. The next one takes text too, but gets nothing by itself.
     now.needs = vec![Need {
         id: "other".into(),
@@ -961,6 +962,47 @@ fn what_arrives_does_not_change_what_the_person_does() {
     assert!(draw(&queue, &now, WIDE).contains("_ABC"));
     press(&mut queue, &now, &[Code::Esc, Code::Char('D')]);
     assert!(draw(&queue, &now, WIDE).contains("_D"));
+}
+
+// [queue.answer-once] [queue.changed]
+#[test]
+fn a_replacement_that_also_takes_text_cannot_take_the_open_answer() {
+    for (question, first) in [(name(), "Page"), (store(), "")] {
+        let mut now = home([question]);
+        let mut queue = entered(&now);
+        if now.needs[0].reply != Reply::Text {
+            tap(&mut queue, &now, "Other…");
+        }
+        if !first.is_empty() {
+            queue.paste(first, &now, &cx(WIDE));
+        }
+        let old = now.needs[0].from.clone();
+        let next = &mut now.needs[0];
+        next.seen = "2".into();
+        next.from = "Name the tab".into();
+        next.text = "What should the tab be called?".into();
+        queue.changed(&now, &cx(WIDE));
+        assert!(first_row(&queue, &now).contains(&old));
+        assert_eq!(queue.paste("s", &now, &cx(WIDE)), Did::Done);
+        assert_eq!(press(&mut queue, &now, &[Code::Enter]), Did::Done);
+        let shown = draw(&queue, &now, WIDE);
+        assert!(shown.contains("Esc closes this.") && shown.contains(&format!("_{first}s")));
+        press(&mut queue, &now, &[Code::Esc]);
+        assert!(first_row(&queue, &now).contains("Name the tab"));
+        if now.needs[0].reply != Reply::Text {
+            tap(&mut queue, &now, "Other…");
+        }
+        assert_eq!(press(&mut queue, &now, &[Code::Enter]), Did::Done);
+        queue.paste("Tabs", &now, &cx(WIDE));
+        assert_eq!(
+            press(&mut queue, &now, &[Code::Enter]),
+            ask(HomeRequest::Answer {
+                need: now.needs[0].id.clone(),
+                seen: "2".into(),
+                given: Given::Text("Tabs".into()),
+            })
+        );
+    }
 }
 
 #[test]
@@ -1000,6 +1042,39 @@ fn only_the_persons_own_words_are_saved() {
     before.needs.remove(0);
     queue.changed(&before, &cx(WIDE));
     assert_eq!(queue.save(), Value::Object(serde_json::Map::new()));
+}
+
+// [queue.answer-once]
+#[test]
+fn a_saved_answer_only_returns_to_the_same_question_and_version() {
+    let before = home([name()]);
+    let mut queue = entered(&before);
+    queue.paste("Pages", &before, &cx(WIDE));
+    let saved = queue.save();
+    let mut replacement = name();
+    replacement.seen = "2".into();
+    let after = home([replacement]);
+
+    // The person resumed writing before the daemon sent the replacement.
+    let mut resumed = Queue::default();
+    resumed.restore(saved.clone());
+    resumed.enter(From::Above, &before, &cx(WIDE));
+    resumed.changed(&after, &cx(WIDE));
+    assert!(draw(&resumed, &after, WIDE).contains("_Pages"));
+    assert_eq!(press(&mut resumed, &after, &[Code::Enter]), Did::Done);
+
+    // Or the replacement is already there. No draft should appear on it.
+    let unversioned = serde_json::json!({"name": {"text": "Pages", "folds": [], "at": 5}});
+    for (saved, now) in [(saved, &after), (unversioned, &before)] {
+        let mut queue = Queue::default();
+        queue.restore(saved);
+        // A saved screen can draw before the first update from the daemon.
+        assert!(!draw(&queue, now, WIDE).contains("Pages"));
+        queue.changed(now, &cx(WIDE));
+        queue.enter(From::Above, now, &cx(WIDE));
+        assert_eq!(press(&mut queue, now, &[Code::Enter]), Did::Done);
+        assert!(!queue.save().to_string().contains("Pages"));
+    }
 }
 
 // ---- On the whole screen ----
