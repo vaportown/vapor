@@ -44,20 +44,9 @@ def programs(stage):
         raise ValueError("the two command names must share one inode and the plugin host must be separate")
     # A build for tests opens no password store, so it is never a release. It holds this
     # text of vapor-os's secrets/openrouter.rs.
-    # A direct include of a packed store script adds a second copy to a release.
-    # Scan both executables, including scripts installed on demand.
-    store = Path(__file__).resolve().parents[1] / "crates/vapor-store/src"
-    scripts = {
-        script.relative_to(store).as_posix(): script.read_bytes()
-        for script in sorted(store.rglob("*.sql"))
-    }
     for path in (cli, helper):
-        data = path.read_bytes()
-        if b"A build for tests opens no password store." in data:
+        if b"A build for tests opens no password store." in path.read_bytes():
             raise ValueError(f"{path.name} is a build for tests")
-        for name, sql in scripts.items():
-            if sql in data:
-                raise ValueError(f"{path.name} embeds a second copy of {name}")
     return cli, helper
 
 

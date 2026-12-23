@@ -26,6 +26,7 @@ use vapor_proto::{
 };
 use vapor_providers::host_identity::local_enrollment;
 use vapor_providers::mission_receipts;
+use vapor_providers::rex_recovery::Checkpoint;
 use vapor_search::history::scrub;
 
 /// A session to start in the background.
@@ -606,8 +607,13 @@ pub(crate) async fn reopen(
         }
         rex_link::ready(&state).await?;
         allow(&state, &id, &key).await?;
-        let change = |task: &mut TaskRecord| open_again(task, &key, prompt);
+        let run = state.saved_run(&task).await;
+        let change = |task: &mut TaskRecord| open_again(task, &key, prompt, run.as_ref());
         state.change_session(&id, change).await;
+        if let Some(run) = run {
+            // From here on the session's own record says how it goes on.
+            state.spend_run(run).await;
+        }
         let task = state.get_task(&id).ok_or_else(unknown)?;
         launch(&state, &task, old).await?;
         Ok(id)
@@ -699,15 +705,26 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
     Ok(Some(task.id))
 }
 
-fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
+/// `run` is what the last wrapper of a lost session saved.
+fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>, run: Option<&Checkpoint>) {
     // A person reopening a session uses a random key and sends no prompt.
     let managed = prompt.is_some() && matches!(mission_of(task), Some((_, Role::Worker)));
+    // An opening whose wrapper saved nothing leaves its options to the next one.
+    let unsaved = task.session_id.is_none() || task.facets.contains_key(LOST_FACET);
+    let last = task.facets.get(RESUME_FACET).filter(|_| unsaved);
+    let options = match run {
+        Some(run) => Some(json!(run.options)),
+        None => last.and_then(|resume| resume.get("options")).cloned(),
+    };
     let conversation = task.facets.get(NATIVE_SESSION_FACET);
     let resume = conversation.and_then(|known| {
         let (id, account) = (known["id"].as_str()?, known["account_id"].as_str()?);
         let mut resume = json!({"id": id, "account_id": account});
         if let Some(prompt) = prompt {
             resume["prompt"] = prompt.into();
+        }
+        if let Some(options) = options {
+            resume["options"] = options;
         }
         Some(resume)
     });

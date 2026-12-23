@@ -78,7 +78,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let opts = parse(args)?;
     if opts.help {
         println!(
-            "{USAGE}\n\n  --check      Say whether a newer release is available; install nothing\n  --channel    Follow stable (default) or beta releases\n  --version X  Install release X\n  --yes        Install without asking\n  --rollback   Go back to the newest kept older release"
+            "{USAGE}\n\n  --check      Say whether a newer release is available; install nothing\n  --channel    Follow stable (default) or beta releases\n  --version X  Install release X\n  --yes        Install without asking\n  --rollback   Return to a previous release and pause automatic installs"
         );
         return Ok(0);
     }
@@ -98,9 +98,17 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let channel = opts.channel.unwrap_or(ctx.settings.channel);
     if opts.rollback {
         let blocked = blocked_releases(&ctx, channel).await;
-        let (from, to) = blocking(ctx.clone(), move |u| u.rollback(&blocked)).await?;
+        let (from, to, paused) =
+            blocking(ctx.clone(), move |u| u.manual_rollback(&blocked)).await?;
         record_switch(&from, &to, UpdateMethod::Manual);
-        println!("Rolled back from Vapor {from} to {to}.");
+        if paused {
+            println!("Vapor stays at {to} until you run `vapor update`.");
+        } else {
+            eprintln!(
+                "Vapor returned to {to} but couldn't pause automatic updates. Set `mode = \"notify\"` under `[update]` in {} and run `vapor daemon restart`.",
+                ctx.config_dir.join("config.toml").display()
+            );
+        }
         report_daemon(&to).await;
         return Ok(0);
     }
@@ -170,7 +178,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             }
             if opts.check_only {
                 println!(
-                    "Run `vapor update --rollback` to go back to the newest kept older release."
+                    "Run `vapor update` to go back and keep your update settings. To pause automatic installs as well, run `vapor update --rollback`."
                 );
                 return Ok(0);
             }

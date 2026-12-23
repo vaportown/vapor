@@ -57,12 +57,12 @@ fn it_shows_only_the_next_thing() {
         ..here(SignedIn, SignedIn, NotInstalled)
     };
     let list = [
-        "Add a harness to start your first session.",
+        "Add a login to start your first session.",
         "> Add Claude Code and Codex",
         "Claude Code  signed in  Add",
         "Codex        signed in  Add",
         "Antigravity  not installed  Install",
-        "Adding a harness starts a small Vapor service that runs while you are logged in to this \
+        "Adding a login starts a small Vapor service that runs while you are logged in to this \
          computer.",
     ];
     assert_eq!(shown(&new, found.clone()), list);
@@ -401,7 +401,7 @@ fn the_list_follows_what_the_person_does_elsewhere() {
     stage.finds(here(NotInstalled, SignedOut, NotInstalled));
     stage.later();
     let list = [
-        "Add a harness to start your first session.",
+        "Add a login to start your first session.",
         "Sign in to Codex",
         "Claude Code  not installed  Install",
         "> Codex        not signed in  Sign in",
