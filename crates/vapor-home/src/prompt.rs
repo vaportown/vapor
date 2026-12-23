@@ -1442,11 +1442,11 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("@hi enter", "Opus high"),
             ("@u enter", "Opus max Ultra"),
             ("@ultracode enter", "Opus max Ultra"),
-            ("@l space @u enter", "Opus max Ultra"),
-            ("@u space @x enter", "Opus xhigh Ultra"),
-            ("@u space @l enter", "Opus low"),
-            ("@a space @p space @u enter", "Astra max Ultra"),
-            ("@a space @u space @p enter", "Astra persistent"),
+            ("@low space @u enter", "Opus max Ultra"),
+            ("@ultra space @x enter", "Opus xhigh Ultra"),
+            ("@ultra space @l enter", "Opus low"),
+            ("@astra space @persistent space @u enter", "Astra max Ultra"),
+            ("@astra space @ultra space @p enter", "Astra persistent"),
             ("tab left enter", "Fable max"),
             ("tab right enter", "Sonnet max"),
             ("tab down enter", "Sol max"),
@@ -2333,13 +2333,18 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.tap("Ctrl+S default");
         assert!(matches!(&t.sent[..], [HomeRequest::SetDefault { .. }]));
         t.press("esc");
-        // A name in the list, and the choice line while a name is typed.
+        // A name in the list, and the choice line while a name is typed. Esc brought back the
+        // choice from before the board, which had Ultra, so the next level is the lowest.
         t.press("@s");
         t.tap("Sonnet");
-        assert!(t.line().starts_with("Claude  Sonnet"), "{}", t.line());
+        assert!(
+            t.line().starts_with("Claude  Sonnet  max  Ultra"),
+            "{}",
+            t.line()
+        );
         t.press("@t");
-        t.tap("xhigh");
-        assert!(t.line().starts_with("Codex  Terra  max"), "{}", t.line());
+        t.tap("max");
+        assert!(t.line().starts_with("Codex  Terra  low "), "{}", t.line());
         assert_eq!(t.text(), TEXT);
     }
 
