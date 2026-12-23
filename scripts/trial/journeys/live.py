@@ -33,7 +33,8 @@ def each_client(home):
     home.set("reports", True)
     home.begin()
     home.plan(**{
-        "Sort the menu": [["counts", "sort-menu", 1, 4], ["runs", "cargo test --workspace -- zebra", 900]],
+        # A workflow has words of its own, so it isn't in the number.
+        "Sort the menu": [["counts", "sort-menu", 1, 4], ["helpers", [["Check the photos", 900]]], ["runs", "cargo test --workspace -- zebra", 900]],
         "Name the page": [["leaves", "npm run serve"], ["runs", "npm run build -- --mode zebra", 900]],
         "Turn the photos": [["counts", "Photo", 2, 5], ["leaves", "make serve"], ["runs", "go vet ./zebra/...", 900]]})
     me = home.screen()
@@ -54,9 +55,17 @@ def each_client(home):
     until(lambda: under(me, "Sort the menu").startswith("git push"), lambda: f"the workflow is over, and the row says {under(me, 'Sort the menu')}")
     home.tell("Turn the photos", "steps", steps=[["counts", "Photo", 5, 5], ["say", "All of them stand upright."], ["wait"]])
     me.misses("Steps ", "go vet")
-    # A client dies during its command, and its record never says how that ended.
+
+    # A client shortens its conversation, and nothing else goes on until it is through.
+    for title, words in (("Sort the menu", "Compacting conversation"), ("Name the page", "Compacting context")):
+        home.tell(title, "steps", steps=[["work", 900, words]])
+        until(lambda: under(me, title) == "Compacting its conversation", lambda: f"under “{title}” stands “{under(me, title)}” while it compacts")
+    me.picture("compacting")
+    home.tell("Name the page", "steps", steps=[["runs", "npm run lint", 900]])
+    says(me, "Name the page", "npm run lint")
+    # It dies during its command, and its record never says how that ended.
     os.kill(home.client("Name the page")["pid"], signal.SIGKILL)
-    me.misses("npm run build")
+    me.misses("npm run lint")
     me.picture("after")
 
 
@@ -71,7 +80,7 @@ def two_moves(home):
     home.start_session("Fix the upload", "opus", "max")
     left = ["ben", "cem"]
     for n in (1, 2):
-        to = until(lambda: next((name for name in left if under(me, "Fix the upload") == f"Switching to {name}"), None),
+        to = until(lambda: next((name for name in left if re.fullmatch(rf"Switching to {name}(@example.com)?", under(me, "Fix the upload"))), None),
                    lambda: f"no move number {n}, but “{under(me, 'Fix the upload')}”", 60)
         home.say("moves to", to)
         me.picture(f"move-{n}")

@@ -94,6 +94,17 @@ impl Bed {
         self.append(&format!(".codex/sessions/2026/12/22/{name}"), &row);
     }
 
+    /// A wrapper says what its client's terminal shows.
+    async fn sees(&self, wrapper: &str, sight: Value) {
+        let request = Request::put(format!("/v1/sessions/{wrapper}/sight"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(sight.to_string()))
+            .unwrap();
+        let router = crate::http::router(self.state.clone());
+        let answer = router.oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+    }
+
     /// These sessions have a tile.
     pub(crate) fn look(&self, screen: Option<Peer>, tiles: &[&str]) {
         self.shows(screen, tiles, &[]);
@@ -873,17 +884,9 @@ async fn what_only_the_terminal_shows_comes_from_its_wrapper() {
     bed.put(a);
     bed.calls(TALK, "Bash", json!({"command": "cargo test"}));
     let mut screen = Screen::open(&bed, None).await;
-    let says = async |wrapper: &str, sight: serde_json::Value| {
-        let request = Request::put(format!("/v1/sessions/{wrapper}/sight"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(sight.to_string()))
-            .unwrap();
-        let router = crate::http::router(bed.state.clone());
-        let answer = router.oneshot(request).await.unwrap();
-        assert_eq!(answer.status(), StatusCode::NO_CONTENT);
-    };
-    says("wrapper", json!({"beside": 3})).await;
-    says("another", json!({"beside": 7, "runs": "make"})).await;
+    bed.sees("wrapper", json!({"beside": 3})).await;
+    bed.sees("another", json!({"beside": 7, "runs": "make"}))
+        .await;
     bed.shows(None, &[], &["a"]);
     assert!(screen.next().await);
     let does = |what: &str| Live::Doing(what.into());
@@ -894,7 +897,8 @@ async fn what_only_the_terminal_shows_comes_from_its_wrapper() {
     // daemon, and no wrapper decides which words are safe to show.
     let key = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
     let runs = format!("git push {key}\u{1b}[2J");
-    says("wrapper", json!({"beside": 1, "runs": runs, "more": 1})).await;
+    bed.sees("wrapper", json!({"beside": 1, "runs": runs, "more": 1}))
+        .await;
     while screen.home.live("a").first() == Some(&tests) {
         assert!(screen.next().await);
     }
@@ -907,11 +911,25 @@ async fn what_only_the_terminal_shows_comes_from_its_wrapper() {
         "{shown}"
     );
 
-    says("wrapper", json!({})).await;
+    bed.sees("wrapper", json!({})).await;
     while screen.home.live("a") != [tests.clone()] {
         assert!(screen.next().await);
     }
     assert!(!screen.next().await);
+}
+
+/// It takes a while until a wrapper has found the record of a new conversation.
+#[tokio::test(start_paused = true)]
+async fn a_terminal_shows_a_command_before_anybody_knows_the_conversation() {
+    let bed = Bed::new().await;
+    let mut b = task("b");
+    b.session_id = Some(SessionId("wrapper".into()));
+    bed.put(b);
+    bed.sees("wrapper", json!({"runs": "cargo test"})).await;
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["b"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.home.live("b"), [Live::Doing("cargo test".into())]);
 }
 
 /// Antigravity says all of it in its record.
