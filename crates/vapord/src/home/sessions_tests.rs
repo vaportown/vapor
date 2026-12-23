@@ -438,26 +438,39 @@ fn closed_sessions_are_found_by_title_and_chapter() {
     assert_eq!(find("RESUM"), ["uploads"]);
     assert_eq!(find("full lock"), ["pager"]);
     assert_eq!(find("full uploads"), [""; 0]);
-    // The letters stand together in one title and apart in the other, which is newer.
-    assert_eq!(find("up"), ["uploads", "pager"]);
+    // The first letters of two words find a title too.
+    assert_eq!(find("tp"), ["pager"]);
     let (sessions, chapters) = closed(&book.state, "pager");
     assert_eq!(sessions[0].place, Place::Nowhere);
     assert_eq!(chapters[0].title, "Locking");
 }
 
 #[test]
-fn a_search_returns_the_newest_fifty() {
+fn a_search_returns_the_best_fifty() {
     let book = Book::new();
     for number in 0..80 {
         let mut task = task(&format!("session {number}"));
-        task.state = TaskState::Exited;
-        task.updated_at_secs = number.into();
+        (task.state, task.updated_at_secs) = (TaskState::Exited, number.into());
+        // The oldest one matches best.
+        task.title = if number == 0 {
+            "Lock it".into()
+        } else {
+            "Unlock it".into()
+        };
         book.talk(&mut task, number);
     }
-    let (sessions, _) = closed(&book.state, "session");
-    assert_eq!(sessions.len(), CLOSED);
-    assert_eq!(sessions[0].id, "session 79");
-    assert_eq!(sessions[CLOSED - 1].id, "session 30");
+    let find = |words| -> Vec<_> {
+        let (sessions, _) = closed(&book.state, words);
+        sessions
+            .into_iter()
+            .map(|session| session.updated)
+            .collect()
+    };
+    let newest: Vec<_> = (30..80).rev().collect();
+    assert_eq!(newest.len(), CLOSED);
+    assert_eq!(find(""), newest);
+    let best: Vec<_> = [0].into_iter().chain((31..80).rev()).collect();
+    assert_eq!(find("lock"), best);
 }
 
 // ---- Titles ----

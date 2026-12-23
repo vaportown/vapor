@@ -7,10 +7,11 @@ out="${RUNNER_TEMP:?}/result.txt"
 daemon=(vapord vapor-store)
 
 restore() { # part
+  # Only a build of this repository counts. A fork can name its branch rex-first too.
   local id="" base name
   for name in "base-$1" base-test; do
     [[ -n "$id" ]] || id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=20" \
-      --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first")][0].id // empty')
+      --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0].id // empty')
   done
   [[ -n "$id" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
   gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/base.zip"

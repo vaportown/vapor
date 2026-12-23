@@ -4286,6 +4286,7 @@ mod tests {
         }
     }
 
+    // [approvals.judge]
     // Regression: the session's own harness judged even when another was ready.
     #[test]
     fn a_judge_prefers_a_harness_other_than_the_sessions() {

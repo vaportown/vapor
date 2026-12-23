@@ -1,0 +1,336 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::http::Peer;
+use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
+use axum::http::StatusCode;
+use tower::ServiceExt;
+use vapor_events::Trust;
+use vapor_notify::menu::{self, Menu, Report, Took};
+use vapor_notify::{Kind, Origin, Refs, Urgency};
+use vapor_proto::home::{ACT, HomeRequest};
+use vapor_proto::{
+    AccountId, AdoptSessionRequest, AttentionKind, PoolEvent, SessionActivity, SessionId,
+    TaskAttention,
+};
+use vapor_store::notifications::{Write, fresh_id};
+
+const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+/// The parent of everything, which no session started.
+const OUTSIDE: Peer = Peer::Process(1);
+
+fn state() -> DaemonState {
+    let state = DaemonState::new(Default::default(), None, None);
+    state.set_local_token("person".into());
+    state
+}
+
+/// This process.
+fn wrapper() -> Peer {
+    Peer::Process(std::process::id())
+}
+
+/// Adds a session that this process wraps. Returns its record's ID.
+async fn session(state: &DaemonState, name: &str) -> String {
+    let task = state.adopt_session(AdoptSessionRequest {
+        pid: std::process::id(),
+        host_id: Some(state.host_id().clone()),
+        session_id: SessionId(name.into()),
+        account_id: AccountId("codex:work".into()),
+        provider: ProviderKind::Codex,
+        cwd: "/w".into(),
+        rex_session: None,
+        rex_block: None,
+        native_session_id: None,
+    });
+    task.await.unwrap().id
+}
+
+/// What a wrapper of any release reports about the prompt on its screen.
+fn prompts(state: &DaemonState, session: &str, words: Option<&str>) {
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId(session.into()),
+        activity: match words {
+            Some(_) => SessionActivity::NeedsYou,
+            None => SessionActivity::Working,
+        },
+        attention: words.map(|words| TaskAttention {
+            kind: AttentionKind::Permission,
+            message: words.into(),
+            since_secs: 1,
+        }),
+        detail: None,
+    });
+}
+
+/// Opens a record as `vapor ask` does.
+fn ask(state: &DaemonState, title: &str, session: Option<&str>, at: u64, request: &str) -> String {
+    let content = Content {
+        kind: Kind::NeedsYou,
+        need: Some(Asks::Question),
+        origin: Origin {
+            how: How::Declared,
+            signal: "agent".into(),
+        },
+        urgency: Urgency::Active,
+        title: title.into(),
+        body: None,
+        detail: None,
+        request: Some(serde_json::from_str(request).unwrap()),
+        group: None,
+        refs: Refs {
+            session: session.map(str::to_owned),
+            ..Refs::default()
+        },
+    };
+    let id = fresh_id().unwrap();
+    let w = Write {
+        host: &state.host_id().0,
+        request_id: None,
+        writer: "user",
+        trust: Trust::Internal,
+        now: Timestamp::from_millis(at),
+    };
+    let db = state.vapor_store().unwrap();
+    let key = title.replace(' ', "-");
+    db.open_notification(w, &id, &key, content)
+        .unwrap()
+        .unwrap();
+    id
+}
+
+const TEXT: &str = r#"{"answer": {"kind": "text"}, "answer_path": "mailbox",
+    "actions": [{"id": "reply", "label": "Reply"}, {"id": "dismiss", "label": "Dismiss"}]}"#;
+const CHOICE: &str = r#"{"answer": {"kind": "choice", "options": ["Redis", "Postgres"]},
+    "answer_path": "mailbox",
+    "actions": [{"id": "choose", "label": "Choose"}, {"id": "dismiss", "label": "Dismiss"}]}"#;
+
+async fn post(
+    state: &DaemonState,
+    peer: Peer,
+    token: &str,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> (StatusCode, Vec<u8>) {
+    let mut request = axum::http::Request::post(path)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap();
+    request.extensions_mut().insert(ConnectInfo(peer));
+    let app = crate::http::router(state.clone());
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, body.to_vec())
+}
+
+fn shows(menu: Option<(u64, &str)>, took: Option<(u64, bool)>) -> Report {
+    Report {
+        session_id: "s1".into(),
+        instance: INSTANCE.into(),
+        menu: menu.map(|(id, text)| Menu {
+            id,
+            text: text.into(),
+            detail: Some("Reason: Publish".into()),
+        }),
+        took: took.map(|(id, pressed)| Took { id, pressed }),
+    }
+}
+
+/// Waits until the feed would show what `done` looks for.
+async fn until(state: &DaemonState, done: impl Fn(&[Need]) -> bool) -> Vec<Need> {
+    let mut wake = state.home_signal().subscribe();
+    loop {
+        wake.borrow_and_update();
+        let needs = read(state);
+        if done(&needs) {
+            return needs;
+        }
+        wake.changed().await.unwrap();
+    }
+}
+
+fn labels(reply: &wire::Reply) -> Vec<&str> {
+    match reply {
+        wire::Reply::One { answers } | wire::Reply::Several { answers } => {
+            answers.iter().map(|answer| answer.label.as_str()).collect()
+        }
+        wire::Reply::Text | wire::Reply::Pane => Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
+    let state = state();
+    let id = session(&state, "s1").await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    prompts(&state, "s1", Some("git push needs approval"));
+
+    // A wrapper from an earlier release says no more than this.
+    let need = read(&state).remove(0);
+    assert_eq!(need.reply, wire::Reply::Pane);
+    assert_eq!(need.text, "git push needs approval");
+    assert_eq!(need.session.as_deref(), Some(id.as_str()));
+    let (need, seen) = (need.id, need.seen);
+    let blind = answer(&state, need.clone(), seen, Given::One(ALLOW.into())).await;
+    assert_eq!(blind.unwrap_err().0, Refusal::Changed);
+
+    let shown = shows(Some((1, "Run git push")), None);
+    let held = post(&state, wrapper(), &token, menu::PATH, &shown);
+    let person = async {
+        let mut needs = until(&state, |needs| needs[0].reply != wire::Reply::Pane).await;
+        let asked = needs.remove(0);
+        assert_eq!(asked.text, "Run git push");
+        assert_eq!(asked.detail.as_deref(), Some("Reason: Publish"));
+        assert_eq!(labels(&asked.reply), ["Allow once", "Reject"]);
+        answer(&state, asked.id, asked.seen, Given::One(REJECT.into())).await
+    };
+    let wrapper = async {
+        let (status, reply) = held.await;
+        assert_eq!(status, StatusCode::OK);
+        let reply: menu::Reply = serde_json::from_slice(&reply).unwrap();
+        let reject = menu::Answer {
+            id: 1,
+            allow: false,
+        };
+        assert_eq!(reply.answer, Some(reject));
+        let done = shows(None, Some((1, true)));
+        post(&state, wrapper(), &token, menu::PATH, &done).await
+    };
+    let (said, _) = tokio::join!(person, wrapper);
+    assert_eq!(said, Ok(HomeReply::Done));
+
+    // The session has yet to report that it works again, and nothing is left to answer.
+    assert_eq!(read(&state), []);
+    prompts(&state, "s1", None);
+    let late = answer(&state, need, "1".into(), Given::One(ALLOW.into())).await;
+    let gone = No::new(Refusal::Gone, "Answered in the session.");
+    assert_eq!(late, Err(gone));
+}
+
+#[tokio::test]
+async fn no_session_answers_or_offers_a_menu_for_another() {
+    let state = state();
+    let one = session(&state, "s1").await;
+    session(&state, "s2").await;
+    let (wrapper_token, agent) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    let (stranger, _) = state.tokens().issue("s2", "report").unwrap().unwrap();
+
+    // Another program must not put its words in front of the person.
+    let shown = shows(Some((1, "Run ls")), None);
+    for (peer, token) in [
+        (wrapper(), stranger.as_str()),
+        (wrapper(), &agent),
+        (wrapper(), "person"),
+        (OUTSIDE, &wrapper_token),
+        (Peer::Unknown, &wrapper_token),
+    ] {
+        let (status, _) = post(&state, peer, token, menu::PATH, &shown).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    let question = ask(&state, "Which store?", Some(&one), 1, CHOICE);
+    let asked = read(&state).remove(0);
+    let request = HomeRequest::Answer {
+        need: question,
+        seen: asked.seen,
+        given: Given::One("0".into()),
+    };
+    // Its own agent, its own wrapper, and a program in the session that found the person's
+    // token.
+    for (peer, token) in [
+        (wrapper(), agent.as_str()),
+        (wrapper(), &wrapper_token),
+        (wrapper(), "person"),
+        (Peer::Unknown, "person"),
+    ] {
+        let (status, _) = post(&state, peer, token, ACT, &request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(read(&state).len(), 1);
+    }
+    let (status, _) = post(&state, OUTSIDE, "person", ACT, &request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read(&state), []);
+}
+
+#[tokio::test]
+async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
+    let state = state();
+    let one = session(&state, "s1").await;
+    let id = ask(&state, "Which store?", Some(&one), 1, CHOICE);
+    let asked = read(&state).remove(0);
+    assert_eq!(asked.kind, NeedKind::Question);
+    assert_eq!(asked.client, Some(Client::Codex));
+    assert_eq!(labels(&asked.reply), ["Redis", "Postgres", "Dismiss"]);
+    assert_eq!(waiting(&state), HashSet::from([one]));
+
+    for (seen, given) in [
+        ("0", Given::One("0".into())),
+        ("words", Given::One("0".into())),
+        (asked.seen.as_str(), Given::One("2".into())),
+        (asked.seen.as_str(), Given::Several(vec!["0".into()])),
+        (asked.seen.as_str(), Given::Text("Neither".into())),
+    ] {
+        let refused = answer(&state, id.clone(), seen.into(), given).await;
+        assert_eq!(refused.unwrap_err().0, Refusal::Changed);
+    }
+    let given = Given::One("1".into());
+    let done = answer(&state, id.clone(), asked.seen.clone(), given.clone()).await;
+    assert_eq!(done, Ok(HomeReply::Done));
+    let row = state.vapor_store().unwrap().notification(&id).unwrap();
+    let resolution = row.unwrap().life.resolution.unwrap();
+    assert_eq!(resolution.value, Some(json!("Postgres")));
+    let again = answer(&state, id, asked.seen, given).await;
+    assert_eq!(again, Err(No::new(Refusal::Gone, "Already answered.")));
+}
+
+#[test]
+fn a_request_offers_other_words_or_a_way_to_dismiss_it() {
+    let offers = |json: &str| reply(Some(&serde_json::from_str(json).unwrap()));
+    assert_eq!(offers(TEXT), wire::Reply::Text);
+    let several = CHOICE
+        .replace("\"choice\"", "\"multi\"")
+        .replace("choose", "choose_many");
+    assert!(matches!(offers(&several), wire::Reply::Several { .. }));
+    let own_words = CHOICE.replace("dismiss", "reply");
+    assert_eq!(labels(&offers(&own_words)), ["Redis", "Postgres", "Other…"]);
+    let renew = r#"{"answer_path": "mailbox", "actions": [{"id": "dismiss", "label": "Dismiss"},
+        {"id": "approve", "label": "Renew sign-in"}]}"#;
+    assert_eq!(labels(&offers(renew)), ["Renew sign-in", "Dismiss"]);
+    assert_eq!(reply(Some(&Request::open_only())), wire::Reply::Pane);
+    assert_eq!(reply(None), wire::Reply::Pane);
+}
+
+#[tokio::test]
+async fn what_stops_an_agent_comes_first_and_what_was_put_off_comes_last() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("pool.json");
+    let state = DaemonState::new(Default::default(), Some(path.clone()), None);
+    let one = session(&state, "s1").await;
+    let day = 86_400_000;
+    ask(&state, "own/note", None, day, TEXT);
+    let first = ask(&state, "first", Some(&one), 2 * day, TEXT);
+    let second = ask(&state, "second", Some(&one), 3 * day, TEXT);
+    ask(&state, "third", Some(&one), 4 * day, TEXT);
+    let order = |state: &DaemonState| -> Vec<String> {
+        read(state).into_iter().map(|need| need.text).collect()
+    };
+    assert_eq!(order(&state), ["first", "second", "third", "own/note"]);
+
+    for id in [&second, &first] {
+        let before = now();
+        assert_eq!(later(&state, id.clone()).await, Ok(HomeReply::Done));
+        // The queue tells them apart by the millisecond.
+        while now() == before {}
+    }
+    let put_off = ["third", "own/note", "second", "first"];
+    assert_eq!(order(&state), put_off);
+    let restarted = DaemonState::new(Default::default(), Some(path), None);
+    assert_eq!(order(&restarted), put_off);
+
+    let gone = later(&state, "ntf_none".into()).await.unwrap_err();
+    assert_eq!(gone.0, Refusal::Gone);
+}

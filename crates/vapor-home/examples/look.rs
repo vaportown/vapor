@@ -24,10 +24,11 @@ use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{Code, Key};
+use vapor_proto::home::Home;
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|quiet|first-run|queue] [--type TEXT] [--keys \"tab right ctrl+f\"]
-     [--svg FILE]
+     [--state busy|quiet|first-run|queue] [--type TEXT] [--tap WORDS]
+     [--keys \"tab right ctrl+f\"] [--svg FILE]
 look --all FOLDER";
 
 struct Shot {
@@ -39,6 +40,8 @@ struct Shot {
     color: bool,
     state: String,
     text: Option<String>,
+    /// Words on screen to tap, before the keys.
+    tap: String,
     keys: String,
 }
 
@@ -52,6 +55,7 @@ impl Default for Shot {
             color: false,
             state: "busy".into(),
             text: None,
+            tap: String::new(),
             keys: String::new(),
         }
     }
@@ -72,6 +76,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--color" => shot.color = true,
             "--state" => shot.state = value()?,
             "--type" => shot.text = Some(value()?),
+            "--tap" => shot.tap = value()?,
             "--keys" => shot.keys = value()?,
             "--svg" => svg = Some(value()?),
             "--all" => return all(Path::new(&value()?)),
@@ -94,13 +99,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(folder)?;
     let views = [
-        ("busy", "busy", ""),
-        ("quiet", "quiet", ""),
-        ("first-run", "first-run", ""),
-        ("queue", "queue", ""),
-        ("board", "busy", "tab"),
-        ("sessions", "busy", "ctrl+f"),
-        ("search", "busy", "ctrl+f l o c k"),
+        ("busy", "busy", "", ""),
+        ("quiet", "quiet", "", ""),
+        ("first-run", "first-run", "", ""),
+        ("queue", "queue", "", ""),
+        ("board", "busy", "", "tab"),
+        ("sessions", "busy", "", "ctrl+f"),
+        ("search", "busy", "", "ctrl+f l o c k"),
+        ("missions", "busy", "missions active", "down right"),
     ];
     let sizes = [
         (30, 24, false),
@@ -112,7 +118,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (160, 50, false),
     ];
     let (mut text, mut page) = (String::new(), String::from(PAGE));
-    for (view, state, keys) in views {
+    for (view, state, tap, keys) in views {
         let _ = writeln!(page, "<h2>{view}</h2>");
         for (cols, rows, light) in sizes {
             let mut shot = Shot {
@@ -120,6 +126,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
                 rows,
                 light,
                 state: state.into(),
+                tap: tap.into(),
                 keys: keys.into(),
                 ..Shot::default()
             };
@@ -138,6 +145,20 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
             std::fs::write(folder.join(format!("{name}.ansi")), in_color(&canvas))?;
         }
     }
+    // The start page of vapor.town shows these two, each as tall as what is in it.
+    for cols in [80, 40] {
+        let mut shot = Shot {
+            cols,
+            rows: 99,
+            plain: true,
+            state: "site".into(),
+            ..Shot::default()
+        };
+        let words = shot.draw()?.0.grid.text();
+        shot.rows = words.trim_end().lines().count() as u16 + 1;
+        let frame = in_color(&shot.draw()?.0);
+        std::fs::write(folder.join(format!("site-{cols}.ansi")), frame)?;
+    }
     std::fs::write(folder.join("all.txt"), text)?;
     std::fs::write(folder.join("index.html"), page)?;
     Ok(())
@@ -151,6 +172,7 @@ impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (home, text) = match self.state.as_str() {
             "busy" | "queue" => (sample::busy(), "Fix the flaky upload test"),
+            "site" => (site(), "Fix the flaky upload test"),
             "quiet" => (sample::quiet(), ""),
             "first-run" => (sample::first_run(), ""),
             other => return Err(format!("There is no state {other}.\n{HELP}").into()),
@@ -172,6 +194,20 @@ impl Shot {
         if self.state == "queue" {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
         }
+        if !self.tap.is_empty() {
+            // The words may be below the end of a short pane.
+            screen.resize(self.cols, 99);
+            let words = Canvas::new(screen.frame(), 99, &Theme::default());
+            let words = words.grid.text();
+            let found = words.lines().enumerate().find_map(|(row, line)| {
+                let col = line[..line.find(&self.tap)?].width() as u16;
+                let row = row as u16;
+                Some(Input::Tap { col, row })
+            });
+            let tap = found.ok_or(format!("Nothing on screen says {}.", self.tap))?;
+            give(&mut screen, tap);
+            screen.resize(self.cols, self.rows);
+        }
         for name in self.keys.split_whitespace() {
             give(&mut screen, Input::Key(key(name)?));
         }
@@ -191,6 +227,23 @@ impl Shot {
         };
         Ok((Canvas::new(screen.frame(), self.rows, &theme), theme))
     }
+}
+
+/// A busy day with four logins, named the way people name them.
+fn site() -> Home {
+    let mut home = sample::busy();
+    home.usage.logins.retain_mut(|login| {
+        let name = match login.name.as_str() {
+            "Codex A" => "Codex team",
+            "Claude B" => "Claude work",
+            "Claude A" => "Claude personal",
+            "Antigravity A" => "Antigravity personal",
+            _ => return false,
+        };
+        login.name = name.into();
+        true
+    });
+    home
 }
 
 /// `tab`, `ctrl+f`, or a letter.

@@ -479,6 +479,7 @@ struct RuntimeNotes {
     local_leases: LocalLeases,
     trail_leases: RwLock<HashMap<LeaseToken, (String, String)>>,
     trail_bindings: RwLock<HashMap<AccountId, crate::trail::Binding>>,
+    missions: crate::missions::Memory,
     mission_wake: tokio::sync::Notify,
     mission_meter: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
@@ -573,6 +574,7 @@ impl Default for RuntimeNotes {
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
             search: std::sync::OnceLock::new(),
+            missions: crate::missions::Memory::default(),
             mission_wake: tokio::sync::Notify::new(),
             mission_meter: tokio::sync::Notify::new(),
             naming: StdMutex::default(),
@@ -817,6 +819,10 @@ impl DaemonState {
         }
     }
 
+    pub(crate) fn mission_memory(&self) -> &crate::missions::Memory {
+        &self.inner.runtime.missions
+    }
+
     pub(crate) fn mission_wake(&self) -> &tokio::sync::Notify {
         &self.inner.runtime.mission_wake
     }
@@ -896,6 +902,7 @@ impl DaemonState {
             eprintln!("vapord: search is unavailable: the search log could not be made: {err}");
         }
         self.follow_forum_switch(&db);
+        crate::home::missions::move_old(self, &db);
         *slot = Some(db.clone());
         Ok(db)
     }
