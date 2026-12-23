@@ -10,7 +10,7 @@
 //!    no other login has room for that model: Opus on its own login.
 //! 4. Claim the free reset of a login of its client, if a seventh of a week comes back.
 //! 5. Another client: the one that the session began in, then Claude Code and Codex.
-//! 6. A login with little left, then Antigravity.
+//! 6. A login with little left, then Antigravity, then a login of its client that offers less.
 //! 7. Any free reset that gives back five points.
 //! 8. Wait for the login that has room first.
 //!
@@ -226,7 +226,7 @@ rules! {
     OtherClient LittleLeft AnyReset
     Refused Shut PerToken Reserve Listed OneTurn SeveralTurns AtWork Lasts
     DayAhead HourAhead FivePoints WeekShort RoomAfter CodexWeek CodexFiveHours
-    HomeFirst AntigravityLast SoonestReset MostLeft
+    HomeFirst AntigravityLast SoonestReset MostLeft EqualFirst RunningFirst
     SwitchLogins OtherClients ClaimResets
 }
 
@@ -415,6 +415,11 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         week.resets_at_secs.is_none_or(goes_on).then_some(from)
     }
 
+    /// Whether the login has the session's model, or an equal one. What offers less comes last.
+    fn equal(&self, login: &Login) -> bool {
+        (self.offers)(login) == Offered::Same || !self.on(Rule::EqualFirst)
+    }
+
     /// Whether what a login offers is enough. One whose list lacks the model comes only when no
     /// login of the session's client lists it, full or not.
     fn fits(&self, login: &Login) -> bool {
@@ -480,7 +485,7 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             .map(|login| Step::Move(login.id.clone()))
     }
 
-    /// The own login goes first, then the offer that ends first.
+    /// The own login goes first, then a claim that is under way, then the offer that ends first.
     fn best_claim(
         &self,
         logins: impl Iterator<Item = &'a Login>,
@@ -496,7 +501,9 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             .min_by_key(|l| {
                 let ends = offer_ends(l);
                 let own = l.id == self.session.login;
-                (!own, self.place(l), ends.is_none(), ends, &l.id)
+                let runs = self.claim_runs(l) && self.on(Rule::RunningFirst);
+                let place = (!self.equal(l), self.place(l));
+                (!own, !runs, place, ends.is_none(), ends, &l.id)
             })
             .map(|login| Step::Claim(login.id.clone()))
     }
@@ -535,7 +542,7 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             return say(2, step);
         }
         if self.on(Rule::OtherLogin)
-            && let Some(step) = self.best_move(siblings())
+            && let Some(step) = self.best_move(siblings().filter(|login| self.equal(login)))
         {
             return say(3, step);
         }
@@ -549,7 +556,11 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             }
         }
         if self.on(Rule::OtherReset)
-            && let Some(step) = self.best_claim(mine(), SEVENTH, day)
+            && let Some(step) = self.best_claim(
+                mine().filter(|login| is_own(login) || self.equal(login)),
+                SEVENTH,
+                day,
+            )
         {
             return say(4, step);
         }
@@ -560,14 +571,18 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             left.map(|left| left / sessions)
         };
         let most = |login: &Login| Reverse(share(login).filter(|_| self.on(Rule::MostLeft)));
-        for (line, last) in [(5, false), (6, true)] {
+        let turn = |login: &Login| match self.equal(login) {
+            true => u8::from(self.comes_last(login)),
+            false => 2,
+        };
+        for (line, now) in [(5, 0), (6, 1), (6, 2)] {
             let group = || {
                 let others = others.iter().copied();
-                others.filter(move |login| self.comes_last(login) == last)
+                others.filter(move |login| turn(login) == now)
             };
-            let elsewhere =
-                group().filter(|login| !same_client(login) && self.on(Rule::OtherClient));
-            if let Some(step) = self.best_move(elsewhere) {
+            let next = group()
+                .filter(|login| now == 2 || !same_client(login) && self.on(Rule::OtherClient));
+            if let Some(step) = self.best_move(next) {
                 return say(line, step);
             }
             let little = group().filter(|l| self.takes_turns(l) && self.on(Rule::LittleLeft));
