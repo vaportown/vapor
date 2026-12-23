@@ -10989,10 +10989,13 @@ printf '%s' "$line" > received
             if work {
                 assert_eq!(opened, expected, "{starts:?}\n{screen}");
                 let line = fs::read_to_string(dir.join("received")).unwrap();
-                assert!(
-                    line.contains("Resume only the interrupted request"),
-                    "{line}"
-                );
+                // The same conversation holds the request, and a new one gets the handoff.
+                if expected.last() == Some(&"same") {
+                    assert_eq!(line, CONTINUE_PROMPT);
+                } else {
+                    let handoff = "Resume only the interrupted request";
+                    assert!(line.contains(handoff), "{line}");
+                }
             } else {
                 // A client that can't start gets one more try later.
                 assert!(opened.iter().all(|what| *what == "same"), "{starts:?}");

@@ -18843,9 +18843,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
     // [limit.safe] A resumed conversation can end in the previous login's refusal.
     #[test]
     fn admission_distinguishes_the_history_from_a_live_limit() {
-        use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_LIMIT_HISTORY, CLAUDE_LIMIT_WAIT};
-        for (frame, admitted) in [(CLAUDE_LIMIT_HISTORY, true), (CLAUDE_LIMIT_WAIT, false)] {
+        use vapor_vt::samples::{CLAUDE_LIMIT_HISTORY, CLAUDE_LIMIT_WAIT};
+        for (frame, opened, admitted) in [
+            (CLAUDE_LIMIT_HISTORY, true, true),
+            (CLAUDE_LIMIT_HISTORY, false, false),
+            (CLAUDE_LIMIT_WAIT, true, false),
+        ] {
             let (mut client, tx, _, _) = idle_handoff_client();
+            client.opening_history = opened.then_some(0);
             tx.send(PtyEvent::Output(frame.as_bytes().to_vec()))
                 .unwrap();
             let result = wait_for_replacement_admission(
@@ -18856,11 +18861,6 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             );
             assert_eq!(matches!(result, AdmissionResult::Admitted), admitted);
             assert_eq!(client.ready_for_swap().unwrap(), admitted);
-            if admitted {
-                client.draw(CLAUDE_IDLE.as_bytes());
-                client.draw(CLAUDE_LIMIT_HISTORY.as_bytes());
-                assert!(!client.ready_for_swap().unwrap());
-            }
         }
     }
 
