@@ -2446,7 +2446,7 @@ fn local_dispatch_endpoint() -> Result<(DaemonEndpoint, String), String> {
 }
 
 /// Whether this program runs in a session: its wrapper sets some of these.
-fn in_a_session() -> bool {
+pub(crate) fn in_a_session() -> bool {
     [
         crate::swap::SESSION_ID_ENV,
         SESSION_TOKEN_ENV,
