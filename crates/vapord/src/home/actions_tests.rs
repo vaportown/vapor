@@ -125,6 +125,37 @@ async fn a_start_that_rex_refused_can_change_before_the_next_try() {
 }
 
 #[tokio::test]
+async fn checking_the_wrapper_does_not_need_the_session_lock() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let home = state.effective_home_dir();
+    let check = format!(
+        "#!/bin/sh\ntest \"$1\" = --version || exit 1\n: > \"$0.checked\"\necho vapor {}\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    vapor_test_support::write_executable(home.join("vapor"), check, 0o755);
+    let turn = state.session_turn().lock().await;
+    let start = begin(&state, session("one", "Fix the build"));
+    tokio::pin!(start);
+    let checked = home.join("vapor.checked");
+    tokio::select! {
+        result = &mut start => panic!("started without the lock: {result:?}"),
+        _ = async {
+            while !checked.exists() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("the version check waited for the lock"),
+    }
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+    drop(turn);
+    start.await.unwrap();
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+}
+
+#[tokio::test]
 async fn an_older_wrapper_never_receives_a_choice() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
@@ -397,6 +428,26 @@ async fn a_failed_reopen_keeps_the_record_and_checkpoint_for_retry() {
     assert_eq!(files.get(&key), None);
     let saved = db.get_task("one").unwrap().unwrap();
     assert_eq!(saved.facets[RESUME_FACET]["options"], json!(run.options));
+}
+
+#[tokio::test]
+async fn an_opencode_draft_does_not_turn_off_help_in_another_client() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut old = session("one", "Fix the build");
+    old.family = Family::Local;
+    let mut old = record(&state, "one".into(), old).unwrap();
+    old.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    let options = Options {
+        permissions: "off".into(),
+        ..Default::default()
+    };
+    old.facets.insert(OPTIONS.into(), json!(options));
+    // OpenCode and Claude have the same provider in the store.
+    let mut draft = record(&state, "two".into(), session("two", "Check")).unwrap();
+    assert_eq!(draft.provider, old.provider);
+    inherit_limits(&mut draft, &old).unwrap();
+    assert!(!draft.facets.contains_key(OPTIONS));
 }
 
 // [sessions.options] [approvals.off]
