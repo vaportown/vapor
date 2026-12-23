@@ -356,7 +356,7 @@ fn an_answer_that_devices_disagree_on_does_not_count() {
     let items = open_items(&db);
     let shown: Vec<_> = items
         .iter()
-        .filter(|i| i.content.need == Some(Need::Question))
+        .filter(|i| i.content.need == Need::Question)
         .map(|i| (i.content.refs.mission.as_deref(), i.content.body.as_deref()))
         .collect();
     let again = "Is q-1\nright?\n\nYour devices have different answers to this, so none of them \

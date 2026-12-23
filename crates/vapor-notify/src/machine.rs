@@ -245,15 +245,14 @@ pub fn due_at(life: &Lifecycle, content: &Content) -> Option<Timestamp> {
 mod tests {
     use super::*;
     use crate::record::{
-        AnswerKind, AnswerPath, Kind, Need, Origin, Refs, Request, RequestAction, Urgency,
+        AnswerKind, AnswerPath, Need, Origin, Refs, Request, RequestAction, Urgency,
     };
     use proptest::prelude::*;
     use serde_json::json;
 
     fn content() -> Content {
         Content {
-            kind: Kind::NeedsYou,
-            need: Some(Need::Question),
+            need: Need::Question,
             origin: Origin {
                 how: How::Declared,
                 signal: "agent".into(),
@@ -276,8 +275,6 @@ mod tests {
                     })
                     .collect(),
                 answer_path: AnswerPath::Mailbox,
-                answer_action: None,
-                purpose: None,
                 expires: None,
             }),
             group: None,

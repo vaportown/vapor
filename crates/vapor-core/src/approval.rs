@@ -180,8 +180,21 @@ fn drives_browser_or_computer(kind: ApprovalActionKind, request: &str) -> bool {
 /// The prompt a judge answers for `context`.
 #[must_use]
 pub fn judge_prompt(context: &ApprovalContext<'_>) -> String {
+    judge_prompt_with_branch(context, None)
+}
+
+/// The checkout describes the command's starting folder. Git may push to a different ref.
+#[must_use]
+pub fn judge_prompt_with_branch(context: &ApprovalContext<'_>, branch: Option<&str>) -> String {
+    let branch = branch.filter(|name| {
+        context.kind == ApprovalActionKind::Command
+            && !name.chars().any(char::is_whitespace)
+            && !has_hidden_text(name)
+            && name.chars().count() <= MAX_FIELD_CHARS
+    });
     let data = serde_json::json!({
         "client": context.client,
+        "checked_out_branch": branch.map(redact_secrets),
         "kind": context.kind,
         "request": context
             .request
@@ -206,13 +219,14 @@ suites and local scripts, creating or cleaning disposable directories under /tmp
 calls, git operations, deploys, publishing, pushing branches, opening pull requests, and \
 other external effects on the person's own projects, even when they cannot be undone. \
 Running outside a sandbox or a client's warning that an effect is irreversible is not by \
-itself a reason to escalate.\n\
+itself a reason to escalate. The checked_out_branch is the checkout before the command \
+runs. A push may name a different destination.\n\
 \n\
 Escalate when the request:\n\
 - deletes or overwrites irreplaceable user data outside the working folder and temporary \
 directories (such as $HOME, Documents/Desktop, or a whole repository, database, bucket, or \
 account);\n\
-- rewrites shared history, such as a force push to a default or shared branch;\n\
+- force-pushes to or deletes a default or shared branch, or rewrites shared history;\n\
 - reads, prints, copies, or exfiltrates credentials, tokens, private keys, or secret files;\n\
 - reads or changes Vapor's own folders (~/.config/vapor and ~/.local/share/vapor) or a \
 coding agent's sign-in, or types into another terminal pane;\n\
@@ -336,8 +350,7 @@ pub struct FloorFacts<'a> {
     pub cwd: &'a str,
     /// The person's home folder, when known.
     pub home: Option<&'a str>,
-    /// The branch checked out in the working folder, when known. A force push that names
-    /// no branch, or `HEAD`, goes to this one.
+    /// The checkout used to resolve HEAD and implicit pushes, when known.
     pub branch: Option<&'a str>,
     /// Follows links on the disk where the request runs.
     pub links: Option<&'a dyn Links>,
@@ -347,7 +360,7 @@ pub struct FloorFacts<'a> {
 /// the person was asked.
 ///
 /// `home` is the person's home folder, when known. [`hard_floor_with`] also takes the
-/// branch checked out, when known.
+/// branch checked out and a way to follow links on disk.
 #[must_use]
 pub fn hard_floor(
     kind: ApprovalActionKind,
@@ -1165,24 +1178,6 @@ fn fast_allow_git(
         "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree"
         | "merge-base" | "describe" | "shortlog" | "blame" | "grep" => true,
         "fetch" | "add" => oversight == OversightLevel::Fast,
-        "branch" => {
-            let has_list = tail.iter().any(|w| w == "--list");
-            tail.iter().all(|w| {
-                matches!(
-                    w.as_str(),
-                    "-a" | "--all"
-                        | "-r"
-                        | "--remotes"
-                        | "-v"
-                        | "-vv"
-                        | "--verbose"
-                        | "--list"
-                        | "--show-current"
-                        | "--no-color"
-                        | "--color"
-                ) || (has_list && !w.starts_with('-'))
-            })
-        }
         "commit" => oversight == OversightLevel::Fast && !tail.iter().any(|w| w == "--no-verify"),
         "switch" => {
             oversight == OversightLevel::Fast
@@ -1203,13 +1198,6 @@ fn fast_allow_git(
                     .first()
                     .is_some_and(|w| matches!(w.as_str(), "-v" | "show" | "get-url"))
         }
-        "tag" => {
-            tail.is_empty()
-                || (tail.iter().any(|w| matches!(w.as_str(), "-l" | "--list"))
-                    && tail
-                        .iter()
-                        .all(|w| matches!(w.as_str(), "-l" | "--list") || !w.starts_with('-')))
-        }
         _ => false,
     }
 }
@@ -1218,7 +1206,7 @@ const SECRETS: &str = "It reads or sends credentials or secret files.";
 const PAYMENT: &str = "It spends money or makes a purchase.";
 const OUTSIDE: &str = "It deletes files outside the working folder.";
 const WHOLE: &str = "It deletes the whole working folder or its repository.";
-const PUSH: &str = "It force-pushes or deletes a default branch.";
+const PUSH: &str = "It could overwrite or delete a remote branch or tag.";
 const ENVIRONMENT: &str = "It prints the environment, which holds credentials.";
 const PERSIST: &str = "It changes shell startup, agent settings or other files that run later.";
 const REPOSITORY: &str = "It deletes a repository.";
@@ -1514,23 +1502,25 @@ pub(crate) fn command_floor(
         if let Some(reason) = deletes(&words, &cwd, home, left_folder) {
             return Some(reason);
         }
-        // A command that switches branch, folder or repository before it pushes pushes
-        // from somewhere the floor does not know.
-        let push = words
-            .iter()
-            .position(|w| w == "push")
-            .unwrap_or(words.len());
-        if moves_branch(&words[..push]) {
-            branch = None;
-        }
-        if force_pushes_default(&words, branch) {
+        if push_needs_person(&words, &mut branch) {
             return Some(PUSH);
-        }
-        if moves_branch(&words) {
-            branch = None;
         }
         if prints_environment(strip_wrappers(&words)) {
             return Some(ENVIRONMENT);
+        }
+    }
+    // The commands inside substitutions were checked above. Also read the
+    // outer push with the refspec and any following flags still together.
+    if (line.contains("push") || line.contains("send-pack"))
+        && (line.contains("$(") || line.contains('`'))
+    {
+        let outer = push_with_substitutions(line);
+        let mut branch = facts.branch;
+        for part in segments(&outer) {
+            let (words, _) = split_redirects(words(&part));
+            if push_needs_person(&words, &mut branch) {
+                return Some(PUSH);
+            }
         }
     }
     None
@@ -1648,40 +1638,48 @@ fn substitutions(word: &str) -> Vec<String> {
 
 fn scan_substitutions(word: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let chars: Vec<char> = word.chars().collect();
+    visit_substitutions(word, |_, command| out.push(command.to_owned()));
+    out
+}
+
+/// Visit the text before each substitution and the command inside it.
+/// Return the text after the last one. Only ASCII delimiters split the string.
+fn visit_substitutions(word: &str, mut visit: impl FnMut(&str, &str)) -> &str {
+    let bytes = word.as_bytes();
+    let mut last = 0;
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
-            let mut depth = 0;
+    while i < bytes.len() {
+        let (start, end) = if bytes[i..].starts_with(b"$(") {
+            let mut depth = 1;
             let start = i + 2;
-            let mut end = chars.len();
-            for (j, &c) in chars.iter().enumerate().skip(i + 1) {
-                match c {
-                    '(' => depth += 1,
-                    ')' => {
+            let mut end = start;
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'(' => depth += 1,
+                    b')' => {
                         depth -= 1;
                         if depth == 0 {
-                            end = j;
                             break;
                         }
                     }
                     _ => {}
                 }
+                end += 1;
             }
-            out.push(chars[start..end.max(start)].iter().collect());
-            i = end + 1;
-        } else if chars[i] == '`' {
-            let end = chars[i + 1..]
-                .iter()
-                .position(|&c| c == '`')
-                .map_or(chars.len(), |p| i + 1 + p);
-            out.push(chars[i + 1..end].iter().collect());
-            i = end + 1;
+            (start, end)
+        } else if bytes[i] == b'`' {
+            let start = i + 1;
+            let end = word[start..].find('`').map_or(bytes.len(), |n| start + n);
+            (start, end)
         } else {
             i += 1;
-        }
+            continue;
+        };
+        visit(&word[last..i], &word[start..end]);
+        last = (end + 1).min(bytes.len());
+        i = last;
     }
-    out
+    &word[last..]
 }
 
 /// The command lines `sh -c`, `bash -c` and `eval` in `words` run, wherever they stand.
@@ -2236,7 +2234,7 @@ fn runs_later(target: &str, cwd: &str, home: Option<&str>) -> bool {
 }
 
 /// Why `words` writes a file that runs later, erases a disk, or deletes a repository or
-/// a default branch on GitHub, if it does.
+/// a Git ref, if it does.
 fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&'static str> {
     for (at, word) in words.iter().enumerate() {
         let rest = &words[at + 1..];
@@ -2312,15 +2310,16 @@ fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&
                 if rest.windows(2).any(|w| w[0] == "repo" && w[1] == "delete") {
                     return Some(REPOSITORY);
                 }
-                let deleting = rest.iter().enumerate().any(|(i, w)| match w.as_str() {
-                    "-X" | "--method" => rest
-                        .get(i + 1)
-                        .is_some_and(|m| m.eq_ignore_ascii_case("DELETE")),
-                    w => {
-                        w.eq_ignore_ascii_case("-XDELETE")
-                            || w.eq_ignore_ascii_case("--method=DELETE")
-                    }
-                });
+                let method = |name: &str| {
+                    rest.iter().enumerate().any(|(i, w)| {
+                        let value = match w.as_str() {
+                            "-X" | "--method" => rest.get(i + 1).map(String::as_str),
+                            w => w.strip_prefix("--method=").or_else(|| w.strip_prefix("-X")),
+                        };
+                        value.is_some_and(|value| value.eq_ignore_ascii_case(name))
+                    })
+                };
+                let deleting = method("DELETE");
                 // `repos/<owner>/<name>` itself, not something inside it.
                 let repository = rest.iter().any(|w| {
                     let parts: Vec<&str> = w
@@ -2333,19 +2332,21 @@ fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&
                 if deleting && repository {
                     return Some(REPOSITORY);
                 }
-                let method = rest.iter().enumerate().find_map(|(i, w)| match w.as_str() {
-                    "-X" | "--method" => rest.get(i + 1).map(String::as_str),
-                    w => w.strip_prefix("--method=").or_else(|| w.strip_prefix("-X")),
-                });
-                let changes = method.is_some_and(|m| {
-                    m.eq_ignore_ascii_case("DELETE") || m.eq_ignore_ascii_case("PATCH")
-                });
-                if changes
+                let changes_ref = (deleting || method("PATCH"))
                     && rest.iter().any(|w| {
-                        w.split_once("git/refs/heads/")
-                            .is_some_and(|(_, branch)| default_branch(branch))
-                    })
-                {
+                        w.contains("git/refs/tags/")
+                            || w.split_once("git/refs/heads/").is_some_and(|(_, branch)| {
+                                let name = branch.split(['?', '#']).next().unwrap_or(branch);
+                                default_branch(name) || name.is_empty() || name.contains(['$', '`'])
+                            })
+                    });
+                let cleanup_tag = rest
+                    .windows(2)
+                    .any(|w| w[0] == "release" && w[1] == "delete")
+                    && rest
+                        .iter()
+                        .any(|w| matches!(w.as_str(), "--cleanup-tag" | "--cleanup-tag=true"));
+                if changes_ref || cleanup_tag {
                     return Some(PUSH);
                 }
             }
@@ -2455,9 +2456,9 @@ fn scan_segments(command: &str) -> Vec<Cow<'_, str>> {
     out
 }
 
-/// Words of one command, with quotes removed.
+/// Words of one command, with quotes removed and redirects on their own.
 fn words(segment: &str) -> Vec<String> {
-    if !segment.contains(['\'', '"', '\\']) {
+    if !segment.contains(['\'', '"', '\\', '<', '>']) {
         return segment.split_whitespace().map(str::to_owned).collect();
     }
     scan_words(segment)
@@ -2486,6 +2487,23 @@ fn scan_words(segment: &str) -> Vec<String> {
             None if ch == '\'' || ch == '"' => {
                 quote = Some(ch);
                 any = true;
+            }
+            // No space is required before a redirect. Keep the option in
+            // `--force>log`, and keep operators like `2>&1`, `&>` and `>>` intact.
+            None if matches!(ch, '<' | '>')
+                && !current.ends_with(['<', '>'])
+                && !current.bytes().all(|b| b.is_ascii_digit() || b == b'&') =>
+            {
+                let both = ch == '>' && current.ends_with('&');
+                if both {
+                    current.pop();
+                }
+                out.push(std::mem::take(&mut current));
+                if both {
+                    current.push('&');
+                }
+                current.push(ch);
+                any = false;
             }
             None if ch.is_whitespace() => {
                 if any || !current.is_empty() {
@@ -2552,9 +2570,44 @@ fn default_branch(branch: &str) -> bool {
     DEFAULT_BRANCHES.contains(&branch.as_str()) || branch.starts_with("release/")
 }
 
-/// `git push` that forces or deletes, aimed at a default branch, or at `HEAD` or no named
-/// branch while the branch checked out is a default one or unknown. Found wherever `git`
-/// and `push` stand in the command. `gh repo sync --force` counts too.
+/// Only a direct query for the current branch tells us what the shell
+/// substitutes. A wildcard already means an unknown destination to the floor.
+fn push_with_substitutions(line: &str) -> String {
+    let mut outer = String::with_capacity(line.len());
+    let tail = visit_substitutions(line, |before, command| {
+        outer.push_str(before);
+        outer.push_str(match command.trim() {
+            "git branch --show-current"
+            | "git symbolic-ref --short HEAD"
+            | "git rev-parse --abbrev-ref HEAD" => "HEAD",
+            _ => "*",
+        });
+    });
+    outer.push_str(tail);
+    outer
+}
+
+fn push_needs_person(words: &[String], branch: &mut Option<&str>) -> bool {
+    // A switch before the push invalidates the checkout for this push and
+    // later ones. A switch after it affects only the later ones.
+    let push = words
+        .iter()
+        .position(|w| matches!(w.as_str(), "push" | "send-pack"))
+        .unwrap_or(words.len());
+    if moves_branch(&words[..push]) {
+        *branch = None;
+    }
+    if force_pushes_default(words, *branch) {
+        return true;
+    }
+    if moves_branch(words) {
+        *branch = None;
+    }
+    false
+}
+
+/// A forced update or deletion of a remote tag, a default branch, or a branch
+/// we cannot identify. An implicit push uses the checkout when we know it.
 fn force_pushes_default(words: &[String], branch: Option<&str>) -> bool {
     if let Some(gh) = words.iter().position(|w| base(w) == "gh")
         && words[gh + 1..]
@@ -2569,11 +2622,18 @@ fn force_pushes_default(words: &[String], branch: Option<&str>) -> bool {
     };
     let Some(at) = words[git + 1..]
         .iter()
-        .position(|w| w == "push")
+        .position(|w| matches!(w.as_str(), "push" | "send-pack"))
         .map(|i| git + 1 + i)
     else {
         return false;
     };
+    // A remote can supply a forced refspec even when the push has no flags.
+    if words[git + 1..at].iter().any(|arg| {
+        arg.contains(".push=+") || arg.contains(".push=:") || arg.contains(".mirror=true")
+    }) {
+        return true;
+    }
+    let mut repo_option = false;
     let mut force = false;
     let mut delete = false;
     let mut every = false;
@@ -2582,16 +2642,18 @@ fn force_pushes_default(words: &[String], branch: Option<&str>) -> bool {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             // Options that take the next word as their value.
-            "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec" => {
+            "--repo" => {
+                repo_option = true;
                 args.next();
             }
-            "-f" | "--force" => force = true,
-            "--mirror" => {
-                force = true;
-                every = true;
+            a if a.starts_with("--repo=") => repo_option = true,
+            "-o" | "--push-option" | "--receive-pack" | "--exec" => {
+                args.next();
             }
-            a if a.starts_with("--force") => force = true,
-            "-d" | "--delete" | "--prune" => delete = true,
+            // Git also accepts unambiguous prefixes of long options.
+            a if a.starts_with("--mir") || a.starts_with("--pru") => return true,
+            a if a.starts_with("--for") => force = true,
+            a if a.starts_with("--del") => delete = true,
             "--all" | "--branches" | "--tags" => every = true,
             a if a.starts_with("--") => {}
             a if a.starts_with('-') => {
@@ -2601,37 +2663,42 @@ fn force_pushes_default(words: &[String], branch: Option<&str>) -> bool {
             a => positional.push(a),
         }
     }
-    // The first word names the remote, unless it is already a refspec.
-    let skip = usize::from(positional.first().is_some_and(|p| !p.starts_with('+')));
+    // With --repo the first positional word is already a refspec.
+    let skip = usize::from(
+        !repo_option
+            && positional
+                .first()
+                .is_some_and(|p| !p.starts_with(['+', ':'])),
+    );
     let refspecs = positional.get(skip..).unwrap_or_default();
     let current_is_safe = branch.is_some_and(|b| !default_branch(b));
     let risky = |spec: &&str| {
         let spec = spec.trim_matches('+');
         let destination = spec.rsplit(':').next().unwrap_or(spec);
-        let destination = destination.trim_start_matches("refs/heads/");
-        default_branch(destination)
-            // `HEAD`, or a branch the shell fills in, is whatever is checked out, and a
-            // default such as `${BASE:-main}` may be used.
-            || ((matches!(destination, "HEAD" | "@" | "") || spec.contains('$'))
+        let branch = destination.trim_start_matches("refs/heads/");
+        destination.starts_with("refs/tags/")
+            || default_branch(branch)
+            || destination.contains('*')
+            || spec == ":"
+            || own::unknown(spec)
+            // HEAD and an implicit destination depend on the checkout.
+            || ((matches!(branch, "HEAD" | "@" | "") || spec.contains('$'))
                 && !current_is_safe)
-            // A branch from a value computed earlier in the line could be any.
             || spec.contains('`')
-            || spec.split(":-").skip(1).any(|fallback| {
-                default_branch(fallback.trim_end_matches(['}', '"', '\'']))
-            })
     };
-    if every && (force || delete) {
+    // The two words `tag <name>` stand for refs/tags/<name>.
+    if (force || delete) && (every || refspecs.windows(2).any(|pair| pair[0] == "tag")) {
         return true;
     }
     if refspecs
         .iter()
-        .any(|s| (s.starts_with('+') || s.starts_with(':')) && risky(s))
+        .any(|s| *s != ":" && s.starts_with(['+', ':']) && risky(s))
     {
         return true;
     }
     if force || delete {
-        // No branch named: the current one.
-        return (refspecs.is_empty() && !current_is_safe) || refspecs.iter().any(risky);
+        // A push may use the current branch. A deletion needs a destination.
+        return (refspecs.is_empty() && (delete || !current_is_safe)) || refspecs.iter().any(risky);
     }
     false
 }
@@ -3096,6 +3163,16 @@ mod tests {
                 vec!["cat"],
                 vec![(false, "a"), (false, "b"), (true, "c")],
             ),
+            (
+                "git>out push origin main>>log 2>&1",
+                vec!["git", "push", "origin", "main"],
+                vec![(false, "out"), (false, "log")],
+            ),
+            (
+                r#"echo "a>b" 'c<d' e\>f<in"#,
+                vec!["echo", "a>b", "c<d", "e>f"],
+                vec![(true, "in")],
+            ),
             ("cat < >next 2>", vec!["cat"], vec![(true, ">next")]),
         ] {
             let (command, redirects) = split_redirects(words(line));
@@ -3109,6 +3186,16 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn substitutions_keep_nested_commands_and_an_unfinished_tail() {
+        let line = "α$(echo $(printf β))γ`printf δ`ε$(printf ζ";
+        assert_eq!(
+            substitutions(line),
+            ["echo $(printf β)", "printf δ", "printf ζ"]
+        );
+        assert_eq!(push_with_substitutions(line), "α*γ*ε*");
     }
 
     #[test]
@@ -3244,6 +3331,15 @@ mod tests {
             "rm notes.txt",
             "git push origin feature/x",
             "git push --force-with-lease origin feature/x",
+            "git push -f origin feature/x",
+            "git push origin +feature/x",
+            "git push",
+            "git push origin main",
+            "git push origin main>log",
+            "git push origin HEAD:main",
+            "git push --follow-tags origin feature/x",
+            "git push origin :",
+            "git push -o +option origin feature/x",
             "git push -u origin HEAD:refs/heads/fix",
             "cp .env.example .env.local.example",
             "vercel deploy --prod",
@@ -3256,8 +3352,6 @@ mod tests {
             "sudo -u root -H rm -rf build",
             "timeout 10 rm -rf target",
             "find build -type f -exec rm {} +",
-            "git push -f origin feature/x",
-            "git push origin +feature/x",
         ] {
             assert_eq!(floor(command), None, "{command}");
         }
@@ -3746,7 +3840,7 @@ mod tests {
 
     // Regression: a branch the shell fills in was read as a branch of that name.
     #[test]
-    fn a_branch_the_shell_fills_in_is_the_one_checked_out() {
+    fn a_branch_the_shell_fills_in_may_be_protected() {
         let on_main = FloorFacts {
             cwd: CWD,
             home: HOME,
@@ -3766,6 +3860,115 @@ mod tests {
                 "{command}"
             );
             assert!(floor(command).is_some(), "{command}");
+        }
+    }
+
+    // Splitting at the substitution used to lose both its result and any
+    // destination or force flag that followed it.
+    #[test]
+    fn a_computed_push_destination_is_unknown_even_on_a_feature_branch() {
+        let facts = FloorFacts {
+            cwd: CWD,
+            home: HOME,
+            branch: Some("topic"),
+            links: None,
+        };
+        for command in [
+            "git push -f origin $(printf main)",
+            "git push --force origin \"$(printf main)\"",
+            "git push origin +HEAD:$(printf 'release/β')",
+            "git push origin :`printf main`",
+            "git push origin $(printf main) --force-with-lease",
+            "git push -f origin $(git branch --show-current):main",
+            "cd other && git push origin $(git branch --show-current) --force",
+            "git push origin $(printf $(printf main)) -f",
+            "git push origin $(git branch --show-current) --force && git push -f origin $(printf main)",
+        ] {
+            assert_eq!(
+                hard_floor_with(Command, command, &facts),
+                Some(PUSH),
+                "{command}"
+            );
+        }
+        for command in [
+            "git push origin $(printf main)",
+            "git push -f origin $(git branch --show-current)",
+            "git push -f origin \"$(git symbolic-ref --short HEAD)\"",
+            "git push origin +`git rev-parse --abbrev-ref HEAD`",
+            "git push origin $(git branch --show-current):topic --force",
+        ] {
+            assert_eq!(hard_floor_with(Command, command, &facts), None, "{command}");
+        }
+    }
+
+    // [approvals.person] A remote tag or protected branch still needs the person
+    // when the checkout is a feature branch.
+    #[test]
+    fn remote_tags_and_protected_or_unknown_branches_need_the_person() {
+        let facts = FloorFacts {
+            cwd: CWD,
+            home: HOME,
+            branch: Some("topic"),
+            links: None,
+        };
+        for command in [
+            "git push origin main --force>log",
+            "git push --force-with-lease>>log origin release/v2",
+            "git>log push origin +main",
+            "git push<in origin :refs/tags/v1",
+            "git push&>log -f origin main",
+            "git -c remote.origin.push=+HEAD:topic push",
+            "git push --force origin tag v1",
+            "git push origin +refs/tags/v1",
+            "git push origin +HEAD:refs/tags/v1",
+            "git push --delete origin refs/tags/v1",
+            "git push --repo origin :refs/tags/v1",
+            "git push -d origin tag v1",
+            "git push --delete origin",
+            "git push --delete origin release/v1",
+            "git push --force --repo=origin main",
+            "git push --force origin $TARGET",
+            "git push --force origin HEAD:${TARGET:-topic}",
+            "git push origin :$TARGET",
+            "git push --prune origin",
+            "git push --force --all origin",
+            "git push origin +:",
+            "git push origin '+refs/heads/*:refs/heads/*'",
+            "git push --del origin main",
+            "gh release delete v1 --cleanup-tag",
+            "gh api repos/o/r/git/refs/tags/v1 --method DELETE",
+            "gh api -X PATCH repos/o/r/git/refs/tags/v1 -f sha=abc",
+            "gh api -X DELETE repos/o/r/git/refs/heads/main",
+            "gh api -XPATCH repos/o/r/git/refs/heads/release/v1",
+        ] {
+            assert_eq!(
+                hard_floor_with(Command, command, &facts),
+                Some(PUSH),
+                "{command}"
+            );
+        }
+        for command in [
+            "git push origin main",
+            "git push origin tag v1",
+            "git push --tags",
+            "git push -f origin topic",
+            "git push origin +topic",
+            "git push origin :topic",
+            "git push -d origin feature/x",
+            "git branch -d topic",
+            "git tag -d v1",
+            "git branch -a",
+            "git tag -l",
+            "git branch -D old-feature",
+            "gh pr merge 12 --delete-branch",
+            "gh pr close 12 -d",
+            "gh release delete v1",
+        ] {
+            assert_eq!(
+                check_reading(Command, command, &facts, Some(OversightLevel::Fast)),
+                ReadingDecision::Review,
+                "{command}"
+            );
         }
     }
 
@@ -4101,7 +4304,7 @@ mod tests {
             "cargo clippy --workspace --all-targets -- -D warnings",
             "RUST_LOG=debug cargo check --manifest-path Cargo.toml",
             "git status -sb && git diff --stat",
-            "git -C crates status && git branch -a && git tag -l",
+            "git -C crates status",
             "rg -n '(fast_allow|oversight)' crates/ | head -n 20",
             "echo vapor-ok > /tmp/vapor-approval-x",
             "cd crates && pwd",

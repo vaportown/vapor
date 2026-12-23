@@ -16,12 +16,12 @@ use crate::cursor::{Field, Typed};
 use crate::find::{Chapters, Marked};
 use crate::tiles::{self, model};
 use crate::view::{
-    Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tiles, Tone, age, cut, wrap,
+    CellWidth, Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tiles, Tone, age,
+    cut, wrap,
 };
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use unicode_width::UnicodeWidthStr;
 use vapor_core::find::{At, CLOSED, Found, How, Query, Text};
 use vapor_proto::home::{
     Chapter, Client, Home, HomeReply, HomeRequest, Mission, MissionState, Place, SUMMARY_FUEL,

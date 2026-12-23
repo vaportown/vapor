@@ -4,15 +4,14 @@
 //! Finds sessions by the words in their titles and chapters.
 //!
 //! The screen searches the open sessions after every key, and the daemon searches the closed
-//! ones, both by this rule. Each letter of a text is looked at once for each word that the
-//! person typed, and a search allocates nothing for a session.
+//! ones, both by this rule. A search allocates nothing for a session.
 
 use std::iter::once;
 use std::ops::Range;
 
 /// The most closed sessions that one search returns.
 pub const CLOSED: usize = 50;
-/// More words than anyone types, so a pasted page stays cheap.
+/// For longer pastes, skip repeated words before building more lookup tables.
 const WORDS: usize = 32;
 /// As many letters as there are bits to follow them with.
 const LETTERS: usize = 64;
@@ -80,7 +79,14 @@ impl Found {
 
 impl Query {
     pub fn new(text: &str) -> Self {
-        Self(text.split_whitespace().take(WORDS).map(Word::new).collect())
+        let mut words = text.split_whitespace();
+        let mut query: Vec<_> = words.by_ref().take(WORDS).map(Word::new).collect();
+        if query.len() == WORDS {
+            let mut seen: std::collections::HashSet<_> =
+                text.split_whitespace().take(WORDS).collect();
+            query.extend(words.filter(|word| seen.insert(*word)).map(Word::new));
+        }
+        Self(query)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -134,6 +140,8 @@ impl Query {
 #[derive(Debug, Clone)]
 struct Word {
     letters: Vec<char>,
+    /// An identifier longer than the bit mask must match in full, with its letters together.
+    tail: Vec<char>,
     /// For each ASCII letter of a text, the places in this word where it fits, one bit each.
     fits: [u64; 128],
 }
@@ -144,12 +152,18 @@ fn lower(letter: char) -> char {
 
 impl Word {
     fn new(word: &str) -> Self {
-        let letters: Vec<_> = word.chars().take(LETTERS).map(lower).collect();
+        let mut chars = word.chars().map(lower);
+        let letters: Vec<_> = chars.by_ref().take(LETTERS).collect();
+        let tail = chars.collect();
         let mut fits = [0; 128];
         for (letter, fits) in (0_u8..).map(char::from).zip(&mut fits) {
             *fits = places(&letters, letter);
         }
-        Self { letters, fits }
+        Self {
+            letters,
+            tail,
+            fits,
+        }
     }
 
     /// The places in this word where a letter fits.
@@ -204,6 +218,9 @@ impl Word {
     }
 
     fn look(&self, text: &str, kind: Text) -> Option<How> {
+        if !self.tail.is_empty() {
+            return self.long_match(text).map(|(how, _)| how);
+        }
         let whole = self.whole();
         let (mut walk, mut inside, mut apart) = (Walk::default(), 0, 0);
         for letter in text.chars() {
@@ -222,8 +239,45 @@ impl Word {
         }
     }
 
+    /// Check the rest only where the prefix matched. A later match at the
+    /// start of a word beats one in the middle.
+    fn long_match(&self, text: &str) -> Option<(How, Range<usize>)> {
+        if text.len() < LETTERS + self.tail.len() {
+            return None;
+        }
+        let mut walk = Walk::default();
+        let mut chars = text.chars();
+        let mut middle = None;
+        let whole = self.whole();
+        while let Some(letter) = chars.next() {
+            walk.step(self, letter, Text::Title);
+            if walk.inside & whole == 0 || (middle.is_some() && walk.start & whole == 0) {
+                continue;
+            }
+            let mut rest = chars.clone();
+            if !self.tail.iter().all(|c| rest.next().map(lower) == Some(*c)) {
+                continue;
+            }
+            let prefix_end = text.len() - chars.as_str().len();
+            let start = text[..prefix_end].char_indices().rev().nth(LETTERS - 1)?.0;
+            let range = start..text.len() - rest.as_str().len();
+            if walk.start & whole != 0 {
+                return Some((How::Start, range));
+            }
+            middle = Some((How::Middle, range));
+        }
+        middle
+    }
+
     /// The bytes that [`Self::look`] found. It is asked only for lines that are shown.
     fn marks(&self, text: &str, kind: Text, apart: bool) -> Vec<Range<usize>> {
+        if !self.tail.is_empty() {
+            return self
+                .long_match(text)
+                .map(|(_, range)| range)
+                .into_iter()
+                .collect();
+        }
         let whole = self.whole();
         let (mut walk, mut inside) = (Walk::default(), None);
         let mut letters = Vec::new();
@@ -307,6 +361,38 @@ impl Walk {
         self.so_far |= next & fits;
         next & fits
     }
+}
+
+#[test]
+fn a_pasted_identifier_matches_and_marks_every_letter() {
+    let prefix = "a".repeat(299);
+    let query = Query::new(&format!("{prefix}É"));
+    let other = format!("{prefix}b");
+    assert_eq!(query.find(&other, std::iter::empty(), ""), None);
+    assert!(query.marks(&other, Text::Title, How::Apart).is_empty());
+
+    let full = format!("{prefix}é");
+    let summary = format!("x{full} {full}");
+    let hit = query
+        .find(&other, once(("", summary.as_str())), "")
+        .unwrap();
+    assert_eq!(
+        hit,
+        Found {
+            at: At::Chapter(0),
+            how: How::Start
+        }
+    );
+    let marks = query.marks(&summary, Text::Summary, hit.how);
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0], summary.len() - full.len()..summary.len());
+}
+
+#[test]
+fn every_word_counts_even_after_a_long_paste() {
+    let query = Query::new(&format!("{}lock", "fix ".repeat(WORDS)));
+    assert!(query.find("Fix", std::iter::empty(), "").is_none());
+    assert!(query.find("Fix", std::iter::empty(), "Lock").is_some());
 }
 
 #[cfg(test)]

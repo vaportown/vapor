@@ -161,13 +161,18 @@ fn waits(
     let state = |w: &Hired| w.session.as_deref().and_then(&state);
     match worker.stage {
         Stage::Open | Stage::Ended { .. } => None,
+        Stage::Queued if mission.status != Status::Active => Some("waits".into()),
         // The log says why.
-        Stage::Opening { asked: false, .. } if worker.silent => Some("can't start yet".into()),
+        Stage::Queued | Stage::Opening { asked: false, .. } if worker.silent => {
+            Some("can't start yet".into())
+        }
         Stage::Opening { .. } => {
             let open = state(worker).is_some_and(|state| state != SessionState::Closed);
             (!open).then(|| "starts".into())
         }
-        Stage::Queued if mission.status != Status::Active => Some("waits".into()),
+        Stage::Queued if worker.retry_at > DaemonState::now_secs() => {
+            Some("waits for its next try".into())
+        }
         Stage::Queued => {
             let open = manager.workers.iter().filter(|w| w.holds_place());
             if open.clone().count() >= mission.max_workers as usize {

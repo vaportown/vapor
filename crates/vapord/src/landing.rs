@@ -10,9 +10,8 @@
 //!
 //! The forge is read through [`Forge`]. [`GhForge`] runs the `gh` command with its
 //! arguments as an argument list, never through a shell, and changes the forge in
-//! two ways only: `gh pr merge <n> -R <repo> --squash --auto --match-head-commit
-//! <sha>`, with the head commit `step` named, and `gh pr merge --disable-auto <n>
-//! -R <repo>`, which withdraws that merge when the landing is cancelled.
+//! two ways. A merge names the expected head commit. A cancellation checks
+//! the head and the event that enabled auto-merge before withdrawing it.
 //!
 //! A message to a session is one of a few fixed sentences. It names a check by
 //! [`sanitize_check_name`], a pull request by its number, a commit by seven hex
@@ -49,7 +48,7 @@ use vapor_proto::{
 use vapor_store::VaporStore;
 use vapor_store::landings::{
     INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingLeave,
-    LandingNotice, LandingRecipient, LandingRow, LandingSave, NewLanding,
+    LandingNotice, LandingRecipient, LandingRow, LandingSave, LandingWaitMessage, NewLanding,
 };
 
 use crate::DaemonState;
@@ -109,8 +108,10 @@ pub enum MergeFailure {
     Unanswered(String),
 }
 
-/// What [`Forge::queue_merge`] resolves to.
-pub type MergeFuture<'a> = Pin<Box<dyn Future<Output = Result<(), MergeFailure>> + Send + 'a>>;
+/// The enable event returned by the mutation. A direct merge or an incomplete
+/// reply leaves no event that would authorize a withdrawal.
+pub type MergeFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<String>, MergeFailure>> + Send + 'a>>;
 
 /// The forge a landing reads: the pull request, its checks, and the logs of
 /// failed checks. Only `queue_merge` and `recall_merge` change anything there.
@@ -158,6 +159,16 @@ pub trait Forge: Send + Sync {
         _method: MergeMethod,
     ) -> MergeFuture<'a> {
         self.queue_merge(repo, pr, sha)
+    }
+    /// Read the request and its enable event together. A forge without
+    /// request identity can report a merge, but cannot authorize a recall.
+    fn merge_status<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, (PrView, Option<String>)> {
+        Box::pin(async move { Ok((self.pr_for_url(url, repo, pr).await?, None)) })
     }
     fn recall_merge_for_url<'a>(
         &'a self,
@@ -628,24 +639,56 @@ fn merge_method_flag(method: MergeMethod) -> &'static str {
     }
 }
 
-/// The arguments of the call that queues auto-merge on GitHub.
-fn merge_args<'a>(
-    number: &'a str,
-    repo: &'a str,
-    sha: &'a str,
-    method: MergeMethod,
-) -> [&'a str; 9] {
-    [
-        "pr",
-        "merge",
-        number,
-        "-R",
-        repo,
-        merge_method_flag(method),
-        "--auto",
-        "--match-head-commit",
-        sha,
+// Read the enable event in the mutation reply itself. A later read alone
+// could pick up a different request made by the same account on the same SHA.
+const AUTO_MERGE_FIELDS: &str = r#"
+  number state isDraft headRefOid
+  labels(first:100) { totalCount nodes { name } }
+  autoMergeRequest { enabledAt }
+  timelineItems(last:1, itemTypes:[AUTO_MERGE_ENABLED_EVENT]) {
+    nodes { ... on AutoMergeEnabledEvent { id createdAt } }
+  }"#;
+
+fn merge_args(id: &str, sha: &str, method: MergeMethod) -> Vec<String> {
+    let query = r#"mutation($pr:ID!, $sha:GitObjectID!, $method:PullRequestMergeMethod!) {
+      enablePullRequestAutoMerge(input:{pullRequestId:$pr, expectedHeadOid:$sha, mergeMethod:$method}) {
+        pullRequest { FIELDS }
+      }
+    }"#.replace("FIELDS", AUTO_MERGE_FIELDS);
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={query}"),
+        "-f".into(),
+        format!("pr={id}"),
+        "-f".into(),
+        format!("sha={sha}"),
+        "-f".into(),
+        format!("method={}", method.as_str().to_ascii_uppercase()),
     ]
+}
+
+fn merge_event(value: &Value) -> Option<String> {
+    let enabled = value["autoMergeRequest"]["enabledAt"].as_str()?;
+    let [event] = value["timelineItems"]["nodes"].as_array()?.as_slice() else {
+        return None;
+    };
+    if enabled.is_empty() || event["createdAt"].as_str()? != enabled {
+        return None;
+    }
+    event["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn merge_receipt(reply: &Value, pr: u64, sha: &str) -> Option<String> {
+    let value = &reply["data"]["enablePullRequestAutoMerge"]["pullRequest"];
+    if !reply["errors"].is_null() || !parse_view(value, pr).ok()?.still_queued(sha) {
+        return None;
+    }
+    merge_event(value)
 }
 
 /// The arguments of the direct-merge fallback when the repository does not allow
@@ -732,24 +775,46 @@ impl GhForge {
         pr: u64,
         sha: &str,
         method: MergeMethod,
-    ) -> Result<(), MergeFailure> {
+    ) -> Result<Option<String>, MergeFailure> {
         if !valid_repo(repo) || !valid_sha(sha) || pr == 0 {
             let reason = "the merge names no pull request and commit gh can take";
             return Err(MergeFailure::Refused(reason.into()));
         }
         let number = pr.to_string();
-        let out = gh_json_on_host(host, &merge_args(&number, repo, sha, method))
+        let value = Self::view_on_host(host, repo, pr)
+            .await
+            .map_err(MergeFailure::Refused)?;
+        let view = parse_view(&value, pr).map_err(MergeFailure::Refused)?;
+        if view.head_sha != sha
+            || view.state != PrState::Open
+            || view.auto_merge
+            || view.draft
+            || view.conflicting
+            || view
+                .labels
+                .iter()
+                .any(|label| label.eq_ignore_ascii_case(vapor_core::landing::HOLD_LABEL))
+        {
+            return Err(MergeFailure::Refused(
+                "The pull request changed before the merge.".into(),
+            ));
+        }
+        let id = text(&value, "id", "a pull request").map_err(MergeFailure::Refused)?;
+        let args = merge_args(id, sha, method);
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let out = gh_json_on_host(host, &args)
             .await
             .map_err(MergeFailure::Unanswered)?;
         if out.status.success() {
-            return Ok(());
+            let reply = json(&out.stdout, "a merge reply").map_err(MergeFailure::Unanswered)?;
+            return Ok(merge_receipt(&reply, pr, sha));
         }
         if should_fallback_direct_merge(&out.stderr) {
             let direct = gh_json_on_host(host, &merge_args_direct(&number, repo, sha, method))
                 .await
                 .map_err(MergeFailure::Unanswered)?;
             if direct.status.success() {
-                return Ok(());
+                return Ok(None);
             }
             return Err(MergeFailure::Refused(gh_failure(&direct)));
         }
@@ -864,6 +929,41 @@ impl Forge for GhForge {
         })
     }
 
+    fn merge_status<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, (PrView, Option<String>)> {
+        Box::pin(async move {
+            let host = ghe_host_for_url(url)?;
+            let (owner, name) = repo.split_once('/').ok_or("missing repository owner")?;
+            let query = r#"query($owner:String!, $name:String!, $number:Int!) {
+              repository(owner:$owner, name:$name) { pullRequest(number:$number) { FIELDS } }
+            }"#
+            .replace("FIELDS", AUTO_MERGE_FIELDS);
+            let args = [
+                "api".into(),
+                "graphql".into(),
+                "-f".into(),
+                format!("query={query}"),
+                "-f".into(),
+                format!("owner={owner}"),
+                "-f".into(),
+                format!("name={name}"),
+                "-F".into(),
+                format!("number={pr}"),
+            ];
+            let out = graphql_on_host(host.as_deref(), &args).await?;
+            let reply = json(&out, "an auto-merge request")?;
+            if !reply["errors"].is_null() {
+                return Err("GitHub could not verify the auto-merge request.".into());
+            }
+            let value = &reply["data"]["repository"]["pullRequest"];
+            Ok((parse_view(value, pr)?, merge_event(value)))
+        })
+    }
+
     fn recall_merge_for_url<'a>(
         &'a self,
         url: &'a str,
@@ -897,30 +997,6 @@ struct WaiterLease {
     stale_sha: Option<String>,
 }
 
-#[derive(Clone)]
-struct HeldNotification {
-    seq: u64,
-    recipient: Arc<LandingRecipient>,
-    kind: NotifyKind,
-    key: String,
-    text: String,
-}
-
-impl HeldNotification {
-    fn has_reader(&self) -> bool {
-        self.recipient.current_record().is_some()
-    }
-}
-
-impl WaiterLease {
-    fn holds(&self, notice: &HeldNotification) -> bool {
-        self.recipient
-            .as_ref()
-            .is_some_and(|reader| Arc::ptr_eq(reader, &notice.recipient))
-    }
-}
-
-#[derive(Clone)]
 struct PendingNotify {
     kind: NotifyKind,
     key: String,
@@ -932,7 +1008,6 @@ struct LandingWaiters {
     committed_seq: u64,
     committing: bool,
     leases: HashMap<String, WaiterLease>,
-    held_notifications: Vec<HeldNotification>,
     last_merge_refusal: Option<(String, String)>,
 }
 
@@ -989,7 +1064,7 @@ pub(crate) struct LandingNotes {
     wake: tokio::sync::Notify,
     /// Bumped whenever a landing step or cancellation is stored, waking `--wait` polls.
     changed: WaitSignal,
-    /// Active `--wait` leases and notifications held while a waiter is attached.
+    /// Active `--wait` leases. SQLite keeps the unacknowledged lines.
     waiters: StdMutex<HashMap<String, LandingWaiters>>,
     /// The landings being advanced or cancelled at this moment: one at a time each.
     busy: StdMutex<HashSet<String>>,
@@ -1048,13 +1123,12 @@ impl LandingNotes {
         })
     }
 
-    /// Drops what is kept about a landing that is over, keeping active waiter
-    /// leases and unacknowledged held notifications until acknowledged or expired.
+    /// A finished landing can still have waiters that need to acknowledge it.
     fn forget(&self, id: &str) {
         let mut map = self.waiters();
         if let Some(entry) = map.get_mut(id) {
             entry.last_merge_refusal = None;
-            if !entry.committing && entry.leases.is_empty() && entry.held_notifications.is_empty() {
+            if !entry.committing && entry.leases.is_empty() {
                 map.remove(id);
             }
         }
@@ -1135,6 +1209,7 @@ impl LandingNotes {
 
     fn ack_waiter(
         &self,
+        db: &VaporStore,
         landing_id: &str,
         waiter_id: &str,
         writer: &crate::tokens::Writer,
@@ -1154,18 +1229,19 @@ impl LandingNotes {
                 "this waiter belongs to another session or token".into(),
             ));
         }
-        if let Some(lease) = entry.leases.remove(waiter_id) {
-            entry.held_notifications.retain(|n| {
-                !(lease.holds(n)
-                    && n.seq <= ack_seq
-                    && (lease.want_merge || n.kind != NotifyKind::MergeFailed))
-            });
+        // Keep the lease until the acknowledgment commits. A retry after
+        // a write error can then still confirm the same lines.
+        if let Some(recipient) = &existing.recipient {
+            db.landing_ack_waiter(
+                landing_id,
+                recipient,
+                ack_seq.min(entry.committed_seq),
+                existing.want_merge,
+            )
+            .map_err(store_error)?;
         }
-        if !entry.committing
-            && entry.leases.is_empty()
-            && entry.held_notifications.is_empty()
-            && entry.last_merge_refusal.is_none()
-        {
+        entry.leases.remove(waiter_id);
+        if !entry.committing && entry.leases.is_empty() && entry.last_merge_refusal.is_none() {
             map.remove(landing_id);
         }
         Ok(())
@@ -1189,7 +1265,6 @@ impl LandingNotes {
         if let Some(entry) = map.get_mut(landing_id) {
             entry.committing = false;
             if entry.leases.is_empty()
-                && entry.held_notifications.is_empty()
                 && entry.last_merge_refusal.is_none()
                 && entry.committed_seq == 0
             {
@@ -1198,38 +1273,12 @@ impl LandingNotes {
         }
     }
 
-    fn finish_commit(
-        &self,
-        landing_id: &str,
-        next_seq: u64,
-        staged: Vec<(Arc<LandingRecipient>, PendingNotify)>,
-    ) {
+    fn finish_commit(&self, landing_id: &str, next_seq: u64) {
         let mut map = self.waiters();
         let entry = map.entry(landing_id.to_owned()).or_default();
         entry.committed_seq = next_seq;
         entry.committing = false;
-        entry
-            .held_notifications
-            .retain(HeldNotification::has_reader);
-        for (recipient, item) in staged {
-            if !entry
-                .held_notifications
-                .iter()
-                .any(|h| h.key == item.key && Arc::ptr_eq(&h.recipient, &recipient))
-            {
-                entry.held_notifications.push(HeldNotification {
-                    seq: next_seq,
-                    recipient,
-                    kind: item.kind,
-                    key: item.key,
-                    text: item.text,
-                });
-            }
-        }
-        if entry.leases.is_empty()
-            && entry.held_notifications.is_empty()
-            && entry.last_merge_refusal.is_none()
-        {
+        if entry.leases.is_empty() && entry.last_merge_refusal.is_none() {
             map.remove(landing_id);
         }
     }
@@ -1245,7 +1294,7 @@ impl LandingNotes {
         let mut map = self.waiters();
         if let Some(entry) = map.get_mut(landing_id) {
             entry.last_merge_refusal = None;
-            if !entry.committing && entry.leases.is_empty() && entry.held_notifications.is_empty() {
+            if !entry.committing && entry.leases.is_empty() {
                 map.remove(landing_id);
             }
         }
@@ -1259,47 +1308,10 @@ impl LandingNotes {
             .map(|(_, reason)| reason.clone())
     }
 
-    fn take_expired_waiter_notifications(&self, now: u64) -> Vec<(String, Vec<HeldNotification>)> {
-        let mut map = self.waiters();
-        let mut expired = Vec::new();
-        map.retain(|landing_id, entry| {
-            entry.leases.retain(|_, lease| lease.expires_at > now);
-            let mut ready = Vec::new();
-            entry.held_notifications.retain(|n| {
-                if !n.has_reader() {
-                    return false;
-                }
-                if entry.leases.values().any(|lease| lease.holds(n)) {
-                    return true;
-                }
-                ready.push(n.clone());
-                false
-            });
-            if !ready.is_empty() {
-                expired.push((landing_id.clone(), ready));
-            }
-            entry.committing
-                || !entry.leases.is_empty()
-                || !entry.held_notifications.is_empty()
-                || entry.last_merge_refusal.is_some()
-        });
-        expired
-    }
-
-    fn next_held_waiter_expiry(&self) -> Option<u64> {
+    fn next_waiter_expiry(&self) -> Option<u64> {
         self.waiters()
             .values()
-            .flat_map(|entry| {
-                entry.held_notifications.iter().map(|n| {
-                    entry
-                        .leases
-                        .values()
-                        .filter(|lease| lease.holds(n))
-                        .map(|lease| lease.expires_at)
-                        .max()
-                        .unwrap_or(0)
-                })
-            })
+            .flat_map(|entry| entry.leases.values().map(|lease| lease.expires_at))
             .min()
     }
 }
@@ -1536,34 +1548,41 @@ fn record(row: &LandingRow) -> LandingRecord {
     }
 }
 
-/// Withdraws the merge a cancelled landing queued and says what became of it.
-///
-/// The answer comes from a read of the pull request after the forge was asked,
-/// never from how the asking went: `gh` can exit with success for a pull request
-/// that had just merged. Merged is merged, no queued merge is recalled, and
-/// anything else, an unreadable pull request included, is a failed recall. Two
-/// `gh` calls, each within [`GH_SECS`], and every outcome ends the landing.
-async fn recall(forge: &dyn Forge, url: &str, repo: &str, pr: u64) -> Observation {
-    let asked = forge.recall_merge_for_url(url, repo, pr).await;
-    let view = forge.pr_for_url(url, repo, pr).await;
-    match &view {
-        Ok(view) if view.state == PrState::Merged => {
-            return Observation::RecallMerged {
-                head_sha: view.head_sha.clone(),
-            };
+/// Read before any write, even when cancellation interrupted a poll. The
+/// forge can report a merge on a different commit, which still ends the watch.
+async fn recall(forge: &dyn Forge, row: &LandingRow) -> Observation {
+    let (url, repo, pr) = (row.url.as_str(), row.repo.as_str(), row.pr);
+    let Ok((before, current)) = forge.merge_status(url, repo, pr).await else {
+        return Observation::Recall(MergeRecall::Failed);
+    };
+    let view = if before.auto_merge && before.state != PrState::Merged {
+        let Some(sha) = row.merge_sha.as_deref() else {
+            return Observation::Recall(MergeRecall::Failed);
+        };
+        if !valid_sha(sha)
+            || !before.can_recall(sha, row.merge_event.as_deref(), current.as_deref())
+        {
+            return Observation::Recall(MergeRecall::Failed);
         }
-        Ok(view) if !view.auto_merge => return Observation::Recall(MergeRecall::Recalled),
-        _ => {}
+        // GitHub's disable call takes no expected head or event. Make no
+        // intervening calls and judge the result by a fresh read, even on error.
+        let _ = forge.recall_merge_for_url(url, repo, pr).await;
+        let Ok(after) = forge.pr_for_url(url, repo, pr).await else {
+            return Observation::Recall(MergeRecall::Failed);
+        };
+        after
+    } else {
+        before
+    };
+    if view.state == PrState::Merged {
+        Observation::RecallMerged {
+            head_sha: view.head_sha,
+        }
+    } else if view.auto_merge {
+        Observation::Recall(MergeRecall::Failed)
+    } else {
+        Observation::Recall(MergeRecall::Recalled)
     }
-    let reason = asked
-        .err()
-        .or(view.err())
-        .unwrap_or_else(|| "the forge holds the queued merge after it was asked".to_owned());
-    eprintln!(
-        "vapord: landing {repo}#{pr}: the merge was not recalled: {}",
-        brief(&reason)
-    );
-    Observation::Recall(MergeRecall::Failed)
 }
 
 /// The end of a failed log as it is saved: its last [`LOG_LINES`] lines with
@@ -1631,7 +1650,8 @@ fn file_check_name(name: &str) -> String {
 
 /// The longest line a message is, in characters: the wrapper types `Vapor: `
 /// before it and cuts the whole at 500.
-const LINE_MAX: usize = 500 - "Vapor: ".len();
+const LINE_MAX: usize =
+    vapor_core::messaging::max_inbox_text_chars(vapor_proto::MessageDeliveryMode::MainTurn);
 
 /// The longest path a message names. The longest sentence that names a path is
 /// 232 characters around its check name and its path, with a pull request named
@@ -2486,7 +2506,7 @@ impl DaemonState {
         }
         // Only `Stop` is left: there is nothing to carry out.
         self.publish_landing(&row, &state).await;
-        self.save_landing(&db, &row, &state, row.merge_sha.as_deref(), now)
+        self.save_landing(&db, &row, &state, now, 0, &[])
             .map_err(store_error)?;
         notes.forget(id);
         notes.bump_changed();
@@ -2923,8 +2943,8 @@ impl DaemonState {
         let now = notes.now_secs();
 
         if let Some(seq) = req.ack_seq {
-            notes.ack_waiter(id, &req.waiter_id, writer, seq, now)?;
-            self.flush_expired_waiters(&db, now);
+            notes.ack_waiter(&db, id, &req.waiter_id, writer, seq, now)?;
+            self.flush_expired_waiters(&db, now).map_err(store_error)?;
             return Ok(LandingWaitResponse {
                 done: true,
                 exit_code: 0,
@@ -3012,53 +3032,26 @@ impl DaemonState {
         })
     }
 
-    fn flush_expired_waiters(&self, db: &VaporStore, now: u64) {
-        for (landing_id, notifications) in
-            self.landing_notes().take_expired_waiter_notifications(now)
-        {
-            let Ok(Some(row)) = db.landing(&landing_id) else {
-                continue;
-            };
-            let mut undelivered = false;
-            for notice in notifications {
-                match self.message_landing(
-                    &row,
-                    &notice.key,
-                    &notice.text,
-                    std::slice::from_ref(&notice.recipient),
-                ) {
-                    Ok(sent) => undelivered |= !sent,
-                    Err(err) => {
-                        eprintln!(
-                            "vapord: landing {}#{}: could not deliver fallback message: {}",
-                            row.repo,
-                            row.pr,
-                            brief(&err)
-                        );
-                    }
-                }
-            }
-            if undelivered
-                && let Ok(mut state) = serde_json::from_str::<LandingState>(&row.state_json)
-                && !state.detail.contains(UNDELIVERED)
-            {
-                state.detail = match state.detail.as_str() {
-                    "" => UNDELIVERED.to_owned(),
-                    detail => format!("{detail}; {UNDELIVERED}"),
-                };
-                if let Ok(state_json) = serde_json::to_string(&state) {
-                    let save = LandingSave {
-                        id: &row.id,
-                        phase: &row.phase,
-                        head_sha: row.head_sha.as_deref(),
-                        merge_sha: row.merge_sha.as_deref(),
-                        state_json: &state_json,
-                        next_poll: row.next_poll,
-                    };
-                    let _ = db.landing_save(&save, now);
-                }
-            }
-        }
+    /// No lease survives a restart. On the first tick even a finished
+    /// landing's unacknowledged lines therefore move into the ordinary inbox.
+    fn flush_expired_waiters(&self, db: &VaporStore, now: u64) -> Result<(), String> {
+        let mut map = self.landing_notes().waiters();
+        map.retain(|_, entry| {
+            entry.leases.retain(|_, lease| lease.expires_at > now);
+            entry.committing || !entry.leases.is_empty() || entry.last_merge_refusal.is_some()
+        });
+        db.landing_release_waiters(&self.host_id().0, |id, record, wrapper, seq| {
+            map.get(id).is_some_and(|entry| {
+                entry.committing
+                    || (entry.committed_seq >= seq
+                        && entry.leases.values().any(|lease| {
+                            lease
+                                .recipient
+                                .as_ref()
+                                .is_some_and(|r| r.matches(record, wrapper))
+                        }))
+            })
+        })
     }
 
     /// Stores a landing as a step left it, due again after the reducer's wait
@@ -3068,8 +3061,9 @@ impl DaemonState {
         db: &VaporStore,
         row: &LandingRow,
         state: &LandingState,
-        merge_sha: Option<&str>,
         at: u64,
+        seq: u64,
+        waiting: &[LandingWaitMessage<'_>],
     ) -> Result<bool, String> {
         let state_json = serde_json::to_string(state).map_err(|e| e.to_string())?;
         let head = Some(state.head_sha.as_str()).filter(|sha| !sha.is_empty());
@@ -3086,11 +3080,11 @@ impl DaemonState {
             id: &row.id,
             phase: state.phase.as_str(),
             head_sha: head,
-            merge_sha,
+            merge_sha: row.merge_sha.as_deref(),
             state_json: &state_json,
             next_poll: wait.map(|secs| at.saturating_add(secs)),
         };
-        db.landing_save(&save, at)?;
+        db.landing_save_with_waiters(&save, at, seq, waiting)?;
         Ok(wait.is_none())
     }
 
@@ -3170,15 +3164,9 @@ impl DaemonState {
         }
     }
 
-    /// Carries out what `step` returned, in order, and returns the head commit a
-    /// merge was queued for. A refused merge and the outcome of a recall go back
-    /// to `step`, whose answer is carried out too.
-    ///
-    /// The head commit of a merge is stored before the forge is asked and the
-    /// earlier value put back when the forge refuses. It is kept when no answer
-    /// came, since the forge may have taken the merge. A daemon that stops between
-    /// the asking and the storing of the step therefore knows the merge is its
-    /// own, and recalls it when the landing is cancelled.
+    /// Record the attempt before the call and the enable event only after
+    /// GitHub answers. An interrupted call can leave a pending merge but
+    /// cannot prove who enabled it.
     async fn carry_out(
         &self,
         forge: &dyn Forge,
@@ -3186,9 +3174,8 @@ impl DaemonState {
         state: &mut LandingState,
         effects: Vec<Effect>,
         now: u64,
-    ) -> Result<(Option<String>, Vec<PendingNotify>), String> {
+    ) -> Result<Vec<PendingNotify>, String> {
         let mut effects = VecDeque::from(effects);
-        let mut merge_sha = None;
         let mut log = None;
         let mut pending = Vec::new();
         while let Some(effect) = effects.pop_front() {
@@ -3202,9 +3189,11 @@ impl DaemonState {
                         .queue_merge_for_url(&row.url, &row.repo, row.pr, &sha, state.merge_method)
                         .await
                     {
-                        Ok(()) => {
+                        Ok(event) => {
                             state.merge_queued = true;
-                            merge_sha = Some(sha);
+                            if let Some(event) = event {
+                                db.landing_confirm_merge(&row.id, &sha, &event)?;
+                            }
                         }
                         Err(failure) => {
                             let reason = match &failure {
@@ -3214,7 +3203,6 @@ impl DaemonState {
                                 }
                                 MergeFailure::Unanswered(reason) => {
                                     state.merge_queued = true;
-                                    merge_sha = Some(sha.clone());
                                     reason
                                 }
                             };
@@ -3240,17 +3228,22 @@ impl DaemonState {
                 }
                 Effect::Notify { key, kind } => {
                     let text = message(kind, state, log.as_deref());
+                    // Held lines can move directly from SQLite to the inbox
+                    // after restart. Check them before either delivery path.
+                    let text = vapor_proto::selection_effects::inbox_line_exact(&text, LINE_MAX)
+                        .map_err(|_| "The landing message is too long.")?;
+                    vapor_core::typed_input::check(&text).map_err(|err| err.reason())?;
                     let key = message_key(&row.id, &key);
                     pending.push(PendingNotify { kind, key, text });
                 }
                 Effect::RecallMerge => {
-                    let outcome = recall(forge, &row.url, &row.repo, row.pr).await;
+                    let outcome = recall(forge, row).await;
                     effects.extend(step(state, outcome, now));
                 }
                 Effect::Stop => {}
             }
         }
-        Ok((merge_sha, pending))
+        Ok(pending)
     }
 
     /// Reads the forge for one due landing, steps it, carries out the effects,
@@ -3272,7 +3265,7 @@ impl DaemonState {
         else {
             return Ok(());
         };
-        // A stored cancel is acted on without a read of the forge.
+        // A stored cancel skips the checks. Recall does its own fresh read.
         let mut seen = if due.cancel_requested.is_some() {
             Observation::Cancelled
         } else {
@@ -3288,9 +3281,22 @@ impl DaemonState {
         }
         // Read the row again: a registration during the read may have added a
         // session or asked to only watch, and the store decides both.
-        let Some(row) = db.landing(id)? else {
+        let Some(mut row) = db.landing(id)? else {
             return Ok(());
         };
+        // Invalidate ownership before any subsequent effect or publication.
+        // An unavailable poll gives no evidence either way.
+        if let Observation::Poll { pr, .. } = &seen
+            && row
+                .merge_sha
+                .as_deref()
+                .is_some_and(|sha| !pr.still_queued(sha))
+            && row.cancel_requested.is_none()
+        {
+            db.landing_merge_sha(id, None)?;
+            row.merge_sha = None;
+            row.merge_event = None;
+        }
         // A cancel stored during the read wins over what the read found. The
         // store keeps it until the landing is over: if this step cannot be
         // stored, or the daemon stops, the step that repeats it cancels too.
@@ -3302,7 +3308,7 @@ impl DaemonState {
             // A state this build cannot read is never acted on: the landing ends.
             // A cancel still keeps its promise about the merge the landing queued.
             if row.cancel_requested.is_some() && row.merge_sha.is_some() {
-                let outcome = recall(forge, &row.url, &row.repo, row.pr).await;
+                let outcome = recall(forge, &row).await;
                 eprintln!(
                     "vapord: landing {}#{}: cancelled with a state this build cannot read; its merge: {outcome:?}",
                     row.repo, row.pr,
@@ -3329,8 +3335,7 @@ impl DaemonState {
         let missed_failure =
             state.phase == LandingPhase::Failed && state.detail.ends_with(UNDELIVERED);
         let effects = step(&mut state, seen, at);
-        let (queued, pending_notifies) =
-            self.carry_out(forge, &row, &mut state, effects, at).await?;
+        let pending_notifies = self.carry_out(forge, &row, &mut state, effects, at).await?;
         // A reset can race publication and a disconnected waiter can outlive
         // its conversation. Keep each reader's identity until the inbox insert.
         let (row, readers) = if pending_notifies.is_empty() {
@@ -3354,22 +3359,24 @@ impl DaemonState {
             };
         }
         self.publish_landing(&row, &state).await;
-        let merge_sha = queued.as_deref().or(row.merge_sha.as_deref());
         let at = now.saturating_add(started.elapsed().as_secs());
-        let mut to_stage = Vec::new();
+        let (held, immediate): (Vec<_>, Vec<_>) = readers
+            .into_iter()
+            .partition(|r| notes.active_recipient(id, r, at));
+        let mut waiting = Vec::new();
         let mut undelivered = false;
-        if !pending_notifies.is_empty() {
-            let (held, immediate): (Vec<_>, Vec<_>) = readers
-                .into_iter()
-                .partition(|r| notes.active_recipient(id, r, at));
-            for item in pending_notifies {
-                let sent = self.message_landing(&row, &item.key, &item.text, &immediate)?;
-                if !sent && !notes.has_active_waiter(id, at) {
-                    undelivered = true;
-                }
-                for recipient in &held {
-                    to_stage.push((recipient.clone(), item.clone()));
-                }
+        for item in &pending_notifies {
+            let sent = self.message_landing(&row, &item.key, &item.text, &immediate)?;
+            if !sent && !notes.has_active_waiter(id, at) {
+                undelivered = true;
+            }
+            for recipient in &held {
+                waiting.push(LandingWaitMessage {
+                    recipient,
+                    key: &item.key,
+                    text: &item.text,
+                    merge_only: item.kind == NotifyKind::MergeFailed,
+                });
             }
         }
         if undelivered && !state.detail.contains(UNDELIVERED) {
@@ -3379,14 +3386,22 @@ impl DaemonState {
             };
         }
         let next_seq = notes.begin_commit(id);
-        let ended = match self.save_landing(db, &row, &state, merge_sha, at) {
+        let ended = match self.save_landing(db, &row, &state, at, next_seq, &waiting) {
             Ok(ended) => ended,
             Err(err) => {
                 notes.abort_commit(id);
                 return Err(err);
             }
         };
-        notes.finish_commit(id, next_seq, to_stage);
+        notes.finish_commit(id, next_seq);
+        // The last waiter may have acknowledged an earlier step while
+        // this one was being saved. It no longer has an expiry to wake us.
+        if held
+            .iter()
+            .any(|reader| !notes.active_recipient(id, reader, at))
+        {
+            notes.wake.notify_one();
+        }
         if ended {
             notes.forget(id);
         } else if db
@@ -3475,7 +3490,7 @@ impl DaemonState {
         let host = &self.host_id().0;
         let notes = self.landing_notes();
         notes.advance_clock(now);
-        self.flush_expired_waiters(&db, now);
+        self.flush_expired_waiters(&db, now)?;
         if now.saturating_sub(notes.swept.load(Ordering::Relaxed)) >= SWEEP_SECS {
             notes.swept.store(now, Ordering::Relaxed);
             if let Err(err) = self.prune_landings(&db, now).await {
@@ -3497,7 +3512,7 @@ impl DaemonState {
             .await;
         let done = now.saturating_add(started.elapsed().as_secs());
         let next_poll = db.landing_next_due(host)?;
-        let next_waiter = notes.next_held_waiter_expiry();
+        let next_waiter = notes.next_waiter_expiry();
         let next_due = match (next_poll, next_waiter) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -3643,9 +3658,6 @@ async fn cancel(
                 let notes = state.landing_notes();
                 if let Some(entry) = notes.waiters().get_mut(&id) {
                     entry.leases.retain(|_, lease| lease.owner != writer);
-                    entry
-                        .held_notifications
-                        .retain(|n| n.recipient.current_record() != Some(task.id.as_str()));
                 }
                 notes.bump_changed();
                 notes.wake.notify_one();
@@ -3972,18 +3984,17 @@ mod tests {
                 "{call}"
             );
         }
-        assert_eq!(
-            merge_args("84", repo, HEAD, MergeMethod::Squash).join(" "),
-            format!("pr merge 84 -R vaportown/vapor --squash --auto --match-head-commit {HEAD}")
-        );
-        assert_eq!(
-            merge_args("84", repo, HEAD, MergeMethod::Merge).join(" "),
-            format!("pr merge 84 -R vaportown/vapor --merge --auto --match-head-commit {HEAD}")
-        );
-        assert_eq!(
-            merge_args("84", repo, HEAD, MergeMethod::Rebase).join(" "),
-            format!("pr merge 84 -R vaportown/vapor --rebase --auto --match-head-commit {HEAD}")
-        );
+        for method in [MergeMethod::Squash, MergeMethod::Merge, MergeMethod::Rebase] {
+            let args = merge_args("PR_84", HEAD, method);
+            assert!(args[3].contains("expectedHeadOid:$sha"));
+            assert!(args[3].contains("AUTO_MERGE_ENABLED_EVENT"));
+            assert_eq!(args[5], "pr=PR_84");
+            assert_eq!(args[7], format!("sha={HEAD}"));
+            assert_eq!(
+                args[9],
+                format!("method={}", method.as_str().to_ascii_uppercase())
+            );
+        }
         assert_eq!(
             merge_args_direct("84", repo, HEAD, MergeMethod::Rebase).join(" "),
             format!("pr merge 84 -R vaportown/vapor --rebase --match-head-commit {HEAD}")
@@ -4007,6 +4018,27 @@ mod tests {
             recall_args("84", repo).join(" "),
             "pr merge --disable-auto 84 -R vaportown/vapor"
         );
+    }
+
+    #[test]
+    fn only_the_enable_event_for_the_requested_head_can_authorize_recall() {
+        let mut value: Value = serde_json::from_str(PR_OPEN).unwrap();
+        let enabled = "2026-01-02T03:04:05Z";
+        value["autoMergeRequest"] = serde_json::json!({"enabledAt":enabled});
+        value["timelineItems"] =
+            serde_json::json!({"nodes":[{"id":"event-1","createdAt":enabled}]});
+        let mut reply =
+            serde_json::json!({"data":{"enablePullRequestAutoMerge":{"pullRequest":value}}});
+        assert_eq!(merge_receipt(&reply, 20, HEAD).as_deref(), Some("event-1"));
+        assert_eq!(merge_receipt(&reply, 21, HEAD), None);
+        assert_eq!(merge_receipt(&reply, 20, SHA_NEXT), None);
+        reply["errors"] = serde_json::json!([{"message":"incomplete"}]);
+        assert_eq!(merge_receipt(&reply, 20, HEAD), None);
+        reply["errors"] = Value::Null;
+        let event = &mut reply["data"]["enablePullRequestAutoMerge"]["pullRequest"]["timelineItems"]
+            ["nodes"][0];
+        event["createdAt"] = "2026-01-01T01:02:03Z".into();
+        assert_eq!(merge_receipt(&reply, 20, HEAD), None);
     }
 
     #[tokio::test]
@@ -4718,7 +4750,11 @@ mod tests {
         fn queue_merge<'a>(&'a self, _: &'a str, _: u64, sha: &'a str) -> MergeFuture<'a> {
             let mut guard = self.0.lock().unwrap();
             guard.merges.push(sha.to_owned());
-            let res = guard.merge_result.clone().map_err(MergeFailure::Refused);
+            let res = guard
+                .merge_result
+                .clone()
+                .map(|()| None)
+                .map_err(MergeFailure::Refused);
             Box::pin(async move { res })
         }
         fn recall_merge<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, ()> {
@@ -5055,7 +5091,8 @@ mod tests {
             // Only a waiter from the new conversation can hold this failure.
             assert_eq!(db.inbox(&record).unwrap().is_empty(), fresh_waiter);
             h.state
-                .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 10);
+                .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 10)
+                .unwrap();
             let inbox = db.inbox(&record).unwrap();
             assert_eq!(inbox.len(), 1);
             assert!(inbox[0].text.contains("Required"));
@@ -5157,11 +5194,12 @@ mod tests {
                 db.inbox_reset("first", Some(&first), now + 7).unwrap();
                 h.state.register_landing(first_request()).await.unwrap();
             }
-            h.state.flush_expired_waiters(&db, now + 8);
+            h.state.flush_expired_waiters(&db, now + 8).unwrap();
             assert_eq!(db.inbox(&first).unwrap().len(), 1);
             for offset in [10, 11] {
                 h.state
-                    .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + offset);
+                    .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + offset)
+                    .unwrap();
             }
             assert!(db.inbox(&record).unwrap().is_empty());
             let inbox = db.inbox(&first).unwrap();
@@ -5191,7 +5229,8 @@ mod tests {
         db.inbox_reset("original", Some(&record), now + 6).unwrap();
         h.state.register_landing(wait_for_original()).await.unwrap();
         h.state
-            .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 10);
+            .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 10)
+            .unwrap();
         assert!(db.inbox(&record).unwrap().is_empty());
     }
 
@@ -5898,7 +5937,8 @@ mod tests {
             .await;
         assert_eq!(answer["exit_code"], 1);
         h.state
-            .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 5);
+            .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 5)
+            .unwrap();
         assert_eq!(db.inbox(&first).unwrap().len(), 1);
         assert_eq!(db.inbox(&second).unwrap().len(), 1);
     }

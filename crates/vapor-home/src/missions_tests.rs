@@ -264,6 +264,9 @@ fn right_shows_the_brief_workers_the_log_and_what_can_be_done() {
             " ○ Docs",
         ]
     );
+    let phone = draw(&part, &home, 38);
+    let line = "\n   4m   Started w1 for the screen tests.\n";
+    assert!(phone.contains(line), "{phone}");
     // Down goes through the workers, and moving on closes what was shown.
     let Did::And(Then::Ask(ask)) = press(&mut part, &home, &[Code::Down, Code::Enter]) else {
         panic!("Enter opens the worker");
