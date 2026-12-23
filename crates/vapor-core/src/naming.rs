@@ -98,6 +98,10 @@ fn folder_of(cwd: &str) -> &str {
 #[must_use]
 pub fn clean_terminal_title(raw: &str, cwd: &str) -> Option<String> {
     let squashed = squash(raw);
+    // Claude Code makes a copy for another login, and names it after the first message.
+    if squashed.ends_with(" (Branch)") {
+        return None;
+    }
     let mut title = strip_status_glyph(&squashed);
     let folder = folder_of(cwd);
     // Codex appends the folder: "<thread name> | <folder>".
@@ -186,6 +190,7 @@ mod tests {
         assert_eq!(clean_terminal_title("✳ Claude Code", cwd), None);
         assert_eq!(clean_terminal_title("Claude Code", cwd), None);
         assert_eq!(clean_terminal_title("", cwd), None);
+        assert_eq!(clean_terminal_title("✳ Fix it (Branch)", cwd), None);
         assert_eq!(
             clean_terminal_title("◐ Ok reply", cwd).as_deref(),
             Some("Ok reply")

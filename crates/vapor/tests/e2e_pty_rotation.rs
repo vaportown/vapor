@@ -3192,7 +3192,7 @@ exit 8
         );
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.pace = fast_pace();
-        config.admission_timeout = Duration::from_millis(400);
+        config.admission_timeout = Duration::from_millis(900);
         config.handoff_dir = dir.join("handoffs");
         let (keys, rx) = mpsc::channel::<Vec<u8>>();
         let typed = Mutex::new(typed.map(|typed| typed.as_bytes().to_vec()));
@@ -3229,7 +3229,8 @@ exit 8
 
     /// A computer that is busy with other sessions needs longer than usual to start a client.
     fn real_pty_a_next_client_that_starts_slowly_still_takes_over() {
-        let next = "sleep 1\n: > drew\ncat idle.frame\nIFS= read -r line || exit 3\n";
+        let next = "sleep 1\n: > drew\nprintf Starting\nsleep 0.1\ncat idle.frame\n\
+                    IFS= read -r line || exit 3\n";
         let (login, screen, _) = slow_next_client(next, None);
         assert_eq!(login, "next", "{screen}");
     }
@@ -8216,6 +8217,107 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         }
     }
 
+    /// Claude Code that knows its terminal moves the rows that stay the same (`CSI L`, `CSI
+    /// M`) and draws only the letters that change. Vapor 0.7.85 didn't know these controls, so
+    /// it couldn't read the second copy question, and nobody answered it. Left out here, they
+    /// leave the same wrong picture behind. Only the client's report of an open dialog tells.
+    fn real_pty_a_question_that_vapor_lost_is_drawn_again_and_answered() {
+        const LOGIN: &str = "robin2@example.test";
+        const CLIENT: &str = r#"
+            $| = 1; alarm 20;
+            my ($dir) = @ARGV; my $whole;
+            sub show { open my $f, "<", "$dir/$_[0].frame" or exit 5; local $/; print <$f>; }
+            sub key {
+                my ($want) = @_; my $got = "";
+                while (length $got < length $want) {
+                    my $n = sysread(STDIN, $got, 1, length $got);
+                    next if !defined $n && $!{EINTR};
+                    exit 4 unless $n;
+                }
+                exit 3 if $got ne $want;
+            }
+            $SIG{WINCH} = sub { show($whole) if $whole };
+            show("0"); key("\e[B"); show("1"); key("\e[B"); show("2"); key("\r");
+            $whole = "back"; show("3"); key("\e[A");
+            $whole = "copy"; show("copy"); key("\r"); print "\e[2J\e[HCOPIED\r\n";
+        "#;
+        let dir = unique_temp_dir("lost-question");
+        let recording =
+            include_bytes!("../../vapor-vt/tests/fixtures/claude-copy-moved-rows-156x82.raw");
+        let mut picture = vapor_vt::VtScreen::new(82, 156, 0);
+        // The wrapper's own report opens the recording. The client reports a dialog instead.
+        let report = "\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07";
+        let mut from = recording
+            .windows(2)
+            .position(|end| end == b"\x1b\\")
+            .unwrap()
+            + 2;
+        for (piece, to) in [4_143, 4_236, 4_353, 4_694].into_iter().enumerate() {
+            let drawn = std::str::from_utf8(&recording[from..to]).unwrap();
+            let drawn = drawn.replace("\x1b[2M", "").replace("\x1b[2L", "");
+            picture.feed(drawn.as_bytes());
+            let report = if piece == 0 { report } else { "" };
+            frame_file(&dir, &piece.to_string(), &format!("{drawn}{report}"));
+            from = to;
+        }
+        assert!(vapor_vt::read_account_copy_question(&picture).is_none());
+        let asks = samples::CLAUDE_ACCOUNT_COPY_CONFIRM.replace("user@example.com", LOGIN);
+        frame_file(&dir, "back", &asks);
+        let copy = asks.replace("    Continue\r\n  ❯ Go Back", "  ❯ Continue\r\n    Go Back");
+        assert_ne!(copy, asks);
+        frame_file(&dir, "copy", &copy);
+
+        let cfg = dir.join("cfg");
+        let cwd = dir.to_string_lossy().into_owned();
+        let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let projects = cfg.join("projects").join(slug_for_cwd(&cwd));
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join(format!("{id}.jsonl")), "{}\n").unwrap();
+        fs::write(
+            cfg.join(".claude.json"),
+            format!(r#"{{"oauthAccount":{{"emailAddress":"{LOGIN}"}}}}"#),
+        )
+        .unwrap();
+        let script = dir.join("mock_claude.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n[ \"$*\" = 'auth status --json' ] && exit 1\n\
+                 stty raw -echo || exit 2\nexec perl -e '{CLIENT}' '{cwd}'\n"
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        (config.rows, config.cols) = (82, 156);
+        config.pace = fast_pace();
+        config.extra_args = vec!["--resume".into(), id.into()];
+        let program = script.to_string_lossy().into_owned();
+        let (events, sink) = event_log();
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.clone();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let screen = screen.as_string();
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert!(screen.contains("COPIED"), "{screen}");
+        let events = events.lock().unwrap();
+        let redrawn: Vec<_> = (events.iter())
+            .filter_map(|event| match event {
+                PoolEvent::ScreenRedrawn(redraw) => Some((redraw.why, redraw.helped)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(redrawn, [(vapor_proto::ScreenDoubt::Dialog, true)]);
+    }
+
     /// The limit menu as Claude Code 2.1.341 draws it at a weekly limit with no known reset
     /// time, with the pointer on choice `pointer` (from one).
     fn weekly_limit_menu(pointer: usize) -> String {
@@ -9953,8 +10055,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         seat_b.provider = ProviderKind::Codex;
         store.upsert_account(seat_b).unwrap();
 
-        let root_rollout = sessions_day
-            .join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
+        // Without its ID in the name the conversation can't go along, so it gets a handoff.
+        let root_rollout = sessions_day.join("rollout-2026-12-12T00-00-00.jsonl");
         let subagent_rollout = sessions_day
             .join("rollout-2026-12-12T00-00-01-11111111-2222-4333-8444-000000000002.jsonl");
         let side_chat_rollout = sessions_day
@@ -10947,8 +11049,8 @@ exit 0
         let project = claude.join("projects").join(slug_for_cwd(&cwd));
         fs::create_dir_all(&day).unwrap();
         fs::create_dir_all(&project).unwrap();
-        let rollout =
-            day.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
+        // Without its ID in the name the conversation can't go along, so it gets a handoff.
+        let rollout = day.join("rollout-2026-12-12T00-00-00.jsonl");
         let frame = if disputed {
             samples::CODEX_USAGE_LIMIT
         } else {
@@ -12385,9 +12487,214 @@ sleep 30
         assert!(taken.contains("Add the totals too."), "{taken}");
     }
 
+    /// `vapor codex resume <id>` starts on the login that has the conversation, although another
+    /// one comes first. The conversation began in another folder. At each limit the next login
+    /// opens the same conversation. Codex shows the old refusal there again, and that isn't a new
+    /// one. Nobody could answer a question about a newer model or about the folder there.
+    fn real_pty_codex_goes_on_in_the_same_conversation_on_each_login() {
+        const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
+        let dir = unique_temp_dir("codex-same-conversation");
+        let cwd = dir.to_string_lossy().into_owned();
+        let file = format!("sessions/2026/12/22/rollout-2026-12-22T12-00-00-{ID}.jsonl");
+        let store = LocalPoolStore::in_memory();
+        for (id, age_secs) in [("codex:a", 3_600), ("codex:b", 0), ("codex:c", 1_800)] {
+            let profile = dir.join(id.replace(':', "-"));
+            fs::create_dir_all(&profile).unwrap();
+            let models = serde_json::json!({"models":[{"slug":"gpt-6.3-astra","upgrade":null},
+                {"slug":"gpt-5.6-sol","upgrade":{"model":"gpt-6.2-sol"}}]});
+            fs::write(profile.join("models_cache.json"), models.to_string()).unwrap();
+            let mut account = make_claude_account(id, id, &profile);
+            account.provider = ProviderKind::Codex;
+            account.usage = Some(claude_reading(age_secs, 50, 50));
+            store.upsert_account(account).unwrap();
+        }
+        let begun = dir.join("codex-b").join(&file);
+        fs::create_dir_all(begun.parent().unwrap()).unwrap();
+        let meta = serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"session_meta",
+            "payload":{"id":ID,"cwd":"/work/export","source":"cli","model_provider":"openai"}});
+        let settings = serde_json::json!({"timestamp":"2026-12-22T12:00:01.000Z","type":"turn_context",
+            "payload":{"turn_id":"old","cwd":"/work/export","model":"gpt-6.3-astra","effort":"high"}});
+        fs::write(&begun, format!("{meta}\n{settings}\n")).unwrap();
+        let client = dir.join("client");
+        write_executable_script(
+            &client,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty -echo
+echo "${{CODEX_HOME##*/}}: $*" >> '{cwd}/starts'
+file=$CODEX_HOME/{file}
+case " $* " in *" resume {ID} "*) ;; *) echo 'A new conversation'; exit 5;; esac
+if ! [ -s "$file" ]; then
+    echo 'No saved session found with ID {ID}. Run `codex resume` without an ID to choose from existing sessions.'
+    exit 1
+fi
+turn=$(grep -c task_started "$file")
+exec 3>>"$file"
+say() {{ printf '{{"timestamp":"%s","type":"event_msg","payload":{{%s}}}}\n' "$({STAMP})" "$1" >&3; }}
+request='Finish the export.'
+if [ $turn != 0 ]; then
+    cat '{limit}'
+    IFS= read -r request || exit 3
+fi
+say '"type":"task_started","turn_id":"'$turn'"'
+say '"type":"user_message","message":"'"$request"'"'
+cat '{working}'
+sleep 0.3
+say '"type":"agent_message","message":"Part '$turn' is written."'
+if [ $turn = 2 ]; then exit 0; fi
+say '"type":"task_complete","turn_id":"'$turn'","last_agent_message":null,"error":{{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}'
+cat '{limit}'
+sleep 15
+"#,
+                limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
+                working = frame_file(&dir, "working", samples::CODEX_WORKING),
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
+        config.primer = false;
+        config.extra_args = ["resume", ID, "Finish the export."]
+            .map(str::to_owned)
+            .to_vec();
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = client.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let screen = screen.as_string();
+        let starts = fs::read_to_string(dir.join("starts")).unwrap();
+        let starts: Vec<_> = starts.lines().collect();
+        assert_eq!(starts.len(), 3, "{starts:?}\n{screen}");
+        assert!(starts[0].starts_with("codex-b: "), "{starts:?}");
+        let declines = r#" -c notice.model_migrations={"gpt-5.6-sol"="gpt-6.2-sol"} "#;
+        assert!(!starts[0].contains(declines), "{starts:?}");
+        for start in &starts[1..] {
+            let opens = format!(r#" -c tui.resume_cwd="session" resume {ID}"#);
+            assert!(start.contains(declines), "{starts:?}");
+            assert!(start.ends_with(&opens), "{starts:?}");
+        }
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        let last = dir.join(outcome.active_account_id.0.replace(':', "-"));
+        let said = fs::read_to_string(last.join(&file)).unwrap();
+        let said: Vec<String> = said
+            .lines()
+            .map(|row| serde_json::from_str::<serde_json::Value>(row).unwrap())
+            .filter_map(|row| Some(row["payload"]["message"].as_str()?.to_owned()))
+            .collect();
+        let expected = [
+            "Finish the export.",
+            "Part 0 is written.",
+            CONTINUE_PROMPT,
+            "Part 1 is written.",
+            CONTINUE_PROMPT,
+            "Part 2 is written.",
+        ];
+        assert_eq!(said, expected, "{screen}");
+    }
+
+    /// After `/new`, `/clear`, or `/fork` the installed Codex (0.179) keeps the old conversation's
+    /// file open beside the new one, at the limit too. The file whose last turn was refused is the
+    /// one that the person sees. The next login gets that conversation, or a note about its work.
+    fn real_pty_codex_goes_on_in_the_conversation_that_the_person_began_last() {
+        const OLD: &str = "01a29d9f-6a00-7222-8333-444455556666";
+        const NEW: &str = "01a29d9f-9b00-7222-8333-444455557777";
+        for base in [
+            "",
+            r#","forked_from_id":"01a29d9f-6a00-7222-8333-444455556666""#,
+        ] {
+            let dir = unique_temp_dir("codex-two-conversations");
+            let cwd = dir.to_string_lossy().into_owned();
+            let store = LocalPoolStore::in_memory();
+            for (id, age_secs) in [("codex:a", 0), ("codex:b", 3_600)] {
+                let profile = dir.join(id.replace(':', "-"));
+                fs::create_dir_all(profile.join("sessions/2026/12/22")).unwrap();
+                let mut account = make_claude_account(id, id, &profile);
+                account.provider = ProviderKind::Codex;
+                account.usage = Some(claude_reading(age_secs, 50, 50));
+                store.upsert_account(account).unwrap();
+            }
+            let client = dir.join("client");
+            write_executable_script(
+                &client,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+stty -echo
+echo "${{CODEX_HOME##*/}}: $*" >> '{cwd}/starts'
+if [ "$(wc -l < '{cwd}/starts')" -gt 1 ]; then
+    cat '{idle}'
+    IFS= read -r line || exit 3
+    printf '%s' "$line" > '{cwd}/received'
+    exit 0
+fi
+day=$CODEX_HOME/sessions/2026/12/22
+exec 3>>"$day/rollout-2026-12-22T12-00-00-{OLD}.jsonl" 4>>"$day/rollout-2026-12-22T13-00-00-{NEW}.jsonl"
+row() {{ printf '{{"timestamp":"%s","type":"%s","payload":{{%s}}}}\n' "$({STAMP})" "$2" "$3" >&$1; }}
+turn() {{
+    row $1 session_meta '"id":"'$2'","cwd":"{cwd}","source":"cli","thread_source":"user","model_provider":"openai"'"$3"
+    row $1 event_msg '"type":"task_started","turn_id":"'$2'"'
+    row $1 turn_context '"turn_id":"'$2'","cwd":"{cwd}","model":"gpt-6.3-astra","effort":"high"'
+    row $1 response_item '"type":"message","role":"user","content":[{{"type":"input_text","text":"'"$4"'"}}]'
+    row $1 event_msg '"type":"item_completed","turn_id":"'$2'","item":{{"type":"UserMessage","content":[{{"type":"text","text":"'"$4"'"}}]}}'
+}}
+turn 3 {OLD} '' 'Finish the export.'
+row 3 response_item '"type":"message","role":"assistant","content":[{{"type":"output_text","text":"The export is finished."}}]'
+row 3 event_msg '"type":"task_complete","turn_id":"{OLD}","last_agent_message":"The export is finished."'
+turn 4 {NEW} '{base}' 'Write the import.'
+cat '{working}'
+sleep 0.3
+row 4 event_msg '"type":"task_complete","turn_id":"{NEW}","last_agent_message":null,"error":{{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}'
+cat '{limit}'
+sleep 15
+"#,
+                    idle = frame_file(&dir, "idle", samples::CODEX_IDLE),
+                    limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
+                    working = frame_file(&dir, "working", samples::CODEX_WORKING),
+                ),
+            );
+            let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
+            config.primer = false;
+            config.pace = fast_pace();
+            config.handoff_dir = dir.join("handoffs");
+            let screen = SharedBuf::default();
+            PtySessionRunner::new(config, store)
+                .with_spawn_customizer(move |_, mut spec| {
+                    spec.program = client.to_string_lossy().into_owned();
+                    spec
+                })
+                .run_with_writer(screen.clone(), None)
+                .unwrap();
+            let starts = fs::read_to_string(dir.join("starts")).unwrap();
+            let starts: Vec<_> = starts.lines().collect();
+            let received = fs::read_to_string(dir.join("received")).unwrap_or_default();
+            let notes: String = fs::read_dir(dir.join("handoffs"))
+                .into_iter()
+                .flatten()
+                .filter_map(|file| fs::read_to_string(file.ok()?.path()).ok())
+                .collect();
+            let seen = format!(
+                "{starts:?}\ntyped: {received}\nnotes: {notes}\n{}",
+                screen.as_string()
+            );
+            assert_eq!(starts.len(), 2, "{seen}");
+            assert!(!starts[1].contains(&format!("resume {OLD}")), "{seen}");
+            assert!(
+                starts[1].ends_with(&format!("resume {NEW}"))
+                    || format!("{} {received} {notes}", starts[1]).contains("Write the import."),
+                "the next login knows nothing of the work: {seen}"
+            );
+        }
+    }
+
     /// The next login opens the conversation that runs. Where its Claude Code can't, one more
     /// login gets a try. After that, work that was cut off goes on in a new conversation with
-    /// the handoff, and a session that has nothing to do stays where it is.
+    /// the handoff, and a session that has nothing to do stays where it is. About a long
+    /// conversation Claude Code asks whether to resume it, and it is resumed.
     fn real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open() {
         const ID: &str = "11111111-2222-4333-8444-000000000009";
         for (others, refusals, work, expected) in [
@@ -12425,6 +12732,13 @@ exit 8
                     frame_file(&dir, "limit", samples::CLAUDE_LIMIT_WAIT)
                 ),
             );
+            let question = |name: &str, resume: char, anew: char| {
+                let frame = format!(
+                    "\x1b[2J\x1b[H Resume this conversation?\r\n\r\n {resume} 1. Resume\r\n \
+                     {anew} 2. Start a new conversation\r\n\r\n Enter to confirm · Esc to cancel"
+                );
+                frame_file(&dir, name, &frame)
+            };
             write_executable_script(
                 &next,
                 &format!(
@@ -12438,18 +12752,26 @@ case " $* " in
     if [ "$(wc -l < starts)" -le {refusals} ] || [ ! -s "$log" ]; then
       echo 'No conversation found with session ID: {ID}'
       exit 1
-    fi;;
+    fi
+    stty raw -echo
+    cat '{on_new}'
+    case "$(dd bs=1 count=3 2>/dev/null)" in *A) ;; *) exit 5;; esac
+    cat '{on_resume}'
+    [ "$(dd bs=1 count=1 2>/dev/null)" = "$(printf '\r')" ] || exit 6
+    stty sane;;
   *)
     echo "$login new" >> starts
     # What Vapor left here for the client that ended is gone again.
     [ ! -e "$log" ] || exit 4;;
 esac
 stty -echo
-cat '{}'
+cat '{idle}'
 IFS= read -r line || exit 3
 printf '%s' "$line" > received
 "#,
-                    frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+                    idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                    on_new = question("on-new", ' ', '❯'),
+                    on_resume = question("on-resume", '❯', ' '),
                 ),
             );
             let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
@@ -13098,6 +13420,8 @@ exit 8
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
         real_pty_claude_two_moves_in_a_row_keep_what_was_said_in_between,
+        real_pty_codex_goes_on_in_the_same_conversation_on_each_login,
+        real_pty_codex_goes_on_in_the_conversation_that_the_person_began_last,
         real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request,
         real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
@@ -13184,6 +13508,7 @@ exit 8
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_rotation_goes_on_in_a_copy_with_a_long_title,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
+        real_pty_a_question_that_vapor_lost_is_drawn_again_and_answered,
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
         real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,
         real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,
