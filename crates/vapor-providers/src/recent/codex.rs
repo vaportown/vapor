@@ -3,7 +3,7 @@
 
 //! Codex writes a row for each item of a conversation when the item is complete.
 
-use super::{Shelf, came_back, edited, printed, unified, whole};
+use super::{Shelf, came_back, edited, printed, unified, unsuccessful_edit, whole};
 use crate::codex::extract_text_content;
 use crate::questions::available;
 use serde_json::Value;
@@ -75,12 +75,17 @@ fn command(shelf: &mut Shelf, item: &Value) {
 
 /// One moment for each file. A patch that failed changed none.
 fn files(shelf: &mut Shelf, patch: &Value) {
-    if patch["status"] != "completed" {
+    let status = patch["status"].as_str();
+    if !matches!(status, Some("completed" | "declined" | "failed")) {
         return;
     }
     for (path, change) in patch["changes"].as_object().into_iter().flatten() {
         let path = shelf.file(path);
         let moment = &mut shelf.add("", MomentKind::Edited, &path).moment;
+        if status != Some("completed") {
+            unsuccessful_edit(moment, status == Some("declined"));
+            continue;
+        }
         match change["type"].as_str() {
             Some("add") => edited(moment, whole(LineKind::Added, &change["content"])),
             Some("delete") => edited(moment, whole(LineKind::Removed, &change["content"])),

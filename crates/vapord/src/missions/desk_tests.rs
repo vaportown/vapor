@@ -635,6 +635,83 @@ fn a_turn_that_reaches_a_limit_runs_again_on_the_other_login() {
     assert_eq!((manager.trouble.failed, manager.turn), (0, None));
 }
 
+// [missions.turn]
+#[test]
+fn an_edit_before_the_answer_is_saved_requires_a_new_turn() {
+    use vapor_proto::missions::{Edit, ManagerAnswer, Schedule};
+
+    let other = tempfile::tempdir().unwrap();
+    let edits = [
+        Edit {
+            folder: Some(other.path().to_string_lossy().into()),
+            ..Edit::default()
+        },
+        Edit {
+            title: Some("Downloads".into()),
+            ..Edit::default()
+        },
+        Edit {
+            brief: Some("Check the docs.".into()),
+            ..Edit::default()
+        },
+        Edit {
+            max_workers: Some(1),
+            ..Edit::default()
+        },
+        Edit {
+            models: Some(vec![Family::Opus]),
+            ..Edit::default()
+        },
+        Edit {
+            schedule: Some(Schedule::Every {
+                secs: DAY,
+                next: T0 + DAY,
+            }),
+            ..Edit::default()
+        },
+    ];
+    for edit in edits.iter().map(Some).chain([None]) {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        *lock(&bed.stand.now) += 120;
+        bed.desk.look(bed.clock()).unwrap();
+        let turn = bed.mission(&id).1.turn.unwrap().id;
+        let answer = ManagerAnswer {
+            status: "Finished.".into(),
+            next_check: String::new(),
+            done: true,
+            actions: Vec::new(),
+        };
+        let db = bed.db();
+        if let Some(edit) = edit {
+            let chat = format!("{id}-chat");
+            db.edit_mission(&id, edit, Author::Chat, Some(&chat), bed.now())
+                .unwrap();
+        } else {
+            // Pause and resume between two looks, leaving the same status as before.
+            for act in [MissionAct::Pause, MissionAct::Resume] {
+                db.set_mission(&bed.desk.state.host_id().0, &id, act, bed.now())
+                    .unwrap();
+            }
+        }
+        let news = News::Thought {
+            mission: id.clone(),
+            turn,
+            outcome: Some(Outcome::Answer(answer, T0 + DAY)),
+        };
+        bed.desk.hear(news, bed.clock());
+        let (mission, manager) = bed.mission(&id);
+        assert!(!mission.done && manager.turn.is_none(), "{edit:?}");
+        assert_eq!(mission.read_to, 0);
+        *lock(&bed.stand.now) += 30;
+        bed.desk.look(bed.clock()).unwrap();
+        assert!(
+            bed.mission(&id).1.turn.is_some_and(|t| t.id > turn),
+            "{edit:?}"
+        );
+    }
+}
+
 #[test]
 fn a_turn_that_the_daemon_left_behind_runs_again_from_the_start() {
     let mut bed = Bed::new();
@@ -663,6 +740,87 @@ fn a_turn_that_the_daemon_left_behind_runs_again_from_the_start() {
     assert_eq!(bed.turns().len(), 2);
     assert_eq!(bed.panes(), [format!("{id}-w1")]);
     assert_eq!(bed.mission(&id).0.status_line, "w1 has it.");
+}
+
+// [missions.stop]
+#[test]
+fn a_saved_message_is_checked_again_before_it_leaves_the_daemon() {
+    for act in [MissionAct::Pause, MissionAct::Archive] {
+        let mut bed = Bed::new();
+        let id = bed.works("Uploads");
+        let worker = bed.worker(&id).session.unwrap();
+        bed.stand
+            .change(&worker, |task| task.state = TaskState::Idle);
+        let tell = Act::Tell {
+            session: "w1".into(),
+            text: "Check the download.".into(),
+        };
+        crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell).unwrap();
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        let typing = |task: &&Task| {
+            matches!(
+                task,
+                Task::Do {
+                    what: Do::Type { .. },
+                    ..
+                }
+            )
+        };
+        let pending = tasks.iter().find(typing).expect("a saved instruction");
+        let before = bed.stand.world().said.len();
+        let host = bed.desk.state.host_id().0.clone();
+        bed.db().set_mission(&host, &id, act, bed.now()).unwrap();
+        bed.desk.carry_out(pending, bed.clock());
+        bed.restart();
+        bed.run();
+        assert_eq!(bed.stand.world().said.len(), before);
+        if act == MissionAct::Pause {
+            bed.db()
+                .set_mission(&host, &id, MissionAct::Resume, bed.now())
+                .unwrap();
+            let tasks = bed.desk.look(bed.clock()).unwrap();
+            let again = tasks.iter().find(typing).expect("resume the instruction");
+            assert_eq!(again.key(), pending.key());
+            bed.desk.carry_out(again, bed.clock());
+            let world = bed.stand.world();
+            assert_eq!(
+                world.said[before..],
+                [(worker, "Check the download.".into())]
+            );
+        }
+    }
+}
+
+// [missions.stop]
+#[test]
+fn a_pause_stops_a_chat_retry_and_manager_turn_already_planned() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    bed.crash(&bed.mission(&id).0.chat.unwrap());
+    *lock(&bed.stand.now) += 120;
+    let tasks = bed.desk.look(bed.clock()).unwrap();
+    assert!(tasks.iter().any(|t| matches!(t, Task::Think { .. })));
+    assert!(tasks.iter().any(|t| matches!(
+        t,
+        Task::Do {
+            what: Do::OpenChat { .. },
+            ..
+        }
+    )));
+    bed.db()
+        .set_mission(
+            &bed.desk.state.host_id().0,
+            &id,
+            MissionAct::Pause,
+            bed.now(),
+        )
+        .unwrap();
+    let before = bed.stand.world().panes.len();
+    for task in tasks {
+        bed.desk.carry_out(&task, bed.clock());
+    }
+    assert_eq!(bed.stand.world().panes.len(), before);
+    assert!(bed.turns().is_empty());
 }
 
 // [missions.stop]
@@ -1398,6 +1556,54 @@ fn repository(bed: &Bed) -> PathBuf {
     git(&app, &["init", "-q", "-b", "main"]);
     git(&app, &["commit", "-qm", "Start", "--allow-empty"]);
     app
+}
+
+#[test]
+fn an_unreadable_manager_keeps_its_worker_and_folder_across_a_restart() {
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let mut bed = Bed::new();
+    let owner = bed.works("Uploads");
+    let session = bed.worker(&owner).session.unwrap();
+    let neighbor = bed.start("Downloads");
+    let broken = r#"{"workers":5}"#;
+    let sql = SqliteConn::open_file(&bed.desk.state.database_path().unwrap()).unwrap();
+    let change = "UPDATE missions SET manager=?1 WHERE id=?2";
+    sql.execute(change, &[broken.into(), owner.as_str().into()])
+        .unwrap();
+    drop(sql);
+    bed.restart();
+
+    // Even before the scheduler looks at the owner, its folder is taken.
+    let folder = bed.desk.folder(&bed.mission(&neighbor).0, bed.clock());
+    assert_eq!(folder, Folder::Shared { taken: true });
+    bed.clients([says("w1 has it.", bed.now() + DAY, hire())]);
+    bed.wait(120);
+    let paused = bed.db().managed_mission(&owner).unwrap().unwrap();
+    assert_eq!(paused.manager, broken);
+    assert_eq!(paused.mission.status, Status::Paused);
+    assert_eq!(paused.mission.check_at, None);
+    let screen = crate::home::missions::read(&bed.desk.state, &[], &[]);
+    let shown = screen.iter().find(|m| m.id == owner).unwrap();
+    assert_eq!(shown.state, MissionState::Paused);
+    assert!(shown.status.contains("can't read"), "{shown:?}");
+    assert_eq!(bed.worker(&neighbor).stage, Stage::Queued);
+
+    // A direct request from the chat must not replace the damaged record either.
+    let start = Act::Start {
+        client: Client::Claude,
+        model: Family::Opus,
+        effort: None,
+        brief: "Check the links.".into(),
+    };
+    assert!(crate::missions::act(&bed.desk.state, &owner, &Author::Chat, &start).is_err());
+    bed.restart();
+    bed.wait(120);
+    assert_eq!(bed.db().managed_mission(&owner).unwrap().unwrap(), paused);
+    let sessions = bed.db().mission_sessions(&owner).unwrap();
+    assert!(sessions.iter().any(|task| task.id == session));
+    assert!(bed.stand.world().running.contains(&session));
+    assert_eq!(bed.panes(), [format!("{owner}-w1")]);
 }
 
 #[test]
