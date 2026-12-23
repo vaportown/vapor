@@ -11,9 +11,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vapor_proto::{TaskRecord, chapters::valid_trail_id};
 
-/// How many earlier conversations a session keeps. Somebody who changes the login at every
-/// limit, and the client now and then, adds several in a day.
-const LIMIT: usize = 12;
+/// How many earlier conversations a session keeps. Each has chapters of its own, and somebody
+/// who changes the login at every limit adds several in a day. A receipt has room for about 40.
+const LIMIT: usize = 32;
 
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS _vapor_chapter_sources(
     host TEXT NOT NULL, task TEXT NOT NULL, receipt TEXT NOT NULL,
