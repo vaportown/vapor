@@ -32,6 +32,8 @@ pub const ALL: [Setting; 7] = [
 
 /// What the summaries are for. The list itself says who reads the text, and the price.
 const PURPOSE: &str = "Titles and chapters, covered by your plans.";
+/// What approvals say while they are off, because their own sentence is about what goes through.
+const WAITS: &str = "While it's off, each request waits for you.";
 /// What a switch says while the one that it belongs to is off.
 const IDLE: &str = "Only while the switch above is on.";
 /// What the last row says about something that this screen can't change. The list says why.
@@ -164,8 +166,8 @@ pub struct List {
 /// How much of the list shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Look {
-    /// A phone. The last row of the screen has no room for more words there, so the list has
-    /// those that nobody may miss. Everything to press has space under it for a thumb.
+    /// A phone. The last row of the screen has no room for more words there, so the list also
+    /// says what the summaries are for. Everything to press has space under it for a thumb.
     Whole,
     /// With space between the switches.
     Airy,
@@ -280,7 +282,8 @@ impl List {
             let (says, more) = match setting {
                 _ if idle => (IDLE, ""),
                 // Whoever presses Enter at once has to know where that ends.
-                Setting::ApprovePermissions => (setting.says(), ""),
+                Setting::ApprovePermissions if on_now => (setting.says(), ""),
+                Setting::ApprovePermissions => (setting.says(), WAITS),
                 Setting::SwitchLogins => {
                     let others = on(Setting::OtherClients) != Some(false);
                     let says = match others {
@@ -486,7 +489,7 @@ impl Item {
 
     /// What it says in this look, in rows of this many cells.
     fn says(&self, room: usize, look: Look) -> Vec<Vec<Piece>> {
-        let more = self.must && !self.fixed && matches!(self.what, What::Switch(_));
+        let more = !self.fixed && self.what == What::Switch(Setting::SummarizeSessions);
         let says = match look {
             Look::Short if !self.must => String::new(),
             Look::Whole if more => format!("{} {}", self.says, self.more),

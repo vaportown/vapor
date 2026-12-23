@@ -337,6 +337,11 @@ fn the_last_row_says_what_the_list_leaves_out_and_what_enter_does() {
         assert!(shown.ends_with(approve.says()), "{shown}");
         assert!(["↵ off", "Enter turn off"].contains(&of(approve, true, width).as_str()));
     }
+    let off = all(&with(|settings| set(settings, approve, false, None)));
+    for short in [true, false] {
+        let row = item(&off, What::Switch(approve)).foot(short, &cx(50));
+        assert_eq!(foot(row, 50), format!("{WAITS}  ↵ on"));
+    }
 
     let [best, balanced] = Quality::ALL.map(What::Quality);
     assert_eq!(
@@ -728,8 +733,8 @@ proptest! {
             if !rows.short || item.must {
                 whole.push(item.says.clone());
             }
-            let switch = matches!(item.what, What::Switch(_));
-            if width < 48 && switch && item.must && !item.fixed {
+            let summaries = item.what == What::Switch(Setting::SummarizeSessions);
+            if width < 48 && summaries && !item.fixed {
                 whole.push(item.more.clone());
             }
         }
