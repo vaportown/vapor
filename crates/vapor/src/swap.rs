@@ -31,6 +31,7 @@ mod recap;
 mod renewal;
 pub(crate) mod running;
 mod selection;
+pub(crate) mod settings;
 use program_status::ReportedStatuses;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -1050,6 +1051,8 @@ pub struct RunnerConfig {
     pub primer: bool,
     /// How the client's requests for permission are handled, and who judges them.
     pub approvals: ApprovalSettings,
+    /// Standalone runners use only their explicit configuration.
+    pub(crate) settings: Option<settings::Reader>,
     /// Request the provider reviewer for launches authorized to use native Auto Review.
     pub native_auto_review: bool,
     /// How long a failed turn waits before it is retried, and how often.
@@ -1107,6 +1110,7 @@ impl RunnerConfig {
             auto_followup: true,
             primer: true,
             approvals: ApprovalSettings::default(),
+            settings: None,
             native_auto_review: false,
             continue_policy: ContinuationPolicy::default(),
             pace: Pace::default(),
