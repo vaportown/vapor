@@ -28,19 +28,22 @@
     return text;
   };
   // Rust checks the entire row, including any words after "free".
+  const text = settings ? words(settings) : '';
+  const limited = /can['’]t be used while you['’]re at your [^.]*limit/i.test(text);
   const buttons = settings ? [...settings.querySelectorAll('button')].filter((el) =>
-    shown(el) && !el.matches(':disabled, [aria-disabled="true"]') && words(el).startsWith('Reset for free')) : [];
+    shown(el) && words(el).startsWith('Reset for free')) : [];
+  const enabled = buttons.filter((el) => !el.matches(':disabled, [aria-disabled="true"]'));
   if (row) {
-    const button = location.origin === 'https://claude.ai' && buttons.find((el) => around(el) === row);
+    const button = location.origin === 'https://claude.ai' && !limited && enabled.find((el) => around(el) === row);
     if (button) button.click();
     return Boolean(button);
   }
   return JSON.stringify({
     url: location.origin + location.pathname,
     title: document.title,
-    loaded: Boolean((document.body?.innerText || '').trim()),
-    text: settings ? words(settings).slice(0, 8000) : '',
-    rows: buttons.map(around).filter(Boolean),
+    text: text.slice(0, 8000),
+    disabled: buttons.length > enabled.length,
+    rows: enabled.map(around).filter(Boolean),
     dialogs: dialogs.filter((el) => !settings || !(el.contains(settings) || settings.contains(el)))
       .map((el) => words(el).slice(0, 500)),
   });
