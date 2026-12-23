@@ -3,7 +3,10 @@
 
 use super::*;
 use proptest::prelude::*;
-use vapor_proto::home::{Client, Effort, Family, Group, LogKind, LogLine, Role};
+use vapor_proto::home::{
+    Client, Effort, Family, Group, LineKind, LogKind, LogLine, Moment, MomentKind, MomentLine,
+    Recent, Role,
+};
 
 /// Tuesday, 22 December 2026, 18:00 UTC.
 const NOW: u64 = 1_797_962_400;
@@ -92,13 +95,13 @@ fn home() -> Home {
         LogLine {
             at: NOW - 240,
             kind: LogKind::Decision,
-            by: "manager".into(),
+            by: "Manager".into(),
             text: "Started w1 for the screen tests.".into(),
         },
         LogLine {
             at: NOW - 7_300,
             kind: LogKind::Problem,
-            by: "w0".into(),
+            by: "Worker 0".into(),
             text: "The build\nfailed.".into(),
         },
     ];
@@ -250,8 +253,8 @@ fn right_shows_workers_the_log_and_what_can_be_done() {
             ">● Ship 0.8  1 worker",
             "   The parser is merged. One worker is fixing two screen tests.  check in 20m",
             "   ● Fix the two failing screen tests  Sol high  2m",
-            "   4m   manager   Started w1 for the screen tests.",
-            "   2h   w0        The build failed.",
+            "   4m   Manager   Started w1 for the screen tests.",
+            "   2h   Worker 0  The build failed.",
             "    Open    Pause    Archive",
             "",
             " ○ Docs",
@@ -271,6 +274,132 @@ fn right_shows_workers_the_log_and_what_can_be_done() {
     press(&mut part, &home, &[Code::Down]);
     assert!(draw(&part, &home, 76).contains(">○ Docs"));
     assert!(!draw(&part, &home, 76).contains("Pause"));
+}
+
+/// What `ship-w1` did last: a command that printed this many lines.
+fn ran(lines: usize) -> Recent {
+    let line = |n| MomentLine {
+        kind: LineKind::Plain,
+        text: format!("screen test {n} passed"),
+    };
+    Recent {
+        session: "ship-w1".into(),
+        seq: 1,
+        moments: vec![Moment {
+            at: NOW - 60,
+            kind: MomentKind::Ran,
+            text: "cargo test screen".into(),
+            lines: (0..lines).map(line).collect(),
+            added: None,
+            removed: None,
+        }],
+    }
+}
+
+/// The preview, as wide as this.
+fn beside(width: u16, rows: u16) -> Cx {
+    Cx {
+        rows,
+        focused: false,
+        ..cx(width)
+    }
+}
+
+#[test]
+fn the_preview_tells_the_whole_story() {
+    let mut home = home();
+    home.recent = vec![ran(3)];
+    let part = Missions::default();
+    let lines = part.preview("ship", &home, &beside(72, 60));
+    let shown = text(&lines);
+    let rows: Vec<_> = shown.lines().collect();
+    assert_eq!(
+        rows[..9],
+        [
+            " ● Ship 0.8  check in 20m",
+            "   /src/vapor   1 worker",
+            "",
+            "   Ship the new version.",
+            "   More.",
+            "",
+            "   The parser is merged. One worker is fixing two screen tests.",
+            "",
+            " ● Fix the two failing screen tests  2m",
+        ]
+    );
+    let worker = home.session("ship-w1").unwrap();
+    let small = beside(72, WORKER.0);
+    let worker = tiles::preview(worker, home.recent("ship-w1"), &[], &home, &small);
+    assert_eq!(text(&lines[8..][..worker.len()]), text(&worker));
+    assert!(shown.contains("cargo test screen"), "{shown}");
+    assert_eq!(
+        rows[28..],
+        [
+            "",
+            "",
+            "    5:56pm  Manager   Started w1 for the screen tests.",
+            "    3:58pm  Worker 0  The build",
+            "                      failed.",
+        ]
+    );
+    assert!(lines.iter().all(|line| line.key == "ship"));
+    assert_eq!(part.preview("missions", &home, &beside(72, 60)), []);
+}
+
+#[test]
+fn a_tap_in_the_preview_opens_the_chat_or_a_worker() {
+    let home = home();
+    let mut part = Missions::default();
+    let cx = beside(72, 60);
+    let lines = part.preview("ship", &home, &cx).into_iter();
+    let taps: Vec<_> = lines.filter_map(|line| line.tap).collect();
+    let opened: Vec<_> = taps.iter().map(|tap| part.tap(tap, &home, &cx)).collect();
+    assert_eq!(opened, [open_session("ship"), open_session("ship-w1")]);
+}
+
+#[test]
+fn a_worker_at_work_moves_nothing_and_leaves_the_log_in_view() {
+    let mut home = home();
+    let part = Missions::default();
+    for workers in 1..=4 {
+        for rows in [39, 60, 93] {
+            let log = |home: &Home| {
+                let lines = part.preview("ship", home, &beside(50, rows));
+                let start = |line: &Line| line.text().contains("Started w1");
+                lines.iter().position(start).unwrap()
+            };
+            let quiet = log(&home);
+            assert!(
+                quiet < usize::from(rows),
+                "{workers} workers in {rows} rows"
+            );
+            for lines in [0, 200] {
+                home.recent = vec![ran(lines)];
+                assert_eq!(log(&home), quiet);
+            }
+            home.recent.clear();
+        }
+        let id = format!("more-{workers}");
+        home.sessions.push(session(&id, "More", 0, Role::Worker));
+        home.missions[3].workers.push(id);
+    }
+}
+
+#[test]
+fn every_word_of_the_preview_fits() {
+    let mut home = home();
+    home.missions[3].brief = "Some words and/a/very/long/path/without/a/break. ".repeat(60);
+    home.missions[3].log[1].text = "Some words and/a/very/long/path. ".repeat(9);
+    home.missions[3].log[1].by = "A mission with a long title".into();
+    let part = Missions::default();
+    for width in [48, 59, 60, 81] {
+        let lines = part.preview("ship", &home, &beside(width, 60));
+        for line in &lines[1..] {
+            let words: usize = line.left.iter().map(Piece::width).sum();
+            let cells = usize::from(line.indent) + words;
+            assert!(cells <= usize::from(width), "{}", line.text());
+        }
+    }
 }
 
 #[test]

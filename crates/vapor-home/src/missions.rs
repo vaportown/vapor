@@ -7,10 +7,15 @@
 //! The list reads like the session list, and it only looks. Enter opens the mission's chat,
 //! which is where the person changes it. Right shows its workers, the newest lines of its
 //! log, and the few things that can be done from here.
+//!
+//! The preview tells the whole story: the brief, the manager's last word, what each worker
+//! does, and the log.
 
+use crate::tiles;
 use crate::view::{
     Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap,
 };
+use unicode_width::UnicodeWidthStr;
 use vapor_core::usage_outlook::when;
 use vapor_proto::home::{
     Home, HomeReply, HomeRequest, Mission, MissionAct, MissionState, Place, Secs, Session,
@@ -23,6 +28,15 @@ const ROOMY: u16 = 52;
 const EACH: usize = 3;
 /// A longer line is hard to read.
 const LONGEST: usize = 80;
+
+/// Rows in the preview for the only worker, and for each of several. All of them together get
+/// half of the column at most, so that the log stays in view.
+const WORKER: (u16, u16) = (20, 14);
+/// Cells before the words of the log, and those of them for who wrote it.
+const LOG: usize = 21;
+const NAME: usize = 10;
+/// Rows of one entry of the log.
+const ENTRY: usize = 6;
 
 #[derive(Debug, Default)]
 pub struct Missions {
@@ -209,6 +223,40 @@ fn state(mission: &Mission, home: &Home, cx: &Cx) -> (Option<Piece>, Option<Piec
     }
 }
 
+/// Its mark and its title.
+fn title(mission: &Mission) -> Line {
+    let words = Piece::new(Tone::Title, mission.title.as_str());
+    let left = vec![mark(mission.state), Piece::new(Tone::Text, " "), words];
+    Line::new(&*mission.id, left)
+}
+
+/// The log for the preview: when, who, and what.
+fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
+    let width = usize::from(cx.width).saturating_sub(LOG);
+    let mut lines = Vec::new();
+    for entry in &mission.log {
+        let time = tiles::time(entry.at, cx.now, cx.utc_offset);
+        let by = cut(&entry.by, NAME - 1);
+        // A narrow preview has no room for times that end in one line.
+        let mut head = match cx.width {
+            ..60 => format!("  {time:<9}"),
+            _ => format!("{time:>9}  "),
+        };
+        head += &format!("{by}{}", " ".repeat(NAME - by.width()));
+        // The person finds their own words.
+        let tone = match &*entry.by {
+            "You" => Tone::Text,
+            _ => Tone::Dim,
+        };
+        for row in tiles::start(&entry.text, width, ENTRY) {
+            let head = std::mem::replace(&mut head, " ".repeat(LOG));
+            let left = vec![Piece::new(Tone::Dim, head), Piece::new(tone, row)];
+            lines.push(Line::new("", left));
+        }
+    }
+    lines
+}
+
 fn open_workers<'a>(mission: &Mission, home: &'a Home) -> Vec<&'a Session> {
     let sessions = mission.workers.iter().filter_map(|id| home.session(id));
     sessions
@@ -337,10 +385,7 @@ impl Missions {
         let id = mission.id.as_str();
         let marked = cx.focused && self.at == Row::Mission(id.into());
         let tap = Some(Tap(format!("mission {id}")));
-        let mut title = Line::new(id, vec![mark(mission.state), Piece::new(Tone::Text, " ")]);
-        title
-            .left
-            .push(Piece::new(Tone::Title, mission.title.as_str()));
+        let mut title = title(mission);
         let (says, mut check) = state(mission, home, cx);
         title.right.extend(says);
         title.marked = marked;
@@ -377,7 +422,7 @@ impl Missions {
             line.left
                 .push(Piece::new(Tone::Text, session.title.as_str()));
             line.marked = cx.focused && self.at == Row::Worker(id.into(), session.id.clone());
-            line.tap = Some(Tap(format!("session {}", session.id)));
+            line.tap = Some(Tap(format!("open {}", session.id)));
             if !cx.narrow() {
                 let model = [
                     session.family.map(|f| f.name()),
@@ -528,7 +573,7 @@ impl Part for Missions {
                 self.more = true;
                 self.action = 0;
             }
-            ("session", id) => return open_session(id),
+            ("open", id) => return open_session(id),
             ("action", of) => {
                 if let Some((n, id)) = of.split_once(' ') {
                     return self.carry_out(id, home, n.parse().unwrap_or(usize::MAX));
@@ -548,6 +593,56 @@ impl Part for Missions {
 
     fn open(&self) -> bool {
         self.open
+    }
+
+    fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
+        let Some(mission) = home.missions.iter().find(|m| m.id == key) else {
+            return Vec::new();
+        };
+        let width = usize::from(cx.width).saturating_sub(2);
+        let under = |tone, rows: Vec<String>| {
+            let line = move |row| Line {
+                indent: 2,
+                ..Line::new("", vec![Piece::new(tone, row)])
+            };
+            rows.into_iter().map(line)
+        };
+        let workers = open_workers(mission, home);
+        let doing = doing(mission.state, workers.len(), cx.now, cx.utc_offset);
+        let facts = [Some(tiles::folder(&mission.folder)), doing];
+
+        let mut lines = vec![title(mission)];
+        lines[0].right.extend(check(mission, cx));
+        lines[0].tap = Some(Tap(format!("open {key}")));
+        lines.extend(tiles::in_rows(facts.into_iter().flatten(), width));
+        lines.push(Line::blank());
+        let brief = tiles::start(&mission.brief, width, usize::from(cx.rows / 3));
+        lines.extend(under(Tone::Dim, brief));
+        lines.push(Line::blank());
+        let status = mission.status.trim();
+        if !status.is_empty() {
+            lines.extend(under(Tone::Text, wrap(status, width, 0)));
+            lines.push(Line::blank());
+        }
+        let most = if workers.len() > 1 {
+            WORKER.1
+        } else {
+            WORKER.0
+        };
+        let rows = (cx.rows / 2 / workers.len().max(1) as u16).min(most);
+        for worker in workers {
+            let from = lines.len();
+            let cx = Cx { rows, ..*cx };
+            let recent = home.recent(&worker.id);
+            lines.extend(tiles::preview(worker, recent, &[], home, &cx));
+            // What a worker does changes all the time, and nothing below it may move.
+            lines.resize(from + usize::from(rows) + 2, Line::blank());
+        }
+        lines.extend(log(mission, cx));
+        for line in &mut lines {
+            line.key = key.into();
+        }
+        lines
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
