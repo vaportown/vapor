@@ -167,8 +167,8 @@ pub(crate) async fn start(
     Ok(HomeReply::Started { id })
 }
 
-const BACKGROUND: &str = "Rex opened it in the background.";
-const UNCLEAR: &str =
+pub(crate) const BACKGROUND: &str = "Rex opened it in the background.";
+pub(crate) const UNCLEAR: &str =
     "Vapor couldn't tell whether Rex opened the pane. Check Sessions in a moment.";
 
 /// Brings a session's pane forward, or reopens a closed session. `from` is the Rex block that
@@ -489,7 +489,7 @@ fn inherit_limits(task: &mut TaskRecord, original: &TaskRecord) -> Result<(), No
 }
 
 /// Nothing starts in a folder that isn't there.
-pub(super) fn exists(folder: &str) -> Result<&Path, No> {
+pub(crate) fn exists(folder: &str) -> Result<&Path, No> {
     let path = Path::new(folder);
     if path.is_absolute() && path.is_dir() {
         return Ok(path);

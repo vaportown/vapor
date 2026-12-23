@@ -523,6 +523,7 @@ async fn the_screen_hears_in_which_folder_vapor_was_typed_also_without_rex() {
     let typed = |folder: Option<&str>| HomeRequest::Show {
         from: None,
         folder: folder.map(str::to_owned),
+        front: false,
     };
     // Rex isn't there, and the screen in another terminal takes the folder all the same.
     let reply = carry_out(&place.1, typed(Some("/src/site"))).await;
