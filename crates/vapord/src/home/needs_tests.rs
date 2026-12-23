@@ -560,6 +560,7 @@ async fn what_stops_an_agent_comes_first_and_what_was_put_off_comes_last() {
     let put_off = ["third", "own/note", "second", "first"];
     assert_eq!(order(&state), put_off);
     let restarted = DaemonState::new(Default::default(), Some(path), None);
+    restarted.reload_tasks();
     assert_eq!(order(&restarted), put_off);
 
     let gone = later(&state, "ntf_none".into()).await.unwrap_err();
