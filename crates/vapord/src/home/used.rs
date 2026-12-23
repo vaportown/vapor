@@ -65,8 +65,11 @@ impl Board {
     pub(crate) fn of(&self, mission: &str) -> Shown {
         let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
         let mut its = shown.get(mission).cloned().unwrap_or_default();
-        // The last count is too old to say whether the mission is at its limit.
-        its.week = its.week.filter(|_| !self.fails());
+        if self.fails() {
+            // The mission may have used more since, and may be at its limit by now.
+            its.week = None;
+            its.fuel = its.fuel.map(incomplete);
+        }
         its
     }
 
@@ -75,11 +78,13 @@ impl Board {
         self.failed.load(Ordering::Relaxed) >= TRIES
     }
 
-    /// Notes whether a look came to its end.
-    fn ended(&self, whole: bool) {
+    /// Notes whether a look came to its end. Says whether the screen has something new to show.
+    fn ended(&self, whole: bool) -> bool {
+        let before = self.fails();
         let failed = self.failed.load(Ordering::Relaxed).saturating_add(1);
         self.failed
             .store(if whole { 0 } else { failed }, Ordering::Relaxed);
+        self.fails() != before
     }
 
     /// As if one look after another had come to nothing.
@@ -126,7 +131,9 @@ pub(crate) async fn keep(state: DaemonState) {
             Err(why) => (Books::default(), Err(why.to_string())),
         };
         books = back;
-        state.used().ended(books.whole);
+        if state.used().ended(books.whole) {
+            super::touch(&state);
+        }
         let (more, why) = match looked {
             Ok(more) => (more, String::new()),
             Err(why) => (false, why),
@@ -320,10 +327,7 @@ impl Books {
             let (mut fuel, mut week) = fuel(&days, at, &mut price);
             if partly.contains(&mission.id) {
                 week.at_least = true;
-                fuel = fuel.map(|fuel| MissionFuel {
-                    gap: Some(Gap::Week),
-                    ..fuel
-                });
+                fuel = fuel.map(incomplete);
             }
             let week = self.counted.then_some(week);
             self.shown
@@ -656,6 +660,14 @@ async fn receipt(
         Some(price) => Ok(Some(price)),
         None if said["reason"] == "unpriced_call" => Ok(None),
         None => Err(()),
+    }
+}
+
+/// Something of the last seven days may be missing.
+fn incomplete(fuel: MissionFuel) -> MissionFuel {
+    MissionFuel {
+        gap: Some(Gap::Week),
+        ..fuel
     }
 }
 
