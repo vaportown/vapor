@@ -52,6 +52,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
     env = dict(HOME=str(home), PATH=f"{programs}:{home}/bin:/usr/bin:/bin", TERM="xterm-256color",
                LANG="en_US.UTF-8", DO_NOT_TRACK="1", VAPOR_DISABLE_UPDATES="1",
                VAPOR_DAEMON_URL=f"unix://{address}")
+    command = [programs / "vapord", "--state", home / ".config/vapor/pool.json", "--probe-interval-secs", "0"]
     shown = bytearray()
     terminal = wrapper = daemon = None
 
@@ -82,10 +83,9 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                 time.sleep(0.02)
         return value
 
-    def serve(socket_path=address):
-        return subprocess.Popen(
-            [programs / "vapord", "--socket", socket_path, "--state", home / ".config/vapor/pool.json",
-             "--probe-interval-secs", "0"], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    def serve():
+        return subprocess.Popen([*command, "--socket", address], env=env, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=log)
 
     def session():
         sessions = ask("GET", "/v1/tasks")
@@ -130,15 +130,14 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                 until("access", lambda: says("ask", r"ask \d+") == "ask 0")
 
             # The same database never gets a second daemon.
-            second = subprocess.run(
-                [programs / "vapord", "--socket", home / "second.sock", "--state", home / ".config/vapor/pool.json"],
-                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            second = subprocess.run([*command, "--socket", home / "second.sock"], env=env,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
             words = rf"vapord: Vapor \S+ already runs at unix://{address} as process {daemon.pid}\.\n"
             assert second.returncode == 1 and re.fullmatch(words, second.stderr), second
 
             os.write(terminal, b"quit\r")
             _, status = os.waitpid(wrapper, 0)
-            wrapper = None
+            wrapper = terminal = None
             assert os.waitstatus_to_exitcode(status) == 3, status
             until("the end of the session", lambda: ask("GET", "/v1/tasks") == [])
         finally:
