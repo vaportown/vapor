@@ -433,11 +433,13 @@ pub(crate) fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
     known.is_some_and(|known| known["id"] == id)
 }
 
-/// Which login has a client's one slot is all that a login shows besides its own fields.
-fn only_slot(account: &mut AccountRecord) {
+/// Besides its own fields, a login shows which one has a client's only slot, and whether it
+/// shares the person's files and sessions.
+fn only_shown(account: &mut AccountRecord) {
+    let shown = [vapor_proto::EXCLUSIVE_SLOT_FACET, vapor_proto::SHARING];
     account
         .facets
-        .retain(|name, _| name == vapor_proto::EXCLUSIVE_SLOT_FACET);
+        .retain(|name, _| shown.contains(&name.as_str()));
 }
 
 fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {
@@ -2068,7 +2070,7 @@ impl DaemonState {
     /// Captures a point-in-time `PoolSnapshot`.
     pub async fn snapshot(&self) -> PoolSnapshot {
         let mut snapshot = self.inner.ledger.read().await.snapshot(Self::now_secs());
-        snapshot.accounts.iter_mut().for_each(only_slot);
+        snapshot.accounts.iter_mut().for_each(only_shown);
         snapshot
     }
 
@@ -2081,7 +2083,7 @@ impl DaemonState {
                 ledger.account_revisions(),
             )
         };
-        snapshot.accounts.iter_mut().for_each(only_slot);
+        snapshot.accounts.iter_mut().for_each(only_shown);
         // A waiting session sees only these rows. Mark the room a normal lease
         // would leave for managers, without changing the stored login.
         let now = snapshot.generated_at_secs;
@@ -2157,7 +2159,7 @@ impl DaemonState {
 
     pub(crate) fn present_event(&self, event: &mut PoolEvent) {
         match event {
-            PoolEvent::AccountUpdated(account) => only_slot(account),
+            PoolEvent::AccountUpdated(account) => only_shown(account),
             PoolEvent::TaskUpdated(task) => self.present_browser(task),
             _ => {}
         }
@@ -2181,7 +2183,9 @@ impl DaemonState {
         // Full account edits may contain a stale view; only the scoped facet endpoint owns
         // general facets, while daemon-validated exclusive-slot metadata stays on the record.
         let slot_meta = vapor_proto::ExclusiveSlotMeta::from_record(&account);
-        account.facets.clear();
+        account
+            .facets
+            .retain(|name, _| name == vapor_proto::SHARING);
         if let Some(meta) = slot_meta {
             meta.apply_to_record(&mut account);
         }
@@ -2198,7 +2202,7 @@ impl DaemonState {
             let promoted = if allocate {
                 match prepare_add(ledger, &mut account, Some(self.host_id())) {
                     Addition::Existing(mut saved) => {
-                        only_slot(&mut saved);
+                        only_shown(&mut saved);
                         return Ok((saved, false));
                     }
                     Addition::New { promoted } => promoted,
@@ -2207,6 +2211,11 @@ impl DaemonState {
                 None
             };
             let account_id = account.id.clone();
+            if let Some(saved) = ledger.get_account(&account_id)
+                && saved.provider == account.provider
+            {
+                account.keep_sharing_of(saved);
+            }
             // The person or provider may have put this login on hold since the
             // client last read it. Recheck under the lock even for renamed logins.
             if let Some(live) = ledger.get_account(&account_id)
@@ -2253,10 +2262,10 @@ impl DaemonState {
             (stored, revision, promoted)
         };
         if let Some(mut owner) = promoted {
-            only_slot(&mut owner);
+            only_shown(&mut owner);
             self.emit_event(PoolEvent::AccountUpdated(owner));
         }
-        only_slot(&mut stored);
+        only_shown(&mut stored);
         self.publish_meter(&stored, revision, MeterUpdate::Enrollment, |event| {
             self.emit_event(event)
         })
@@ -2373,6 +2382,23 @@ impl DaemonState {
             self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
         }
 
+        Ok(updated)
+    }
+
+    /// Saves whether a login shares the person's files and sessions.
+    pub async fn set_sharing(
+        &self,
+        account_id: &AccountId,
+        sharing: vapor_proto::Sharing<'_>,
+    ) -> io::Result<Option<AccountRecord>> {
+        let updated = {
+            let mut ledger = self.inner.ledger.write().await;
+            ledger.set_account_sharing(account_id, sharing)
+        };
+        if let Some(stored) = &updated {
+            self.persist().await?;
+            self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+        }
         Ok(updated)
     }
 
@@ -5413,6 +5439,44 @@ mod tests {
             ledger.snapshot(until).accounts[0].readiness,
             AccountReadiness::SignedOut
         );
+    }
+
+    #[tokio::test]
+    async fn a_login_stays_separate_through_a_new_sign_in_and_a_restart() {
+        use vapor_proto::Sharing;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let state = DaemonState::new(Default::default(), Some(path.clone()), None);
+        let mut login: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"claude:b", "provider":"claude", "label":"Claude B", "readiness":"ready",
+            "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
+        }))
+        .unwrap();
+        login.set_sharing(Sharing::With("/home/dev/.claude"));
+        let before = state.upsert_account(login).await.unwrap();
+        assert_eq!(before.sharing(), Sharing::With("/home/dev/.claude"));
+
+        let mut events = state.subscribe();
+        let separate = state.set_sharing(&before.id, Sharing::Separate).await;
+        assert_eq!(separate.unwrap().unwrap().sharing(), Sharing::Separate);
+        let mut told = events.try_recv().unwrap();
+        state.present_event(&mut told);
+        assert!(
+            matches!(&told, PoolEvent::AccountUpdated(row) if row.sharing() == Sharing::Separate)
+        );
+
+        // A sign-in that began before the choice saves the login as it was then.
+        let again = state.upsert_account(before).await.unwrap();
+        assert_eq!(again.sharing(), Sharing::Separate);
+        assert_eq!(state.snapshot().await.accounts, [again]);
+        drop(state);
+        let reopened = DaemonState::load_or_new(Default::default(), Some(path), None).unwrap();
+        let saved = reopened.snapshot().await.accounts.remove(0);
+        assert_eq!(saved.sharing(), Sharing::Separate);
+
+        let gone = AccountId("claude:gone".into());
+        let nobody = reopened.set_sharing(&gone, Sharing::Kept).await.unwrap();
+        assert_eq!(nobody, None);
     }
 
     #[cfg(unix)]

@@ -388,6 +388,12 @@ impl TurnTail {
         Some(self.for_automation().unwrap_or_else(|| self.records()))
     }
 
+    /// The messages that the client still holds back from the agent, oldest first. Only Claude
+    /// Code writes them down.
+    pub fn waiting(&self) -> Vec<crate::claude::Waiting> {
+        crate::claude::Inbox::held(&self.records)
+    }
+
     fn local_check(&self) -> &crate::codex::RolloutCheck {
         self.local.get_or_init(|| {
             let mut check = crate::codex::RolloutCheck::default();

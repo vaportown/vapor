@@ -102,6 +102,8 @@ impl Seen {
     /// The button may lose its date when Claude disables it, even between a look and a press.
     fn retry_page(self, problem: Problem, ends: Option<u64>, now: u64) -> (u64, Option<Problem>) {
         match problem {
+            // The daemon can start before Vapor Browser. Retry on the next pass.
+            Problem::NoBrowser => (0, Some(problem)),
             Problem::Blocked(at) => {
                 let end = at.or(self.blocked_end().filter(|end| *end > now)).or(ends);
                 (retry_at(now, end, TRY_AGAIN), Some(Problem::Blocked(end)))
@@ -419,14 +421,13 @@ impl DaemonState {
                     Some(offer) if !offer.known => {
                         seen.retry_page(Problem::OtherWords, offer.ends, now)
                     }
-                    _ => (now + LOOK_EVERY, None),
+                    Some(_) => (now + LOOK_EVERY, None),
+                    None => (now + HOUR, None),
                 },
                 Err(Stop::Page(problem)) => {
                     self.usage_notes().leave(id);
                     match problem {
-                        Problem::NoBrowser | Problem::SignedOut => {
-                            (retry_at(now, ends, HOUR), Some(*problem))
-                        }
+                        Problem::SignedOut => (retry_at(now, ends, HOUR), Some(*problem)),
                         _ => seen.retry_page(*problem, ends, now),
                     }
                 }
