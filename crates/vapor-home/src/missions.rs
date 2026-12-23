@@ -16,9 +16,9 @@ use crate::view::{
     Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap,
 };
 use unicode_width::UnicodeWidthStr;
-use vapor_core::usage_outlook::when;
+use vapor_core::usage_outlook::{until, when};
 use vapor_proto::home::{
-    Home, HomeReply, HomeRequest, Mission, MissionAct, MissionState, Place, Secs, Session,
+    Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Place, Secs, Session,
     SessionState,
 };
 
@@ -175,7 +175,7 @@ pub fn doing(state: MissionState, workers: usize, now: Secs, utc_offset: i32) ->
     Some(match state {
         MissionState::NeedsYou => "needs you".into(),
         MissionState::WaitingForUsage { until: Some(at) } => {
-            format!("no usage until {}", when(at, now, utc_offset))
+            format!("no usage {}", until(at, now, utc_offset))
         }
         MissionState::WaitingForUsage { until: None } => "no usage".into(),
         MissionState::Working => match workers {
@@ -207,7 +207,7 @@ fn state(mission: &Mission, home: &Home, cx: &Cx) -> (Option<Piece>, Option<Piec
         MissionState::Archived => Some(age(cx.now, mission.updated)),
         // The mark says already that it waits for usage, and the title needs the room.
         MissionState::WaitingForUsage { until: Some(at) } if !roomy => {
-            Some(format!("until {}", when(at, cx.now, cx.utc_offset)))
+            Some(until(at, cx.now, cx.utc_offset))
         }
         state => {
             let workers = open_workers(mission, home).len();
@@ -233,6 +233,14 @@ fn title(mission: &Mission, title: &str) -> Line {
     Line::new(&*mission.id, left)
 }
 
+/// The person finds their own words in a log.
+fn voice(entry: &LogLine) -> Tone {
+    match &*entry.by {
+        "You" => Tone::Text,
+        _ => Tone::Dim,
+    }
+}
+
 /// The log for the preview: when, who, and what.
 fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
     let width = usize::from(cx.width.saturating_sub(LOG));
@@ -249,11 +257,7 @@ fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
         let by = cut(&entry.by, NAME - 1);
         let by = format!("  {by}{}", " ".repeat(NAME - by.width()));
         let mut head = vec![Piece::new(Tone::Dim, time), Piece::new(Tone::Dim, by)];
-        // The person finds their own words.
-        let tone = match &*entry.by {
-            "You" => Tone::Text,
-            _ => Tone::Dim,
-        };
+        let tone = voice(entry);
         for row in tiles::start(&tiles::plain(&entry.text), width, ENTRY) {
             let indent = if head.is_empty() { LOG } else { 2 };
             let mut left = std::mem::take(&mut head);
@@ -267,6 +271,11 @@ fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
     lines
 }
 
+/// A worker that isn't open, and why.
+fn waits(words: &str) -> Piece {
+    Piece::new(Tone::Dim, format!("○ {words}"))
+}
+
 fn open_workers<'a>(mission: &Mission, home: &'a Home) -> Vec<&'a Session> {
     let sessions = mission.workers.iter().filter_map(|id| home.session(id));
     sessions
@@ -276,9 +285,20 @@ fn open_workers<'a>(mission: &Mission, home: &'a Home) -> Vec<&'a Session> {
 
 /// The manager's line, or the start of the brief until there is one.
 fn status(mission: &Mission) -> String {
-    let lines = mission.status.lines().chain(mission.brief.lines());
-    let mut lines = lines.map(one_line);
+    let brief = brief(mission);
+    let mut lines = mission.status.lines().chain(brief.lines()).map(one_line);
     lines.find(|line| !line.is_empty()).unwrap_or_default()
+}
+
+/// The brief. The title of a new mission is its first line, which isn't here again.
+fn brief(mission: &Mission) -> String {
+    let brief = tiles::plain(&mission.brief);
+    let text = brief.trim_start();
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let bare = |line: &str| one_line(line.trim_start_matches(['#', '-', '*', ' ', '\t']));
+    let again = bare(first) == bare(&mission.title);
+    let brief = if again { rest } else { text };
+    brief.to_owned()
 }
 
 fn one_line(text: &str) -> String {
@@ -425,7 +445,7 @@ impl Missions {
         }
         // Its first line stands above as long as the manager has said nothing.
         let known = usize::from(one_line(&mission.status).is_empty());
-        let brief = tiles::plain(&mission.brief);
+        let brief = brief(mission);
         let brief = brief.lines().filter(|line| !line.trim().is_empty());
         let brief = brief.skip(known).collect::<Vec<_>>().join("\n");
         let width = usize::from(cx.width).saturating_sub(2).min(LONGEST);
@@ -453,14 +473,20 @@ impl Missions {
                 .push(Piece::new(Tone::Dim, age(cx.now, session.updated)));
             under(line);
         }
+        for waiting in &mission.waiting {
+            under(Line::new(id, vec![waits(waiting)]));
+        }
         // The newest entry often is the status, which stands above.
         let newest = mission.log.first().map(|entry| one_line(&entry.text));
         let known = newest.is_some_and(|text| text == status);
         for entry in mission.log.iter().skip(known.into()).take(NEWEST) {
-            let (ago, by) = (age(cx.now, entry.at), cut(&entry.by, 9));
-            let text = one_line(&entry.text);
-            let head = Piece::new(Tone::Dim, format!("{ago:<4} {by:<9} "));
-            under(Line::new(id, vec![head, Piece::new(Tone::Text, text)]));
+            let mut head = format!("{:<4} ", age(cx.now, entry.at));
+            // In a narrow pane, the words need all the room.
+            if cx.width >= ROOMY {
+                head += &format!("{:<9} ", cut(&entry.by, 9));
+            }
+            let text = Piece::new(voice(entry), one_line(&entry.text));
+            under(Line::new(id, vec![Piece::new(Tone::Dim, head), text]));
         }
         let mut actions = Line::new(id, Vec::new());
         for (n, action) in Action::of(mission.state).iter().enumerate() {
@@ -639,10 +665,11 @@ impl Part for Missions {
         lines.extend(under(Tone::Title, name.collect()));
         lines.extend(tiles::in_rows(facts.into_iter().flatten(), width));
         lines.push(Line::blank());
-        let brief = tiles::plain(&mission.brief);
-        let brief = tiles::start(&brief, width, usize::from(cx.rows / 3));
-        lines.extend(under(Tone::Dim, brief));
-        lines.push(Line::blank());
+        let brief = tiles::start(&brief(mission), width, usize::from(cx.rows / 3));
+        if !brief.is_empty() {
+            lines.extend(under(Tone::Dim, brief));
+            lines.push(Line::blank());
+        }
         let status = tiles::plain(&mission.status);
         if !status.trim().is_empty() {
             lines.extend(under(Tone::Text, wrap(status.trim(), width, 0)));
@@ -662,11 +689,24 @@ impl Part for Missions {
             // What a worker does changes all the time, and nothing below it may move.
             lines.resize(from + usize::from(rows) + 2, Line::blank());
         }
+        for waiting in &mission.waiting {
+            lines.push(Line::new("", vec![waits(&cut(waiting, width))]));
+        }
+        if !mission.waiting.is_empty() {
+            lines.push(Line::blank());
+        }
         lines.extend(log(mission, cx));
         for line in &mut lines {
             line.key = key.into();
         }
         lines
+    }
+
+    fn looks_at(&self, key: &str, home: &Home) -> Vec<String> {
+        let mission = home.missions.iter().find(|m| m.id == key);
+        let workers = mission.map(|mission| open_workers(mission, home));
+        let workers = workers.unwrap_or_default().into_iter();
+        workers.map(|worker| worker.id.clone()).collect()
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {

@@ -235,6 +235,7 @@ fn an_empty_pool_names_its_first_reset() {
     );
 }
 
+// [usage.forecast]
 #[test]
 fn a_reset_counts_only_if_vapor_claims_it_by_itself_and_in_time() {
     let offer = Meter { to_claim: 1, ..a() };

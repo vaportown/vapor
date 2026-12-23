@@ -11,6 +11,7 @@ use super::{No, Reply};
 use crate::approvals::checked_out_branch;
 use crate::rex_link::{self, Layout, Pane};
 use crate::state::DaemonState;
+use crate::state::rex_panes::NAMED;
 use crate::trail::trail_session_id;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -85,14 +86,32 @@ pub(crate) async fn find_closed(state: &DaemonState, words: String) -> Reply {
         .map_err(|_| No::new(Refusal::Failed, "Vapor couldn't read the closed sessions."))
 }
 
-/// The best open and closed sessions for these words. It reads the database.
+#[cfg(test)]
 pub(crate) fn search(state: &DaemonState, words: &str) -> (Vec<Session>, Vec<Chapter>) {
-    let (mut sessions, chapters) = matching(state, words, true);
+    search_project(state, words, "")
+}
+
+/// The best open and closed sessions in the requested folder, or all folders if empty.
+pub(crate) fn search_project(
+    state: &DaemonState,
+    words: &str,
+    project: &str,
+) -> (Vec<Session>, Vec<Chapter>) {
+    let (mut sessions, chapters) = matching_in(state, words, true, project);
     wait_for_answers(&super::needs::read(state), &mut sessions);
     (sessions, chapters)
 }
 
 fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, Vec<Chapter>) {
+    matching_in(state, words, open_too, "")
+}
+
+fn matching_in(
+    state: &DaemonState,
+    words: &str,
+    open_too: bool,
+    project: &str,
+) -> (Vec<Session>, Vec<Chapter>) {
     let query = Query::new(words);
     let layout = rex_link::layout(state);
     let panes = Panes::of(layout.as_deref());
@@ -117,7 +136,10 @@ fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, 
         Some(id) => seen.insert(id.clone()),
         None => true,
     });
-    rows.retain(|(session, _)| open_too || is_closed(session));
+    rows.retain(|(session, _)| {
+        (open_too || is_closed(session))
+            && (project.is_empty() || Path::new(&session.folder).ends_with(project))
+    });
 
     let mut found = Vec::new();
     // A few at a time, so that a feed never waits until all of them are read.
@@ -159,43 +181,102 @@ pub(crate) fn title(state: &DaemonState, task: &TaskRecord) -> String {
     Panes::of(rex_link::layout(state).as_deref()).title(task)
 }
 
-/// A summary of this session was written. Its first chapter gives the session a better title
-/// than its prompt did.
+// A title read just before a withdrawal must not land after it. Only the local
+// title update and withdrawal take this lock, never the model call or the feed.
+static TITLES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) async fn summarized(state: &DaemonState, id: &str) {
+    let _guard = TITLES.lock().await;
     super::touch(state);
-    let (reader, id) = (state.clone(), id.to_owned());
+    let (reader, record) = (state.clone(), id.to_owned());
     let titles = crate::blocking::run(move || {
         let layout = rex_link::layout(&reader);
-        let (old, new) = better_title(&reader, layout.as_deref(), &id)?;
-        Some((id, old, new))
+        chapter_title(&reader, layout.as_deref(), &record)
     });
-    if let Ok(Some((id, old, new))) = titles.await {
-        state.retitle(&id, &old, new).await;
+    if let Ok(Some((source, old, new))) = titles.await {
+        state.retitle_from(id, &old, new, Some(&source)).await;
     }
 }
 
-/// The title a session has, and the one that its first chapter gives it. The title follows the
-/// first chapter until a second one starts. Then it stays, so that people can find it again.
+/// Restore the records first. If a write fails or the daemon stops between databases,
+/// the history is still there and the person can repeat the request.
+pub(crate) async fn withdraw(
+    state: &DaemonState,
+    session: String,
+    exchange: Option<String>,
+) -> Result<usize, String> {
+    let path = state.database_path().ok_or("Missing history path")?;
+    let guard = TITLES.lock().await;
+    state
+        .restore_titles(&session)
+        .await
+        .map_err(|e| e.to_string())?;
+    let state = state.clone();
+    crate::blocking::run(move || {
+        // The write can outlive the request.
+        let _guard = guard;
+        let index = SearchIndex::open_history(&history::path(&path), true)?;
+        let host = &state.host_id().0;
+        let removed = match exchange {
+            Some(id) => {
+                index.history_withhold(host, &session, &id)?;
+                0
+            }
+            None => index.history_forget(host, &session)?,
+        };
+        // A later read error must not bring the cached chapter back.
+        lock(&state.home_kept().shelf).lanes.remove(&session);
+        super::touch(&state);
+        Ok(removed)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
 fn better_title(
     state: &DaemonState,
     layout: Option<&Layout>,
     id: &str,
 ) -> Option<(String, String)> {
-    let task = state.get_task(id)?;
+    chapter_title(state, layout, id).map(|(_, old, new)| (old, new))
+}
+
+/// The title follows the first written chapter until a second one starts. Keep the
+/// conversation that supplied it, even if the session has already moved on.
+fn chapter_title(
+    state: &DaemonState,
+    layout: Option<&Layout>,
+    id: &str,
+) -> Option<(String, String, String)> {
+    let task = state.get_task(id).filter(|task| is_here(state, task))?;
     // A mission names its own sessions, and a person may name a pane in Rex.
-    if mission_of(&task).is_some() || Panes::of(layout).named(&task).is_some() {
+    let named = task.facets.contains_key(NAMED) || Panes::of(layout).named(&task).is_some();
+    if named || mission_of(&task).is_some() {
         return None;
     }
-    let source = Source::of(&task);
-    let story = state.home_kept().stories(state, [&source]).pop()?;
-    let mut titles = story
-        .chapters()
-        .into_iter()
-        .map(|chapter| &chapter.title)
-        .filter(|title| is_written(title));
-    let first = titles.next()?;
-    let better = titles.next().is_none() && *first != task.title;
-    better.then(|| (task.title, first.clone()))
+    let kept = state.home_kept();
+    let talks = Source::of(&task).talks(state, &mut lock(&kept.past));
+    let mut shelf = lock(&kept.shelf);
+    shelf.check(state);
+    shelf.index.as_ref()?;
+    let mut first = None;
+    for source in talks {
+        let lane = shelf.lane(&state.host_id().0, &source);
+        if shelf.lanes.get(&source)?.checked != shelf.revision {
+            return None;
+        }
+        for chapter in &lane.chapters {
+            if is_written(&chapter.title) {
+                if first.is_some() {
+                    return None;
+                }
+                first = Some((source.clone(), chapter.title.clone()));
+            }
+        }
+    }
+    let (source, new) = first?;
+    (new != task.title).then_some((source, task.title, new))
 }
 
 /// Remembers when a session began to work, to wait, or to rest. It may have changed its

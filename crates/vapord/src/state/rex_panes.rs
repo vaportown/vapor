@@ -18,6 +18,9 @@ use vapor_proto::TaskRecord;
 /// show them. A person gave every other label.
 pub(crate) const LABEL: &str = "vapor.label";
 
+/// The facet of a session whose title is the name that a person gave its tab.
+pub(crate) const NAMED: &str = "vapor.named";
+
 #[derive(Default)]
 pub(super) struct Presentation {
     link: rex_link::Link,
@@ -139,7 +142,8 @@ impl DaemonState {
     }
 
     /// Rex reported its panes. Marks the sessions whose pane the person closed, and those
-    /// whose pane is back.
+    /// whose pane is back. The name that a person gave a tab goes with it, so the last session
+    /// there takes it as its title.
     pub(crate) fn note_panes(&self, before: Option<&Layout>, now: &Layout) {
         use crate::home::actions::{ENDED, Ended};
         let gone = |block: &str| {
@@ -182,6 +186,21 @@ impl DaemonState {
                         task.facets.remove(ENDED);
                     }
                 }
+                changed.push(task);
+            }
+            let gone = before.into_iter().flat_map(|before| &before.panes);
+            for pane in gone.filter(|pane| now.pane(&pane.block).is_none()) {
+                let name = pane.named.as_deref().unwrap_or_default().trim();
+                let here = |task: &&TaskRecord| task.rex_block.as_ref() == Some(&pane.block);
+                let last = tasks.records().filter(here);
+                let last = last.max_by_key(|task| task.created_at_secs);
+                let Some(last) = last.filter(|_| !name.is_empty()) else {
+                    continue;
+                };
+                let at = changed.iter().position(|task| task.id == last.id);
+                let mut task = at.map_or_else(|| last.clone(), |at| changed.swap_remove(at));
+                task.title = name.to_owned();
+                task.facets.insert(NAMED.into(), json!(true));
                 changed.push(task);
             }
             for task in &changed {
@@ -353,6 +372,53 @@ mod tests {
         .await;
         state.present_rex_panes().await;
         assert_eq!(rex.lock().unwrap().len(), 3, "it wrote a title twice");
+    }
+
+    #[tokio::test]
+    async fn the_name_of_a_closed_tab_stays_with_its_last_session() {
+        let pane = |block: &str, named: Option<&str>| rex_link::Pane {
+            block: block.into(),
+            group: "s-1".into(),
+            tab: Some(block.into()),
+            order: 0,
+            named: named.map(str::to_owned),
+        };
+        let layout = |panes| Layout {
+            groups: Vec::new(),
+            panes,
+        };
+        // A client may end before its pane closes.
+        for ends in [TaskState::Working, TaskState::Exited] {
+            let state = DaemonState::new(Default::default(), None, None);
+            let row = |id: &str, block: &str, now, at| TaskRecord {
+                rex_block: Some(block.into()),
+                state: now,
+                created_at_secs: at,
+                ..task(&state, id)
+            };
+            for row in [
+                row("last", "b-1", ends, 2),
+                row("before", "b-1", TaskState::Exited, 1),
+                row("blank", "b-2", ends, 1),
+                row("open", "b-3", ends, 1),
+            ] {
+                state.hold_tasks().upsert(row);
+            }
+            let open = pane("b-3", Some("Mine too"));
+            let before = layout(vec![
+                pane("b-1", Some("My fix ")),
+                pane("b-2", Some(" ")),
+                open.clone(),
+            ]);
+            state.note_panes(Some(&before), &layout(vec![open]));
+            let title = |id: &str| state.get_task(id).unwrap().title;
+            assert_eq!(title("last"), "My fix");
+            for id in ["before", "blank", "open"] {
+                assert_eq!(title(id), "New title");
+            }
+            // The tab in which it goes on gets the name, too.
+            assert_eq!(pane_label(&state.get_task("last").unwrap()), "My fix");
+        }
     }
 
     #[test]

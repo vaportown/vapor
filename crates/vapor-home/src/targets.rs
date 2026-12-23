@@ -58,6 +58,26 @@ fn is_empty(row: &Row) -> bool {
     row.spots.is_empty() && row.tap.is_none()
 }
 
+/// Layout can change several times before a single write. None of those
+/// changes starts the wait until the terminal has taken the frame.
+#[derive(Debug, Clone, Copy)]
+enum Since {
+    Pending,
+    Shown(u64),
+}
+
+impl Since {
+    fn held(self, at: u64) -> bool {
+        matches!(self, Self::Shown(ms) if at.saturating_sub(ms) >= HOLD)
+    }
+
+    fn show(&mut self, ms: u64) {
+        if matches!(self, Self::Pending) {
+            *self = Self::Shown(ms);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Seen {
     /// The same item can stand in the list and beside it. Each of the two has its own rows.
@@ -75,11 +95,11 @@ struct Seen {
     /// How far it stands from the highlight.
     from: (i32, i32),
     /// Since when it has been in view, and since when in this place.
-    since: u64,
-    still: u64,
+    since: Since,
+    still: Since,
     /// When the daemon brought it or moved it away from the highlight, or when words that
     /// have to be read came into view.
-    came: Option<u64>,
+    came: Option<Since>,
 }
 
 impl Seen {
@@ -93,6 +113,7 @@ impl Seen {
 #[derive(Debug, Default)]
 pub struct Targets {
     rows: Vec<Seen>,
+    pending: bool,
     /// The row that Enter is about.
     target: usize,
     /// The preview shows every row that an answer is about.
@@ -102,6 +123,24 @@ pub struct Targets {
 impl Targets {
     /// Notes a new frame. `by_daemon` says that the person didn't cause it.
     pub fn note(&mut self, frame: &Frame, ms: u64, by_daemon: bool) {
+        self.prepare(frame, by_daemon);
+        self.shown(ms);
+    }
+
+    pub(crate) fn shown(&mut self, ms: u64) {
+        if !std::mem::take(&mut self.pending) {
+            return;
+        }
+        for row in &mut self.rows {
+            row.since.show(ms);
+            row.still.show(ms);
+            if let Some(came) = &mut row.came {
+                came.show(ms);
+            }
+        }
+    }
+
+    pub(crate) fn prepare(&mut self, frame: &Frame, by_daemon: bool) {
         let target = frame.target().unwrap_or(0);
         let place = |row: &Row| (row.margins.from, row.y);
         let (x, y) = frame.rows.get(target).map_or((0, 0), place);
@@ -123,12 +162,14 @@ impl Targets {
             let from = (away(place.0, x), away(place.1, y));
             let old = before.get(&(item, nth));
             let old = old.filter(|old| old.words == words);
-            let since = old.map_or(ms, |old| old.since);
+            let since = old.map_or(Since::Pending, |old| old.since);
             let still = old.filter(|old| old.place == place);
-            let still = still.map_or(ms, |old| old.still);
+            let still = still.map_or(Since::Pending, |old| old.still);
             // The person may move the highlight meanwhile. That doesn't make a row older.
             let old = old.filter(|old| !by_daemon || old.from == from);
-            let came = old.map_or((by_daemon || row.asks).then_some(ms), |old| old.came);
+            let came = old.map_or((by_daemon || row.asks).then_some(Since::Pending), |old| {
+                old.came
+            });
             rows.push(Seen {
                 region: row.region,
                 which: row.which,
@@ -146,6 +187,7 @@ impl Targets {
         }
         *self = Self {
             rows,
+            pending: true,
             target,
             whole: frame.whole,
         };
@@ -156,7 +198,7 @@ impl Targets {
     pub fn in_view(&self, ms: u64) -> impl Iterator<Item = (Which, &str, usize)> {
         let there = |s: &&Seen| s.asks && s.region == Region::Main;
         let rows = self.rows.iter().filter(there);
-        let rows = rows.filter(move |s| ms >= s.since + HOLD);
+        let rows = rows.filter(move |s| s.since.held(ms));
         rows.map(|s| (s.which, s.key.as_str(), s.nth))
     }
 
@@ -168,7 +210,7 @@ impl Targets {
 
     /// The row, and the words that it is about, have stood still long enough for a tap.
     pub fn settled(&self, row: usize, ms: u64) -> bool {
-        let still = |s: &Seen| ms >= s.still + HOLD;
+        let still = |s: &Seen| s.still.held(ms);
         self.rows.get(row).is_some_and(still) && self.item(row).filter(|s| s.asks).all(still)
     }
 
@@ -176,7 +218,7 @@ impl Targets {
     /// so Enter means it.
     pub fn steady(&self, ms: u64) -> bool {
         let mut item = self.item(self.target);
-        item.all(|s| s.came.is_none_or(|came| ms >= came + HOLD)) && self.has_read(self.target, ms)
+        item.all(|s| s.came.is_none_or(|came| came.held(ms))) && self.has_read(self.target, ms)
     }
 
     /// Someone who answers the item of this row can have read all of its words. When some of
@@ -190,7 +232,7 @@ impl Targets {
         }
         let there = |s: &&Seen| s.asks && s.item() == (Region::Side, at.which, &at.key);
         let mut words = self.rows.iter().filter(there).peekable();
-        self.whole && words.peek().is_some() && words.all(|s| ms >= s.still + HOLD)
+        self.whole && words.peek().is_some() && words.all(|s| s.still.held(ms))
     }
 }
 
@@ -200,7 +242,7 @@ fn words(row: &Row) -> String {
         .iter()
         .filter_map(|s| match &s.what {
             What::Words(text, tone) if *tone != Tone::Dim => Some(text.as_str()),
-            What::Words(..) | What::Bar { .. } | What::Mark(_) => None,
+            What::Words(..) | What::Bar { .. } | What::Curve(_) | What::Mark(_) => None,
         })
         .collect()
 }
@@ -265,6 +307,25 @@ mod tests {
         assert_eq!(at(3, 4), Some("once".into()), "the blank row under it");
         assert_eq!(at(30, 6), Some("more".into()), "below the last row");
         assert_eq!(at(26, 3), None, "too far from any answer");
+    }
+
+    // [screen.guard]
+    #[test]
+    fn only_delivered_rows_age_even_when_layout_runs_between_keys() {
+        let mut targets = Targets::default();
+        let first = frame(80, answers());
+        targets.prepare(&first, true);
+        targets.prepare(&first, false);
+        assert!(!targets.steady(5_000));
+        assert!(!targets.settled(3, 5_000));
+        assert_eq!(targets.in_view(5_000).count(), 0);
+        targets.shown(5_000);
+        targets.prepare(&first, false);
+        targets.shown(5_300);
+        assert_eq!(targets.in_view(5_399).count(), 0);
+        assert_eq!(targets.in_view(5_400).count(), 1);
+        assert!(targets.steady(5_400));
+        assert!(targets.settled(3, 5_400));
     }
 
     // [screen.guard]

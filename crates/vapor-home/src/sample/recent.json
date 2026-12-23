@@ -46,7 +46,7 @@
     "seq": 1,
     "moments": [
       {"at": 1798125030, "kind": "asked", "text": "Build a page for the settings that have no place yet."},
-      {"at": 1798125180, "kind": "edited", "text": "src/settings/page.tsx", "lines": [{"kind": "added", "text": "84 lines"}], "added": 1, "removed": 0},
+      {"at": 1798125180, "kind": "edited", "text": "src/settings/page.tsx", "lines": [{"kind": "added", "text": "export function SettingsPage() {"}, {"kind": "added", "text": "  return ("}, {"kind": "added", "text": "    <Page title=\"\">"}, {"kind": "added", "text": "      <Theme />"}, {"kind": "added", "text": "      <Shortcuts />"}, {"kind": "added", "text": "      <Sounds />"}, {"kind": "added", "text": "    </Page>"}, {"kind": "added", "text": "  );"}, {"kind": "added", "text": "}"}], "added": 9, "removed": 0},
       {"at": 1798125330, "kind": "ran", "text": "bun test settings", "lines": [{"kind": "plain", "text": "12 pass, 0 fail"}]},
       {"at": 1798125480, "kind": "said", "text": "The page holds the theme, the shortcuts, and the sounds. It works, but the menu has no name for it."}
     ]
@@ -66,7 +66,7 @@
     "moments": [
       {"at": 1798124310, "kind": "asked", "text": "Draft the notes for 2.4."},
       {"at": 1798124460, "kind": "used", "text": "Search \"merged since 2.3\"", "lines": [{"kind": "plain", "text": "31 changes"}]},
-      {"at": 1798124610, "kind": "edited", "text": "notes/2.4.md", "lines": [{"kind": "added", "text": "38 lines"}], "added": 1, "removed": 0},
+      {"at": 1798124610, "kind": "edited", "text": "notes/2.4.md", "lines": [{"kind": "added", "text": "# 2.4"}, {"kind": "added", "text": ""}, {"kind": "added", "text": "An upload holds a lock, so two writers can't touch the same part."}, {"kind": "added", "text": ""}, {"kind": "added", "text": "- A retry waits until the lock is free."}, {"kind": "added", "text": "- A paused upload goes on where it stopped."}, {"kind": "added", "text": "- The progress bar counts bytes instead of parts."}, {"kind": "added", "text": "- An empty file uploads, too."}, {"kind": "added", "text": "- File names keep their accents."}, {"kind": "added", "text": "- A full disk stops an upload with a message."}, {"kind": "added", "text": "- The pricing table fits on phones."}, {"kind": "added", "text": "- The install script is half as long."}, {"kind": "added", "text": "- Search puts whole words first."}], "added": 13, "removed": 0},
       {"at": 1798124760, "kind": "said", "text": "The notes for 2.4 are in notes/2.4.md. They start with the upload lock: two writers can't touch the same part. Then come nine fixes, with one line for each. Nobody has to change anything before the update. I left out two changes that no customer can see."}
     ]
   },
@@ -116,7 +116,7 @@
     "seq": 1,
     "moments": [
       {"at": 1798124400, "kind": "asked", "text": "Port the search filters to the new index."},
-      {"at": 1798124550, "kind": "edited", "text": "src/search/filter.rs", "lines": [{"kind": "added", "text": "86 lines"}, {"kind": "removed", "text": "12 lines"}], "added": 1, "removed": 1},
+      {"at": 1798124550, "kind": "edited", "text": "src/search/filter.rs", "lines": [{"kind": "removed", "text": "    rows.filter(|row| old::matches(row, &filter)).collect()"}, {"kind": "added", "text": "    let ids = index.matching(&filter)?;"}, {"kind": "added", "text": "    rows.filter(|row| ids.contains(&row.id)).collect()"}], "added": 2, "removed": 1},
       {"at": 1798124700, "kind": "ran", "text": "cargo test search", "lines": [{"kind": "plain", "text": "41 passed, 0 failed"}]},
       {"at": 1798124850, "kind": "said", "text": "The filters give the same results as the old ones. Sorting is next. It has three cases that no test covers, so I'll write those tests first."},
       {"at": 1798125000, "kind": "read", "text": "src/search/sort.rs"},

@@ -98,7 +98,7 @@ async fn an_expiry_opens_one_record_updates_it_and_clears_it_when_renewed_elsewh
     assert_eq!(open.len(), 1);
     let record = &open[0];
     assert_eq!(record.key, "claude-login-expiry:claude:work");
-    assert_eq!(record.content.need, Some(Need::Auth));
+    assert_eq!(record.content.need, Need::Auth);
     assert_eq!(record.content.origin.how, How::Declared);
     assert_eq!(
         record.content.title,

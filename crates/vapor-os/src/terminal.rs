@@ -7,7 +7,7 @@
 //! nothing to do sleeps until something happens.
 
 #[cfg(feature = "terminal")]
-pub use device::{Ear, Stop, Terminal, end_with};
+pub use device::{Deaf, Ear, Stop, Terminal, end_with};
 
 /// How large the terminal is, in cells and in pixels. A terminal that doesn't say its size
 /// in pixels reports zero.
@@ -59,10 +59,11 @@ pub fn utc_offset(at: u64) -> Option<i32> {
 #[cfg(all(unix, feature = "terminal"))]
 mod device {
     use super::{Heard, Size};
-    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::fs::{Mode, OFlags, open};
     use rustix::io::Errno;
     use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
-    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
     use std::fs::File;
     use std::io::{self, IsTerminal, PipeReader, PipeWriter, Read, Write};
     use std::os::fd::AsFd;
@@ -71,12 +72,68 @@ mod device {
 
     /// Signals that end the program after it has put the terminal back.
     const ENDINGS: [i32; 3] = [SIGHUP, SIGTERM, SIGINT];
+    /// The terminal sends these to every process in the foreground.
+    const KEYS: [i32; 2] = [SIGINT, SIGQUIT];
+
+    /// While the editor has the terminal, discard its Ctrl+C and Ctrl+\ in the screen.
+    /// Clearing a flag afterwards could miss a handler that runs late on another thread.
+    #[must_use]
+    pub struct Deaf(Vec<(i32, libc::sigaction)>);
+
+    impl Deaf {
+        pub fn new() -> io::Result<Self> {
+            let mut deaf = Self(Vec::with_capacity(KEYS.len()));
+            for signal in KEYS {
+                // SAFETY: SIG_IGN runs no handler. Both actions live through the call,
+                // which fills the previous action on success.
+                unsafe {
+                    let mut ignore: libc::sigaction = std::mem::zeroed();
+                    ignore.sa_sigaction = libc::SIG_IGN;
+                    libc::sigemptyset(&raw mut ignore.sa_mask);
+                    let mut before = std::mem::zeroed();
+                    if libc::sigaction(signal, &raw const ignore, &raw mut before) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    deaf.0.push((signal, before));
+                }
+            }
+            Ok(deaf)
+        }
+
+        /// An ignored signal stays ignored across exec. Restore both keys in the child.
+        pub fn lend_to(program: &mut std::process::Command) {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: between fork and exec the child only resets its own signals
+            // with async-signal-safe calls.
+            unsafe {
+                program.pre_exec(|| {
+                    for signal in KEYS {
+                        if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    impl Drop for Deaf {
+        fn drop(&mut self) {
+            for (signal, before) in &self.0 {
+                // SAFETY: each action came from sigaction for this same signal.
+                unsafe { libc::sigaction(*signal, before, std::ptr::null_mut()) };
+            }
+        }
+    }
 
     /// A terminal, and the modes it had before.
     #[derive(Debug)]
     pub struct Terminal {
         tty: File,
+        output: File,
         before: Termios,
+        ended: Arc<AtomicUsize>,
     }
 
     impl Terminal {
@@ -105,7 +162,20 @@ mod device {
         /// This terminal device, such as one end of a pair in a test.
         pub fn on(tty: File) -> io::Result<Self> {
             let before = termios::tcgetattr(&tty)?;
-            Ok(Self { tty, before })
+            // A duplicate would share O_NONBLOCK with the shell and the editor.
+            let name = termios::ttyname(&tty, Vec::new())?;
+            let flags = OFlags::WRONLY
+                | OFlags::NONBLOCK
+                | OFlags::NOCTTY
+                | OFlags::CLOEXEC
+                | OFlags::NOFOLLOW;
+            let output = File::from(open(name.as_c_str(), flags, Mode::empty())?);
+            Ok(Self {
+                tty,
+                output,
+                before,
+                ended: Arc::default(),
+            })
         }
 
         /// Hands every key to the program as it is typed, without printing it.
@@ -121,12 +191,11 @@ mod device {
         /// Puts the modes back that the terminal had before. Answers that the terminal sent
         /// too late for this program would otherwise land in the shell's next command.
         pub fn restore(&self) -> io::Result<()> {
-            termios::tcflush(&self.tty, termios::QueueSelector::IFlush)?;
-            Ok(termios::tcsetattr(
-                &self.tty,
-                OptionalActions::Now,
-                &self.before,
-            )?)
+            let flushed = termios::tcflush(&self.tty, termios::QueueSelector::IFlush);
+            rustix::io::retry_on_intr(|| {
+                termios::tcsetattr(&self.tty, OptionalActions::Now, &self.before)
+            })?;
+            flushed.map_err(Into::into)
         }
 
         pub fn size(&self) -> io::Result<Size> {
@@ -139,15 +208,37 @@ mod device {
             })
         }
 
-        /// Writes all of it, also when another program left the terminal in non-blocking mode.
+        /// The handler sets this even before the input thread starts.
+        pub fn signal(&self) -> Option<i32> {
+            i32::try_from(self.ended.load(SeqCst))
+                .ok()
+                .filter(|&s| s != 0)
+        }
+
+        /// Cleanup must never wait for space in the terminal.
+        pub fn write_now(&self, bytes: &[u8]) -> io::Result<()> {
+            (&self.output).write_all(bytes)
+        }
+
+        /// A signal closes the screen even if the terminal stops reading mid-frame.
         pub fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
+            const CHECK: Timespec = Timespec {
+                tv_sec: 0,
+                tv_nsec: 50_000_000,
+            };
             while !bytes.is_empty() {
-                match (&self.tty).write(bytes) {
+                if self.signal().is_some() {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                match (&self.output).write(bytes) {
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                     Ok(n) => bytes = &bytes[n..],
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        match poll(&mut [PollFd::new(&self.tty, PollFlags::OUT)], None) {
+                        match poll(
+                            &mut [PollFd::new(&self.output, PollFlags::OUT)],
+                            Some(&CHECK),
+                        ) {
                             Ok(_) | Err(Errno::INTR) => {}
                             Err(e) => return Err(e.into()),
                         }
@@ -162,12 +253,12 @@ mod device {
         /// the wait. The signals do what they usually do again once the ear is dropped.
         pub fn listen(&self) -> io::Result<(Ear, Stop)> {
             let (bell, ring) = io::pipe()?;
-            let ended = Arc::new(AtomicUsize::new(0));
+            self.ended.store(0, SeqCst);
             let stopped = Arc::new(AtomicBool::new(false));
             let mut ear = Ear {
                 tty: self.tty.try_clone()?,
                 bell,
-                ended,
+                ended: self.ended.clone(),
                 stopped: stopped.clone(),
                 ids: Vec::new(),
                 empty: 0,
@@ -186,6 +277,37 @@ mod device {
             }
             usual()?.store(false, SeqCst);
             Ok((ear, Stop { ring, stopped }))
+        }
+    }
+
+    // On macOS the session leader can wait for terminal output at exit even when
+    // every write was nonblocking. Give the reader time to take the reset commands.
+    // If it stopped reading, discard what is left before closing the terminal.
+    #[cfg(target_os = "macos")]
+    impl Drop for Terminal {
+        fn drop(&mut self) {
+            use std::os::fd::AsRawFd;
+            use std::time::{Duration, Instant};
+
+            if self.signal().is_none() {
+                return;
+            }
+            let until = Instant::now() + Duration::from_millis(200);
+            loop {
+                let mut queued: libc::c_int = 0;
+                // SAFETY: TIOCOUTQ writes one int and the descriptor is still open.
+                let result = unsafe {
+                    libc::ioctl(self.output.as_raw_fd(), libc::TIOCOUTQ, &raw mut queued)
+                };
+                if result == 0 && queued == 0 {
+                    return;
+                }
+                if Instant::now() >= until {
+                    let _ = termios::tcflush(&self.output, termios::QueueSelector::OFlush);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
     }
 
@@ -236,13 +358,6 @@ mod device {
     }
 
     impl Ear {
-        /// Forgets Ctrl+C in another program that had this terminal for a while. The signal
-        /// goes to every program in the foreground, and it was meant for that one.
-        pub fn forget_interrupt(&mut self) {
-            let interrupt = SIGINT.unsigned_abs() as usize;
-            let _ = self.ended.compare_exchange(interrupt, 0, SeqCst, SeqCst);
-        }
-
         /// Sleeps until something happens, and puts input into `buffer`.
         pub fn wait(&mut self, buffer: &mut [u8]) -> Heard {
             loop {
@@ -314,6 +429,15 @@ mod device {
     pub enum Ear {}
     #[derive(Debug)]
     pub enum Stop {}
+    pub enum Deaf {}
+
+    impl Deaf {
+        pub fn new() -> io::Result<Self> {
+            Err(crate::unsupported("handing the terminal to an editor"))
+        }
+
+        pub fn lend_to(_program: &mut std::process::Command) {}
+    }
 
     impl Terminal {
         pub fn open() -> io::Result<Self> {
@@ -331,6 +455,12 @@ mod device {
         pub fn write(&self, _bytes: &[u8]) -> io::Result<()> {
             match *self {}
         }
+        pub fn write_now(&self, _bytes: &[u8]) -> io::Result<()> {
+            match *self {}
+        }
+        pub fn signal(&self) -> Option<i32> {
+            match *self {}
+        }
         pub fn listen(&self) -> io::Result<(Ear, Stop)> {
             match *self {}
         }
@@ -343,10 +473,6 @@ mod device {
     }
 
     impl Ear {
-        pub fn forget_interrupt(&mut self) {
-            match *self {}
-        }
-
         pub fn wait(&mut self, _buffer: &mut [u8]) -> Heard {
             match *self {}
         }
@@ -370,8 +496,17 @@ mod tests {
     #[cfg(all(feature = "terminal", feature = "pty-handover"))]
     #[test]
     fn one_wait_hears_keys_a_resize_and_a_hangup() {
-        use super::{Heard, Terminal};
+        // Signal dispositions belong to the whole process.
+        crate::isolated_ownership_test(terminal_events);
+    }
+
+    #[cfg(all(feature = "terminal", feature = "pty-handover"))]
+    fn terminal_events() {
+        use super::{Deaf, Heard, Terminal};
         use portable_pty::{PtySize, native_pty_system};
+        use rustix::fs::fcntl_getfl;
+        use signal_hook::consts::{SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
+        use signal_hook::low_level::raise;
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -389,11 +524,18 @@ mod tests {
             .custom_flags(libc::O_NOCTTY)
             .open(pair.master.tty_name().unwrap())
             .unwrap();
-        let terminal = Terminal::on(tty).unwrap();
+        let flags = fcntl_getfl(&tty).unwrap();
+        let terminal = Terminal::on(tty.try_clone().unwrap()).unwrap();
         let size = terminal.size().unwrap();
         assert_eq!((size.cols, size.rows), (80, 24));
         assert_eq!((size.width, size.height), (800, 480));
         terminal.raw().unwrap();
+        assert_eq!(
+            fcntl_getfl(&tty).unwrap(),
+            flags,
+            "the shell shares this file"
+        );
+        drop(tty);
         let (mut ear, mut stop) = terminal.listen().unwrap();
         let mut buffer = [0; 8];
 
@@ -402,19 +544,24 @@ mod tests {
         assert_eq!(ear.wait(&mut buffer), Heard::Bytes(2));
         assert_eq!(&buffer[..2], b"ab");
 
-        signal_hook::low_level::raise(signal_hook::consts::SIGWINCH).unwrap();
+        raise(SIGWINCH).unwrap();
         assert_eq!(ear.wait(&mut buffer), Heard::Resized);
 
-        // An editor had the terminal for a while, and Ctrl+C was meant for it.
         stop.stop();
         assert_eq!(ear.wait(&mut buffer), Heard::Stopped);
-        signal_hook::low_level::raise(signal_hook::consts::SIGINT).unwrap();
-        ear.forget_interrupt();
+        let deaf = Deaf::new().unwrap();
+        raise(SIGINT).unwrap();
+        raise(SIGQUIT).unwrap();
+        drop(deaf);
+        raise(SIGWINCH).unwrap();
         assert_eq!(ear.wait(&mut buffer), Heard::Resized);
 
-        signal_hook::low_level::raise(signal_hook::consts::SIGTERM).unwrap();
-        let end = Heard::End(signal_hook::consts::SIGTERM);
-        assert_eq!(ear.wait(&mut buffer), end);
+        // The screen's own handler is back.
+        for signal in [SIGINT, SIGTERM] {
+            raise(signal).unwrap();
+            assert_eq!(terminal.signal(), Some(signal));
+            assert_eq!(ear.wait(&mut buffer), Heard::End(signal));
+        }
 
         drop(ear);
         let (mut ear, _stop) = terminal.listen().unwrap();
@@ -428,5 +575,20 @@ mod tests {
             }
         };
         assert_eq!(last, Heard::HungUp);
+    }
+
+    #[cfg(feature = "terminal")]
+    #[test]
+    fn the_editor_receives_interrupts_while_the_screen_ignores_them() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+
+        crate::isolated_ownership_test(|| {
+            let _deaf = super::Deaf::new().unwrap();
+            let mut editor = Command::new("sh");
+            editor.args(["-c", "kill -INT $$; exit 0"]);
+            super::Deaf::lend_to(&mut editor);
+            assert_eq!(editor.status().unwrap().signal(), Some(libc::SIGINT));
+        });
     }
 }

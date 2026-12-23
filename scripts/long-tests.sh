@@ -48,32 +48,36 @@ VAPORD_LONG_RUN=(
 )
 
 if [[ "$#" -eq 0 ]]; then set -- pty daemon_api vapord_lib; fi
-for step in "$@"; do
-  case "$step" in
-    pty)
-      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test e2e_pty_rotation --quiet -- --ignored
-      ;;
-    daemon_api)
-      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test daemon_api --quiet -- --ignored
-      ;;
-    vapord_lib)
-      # On larger Macs, launching 16 process fixtures together can exhaust
-      # the native status deadline. Keep that deadline and the caller's choice.
-      if [[ "$OSTYPE" == darwin* && -z "${RUST_TEST_THREADS+x}" ]] &&
-          [ "$(getconf _NPROCESSORS_ONLN)" -gt 8 ]; then
-        export RUST_TEST_THREADS=8
-      fi
-      # Without names, --ignored would run every ignored unit test in the workspace,
-      # including ones that write tracked files or need the network.
-      if [[ "${#VAPORD_LONG_RUN[@]}" -eq 0 ]]; then
-        echo "VAPORD_LONG_RUN is empty" >&2
-        exit 1
-      fi
-      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
-      ;;
-    *)
-      echo "Unknown step $step. Choose pty, daemon_api, or vapord_lib." >&2
-      exit 2
-      ;;
-  esac
-done
+if [[ "$#" -gt 1 ]]; then
+  # A failure in one part doesn't hide those of the next.
+  failed=0
+  for part in "$@"; do bash "$0" "$part" || failed=1; done
+  exit "$failed"
+fi
+case "$1" in
+  pty)
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test e2e_pty_rotation --quiet -- --ignored
+    ;;
+  daemon_api)
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test daemon_api --quiet -- --ignored
+    ;;
+  vapord_lib)
+    # On larger Macs, launching 16 process fixtures together can exhaust
+    # the native status deadline. Keep that deadline and the caller's choice.
+    if [[ "$OSTYPE" == darwin* && -z "${RUST_TEST_THREADS+x}" ]] &&
+        [ "$(getconf _NPROCESSORS_ONLN)" -gt 8 ]; then
+      export RUST_TEST_THREADS=8
+    fi
+    # Without names, --ignored would run every ignored unit test in the workspace,
+    # including ones that write tracked files or need the network.
+    if [[ "${#VAPORD_LONG_RUN[@]}" -eq 0 ]]; then
+      echo "VAPORD_LONG_RUN is empty" >&2
+      exit 1
+    fi
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
+    ;;
+  *)
+    echo "Unknown part $1. Choose pty, daemon_api, or vapord_lib." >&2
+    exit 2
+    ;;
+esac

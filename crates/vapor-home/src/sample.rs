@@ -4,9 +4,10 @@
 //! A made-up day, for the `look` example and for tests. Nothing in it is real.
 
 use vapor_proto::home::{
-    Answer, Chapter, Choice, Client, Effort, Family, Group, Home, LogKind, LogLine, Login,
-    LoginState, Mission, MissionState, Model, ModelRow, Need, NeedKind, Outlook, Place, Recent,
-    Reply, Rex, Role, Room, Secs, Session, SessionState, Target, Window,
+    Answer, Change, Changed, Chapter, Choice, Client, Curve, Effort, FIVE_HOURS, Family, Group,
+    Home, LogKind, LogLine, Login, LoginState, Mission, MissionState, Model, ModelRow, Need,
+    NeedKind, Outlook, Place, Recent, Reply, Rex, Role, Room, Secs, Session, SessionState, Target,
+    Window,
 };
 
 /// Thursday, 24 December 2026, 3:20pm UTC.
@@ -75,6 +76,27 @@ pub fn many(count: usize) -> Home {
             ..from.clone()
         });
     }
+    home
+}
+
+/// A quiet morning: one session works, one is done, and `closed` others ended the days before.
+pub fn morning(closed: usize) -> Home {
+    let mut home = busy();
+    let own = |session: &&Session| session.mission.is_none();
+    let all: Vec<Session> = home.sessions.iter().filter(own).cloned().collect();
+    let closed = (0..closed).zip(all.iter().cycle());
+    let closed = closed.map(|(n, from)| Session {
+        id: format!("closed-{n}"),
+        state: SessionState::Closed,
+        place: Place::Nowhere,
+        updated: NOW - 9 * HOUR * (n as Secs + 1),
+        ..from.clone()
+    });
+    home.sessions = vec![all[0].clone(), all[5].clone()];
+    home.sessions.extend(closed);
+    home.needs.clear();
+    let rests = |mission: &Mission| mission.state != MissionState::Working;
+    home.missions.retain(rests);
     home
 }
 
@@ -159,6 +181,7 @@ pub fn quiet() -> Home {
     home.version = 1;
     home.rex = Rex::Connected;
     home.usage.logins = logins();
+    home.usage.curve = Some(all_of(&home.usage.logins));
     home.usage.outlook = Outlook::Depleted {
         at: on(2, 22),
         resets: Some(on(3, 5)),
@@ -529,6 +552,7 @@ fn missions() -> Vec<Mission> {
                 }),
                 chat: Some(format!("m{i}-chat")),
                 workers: (0..workers).map(|w| format!("m{i}-w{w}")).collect(),
+                waiting: Vec::new(),
                 log: if i == 1 {
                     billing()
                 } else {
@@ -606,100 +630,175 @@ fn login(client: Client) -> &'static str {
     }
 }
 
+const fn plan(client: Client) -> Option<&'static str> {
+    match client {
+        Client::Claude => Some("Max 20x"),
+        Client::Codex => Some("Pro"),
+        Client::Antigravity => Some("Google AI Ultra"),
+        Client::OpenCode => None,
+    }
+}
+
 fn logins() -> Vec<Login> {
     use Client::{Antigravity, Claude, Codex};
+    use LoginState::{Empty, Parked, Ready, SignedOut};
+    // What is left of the week, and its reset. The same for the five hours, with the minutes
+    // until then. Then the speed, and how many sessions there are.
     let rows = [
-        (
-            Codex,
-            "Codex A",
-            LoginState::Ready,
-            59,
-            on(3, 5),
-            Some(40),
-            4,
-        ),
-        (
-            Codex,
-            "Codex B",
-            LoginState::Ready,
-            39,
-            on(3, 10),
-            Some(10),
-            1,
-        ),
-        (
-            Codex,
-            "Codex C",
-            LoginState::SignedOut,
-            88,
-            on(3, 10),
-            None,
-            0,
-        ),
-        (Codex, "Codex D", LoginState::Empty, 0, on(3, 13), None, 0),
-        (
-            Claude,
-            "Claude B",
-            LoginState::Ready,
-            43,
-            on(4, 13),
-            Some(30),
-            5,
-        ),
-        (
-            Claude,
-            "Claude A",
-            LoginState::Ready,
-            71,
-            on(4, 19),
-            Some(4),
-            1,
-        ),
-        (Claude, "Claude C", LoginState::Empty, 0, on(5, 23), None, 0),
-        (
-            Antigravity,
-            "Antigravity A",
-            LoginState::Parked,
-            87,
-            on(6, 9),
-            None,
-            0,
-        ),
+        (Codex, "A", Ready, 59, (3, 5), (48, 80), 40, 4),
+        (Codex, "B", Ready, 39, (3, 10), (92, 230), 10, 1),
+        (Codex, "C", SignedOut, 88, (3, 10), (100, 0), 0, 0),
+        (Codex, "D", Empty, 0, (3, 13), (100, 0), 0, 0),
+        (Claude, "B", Ready, 43, (4, 13), (62, 100), 30, 5),
+        (Claude, "A", Ready, 71, (4, 19), (88, 160), 4, 1),
+        (Claude, "C", Empty, 0, (5, 23), (100, 0), 0, 0),
+        (Antigravity, "A", Parked, 87, (6, 9), (100, 0), 0, 0),
     ];
-    rows.into_iter()
-        .map(|(client, name, state, left, resets, speed, sessions)| {
-            let window = |name: &str, left, only| Window {
-                name: name.into(),
-                left,
-                resets: Some(resets),
-                only,
+    let rows = rows.into_iter();
+    rows.map(|(client, name, state, left, week, five, speed, sessions)| {
+        let window = |name: &str, left, resets, only| Window {
+            name: name.into(),
+            left,
+            resets,
+            only,
+        };
+        let resets = on(week.0, week.1);
+        let soon = Some(NOW + five.1 * MINUTE).filter(|at| *at > NOW);
+        let mut windows = vec![
+            window("Week", left, Some(resets), None),
+            window(FIVE_HOURS, five.0, soon, None),
+        ];
+        let id = format!("{}-{name}", client.name()).to_lowercase();
+        let used_most = id == "claude-b";
+        if used_most {
+            windows.push(window("Fable week", 0, Some(resets), Some(Family::Fable)));
+        }
+        let works = !matches!(state, SignedOut | Parked);
+        let speed = Some(speed).filter(|speed| *speed > 0);
+        Login {
+            id,
+            client,
+            name: format!("{} {name}", client.name()),
+            plan: plan(client).map(Into::into),
+            state,
+            windows,
+            speed,
+            usual_speed: speed.map(|s| s / 2),
+            sessions,
+            read: Some(NOW - 2 * MINUTE),
+            trouble: None,
+            to_claim: used_most.into(),
+            claim_by: used_most.then(|| on(10, 9)),
+            claims_itself: used_most,
+            sign_in_expires: used_most.then(|| on(5, 15)),
+            changed: used_most.then(|| Change {
+                what: Changed::SignedIn,
+                by: None,
+                at: on(0, 0) - 2 * DAY,
+            }),
+            week: Some(week_of(left, resets, speed.unwrap_or(0), works)),
+            day: soon.map(|resets| day_of(five.0, resets)),
+        }
+    })
+    .collect()
+}
+
+/// A week that someone uses by day: what was left over the last five days, and what the speed
+/// leaves of it until the next reset.
+fn week_of(left: u8, resets: Secs, speed: u32, works: bool) -> Curve {
+    const BACK: Secs = 120;
+    let left = u64::from(left) * 10;
+    let work = |from: Secs, to: Secs| -> u64 {
+        let hours = (from..to).step_by(HOUR as usize);
+        hours
+            .map(|at| if at % DAY < 9 * HOUR { 1 } else { 20 })
+            .sum()
+    };
+    let (from, last) = (NOW - BACK * HOUR, resets - 7 * DAY);
+    // An empty login has been empty for a day.
+    let end = if left == 0 { NOW - DAY } else { NOW };
+    let past = (0..=BACK).map(|hour| {
+        let at = from + hour * HOUR;
+        let (since, until, high, low) = if at < last {
+            (from, last, 600, 150)
+        } else {
+            (last, end, 1_000, left)
+        };
+        let used = work(since, at.min(until)) * (high - low) / work(since, until).max(1);
+        (high - used) as u16
+    });
+    let ahead = (1..=104).scan(left, |rest, hour| {
+        let speed = if hour <= 5 { speed } else { speed / 2 };
+        let over = NOW + hour * HOUR >= resets;
+        let before = NOW + (hour - 1) * HOUR >= resets;
+        *rest = if over {
+            1_000
+        } else {
+            rest.saturating_sub(speed.into())
+        };
+        (!before).then_some(*rest as u16)
+    });
+    Curve {
+        read: NOW,
+        step: HOUR,
+        past: past.collect(),
+        ahead: ahead.filter(|_| works).collect(),
+    }
+}
+
+/// The five hours over the last day. They start over every five hours, and at night hardly
+/// anything is used.
+fn day_of(left: u8, resets: Secs) -> Curve {
+    const STEP: Secs = HOUR / 4;
+    const LONG: Secs = 5 * HOUR;
+    let used = 1_000 - u64::from(left) * 10;
+    let start = resets - LONG;
+    let left = |at: Secs| match at.checked_sub(start) {
+        Some(_) if at >= resets => 1_000,
+        Some(since) => 1_000_u64.saturating_sub(used * since / (NOW - start)) as u16,
+        None => {
+            let since = (LONG - (start - at) % LONG) % LONG;
+            let most = if (at - since) % DAY < 7 * HOUR {
+                20
+            } else {
+                550
             };
-            let mut windows = vec![window("Week", left, None)];
-            if name == "Claude B" {
-                windows.push(window("Fable week", 0, Some(Family::Fable)));
-            }
-            Login {
-                id: name.to_lowercase().replace(' ', "-"),
-                client,
-                name: name.into(),
-                plan: Some("Max".into()),
-                state,
-                windows,
-                speed,
-                usual_speed: speed.map(|s| s / 2),
-                sessions,
-                read: Some(NOW - 2 * MINUTE),
-                trouble: None,
-                to_claim: 0,
-                claim_by: None,
-                claims_itself: false,
-                sign_in_expires: None,
-                changed: None,
-                week: None,
-                day: None,
-            }
-        })
-        .collect()
+            (1_000 - most * since / LONG) as u16
+        }
+    };
+    let ahead = (1..=24).map(|n| NOW + n * STEP);
+    let ahead = ahead.take_while(|at| *at < resets + STEP);
+    Curve {
+        read: NOW,
+        step: STEP,
+        past: (0..=96).rev().map(|n| left(NOW - n * STEP)).collect(),
+        ahead: ahead.map(left).collect(),
+    }
+}
+
+/// All logins together. They are empty when the forecast says so, and each reset adds one.
+fn all_of(logins: &[Login]) -> Curve {
+    let usable = logins.iter().filter(|l| l.state != LoginState::SignedOut);
+    let weeks: Vec<_> = usable
+        .filter_map(|login| Some((login.week.as_ref()?, login.windows[0].resets?)))
+        .collect();
+    let count = weeks.len() as u16;
+    let mean = |hour: usize| weeks.iter().map(|(week, _)| week.past[hour] / count).sum();
+    let past: Vec<u16> = (0..=120).map(mean).collect();
+    let ahead = (1..=104).scan(past[120], |rest, hour| {
+        let at = NOW + hour * HOUR;
+        let full = weeks
+            .iter()
+            .filter(|(_, resets)| (at - HOUR..at).contains(resets));
+        *rest = rest.saturating_sub(8) + full.count() as u16 * (1_000 / count);
+        Some(*rest)
+    });
+    Curve {
+        read: NOW,
+        step: HOUR,
+        ahead: ahead.collect(),
+        past,
+    }
 }
 
 fn models() -> Vec<ModelRow> {
@@ -708,6 +807,15 @@ fn models() -> Vec<ModelRow> {
         Family::Opus => Some("claude-opus-5-6".to_owned()),
         Family::Astra => Some("gpt-6.3-astra".to_owned()),
         _ => None,
+    };
+    let order = |family: Family| {
+        let logins: &[&str] = match family.client() {
+            Client::Claude if family == Family::Fable => &["claude-a"],
+            Client::Claude => &["claude-b", "claude-a"],
+            Client::Codex => &["codex-a", "codex-b"],
+            Client::Antigravity | Client::OpenCode => &[],
+        };
+        logins.iter().map(|id| (*id).to_owned()).collect()
     };
     Client::ALL
         .into_iter()
@@ -719,6 +827,8 @@ fn models() -> Vec<ModelRow> {
                 .map(|family| Model {
                     family,
                     release: release(family),
+                    newest: None,
+                    order: order(family),
                     efforts: match (client, family) {
                         (Client::OpenCode, _) => Vec::new(),
                         (_, Family::Astra) => {
@@ -765,5 +875,8 @@ mod tests {
         let more = many(40);
         assert_eq!(more.sessions.len(), home.sessions.len() + 40 - 12);
         assert_eq!(more.recent.len(), home.recent.len() + 40 - 12);
+        let morning = morning(41).sessions;
+        let open = morning.iter().filter(|s| s.state != SessionState::Closed);
+        assert_eq!((morning.len(), open.count()), (43, 2));
     }
 }

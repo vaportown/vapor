@@ -22,8 +22,8 @@
 //! 6. No check at all [`NO_CHECKS_SECS`] after the head commit was first seen
 //!    abandons the landing and says so once.
 //! 7. The merge is queued once every member of the required set passed, and never
-//!    for a draft, a pull request labelled [`HOLD_LABEL`], or a landing registered
-//!    to watch only.
+//!    for a draft, a blocking review, a pull request labelled [`HOLD_LABEL`],
+//!    or a landing registered to watch only.
 //!
 //! A cancelled landing whose own queued merge the forge took returns
 //! [`Effect::RecallMerge`] and stays open until the daemon reports what became
@@ -140,6 +140,24 @@ impl CommitChecks {
     }
 }
 
+/// Why an open pull request still needs a reviewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewBlock {
+    ChangesRequested,
+    Required,
+}
+
+impl ReviewBlock {
+    #[must_use]
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::ChangesRequested => "a reviewer requested changes",
+            Self::Required => "GitHub requires an approving review",
+        }
+    }
+}
+
 /// Whether a pull request is open, closed without merging, or merged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,6 +182,23 @@ pub struct PrView {
     /// The pull request has merge conflicts with its base branch (`CONFLICTING` or `DIRTY`).
     #[serde(default)]
     pub conflicting: bool,
+    /// A review decision that prevents a new merge request.
+    #[serde(default)]
+    pub review: Option<ReviewBlock>,
+}
+
+impl PrView {
+    /// A push or a missing request ends our claim on the queued merge.
+    #[must_use]
+    pub fn still_queued(&self, sha: &str) -> bool {
+        self.state == PrState::Open && self.auto_merge && !sha.is_empty() && self.head_sha == sha
+    }
+
+    /// A person can replace the request even without pushing a new commit.
+    #[must_use]
+    pub fn can_recall(&self, sha: &str, saved: Option<&str>, current: Option<&str>) -> bool {
+        self.still_queued(sha) && saved.is_some_and(|id| !id.is_empty()) && saved == current
+    }
 }
 
 /// What the daemon learned since the last step.
@@ -843,23 +878,20 @@ impl LandingState {
             self.notify(NO_CHECKS_KEY.to_owned(), NotifyKind::NoChecks, out);
             return self.finish(LandingPhase::Abandoned, "no checks ran", out);
         }
-        if self.phase == LandingPhase::Merging {
-            self.required_ready = self.ready(checks);
-            return;
-        }
-        if pr.auto_merge {
-            self.required_ready = self.ready(checks);
-            self.phase = LandingPhase::Merging;
-            self.detail.clear();
-            return;
-        }
         let ready = self.ready(checks);
         self.required_ready = ready;
+        if self.phase == LandingPhase::Merging || pr.auto_merge {
+            self.phase = LandingPhase::Merging;
+            self.detail = pr.review.map_or("", ReviewBlock::detail).to_owned();
+            return;
+        }
         let hold = pr
             .labels
             .iter()
             .any(|label| label.eq_ignore_ascii_case(HOLD_LABEL));
-        let wait = if !ready {
+        let wait = if let Some(reason) = pr.review {
+            reason.detail()
+        } else if !ready {
             ""
         } else if !self.merge {
             "checks passed"
@@ -1218,6 +1250,9 @@ pub fn verify_step(
                 if failing {
                     return Err("a merge was queued with a failed check on the head".into());
                 }
+                if pr.review.is_some() {
+                    return Err("a merge was queued while a review blocked it".into());
+                }
                 if !before.merge || !after.merge {
                     return Err("a merge was queued for a landing that only watches".into());
                 }
@@ -1416,6 +1451,7 @@ mod tests {
             labels: Vec::new(),
             auto_merge: false,
             conflicting: false,
+            review: None,
         }
     }
 
@@ -1823,6 +1859,36 @@ mod tests {
         let late = [check("build", Bucket::Pass), check("docs", Bucket::Fail)];
         assert_eq!(go(&mut s, poll(open(A), &late, &["build"]), 1_030).len(), 2);
         assert_eq!(s.phase, Failed);
+    }
+
+    #[test]
+    fn passing_checks_cannot_override_a_blocking_review() {
+        let passing = [check("build", Bucket::Pass)];
+        for reason in [ReviewBlock::ChangesRequested, ReviewBlock::Required] {
+            let mut s = new();
+            let blocked = poll(
+                PrView {
+                    review: Some(reason),
+                    ..open(A)
+                },
+                &passing,
+                &["build"],
+            );
+            let before = s.clone();
+            assert!(go(&mut s, blocked.clone(), 1_010).is_empty());
+            assert_eq!((s.phase, s.detail.as_str()), (Checking, reason.detail()));
+            assert!(s.required_ready);
+            let mut wrong = s.clone();
+            wrong.phase = Merging;
+            assert!(verify_step(&before, &blocked, &wrong, &[queue(A)]).is_err());
+
+            // The reviewer can approve the same commit.
+            assert_eq!(
+                go(&mut s, poll(open(A), &passing, &["build"]), 1_030),
+                [queue(A)]
+            );
+            assert!(s.detail.is_empty());
+        }
     }
 
     #[test]

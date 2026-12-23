@@ -7,6 +7,8 @@ out="${RUNNER_TEMP:?}/result.txt" part=${1:-}
 daemon=(vapord vapor-store)
 
 restore() { # part
+  # The check itself starts a new file. This line stays only when the job never gets there.
+  echo "$1: NO RESULT. A step before the check failed, and the job's log says why." > "$out"
   # Only a build of this repository counts. A fork can name its branch rex-first too.
   local id="" base name
   for name in "base-$1" base-test; do
@@ -14,7 +16,13 @@ restore() { # part
       --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0].id // empty')
   done
   [[ -n "$id" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
-  gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/base.zip"
+  # Up to 4 GB. A download that stalls for 30 seconds starts again once.
+  if ! curl -fsSL --retry 1 --retry-all-errors --speed-limit 1000000 --speed-time 30 --config - \
+    -o "$RUNNER_TEMP/base.zip" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" \
+    <<< "header = \"Authorization: Bearer $GH_TOKEN\""; then
+    rm -f "$RUNNER_TEMP/base.zip"
+    echo "The saved build did not arrive. This run compiles everything."; return 0
+  fi
   unzip -p "$RUNNER_TEMP/base.zip" base.tar.zst | zstd -dc | tar -xf - -C "$HOME"
   rm "$RUNNER_TEMP/base.zip"
   # Cargo rebuilds a file that is newer than its last build. Make every file old,
@@ -117,11 +125,18 @@ speed() {
   return "$code"
 }
 
+# The tests that mostly wait, which a plain `cargo test` leaves out. rex-first always runs them.
+long() { # name, command...
+  if [[ "${GITHUB_REF:-}" == refs/heads/rex-first || "${MESSAGE:-}" == *"[long]"* ]]; then step "$@"; return; fi
+  echo "$1: NOT RUN. If you changed sessions or what the daemon starts, put [long] into the commit's message." >> "$out"
+}
+
 case "$1" in
   restore) restore "$2" ;;
   pack) pack ;;
   lint)
     : > "$out"; failed=0
+    step repository bash scripts/verify-repo.sh || failed=1
     step fmt cargo fmt --all -- --check || failed=1
     step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code && complete || failed=1
     exit "$failed" ;;
@@ -136,15 +151,21 @@ case "$1" in
     speed || failed=1
     exit "$failed" ;;
   test-daemon)
-    : > "$out"; which=("${daemon[@]/#/--package=}")
+    : > "$out"; which=("${daemon[@]/#/--package=}"); failed=0
     step build-daemon cargo test "${which[@]}" --no-run --message-format=short
     complete
-    step tests-daemon cargo test "${which[@]}" --no-fail-fast ;;
+    step tests-daemon cargo test "${which[@]}" --no-fail-fast || failed=1
+    # Those that are skipped need Rex or a real login.
+    long tests-long-daemon cargo test "${which[@]}" --no-fail-fast --lib --test daemon_api -- \
+      --ignored --skip rex_link::tests::two_hundred_jumps_on_a_rex_server \
+      --skip missions::desk::tests::a_real_client_takes_a_turn || failed=1
+    exit "$failed" ;;
   test-client)
     : > "$out"; which=(--workspace "${daemon[@]/#/--exclude=}"); failed=0
     step build-client cargo test "${which[@]}" --no-run --message-format=short
     complete
     step tests-client cargo test "${which[@]}" --no-fail-fast || failed=1
+    long tests-long-client cargo test "${which[@]}" --test e2e_pty_rotation -- --ignored || failed=1
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     # The tests have built this program already, with the same features as everything else.
     step look target/debug/examples/look --all "$RUNNER_TEMP/look" || failed=1

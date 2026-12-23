@@ -12,7 +12,7 @@ use super::seen::{Clock, Eyes};
 use crate::home::actions::{NewSession, Settled, ended, session_id};
 use crate::home::{No, usage};
 use crate::state::DaemonState;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -58,6 +58,8 @@ pub(super) enum Task {
         turn: u64,
         stop: Arc<AtomicBool>,
     },
+    /// Closes the pane of a session that has ended.
+    Clear(String),
     /// Removes worktrees of workers that ended.
     Tidy,
 }
@@ -93,6 +95,7 @@ impl Task {
     /// Two tasks with the same key never run at the same time.
     pub(super) fn key(&self) -> String {
         match self {
+            Self::Clear(session) => format!("close/{session}"),
             Self::Tidy => "tidy".into(),
             Self::Think { mission, turn, .. } => format!("{mission}/turn/{turn}"),
             Self::Do { what, .. } => match what {
@@ -125,6 +128,11 @@ pub(super) struct Desk {
     /// When Vapor last looked for worktrees to remove.
     tidied: Mutex<Option<Duration>>,
     copying: Mutex<()>,
+    /// The panes of lost workers that Vapor has cleared. The person uses one that stayed.
+    cleared: Mutex<HashSet<String>>,
+    /// The sessions of missions that were just archived. One whose client ended by itself left
+    /// its pane.
+    leavings: Mutex<Vec<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -164,6 +172,8 @@ impl Desk {
             turns: Mutex::default(),
             tidied: Mutex::default(),
             copying: Mutex::default(),
+            cleared: Mutex::default(),
+            leavings: Mutex::default(),
         }
     }
 
@@ -200,7 +210,9 @@ impl Desk {
                 what,
                 folder: (known.managed.mission.folder.clone(), known.seen.folder),
             }));
+            tasks.extend(self.left(&known.manager));
         }
+        tasks.extend(lock(&self.leavings).drain(..).map(Task::Clear));
         lock(&self.eyes).keep(&sessions);
         let mut turns = lock(&self.turns);
         let mut thinkers = turns.iter().filter(|r| r.begun).count();
@@ -229,6 +241,20 @@ impl Desk {
             tasks.push(Task::Tidy);
         }
         Ok(tasks)
+    }
+
+    /// After a restart, Rex shows a shell where each session was. A worker that had finished
+    /// doesn't come back, so its tab closes.
+    fn left(&self, manager: &Manager) -> Vec<Task> {
+        let mut cleared = lock(&self.cleared);
+        let over = |w: &&Worker| matches!(w.stage, Stage::Ended { closing: false, .. });
+        let over = manager.workers.iter().filter(over);
+        over.filter_map(|worker| {
+            let session = worker.session.clone()?;
+            let pane = self.hands.left(&session)?;
+            cleared.insert(pane).then_some(Task::Clear(session))
+        })
+        .collect()
     }
 
     /// The person closed the whole group in Rex, or answered what follows from that.
@@ -282,6 +308,7 @@ impl Desk {
         let mission = &known.managed.mission;
         step.lines.splice(0..0, known.lost.clone());
         let turn = step.manager.turn.as_ref().map(|turn| turn.id);
+        let archives = step.manager.archived && !known.manager.archived;
         let host = &self.state.host_id().0;
         let step = stored(mission, step);
         let db = self.db()?;
@@ -293,6 +320,11 @@ impl Desk {
         };
         if !saved {
             return Ok(false);
+        }
+        if archives {
+            let workers = known.manager.workers.iter();
+            let sessions = workers.filter_map(|worker| worker.session.clone());
+            lock(&self.leavings).extend(sessions.chain(mission.chat.clone()));
         }
         self.follow(&mission.id, turn);
         crate::home::touch(&self.state);
@@ -330,7 +362,7 @@ impl Desk {
         }
         let active = mission.status == Status::Active;
         let seen = Seen {
-            sessions: self.sessions(mission, &manager, clock),
+            sessions: self.sessions(mission.chat.as_deref(), &manager, clock),
             turn: turn_of(&lock(&self.turns), &mission.id),
             room: if active {
                 self.hands.room(&manager, clock.now)
@@ -372,7 +404,7 @@ impl Desk {
 
     fn sessions(
         &self,
-        mission: &MissionRecord,
+        chat: Option<&str>,
         manager: &Manager,
         clock: Clock,
     ) -> BTreeMap<String, SeenSession> {
@@ -383,10 +415,10 @@ impl Desk {
                 .into_iter()
                 .find(|login| &login.id == id)
         };
-        let workers = manager.workers.iter().filter_map(|w| w.session.as_ref());
+        let workers = manager.workers.iter().filter_map(|w| w.session.as_deref());
         let mut eyes = lock(&self.eyes);
         workers
-            .chain(&mission.chat)
+            .chain(chat)
             .filter_map(|id| self.state.get_task(id))
             .map(|task| {
                 let seen = eyes.session(&task, &home, login, clock);
@@ -399,30 +431,30 @@ impl Desk {
     /// those of other missions in the same folder.
     fn folder(&self, mission: &MissionRecord, clock: Clock) -> Folder {
         let folder = Path::new(&mission.folder);
-        match lock(&self.eyes).has_commit(folder, clock) {
-            Some(true) => return Folder::Own,
-            Some(false) => {}
-            None => return Folder::Shared { taken: true },
+        // While Git fails, nobody knows which of the two it is. Making the worker's copy fails,
+        // too, and the log says why.
+        if lock(&self.eyes).has_commit(folder, clock) != Some(false) {
+            return Folder::Own;
         }
-        let Ok(all) = self.db().and_then(|db| db.managed_missions()) else {
+        // A worker can still be writing here even if we can't read its mission's log.
+        let Ok(others) = self.db().and_then(|db| db.other_mission_managers(mission)) else {
             return Folder::Shared { taken: true };
         };
-        let same = |m: &Managed| m.mission.id != mission.id && m.mission.folder == mission.folder;
-        let works = |m: Managed| {
-            let manager = Manager::read(&m.manager, 0).0;
-            let sessions = self.sessions(&m.mission, &manager, clock);
-            manager.works(&sessions)
-        };
-        let mut others = all.into_iter().filter(same);
-        Folder::Shared {
-            taken: others.any(works),
-        }
+        let taken = others.iter().any(|json| {
+            let manager = Manager::read(json, 0).0;
+            manager.works(&self.sessions(None, &manager, clock))
+        });
+        Folder::Shared { taken }
     }
 
     // ---- Carrying out ----
 
     pub(super) fn carry_out(&self, task: &Task, clock: Clock) -> News {
         match task {
+            Task::Clear(session) => {
+                self.hands.clear(session);
+                News::Nothing
+            }
             Task::Tidy => {
                 self.tidy(clock.now);
                 News::Nothing
@@ -457,7 +489,7 @@ impl Desk {
             let home = self.state.effective_home_dir();
             let id = session.clone().unwrap_or_else(|| session_id(key));
             if let Err(error) = mission_receipts::prepare(&home, &id) {
-                return news(key, Pane::Later(mission_receipts::start_error(&error)));
+                return news(key, Pane::Stuck(mission_receipts::start_error(&error)));
             }
         }
         let asked = |key: &str, asked: Result<String, No>| match asked {
@@ -488,7 +520,7 @@ impl Desk {
                             let at = Path::new(&mission.folder);
                             match git::copy(&state, at, &mission.id, &worker.name) {
                                 Ok(copy) => Some(copy),
-                                Err(why) => return news(key, Pane::Later(why)),
+                                Err(why) => return news(key, Pane::Stuck(why)),
                             }
                         }
                     };
@@ -663,7 +695,7 @@ impl Desk {
             mission,
             manager,
             seen: &known.seen,
-            log: &db.mission_log(&mission.id, LOG.max(known.managed.unread.len()))?,
+            log: &db.mission_turn_log(&known.managed, turn.read, LOG)?,
             open: &open,
             chapters: &crate::home::sessions::chapters_of(&self.state, &tasks),
             repository: &git::describe(folder, &places),

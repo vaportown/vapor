@@ -301,6 +301,16 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     )
 }
 
+/// Nothing starts in a folder that isn't there.
+pub(super) fn exists(folder: &str) -> Result<&Path, No> {
+    let path = Path::new(folder);
+    if path.is_absolute() && path.is_dir() {
+        return Ok(path);
+    }
+    let say = format!("There is no folder {folder}.");
+    Err(No::new(Refusal::Failed, say))
+}
+
 fn blank(
     state: &DaemonState,
     id: String,
@@ -310,11 +320,7 @@ fn blank(
     title: Option<String>,
     mut facets: BTreeMap<String, Value>,
 ) -> Result<TaskRecord, No> {
-    let path = Path::new(&folder);
-    if !path.is_absolute() || !path.is_dir() {
-        let say = format!("There is no folder {folder}.");
-        return Err(No::new(Refusal::Failed, say));
-    }
+    let path = exists(&folder)?;
     let project = path.file_name().unwrap_or(path.as_os_str());
     let project = project.to_string_lossy().into_owned();
     facets.insert(ONE_CLIENT.into(), true.into());
@@ -781,6 +787,27 @@ pub(crate) async fn close(state: &DaemonState, session: &str) -> Result<(), No> 
     };
     state.change_session(session, closed).await;
     Ok(())
+}
+
+/// Closes the pane of a session that ended by itself or went away with Rex. The pane stays while
+/// somebody uses a shell in it.
+pub(crate) async fn clear(state: &DaemonState, session: &str) {
+    let left = || {
+        let task = state.get_task(session)?;
+        let alone = matches!(ended(&task), Some(Ended::Exited | Ended::Lost));
+        task.rex_block.filter(|_| alone)
+    };
+    if left().is_none() {
+        return;
+    }
+    leaves(state, session).await;
+    let _turn = state.session_turn().lock().await;
+    // The person may have opened it again. A client that still runs only lost touch with Vapor.
+    if let Some(block) = left()
+        && !runs(state, session).await
+    {
+        let _ = rex_link::close(state, &block).await;
+    }
 }
 
 #[cfg(test)]

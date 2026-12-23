@@ -6,7 +6,9 @@
 use super::*;
 use crate::claude_usage::test_dir;
 use std::collections::BTreeMap;
-use vapor_core::missions::{Doing, Folder, Manager, Question, Room, Seen, SeenSession, Worker};
+use vapor_core::missions::{
+    Doing, Folder, Manager, Question, Room, Seen, SeenSession, Stage, Worker,
+};
 use vapor_proto::home::{Client, Family, Login, LoginState, Mission, MissionState, ModelRow};
 use vapor_proto::home::{Model, Room as ModelRoom, Session, SessionState, Window};
 use vapor_proto::missions::{Act, Author, Entry, EntryKind, MissionRecord, Status};
@@ -132,6 +134,8 @@ impl Bench {
         let model = |family, room| Model {
             family,
             release: None,
+            newest: None,
+            order: Vec::new(),
             efforts: Vec::new(),
             room,
         };
@@ -174,6 +178,7 @@ impl Bench {
             next_check: None,
             chat: None,
             workers: Vec::new(),
+            waiting: Vec::new(),
             log: Vec::new(),
             updated: 0,
         };
@@ -278,6 +283,35 @@ fn the_prompt_holds_what_the_next_decision_needs() {
 }
 
 #[test]
+fn the_manager_reads_why_a_worker_isnt_open() {
+    let says = |stage: &Stage, silent, no_usage, retry_at| {
+        let mut bench = Bench::new();
+        let w2 = &mut bench.manager.workers[1];
+        (w2.stage, w2.silent) = (stage.clone(), silent);
+        (w2.no_usage, w2.retry_at) = (no_usage, retry_at);
+        let prompt = bench.prompt();
+        let head = "## w2, Sol at high effort: ";
+        let words = prompt.lines().find_map(|line| line.strip_prefix(head));
+        words.expect("w2").to_owned()
+    };
+    let queued = Stage::Queued;
+    let opens = Stage::Opening {
+        since: NOW,
+        asked: false,
+    };
+    assert_eq!(says(&queued, false, false, 0), "waits for a place");
+    assert_eq!(
+        says(&queued, false, false, NOW + 30),
+        "waits for its next try"
+    );
+    let held_up = "can't start yet, and the log says why";
+    assert_eq!(says(&queued, true, false, NOW + 60), held_up);
+    assert_eq!(says(&opens, true, false, 0), held_up);
+    let no_usage = "can't start before a login has room for its model";
+    assert_eq!(says(&opens, true, true, 0), no_usage);
+}
+
+#[test]
 fn a_refused_answer_and_a_schedule_change_the_prompt() {
     let mut bench = Bench::new();
     bench.manager.trouble.failed = 1;
@@ -303,7 +337,7 @@ fn a_client_without_tools_gets_everything_in_its_prompt() {
     bench.mission.brief = format!("Start {} the end", "ä ".repeat(20_000));
     let report = |n: u64| Entry {
         seq: 10 + n,
-        text: format!("Report {n} {}", "ä ".repeat(1_500)),
+        text: format!("Report {n} {}End {n}.", "ä ".repeat(1_500)),
         ..bench.log[2].clone()
     };
     bench.log = (0..6).map(report).collect();
@@ -311,18 +345,81 @@ fn a_client_without_tools_gets_everything_in_its_prompt() {
     let mut prompt = |model| {
         bench.manager.turn.as_mut().unwrap().model = model;
         let prompt = bench.with(|facts| facts.write(&dir).unwrap());
-        assert!(prompt.contains("the end") && prompt.contains("Report 5"));
+        assert!(prompt.contains("the end"));
+        for n in 0..6 {
+            assert!(prompt.contains(&format!("Report {n}")));
+        }
+        assert!(prompt.find("Report 0").unwrap() < prompt.find("Report 5").unwrap());
         prompt
     };
     let claude = prompt(Family::Opus);
-    assert!(claude.contains("You can read files") && claude.contains("more bytes)"));
-    assert!(claude.contains(&*dir.to_string_lossy()) && !claude.contains("Report 0"));
+    assert!(claude.contains("You can read files") && claude.contains("shortened 6"));
+    assert!(claude.contains(&*dir.to_string_lossy()) && !claude.contains("End 0."));
     let log = std::fs::read_to_string(dir.join("log.md")).unwrap();
-    assert!(log.contains("Report 0"));
+    assert!(log.contains("End 0.") && log.contains("End 5."));
     for model in [Family::Sol, Family::Neon] {
         let prompt = prompt(model);
-        assert!(prompt.contains("You have no tools") && prompt.contains("Report 0"));
+        assert!(prompt.contains("You have no tools") && prompt.contains("End 5."));
         assert!(!prompt.contains("read files") && !prompt.contains(&*dir.to_string_lossy()));
+    }
+}
+
+#[test]
+fn every_client_gets_the_persons_unread_words_in_full_and_in_order() {
+    let mut bench = Bench::new();
+    let report = bench.log[2].clone();
+    let note = format!(
+        "Check these pages.\n{}Keep the last one.",
+        "ä ".repeat(18_000)
+    );
+    let answer = format!("{}\nAnswer: Wait.", "Which page? ".repeat(800));
+    bench.log[2].text = "First result.".into();
+    let personal = |seq, kind, text: &str| Entry {
+        seq,
+        at: NOW,
+        author: Author::Person,
+        kind,
+        text: text.into(),
+        session: None,
+        key: None,
+    };
+    bench.log.push(personal(4, EntryKind::Note, &note));
+    for seq in 5..=200 {
+        bench.log.push(Entry {
+            seq,
+            text: format!("Worker {seq} {}Hidden tail.", "ä ".repeat(3_000)),
+            ..report.clone()
+        });
+    }
+    // The store includes later decisions even when the intervening page has to wait.
+    bench.log.push(personal(240, EntryKind::Answer, &answer));
+    bench.log.push(personal(241, EntryKind::Note, "Paused."));
+    bench.log.push(personal(242, EntryKind::Note, "Archived."));
+    bench.mission.last_line = 242;
+    let dir = test_dir();
+    for model in [Family::Opus, Family::Sol, Family::Neon] {
+        let turn = bench.manager.turn.as_mut().unwrap();
+        turn.model = model;
+        turn.read = bench.mission.last_line;
+        let prompt = bench.with(|facts| facts.write(&dir).unwrap());
+        let log = std::fs::read_to_string(dir.join("log.md")).unwrap();
+        assert!(prompt.contains("left out 2 earlier log entries"));
+        assert!(log.contains("w1 starts with Sol."));
+        for text in [&prompt, &log] {
+            let mut rest = text.as_str();
+            for words in [
+                "First result.",
+                &note,
+                "Worker 200",
+                &answer,
+                "Paused.",
+                "Archived.",
+            ] {
+                rest = rest.split_once(words).expect("missing or out of order").1;
+            }
+            assert!(!text.contains("Hidden tail."));
+            assert!(text.contains("shortened 196"));
+        }
     }
 }
 

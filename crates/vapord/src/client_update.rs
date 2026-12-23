@@ -134,7 +134,7 @@ mod tests {
     use serde_json::json;
     use std::fs;
     use std::os::unix::fs::symlink;
-    use vapor_test_support::write_executable;
+    use vapor_test_support::{copy_executable, write_executable};
 
     const NOW: Secs = 1_000_000;
     /// The release that Codex's installer keeps up to date.
@@ -291,7 +291,7 @@ mod tests {
         }
         fs::write(place.path(NEWEST), "0.180.0-mac").unwrap();
         let program = place.path(".local/bin/codex");
-        fs::copy(&program, place.path("codex")).unwrap();
+        copy_executable(&program, place.path("codex"));
         fs::remove_file(&program).unwrap();
         symlink(place.path("codex"), &program).unwrap();
         assert_eq!(place.look(&login, NOW).await, 0);

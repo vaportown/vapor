@@ -48,7 +48,8 @@ pub(super) fn repository(folder: &Path) -> Option<PathBuf> {
     shared.canonicalize().ok()
 }
 
-/// Git explicitly identifies an unborn branch. A failed command tells us nothing.
+/// Whether there is a commit that a worktree can start from. Nothing when Git fails, because
+/// then nobody knows. A warning is no failure.
 pub(super) fn has_commit(folder: &Path) -> Option<bool> {
     let args = [
         "status",
@@ -58,15 +59,13 @@ pub(super) fn has_commit(folder: &Path) -> Option<bool> {
         "--untracked-files=no",
         "--ignore-submodules=all",
     ];
-    let out = git_output(folder, &args, QUICK).ok()?;
-    if !out.stderr.is_empty() {
-        return None;
+    let status = quick(folder, &args).ok()?;
+    let says = |what: &str| status.lines().find_map(|line| line.strip_prefix(what));
+    match (says("# branch.oid ")?, says("# branch.head ")?) {
+        // Git can't read the branch. It ends well all the same, and warns of nothing.
+        ("(initial)", "(unknown)") => None,
+        (commit, _) => Some(commit != "(initial)"),
     }
-    let status = std::str::from_utf8(&out.stdout).ok()?;
-    let oid = status
-        .lines()
-        .find_map(|line| line.strip_prefix("# branch.oid "))?;
-    Some(oid != "(initial)")
 }
 
 /// A worker's own copy of the mission's folder.
@@ -352,7 +351,7 @@ fn holds(folder: &Path) -> String {
 /// by its name.
 pub(super) fn describe(folder: &Path, workers: &BTreeMap<String, String>) -> String {
     let holds = holds(folder);
-    if repository(folder).is_none() {
+    if matches!(dot_git(folder), Ok(None)) {
         return format!("The folder isn't under git. {holds}");
     }
     let mut text = format!("The mission's folder is under git. {holds}\n\n");
@@ -748,9 +747,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         run(dir.path(), &["init", "-q"]);
         assert_eq!(has_commit(dir.path()), Some(false));
-        std::fs::remove_file(dir.path().join(".git/HEAD")).unwrap();
-        assert_eq!(has_commit(dir.path()), None);
         assert!(repository(dir.path()).is_some());
         assert!(describe(Path::new("/"), &BTreeMap::new()).contains("isn't under git"));
+    }
+
+    #[test]
+    fn a_failing_git_is_neither_a_folder_without_git_nor_one_without_a_commit() {
+        let (_dir, app, _state) = bench();
+        // Git warns of this with every command.
+        run(&app, &["config", "core.fsync", "nonsense"]);
+        assert_eq!(has_commit(&app), Some(true));
+        std::fs::write(app.join(".git/refs/heads/main"), "nonsense").unwrap();
+        assert_eq!(has_commit(&app), None);
+        std::fs::remove_file(app.join(".git/HEAD")).unwrap();
+        assert_eq!(has_commit(&app), None);
+        let text = describe(&app, &BTreeMap::new());
+        assert!(text.contains("git failed: git status: fatal: "), "{text}");
     }
 }

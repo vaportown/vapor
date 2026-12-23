@@ -343,7 +343,6 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         DaemonState::load_for_host(RoutingPolicy::default(), cfg.state, cfg.reset_hook, host_id)
             .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
     state.find_claude_folder().await;
-    state.local_health(vapor_store::local_health::Development::local());
     if let Some(url) = custom_daemon_url {
         state = state.with_rex_client(Arc::new(CliRexClient::new().with_daemon_url(url)));
     }
@@ -483,10 +482,6 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     }
     if let Err(err) = state.persist().await {
         eprintln!("vapord: failed to persist state on shutdown: {err}");
-    }
-
-    if !state.health_writes().drain().await {
-        eprintln!("vapord: some local health writes were still pending at shutdown");
     }
 
     #[cfg(unix)]

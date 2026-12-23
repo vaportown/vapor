@@ -54,7 +54,6 @@ enum Command {
     Presence(Vec<String>),
     Attention(Vec<String>),
     Ask(Vec<String>),
-    Report(Vec<String>),
     Land(Vec<String>),
     Msg(Vec<String>),
     Prs(Vec<String>),
@@ -167,9 +166,9 @@ enum Command {
 }
 
 /// Running sessions and old prompts, also in other projects, still call these names. The sentence
-/// is what an agent acts on, so it says what to run instead. They go after one release.
-const FORUM_GONE: &str = "Forum left Vapor. To leave something for the person to read, run `vapor report \"<title>\" --body \"<text>\"`.";
-const FIELD_GONE: &str = "Field left Vapor. To leave something for the person to read, run `vapor report \"<title>\" --body \"<text>\"`.";
+/// is what an agent acts on, so it says what to do instead. They go after one release.
+const FORUM_GONE: &str = "Forum left Vapor. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
+const FIELD_GONE: &str = "Field left Vapor. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
 const FILES_GONE: &str = "Files left Vapor: keep a report in a Markdown file in the project.";
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -207,7 +206,7 @@ where
             }
             Ok(Command::Ask(args))
         }
-        "report" => Ok(Command::Report(iter.collect())),
+        "report" => Err(vapor_notify::REPORT_GONE.into()),
         "land" => Ok(Command::Land(iter.collect())),
         "msg" | "message" => Ok(Command::Msg(iter.collect())),
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
@@ -1274,7 +1273,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Presence(args) => crate::presence_cli::run(&args).await,
         Command::Attention(args) => crate::attention_cli::run(&args).await,
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
-        Command::Report(args) => crate::notification_cli::run_report(&args).await,
         Command::Land(args) => crate::land_cli::run(&args).await,
         Command::Msg(args) => crate::msg_cli::run(&args).await,
         Command::Prs(args) => crate::prs_cli::run(&args).await,
@@ -2028,10 +2026,7 @@ async fn run_provider(
         }
         let task = own_record(&client, tid).await?;
         recoverable = !task.facets.contains_key("vapor.trigger");
-        config.pin_initial_provider =
-            task.facets.get("vapor.initial_provider") == Some(&serde_json::Value::Bool(true));
-        config.native_auto_review =
-            task.facets.get("vapor.native_auto_review") != Some(&serde_json::Value::Bool(false));
+        follow_record(&mut config, &task);
         if let Some(started) = picked_for(&task) {
             config.started = Some((home, started));
         }
@@ -2099,7 +2094,7 @@ async fn run_provider(
     config.answer_status_query = !rex_env.is_inside_rex();
     config.auto_approve_folder = autopilot.approve_folder;
     config.auto_continue = autopilot.continue_turns;
-    config.auto_followup = autopilot.followup_turns;
+    config.auto_followup &= autopilot.followup_turns;
     config.primer = autopilot.primer;
     let (mut approvals, problems) = crate::approvals::ApprovalSettings::load();
     for problem in problems.iter().filter(|_| handover.is_none()) {
@@ -2371,7 +2366,6 @@ async fn run_provider(
         let mut runner = PtySessionRunner::new(config, client)
             .with_handover(handover)
             .with_rex_recovery(recoverable, restore, continuation)
-            .with_development_health(attach_task_id.as_deref())
             .with_session_approval(approval_control)
             .with_event_callback(move |event| {
                 // Before the first child starts, allow the host time to enroll
@@ -2506,6 +2500,19 @@ fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::S
     let runs = vapor_providers::model_cache::client(task.provider);
     vapor_proto::dispatch::Started::of(task)
         .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()))
+}
+
+/// What a session's record says about how Vapor runs it.
+fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) {
+    let says = |facet: &str, value: bool| {
+        let said = task.facets.get(facet).and_then(serde_json::Value::as_bool);
+        said == Some(value)
+    };
+    config.pin_initial_provider = says("vapor.initial_provider", true);
+    config.native_auto_review = !says("vapor.native_auto_review", false);
+    // The manager of a mission says what its sessions do next. A follow-up from somebody else
+    // would come between.
+    config.auto_followup = vapor_proto::missions::mission_of(task).is_none();
 }
 
 /// The conversation a session record launched to resume another names, when it is one.
@@ -2849,6 +2856,28 @@ mod tests {
         };
         assert!(picked_for(&task("claude")).is_some());
         assert!(picked_for(&task("codex")).is_none());
+    }
+
+    #[test]
+    fn only_the_manager_follows_up_on_a_missions_sessions() {
+        use vapor_proto::home::Role;
+        use vapor_proto::missions::{FACET, facet};
+        let mut task: vapor_proto::TaskRecord = serde_json::from_value(serde_json::json!({
+            "id": "t", "title": "t", "prompt": "p", "cwd": "/w", "provider": "claude",
+            "project": "w", "rex_session": "w", "headline": "",
+            "state": "launching", "created_at_secs": 1, "updated_at_secs": 1,
+        }))
+        .unwrap();
+        let follows_up = |task: &vapor_proto::TaskRecord| {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/w");
+            follow_record(&mut config, task);
+            config.auto_followup
+        };
+        assert!(follows_up(&task));
+        for role in [Role::Chat, Role::Worker] {
+            task.facets.insert(FACET.into(), facet("m-1", role));
+            assert!(!follows_up(&task));
+        }
     }
 
     #[test]
@@ -3503,6 +3532,8 @@ mod tests {
             (&["forum", "post", "--title", "x"], FORUM_GONE),
             (&["ask", "--forum", "Which one?"], FORUM_GONE),
             (&["field", "select", "x"], FIELD_GONE),
+            (&["report", "Done", "--problem"], vapor_notify::REPORT_GONE),
+            (&["report", "--help"], vapor_notify::REPORT_GONE),
             (&["files", "add", "report.md"], FILES_GONE),
         ] {
             assert_eq!(parse_args(vec_s(args)).unwrap_err(), say, "{args:?}");

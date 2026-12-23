@@ -234,6 +234,7 @@ fn a_mission_reads_from_top_to_bottom() {
                 model: Family::Sol,
                 effort: Some(Effort::High),
                 brief: "\nFix the tests.\nBoth.".into(),
+                waits: None,
                 session: Some("m-0a1b2c3d-w1".into()),
                 state: Some(SessionState::Working),
             },
@@ -242,6 +243,7 @@ fn a_mission_reads_from_top_to_bottom() {
                 model: Family::Opus,
                 effort: None,
                 brief: "Write the notes.".into(),
+                waits: Some("waits for w1".into()),
                 session: None,
                 state: None,
             },
@@ -269,7 +271,7 @@ One worker fixes two tests.
 
 Workers
   w1  Sol high, working: Fix the tests.
-  w2  Opus, waiting for a place: Write the notes.
+  w2  Opus, waits for w1: Write the notes.
 
 Brief
   Ship the new version.

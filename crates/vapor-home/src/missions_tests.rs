@@ -66,6 +66,7 @@ fn mission(id: &str, title: &str, state: MissionState) -> Mission {
         next_check: None,
         chat: Some(format!("{id}-chat")),
         workers: Vec::new(),
+        waiting: Vec::new(),
         log: Vec::new(),
         updated: NOW - 3 * 86_400,
     }
@@ -268,6 +269,9 @@ fn right_shows_the_brief_workers_the_log_and_what_can_be_done() {
             " ○ Docs",
         ]
     );
+    let phone = draw(&part, &home, 38);
+    let line = "\n   4m   Started w1 for the screen tests.\n";
+    assert!(phone.contains(line), "{phone}");
     // Down goes through the workers, and moving on closes what was shown.
     let Did::And(Then::Ask(ask)) = press(&mut part, &home, &[Code::Down, Code::Enter]) else {
         panic!("Enter opens the worker");
@@ -368,6 +372,44 @@ fn the_preview_tells_the_whole_story() {
 }
 
 #[test]
+fn a_worker_that_waits_stands_between_the_others_and_the_log() {
+    let mut home = home();
+    home.missions[3].waiting = vec!["w2 waits for w1: Add the tests".into()];
+    let mut part = Missions::default();
+    press(&mut part, &home, &[Code::Enter, Code::Right]);
+    let list = draw(&part, &home, 76);
+    let preview = text(&part.preview("ship", &home, &beside(72, 60)));
+    for shown in [list, preview] {
+        let rows: Vec<_> = shown.lines().filter(|row| !row.trim().is_empty()).collect();
+        let row = |words: &str| rows.iter().position(|row| row.contains(words));
+        let waits = row("○ w2 waits for w1: Add the tests").unwrap();
+        assert!(row("● Fix the two failing screen tests").unwrap() < waits);
+        assert_eq!(row("Started w1 for the screen tests."), Some(waits + 1));
+    }
+}
+
+#[test]
+fn a_brief_that_begins_with_the_title_doesnt_say_it_again() {
+    let mut home = home();
+    let mut part = Missions::default();
+    press(&mut part, &home, &[Code::Enter, Code::Down, Code::Right]);
+    let shown = |home: &Home| {
+        let preview = part.preview("docs", home, &beside(72, 60));
+        [draw(&part, home, 76), text(&preview)]
+    };
+    // The daemon takes the title from the first line, without the signs before it.
+    home.missions[2].brief = "## Docs\n\nWrite all of them.".into();
+    for shown in shown(&home) {
+        assert_eq!(shown.matches("Docs").count(), 1, "{shown}");
+        assert_eq!(shown.matches("Write all of them.").count(), 1, "{shown}");
+    }
+    home.missions[2].brief = "Docs".into();
+    for shown in shown(&home) {
+        assert_eq!(shown.matches("Docs").count(), 1, "{shown}");
+    }
+}
+
+#[test]
 fn a_tap_in_the_preview_opens_the_chat_or_a_worker() {
     let home = home();
     let mut part = Missions::default();
@@ -376,6 +418,10 @@ fn a_tap_in_the_preview_opens_the_chat_or_a_worker() {
     let taps: Vec<_> = lines.filter_map(|line| line.tap).collect();
     let opened: Vec<_> = taps.iter().map(|tap| part.tap(tap, &home, &cx)).collect();
     assert_eq!(opened, [open_session("ship"), open_session("ship-w1")]);
+    // The daemon tells what the worker does only while somebody can see it. The other one is
+    // closed.
+    assert_eq!(part.looks_at("ship", &home), ["ship-w1"]);
+    assert!(part.looks_at("missions", &home).is_empty());
 }
 
 #[test]
@@ -412,6 +458,7 @@ fn every_word_of_the_preview_fits() {
     home.missions[3].brief = "Some words and/a/very/long/path/without/a/break. ".repeat(60);
     home.missions[3].log[1].text = "Some words and/a/very/long/path. ".repeat(9);
     home.missions[3].log[1].by = "A mission with a long title".into();
+    home.missions[3].waiting = vec!["w2 waits for w1. ".repeat(9)];
     let part = Missions::default();
     for width in [48, 59, 60, 81] {
         let lines = part.preview("ship", &home, &beside(width, 60));
@@ -525,10 +572,17 @@ fn a_phone_shows_the_state_or_the_next_check() {
     let shown = draw(&part, &home, 38);
     assert!(shown.contains("Ship 0.8  1 worker\n"), "{shown}");
     assert!(shown.contains("Docs  check Thu 10am\n"), "{shown}");
-    let until = Some(NOW + 40 * 3_600);
-    home.missions[2].state = MissionState::WaitingForUsage { until };
-    let shown = draw(&part, &home, 38);
-    assert!(shown.contains("◇ Docs  until Thu 10am\n"), "{shown}");
+    let mut waits = |minutes: Secs| {
+        let until = Some(NOW + minutes * 60);
+        home.missions[2].state = MissionState::WaitingForUsage { until };
+        [draw(&part, &home, 38), draw(&part, &home, 76)]
+    };
+    let [phone, roomy] = waits(40 * 60);
+    assert!(phone.contains("◇ Docs  until Thu 10am\n"), "{phone}");
+    assert!(roomy.contains("no usage until Thu 10am\n"), "{roomy}");
+    let [phone, roomy] = waits(44);
+    assert!(phone.contains("◇ Docs  for 44m\n"), "{phone}");
+    assert!(roomy.contains("no usage for 44m\n"), "{roomy}");
 }
 
 // [missions.chat]

@@ -22,7 +22,6 @@ pub mod doctor;
 mod embedded_text;
 pub mod event_cli;
 mod followup;
-mod health;
 mod history_cli;
 mod home_link;
 mod host_facts;

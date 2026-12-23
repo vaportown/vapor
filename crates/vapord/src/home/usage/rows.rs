@@ -11,7 +11,7 @@ use vapor_core::ranking::{
     reserve_holders,
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, outlook, speed};
-use vapor_proto::home::{Change, Family, Login, LoginState, Secs, Usage, Window};
+use vapor_proto::home::{Change, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Window};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
     ProviderKind, QuotaWindow, UsageReading,
@@ -229,7 +229,7 @@ fn windows(row: &AccountRecord, now: Secs) -> Vec<Window> {
     let five_hours = usage
         .five_hour
         .iter()
-        .map(|w| show("5 hours".into(), None, w));
+        .map(|w| show(FIVE_HOURS.into(), None, w));
     let models = usage.groups.iter().filter_map(|group| {
         let own = |family: &Family| {
             family.client() == client(row.provider)
@@ -252,9 +252,13 @@ fn whole(used: BasisPoints) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vapor_core::contracts::RoutingPolicy;
+    use vapor_core::lease::PoolLedger;
     use vapor_core::ranking::hold_readiness;
     use vapor_proto::home::Outlook;
-    use vapor_proto::{QuotaGroup, UsageSnapshot};
+    use vapor_proto::{
+        AcquireLeaseRequest, HostId, ModelTier, QuotaGroup, SessionId, UsageSnapshot,
+    };
 
     const NOW: Secs = 1_800_000_000;
     const HOUR: Secs = 3_600;
@@ -304,11 +308,17 @@ mod tests {
         logins.map(|l| (l.id, l.state)).collect()
     }
 
+    // [usage.order]
     #[test]
     fn the_rows_are_in_the_order_vapor_uses_the_logins() {
         use ProviderKind::{Antigravity, Claude, Codex};
         let mut signed_out = row("d", Codex, 8_800, 2 * DAY);
         signed_out.readiness = AccountReadiness::SignedOut;
+        let five_hours = |id: &str, left| {
+            let mut row = row(id, Codex, 5_000, HOUR);
+            row.usage.as_mut().unwrap().five_hour = Some(window(left, HOUR));
+            row
+        };
         let rows = [
             row("claude", Claude, 5_000, 3 * DAY),
             row("a", Codex, 0, DAY),
@@ -316,11 +326,33 @@ mod tests {
             row("c", Codex, 0, HOUR),
             signed_out,
             row("e", Codex, 100, 2 * DAY + HOUR),
+            five_hours("f", 1_000),
+            five_hours("g", 1_001),
             row("agy", Antigravity, 0, HOUR),
         ];
         let order: Vec<_> = states(&rows, false).into_iter().map(|(id, _)| id).collect();
         // Codex has the login that Vapor uses first, and Antigravity has none with room.
-        assert_eq!(order, ["d", "e", "b", "c", "a", "claude", "agy"]);
+        assert_eq!(order, ["g", "d", "e", "b", "f", "c", "a", "claude", "agy"]);
+
+        let mut pool = PoolLedger::new();
+        rows.into_iter().for_each(|row| pool.upsert_account(row));
+        let mut request = AcquireLeaseRequest {
+            session_id: SessionId("session".into()),
+            host_id: HostId("host".into()),
+            provider: Codex,
+            tier: ModelTier::Frontier,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: false,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let mut used = Vec::new();
+        while let Some(lease) = pool.acquire(&request, NOW, &RoutingPolicy::default()) {
+            request.exclude_accounts.push(lease.account_id.clone());
+            used.push(lease.account_id.0);
+        }
+        assert_eq!(used, ["g", "e", "b", "f", "claude"]);
     }
 
     #[test]
