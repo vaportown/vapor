@@ -190,6 +190,7 @@ fn a_terminal_that_stops_reading_closes_the_busy_feed() {
 }
 
 #[test]
+#[ignore = "waits through four reconnect delays (scripts/long-tests.sh)"]
 fn a_dropped_cut_bad_or_long_line_says_offline_once_and_reads_again() {
     let (listener, at) = listener();
     let (into, from) = channel();
