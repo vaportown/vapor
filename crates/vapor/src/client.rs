@@ -390,6 +390,31 @@ struct PersistedPool {
     handoffs: Vec<HandoffReceipt>,
 }
 
+impl PersistedPool {
+    fn read(path: &Path) -> Result<Self, String> {
+        if path.as_os_str().is_empty() {
+            return Err("Missing local pool path".into());
+        }
+        let file = match vapor_os::private_file::profile::open_entry(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => {
+                return Err(format!(
+                    "failed to open local pool `{}`: {error}",
+                    path.display()
+                ));
+            }
+        };
+        let raw = io::read_to_string(file)
+            .map_err(|e| format!("failed to read local pool `{}`: {e}", path.display()))?;
+        if raw.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse local pool `{}`: {e}", path.display()))
+    }
+}
+
 fn removal_conflict(id: &AccountId, count: Option<u32>) -> String {
     let sessions = match count {
         Some(1) => "one active session".to_owned(),
@@ -434,51 +459,54 @@ impl LocalPoolStore {
 
     /// Opens or initializes a local pool backed by `path` (e.g. `~/.config/vapor/pool.json`).
     pub fn open(path: PathBuf) -> Result<Self, String> {
-        let mut ledger = PoolLedger::new();
-        let mut policy = RoutingPolicy::default();
-        let mut handoffs = Vec::new();
-
-        if path.as_os_str().is_empty() {
-            return Err("Missing local pool path".into());
-        }
-        let file = match vapor_os::private_file::profile::open_entry(&path) {
-            Ok(file) => Some(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(format!(
-                    "failed to open local pool `{}`: {error}",
-                    path.display()
-                ));
-            }
-        };
-        if let Some(file) = file {
-            let raw = io::read_to_string(file)
-                .map_err(|e| format!("failed to read local pool `{}`: {e}", path.display()))?;
-            if !raw.trim().is_empty() {
-                let persisted: PersistedPool = serde_json::from_str(&raw)
-                    .map_err(|e| format!("failed to parse local pool `{}`: {e}", path.display()))?;
-                for mut acc in persisted.accounts {
-                    if vapor_providers::onboarding::is_retired_managed_codex(&acc) {
-                        continue;
-                    }
-                    // A persisted file cannot attest to the current provider sign-in.
-                    acc.facets.remove(vapor_proto::NATIVE_LOGIN);
-                    ledger.upsert_account(acc);
-                }
-                policy = persisted.policy;
-                handoffs = persisted.handoffs;
-            }
-        }
-
-        Ok(Self {
+        let store = Self {
             path: Some(path),
-            state: Mutex::new(LocalPoolState {
-                ledger,
-                last_issued: LeaseToken(0),
-                policy,
-                handoffs,
-            }),
-        })
+            ..Self::in_memory()
+        };
+        drop(store.current_pool()?);
+        Ok(store)
+    }
+
+    fn current_pool(&self) -> Result<std::sync::MutexGuard<'_, LocalPoolState>, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let Some(path) = &self.path else {
+            return Ok(guard);
+        };
+        let saved = PersistedPool::read(path)?;
+        guard.policy = saved.policy;
+        guard.handoffs = saved.handoffs;
+
+        // Update the existing ledger so live leases and the next token survive a reload.
+        let accounts: BTreeMap<_, _> = saved
+            .accounts
+            .into_iter()
+            .filter(|a| !vapor_providers::onboarding::is_retired_managed_codex(a))
+            .map(|a| (a.id.clone(), a))
+            .collect();
+        let removed: Vec<_> = guard
+            .ledger
+            .accounts()
+            .filter(|a| {
+                accounts
+                    .get(&a.id)
+                    .is_none_or(|new| new.provider != a.provider)
+            })
+            .map(|a| a.id.clone())
+            .collect();
+        for id in removed {
+            let _ = guard.ledger.remove_account(&id, true);
+        }
+        for mut account in accounts.into_values() {
+            // A persisted file cannot attest to the current provider sign-in.
+            account.facets.remove(vapor_proto::NATIVE_LOGIN);
+            if guard.ledger.get_account(&account.id) != Some(&account) {
+                guard.ledger.upsert_account(account);
+            }
+        }
+        Ok(guard)
     }
 
     /// Returns the default local pool path or an empty path without an absolute profile.
@@ -705,10 +733,7 @@ impl LocalPoolStore {
 
 impl PoolTransport for LocalPoolStore {
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let mut guard = self.current_pool()?;
         let now = now_secs();
         let _ = guard.ledger.expire_stale(now);
         let policy = guard.policy.clone();
@@ -753,10 +778,7 @@ impl PoolTransport for LocalPoolStore {
     }
 
     fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let mut guard = self.current_pool()?;
         let now = now_secs();
         let _ = guard.ledger.expire_stale(now);
         Ok(guard.ledger.accounts_at(now).collect())
@@ -4608,6 +4630,55 @@ exit 1
     fn local_fallback_cannot_declare_a_daemon_lease_lost() {
         let store = LocalPoolStore::in_memory();
         assert!(store.renew_or_leave(LeaseToken(1), 60).is_err());
+    }
+
+    #[test]
+    fn offline_switch_reads_holds_before_listing_and_again_before_leasing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private/pool.json");
+        let editor = LocalPoolStore::open(path.clone()).unwrap();
+        editor.upsert_account(sample_account("claude:a")).unwrap();
+        let next = editor.upsert_account(sample_account("claude:b")).unwrap();
+        let session = LocalPoolStore::open(path.clone()).unwrap();
+        let mut request = AcquireLeaseRequest {
+            session_id: SessionId("switch".into()),
+            host_id: HostId("local".into()),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let active = session.acquire_lease(request.clone()).unwrap().unwrap();
+        request.exclude_accounts.push(active.account_id.clone());
+
+        let held = editor.hold_account(&next.id, "pause".into()).unwrap();
+        assert!(session.list_accounts().unwrap().contains(&held));
+        editor.upsert_account(next.clone()).unwrap();
+        assert!(session.list_accounts().unwrap().contains(&next));
+        editor.hold_account(&next.id, "pause".into()).unwrap();
+        assert!(session.acquire_lease(request.clone()).unwrap().is_none());
+
+        fs::write(&path, "{").unwrap();
+        assert!(session.list_accounts().is_err());
+        assert!(session.acquire_lease(request.clone()).is_err());
+        assert!(session.renew_lease(active.token, 60).unwrap());
+
+        editor.remove_account(&next.id, false).unwrap();
+        let added = editor.upsert_account(sample_account("claude:c")).unwrap();
+        session.release_lease(active.token).unwrap();
+        let replacement = session.acquire_lease(request).unwrap().unwrap();
+        assert_eq!(replacement.account_id, added.id);
+        assert!(replacement.token > active.token);
+        assert!(
+            !session
+                .list_accounts()
+                .unwrap()
+                .iter()
+                .any(|a| a.id == next.id)
+        );
     }
 
     #[test]
