@@ -6,7 +6,7 @@ use crate::sample::{NOW, busy};
 use proptest::prelude::*;
 use vapor_proto::settings::{Quality, Setting};
 
-/// A pane with no rows to spare.
+/// A pane with a row for each login of the busy day and one for the settings, and no more.
 fn cx(width: u16) -> Cx {
     Cx {
         width,
@@ -14,7 +14,7 @@ fn cx(width: u16) -> Cx {
         focused: true,
         now: NOW,
         utc_offset: 0,
-        room: None,
+        room: Some(9),
         tall: false,
         tiles: false,
         beside: None,
@@ -25,6 +25,7 @@ fn cx(width: u16) -> Cx {
 fn tall(width: u16, room: u16) -> Cx {
     Cx {
         room: Some(room),
+        tall: true,
         tiles: true,
         beside: Some((60, 60)),
         ..cx(width)
@@ -52,6 +53,7 @@ fn press(part: &mut Usage, home: &Home, cx: &Cx, codes: &[Code]) -> Did {
 fn one(change: impl FnOnce(&mut Login)) -> Home {
     let mut home = busy();
     home.usage.logins.retain(|login| login.id == "claude-b");
+    home.usage.curve = None;
     let login = &mut home.usage.logins[0];
     // Only the day is left of it.
     login.week = None;
@@ -110,7 +112,8 @@ fn every_login_says_what_is_left_and_its_speed_or_why_nothing_can_use_it() {
   Add a login…    Settings"
     );
     // A phone has no column for the last word, so one that matters takes the place of the times.
-    let phone = text(&part.lines(&home, &cx(37)));
+    let room = Some(10);
+    let phone = text(&part.lines(&home, &Cx { room, ..cx(37) }));
     assert!(
         phone.starts_with(">Cdx coa [59%]  59% ~25h  Su5a\n"),
         "{phone}"
@@ -125,6 +128,96 @@ fn curves(lines: &[Line]) -> usize {
         .iter()
         .flat_map(|line| line.left.iter().chain(&line.right));
     pieces.filter(|p| matches!(p, Piece::Curve(_))).count()
+}
+
+// [usage.login]
+#[test]
+fn a_low_pane_shows_the_logins_that_matter_most_and_how_many_more_there_are() {
+    let (mut part, home) = (Usage::default(), crate::sample::nine());
+    let pane = |room| Cx {
+        room: Some(room),
+        ..cx(48)
+    };
+    let shown = |part: &Usage, room| {
+        let rows = part.lines(&home, &pane(room)).into_iter().map(|line| {
+            let mark = if line.marked { ">" } else { "" };
+            let name = match line.key.rsplit_once('-') {
+                Some((_, name)) if !line.text().contains("↳") => name.to_owned(),
+                Some(_) => "5h".into(),
+                None => line.text().trim().to_owned(),
+            };
+            format!("{mark}{name}")
+        });
+        rows.collect::<Vec<_>>().join(", ")
+    };
+    // One for each client, then what stands under these, another one in use, the next one, and
+    // one to sign in.
+    let idle = Usage {
+        at: Row::Login("gone".into()),
+        ..Usage::default()
+    };
+    for (room, logins) in [
+        (0, ""),
+        (1, ""),
+        (2, "alex, ↓ 8 more"),
+        (3, "alex, ana, ↓ 7 more"),
+        (4, "alex, ana, mia, ↓ 6 more"),
+        (5, "alex, ana, 5h, mia, ↓ 6 more"),
+        (6, "alex, ana, 5h, ben, mia, ↓ 5 more"),
+        (7, "alex, kim, ana, 5h, ben, mia, ↓ 4 more"),
+        (8, "alex, kim, ana, 5h, ben, joe, mia, ↓ 3 more"),
+        (9, "alex, kim, sam, ana, 5h, ben, joe, mia, noa"),
+        (
+            10,
+            "alex, kim, sam, ana, 5h, ben, joe, mia, noa, Add a login…    Settings",
+        ),
+    ] {
+        assert_eq!(shown(&idle, room), logins, "{room}");
+    }
+    // Headings of three rows stand only where all of them have room.
+    let least = |tall| Cx {
+        room: None,
+        tall,
+        ..cx(48)
+    };
+    let rows = [false, true].map(|tall| part.lines(&home, &least(tall)).len());
+    assert_eq!(rows, [0, 10]);
+
+    // The last row has the highlight like the others, and Enter there shows the rest.
+    let low = pane(4);
+    let all = "alex, >kim, sam, ana, 5h, ben, joe, mia, noa, , Add a login…    Settings";
+    part.enter(From::Above, &home, &low);
+    press(&mut part, &home, &low, &[Code::Down; 3]);
+    assert_eq!(shown(&part, 4), "alex, ana, mia, >↓ 6 more");
+    assert_eq!(press(&mut part, &home, &low, &[Code::Down]), Did::Pass);
+    let Foot { left, right } = part.foot(&home, &low);
+    assert_eq!(
+        crate::fit::line(left, right, 48).text().trim(),
+        "Enter show all"
+    );
+    press(&mut part, &home, &low, &[Code::Enter]);
+    assert_eq!((shown(&part, 4).as_str(), part.open()), (all, true));
+    // The highlighted one stays when the list closes.
+    press(&mut part, &home, &low, &[Code::Esc]);
+    assert_eq!(shown(&part, 4), "alex, >kim, ana, ↓ 6 more");
+    assert_eq!(shown(&part, 1), ">kim");
+    press(&mut part, &home, &low, &[Code::Up]);
+    assert_eq!(shown(&part, 4), ">alex, ana, mia, ↓ 6 more");
+    // The heading shows the rest too, while there is one.
+    let tap = |part: &Usage, room| part.head(&home, &pane(room)).unwrap().tap;
+    assert_eq!(tap(&part, 10), None);
+    let more = tap(&part, 4).unwrap();
+    part.tap(&more, &home, &low);
+    assert_eq!((shown(&part, 4).as_str(), part.open()), (all, true));
+    assert_eq!(tap(&part, 4), Some(Tap("close".into())));
+
+    // Where only the row that adds a login has no room, it comes with the highlight.
+    part.close();
+    part.enter(From::Below, &home, &pane(9));
+    let last = "alex, kim, sam, ana, ben, joe, mia, noa, >Add a login…    Settings";
+    assert_eq!(shown(&part, 9), last);
+    press(&mut part, &home, &pane(9), &[Code::Enter]);
+    assert!(part.open());
 }
 
 // [usage.forecast]
@@ -183,7 +276,8 @@ fn a_wide_column_has_the_curve_beside_the_logins() {
     let high = |pane| curves(&Usage::default().lines(&home, &pane));
     assert_eq!(
         (high(cx(92)), high(tall(92, 9)), high(tall(92, 60))),
-        (0, 5, 6)
+        (0, 5, 6),
+        "a low pane needs its rows for the sessions"
     );
 }
 
@@ -1275,12 +1369,14 @@ fn the_highlight_goes_through_the_logins_and_stays_with_its_own() {
     home.usage.logins.remove(0);
     part.changed(&home, &pane);
     assert_eq!(at(&part, &home), "codex-b");
-    // Another row closes what the last one showed.
-    press(&mut part, &home, &pane, &[Code::Enter, Code::Down]);
-    assert!(pills(&part, &home, &pane).is_empty() && part.open());
-    press(&mut part, &home, &pane, &[Code::Esc]);
+    // Another row closes what the last one showed. A low pane goes on with the whole list.
+    let room = Some(4);
+    let low = Cx { room, ..pane };
+    press(&mut part, &home, &low, &[Code::Enter, Code::Down]);
+    assert!(pills(&part, &home, &low).is_empty() && part.open());
+    press(&mut part, &home, &low, &[Code::Esc]);
     assert!(!part.open());
-    assert_eq!(press(&mut part, &home, &pane, &[Code::Esc]), Did::Pass);
+    assert_eq!(press(&mut part, &home, &low, &[Code::Esc]), Did::Pass);
     press(&mut part, &home, &pane, &[Code::Down; 6]);
     assert_eq!(at(&part, &home), "last");
     assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Pass);
@@ -1488,9 +1584,9 @@ proptest! {
         (home, next) in (days(), days()),
         codes in proptest::collection::vec(codes(), 0..12),
         width in 40_u16..=100,
-        room in proptest::option::of(8_u16..80),
+        (room, tall) in (proptest::option::of(0_u16..80), any::<bool>()),
     ) {
-        let pane = Cx { room, ..cx(width) };
+        let pane = Cx { room, tall, ..cx(width) };
         let mut part = Usage::default();
         part.enter(From::Above, &home, &pane);
         let check = |part: &Usage, home: &Home| {
@@ -1505,12 +1601,10 @@ proptest! {
                 prop_assert!(used <= usize::from(width) + 2, "{used}: {}", line.text());
             }
             let marked = lines.iter().filter(|line| line.marked).count();
-            prop_assert_eq!(marked, 1);
-            if let (Some(room), None) = (room, &part.step) {
-                let short = part.lines(home, &cx(width)).len();
-                let rows = lines.len();
-                prop_assert!(rows <= short.max(room.into()), "{rows} rows in {room}");
-            }
+            let (rows, limit) = (lines.len(), part.limit(&pane).unwrap_or(usize::MAX));
+            prop_assert!(rows <= limit, "{rows} rows in {limit}");
+            // Without a row for it, the heading has the highlight.
+            prop_assert!(marked == 1 || marked == 0 && limit < 2, "{marked} in {limit}");
             Ok(())
         };
         check(&part, &home)?;

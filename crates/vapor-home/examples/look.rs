@@ -209,10 +209,18 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (156, 50, false),
         (156, 50, true),
     ];
-    // Nine logins, at the sizes that decide how their rows look, and with one of them open.
+    // Nine logins, at the sizes that decide how their rows look, and with one of them open. In
+    // a low pane, the fourth row says how many more there are.
     let nine = [
         ("nine", "nine", "", "", ""),
         ("nine-row", "nine", "@claude-alex", "esc", ""),
+        (
+            "nine-fourth",
+            "nine",
+            "@claude-alex",
+            "esc down down down",
+            "",
+        ),
         ("nine-login", "nine", "@claude-alex", "", ""),
         ("nine-empty", "nine", "2×0", "", ""),
     ];
