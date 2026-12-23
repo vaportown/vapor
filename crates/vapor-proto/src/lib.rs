@@ -1493,6 +1493,12 @@ impl HlcStamp {
     }
 }
 
+/// Whether this run tests without the repair `name`. The next commit takes this back.
+#[must_use]
+pub fn off(name: &str) -> bool {
+    std::env::var("VAPOR_OFF").is_ok_and(|off| off.split(',').any(|one| one == name))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
