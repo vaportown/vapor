@@ -4,13 +4,16 @@
 //! Save the client's model and permission choices without saving an argv.
 
 use crate::swap::RunnerConfig;
+use vapor_proto::AccountId;
 use vapor_proto::ProviderKind::{self, Antigravity, Claude, Codex};
+use vapor_providers::model_cache;
 use vapor_providers::rex_recovery::Options;
 use vapor_providers::trail::{model_id, uuid};
 
 pub(super) fn capture(
     config: &RunnerConfig,
     kind: ProviderKind,
+    login: &AccountId,
     route: Option<&vapor_providers::mission_routing::ModelRoute>,
 ) -> Option<Options> {
     let mut opts = Options {
@@ -36,7 +39,17 @@ pub(super) fn capture(
         return Some(opts);
     }
     opts.model.clone_from(&config.model);
-    let mut args = config.extra_args.iter().map(String::as_str);
+    // The picked model is no argument of the session's, so name it first: the person's
+    // own arguments come after it and win.
+    let picked = config
+        .started
+        .as_ref()
+        .and_then(|(home, started)| {
+            let offer = model_cache::offer(home, login, started.family)?;
+            Some(offer.args(started.effort))
+        })
+        .unwrap_or_default();
+    let mut args = picked.iter().chain(&config.extra_args).map(String::as_str);
     while let Some(arg) = args.next() {
         if arg == "--" {
             break;
@@ -135,7 +148,33 @@ mod tests {
         let mut config = RunnerConfig::new(kind, "/work");
         config.initial_prompt = Some("private turn".into());
         config.extra_args = args.iter().map(|s| s.to_string()).collect();
-        capture(&config, kind, None)
+        capture(&config, kind, &AccountId("a".into()), None)
+    }
+
+    #[test]
+    fn a_picked_model_is_restored() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join(".cache/vapor");
+        std::fs::create_dir_all(&cache).unwrap();
+        let lists = serde_json::json!({"a": {
+            "folder": "", "program": "", "asked": 1, "read": 1,
+            "offers": [{"login": "a", "family": "opus", "release": "claude-opus-9",
+                        "efforts": ["high"]}],
+        }});
+        std::fs::write(cache.join("models.json"), lists.to_string()).unwrap();
+        let mut config = RunnerConfig::new(Claude, "/work");
+        config.started = Some((
+            home.path().to_owned(),
+            vapor_proto::dispatch::Started {
+                family: vapor_proto::home::Family::Opus,
+                effort: Some(vapor_proto::home::Effort::High),
+            },
+        ));
+        let options = capture(&config, Claude, &AccountId("a".into()), None).unwrap();
+        assert_eq!(
+            arguments(Claude, &options).unwrap(),
+            ["--model", "claude-opus-9", "--effort", "high"]
+        );
     }
 
     #[test]

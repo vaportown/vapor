@@ -155,7 +155,7 @@ impl Recorder {
                 account: account.id.clone(),
                 provider: account.provider,
                 profile: profile(account)?,
-                options: options::capture(config, account.provider, route)?,
+                options: options::capture(config, account.provider, &account.id, route)?,
                 claude: native.map(str::to_owned),
             }))
         })();
