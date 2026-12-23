@@ -64,7 +64,7 @@ def sessions(home):
     me.all_well()
 
 
-@journey("limit.wait", limit=290, new=True)
+@journey("limit.wait", limit=290)
 def waits(home):
     """Two sessions wait at their limit during the update: one of Codex for two minutes, and one of Claude for days, until the person claims a
     reset at the maker. Both still wait afterwards, and each goes on once."""
@@ -149,7 +149,7 @@ def questions(home):
     me.all_well()
 
 
-@journey("missions.list", "missions.wait", limit=400, new=True)
+@journey("missions.list", "missions.wait", limit=400)
 def mission(home):
     """A mission whose worker is at work goes through the update, the way back, and a second update. The worker goes on, its manager looks again
     after the result, and nothing starts twice."""

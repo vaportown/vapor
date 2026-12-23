@@ -166,7 +166,7 @@ def four_panes(home):
     home.check(not comes(lambda: len(home.calls("prompt")) != 8, 6), f"{len(home.calls('prompt')) - 4} texts for four sessions")
 
 
-@journey("limit.other-client", "limit.switch", "limit.safe", limit=300, new=True)
+@journey("limit.other-client", "limit.switch", "limit.safe", limit=300)
 def five_to_codex(home):
     """Every login of Claude is used up, three of Codex have little room, a fourth has much but only a smaller model, and Antigravity has much
     and the earliest reset. Five sessions reach the limit together. Nobody touches a key, and each goes on in Codex once, with what it did and
@@ -313,7 +313,7 @@ def redrawn(home):
     return [(row["why"], row["helped"]) for row in (json.loads(data) for data, in rows)]
 
 
-@journey("limit.switch", "limit.safe", "sessions.reopen", limit=240, new=True)
+@journey("limit.switch", "limit.safe", "sessions.reopen", limit=240)
 def lost_question(home):
     """Claude draws its second question about the copy with a control that Vapor's model of the screen doesn't know. From then on Vapor's
     picture is wrong, while Claude says that a dialog is open. Vapor has it draw its screen again, once, and reads the question. That
