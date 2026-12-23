@@ -211,6 +211,8 @@ pub fn step(
             next.count = next.count.saturating_add(1);
             if *changed {
                 next.updated = later(life.updated, now);
+                // The person put off what it said before, and has not read this.
+                next.snoozed_until = None;
             }
             // A rise in urgency is shown again, as a round of its own.
             if *urgency_rose {

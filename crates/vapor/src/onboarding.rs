@@ -16,6 +16,8 @@ use vapor_os::{
 use vapor_proto::{AccountReadiness, PoolSnapshot, ProviderKind};
 use vapor_tui::onboarding::{Action, Step, SummarySetup};
 
+pub(crate) mod logins;
+
 pub(crate) fn eligible(client: &VaporClient, personal: bool, daemon: &str) -> bool {
     personal
         && daemon.trim_end_matches('/') == client::DEFAULT_DAEMON_URL

@@ -609,8 +609,6 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                         &stop,
                     )
                     .map_err(|e| format!("report id retention failed: {e}")),
-                    db.prune_mission_journal_until(at / 1000, &stop)
-                        .map_err(|e| format!("mission journal retention failed: {e}")),
                     crate::files::maintenance(&file_state)
                         .map(|()| 0)
                         .map_err(|e| format!("file retention failed: {e}")),
@@ -870,13 +868,11 @@ pub(crate) fn routes(
             // Presence stays on the host: never through Cloud Relay or another interface.
             .merge(crate::presence::routes())
             .merge(crate::attention::routes())
-            .merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
             .merge(
                 crate::session_approval::routes(enrollment).layer(axum::Extension(guard.clone())),
             )
             .merge(
                 crate::session_views::management(guard.state.clone())
-                    .merge(crate::sync::management(guard.state.clone()))
                     .merge(crate::selection_effects::routes())
                     .layer(axum::Extension(guard.clone())),
             )
@@ -1024,12 +1020,6 @@ async fn meta(
                 levels: Vec::new(),
             });
         }
-        if state.mission_checkpoint_reminders() {
-            meta.features.push(vapor_events::Feature {
-                name: vapor_proto::session_approval::CHECKPOINT_FEATURE.into(),
-                levels: Vec::new(),
-            });
-        }
         if enrollment {
             meta.features.push(vapor_events::Feature {
                 name: vapor_proto::session_approval::ENROLL_FEATURE.into(),
@@ -1085,52 +1075,10 @@ async fn meta(
             });
         }
     }
-    for spec in &mut meta.event_types {
-        spec.emitted = state.records_event_type(&spec.name);
-    }
     // Clients gate local sign-in discovery, self-update, and archive on these features.
     for name in ["account-discovery", "update", "confirmed-session-archive"] {
         meta.features.push(vapor_events::Feature {
             name: name.to_owned(),
-            levels: Vec::new(),
-        });
-    }
-    let local = state.clone();
-    let (shadow, effects, limits) = crate::blocking::run(move || {
-        local
-            .vapor_store()
-            .map(|db| {
-                (
-                    db.mission_shadow_enabled(),
-                    db.mission_effects_enabled(),
-                    db.mission_limit_edits_enabled(),
-                )
-            })
-            .unwrap_or_default()
-    })
-    .await
-    .unwrap_or_default();
-    if effects && matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        meta.features.push(vapor_events::Feature {
-            name: vapor_proto::missions::local::FEATURE.into(),
-            levels: Vec::new(),
-        });
-        if limits {
-            meta.features.push(vapor_events::Feature {
-                name: vapor_store::mission_effects::limits::FEATURE.into(),
-                levels: Vec::new(),
-            });
-        }
-    }
-    if shadow {
-        meta.features.push(vapor_events::Feature {
-            name: "missions".into(),
-            levels: vec!["shadow".into()],
-        });
-    }
-    if state.routing_scoped() {
-        meta.features.push(vapor_events::Feature {
-            name: crate::scoped_settings::ROUTING_SCOPED_FEATURE.to_owned(),
             levels: Vec::new(),
         });
     }
@@ -1140,7 +1088,6 @@ async fn meta(
             levels: Vec::new(),
         });
     }
-    meta.routing_scoped_fallback = state.routing_scoped_fallback();
     meta.version = Some(env!("CARGO_PKG_VERSION").to_owned());
     meta.daemon_protocol = Some(vapor_events::DAEMON_PROTOCOL);
     meta.update_pending =

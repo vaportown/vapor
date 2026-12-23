@@ -1,26 +1,628 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Missions, for the screen.
+//! Missions, for the screen and for `vapor mission`.
+//!
+//! What is stored is in `vapor_store::missions`. The program that keeps a mission going is in
+//! `crate::missions`. This file reads, writes down what the person or a session asks for, and
+//! wakes that program.
 
-use super::{No, Reply};
+use super::actions::{self, NewSession};
+use super::{No, Reply, models};
+use crate::events_v2::Guard;
 use crate::state::DaemonState;
-use vapor_proto::home::{Mission, MissionAct};
+use crate::tokens::Writer;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Extension, Json, Router};
+use std::sync::Arc;
+use vapor_core::missions::{Manager, shown};
+use vapor_proto::home::{
+    Family, HomeReply, LogKind, LogLine, Mission, MissionAct, MissionState, Need, NeedKind,
+    Refusal, Role, Secs, Session, Target,
+};
+use vapor_proto::missions::{
+    self as wire, Author, Entry, EntryKind, MissionRecord, Shown, Status, Worker, mission_of,
+};
+use vapor_store::VaporStore;
+use vapor_store::missions::{Listed, NewEntry, NewMission};
 
-pub(crate) fn read(_state: &DaemonState) -> Vec<Mission> {
-    Vec::new()
+/// How much of a mission the screen gets. Its chat and `vapor mission show` have the rest.
+const LINES: usize = 6;
+const WORDS: usize = 300;
+const ARCHIVED: usize = 30;
+
+/// Runs `work` on the database, away from the async threads.
+async fn db<T: Send + 'static>(
+    state: &DaemonState,
+    work: impl FnOnce(&VaporStore, Secs) -> Result<T, String> + Send + 'static,
+) -> Result<T, No> {
+    let state = state.clone();
+    crate::blocking::run(move || {
+        let db = state.vapor_store().map_err(|e| e.to_string())?;
+        work(&db, DaemonState::now_secs())
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|done| done)
+    .map_err(|say| No::new(Refusal::Failed, say))
 }
+
+/// A mission changed, so the screen and the manager look at it.
+fn changed(state: &DaemonState) {
+    super::touch(state);
+    state.mission_wake().notify_one();
+}
+
+/// Brings over the Missions from before 0.8, when the daemon opens its database. A failure
+/// leaves them where they are, and the next start tries again.
+pub(crate) fn move_old(state: &DaemonState, db: &VaporStore) {
+    let folder = state.database_path().map(|p| p.with_file_name("missions"));
+    let now = DaemonState::now_secs();
+    match db.move_old_missions(&state.host_id().0, folder.as_deref(), now) {
+        Ok(unread) => unread.iter().for_each(|line| eprintln!("vapord: {line}")),
+        Err(e) => eprintln!("vapord: the Missions from before 0.8 couldn't be moved: {e}"),
+    }
+}
+
+// ---- What the screen shows ----
+
+pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) -> Vec<Mission> {
+    let missions = state
+        .vapor_store()
+        .map_err(|e| e.to_string())
+        .and_then(|db| db.list_missions(None, LINES))
+        .unwrap_or_default();
+    let title = |id: &str| {
+        let other = missions.iter().find(|m| m.mission.id == id);
+        other.map_or("another mission".into(), |m| m.mission.title.clone())
+    };
+    let (archived, open): (Vec<_>, Vec<_>) = missions
+        .iter()
+        .partition(|m| m.mission.status == Status::Archived);
+    open.into_iter()
+        .chain(archived.into_iter().take(ARCHIVED))
+        .map(|listed| on_the_screen(listed, sessions, needs, title))
+        .collect()
+}
+
+fn on_the_screen(
+    listed: &Listed,
+    sessions: &[Session],
+    needs: &[Need],
+    title: impl Fn(&str) -> String,
+) -> Mission {
+    let mission = &listed.mission;
+    let manager = Manager::read(&listed.manager, 0).0;
+    let line = |entry: &Entry| LogLine {
+        at: entry.at,
+        kind: kind(entry.kind),
+        by: by(entry, &mission.id, &title),
+        text: match entry.kind {
+            EntryKind::Brief => "Wrote the brief.".into(),
+            _ => start_of(&entry.text),
+        },
+    };
+    let open = manager.workers.iter().filter(|w| w.holds_place());
+    Mission {
+        id: mission.id.clone(),
+        title: mission.title.clone(),
+        brief: start_of(&mission.brief),
+        folder: mission.folder.clone(),
+        state: state_of(mission, &manager, sessions, needs),
+        status: mission.status_line.clone(),
+        next_check: mission.check_at,
+        chat: mission.chat.clone(),
+        workers: open.filter_map(|w| w.session.clone()).collect(),
+        log: listed.log.iter().rev().map(line).collect(),
+        updated: mission.updated,
+    }
+}
+
+fn state_of(
+    mission: &MissionRecord,
+    manager: &Manager,
+    sessions: &[Session],
+    needs: &[Need],
+) -> MissionState {
+    let asked = needs
+        .iter()
+        .any(|n| n.kind == NeedKind::Question && n.mission.as_ref() == Some(&mission.id));
+    let state = |id: &str| sessions.iter().find(|s| s.id == id).map(|s| s.state);
+    shown(mission, manager, asked, state)
+}
+
+fn start_of(text: &str) -> String {
+    match text.char_indices().nth(WORDS) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.into(),
+    }
+}
+
+const fn kind(kind: EntryKind) -> LogKind {
+    match kind {
+        EntryKind::Brief => LogKind::Brief,
+        EntryKind::Result => LogKind::Result,
+        EntryKind::Decision => LogKind::Decision,
+        EntryKind::Answer => LogKind::Answer,
+        EntryKind::Problem => LogKind::Problem,
+        EntryKind::Note | EntryKind::Question | EntryKind::Message => LogKind::Message,
+    }
+}
+
+fn by(entry: &Entry, mission: &str, title: impl Fn(&str) -> String) -> String {
+    let session = entry.session.as_deref();
+    match &entry.author {
+        Author::Person => "you".into(),
+        Author::Manager => "manager".into(),
+        Author::Vapor => "Vapor".into(),
+        Author::Chat => "chat".into(),
+        Author::Worker => session
+            .and_then(|session| wire::short_name(mission, session))
+            .unwrap_or("worker")
+            .into(),
+        Author::Mission(id) => title(id),
+    }
+}
+
+// ---- What the person does on the screen ----
 
 /// Starts a mission with `prompt` as its brief. The same `key` never starts two.
 pub(crate) async fn start(
-    _state: &DaemonState,
-    _key: String,
-    _prompt: String,
-    _folder: Option<String>,
+    state: &DaemonState,
+    key: String,
+    prompt: String,
+    folder: Option<String>,
 ) -> Reply {
-    Err(No::not_built())
+    let choices = models::choices(state);
+    let folder = folder
+        .or(choices.default.folder)
+        .or_else(|| choices.folders.first().cloned())
+        .unwrap_or_else(|| state.effective_home_dir().to_string_lossy().into_owned());
+    let new = NewMission {
+        key,
+        title: title(&prompt),
+        brief: prompt,
+        folder,
+        by: Author::Person,
+    };
+    let (mission, _) = db(state, move |db, now| db.create_mission(&new, now)).await?;
+    if mission.chat.is_none()
+        && let Err(No(_, why)) = open_chat(state, &mission).await
+    {
+        let line = NewEntry {
+            author: Author::Vapor,
+            kind: EntryKind::Problem,
+            text: format!("The chat didn't open, and the mission goes on without it. {why}"),
+            session: None,
+            key: Some("no-chat".into()),
+        };
+        let id = mission.id.clone();
+        db(state, move |db, now| db.add_to_mission(&id, &line, now)).await?;
+    }
+    changed(state);
+    Ok(HomeReply::Started { id: mission.id })
 }
 
-pub(crate) async fn act(_state: &DaemonState, _id: String, _act: MissionAct) -> Reply {
-    Err(No::not_built())
+/// The first line of the prompt that says something. The chat finds a better title.
+fn title(prompt: &str) -> String {
+    const LONGEST: usize = 60;
+    let line = prompt
+        .lines()
+        .map(|l| l.trim_start_matches(['#', '-', '*', ' ', '\t']).trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("Mission");
+    let line: String = line.chars().filter(|c| !c.is_control()).collect();
+    let Some((end, _)) = line.char_indices().nth(LONGEST) else {
+        return line;
+    };
+    let end = line[..end]
+        .rfind(' ')
+        .filter(|n| *n > end / 2)
+        .unwrap_or(end);
+    format!("{}…", line[..end].trim_end())
 }
+
+pub(crate) async fn act(state: &DaemonState, id: String, act: MissionAct) -> Reply {
+    set(state, id, act).await?;
+    Ok(HomeReply::Done)
+}
+
+/// The program in `crate::missions` opens and closes the panes that this asks for.
+async fn set(state: &DaemonState, id: String, act: MissionAct) -> Result<(), No> {
+    let host = state.host_id().0.clone();
+    db(state, move |db, now| db.set_mission(&host, &id, act, now)).await?;
+    changed(state);
+    Ok(())
+}
+
+/// The session to open for `id`, which names a session or a mission. A mission stands for its
+/// chat. An archived mission comes back paused, so that looking at it starts nothing.
+pub(crate) async fn chat(state: &DaemonState, id: String) -> Result<String, No> {
+    let session = state.get_task(&id);
+    let mission = match session.as_ref().map(mission_of) {
+        None => id.clone(),
+        // The list of closed sessions has the chats of archived missions too.
+        Some(Some((mission, Role::Chat))) => mission.to_owned(),
+        Some(_) => return Ok(id),
+    };
+    let host = state.host_id().0.clone();
+    let mission = db(state, move |db, now| match db.mission_record(&mission)? {
+        Some(m) if m.status == Status::Archived => db
+            .set_mission(&host, &m.id, MissionAct::Pause, now)
+            .map(Some),
+        other => Ok(other),
+    });
+    let mission = mission.await?;
+    changed(state);
+    match mission {
+        Some(mission) if session.is_none() => match mission.chat {
+            Some(chat) => Ok(chat),
+            None => open_chat(state, &mission).await,
+        },
+        _ => Ok(id),
+    }
+}
+
+/// Opens the first chat of a mission.
+async fn open_chat(state: &DaemonState, mission: &MissionRecord) -> Result<String, No> {
+    fresh_chat(state, &mission.id, format!("{}-chat", mission.id)).await
+}
+
+/// Opens a chat that begins with the brief and the newest log entries. The same `key` never
+/// opens two.
+pub(crate) async fn fresh_chat(
+    state: &DaemonState,
+    mission: &str,
+    key: String,
+) -> Result<String, No> {
+    let id = mission.to_owned();
+    let found = db(state, move |db, _| {
+        let mission = db.mission_record(&id)?;
+        let mission = mission.ok_or_else(|| format!("There is no mission {id}."))?;
+        Ok((db.mission_log(&id, 20)?, mission))
+    });
+    let (log, mission) = found.await?;
+    let choices = models::choices(state);
+    let default = match choices.default.target {
+        Target::Model(family) => Some(family),
+        Target::Mission => choices.models.first().copied(),
+    };
+    let new = NewSession {
+        key,
+        prompt: chat_prompt(&mission, &log),
+        title: Some(mission.title),
+        family: chat_model(&mission.models, default),
+        effort: choices.default.effort,
+        folder: mission.folder,
+        mission: Some((mission.id, Role::Chat)),
+    };
+    actions::begin(state, new).await
+}
+
+/// The person's own model, when the mission may use it.
+fn chat_model(allowed: &[Family], default: Option<Family>) -> Family {
+    default
+        .filter(|family| allowed.is_empty() || allowed.contains(family))
+        .or(allowed.first().copied())
+        .unwrap_or(Family::Opus)
+}
+
+const CHAT: &str = "\
+You are the chat of a Vapor mission. The person talks to you here. Vapor starts workers, reads \
+their results, and checks on the mission until its brief is met, also while this chat is \
+closed. So leave the work to the workers, and keep the brief right.\n\n";
+
+const CHAT_NEW: &str = "\
+Start with the brief below. Look at the folder, and add what the brief leaves open: the goal, \
+how to tell that it is met, what must not change, and when to ask the person. Keep the \
+person's words, and find a short title. Vapor looks at the mission as soon as you save a new \
+brief, and in two minutes otherwise. If the brief needs nothing, save only the title.\n\n";
+
+const CHAT_PAUSED: &str = "\
+The mission is paused, and nothing runs until the person wants it to go on. Don't resume it by \
+yourself. Say in a few lines what the mission is for and where it stands. If the brief names \
+something that is gone, such as Vapor Forum or checkpoints, show those lines and propose new \
+ones. Then wait for the person.\n\n";
+
+const CHAT_GOING: &str = "\
+The mission is under way. Say in a few lines where it stands, and wait for the person.\n\n";
+
+const CHAT_COMMANDS: &str = "\
+These commands act on this mission:
+
+    vapor mission show
+    vapor mission edit --title \"TITLE\"
+    vapor mission edit --brief-stdin < FILE
+    vapor mission edit --every 1d --next 2026-12-24T09:00:00-04:00
+    vapor mission worker start \"BRIEF\"
+    vapor mission worker tell w2 \"TEXT\"
+    vapor mission worker stop w2
+    vapor mission log \"TEXT\"
+    vapor mission pause
+
+`vapor mission --help` has the rest. Results go in the mission's log, long reports go in a file \
+that the log names, and questions to the person go through `vapor ask`. Vapor Forum and \
+checkpoints are gone, also when a brief names them.\n\n";
+
+fn chat_prompt(mission: &MissionRecord, log: &[Entry]) -> String {
+    // A log begins with the brief, which comes last here.
+    let log: Vec<_> = log.iter().filter(|e| e.kind != EntryKind::Brief).collect();
+    let mut prompt = String::from(CHAT);
+    prompt.push_str(match mission.status {
+        Status::Active if log.is_empty() => CHAT_NEW,
+        Status::Active => CHAT_GOING,
+        Status::Paused | Status::Archived => CHAT_PAUSED,
+    });
+    prompt.push_str(CHAT_COMMANDS);
+    if !log.is_empty() {
+        prompt.push_str("The newest entries of the log:\n\n");
+        for entry in log {
+            let who = by(entry, &mission.id, |_| "another mission".into());
+            prompt.push_str(&format!("- {who}: {}\n", start_of(&entry.text)));
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str("The brief:\n\n");
+    prompt.push_str(&mission.brief);
+    prompt
+}
+
+// ---- The commands ----
+
+/// Merge these behind `events_v2::guarded_read`, on the local listener only.
+pub(crate) fn routes() -> Router<DaemonState> {
+    Router::new().route(
+        wire::ROUTE,
+        post(command).layer(DefaultBodyLimit::max(256 * 1024)),
+    )
+}
+
+/// Who runs a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Caller {
+    Person,
+    /// A session of a mission.
+    Member {
+        mission: String,
+        role: Role,
+        session: String,
+    },
+    /// Any other session.
+    Other,
+}
+
+impl Caller {
+    fn author(&self) -> Author {
+        match self {
+            Self::Member {
+                role: Role::Chat, ..
+            } => Author::Chat,
+            Self::Member { .. } => Author::Worker,
+            Self::Person | Self::Other => Author::Person,
+        }
+    }
+
+    fn session(&self) -> Option<String> {
+        match self {
+            Self::Member { session, .. } => Some(session.clone()),
+            Self::Person | Self::Other => None,
+        }
+    }
+
+    /// The person and a mission's own chat change it. Workers write to the log.
+    fn may_change(&self, mission: &str) -> Result<(), No> {
+        match self {
+            Self::Person => Ok(()),
+            Self::Member {
+                mission: own,
+                role: Role::Chat,
+                ..
+            } if own == mission => Ok(()),
+            _ => Err(No::new(
+                Refusal::Failed,
+                "Only the person and the mission's own chat can change a mission. To tell them \
+                 something, run vapor mission log \"TEXT\".",
+            )),
+        }
+    }
+}
+
+async fn command(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
+    headers: HeaderMap,
+    Json(request): Json<wire::Request>,
+) -> Response {
+    let caller = match guard.authenticated_writer(&headers) {
+        Err((status, _)) => return status.into_response(),
+        Ok(Writer::Wrapper { session } | Writer::Session { session }) => member(&state, &session),
+        // A session without its own token must not pass for the person.
+        Ok(Writer::Person) => {
+            match crate::connections::not_from_a_session(&state, peer.map(|p| p.0.0)) {
+                Ok(()) => Caller::Person,
+                Err(_) => Caller::Other,
+            }
+        }
+    };
+    let reply = answer(&state, &caller, request).await;
+    Json(reply.unwrap_or_else(|No(_, say)| wire::Reply::Refused { say })).into_response()
+}
+
+fn member(state: &DaemonState, wrapper: &str) -> Caller {
+    let session = state
+        .task_id_for_session(wrapper)
+        .and_then(|id| state.get_task(&id));
+    match session.as_ref().map(|s| (mission_of(s), &s.id)) {
+        Some((Some((mission, role)), id)) => Caller::Member {
+            mission: mission.into(),
+            role,
+            session: id.clone(),
+        },
+        _ => Caller::Other,
+    }
+}
+
+/// The mission that a command names, or the one that the session belongs to.
+async fn find(
+    state: &DaemonState,
+    caller: &Caller,
+    name: Option<String>,
+) -> Result<MissionRecord, No> {
+    let name = match (name, caller) {
+        (Some(name), _) => name,
+        (None, Caller::Member { mission, .. }) => mission.clone(),
+        (None, _) => {
+            let say = "Name the mission. `vapor mission list` shows them.";
+            return Err(No::new(Refusal::Failed, say));
+        }
+    };
+    db(state, move |db, _| {
+        if let Some(mission) = db.mission_record(&name)? {
+            return Ok(mission);
+        }
+        let mut found = db.mission_records()?;
+        found.retain(|m| m.title.to_lowercase() == name.to_lowercase());
+        if found.len() > 1 {
+            found.retain(|m| m.status != Status::Archived);
+        }
+        match (found.pop(), found.is_empty()) {
+            (Some(mission), true) => Ok(mission),
+            (Some(_), false) => Err(format!(
+                "Several missions are called {name}. Use an ID from `vapor mission list`."
+            )),
+            (None, _) => Err(format!(
+                "There is no mission {name}. `vapor mission list` shows them."
+            )),
+        }
+    })
+    .await
+}
+
+async fn answer(
+    state: &DaemonState,
+    caller: &Caller,
+    request: wire::Request,
+) -> Result<wire::Reply, No> {
+    use wire::Request;
+    match request {
+        Request::List { all } => {
+            let mut missions = look(state, None, 0).await?;
+            missions.retain(|m| all || m.mission.status != Status::Archived);
+            Ok(wire::Reply::Missions { missions })
+        }
+        Request::Show { mission, log } => {
+            let id = find(state, caller, mission).await?.id;
+            show(state, id, log as usize).await
+        }
+        Request::Log {
+            to,
+            kind,
+            text,
+            key,
+        } => {
+            if *caller == Caller::Other {
+                let say = "Only the person and a mission's own sessions write to a log.";
+                return Err(No::new(Refusal::Failed, say));
+            }
+            let id = find(state, caller, to).await?.id;
+            let line = entry(caller, &id, kind, text, key);
+            let seq = db(state, move |db, now| db.add_to_mission(&id, &line, now)).await?;
+            changed(state);
+            Ok(wire::Reply::Logged { seq })
+        }
+        Request::Edit { mission, edit } => {
+            let id = find(state, caller, mission).await?.id;
+            caller.may_change(&id)?;
+            let (at, by, session) = (id.clone(), caller.author(), caller.session());
+            db(state, move |db, now| {
+                db.edit_mission(&at, &edit, by, session.as_deref(), now)
+            })
+            .await?;
+            changed(state);
+            show(state, id, 0).await
+        }
+        Request::Set { mission, act } => {
+            let id = find(state, caller, mission).await?.id;
+            caller.may_change(&id)?;
+            set(state, id.clone(), act).await?;
+            show(state, id, 0).await
+        }
+        Request::StartWorker { mission, .. }
+        | Request::TellWorker { mission, .. }
+        | Request::StopWorker { mission, .. } => {
+            let id = find(state, caller, mission).await?.id;
+            caller.may_change(&id)?;
+            Err(No::not_built())
+        }
+    }
+}
+
+/// What a session or the person writes, as an entry of the log of `to`.
+fn entry(caller: &Caller, to: &str, kind: EntryKind, text: String, key: String) -> NewEntry {
+    let (author, kind) = match caller {
+        Caller::Member { mission, .. } if mission != to => {
+            (Author::Mission(mission.clone()), EntryKind::Message)
+        }
+        Caller::Member { .. } => match kind {
+            EntryKind::Result | EntryKind::Problem => (caller.author(), kind),
+            _ => (caller.author(), EntryKind::Note),
+        },
+        Caller::Person | Caller::Other => (Author::Person, EntryKind::Message),
+    };
+    NewEntry {
+        author,
+        kind,
+        text,
+        session: caller.session(),
+        key: Some(key),
+    }
+}
+
+async fn show(state: &DaemonState, id: String, log: usize) -> Result<wire::Reply, No> {
+    let mission = look(state, Some(id), log).await?.pop();
+    let mission = mission.ok_or_else(|| No::new(Refusal::Gone, "This mission is gone."))?;
+    Ok(wire::Reply::Mission {
+        mission: Box::new(mission),
+    })
+}
+
+/// One mission or all of them, with the newest `log` entries of each.
+async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec<Shown>, No> {
+    let reader = state.clone();
+    db(state, move |db, _| {
+        let (_, sessions, _) = super::sessions::read(&reader);
+        let needs = super::needs::read(&reader);
+        let missions = db
+            .list_missions(id.as_deref(), log)?
+            .into_iter()
+            .map(|listed| {
+                let manager = Manager::read(&listed.manager, 0).0;
+                let state = state_of(&listed.mission, &manager, &sessions, &needs);
+                let doing = |id: &String| sessions.iter().find(|s| s.id == *id).map(|s| s.state);
+                let workers = manager.workers.into_iter().map(|w| Worker {
+                    state: w.session.as_ref().and_then(doing),
+                    name: w.name,
+                    model: w.model,
+                    effort: w.effort,
+                    brief: w.brief,
+                    session: w.session,
+                });
+                Shown {
+                    state,
+                    workers: workers.collect(),
+                    log: listed.log,
+                    mission: listed.mission,
+                }
+            });
+        Ok(missions.collect())
+    })
+    .await
+}
+
+#[cfg(test)]
+#[path = "missions_tests.rs"]
+mod tests;

@@ -5,10 +5,8 @@
 //! the identifier that tests of the summary chain use.
 
 use super::VaporStore;
-use super::sqlite_ffi::SqliteConn;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
-use vapor_proto::TaskRecord;
 
 #[derive(Default, Debug, PartialEq, Eq, Serialize)]
 pub struct ImplicitMissionPlan {
@@ -50,14 +48,6 @@ pub(super) fn mint_id(now_secs: u64) -> Result<String, String> {
         id.push(char::from(digits[((value >> (place * 5)) & 31) as usize]));
     }
     Ok(id)
-}
-
-pub(super) fn first_flush(_: &SqliteConn, _: &str, _: &TaskRecord) -> Result<(), String> {
-    Ok(())
-}
-
-pub(super) fn remove_record(_: &SqliteConn, _: &str) -> Result<(), String> {
-    Ok(())
 }
 
 pub fn migration_plan(_: &std::path::Path, _: &str) -> Result<ImplicitMissionPlan, String> {

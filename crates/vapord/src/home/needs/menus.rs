@@ -1,0 +1,372 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The permission menus that sessions show now, and the person's answers on their way back.
+//!
+//! They stay in memory, because a command can hold a secret. A menu from a wrapper that is
+//! gone, or an answer that no wrapper took in time, is worth nothing. The wrapper checks its
+//! own screen before it presses, so a mistake here ends in an answer that isn't pressed.
+
+use super::touch;
+use crate::events_v2::HostRule;
+use crate::http::Peer;
+use crate::state::DaemonState;
+use crate::tokens::Writer;
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, State};
+use axum::http::StatusCode;
+use axum::{Extension, Json};
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::{oneshot, watch};
+use tokio::time::{Instant, timeout_at};
+use vapor_notify::menu::{Answer, MAX_TEXT, Menu, Reply, Report};
+use vapor_proto::TaskState;
+use vapor_proto::session_approval::valid_instance;
+
+/// JSON writes a quote or a line break as two bytes.
+pub(crate) const MAX_BODY: usize = 2 * MAX_TEXT + 4096;
+/// How long a report waits for the person. A wrapper waits longer than this for its reply.
+const HOLD: Duration = Duration::from_secs(20);
+/// How long an answer waits for a wrapper that is reconnecting.
+const COLLECT: Duration = Duration::from_secs(2);
+/// `COLLECT`, the three seconds in which a wrapper may press, and the way back.
+const PRESS: Duration = Duration::from_secs(6);
+/// A client that goes on needs a moment until its session says so.
+pub(super) const SETTLE: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Default)]
+pub(crate) struct Menus {
+    /// By session record.
+    sessions: Mutex<HashMap<String, Wrapper>>,
+    /// Counts what a waiting report has to look at: a newer report, or an answer.
+    moves: watch::Sender<u64>,
+}
+
+/// What the wrapper of one session said last.
+#[derive(Debug)]
+struct Wrapper {
+    pid: u32,
+    /// Its own count names a menu, so the count means nothing without it.
+    instance: String,
+    menu: Option<Menu>,
+    /// Its newest report, which is the only one that waits.
+    report: u64,
+    asked: Option<Asked>,
+    pressed: Option<Instant>,
+}
+
+impl Wrapper {
+    fn settles(&self) -> bool {
+        self.pressed.is_some_and(|at| at.elapsed() < SETTLE)
+    }
+}
+
+#[derive(Debug)]
+struct Asked {
+    answer: Answer,
+    at: Instant,
+    /// It is sent once. A lost reply then costs an answer, and never presses twice.
+    sent: bool,
+    done: oneshot::Sender<bool>,
+}
+
+/// What the person sees of a session's menu.
+#[derive(Debug, PartialEq)]
+pub(super) enum Shown {
+    Menu {
+        menu: Menu,
+        seen: String,
+    },
+    /// Vapor pressed the answer, and the session has yet to say that it goes on.
+    Pressed,
+    /// The client shows none that Vapor can read, or its wrapper is from an earlier release.
+    Nothing,
+}
+
+impl Menus {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Wrapper>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn moved(&self) -> u64 {
+        self.moves.send_modify(|n| *n += 1);
+        *self.moves.borrow()
+    }
+
+    /// `pid` is the process that runs the session now.
+    pub(super) fn shown(&self, session: &str, pid: Option<u32>) -> Shown {
+        let sessions = self.lock();
+        match sessions.get(session).filter(|w| pid == Some(w.pid)) {
+            Some(Wrapper {
+                menu: Some(menu),
+                instance,
+                ..
+            }) => Shown::Menu {
+                menu: menu.clone(),
+                seen: name(instance, menu.id),
+            },
+            Some(w) if w.settles() => Shown::Pressed,
+            _ => Shown::Nothing,
+        }
+    }
+
+    /// Takes in a report. Returns its number, and whether the person's screen changes.
+    fn take(&self, session: &str, pid: u32, report: Report) -> (u64, bool) {
+        let mut sessions = self.lock();
+        let number = self.moved();
+        let mut known = sessions
+            .remove(session)
+            .filter(|w| w.pid == pid && w.instance == report.instance)
+            .unwrap_or(Wrapper {
+                pid,
+                instance: report.instance,
+                menu: None,
+                report: 0,
+                asked: None,
+                pressed: None,
+            });
+        let mut changed = known.menu != report.menu;
+        if let Some(took) = report.took
+            && let Some(asked) = known.asked.take_if(|asked| asked.answer.id == took.id)
+        {
+            if took.pressed {
+                known.pressed = Some(Instant::now());
+                changed = true;
+            }
+            let _ = asked.done.send(took.pressed);
+        }
+        known.menu = report.menu;
+        known.report = number;
+        sessions.retain(|_, w| w.menu.is_some() || w.asked.is_some() || w.settles());
+        sessions.insert(session.to_owned(), known);
+        (number, changed)
+    }
+
+    /// What to say to report `number`, or `None` while it has nothing to hear.
+    fn reply(&self, session: &str, number: u64) -> Option<Reply> {
+        let mut sessions = self.lock();
+        let Some(Wrapper {
+            menu: Some(menu),
+            asked,
+            ..
+        }) = sessions.get_mut(session).filter(|w| w.report == number)
+        else {
+            return Some(Reply::default());
+        };
+        let asked = asked.as_mut().filter(|asked| {
+            !asked.sent && asked.answer.id == menu.id && asked.at.elapsed() < COLLECT
+        })?;
+        asked.sent = true;
+        Some(Reply {
+            answer: Some(asked.answer),
+        })
+    }
+
+    /// Passes an answer on, and returns whether a wrapper pressed it. It presses nothing when
+    /// the menu isn't the one that the person saw, or has an answer already.
+    pub(super) async fn press(&self, session: &str, seen: &str, allow: bool) -> bool {
+        let done = {
+            let mut sessions = self.lock();
+            let Some(known) = sessions.get_mut(session) else {
+                return false;
+            };
+            let Some(menu) = known
+                .menu
+                .as_ref()
+                .filter(|menu| name(&known.instance, menu.id) == seen)
+            else {
+                return false;
+            };
+            if known.asked.as_ref().is_some_and(|a| a.at.elapsed() < PRESS) {
+                return false;
+            }
+            let (done, hears) = oneshot::channel();
+            known.asked = Some(Asked {
+                answer: Answer { id: menu.id, allow },
+                at: Instant::now(),
+                sent: false,
+                done,
+            });
+            hears
+        };
+        self.moved();
+        matches!(tokio::time::timeout(PRESS, done).await, Ok(Ok(true)))
+    }
+
+    pub(crate) fn forget(&self, session: &str) {
+        self.lock().remove(session);
+    }
+}
+
+fn name(instance: &str, menu: u64) -> String {
+    format!("{instance}-{menu}")
+}
+
+/// `POST /v2/permission-menu`: a wrapper says which menu its client shows, and waits for the
+/// answer. A wrapper takes 404 for an earlier daemon without this route, so nothing here
+/// answers with it.
+pub(crate) async fn report(
+    State(state): State<DaemonState>,
+    Extension(writer): Extension<Writer>,
+    Extension(rule): Extension<HostRule>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
+    body: Bytes,
+) -> Result<Json<Reply>, StatusCode> {
+    let report: Report = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let here = matches!(rule, HostRule::Loopback(_) | HostRule::Socket);
+    let own = matches!(&writer, Writer::Wrapper { session } if *session == report.session_id);
+    if !here || !own || !valid_instance(&report.instance) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let long = |menu: &Menu| menu.text.len() + menu.detail.as_ref().map_or(0, String::len);
+    if report.menu.as_ref().map_or(0, long) > MAX_TEXT {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let (reader, peer) = (state.clone(), peer.map(|p| p.0.0));
+    let id = report.session_id.clone();
+    let (session, pid) = crate::blocking::run(move || wrapper(&reader, &id, peer))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+
+    let menus = &state.notifications().menus;
+    let mut moves = menus.moves.subscribe();
+    let mut closing = state.event_log().closing();
+    let until = Instant::now() + HOLD;
+    let (number, changed) = menus.take(&session, pid, report);
+    if changed {
+        touch(&state);
+    }
+    loop {
+        moves.borrow_and_update();
+        if let Some(reply) = menus.reply(&session, number) {
+            return Ok(Json(reply));
+        }
+        let waited = tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => false,
+            moved = timeout_at(until, moves.changed()) => moved.is_ok(),
+        };
+        if !waited {
+            return Ok(Json(Reply::default()));
+        }
+    }
+}
+
+/// The session's record, when the process that asks is the wrapper that runs it. A program
+/// inside the session must not be able to show the person another command.
+fn wrapper(state: &DaemonState, session: &str, peer: Option<Peer>) -> Option<(String, u32)> {
+    let id = state.task_id_for_session(session)?;
+    let pid = crate::session_approval::peer_pid(state, &id, peer).ok()?;
+    let task = state.get_task(&id)?;
+    let runs = !matches!(task.state, TaskState::Exited | TaskState::Failed)
+        && task.host_id.as_ref() == Some(state.host_id())
+        && task.pid == Some(pid);
+    runs.then_some((id, pid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vapor_notify::menu::Took;
+
+    const WRAPPER: &str = "0123456789abcdef0123456789abcdef";
+
+    fn menu(id: u64, text: &str) -> Option<Menu> {
+        Some(Menu {
+            id,
+            text: text.into(),
+            detail: None,
+        })
+    }
+
+    fn says(menu: Option<Menu>, took: Option<(u64, bool)>) -> Report {
+        Report {
+            session_id: "s1".into(),
+            instance: WRAPPER.into(),
+            menu,
+            took: took.map(|(id, pressed)| Took { id, pressed }),
+        }
+    }
+
+    fn answer(reply: Option<Reply>) -> Option<Answer> {
+        reply.expect("the report has a reply").answer
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_newest_report_takes_the_answer_once_and_says_what_came_of_it() {
+        let menus = Menus::default();
+        let (older, changed) = menus.take("t", 7, says(menu(1, "Run ls"), None));
+        assert!(changed);
+        let (newer, changed) = menus.take("t", 7, says(menu(1, "Run ls"), None));
+        assert!(!changed);
+        assert_eq!(answer(menus.reply("t", older)), None, "a newer one waits");
+        assert_eq!(menus.reply("t", newer), None, "nobody answered so far");
+
+        let seen = name(WRAPPER, 1);
+        let person = menus.press("t", &seen, true);
+        let wrapper = async {
+            tokio::task::yield_now().await;
+            let allow = Some(Answer { id: 1, allow: true });
+            assert_eq!(answer(menus.reply("t", newer)), allow);
+            assert_eq!(menus.reply("t", newer), None, "it is sent once");
+            // The answer is on its way, so nobody can give another one.
+            assert!(!menus.press("t", &seen, false).await);
+            menus.take("t", 7, says(None, Some((1, true))));
+        };
+        assert!(tokio::join!(person, wrapper).0);
+        assert_eq!(menus.shown("t", Some(7)), Shown::Pressed);
+        tokio::time::advance(SETTLE).await;
+        assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_to_anything_but_the_menu_shown_presses_nothing() {
+        let menus = Menus::default();
+        let seen = name(WRAPPER, 1);
+        assert!(!menus.press("t", &seen, true).await, "no menu");
+        menus.take("t", 7, says(menu(1, "Run ls"), None));
+        for other in ["", "1", &name(WRAPPER, 2), &name(&"0".repeat(32), 1)] {
+            assert!(!menus.press("t", other, true).await, "{other}");
+        }
+        // The menu changes while the answer is on its way.
+        let person = menus.press("t", &seen, true);
+        let wrapper = async {
+            tokio::task::yield_now().await;
+            let (number, _) = menus.take("t", 7, says(menu(2, "Run rm -rf ~"), None));
+            assert_eq!(menus.reply("t", number), None);
+            menus.take("t", 7, says(menu(2, "Run rm -rf ~"), Some((1, false))));
+        };
+        assert!(!tokio::join!(person, wrapper).0);
+        assert_eq!(
+            menus.shown("t", Some(7)),
+            Shown::Menu {
+                menu: menu(2, "Run rm -rf ~").unwrap(),
+                seen: name(WRAPPER, 2),
+            }
+        );
+    }
+
+    // The person reads that nothing was pressed, so nothing may be pressed after that.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_no_wrapper_took_in_time_is_void() {
+        let menus = Menus::default();
+        menus.take("t", 7, says(menu(1, "Run ls"), None));
+        let began = Instant::now();
+        assert!(!menus.press("t", &name(WRAPPER, 1), true).await);
+        assert!(began.elapsed() >= PRESS);
+        let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
+        assert_eq!(menus.reply("t", number), None);
+    }
+
+    #[test]
+    fn another_wrapper_process_starts_with_nothing() {
+        let menus = Menus::default();
+        menus.take("t", 7, says(menu(1, "Run ls"), None));
+        assert_eq!(menus.shown("t", Some(8)), Shown::Nothing);
+        menus.take("t", 8, says(None, None));
+        assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+    }
+}

@@ -235,5 +235,15 @@ esac
     assert_eq!(routing["choice"], "hydrogen");
     assert_eq!(routing["family_order"], json!(["hydrogen"]));
     assert!(task["facets"].get("vapor.initial_provider").is_none());
-    assert_eq!(state.list_tasks().len(), 2);
+    // The same launch key sent twice starts one session.
+    let mut keyed = body(&host.0, "hydrogen", prompt);
+    keyed["receipt"] = json!({"id":"0123456789abcdef0123456789abcdef", "action":"start"});
+    let (status, first) = send(&app, &keyed).await;
+    assert_eq!(status, 200, "{first}");
+    std::fs::remove_file(home.join("pane-argv")).unwrap();
+    let (status, again) = send(&app, &keyed).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["task"]["id"], first["task"]["id"]);
+    assert!(!home.join("pane-argv").exists());
+    assert_eq!(state.list_tasks().len(), 3);
 }

@@ -444,6 +444,7 @@ fn lifecycle_transitions(
 struct RuntimeNotes {
     /// Wakes the feed of every open screen.
     home: crate::home::Signal,
+    home_kept: crate::home::sessions::Kept,
     health: health::Health,
     file_upload_slots: Arc<tokio::sync::Semaphore>,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
@@ -463,8 +464,6 @@ struct RuntimeNotes {
     local_leases: LocalLeases,
     trail_leases: RwLock<HashMap<LeaseToken, (String, String)>>,
     trail_bindings: RwLock<HashMap<AccountId, crate::trail::Binding>>,
-    sync_wake: tokio::sync::Notify,
-    sync_activity: StdMutex<crate::sync::Activity>,
     mission_wake: tokio::sync::Notify,
     mission_meter: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
@@ -539,6 +538,7 @@ impl Default for RuntimeNotes {
     fn default() -> Self {
         Self {
             home: crate::home::Signal::default(),
+            home_kept: crate::home::sessions::Kept::default(),
             health: health::Health::default(),
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
@@ -558,8 +558,6 @@ impl Default for RuntimeNotes {
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
             search: std::sync::OnceLock::new(),
-            sync_wake: tokio::sync::Notify::new(),
-            sync_activity: StdMutex::default(),
             mission_wake: tokio::sync::Notify::new(),
             mission_meter: tokio::sync::Notify::new(),
             naming: StdMutex::default(),
@@ -812,30 +810,6 @@ impl DaemonState {
         &self.inner.runtime.mission_meter
     }
 
-    pub(crate) fn sync_wake(&self) -> &tokio::sync::Notify {
-        &self.inner.runtime.sync_wake
-    }
-
-    pub(crate) fn sync_activity(&self) -> std::sync::MutexGuard<'_, crate::sync::Activity> {
-        self.inner
-            .runtime
-            .sync_activity
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// Makes the choice of the `--relay-content` launch option: the relay
-    /// connection may carry prompts, paths, and other content until a signed
-    /// cutover withdraws it. Without this call the relay reads status only.
-    pub fn with_relay_content(self) -> Self {
-        {
-            let mut activity = self.sync_activity();
-            activity.relay_enabled = true;
-            activity.relay_content = true;
-        }
-        self
-    }
-
     pub(crate) fn database_path(&self) -> Option<PathBuf> {
         let legacy = self.inner.tasks_path.as_ref()?;
         let home = default_home_dir();
@@ -907,6 +881,7 @@ impl DaemonState {
             eprintln!("vapord: search is unavailable: the search log could not be made: {err}");
         }
         self.follow_forum_switch(&db);
+        crate::home::missions::move_old(self, &db);
         *slot = Some(db.clone());
         Ok(db)
     }
@@ -1286,6 +1261,10 @@ impl DaemonState {
         &self.inner.runtime.home
     }
 
+    pub(crate) fn home_kept(&self) -> &crate::home::sessions::Kept {
+        &self.inner.runtime.home_kept
+    }
+
     /// Broadcasts `event` on the live event channel, updates any linked task record,
     /// and fans it out to subscribed plugins.
     pub fn emit_event(&self, event: PoolEvent) {
@@ -1621,7 +1600,10 @@ impl DaemonState {
         let seq =
             crate::events_v2::record_with(self, &event, origin, session, id, resolve, deadline);
         match &event {
-            PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
+            PoolEvent::TaskUpdated(task) => {
+                crate::home::sessions::note(self, task);
+                self.note_lifecycle(task);
+            }
             PoolEvent::TaskRemoved { task_id } => {
                 if let Ok(mut seen) = self.inner.runtime.seen.lock() {
                     seen.remove(task_id);
@@ -2147,6 +2129,24 @@ impl DaemonState {
         }
         self.after_rename(renamed, generate_art, title_changed)
             .await;
+    }
+
+    /// Gives a session a new title, unless its title changed after `old` was read.
+    pub(crate) async fn retitle(&self, id: &str, old: &str, title: String) -> bool {
+        let task = {
+            let Ok(mut tasks) = self.inner.tasks.write() else {
+                return false;
+            };
+            let Some(mut task) = tasks.get(id).filter(|task| task.title == old) else {
+                return false;
+            };
+            task.title = title;
+            tasks.upsert(task.clone());
+            task
+        };
+        self.publish_if_present(task.clone());
+        self.after_rename(task, false, true).await;
+        true
     }
 
     /// Persists a renamed task, relabels its Rex pane and refreshes requested art.
@@ -3341,6 +3341,11 @@ impl DaemonState {
             .cloned()
     }
 
+    /// Reads the session table without copying it. `read` must not lock the table again.
+    pub(crate) fn with_tasks<T>(&self, read: impl FnOnce(&TaskStore) -> T) -> Option<T> {
+        self.inner.tasks.read().ok().map(|tasks| read(&tasks))
+    }
+
     pub(crate) fn count_tasks(&self, include: impl Fn(&TaskRecord) -> bool) -> usize {
         self.inner
             .tasks
@@ -3806,15 +3811,19 @@ impl DaemonState {
                 Ok(true)
             })
         };
+        // The conversation goes with the new record, so a resume that never starts can itself
+        // be resumed. So does its mission, or the mission would lose its chat.
+        let mission = vapor_proto::missions::FACET;
+        let facets = [
+            Some((vapor_proto::RESUME_FACET.to_owned(), resume)),
+            Some((vapor_proto::NATIVE_SESSION_FACET.to_owned(), native)),
+            lost.facets
+                .get(mission)
+                .map(|facet| (mission.to_owned(), facet.clone())),
+        ];
         let keyed = Keyed {
             id: new_id.clone(),
-            // The conversation goes with the new record, so a resume that never starts
-            // can itself be resumed.
-            facets: [
-                (vapor_proto::RESUME_FACET.to_owned(), resume),
-                (vapor_proto::NATIVE_SESSION_FACET.to_owned(), native),
-            ]
-            .into(),
+            facets: facets.into_iter().flatten().collect(),
             record,
             fixed_route: true,
         };

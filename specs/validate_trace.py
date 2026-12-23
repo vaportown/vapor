@@ -2,9 +2,9 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-"""Check complete synthetic rotation observations or mission-actor traces.
+"""Check complete synthetic rotation observations.
 
-For rotation, supply one --expected-steps N per file from the producer, never
+Supply one --expected-steps N per file from the producer, never
 from wc -l. A valid prefix cannot prove completeness. The Python check covers
 ordered effects and payloads. rotation-replay.py also intersects a fixed set of
 observations with the TLA+ next-state relation using TLC.
@@ -19,10 +19,6 @@ import json
 from pathlib import Path
 import sys
 from typing import Any
-
-sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import mission_trace  # noqa: E402
 
 
 class TraceViolation(Exception):
@@ -285,13 +281,6 @@ def validate_file(path, expected_steps):
                 events.append(json.loads(raw.strip(), object_pairs_hook=unique_fields))
             except ValueError as exc:
                 raise TraceViolation(f"line {line_no}", "TypeOK", f"invalid JSON: {exc}") from exc
-    if events and isinstance(events[0], dict) and events[0].get("trace") == "mission-actor":
-        if expected_steps is not None:
-            raise TraceViolation(1, "TypeOK", "expected rotation observations")
-        try:
-            return mission_trace.validate_events(events)
-        except mission_trace.Violation as exc:
-            raise TraceViolation(exc.step, exc.invariant, exc.detail) from exc
     return validate_events(events, expected_steps)
 
 
@@ -437,21 +426,11 @@ def _run_self_test():
         bad[2]["input"]["handoff"] = bad[2]["effects"][0]["handoff"] = invalid
         reject(bad, len(bad), 3, "StageReplacement")
     print(f"Rotation observations passed 3 histories and {len(controls) + len(malformed) + 4} fault checks")
-    print(f"Mission traces passed {mission_trace.self_test()} checks")
-
-
-def _is_mission_trace(path: Path) -> bool:
-    with path.open("r", encoding="utf-8") as fh:
-        first = fh.readline()
-    try:
-        return json.loads(first).get("trace") == "mission-actor"
-    except (json.JSONDecodeError, AttributeError):
-        return False
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Validate complete rotation observations or mission histories."
+        description="Validate complete rotation observations."
     )
     parser.add_argument(
         "trace_files",
@@ -496,8 +475,7 @@ def main(argv: list[str]) -> int:
             print(f"ERROR reading {trace_file}: {exc}", file=sys.stderr)
             status = 2
             continue
-        model = "the mission actor models" if _is_mission_trace(trace_file) else "the rotation observation contract"
-        print(f"OK: {trace_file} ({n} steps validated against {model})")
+        print(f"OK: {trace_file} ({n} steps validated against the rotation observation contract)")
     return status
 
 

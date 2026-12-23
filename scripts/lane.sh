@@ -7,10 +7,11 @@ out="${RUNNER_TEMP:?}/result.txt"
 daemon=(vapord vapor-store)
 
 restore() { # part
+  # Only a build of this repository counts. A fork can name its branch rex-first too.
   local id="" base name
   for name in "base-$1" base-test; do
     [[ -n "$id" ]] || id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=20" \
-      --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first")][0].id // empty')
+      --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0].id // empty')
   done
   [[ -n "$id" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
   gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/base.zip"
@@ -68,7 +69,9 @@ case "$1" in
   test-client)
     : > "$out"; which=(--workspace "${daemon[@]/#/--exclude=}")
     step build-client cargo test "${which[@]}" --no-run --message-format=short
-    step tests-client cargo test "${which[@]}" --no-fail-fast ;;
+    step tests-client cargo test "${which[@]}" --no-fail-fast
+    # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
+    step look cargo run -q -p vapor-home --example look -- --all "$RUNNER_TEMP/look" ;;
   lean)
     : > "$out"
     [[ -x "$HOME/.elan/bin/lake" ]] || curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
