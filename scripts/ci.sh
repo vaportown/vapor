@@ -22,8 +22,8 @@ restore() { # part
   # then mark those that differ from the saved commit as new.
   base=$(cat target/.saved-from)
   git fetch -q --no-tags --depth=1 origin "$base"
-  git ls-files -z | xargs -0 touch -h -t 202001010000
-  git diff --name-only --no-renames --diff-filter=d -z "$base" HEAD | xargs -0 touch -h target/.saved-from
+  git ls-files -z | xargs -0 touch -h -t 202001010000 --
+  git diff --name-only --no-renames --diff-filter=d -z "$base" HEAD | xargs -0 touch -h -- target/.saved-from
   echo "Started from $base. Files changed since then: $(git diff --name-only "$base" HEAD | wc -l)"
 }
 

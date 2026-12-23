@@ -6,6 +6,21 @@ use crate::rex_link::tests::{FakeRex, groups, until, willing};
 use serde_json::Value;
 use vapor_proto::home::Rex;
 
+/// A daemon with this Rex, and a login of two clients.
+async fn daemon(fake: &FakeRex) -> DaemonState {
+    let state = fake.daemon();
+    for provider in ["claude", "codex"] {
+        let login = json!({
+            "id": format!("{provider}:a"), "label": "a", "provider": provider,
+            "config_dir": "/logins/a", "readiness": "ready", "active_sessions": 0,
+            "active_frontier_sessions": 0, "supports_images": true,
+        });
+        let login = serde_json::from_value(login).unwrap();
+        state.upsert_account(login).await.unwrap();
+    }
+    state
+}
+
 fn session(key: &str, prompt: &str) -> NewSession {
     NewSession {
         key: key.into(),
@@ -25,7 +40,7 @@ fn opens(asked: &[Value]) -> Vec<&Value> {
 #[tokio::test]
 async fn a_start_opens_one_pane_however_often_its_key_comes() {
     let fake = FakeRex::new();
-    let state = fake.daemon();
+    let state = daemon(&fake).await;
     let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
     let new = || session("a/key", "Fix the build. The key is in the vault.");
@@ -62,7 +77,7 @@ async fn a_start_opens_one_pane_however_often_its_key_comes() {
 #[tokio::test]
 async fn a_start_that_rex_refused_can_change_before_the_next_try() {
     let fake = FakeRex::new();
-    let state = fake.daemon();
+    let state = daemon(&fake).await;
     let mut tries = 0;
     let rex = fake.serve(groups(), move |ask| {
         tries += usize::from(ask["run"] == "open");
@@ -93,7 +108,7 @@ async fn a_start_that_rex_refused_can_change_before_the_next_try() {
 #[tokio::test]
 async fn a_start_that_cant_work_leaves_nothing_behind() {
     let fake = FakeRex::new();
-    let state = fake.daemon();
+    let state = daemon(&fake).await;
     let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
     let nowhere = NewSession {
@@ -120,7 +135,7 @@ async fn a_start_that_cant_work_leaves_nothing_behind() {
 #[tokio::test]
 async fn a_mission_opens_its_sessions_in_a_group_of_their_own() {
     let fake = FakeRex::new();
-    let state = fake.daemon();
+    let state = daemon(&fake).await;
     let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
     let new = NewSession {
@@ -140,7 +155,7 @@ async fn a_mission_opens_its_sessions_in_a_group_of_their_own() {
 #[tokio::test]
 async fn the_screen_hears_the_new_session() {
     let fake = FakeRex::new();
-    let state = fake.daemon();
+    let state = daemon(&fake).await;
     let _rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
     let choice = Choice {
@@ -158,6 +173,18 @@ async fn the_screen_hears_the_new_session() {
     .await;
     let started = HomeReply::Started { id: "key".into() };
     assert_eq!(reply.unwrap(), started);
+}
+
+#[tokio::test]
+async fn a_start_without_a_login_leaves_its_key_free() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let no = begin(&state, session("key", "Fix the build")).await;
+    assert_eq!(no.unwrap_err().0, Refusal::SignedOut);
+    assert_eq!(state.get_task("key"), None);
+    assert!(rex.lock().unwrap().is_empty());
 }
 
 /// A session with a conversation, in the pane `b-2` of the group `Work`.
@@ -180,7 +207,7 @@ fn working(state: &DaemonState) -> TaskRecord {
 #[tokio::test]
 async fn opening_a_session_jumps_to_its_pane() {
     let fake = FakeRex::new();
-    let state = fake.daemon();
+    let state = daemon(&fake).await;
     working(&state);
     let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
@@ -199,7 +226,7 @@ async fn opening_a_session_jumps_to_its_pane() {
 #[tokio::test]
 async fn a_session_outside_rex_says_so() {
     let fake = FakeRex::new();
-    let state = fake.daemon();
+    let state = daemon(&fake).await;
     let task = working(&state);
     let _rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
@@ -222,7 +249,7 @@ async fn a_session_outside_rex_says_so() {
 #[tokio::test]
 async fn a_closed_session_comes_back_with_its_conversation() {
     let fake = FakeRex::new();
-    let state = fake.daemon();
+    let state = daemon(&fake).await;
     let mut task = working(&state);
     task.state = TaskState::Failed;
     task.facets.insert(LOST_FACET.into(), json!({"at": 1}));
@@ -267,7 +294,7 @@ async fn a_closed_session_comes_back_with_its_conversation() {
 #[tokio::test]
 async fn a_session_whose_program_still_runs_isnt_opened_twice() {
     let fake = FakeRex::new();
-    let state = fake.daemon();
+    let state = daemon(&fake).await;
     let mut task = working(&state);
     task.facets.insert(ENDED.into(), json!(Ended::Closed));
     state.hold_tasks().upsert(task);
@@ -288,7 +315,7 @@ async fn a_session_whose_program_still_runs_isnt_opened_twice() {
 #[tokio::test]
 async fn closing_a_session_is_final() {
     let fake = FakeRex::new();
-    let state = fake.daemon();
+    let state = daemon(&fake).await;
     working(&state);
     let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
@@ -312,7 +339,7 @@ async fn closing_a_session_is_final() {
 #[tokio::test]
 async fn an_uncertain_start_is_settled_before_the_next_one() {
     let fake = FakeRex::new();
-    let state = fake.daemon();
+    let state = daemon(&fake).await;
     let _rex = fake.serve(groups(), |ask| {
         (ask["run"] == "group").then(|| willing(ask).unwrap())
     });

@@ -3,10 +3,10 @@
 
 //! Starts sessions and brings their panes forward.
 
-use super::{No, Reply};
+use super::{No, Reply, models};
 use crate::rex_link::{self, NewPane, Opened, OurGroup};
 use crate::state::DaemonState;
-use crate::state::rex_panes::LABEL;
+use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -89,19 +89,22 @@ pub(crate) async fn start(
     key: String,
     prompt: String,
     family: Family,
-    choice: Choice,
+    mut choice: Choice,
 ) -> Reply {
-    let home = || state.effective_home_dir().to_string_lossy().into_owned();
+    let folder = choice.folder.take();
+    let folder = folder.unwrap_or_else(|| models::last_folder(state));
+    choice.folder = Some(folder.clone());
     let new = NewSession {
         key,
         prompt,
         title: None,
         family,
         effort: choice.effort,
-        folder: choice.folder.unwrap_or_else(home),
+        folder,
         mission: None,
     };
     let id = begin(state, new).await?;
+    models::started(state, &choice);
     Ok(HomeReply::Started { id })
 }
 
@@ -153,10 +156,13 @@ pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String
         if known.as_ref().is_some_and(TaskRecord::has_launch_evidence) {
             return Ok(id);
         }
+        let family = new.family;
         let mut task = record(&state, id, new).await?;
         if let Some(key) = known.as_ref().and_then(|known| known.facets.get(OPENING)) {
             task.facets.insert(OPENING.into(), key.clone());
         }
+        // A model that is used up or signed out must not start as another one.
+        models::launch(&state, family)?;
         rex_link::ready(&state).await?;
         if known.is_some() {
             // Rex refused the first try. The person may have changed the prompt since.
@@ -219,13 +225,12 @@ async fn record(state: &DaemonState, id: String, new: NewSession) -> Result<Task
         (Started::FACET.to_owned(), json!(started)),
         // The model belongs to one client, so the wrapper stays with it.
         ("vapor.initial_provider".to_owned(), true.into()),
-        (LABEL.to_owned(), json!([rex_link::label(&title)])),
     ]);
     if let Some((mission, role)) = &new.mission {
         facets.insert(missions::FACET.into(), missions::facet(mission, *role));
     }
     let now = DaemonState::now_secs();
-    Ok(TaskRecord {
+    let mut task = TaskRecord {
         id,
         title,
         prompt: new.prompt,
@@ -253,7 +258,9 @@ async fn record(state: &DaemonState, id: String, new: NewSession) -> Result<Task
         attention: None,
         origin: TaskOrigin::Dispatch,
         facets,
-    })
+    };
+    task.facets.insert(LABEL.into(), json!(given_labels(&task)));
+    Ok(task)
 }
 
 /// Opens the pane of a session whose record is written. The record has the key, so Rex opens
@@ -281,7 +288,7 @@ async fn launch(state: &DaemonState, task: &TaskRecord, instead: Option<String>)
             Some(_) => OurGroup::Missions,
             None => OurGroup::Sessions,
         },
-        title: task.title.clone(),
+        title: pane_label(task),
         folder: task.cwd.clone(),
         command: state.rex_client().session_command(&task.id, client),
     };
@@ -390,6 +397,7 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
         task.facets.insert(RESUME_FACET.into(), resume);
     }
     task.facets.insert(OPENING.into(), key.into());
+    task.facets.insert(LABEL.into(), json!(given_labels(task)));
     task.state = TaskState::Launching;
     task.headline.clear();
     task.attention = None;

@@ -265,7 +265,7 @@ async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
     assert_eq!(asked.kind, NeedKind::Question);
     assert_eq!(asked.client, Some(Client::Codex));
     assert_eq!(labels(&asked.reply), ["Redis", "Postgres", "Dismiss"]);
-    assert_eq!(waiting(&state), HashSet::from([one]));
+    assert_eq!(asked.session, Some(one));
 
     for (seen, given) in [
         ("0", Given::One("0".into())),

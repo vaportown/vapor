@@ -96,12 +96,14 @@ impl Marked {
         if self.text[..first.end].width() < room {
             return 0;
         }
-        // The words before a match say what it is about.
-        let before = &self.text[..first.start];
+        // The words before a match say what it is about. They get a third of the line, and
+        // more when little follows.
+        let (before, rest) = self.text.split_at(first.start);
+        let space = (room / 3).max(room.saturating_sub(rest.width() + 1));
         before
             .split_word_bound_indices()
             .rev()
-            .take_while(|(at, _)| before[*at..].width() <= room / 3)
+            .take_while(|(at, _)| before[*at..].width() <= space)
             .filter(|(_, word)| !word.trim().is_empty())
             .last()
             .map_or(first.start, |(at, _)| at)
@@ -136,6 +138,7 @@ mod tests {
             line("lock", 40),
             "…the upload [lock], so only one of them writes."
         );
+        assert_eq!(line("writes", 40), "…lock, so only one of them [writes].");
         // There is no room for words before it.
         assert_eq!(line("lock", 4), "…[lock], so only one of them writes.");
         assert_eq!(line("", 4).len(), "Chapter 4 of 4. ".len() + 67);
