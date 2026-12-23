@@ -6,11 +6,8 @@
 
 use super::{
     CompletedTurnRead, FailureReader, LivePty, Pace, PendingHandoff, PromptDelivery, ProviderKind,
-    PtyEvent, RecoveryOutcome, ScreenView, SessionActivity, at_work, codex, codex_completed_turn,
-    health::{RecoveryWatch, Switch, SwitchReceipt},
-    is_limit_state, offers_paid_usage, read_turn_tail,
-    stage::TranscriptRevision,
-    typed_input, unix_ms,
+    PtyEvent, ScreenView, SessionActivity, at_work, codex, codex_completed_turn, is_limit_state,
+    offers_paid_usage, read_turn_tail, stage::TranscriptRevision, typed_input, unix_ms,
 };
 use std::path::Path;
 use std::sync::mpsc;
@@ -24,12 +21,10 @@ pub(super) enum Notice {
 }
 
 pub(super) struct DeliveryCheck {
-    watch: RecoveryWatch,
     next: Instant,
     updates: TranscriptWatch,
     notify: Instant,
     expires: Option<Instant>,
-    receipt: Option<SwitchReceipt>,
     warned: bool,
 }
 
@@ -133,53 +128,40 @@ impl DeliveryCheck {
     /// Only a single handoff may be associated with a later response. A
     /// second queued prompt would make attribution ambiguous.
     pub(super) fn after(
-        mut watch: RecoveryWatch,
-        timing: &mut Switch<'_>,
         delivery: PromptDelivery,
         active: &LivePty,
         pace: Pace,
         single: bool,
     ) -> Option<Box<Self>> {
-        use RecoveryOutcome::*;
+        let sent = matches!(
+            delivery,
+            PromptDelivery::Sent { .. } | PromptDelivery::Unconfirmed
+        );
+        if !single || !sent || seen_on_screen(active, &ScreenView::read(active)).is_some() {
+            return None;
+        }
         let now = Instant::now();
-        timing.delivery(delivery);
-        let outcome = match delivery {
-            PromptDelivery::Limited { .. } | PromptDelivery::PaidAfterEnter => Limited,
-            PromptDelivery::PersonTook { .. } => Withdrawn,
-            PromptDelivery::LeftInEditor => Failed,
-            PromptDelivery::EditorChanged { .. } | PromptDelivery::Refused(_) => Withheld,
-            PromptDelivery::Withheld { .. } if offers_paid_usage(&active.screen) => Limited,
-            PromptDelivery::Withheld { .. } => Withheld,
-            PromptDelivery::Sent { .. } | PromptDelivery::Unconfirmed => {
-                let view = ScreenView::read(active);
-                if let Some(outcome) = screen_outcome(active, &view) {
-                    if single {
-                        timing.observed(outcome);
-                    }
-                    outcome
-                } else if single {
-                    watch.note(Submitted, now);
-                    let notify = now + pace.answer_grace * 2;
-                    return Some(Box::new(Self {
-                        watch,
-                        next: now,
-                        updates: TranscriptWatch::default(),
-                        notify,
-                        expires: Some(notify + pace.idle_recheck * 4),
-                        receipt: timing.await_receipt(),
-                        warned: false,
-                    }));
-                } else {
-                    Unconfirmed
-                }
-            }
-        };
-        watch.note(outcome, now);
-        None
+        let notify = now + pace.answer_grace * 2;
+        Some(Box::new(Self {
+            next: now,
+            updates: TranscriptWatch::default(),
+            notify,
+            expires: Some(notify + pace.idle_recheck * 4),
+            warned: false,
+        }))
     }
 }
 
-fn screen_outcome(active: &LivePty, view: &ScreenView) -> Option<RecoveryOutcome> {
+/// What the screen says about a handoff that was sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// The client is at work.
+    Working,
+    /// A limit or a question is on screen, whether or not the handoff arrived.
+    Interrupted,
+}
+
+fn seen_on_screen(active: &LivePty, view: &ScreenView) -> Option<Seen> {
     if !active.output_current()
         || !active.screen.frame_complete()
         || !active.screen.drawn_since_resize()
@@ -187,7 +169,7 @@ fn screen_outcome(active: &LivePty, view: &ScreenView) -> Option<RecoveryOutcome
         return None;
     }
     if is_limit_state(view.classification).is_some() || offers_paid_usage(&active.screen) {
-        Some(RecoveryOutcome::Limited)
+        Some(Seen::Interrupted)
     } else if view.dialog.is_some() {
         // The panel takes priority in the status bar. Its appearance
         // proves neither delivery nor withdrawal. Keep looking for a
@@ -198,9 +180,9 @@ fn screen_outcome(active: &LivePty, view: &ScreenView) -> Option<RecoveryOutcome
         || view.approval.is_some()
         || active.native_activity() == SessionActivity::NeedsYou
     {
-        Some(RecoveryOutcome::Withdrawn)
+        Some(Seen::Interrupted)
     } else if at_work(view.classification) || active.native_activity() == SessionActivity::Working {
-        Some(RecoveryOutcome::Started)
+        Some(Seen::Working)
     } else {
         None
     }
@@ -238,18 +220,6 @@ pub(super) fn handoff_verification_pending(pending: Option<&PendingHandoff>) -> 
 }
 
 impl PendingHandoff {
-    pub(super) fn finish_check(&mut self, outcome: RecoveryOutcome) {
-        if let Some(mut check) = self.check.take() {
-            let now = Instant::now();
-            if outcome == RecoveryOutcome::Started
-                && let Some(receipt) = check.receipt
-            {
-                receipt.confirm(now);
-            }
-            check.watch.note(outcome, now);
-        }
-    }
-
     /// Allow a slow writer to catch up even after displaying the saved
     /// handoff. Never paste again or interpret another turn as a receipt.
     pub(super) fn verify(
@@ -265,19 +235,18 @@ impl PendingHandoff {
         };
         let warned = check.warned;
         if check.expires.is_some_and(|expires| now >= expires) {
-            check.watch.overdue(now);
             check.expires = None;
         }
         // After the ordinary window a spinner alone may belong to a later
         // turn. Only a matching transcript can confirm delivery. Keep
         // a full idle recheck even when no revision change was visible.
         let overdue = check.expires.is_none();
-        let mut outcome = screen_outcome(active, view)
-            .filter(|seen| !overdue || *seen != RecoveryOutcome::Started);
+        let mut settled =
+            seen_on_screen(active, view).is_some_and(|seen| !overdue || seen != Seen::Working);
         // The client can repaint a stale copy of the draft even after
         // logging the answer. An exact receipt is sufficient to close this
         // observation. The independent editor checks still govern all input.
-        if outcome.is_none()
+        if !settled
             && active.output_current()
             && ((overdue && check.updates.changed(reader, active.last_change, now, pace))
                 || now >= check.next)
@@ -301,11 +270,11 @@ impl PendingHandoff {
                 && turn.user_prompt.as_deref()
                     == Some(typed_input::join_lines(&self.bundle.continuation_prompt).as_str())
             {
-                outcome = Some(RecoveryOutcome::Started);
+                settled = true;
             }
         }
-        if let Some(outcome) = outcome {
-            self.finish_check(outcome);
+        if settled {
+            self.check = None;
             return if warned {
                 Notice::Clear
             } else {

@@ -22,6 +22,7 @@ env:
   CARGO_TERM_COLOR: always
   PYTHONDONTWRITEBYTECODE: "1"
 
+# One run shows every failure, so a step also runs when an earlier one has failed.
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -50,6 +51,7 @@ jobs:
         run: bash scripts/ci.sh restore "$GITHUB_JOB"
       - run: bash scripts/verify-repo.sh
       - name: Check dependency advisories, licenses, bans, and sources
+        if: ${{ !cancelled() }}
         run: |
           version=0.22.2
           tool="cargo-deny-$version-x86_64-unknown-linux-musl"
@@ -61,7 +63,9 @@ jobs:
           tar -xzf "$stage/deny.tar.gz" -C "$stage" --strip-components=1 "$tool/cargo-deny"
           "$stage/cargo-deny" --log-level warn --all-features check advisories licenses bans sources
       - run: cargo fmt --all -- --check
+        if: ${{ !cancelled() }}
       - &clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - &pack
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -86,6 +90,7 @@ jobs:
       - *restore
       - run: cargo test --locked --workspace --doc
       - name: Time the workspace tests after compilation
+        if: ${{ !cancelled() }}
         run: |
           cargo test --locked --workspace --all-targets --no-run
           sync
@@ -94,10 +99,10 @@ jobs:
 
           with open("budgets.json") as file:
               limit = json.load(file)["budgets"]["workspace_test_ms"]["max"]
-          # Retry a slow run on a busy host. A failed test stops the job at once.
+          # Retry a slow run on a busy host, but not a failed one.
           for _ in range(3):
               start = time.monotonic()
-              subprocess.run(["cargo", "test", "--locked", "--workspace", "--all-targets", "--quiet"], check=True)
+              subprocess.run(["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-fail-fast", "--quiet"], check=True)
               elapsed = (time.monotonic() - start) * 1000
               print(f"Workspace tests took {elapsed:.1f} ms (limit {limit} ms).", flush=True)
               if elapsed <= limit:
@@ -106,8 +111,10 @@ jobs:
               raise SystemExit("All three runs exceeded the workspace test budget.")
           PY
       - &long
+        if: ${{ !cancelled() }}
         run: bash scripts/long-tests.sh
       - name: Check idle inhibition and cleanup after process exit
+        if: ${{ !cancelled() }}
         run: |
           cargo build --locked -p vapor-os --example qualify_keep_awake
           python3 scripts/test-keep-awake.py target/debug/examples/qualify_keep_awake
@@ -122,9 +129,11 @@ jobs:
       - *rust
       - *restore
       - *clippy
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --no-fail-fast
+        if: ${{ !cancelled() }}
       - *long
       - name: Upgrade over a running daemon
+        if: ${{ !cancelled() }}
         run: python3 scripts/test-install.py scripts/install.sh target/debug/vapord
       - *pack
       - *save
@@ -139,12 +148,15 @@ jobs:
           components: llvm-tools-preview
       - run: bash specs/check.sh
       - run: python3 -B specs/rotation-replay.py
+        if: ${{ !cancelled() }}
       - name: Audit the Lean proofs and compare the oracle with Rust
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           bash proofs/check.sh
       - run: python3 -IB proofs/check-routing-coverage.py
+        if: ${{ !cancelled() }}
 
   kani:
     runs-on: ubuntu-latest
