@@ -15,7 +15,7 @@ use crate::fit::{self, Token};
 use crate::tiles;
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, Form, From, Ground, HEAD, Head, Key, Line, Part, Piece, Stick,
-    Tap, Then, Tone, Which, age, cut, wrap,
+    Tap, Then, Tone, Which, age, wrap,
 };
 use crate::voice::{State, Voice};
 use serde_json::Value;
@@ -23,8 +23,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
-    Answer, Client, Given, Home, HomeReply, HomeRequest, Login, Moment, Need, NeedKind, Refusal,
-    Reply, Secs, Session, SessionState,
+    Answer, Given, Home, HomeReply, HomeRequest, Login, Moment, Need, NeedKind, Refusal, Reply,
+    Secs, Session, SessionState,
 };
 
 /// The daemon's name for an answer in the person's own words.
@@ -496,26 +496,11 @@ fn login<'a>(need: &Need, home: &'a Home) -> Option<&'a Login> {
     logins.find(|login| session.login.as_ref() == Some(&login.id))
 }
 
-/// The client and the login in a few letters, such as `Cdx·ann`.
-fn who(need: &Need, home: &Home) -> Token {
-    let client = need.client.map_or("", |client| match client {
-        Client::Claude => "Cld",
-        Client::Codex => "Cdx",
-        Client::Antigravity => "Agy",
-        Client::OpenCode => "Opn",
-    });
-    // An earlier daemon sends no code.
-    let code = login(need, home).map(|login| match &*login.code {
-        "" => cut(login.name.split('@').next().unwrap_or_default(), 6),
-        code => code.to_owned(),
-    });
-    match code {
-        Some(code) => {
-            let word = Token::new(Tone::Dim, format!("{client}·{code}"));
-            word.or(3, code).or(5, "")
-        }
-        None => Token::new(Tone::Dim, client).or(5, ""),
-    }
+/// Who asks, for the right end of a row. What Vapor itself asks about a login has no client.
+fn who(need: &Need, home: &Home, cx: &Cx) -> [Token; 2] {
+    let account = |client| tiles::account(client, login(need, home), cx);
+    let nobody = || [Token::none(), Token::none()];
+    need.client.map_or_else(nobody, account)
 }
 
 /// How long an item has waited, or when its asker stops waiting. The cells are those of the
@@ -534,15 +519,16 @@ fn wait(need: &Need, now: Secs) -> (Piece, usize) {
 }
 
 /// The first row of an item: its sign, these words, and at the right who asks and for how long.
-fn title(need: &Need, words: Vec<Token>, who: Token, cx: &Cx) -> Line {
+fn title(need: &Need, words: Vec<Token>, who: [Token; 2], cx: &Cx) -> Line {
     let (wait, most) = wait(need, cx.now);
     let spare = most.saturating_sub(wait.width());
     let width = usize::from(cx.width + INDENT).saturating_sub(spare);
     let left = std::iter::once(Token::of(sign(need))).chain(words);
+    let right = who.into_iter().chain([Token::of(wait)]);
     Line {
         key: key(need),
         tap: Some(item(need)),
-        ..fit::line(left.collect(), vec![who, Token::of(wait)], width as u16)
+        ..fit::line(left.collect(), right.collect(), width as u16)
     }
 }
 
@@ -558,7 +544,7 @@ fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
     let words = Token::title(Tone::Title, &need.from, least(need, cx)).gap(" ");
     let mut lines = vec![Line {
         asks: true,
-        ..title(need, vec![words], who(need, home), cx)
+        ..title(need, vec![words], who(need, home, cx), cx)
     }];
     let cut = lines[0].left.iter_mut().find_map(|piece| match piece {
         Piece::Text { text, tone, .. } if *tone == Tone::Title => Some(text),
@@ -579,11 +565,15 @@ fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
 /// An item that isn't open: its title, and its first words where there is room.
 fn peek(need: &Need, home: &Home, cx: &Cx) -> Line {
     let first = need.text.lines().next().unwrap_or_default();
+    // A sentence about a login begins with its name, which stands there already.
+    let rest = first.strip_prefix(&*need.from);
+    let rest = rest.filter(|rest| need.session.is_none() && rest.starts_with(' '));
+    let first = rest.map_or(first, str::trim_start);
     let words = vec![
         Token::title(Tone::Text, &need.from, least(need, cx)).gap(" "),
         Token::title(Tone::Dim, first, first.width().min(8)).or(1, ""),
     ];
-    title(need, words, who(need, home), cx)
+    title(need, words, who(need, home, cx), cx)
 }
 
 /// A row of what an item says.
@@ -1377,7 +1367,8 @@ impl Part for Queue {
         let title = Token::title(Tone::Title, &need.from, least);
         let wait = Token::of(wait(need, cx.now).0);
         let head = Head::about(sign(need), vec![title]);
-        Some(head.right(vec![who(need, home), wait]))
+        let right = who(need, home, cx).into_iter().chain([wait]);
+        Some(head.right(right.collect()))
     }
 
     fn preview(&self, name: &str, home: &Home, cx: &Cx) -> Vec<Line> {
