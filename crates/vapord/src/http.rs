@@ -34,7 +34,7 @@ use crate::logins::{By, ByThePerson};
 use crate::state::{DaemonState, DispatchError, FocusError, RemoveAccountStateError};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_HOLD_REASON: &str = "held by operator";
+pub(crate) const DEFAULT_HOLD_REASON: &str = "held by operator";
 
 /// Share the typed slice decoder with the CLI. Keep duplicate fields for
 /// Serde to reject and keep private payload fragments out of error replies.

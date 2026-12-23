@@ -26,6 +26,8 @@ The installer fetches a [published release](https://github.com/vaportown/vapor/r
   sh -c "${setup:?}" sh --open)
 ```
 
+The installer checks the release against the withdrawal list from vapor.town. If it can't read the list, try again later. It downloads the archive and its SHA-256 checksum over HTTPS and checks that they match. The first install relies on those checks. Later, `vapor update` verifies the release manifest's signature.
+
 The default install directory is `~/.local/bin`. If your shell cannot find Vapor, run `export PATH="$HOME/.local/bin:$PATH"` and try `vapor --version`.
 
 ## Quickstart
@@ -46,7 +48,7 @@ A harness is a client profile Vapor can use to start a session. Two profiles sig
 
 ### Start a session
 
-Open a Rex pane in your project folder and run `vapor`. In the Rex screen, press Tab to choose a client, model, and effort. Check the folder under the prompt before pressing Enter. Rex keeps the order of your groups, tabs, and panes.
+Open a Rex pane in your project folder and run `vapor`. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. In the Rex screen, press Tab to choose a client, model, and effort. Check the folder under the prompt before pressing Enter. Rex keeps the order of your groups, tabs, and panes.
 
 - **Needs you** shows the first request. Read it before sending an answer. If Vapor cannot identify the choices, open the pane. You can also [answer a question from another terminal](docs/notifications.md).
 - **Sessions** lets you return to a pane or [search titles and chapter summaries](docs/prompt-history.md).
