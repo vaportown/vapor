@@ -375,6 +375,8 @@ pub enum How {
     Group,
     /// The client ended and reported no error.
     Quit,
+    /// The wrapper failed before it attached to this opening.
+    LaunchFailed(String),
     Crashed(String),
     /// The pane went away with its Rex server.
     Lost,
@@ -1027,10 +1029,13 @@ impl<'a> Work<'a> {
                 self.group_closed();
             }
             How::Quit => chat.dealt = true,
-            How::Crashed(_) | How::Lost if active => {
+            How::LaunchFailed(_) | How::Crashed(_) | How::Lost if active => {
                 chat.dealt = true;
                 let turn = session.and_then(|s| s.turn.as_ref()).map(|(id, _)| id);
-                if turn.is_some() && turn != chat.turn.as_ref() {
+                if !matches!(how, How::LaunchFailed(_))
+                    && turn.is_some()
+                    && turn != chat.turn.as_ref()
+                {
                     chat.tries = 0;
                     chat.turn = turn.cloned();
                 }
@@ -1039,7 +1044,7 @@ impl<'a> Work<'a> {
                 self.open_chat();
             }
             // A paused mission starts nothing. It deals with this when it goes on.
-            How::Crashed(_) | How::Lost => {}
+            How::LaunchFailed(_) | How::Crashed(_) | How::Lost => {}
         }
     }
 
@@ -1124,6 +1129,8 @@ impl<'a> Work<'a> {
     fn report(&mut self, i: usize, session: &SeenSession) {
         let over = match session.doing {
             Doing::Idle { since } => passed(self.view.now, since, REST),
+            // A failed resume can still show the previous pane's conversation.
+            Doing::Closed(How::LaunchFailed(_)) => false,
             Doing::Closed(_) => true,
             _ => false,
         };
@@ -1226,6 +1233,7 @@ impl<'a> Work<'a> {
         let why = match how {
             How::Person => Why::Closed,
             How::Group => Why::Group,
+            How::LaunchFailed(why) => return self.failed(i, why),
             How::Quit if owes => Why::Finished,
             // Nothing is lost when its work was done.
             _ if !owes && worker.tell.is_none() => Why::Finished,

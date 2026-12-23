@@ -1320,6 +1320,20 @@ fn a_crashed_chat_comes_back_once_then_as_a_new_one() {
 }
 
 #[test]
+fn an_old_chat_turn_cannot_reset_the_count_of_failed_resumes() {
+    let mut bed = Bed::checked();
+    bed.manager.chat.tries = 1;
+    bed.does(
+        CHAT,
+        Doing::Closed(How::LaunchFailed("No client started".into())),
+    );
+    bed.session(CHAT).turn = Some(("old".into(), "Done.".into()));
+    bed.look();
+    assert_eq!(bed.manager.chat.tries, 2);
+    assert!(bed.manager.chat.opening.as_ref().unwrap().fresh);
+}
+
+#[test]
 fn a_chat_that_the_person_quits_stays_closed() {
     for new_pane in [false, true] {
         let mut bed = Bed::checked();
@@ -1353,6 +1367,24 @@ fn sessions_that_went_away_with_rex_come_back() {
     ];
     assert_eq!(bed.todo(), both);
     assert_eq!(bed.worker("w1").failed, 0);
+}
+
+#[test]
+fn a_failed_resume_cannot_finish_work_with_an_old_turn() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.does(W1, Doing::Closed(How::Lost));
+    bed.look();
+    let key = bed.worker("w1").key.clone();
+    bed.does(
+        W1,
+        Doing::Closed(How::LaunchFailed("No client started".into())),
+    );
+    bed.session(W1).turn = Some(("old".into(), "Done.".into()));
+    bed.opened(&key, Pane::Asked(W1.into()));
+    assert_eq!(bed.count(EntryKind::Result), 0);
+    assert_eq!(bed.worker("w1").failed, 1);
+    assert_eq!(bed.worker("w1").say.as_deref(), Some(CARRY_ON));
 }
 
 #[test]

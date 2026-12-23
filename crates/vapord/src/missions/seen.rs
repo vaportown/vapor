@@ -177,17 +177,19 @@ fn opencode(task: &TaskRecord) -> bool {
 }
 
 fn doing(task: &TaskRecord, since: Secs) -> Doing {
+    let reason = |fallback: &str| match task.headline.trim().trim_end_matches('.') {
+        "" => fallback.to_owned(),
+        why => why.to_owned(),
+    };
     let how = match (ended(task), task.state) {
         (Some(Ended::Closed), _) => How::Person,
         (Some(Ended::GroupClosed), _) => How::Group,
-        (Some(Ended::Lost), _) => How::Lost,
-        (_, TaskState::Failed) => {
-            let why = task.headline.trim().trim_end_matches('.');
-            How::Crashed(match why {
-                "" => "its client ended with an error".into(),
-                why => why.into(),
-            })
+        // A failed resume keeps the lost marker so the conversation can be reopened.
+        (_, TaskState::Failed) if task.session_id.is_none() => {
+            How::LaunchFailed(reason("its client didn't start"))
         }
+        (Some(Ended::Lost), _) => How::Lost,
+        (_, TaskState::Failed) => How::Crashed(reason("its client ended with an error")),
         (Some(Ended::Exited), _) | (None, TaskState::Exited) => How::Quit,
         (None, state) => {
             return match (task.attention.as_ref().map(|a| a.kind), state) {
@@ -220,4 +222,27 @@ fn landing(task: &TaskRecord) -> Option<(String, String)> {
         text = format!("{text}: {detail}");
     }
     Some((format!("{pr}/{phase}/{detail}"), text))
+}
+
+#[test]
+fn a_failed_start_or_resume_is_distinct_from_losing_a_running_session() {
+    use vapor_proto::{LOST_FACET, RESUME_FACET, SessionId};
+
+    let mut task = super::bench::task("m-1-w1");
+    task.state = TaskState::Failed;
+    task.headline = "No client started.".into();
+    let failed = Doing::Closed(How::LaunchFailed("No client started".into()));
+    assert_eq!(doing(&task, 0), failed);
+
+    task.facets
+        .insert(RESUME_FACET.into(), serde_json::json!({"id": "old"}));
+    task.facets
+        .insert(LOST_FACET.into(), serde_json::json!({"at": 1}));
+    assert_eq!(ended(&task), Some(Ended::Lost));
+    assert_eq!(doing(&task, 0), failed);
+
+    task.session_id = Some(SessionId("attached".into()));
+    assert_eq!(doing(&task, 0), Doing::Closed(How::Lost));
+    task.facets.remove(LOST_FACET);
+    assert!(matches!(doing(&task, 0), Doing::Closed(How::Crashed(_))));
 }
