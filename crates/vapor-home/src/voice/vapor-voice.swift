@@ -260,11 +260,12 @@ func listen(_ path: String?, _ orders: AsyncStream<Order>, _ changed: @escaping 
     let transcriber = DictationTranscriber(locale: locale, preset: .progressiveLongDictation)
     try await fetch(transcriber, locale, orders)
 
-    // Alone, the recognizer writes "no" or "yes" where nobody speaks after a pause, and Enter
-    // would start with that. A Mac without the detector goes on without it, and loads nothing.
+    // Alone, the recognizer writes "no" or "yes" where nobody speaks, and Enter would send that.
+    // The detector prevents it. macOS brings it along, and without it nothing listens.
     let detector = SpeechDetector()
-    var modules: [any SpeechModule] = [transcriber]
-    if await AssetInventory.status(forModules: [detector]) == .installed { modules.append(detector) }
+    guard await AssetInventory.status(forModules: [detector]) == .installed
+    else { throw Why.other }
+    let modules: [any SpeechModule] = [transcriber, detector]
     guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules)
     else { throw Why.other }
     let (input, feed) = AsyncStream<AnalyzerInput>.makeStream()

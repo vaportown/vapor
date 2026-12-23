@@ -1,15 +1,15 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Speaking a prompt. A small program beside Vapor listens and turns speech into words, and
-//! this file is the only one that talks to it.
+//! Speaking a prompt or an answer. A small program beside Vapor listens and turns speech into
+//! words, and this file is the only one that talks to it.
 //!
 //! Nothing here draws, and nothing here listens by itself: only [`Voice::start`] and
 //! [`Voice::resume`] open the microphone, and both follow a key that the person pressed. No
 //! sound reaches this process. It gets words, and how loud it is.
 //!
-//! The prompt reads [`Voice::now`] when it draws. Vapor calls `changed` when there is
-//! something new, and there the prompt takes [`Voice::heard`].
+//! The part with the text field reads [`Voice::now`] when it draws. Vapor calls its `changed`
+//! when there is something new, and there the part takes [`Voice::heard`].
 //!
 //! The program runs only as long as its input is open. So it ends with the pane and with the
 //! screen, also when one of them crashes.
@@ -37,7 +37,7 @@ const LONGEST: u64 = 64 * 1024;
 /// The Mac slept when the clock on the wall is ahead by this much.
 const NAP: Duration = Duration::from_secs(5);
 
-/// What changes the text of the prompt.
+/// What changes the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Heard {
     /// Words that stay. They take the place of the draft. [`fitted`] adds the spaces, and one
@@ -279,9 +279,9 @@ impl Talk {
     fn lose(&mut self) -> bool {
         self.fail(match self.now.state {
             State::Starting => "Voice didn't start. Press F2 to try again.",
-            // A prompt that lacks its last words must not start a session.
+            // Without its last words, a text must not go out by itself.
             State::Finishing => {
-                "The last words may be wrong or missing. Read the prompt before you start it."
+                "The last words may be wrong or missing. Read the text before you press Enter."
             }
             _ => "Voice stopped. Press F2 to go on.",
         })
@@ -341,7 +341,7 @@ impl Talk {
                 return self.moved(at);
             }
             // The recognizer never confirmed this draft. In silence it may guess a "no" at its end,
-            // and no session may start with that unread.
+            // which must neither start a session nor answer a question unread.
             (Line::Over, _) if !self.now.draft.is_empty() => return self.lose(),
             (Line::Over, _) => return self.end(Heard::Over),
             (Line::Failed { why }, _) => {
@@ -463,7 +463,7 @@ type Program = Box<dyn Fn() -> Result<Command, String> + Send + Sync>;
 
 struct Shared {
     talk: Mutex<Talk>,
-    /// Makes the loop call the prompt's `changed`. Any thread may do it, and nobody does it
+    /// Makes the loop call the part's `changed`. Any thread may do it, and nobody does it
     /// while they hold `talk`.
     wake: Box<dyn Fn() + Send + Sync>,
     /// None in a test, where the lines come from [`Voice::say`].
@@ -599,7 +599,8 @@ impl Drop for Held {
     }
 }
 
-/// The one voice of a screen. A copy is the same voice.
+/// The voice of one text field. A copy is the same voice, and what one of them takes, the other
+/// doesn't get. So a second field needs its own.
 #[derive(Clone)]
 pub struct Voice(Arc<Held>);
 
@@ -610,7 +611,7 @@ impl fmt::Debug for Voice {
 }
 
 impl Voice {
-    /// `wake` makes the loop call the prompt's `changed`, as `Event::Learned` does.
+    /// `wake` makes the loop call the part's `changed`, as `Event::Learned` does.
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self::with(Some(Box::new(program::command)), wake, Limits::default())
     }
@@ -741,7 +742,7 @@ impl Voice {
         }
     }
 
-    /// Stop at once and forget what the prompt hasn't taken yet. Nothing follows.
+    /// Stop at once and forget what the part hasn't taken yet. Nothing follows.
     pub fn cancel(&self) {
         self.0.shared.cancel();
     }
@@ -970,7 +971,7 @@ mod tests {
         talk.take(line(r#"{"is":"level","level":3}"#), after(3000));
         assert!(!talk.late(after(3499), &limits));
         assert!(talk.late(after(3500), &limits));
-        let why = "The last words may be wrong or missing. Read the prompt before you start it.";
+        let why = "The last words may be wrong or missing. Read the text before you press Enter.";
         let words = |text: &str| Heard::Words(text.into());
         let all = [
             words("Open the folder,"),
@@ -990,7 +991,7 @@ mod tests {
         let [Heard::Words(words), Heard::Failed(why)] = &heard[..] else {
             panic!("{heard:?}");
         };
-        assert!(words == "no" && why.contains("Read the prompt"), "{why}");
+        assert!(words == "no" && why.contains("Read the text"), "{why}");
 
         // Mostly it takes such a word back.
         let voice = listening();
@@ -1324,7 +1325,7 @@ mod tests {
     }
 
     /// Alone, Apple's recognizer writes "no" and "yes" where nobody speaks, and then Enter would
-    /// start a session with a word that nobody said. Without the detector, 17 of 20 runs failed.
+    /// start a session or answer a question with it. Without the detector, 17 of 20 runs failed.
     #[cfg(voice_inside)]
     #[test]
     fn pauses_in_a_quiet_room_before_enter_add_no_word() {

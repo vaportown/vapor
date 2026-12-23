@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The daemon goes away and comes back. No session may notice."""
-import json
+import json, time
 
 from home import comes, until
 from journeys import journey
@@ -79,3 +79,30 @@ def asked_while_away(home):
     answers = [r["client"] for r in home.calls("answered") if r["command"] == "make check"]
     answers.extend(r["client"] for r in home.calls("hook") if r["allow"])
     home.check(sorted(answers) == ["claude", "codex"], f"the clients got these answers: {answers}")
+
+
+@journey("approvals.judge", "queue.answer-once", limit=120, new=True)
+def allowed_while_away(home):
+    """The person allows a request while the daemon is away. Claude Code's hook still waits, and no judge gets the request."""
+    home.login("claude")
+    home.begin()
+    home.set("judge", [{"when": "make check", "decision": "approve", "rationale": "It runs the tests of this folder."}])
+    home.plan(**{"Run the tests": [["work", 8], ["run", "make check", "See whether they pass"], ["say", "All of them pass."]]})
+    me = home.screen()
+    session = home.start_session("Run the tests", "opus")
+    home.client("Run the tests")
+    home.act(do="open", session=session)
+    home.stop("vapord")
+    until(lambda: home.client("Run the tests")["state"] == "menu", "the client doesn't ask", 20)
+    home.front("make check")
+    time.sleep(1)  # A person reads it first.
+    home.app.key("enter")
+    until(lambda: home.client("Run the tests")["state"] == "idle", "the client didn't take the yes")
+    home.start_daemon()
+    me.misses("The daemon isn't running")
+    # Left alone it would wait for a minute.
+    until(lambda: home.calls("hook unheard"), "the daemon doesn't answer the hook", 30)
+    asked = [r for r in home.calls("manager turn") if "whether Vapor approves a coding agent" in r["prompt"]]
+    home.check(not asked, "a judge got the request that the person had allowed")
+    states = [r["state"] for r in json.loads(home.ask(f"/v1/tasks/{session}/approvals"))["approvals"]]
+    home.check(states == ["answered"], f"the record of the request says {states}")
