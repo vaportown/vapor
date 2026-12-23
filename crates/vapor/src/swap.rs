@@ -7,6 +7,7 @@
 mod admission;
 use admission::{AdmissionResult, StartQuestion, StartupRetry, wait_for_replacement_admission};
 mod agy_opus;
+mod answered;
 mod availability;
 mod context;
 pub(crate) mod handover;
@@ -720,6 +721,8 @@ struct LivePty {
     /// How long a refusal must stand beside reported work before it is taken for the limit.
     limit_background_grace: Duration,
     reported: Option<ReportedStatuses>,
+    /// Set from Vapor's own answer to a question until the client's report of it is over.
+    answered: Cell<Option<answered::Answered>>,
     /// A full reset withdrew screen-based questions since the last supervision pass.
     screen_reset: bool,
     /// Set while nobody has asked this client for anything since it opened a conversation:
@@ -1194,6 +1197,7 @@ impl LivePty {
             declinable: Cell::new(None),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
+            answered: Cell::new(None),
             screen_reset: false,
             opening_history: None,
             blocked_handoff: None,
@@ -1325,6 +1329,9 @@ impl LivePty {
     ) -> io::Result<bool> {
         let result = self.send_keys_if(key, || selection.is_none_or(MenuSelection::current));
         if key == b"\r" {
+            if matches!(result, Ok(true)) {
+                self.pressed_enter();
+            }
             self.choice_audit
                 .entered(&result, selection.map_or(0, |seen| seen.generation));
         }
@@ -1841,10 +1848,13 @@ impl LivePty {
             return Ok(None);
         };
         let step = menu.step_to_wait();
-        self.write_bytes_if(self.modes.key_for(step), || {
+        let sent = self.write_bytes_if(self.modes.key_for(step), || {
             self.output_current() && input.current()
-        })
-        .map(|sent| sent.then_some(step))
+        })?;
+        if sent && step == vapor_vt::FolderStep::Confirm {
+            self.pressed_enter();
+        }
+        Ok(sent.then_some(step))
     }
 
     fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
@@ -3792,6 +3802,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 active.resize(self.size.get());
                 view = ScreenView::read(&active);
             }
+            active.end_answered_question(Instant::now());
             let draws_again = self.look_again(&mut active, &view, &router, |client| {
                 let parked = parked_transcript_failure.as_ref();
                 (client.provider == ProviderKind::Claude && failures.child_pid.is_some())
@@ -11107,6 +11118,7 @@ mod tests {
     use super::input::{HostInput, TurnKeys};
     use super::*;
 
+    mod answered;
     mod approval_input;
     mod continuity;
     mod inbox;
@@ -13301,6 +13313,7 @@ mod tests {
             declinable: Cell::new(None),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
+            answered: Cell::new(None),
             screen_reset: false,
             opening_history: None,
             blocked_handoff: None,
