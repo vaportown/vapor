@@ -999,9 +999,11 @@ class Client:
             body, old, y = "\x1b[2J\x1b[H", [""] * h, 0
         elif self.moves and 0 < split < room < h and old[split][:9] == "▔" * 9 == lines[room][:9]:
             n = room - split
-            body, y = f"\x1b[{split + 2}H\x1b[{n}M\x1b[A\x1b[{n}L", split
+            # Two controls take the cursor up. Rex knows both, and Vapor's model of the screen only the first.
+            up = read(f"{X}/up.json", "A")
+            body, y = f"\x1b[{split + 2}H\x1b[{n}M\x1b[{up}\x1b[{n}L", split
             old = old[:split] + [""] * n + [old[split]] + old[split + 1 + n:]
-            note("moves rows", rows=n)
+            note("moves rows", rows=n, up=up)
         for i, (line, was) in enumerate(zip(lines, old)):
             if line != was:
                 same = len(os.path.commonprefix([line, was]).rstrip(" ") and os.path.commonprefix([line, was]))
