@@ -123,7 +123,9 @@ jobs:
             approval_menu_ms_p95 approval_fast_allow_ms_p95 \
             event_append_us_p95 event_append_memory_us_p95 vt_parse_mb_per_sec
 
+      # Also after a slow measurement, so one run shows both. Nothing is kept or published then.
       - name: Smoke-test the packaged native binaries
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           case "$TARGET" in
