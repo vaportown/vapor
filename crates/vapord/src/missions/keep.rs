@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use vapor_core::missions::{Folder, Manager, Room, Seen, View, Worker};
 use vapor_proto::home::{Family, Secs};
-use vapor_proto::missions::{Act, Author, MissionRecord, Status};
+use vapor_proto::missions::{Act, Author, MissionRecord};
 use vapor_store::VaporStore;
 use vapor_store::missions::{Delivery, Managed};
 
@@ -107,42 +107,33 @@ pub(crate) fn hold(state: &DaemonState, yes: bool) {
 
 /// Both direct commands and the scheduler must stop before making a step
 /// from an unreadable manager. Leave the worker sessions alone.
-pub(super) fn manager(state: &DaemonState, found: &Managed, now: Secs) -> Result<Manager, String> {
-    let why = match Manager::decode(&found.manager) {
-        Ok(mut manager) => {
-            // If a settled archive needs attention again, the person reopened and
-            // archived it between looks. The old close no longer covers its chat.
-            if found.busy && !manager.busy(found.mission.status) {
-                manager.archived = false;
-            }
-            for worker in &mut manager.workers {
-                if let (Some(session), Some(tell)) = (&worker.session, &mut worker.tell)
-                    && tell.at.is_some()
-                    && !tell.delivered
-                {
-                    let db = state.vapor_store().map_err(|e| e.to_string())?;
-                    let delivery = db.mission_delivery(session, &tell.key, now)?;
-                    tell.claimed = delivery == Delivery::Claimed;
-                    tell.delivered = delivery == Delivery::Delivered;
-                }
-            }
-            return Ok(manager);
-        }
-        Err(why) => why,
-    };
-    let mission = &found.mission;
-    if mission.status == Status::Active
-        || (mission.status == Status::Paused && mission.status_line != why)
-    {
-        let db = state.vapor_store().map_err(|e| e.to_string())?;
-        let paused = crate::home::usage::change_activity(state, &db, false, || {
-            db.pause_unreadable_manager(found, why, now)
-        })?;
-        if paused {
-            crate::home::touch(state);
+pub(super) fn manager(
+    state: &DaemonState,
+    found: &Managed,
+    now: Secs,
+) -> Result<Manager, &'static str> {
+    const DELIVERY: &str =
+        "Vapor can't read this mission's delivery records. Vapor will keep trying.";
+    let mut manager = Manager::decode(&found.manager)?;
+    // If a settled archive needs attention again, the person reopened and
+    // archived it between looks. The old close no longer covers its chat.
+    if found.busy && !manager.busy(found.mission.status) {
+        manager.archived = false;
+    }
+    for worker in &mut manager.workers {
+        if let (Some(session), Some(tell)) = (&worker.session, &mut worker.tell)
+            && tell.at.is_some()
+            && !tell.delivered
+        {
+            let db = state.vapor_store().map_err(|_| DELIVERY)?;
+            let delivery = db
+                .mission_delivery(session, &tell.key, now)
+                .map_err(|_| DELIVERY)?;
+            tell.claimed = delivery == Delivery::Claimed;
+            tell.delivered = delivery == Delivery::Delivered;
         }
     }
-    Err(why.into())
+    Ok(manager)
 }
 
 /// Starts a worker, tells it something, or stops it, for the chat or the person. Returns the

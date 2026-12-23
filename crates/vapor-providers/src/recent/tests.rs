@@ -306,7 +306,7 @@ fn antigravity(_: &Path) -> Vec<Value> {
         ),
         plans(6, "", json!([call("edit_file", one), edit("Edits", both)])),
         back(7, "DONE", "Edited."),
-        back(8, "CANCELED", "The person said no"),
+        back(8, "CANCELED", "Step was canceled"),
         plans(9, "", json!([write(false), write(true)])),
         back(10, "DONE", "Written."),
         back(11, "DONE", "Written."),
@@ -413,30 +413,116 @@ fn codex_distinguishes_declined_commands_from_failed_exits() {
     );
 }
 
+/// In the forms that the client writes. The person refused the first command. The second one ran
+/// until the turn was stopped.
 #[test]
-fn antigravity_hides_proposals_and_reports_denials_without_the_clients_instructions() {
-    let mut bench = Bench::new(ProviderKind::Antigravity);
+fn antigravity_tells_a_refused_command_from_a_stopped_one() {
     let call = |cmd: &str| json!({"name": "run_command", "args": {"CommandLine": cmd}});
     let result = |step: u64, status: &str, text: &str| json!({"type": "GENERIC", "step_index": step, "status": status, "content": text});
+    let refused = "Created At: 2026-12-22T10:00:00Z\nCompleted At: 2026-12-22T10:00:09Z\n\
+        Encountered error in step execution: permission check failed for command \"make report\": \
+        user denied permission to run command: make report.";
+    let stopped = "Created At: 2026-12-22T10:00:00Z\nCompleted At: 2026-12-22T10:02:21Z\n\
+        Step was canceled";
+    let mut bench = Bench::new(ProviderKind::Antigravity);
     bench.add(&lines(&[
         json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE",
-            "tool_calls": [call("make report"), call("make index")]}),
+            "tool_calls": [call("make report"), call("make deploy")]}),
         result(2, "WAITING", ""),
     ]));
     assert!(bench.read().is_empty());
     bench.add(&lines(&[
-        result(2, "CANCELED", "hidden"),
-        result(
-            3,
-            "ERROR",
-            "Created At: 10:00\nUser denied permission to run command: hidden",
-        ),
+        result(2, "ERROR", refused),
+        result(3, "CANCELED", stopped),
     ]));
     assert_eq!(
         bench.read(),
         [
             "Used Command make report\n!refused",
-            "Used Command make index\n!refused",
+            "Ran make deploy\n Stopped while it ran",
+        ]
+    );
+}
+
+/// Claude Code 2.1.357 begins its answer to a call that was stopped like its answer to a refused
+/// one. Only what follows says that the call ran.
+#[test]
+fn claude_code_never_calls_a_step_refused_that_was_stopped_while_it_ran() {
+    let stopped = "The user doesn't want to proceed with this tool use. The tool use was rejected \
+        (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are \
+        doing and wait for the user to tell you how to proceed. Correction to the text above: this \
+        call was stopped while running, not refused before it ran. It may have run in part or in \
+        full, and its changes may have been written. No permission prompt was involved.";
+    let ended = "[Tool call not completed: your task was stopped. The call may have run in part or \
+        in full. Run it again only if a later message tells you to continue.]";
+    let full = json!("User rejected tool use");
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[
+        calls("1", "Bash", json!({"command": "make deploy"})),
+        back("1", stopped, full.clone()),
+        calls("2", "Edit", json!({"file_path": "a.rs"})),
+        back("2", stopped, full.clone()),
+        calls("3", "Bash", json!({"command": "make tables"})),
+        back("3", ended, full),
+        // A failed command can print the client's own words.
+        calls("4", "Bash", json!({"command": "make test"})),
+        back(
+            "4",
+            "Exit code 1\nstopped while running",
+            json!("Error: Exit code 1\nstopped while running"),
+        ),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Ran make deploy\n Stopped while it ran",
+            "Edited a.rs\n Stopped while it ran",
+            "Ran make tables\n Stopped while it ran",
+            "Ran make test\n!Exit code 1\n!stopped while running",
+        ]
+    );
+}
+
+/// The client kept these from running. One that ran and failed begins with its exit code.
+#[test]
+fn claude_code_ran_no_command_that_it_blocked() {
+    let blocked = [
+        "Permission for this action was denied by the Claude Code auto mode classifier",
+        "Permission for this command was denied by a built-in Claude Code safety check",
+        "<tool_use_error>Blocked: sleep 600</tool_use_error>",
+        "[Tool call skipped: the turn paused before this call ran. Nothing refused it and it had \
+            no effects; re-run it if still needed.]",
+    ];
+    let mut bench = Bench::new(ProviderKind::Claude);
+    for (id, text) in blocked.iter().enumerate() {
+        let id = id.to_string();
+        bench.add(&lines(&[
+            calls(&id, "Bash", json!({"command": "make deploy"})),
+            back(&id, text, json!(format!("Error: {text}"))),
+        ]));
+    }
+    bench.add(&lines(&[
+        calls("skip", "Bash", json!({"command": "make deploy"})),
+        back("skip", blocked[3], Value::Null),
+    ]));
+    assert_eq!(bench.read(), ["Used Command make deploy\n!failed"; 5]);
+
+    let timeout = "Command timed out after 1m";
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[
+        calls("1", "Bash", json!({"command": "make test"})),
+        back("1", "Exit code 2", json!("Error: Exit code 2")),
+        calls("2", "Bash", json!({"command": "make report"})),
+        back("2", timeout, json!(format!("Error: {timeout}"))),
+        calls("3", "Bash", json!({"command": "make logs"})),
+        back("3", "", json!("Error: Exit code 1")),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Ran make test\n!Exit code 2",
+            "Ran make report\n!Command timed out after 1m",
+            "Ran make logs\n!Exit code 1",
         ]
     );
 }
@@ -600,7 +686,7 @@ fn antigravity_tells_what_it_did() {
         "Ran cargo test\n one\n two",
         "Ran false\n!Exit code 3",
         "Edited src/parse.rs +2 -1\n-old\n+new\n+more",
-        "Used Edit src/parse.rs\n!refused",
+        "Edited src/parse.rs\n Stopped while it ran",
         "Edited new.md +2 -0\n+a\n+b",
         "Edited new.md\n+a\n+b",
         "Used search_web parsers\n Two results",

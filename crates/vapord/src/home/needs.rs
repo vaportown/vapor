@@ -41,6 +41,7 @@ const UNSURE: &str = "Vapor couldn't tell whether your answer arrived. Open the 
 /// In the order to answer them: what stops an agent, then what waited longest. What the person
 /// put off comes last, in the order they put it off.
 pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
+    crate::settings::report(state);
     let Ok(db) = state.vapor_store() else {
         return Vec::new();
     };
