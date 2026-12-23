@@ -7,7 +7,7 @@
 //! the client. Afterwards Vapor asks the client who is signed in.
 
 use crate::client::VaporClient;
-use crate::onboarding::logins::{self, Account, Place, Reading, hold, name, needed_sign_in};
+use crate::onboarding::logins::{self, Account, Place, Reading, name, needed_sign_in};
 use crate::shared::{label, terminal_safe};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -64,7 +64,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>) -> Result<Option<Who>, S
     }))
 }
 
-/// Signs in, and returns the exit status: 0 once the login is ready to use.
+/// Returns 0 once the client confirms sign-in, even if the login is on hold.
 pub(super) async fn run(who: Who) -> Result<i32, String> {
     crate::client::require_person_context("Signing in")?;
     crate::client::local_endpoint().map_err(|_| ELSEWHERE)?;
@@ -140,7 +140,13 @@ impl SignIn {
             let why = match attempt {
                 Ok(Ready { id, email }) => {
                     println!("{} is signed in as {email}.", name(client));
-                    self.end_hold(&id).await?;
+                    let saved = self.find(&id.0).await?;
+                    if vapor_core::ranking::operator_hold(&saved.readiness) {
+                        println!(
+                            "This login is still on hold. To end the hold, run `vapor harness unhold {}`.",
+                            label(&id.0)
+                        );
+                    }
                     // Shows the login's usage at once. The daemon also reads it by itself, later.
                     tokio::select! {
                         _ = self.client.probe() => {}
@@ -183,40 +189,6 @@ impl SignIn {
             .ok_or_else(|| {
                 format!("`{id}` belongs to another computer. Run this command on that computer.")
             })
-    }
-
-    /// Ends a hold that was there because nobody was signed in. A person who set a hold for
-    /// another reason may still want it, so for that one this asks.
-    async fn end_hold(&mut self, id: &AccountId) -> Result<(), String> {
-        let row = self.find(&id.0).await?;
-        let Some(reason) = hold(&row.readiness) else {
-            return Ok(());
-        };
-        if !is_about_the_sign_in(reason) {
-            println!(
-                "Vapor doesn't use this login, because it is on hold: {}",
-                label(reason)
-            );
-            let question = "Press Enter to end the hold, or type n to keep it.";
-            let answer = self.person.answer(question).await;
-            if answer.is_none_or(|answer| answer.to_ascii_lowercase().starts_with('n')) {
-                println!(
-                    "To end the hold later, run `vapor harness unhold {}`.",
-                    id.0
-                );
-                return Ok(());
-            }
-        }
-        match self.client.unhold_account(id).await {
-            Ok(_) => println!("The hold on this login is over."),
-            Err(why) => {
-                return Err(format!(
-                    "Vapor couldn't end the hold on this login: {why}. Run `vapor harness unhold {}` to try again.",
-                    id.0
-                ));
-            }
-        }
-        Ok(())
     }
 
     async fn rows(&self, client: ProviderKind) -> Result<Vec<AccountRecord>, String> {
@@ -694,28 +666,6 @@ fn unsafe_folder(row: &AccountRecord, why: &str) -> Failed {
     Failed::UnsafeFolder(format!(
         "{why} Run `vapor harness login {client}` to add a separate login."
     ))
-}
-
-fn is_about_the_sign_in(reason: &str) -> bool {
-    let reason = reason.to_ascii_lowercase();
-    [
-        "sign in",
-        "sign-in",
-        "signin",
-        "signed in",
-        "signed out",
-        "log in",
-        "logged in",
-        "logged out",
-        "/login",
-        "login expired",
-        "expired login",
-        "oauth",
-        "reauth",
-        "authenticat",
-    ]
-    .iter()
-    .any(|words| reason.contains(words))
 }
 
 /// What Vapor knows about an Antigravity login. One that says nothing is the active one.
@@ -1240,35 +1190,44 @@ mod tests {
     }
 
     #[test]
-    fn signing_in_again_ends_a_hold_that_was_about_the_sign_in() {
+    fn signing_in_keeps_a_persons_hold_whatever_the_reason() {
         alone(|home| async move {
             home.person_picks(&["ann@example.com/1"]);
             assert_eq!(home.login(Who::New(ProviderKind::Claude), &[]).await, Ok(0));
             let id = AccountId("claude:ann-example".into());
-            let signs_in = async |reason: &str, answers: &[&'static str]| {
-                let store = home.store();
-                store.hold_account(&id, reason.into()).unwrap();
-                drop(store);
+            let again = || Who::Harness(id.0.clone());
+            let held = home
+                .store()
+                .hold_account(&id, "Do not use until OAuth audit finishes".into())
+                .unwrap();
+            home.person_picks(&["give up", "ann@example.com/1"]);
+            assert_eq!(home.login(again(), &[]).await, Ok(1));
+            assert_eq!(home.row(&id.0).readiness, held.readiness);
+            assert_eq!(home.login(again(), &[]).await, Ok(0));
+            assert_eq!(home.row(&id.0).readiness, held.readiness);
+
+            for (reason, until) in [
+                ("Signed out", None),
+                (claude_auth::UNVERIFIED, None),
+                ("Keep this login for the design review", None),
+                ("needs /login", Some(u64::MAX)),
+            ] {
+                let held = home
+                    .store()
+                    .hold_account_until(&id, reason.into(), until)
+                    .unwrap();
                 home.person_picks(&["ann@example.com/1"]);
-                let again = Who::Harness(id.0.clone());
-                assert_eq!(home.login(again, answers).await, Ok(0), "{reason}");
-                home.row(&id.0).readiness
-            };
-            for reason in ["Signed out", "OAuth token expired", "needs /login"] {
-                assert_eq!(signs_in(reason, &[]).await, AccountReadiness::Ready);
+                assert_eq!(home.login(again(), &[""]).await, Ok(0));
+                assert_eq!(home.row(&id.0).readiness, held.readiness);
             }
-            // Whoever set another hold may still want it.
-            let other = "Keep this login for the design review";
-            let held = AccountReadiness::Held {
-                reason: other.into(),
-            };
-            assert_eq!(signs_in(other, &["n"]).await, held);
-            assert_eq!(signs_in(other, &[]).await, held, "nobody answers");
-            assert_eq!(signs_in(other, &[""]).await, AccountReadiness::Ready);
+            // The provider can report the same words in a sign-in restriction.
+            let mut row = home.row(&id.0);
+            row.readiness = claude_auth::unverified();
+            home.store().upsert_account(row).unwrap();
+            home.person_picks(&["ann@example.com/1"]);
+            assert_eq!(home.login(again(), &[]).await, Ok(0));
+            assert_eq!(home.row(&id.0).readiness, AccountReadiness::Ready);
         });
-        let until = vapor_core::ranking::hold_readiness("signed out".into(), Some(9));
-        assert_eq!(hold(&until), Some("signed out"));
-        assert_eq!(hold(&AccountReadiness::SignedOut), None);
     }
 
     #[test]

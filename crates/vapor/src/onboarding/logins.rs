@@ -272,7 +272,8 @@ pub(crate) fn hold(readiness: &AccountReadiness) -> Option<&str> {
     }
 }
 
-/// Whether Vapor set this login aside until somebody signs in again.
+/// Vapor records sign-in problems as signed out or as a provider restriction without
+/// a reset. A person's hold is Held or has a deadline, regardless of the reason.
 pub(crate) fn needed_sign_in(readiness: &AccountReadiness) -> bool {
     match readiness {
         AccountReadiness::SignedOut => true,
