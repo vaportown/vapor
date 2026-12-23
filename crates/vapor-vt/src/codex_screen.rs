@@ -1007,6 +1007,31 @@ fn service_banner_start(lines: &[String], bottom: usize) -> Option<usize> {
     .then_some(heading)
 }
 
+/// Codex can switch models without printing a separate refusal. A reply can
+/// start with the same bullet, so the footer or picker must confirm the switch.
+fn reserve_switch(lines: &[String], bottom: usize) -> Option<&str> {
+    if !ends_with_ci(lines[bottom].trim_end(), "limits.") {
+        return None;
+    }
+    let top = (bottom.saturating_sub(3)..=bottom)
+        .rev()
+        .find(|&row| lines[row].starts_with("• "))?;
+    let mut words = lines[top..=bottom]
+        .iter()
+        .flat_map(|row| row.split_whitespace());
+    for word in "• Automatically switched to Luna Reserve".split_whitespace() {
+        if !eq_norm_str(words.next()?, word) {
+            return None;
+        }
+    }
+    let effort = words.next()?;
+    (EFFORTS
+        .iter()
+        .any(|known| effort.eq_ignore_ascii_case(known))
+        && eq_norm_words_iter(words, "due to usage limits."))
+    .then_some(effort)
+}
+
 /// Whether the block directly above the editor is Codex's notice that the account hit its
 /// usage limit: `■ You've hit your usage limit. …` from the first column, wrapped onto rows
 /// that also start in the first column. Only blank rows, rules, the quota meter, a service
@@ -1021,6 +1046,17 @@ fn limit_notice_above(lines: &[String], editor: usize) -> bool {
     let Some(mut bottom) = history_bottom(lines, editor) else {
         return false;
     };
+    if let Some(effort) = reserve_switch(lines, bottom) {
+        return lines[editor].starts_with(PROMPTS)
+            && lines[editor + 1..]
+                .iter()
+                .rev()
+                .map(|row| strip_box_frame(row))
+                .find(|row| model_footer(row))
+                .and_then(split_once_hint_sep)
+                .and_then(|(label, _)| strip_prefix_norm_words(label, "Luna Reserve"))
+                .is_some_and(|shown| eq_norm_words(shown, effort));
+    }
     if let Some(heading) = service_banner_start(lines, bottom) {
         let Some(previous) = lines[..heading].iter().rposition(|line| !is_blank(line)) else {
             return false;
@@ -1294,6 +1330,37 @@ fn matches_wrapped_body<'a>(lines: impl Iterator<Item = &'a str>, expected: &str
         }
     }
     false
+}
+
+/// Enter buys credits here. Require the pointer at the left margin so a
+/// quoted picker in an answer cannot stand in for this one.
+fn reserve_picker(lines: &[String]) -> bool {
+    let Some(end) = lines.iter().rposition(|row| !is_blank(row)) else {
+        return false;
+    };
+    if !ends_with_ci(lines[end].trim_end(), "working") {
+        return false;
+    }
+    let Some(heading) = (end.saturating_sub(16)..end)
+        .rev()
+        .find(|&row| strip_prefix_norm_words(&lines[row], "You're now using Luna,").is_some())
+    else {
+        return false;
+    };
+    let picker = &lines[heading..=end];
+    picker.iter().any(|row| row.starts_with(POINTER))
+        && eq_norm_words_iter(
+            picker.iter().flat_map(|line| line.split_whitespace()),
+            concat!(
+                "You're now using Luna, a faster model for simpler tasks. ",
+                "Add credits or upgrade to continue using the most advanced models. ",
+                "› 1. Add credits 2. Upgrade 3. Continue with Luna Reserve ",
+                "Press enter to confirm or esc to continue working"
+            ),
+        )
+        && history_bottom(lines, heading)
+            .and_then(|row| reserve_switch(lines, row))
+            .is_some()
 }
 
 /// The picker Codex opens in place of its editor when a workspace member's request is
@@ -1580,7 +1647,7 @@ fn read_pane_at_width(lines: &[String], columns: Option<usize>) -> Reading {
     if folder_question(lines).is_some() {
         return Reading::Unknown;
     }
-    if workspace_limit_picker(lines) {
+    if workspace_limit_picker(lines) || reserve_picker(lines) {
         return Reading::UsageLimit;
     }
     if let Some(advice) = limit_advice(lines) {
@@ -1611,9 +1678,9 @@ fn read_pane_at_width(lines: &[String], columns: Option<usize>) -> Reading {
 
 /// Reads the bottom of a Codex screen, whether single-pane or split with a side thread (`│`).
 ///
-/// A usage-limit refusal is one of three layouts, each the client's own: the notice
-/// directly above an empty editor, the model suggestion directly under the notice, or the
-/// workspace picker with its banner. In a side-by-side split, both panes share the same
+/// A usage limit can appear above an empty editor, above a model suggestion,
+/// in the workspace picker, or when Codex switches to its reserve model.
+/// In a side-by-side split, both panes share the same
 /// harness and quota: a turn in progress or a typed draft in either pane takes precedence,
 /// and otherwise a usage-limit refusal in either pane reports `UsageLimit`. An idle screen
 /// requires Main to be idle and focused so automated input never lands in the side pane.
@@ -2292,6 +2359,67 @@ mod tests {
         }
         let shown = format!("{NOTICE}\n\n{meter}");
         assert_eq!(above(&shown, RULED), Reading::UsageLimit);
+    }
+
+    /// At a used-up allowance Codex 0.179 goes on with a weaker model by itself, after the
+    /// refusal or without one. The row in the history is worded as in its source, and the
+    /// picker is a snapshot of its own tests. The picker's first choice buys credits.
+    #[test]
+    fn the_clients_own_step_down_is_a_usage_limit() {
+        const PICKER: &str = "  You’re now using Luna, a faster model for simpler tasks.\n  Add credits or upgrade to continue using the most advanced models.\n\n\n› 1. Add credits\n  2. Upgrade\n  3. Continue with Luna Reserve\n\n  Press enter to confirm or esc to continue working";
+        let switched = "• Automatically switched to Luna Reserve medium due to usage limits.";
+        let editor = PLAIN.replace("GPT-6.2-Astra ultra", "Luna Reserve medium");
+        assert_ne!(editor, PLAIN);
+        for bottom in [PICKER, &editor] {
+            for history in [switched.to_string(), format!("{NOTICE}\n\n{switched}")] {
+                let shown = format!("{history}\n\n{bottom}");
+                assert_eq!(read(&lines(&shown)), Reading::UsageLimit, "{shown}");
+            }
+            for other in [
+                format!("• Example:\n  {switched}"),
+                format!("{switched}\n\n› continue"),
+                format!("{switched}\n• Done."),
+                switched.replace("medium", "unknown"),
+                switched.replace("usage limits.", "a preference."),
+            ] {
+                assert_ne!(above(&other, bottom), Reading::UsageLimit, "{other}");
+            }
+        }
+        let wrapped = switched.replace(" medium", "\n  medium");
+        assert_eq!(above(&wrapped, &editor), Reading::UsageLimit);
+        assert_eq!(above(switched, PLAIN), Reading::Idle);
+        assert_eq!(
+            above(switched, &editor.replace("medium", "high")),
+            Reading::Idle
+        );
+        assert_eq!(
+            above(
+                &format!("{switched}\n• Working (3s • esc to interrupt)"),
+                &editor
+            ),
+            Reading::Working
+        );
+        let draft = editor.replace("Ask Codex to do anything", "keep this");
+        assert_eq!(above(switched, &draft), Reading::Unknown);
+        assert_eq!(
+            codex_editor(&lines(&format!("{switched}\n\n{editor}"))),
+            Some(CodexEditor::EmptyAtLimit)
+        );
+        let picker = lines(&format!("{switched}\n\n{PICKER}"));
+        assert!(crate::offers_paid_usage_lines(&picker));
+        assert!(!codex_model_offer(&picker));
+        assert_eq!(codex_editor(&picker), None);
+        assert_ne!(read(&lines(PICKER)), Reading::UsageLimit);
+        assert_ne!(
+            above(switched, &PICKER.replace("› ", "  › ")),
+            Reading::UsageLimit
+        );
+        assert_ne!(
+            above(switched, &PICKER.replace("› ", "  ")),
+            Reading::UsageLimit
+        );
+        let back = "• Automatically switched back to GPT-6.2-Astra ultra because ordinary usage is available again.";
+        assert_eq!(above(back, PLAIN), Reading::Idle);
     }
 
     #[test]
