@@ -13,7 +13,7 @@ use vapor_core::strength;
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Effort, Family};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
-use vapor_providers::claude_running::Running;
+use vapor_providers::claude_running::{Aside, Running};
 use vapor_providers::model_cache::{self, Lists};
 use vapor_providers::{codex_running, manager_turn};
 
@@ -80,6 +80,7 @@ pub(super) struct Follower {
     history: Option<u64>,
     old: Running,
     found: Running,
+    aside: Aside,
     /// The last word on the effort was `/effort auto`.
     auto: bool,
     looked: Instant,
@@ -94,6 +95,7 @@ impl Follower {
             history: None,
             old: Running::default(),
             found: Running::default(),
+            aside: Aside::default(),
             auto: false,
             looked: Instant::now(),
         }
@@ -147,7 +149,9 @@ impl Follower {
             };
             self.at += read as u64;
             if let Ok(text) = std::str::from_utf8(&line) {
+                std::mem::swap(&mut into.aside, &mut self.aside);
                 note(into, text);
+                std::mem::swap(&mut into.aside, &mut self.aside);
                 if login.provider == ProviderKind::Claude {
                     self.auto = effort_auto(text).unwrap_or(self.auto);
                 }
@@ -460,9 +464,9 @@ impl Kept {
     }
 }
 
-/// Whether Claude's screen says that ultracode is on: the rule directly above its prompt
-/// holds the word. Its absence proves nothing, since a narrow pane or a menu hides it,
-/// and a record can lack every row about it.
+/// Whether Claude's screen says that ultracode is on: the word stands alone in the rule
+/// directly above its prompt. Its absence proves nothing, since a narrow pane, a menu, or
+/// the session's name hides it, and a record can lack every row about it.
 pub(super) fn border_says_ultracode(lines: &[String]) -> bool {
     let Some(prompt) = lines
         .iter()
@@ -470,9 +474,9 @@ pub(super) fn border_says_ultracode(lines: &[String]) -> bool {
     else {
         return false;
     };
-    lines[..prompt]
-        .last()
-        .is_some_and(|rule| rule.starts_with('\u{2500}') && rule.contains(" ultracode "))
+    lines[..prompt].last().is_some_and(|rule| {
+        rule.starts_with('\u{2500}') && rule.trim_matches(['\u{2500}', ' ']) == "ultracode"
+    })
 }
 
 /// Turns ultracode on or off by a setting, which stands beside the effort level.
@@ -700,6 +704,13 @@ mod tests {
             "I turned ultracode on for you"
         )));
         assert!(!border_says_ultracode(&[BORDER.to_owned()]));
+    }
+
+    /// The name of a session stands in the same place.
+    #[test]
+    fn a_name_with_the_word_does_not_turn_ultracode_on() {
+        let named = BORDER.replace("ultracode", "nightly ultracode run");
+        assert!(!border_says_ultracode(&screen(&named)));
     }
 
     #[test]
