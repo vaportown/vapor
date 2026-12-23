@@ -326,7 +326,10 @@ impl FirstRun {
                 self.answered = true;
                 return Did::And(Then::Ask(HomeRequest::Summaries { on }));
             }
-            Act::Key(false) => self.no_key = true,
+            Act::Key(false) => {
+                self.no_key = true;
+                lock(&self.local).said = None;
+            }
             act => self.start(Some(act)),
         }
         Did::Done
@@ -392,9 +395,9 @@ impl FirstRun {
                 "After you restart this computer, start Vapor's daemon again.",
             );
         }
-        if let Some((tone, words)) = &local.said
-            && !page.lines.is_empty()
-        {
+        // A failed reload can leave the key in the file and hide the question.
+        // The person still needs the instructions for removing those lines.
+        if let Some((tone, words)) = &local.said {
             page.gap();
             page.words(*tone, words);
         }
@@ -649,6 +652,7 @@ impl Part for FirstRun {
     fn leave(&mut self) {
         let mut local = lock(&self.local);
         local.added_key = false;
+        local.said = None;
         if local
             .here
             .as_ref()

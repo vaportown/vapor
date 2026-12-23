@@ -7,7 +7,7 @@
 use super::find_rex_binary;
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -115,7 +115,8 @@ fn append(
     open.rewind().map_err(failed)?;
     open.read_to_end(&mut text).map_err(failed)?;
     if String::from_utf8_lossy(&text).contains(MARK) {
-        return Ok(());
+        // An editor may have saved the lines even though Rex refused the last reload.
+        return load();
     }
     let gap = match text.last() {
         None => "",
@@ -123,11 +124,13 @@ fn append(
         Some(_) => "\n\n",
     };
     let added = format!("{gap}{lines}");
-    open.write_all(added.as_bytes())
+    let written = open.write_all(added.as_bytes());
+    let original = written.is_err().then_some(text.as_slice());
+    written
         .map_err(failed)
         .and_then(|()| load())
         .map_err(|why| {
-            if undo(file, open, created, added.as_bytes()).is_some() {
+            if undo(file, open, created, added.as_bytes(), original).is_some() {
                 return why;
             }
             format!(
@@ -137,19 +140,29 @@ fn append(
         })
 }
 
-/// An editor can replace the file or change it in place while Rex loads it.
-/// Measure the prefix now, since even the lines before our addition can change.
-fn undo(file: &Path, open: &mut fs::File, created: bool, added: &[u8]) -> Option<()> {
+/// A short write is safe to undo only after the exact original text. After a
+/// failed reload, keep edits before the key and require our entire addition.
+fn undo(
+    file: &Path,
+    open: &mut fs::File,
+    created: bool,
+    added: &[u8],
+    original: Option<&[u8]>,
+) -> Option<()> {
     use vapor_os::private_file::{file_change_time, file_identity};
 
     let before = open.metadata().ok()?;
-    let keep = before.len().checked_sub(added.len() as u64)?;
-    open.seek(SeekFrom::Start(keep)).ok()?;
-    let mut tail = vec![0; added.len()];
-    open.read_exact(&mut tail).ok()?;
-    if tail != added {
-        return None;
-    }
+    let mut contents = Vec::new();
+    open.rewind().ok()?;
+    open.read_to_end(&mut contents).ok()?;
+    let keep = if let Some(original) = original {
+        if !added.starts_with(contents.strip_prefix(original)?) {
+            return None;
+        }
+        original.len() as u64
+    } else {
+        contents.strip_suffix(added)?.len() as u64
+    };
     let current = if created {
         file.symlink_metadata()
     } else {
@@ -157,6 +170,7 @@ fn undo(file: &Path, open: &mut fs::File, created: bool, added: &[u8]) -> Option
     }
     .ok()?;
     if file_identity(&before)? != file_identity(&current)?
+        || before.len() != contents.len() as u64
         || before.len() != current.len()
         || file_change_time(&before) != file_change_time(&current)
     {
@@ -285,6 +299,62 @@ mod tests {
     }
 
     #[test]
+    fn a_short_write_keeps_edits_on_either_side_of_the_join() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("init.lua");
+        for edited in [
+            "-- edit\n-- Cmd",
+            "-- mine\n-- New",
+            "-- mine\n-- Cmd+J\n-- more",
+        ] {
+            fs::write(&file, edited).unwrap();
+            let mut open = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&file)
+                .unwrap();
+            assert!(undo(&file, &mut open, false, b"\n-- Cmd+J", Some(b"-- mine")).is_none());
+            assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+        }
+    }
+
+    /// The disk is full in the middle of the lines. A limit on the size of a file ends a write
+    /// in the same way, and only a process of its own can have one.
+    #[test]
+    fn second_look_a_full_disk_leaves_the_settings_as_they_were() {
+        const ALONE: &str = "VAPOR_FULL_DISK_TEST";
+        if std::env::var_os(ALONE).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test =
+                format!("{module}::second_look_a_full_disk_leaves_the_settings_as_they_were");
+            let ended = Command::new("/bin/sh")
+                .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ended.stdout);
+            let failed = String::from_utf8_lossy(&ended.stderr);
+            assert!(ended.status.success(), "{said}\n{failed}");
+            assert!(said.contains("1 passed"), "{said}\n{failed}");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let full = home.path().join("full");
+        fs::write(&full, vec![b'-'; 1 << 20]).unwrap_err();
+        let most = usize::try_from(fs::metadata(&full).unwrap().len()).unwrap();
+        let file = home.path().join("init.lua");
+        let lines = key(Path::new("vapor"));
+        let mine = "-".repeat(most - lines.len() / 2);
+        fs::write(&file, &mine).unwrap();
+        let why = append(&file, &lines, || Ok(())).unwrap_err();
+        let now = fs::read_to_string(&file).unwrap();
+        let left = now.strip_prefix(&mine).unwrap();
+        assert_eq!(left, "", "This part of the lines is still there. {why}");
+    }
+
+    #[test]
     fn a_yes_adds_the_key_once_and_a_bad_file_stays_as_it_was() {
         let home = tempfile::tempdir().unwrap();
         let file = home.path().join("rex/init.lua");
@@ -296,7 +366,8 @@ mod tests {
         assert!(!file.exists());
         append(&file, &key, || Ok(())).unwrap();
         assert_eq!(read(), key);
-        append(&file, &key, refused).unwrap();
+        assert_eq!(append(&file, &key, refused), Err("no".to_owned()));
+        append(&file, &key, || Ok(())).unwrap();
         assert_eq!(read(), key);
 
         fs::write(&file, "-- mine").unwrap();
