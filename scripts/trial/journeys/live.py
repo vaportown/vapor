@@ -33,8 +33,9 @@ def each_client(home):
     home.set("reports", True)
     home.begin()
     home.plan(**{
-        # A workflow has words of its own, so it isn't in the number.
-        "Sort the menu": [["counts", "sort-menu", 1, 4], ["helpers", [["Check the photos", 900]]], ["runs", "cargo test --workspace -- zebra", 900]],
+        # Its first report has to wait until the terminal said that it reads them. A workflow has words of its own, so it isn't in the number.
+        "Sort the menu": [["work", 1], ["counts", "sort-menu", 1, 4], ["helpers", [["Check the photos", 900]]],
+                          ["runs", "cargo test --workspace -- zebra", 900]],
         "Name the page": [["leaves", "npm run serve"], ["runs", "npm run build -- --mode zebra", 900]],
         "Turn the photos": [["counts", "Photo", 2, 5], ["leaves", "make serve"], ["runs", "go vet ./zebra/...", 900]]})
     me = home.screen()
