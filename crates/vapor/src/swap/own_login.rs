@@ -3,8 +3,8 @@
 
 //! A session that waits at its limit, with no other login to take over, goes on when its
 //! own login has room again: its normal reset, or a claimed one. The client is started
-//! again with its conversation and the sentence that continues the turn, so nothing is
-//! typed into the limit menu, which can offer paid usage.
+//! again with its conversation. Only the verified editor gets the continuation, never
+//! the limit menu, which can offer paid usage.
 
 use super::*;
 
@@ -119,65 +119,141 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .is_some_and(|w| w.account == *account && std::mem::take(&mut w.ready))
     }
 
-    /// Ends the client at its limit and starts it again on the same login with its
-    /// conversation, which continues the turn. `false` leaves the session as it was.
-    pub(super) fn restart_on_own_login<W: Write>(
+    pub(super) fn restart_on_own_login(
         &self,
         active: &mut LivePty,
         lease: Option<&vapor_proto::Lease>,
-        transcript: Option<&Path>,
         router: &InputRouter,
-        observed: u64,
-        host_out: &mut W,
-    ) -> Result<bool, String> {
-        if active.provider == ProviderKind::Antigravity
-            || router.has_draft()
-            || shows_draft(to_vt_provider(active.provider), &active.screen)
-        {
-            return Ok(false);
+        evidence: &WalkEvidence<'_>,
+        host_out: &mut impl Write,
+    ) -> Result<WalkOutcome, String> {
+        if router.has_draft() || shows_draft(to_vt_provider(active.provider), &active.screen) {
+            return Ok(WalkOutcome::Withdrawn);
         }
-        // A Codex client that was started fresh has no id yet but the one it writes.
-        let written_id = transcript
-            .filter(|_| active.provider == ProviderKind::Codex)
-            .and_then(rollout_id);
-        let (Some(lease), Some(conversation)) = (lease, active.native_id.clone().or(written_id))
+        let (Some(lease), Some(path), Some(_)) = (lease, evidence.source.path, evidence.checkpoint)
         else {
-            return Ok(false);
+            return Ok(WalkOutcome::Exhausted);
+        };
+        // The running client may have left the conversation named at launch.
+        let conversation = match active.provider {
+            ProviderKind::Claude => path.file_stem().and_then(|s| s.to_str()).map(str::to_owned),
+            ProviderKind::Codex => rollout_id(path),
+            ProviderKind::Antigravity => None,
+        };
+        let Some(conversation) = conversation else {
+            return Ok(WalkOutcome::Exhausted);
+        };
+        let before = BeforeSwap::new(active);
+        let pool = Arc::clone(&self.transport);
+        let Some(accounts) = active.ask_at_limit(
+            host_out,
+            self.config.answer_status_query,
+            router,
+            evidence.input_at_detection,
+            move |reply| reply.send(pool.list_accounts()),
+        )?
+        else {
+            return Ok(WalkOutcome::Withdrawn);
         };
         self.follow(&active.account, &conversation, u64::MAX);
         self.note_the_screen(active);
-        self.resume_here.replace(Some(conversation));
-        let spawned = self.spawn_for_lease(lease, false);
-        self.resume_here.replace(None);
-        let written = |e| format!("failed to restart the client: {e}");
-        let mut next = match spawned {
+        let spawned = accounts.and_then(|accounts| {
+            self.launch_accounts.replace(Some(accounts));
+            self.resume_here.replace(Some(conversation));
+            let spawned = self.spawn_for_lease(lease, false);
+            self.resume_here.replace(None);
+            self.launch_accounts.take();
+            spawned
+        });
+        let next = match spawned {
             Ok(next) => next,
             Err(reason) => {
-                write!(host_out, "\r\n[vapor] {}\r\n", label(&reason)).map_err(written)?;
-                return Ok(false);
+                write!(host_out, "\r\n[vapor] {}\r\n", label(&reason))
+                    .map_err(|e| format!("failed to restart the client: {e}"))?;
+                return Ok(WalkOutcome::Exhausted);
             }
         };
-        if !router.input_current(observed) {
+        self.finish_restart(active, next, router, evidence, before, host_out)
+    }
+
+    pub(super) fn finish_restart(
+        &self,
+        active: &mut LivePty,
+        mut next: LivePty,
+        router: &InputRouter,
+        evidence: &WalkEvidence<'_>,
+        before: BeforeSwap,
+        host_out: &mut impl Write,
+    ) -> Result<WalkOutcome, String> {
+        let replies_before = *router.input.replies();
+        let admitted = matches!(
+            self.admit_replacement(&mut next, false),
+            AdmissionResult::Admitted
+        ) && evidence
+            .source
+            .path
+            .is_some_and(|path| self.reopened(&next, path));
+        let decision = if admitted {
+            before
+                .check(
+                    active,
+                    Some(&mut next),
+                    host_out,
+                    router,
+                    evidence,
+                    None,
+                    None,
+                )
+                .map(|mut check| {
+                    if !check.still_limited
+                        || check.transcript_advanced
+                        || router.has_draft()
+                        || shows_draft(to_vt_provider(active.provider), &active.screen)
+                    {
+                        WalkOutcome::Withdrawn
+                    } else if !check.replacement_ready
+                        || !check.replacement_current
+                        || (active.reserved() && !evidence.use_reserve)
+                    {
+                        WalkOutcome::Exhausted
+                    } else {
+                        *check.destination = Arc::clone(&next.writer);
+                        WalkOutcome::Committed
+                    }
+                })
+        } else if router.input_current(evidence.input_at_detection) {
+            Ok(WalkOutcome::Exhausted)
+        } else {
+            Ok(WalkOutcome::Withdrawn)
+        };
+        if !matches!(decision, Ok(WalkOutcome::Committed)) {
             next.kill_and_reap();
-            return Ok(false);
+            self.pending_carries.borrow_mut().clear();
+            return decision;
         }
-        *router
-            .target
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Arc::clone(&next.writer);
-        active.kill_and_reap();
-        host_out
-            .write_all(&active.modes.reset_bytes())
-            .map_err(written)?;
-        *active = next;
-        self.keep_conversation_files();
+
+        self.attach_replacement(active, next, Instant::now(), host_out)?;
         self.limited.borrow_mut().remove(&active.account.id);
-        host_out
-            .write_all(login_banner("Continued on", &active.account).as_bytes())
-            .and_then(|()| host_out.write_all(&active.modes.restore_bytes()))
-            .and_then(|()| host_out.flush())
-            .map_err(written)?;
-        active.paint_screen(host_out).map_err(written)?;
-        Ok(true)
+        active.deliver_prompt(
+            CONTINUE_PROMPT,
+            host_out,
+            &self.config.pace,
+            self.config.answer_status_query,
+            || !router.handoff_current(evidence.input_at_detection, replies_before),
+        )?;
+        Ok(WalkOutcome::Committed)
+    }
+
+    fn reopened(&self, next: &LivePty, path: &Path) -> bool {
+        let mut reader = FailureReader::new(next, &self.config.cwd);
+        // The requested id is not evidence. Require Claude's own process record
+        // or the rollout open for writing by this Codex process.
+        reader.native_id = None;
+        let opened = match next.provider {
+            ProviderKind::Claude => reader.named_claude_path(),
+            ProviderKind::Codex => reader.current_writer(),
+            ProviderKind::Antigravity => None,
+        };
+        opened.as_deref() == Some(path)
     }
 }
