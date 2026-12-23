@@ -26,7 +26,7 @@ use vapor_proto::home::{
     Outlook, Refusal, Secs, Session, SessionState, Window,
 };
 use vapor_proto::pool_governor::LimitException;
-use vapor_proto::settings::Settings;
+use vapor_proto::settings::{Setting, Settings};
 use vapor_proto::{BasisPoints, HarnessQuotaHistory, QuotaMarkKind, QuotaWindowName};
 
 /// A curve needs this many cells to say more than a bar, and a bar needs this many.
