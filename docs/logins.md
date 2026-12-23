@@ -19,7 +19,7 @@ After **Use them** or **Share**, Vapor waits until no session runs on that login
 2. It moves the login's own files into the folder `before-sharing` beside them. It deletes nothing, and links that you made stay.
 3. It links to the files of the first login. A permission rule that you add on one login counts on all of them.
 
-To go back, open the login under **Usage** and choose **Keep separate…**. The login has its own files and links again, and no session moves there or away. What Claude Code learned while the logins shared stays with the first one. When you remove a login from Vapor, it gets its own files back, too, once no session runs there. If Vapor restarts before that, do it by hand: delete the links in the login's folder, and move back what is in `before-sharing`. If you delete the folder of the first login, the others have their own files again.
+To go back, open the login under **Usage** and choose **Keep separate…**. The login has its own files and links again, and no session moves there or away. What Claude Code learned while the logins shared stays with the first one. When you remove a login from Vapor, it gets its own files back, too, once no session runs there. If Vapor restarts before that, do it by hand: delete the links in the login's folder, move back what is in `before-sharing`, and delete that folder, `project-servers`, and `.vapor-sharing`. If you delete the folder of the first login, the others have their own files again.
 
 Claude Code deletes conversations after 30 days, or after the number of days in `cleanupPeriodDays`. A login that keeps them longer than the first one keeps its own `settings.json` and `hooks`. To share these too, write the higher number into the first login's `settings.json`.
 

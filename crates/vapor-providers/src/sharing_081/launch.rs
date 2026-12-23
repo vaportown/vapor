@@ -31,9 +31,24 @@ const MEMORY: &str = "autoMemoryDirectory";
 /// With this, Claude Code ends at the option for servers.
 const NO_SERVERS: &[u8] = b"disableSideloadFlags";
 
+/// `AccountRecord::sharing` of 0.8.1.
+fn sharing_of(login: &AccountRecord) -> Sharing<'_> {
+    let Some(saved) = login.facets.get(vapor_proto::SHARING) else {
+        return Sharing::Undecided;
+    };
+    match saved["mode"].as_str() {
+        Some("shared") => saved["from"]
+            .as_str()
+            .filter(|folder| !folder.is_empty())
+            .map_or(Sharing::Undecided, Sharing::With),
+        Some("kept") => Sharing::Kept,
+        _ => Sharing::Separate,
+    }
+}
+
 /// Prepares the start of a client on a login that shares. A problem here never stops the start.
 pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
-    let (Sharing::With(from), Some(folder)) = (account.sharing(), account.config_dir.as_deref())
+    let (Sharing::With(from), Some(folder)) = (sharing_of(account), account.config_dir.as_deref())
     else {
         return;
     };

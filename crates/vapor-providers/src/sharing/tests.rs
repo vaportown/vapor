@@ -1885,10 +1885,11 @@ fn a_note_can_get_the_name_that_another_one_had() {
     );
 }
 
-/// The manual says how to do it by hand: delete the links, and move back what is aside.
+/// The manual says how to do it by hand.
 #[test]
 fn look_b_a_login_that_somebody_set_back_by_hand_has_its_own_files() {
     let two = Two::claude(&[("CLAUDE.md", "First.")], &[("CLAUDE.md", "Own.")]);
+    let before = files(&two.second);
     two.share().unwrap();
     for place in two.links() {
         fs::remove_file(two.second.join(place)).unwrap();
@@ -1896,10 +1897,9 @@ fn look_b_a_login_that_somebody_set_back_by_hand_has_its_own_files() {
     let aside = two.second.join(BEFORE);
     fs::rename(aside.join("CLAUDE.md"), two.second.join("CLAUDE.md")).unwrap();
     fs::remove_dir(aside).unwrap();
-    assert!(
-        !is_shared(&two.second),
-        "Vapor would share it again without a question"
-    );
+    fs::remove_file(two.second.join(MARK)).unwrap();
+    assert!(!is_shared(&two.second));
+    assert_eq!(files(&two.second), before);
 }
 
 /// The first login gets a key, and later it is gone again.

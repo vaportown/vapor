@@ -54,6 +54,8 @@ pub(crate) struct Notes {
     /// Logins that the person took out of Vapor and that use another one's files. They get
     /// their own back.
     left: Mutex<Vec<AccountRecord>>,
+    /// Whether a change of a login's files can wait for the end of a session.
+    waits: AtomicBool,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
     /// Since when each claim that is under way runs.
     claims: Mutex<BTreeMap<AccountId, Secs>>,
@@ -145,6 +147,15 @@ impl Notes {
     /// The event log has another change of a login.
     pub(crate) fn read_changes_again(&self) {
         *lock(&self.changed) = None;
+    }
+}
+
+/// A session is over. The change of a login's files can have waited for its process, which ends
+/// after the lease.
+pub(crate) fn session_ended(state: &DaemonState) {
+    let can_look = tokio::runtime::Handle::try_current().is_ok();
+    if can_look && state.usage_notes().waits.swap(false, Ordering::SeqCst) {
+        items::refresh(state);
     }
 }
 
