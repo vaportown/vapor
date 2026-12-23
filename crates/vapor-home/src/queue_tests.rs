@@ -3308,26 +3308,83 @@ fn walk(cases: u32) {
     });
 }
 
-/// Someone who speaks and then moves to another answer means that one.
+/// The voice for the field of this item, with a draft.
+fn speaking_to(home: &Home, answers: usize) -> (Queue, Voice) {
+    let voice = Voice::pretend();
+    let mut queue = Queue::default().with_voice(voice.clone(), true);
+    queue.enter(From::Above, home, &cx(WIDE));
+    press(&mut queue, home, &vec![Code::Right; answers]);
+    press(&mut queue, home, &[Code::F2]);
+    assert_eq!(hear(&mut queue, home, &voice, &[LISTENS, DRAFT]), None);
+    (queue, voice)
+}
+
+/// Someone who speaks and then moves to another answer means that one, also while the last words
+/// are on their way.
 // [queue.person-answers]
 #[test]
-fn an_enter_on_another_answer_sends_that_answer_and_not_the_words() {
+fn enter_on_another_answer_sends_that_answer_and_not_the_words() {
     let reply = Reply::One {
         answers: answers(&[("yes", "Yes"), ("no", "No"), ("other", "Other…")]),
     };
     let home = home([need("go", "Go on", "Go on with it?", reply)]);
-    let voice = Voice::pretend();
-    let mut queue = Queue::default().with_voice(voice.clone(), true);
-    queue.enter(From::Above, &home, &cx(WIDE));
-    press(&mut queue, &home, &[Code::Right, Code::Right, Code::F2]);
-    assert_eq!(hear(&mut queue, &home, &voice, &[LISTENS, DRAFT]), None);
-    for code in [Code::Up, Code::Left] {
-        press(&mut queue, &home, &[code]);
-        eprintln!("after {code:?}, the voice is {:?}", voice.now().state);
-        eprintln!("{}", draw(&queue, &home, WIDE));
-        eprintln!("{}", foot(&queue, &home, WIDE));
+    let (mut queue, voice) = speaking_to(&home, 2);
+    press(&mut queue, &home, &[Code::Up, Code::Left]);
+    assert_eq!(voice.now().state, State::Finishing);
+    assert_eq!(foot(&queue, &home, WIDE), "Question · No  ↵ send");
+    let no = answer("go", Given::One("no".into()));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), no);
+    assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
+}
+
+/// "Send" is about the words from wherever the highlight is.
+// [queue.answer-once]
+#[test]
+fn a_tap_on_send_waits_for_the_last_words_from_another_answer() {
+    let reply = Reply::Several {
+        answers: answers(&[("0", "Unit tests"), ("other", "Other…")]),
+    };
+    let home = home([need("checks", "Merge", "What should run?", reply)]);
+    let (mut queue, voice) = speaking_to(&home, 1);
+    press(&mut queue, &home, &[Code::Up, Code::Left]);
+    assert_eq!(foot(&queue, &home, WIDE), "Question · Unit tests  ↵ choose");
+    assert_eq!(tap(&mut queue, &home, "Send"), Did::Done);
+    let sent = hear(&mut queue, &home, &voice, &[WORDS, OVER]);
+    assert_eq!(sent, Some(said(&home.needs[0], "Settings and themes.")));
+}
+
+/// A pane can get lower while somebody speaks. As with typed words, the rest comes first.
+// [queue.show-all]
+#[test]
+fn spoken_words_wait_until_the_rest_of_the_request_was_in_view() {
+    let reply = Reply::One {
+        answers: answers(&[("yes", "Yes"), ("no", "No"), ("other", "Other…")]),
+    };
+    let steps = "Stop it.\nMove it.\nStart it.\nLook at it.\nTell Ana.";
+    let home = home([need("go", "Go on", steps, reply)]);
+    let (mut queue, voice) = speaking_to(&home, 2);
+    let low = Cx {
+        rows: 6,
+        ..cx(WIDE)
+    };
+    let last = queue.foot(&home, &low);
+    let last = fit::line(last.left, last.right, WIDE).text();
+    assert!(last.ends_with("↵ show all"), "{last}");
+    assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &low), Did::Done);
+    assert!(queue.open());
+    assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
+
+    let ends = |queue: &Queue| {
+        let shown = queue.shown(&home.needs[0], &home, &under(&low));
+        queue.can_choose(&shown, &under(&low))
+    };
+    for _ in 0..9 {
+        read(&mut queue, &home, &low);
+        if !ends(&queue) {
+            press_in(&mut queue, &home, &[Code::Down], &low);
+        }
     }
-    let did = press(&mut queue, &home, &[Code::Enter]);
-    let later = hear(&mut queue, &home, &voice, &[WORDS, OVER]);
-    assert_eq!((did, later), (answer("go", Given::One("no".into())), None));
+    assert!(ends(&queue));
+    let sent = Did::And(Then::Ask(said(&home.needs[0], "Settings and themes.")));
+    assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &low), sent);
 }
