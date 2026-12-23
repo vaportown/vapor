@@ -414,9 +414,8 @@ fn walk(cases: u32) {
             let shown = Canvas::new(frame, rows, &theme).grid.text();
             if cols >= 20 && rows >= 8 && !wheel {
                 let main = frame.main().map(|i| frame.rows[i].which);
-                // One line, because the check prints no more than that.
-                let last = format!("{cols}x{rows}, last first: {so_far:?}");
-                prop_assert_eq!(main, Some(focus), "the highlight is in view, {}\n{}", last, shown);
+                prop_assert_eq!(main, Some(focus),
+                    "the highlight is in view, {}x{}, last first: {:?}\n{}", cols, rows, so_far, shown);
             }
             let bytes = painter.draw(frame, rows, ms);
             let control = only_ours(&bytes, pictures).chars().find(|c| c.is_control());
@@ -542,6 +541,53 @@ fn a_command_that_waits_for_the_person_is_never_kept() {
     let kept = serde_json::to_string(&screen.save(None)).unwrap();
     assert!(kept.contains(&id) && !kept.contains("hunter2"), "{kept}");
     assert_eq!(screen.home, sent, "it stays on screen");
+}
+
+// [screen.rows] [missions.list]
+#[test]
+fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
+    let mut home = sample::busy();
+    home.needs.truncate(1);
+    home.missions.truncate(1);
+    let mut screen = Screen::new(parts(), None, None);
+    screen.clock(sample::NOW, 0);
+    screen.resize(156, 60);
+    screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+    screen.frame();
+    let key = |code| Input::Key(Key::plain(code));
+    for ms in [1_000, 2_000, 3_000] {
+        screen.input(key(Code::Down), ms);
+        screen.frame();
+    }
+    let before = screen.frame().clone();
+    let mission = &before.rows[before.target().unwrap()];
+    assert_eq!(mission.key, "m0");
+    screen.input(key(Code::Right), 4_000);
+    let after = screen.frame();
+    let main = |row: &&Row| row.region == Region::Main;
+    let requests = |frame: &Frame| {
+        frame
+            .rows
+            .iter()
+            .filter(main)
+            .filter(|r| r.which == Which::Queue)
+            .map(|r| (r.y, r.key.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert!(!requests(&before).is_empty());
+    assert_eq!(requests(after), requests(&before));
+    assert_eq!(after.rows[after.target().unwrap()].y, mission.y);
+    assert!(
+        after
+            .rows
+            .iter()
+            .filter(main)
+            .any(|r| r.which == Which::Usage && r.key == "usage")
+    );
+    let text = Canvas::new(after, 60, &Theme::default()).grid.text();
+    for words in ["Pause", "Archive", "Claude B"] {
+        assert!(text.contains(words), "{words} missing\n{text}");
+    }
 }
 
 #[test]

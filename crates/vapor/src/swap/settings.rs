@@ -1,0 +1,377 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The session keeps its launch choices. Only the files can change between decisions.
+
+use super::RunnerConfig;
+use crate::approvals::{ApprovalMode, ApprovalSettings};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::SystemTime;
+use tokio::sync::oneshot;
+use vapor_os::private_file::{file_change_time, file_identity};
+use vapor_proto::settings::Saved;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SessionSettings {
+    pub approvals: ApprovalSettings,
+    pub approve_folder: bool,
+    pub continue_turns: bool,
+    pub followup_turns: bool,
+    pub copy_conversation: bool,
+}
+
+type Reply = (SessionSettings, Vec<String>);
+
+#[derive(Debug, Clone)]
+pub(crate) struct Reader(mpsc::Sender<oneshot::Sender<Reply>>);
+
+impl Reader {
+    pub(crate) fn start(
+        config: &RunnerConfig,
+        mode: Option<ApprovalMode>,
+        mission: bool,
+        home: Option<PathBuf>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> std::io::Result<Self> {
+        let env_mode = env("VAPOR_APPROVALS");
+        let (from_env, mut problems) = ApprovalSettings::resolve(None, env_mode.as_deref());
+        let fixed = mode.or_else(|| {
+            env_mode
+                .filter(|s| !s.trim().is_empty())
+                .map(|_| from_env.mode)
+        });
+        let switch = matches!(
+            env("VAPOR_AUTO_SWITCH_SLOT").as_deref(),
+            None | Some("" | "1" | "true" | "on" | "yes")
+        );
+        let folder = config.auto_approve_folder;
+        let retries = config.auto_continue;
+        let followup = config.auto_followup;
+        let decide = move |mut approvals: ApprovalSettings, saved: &Saved| {
+            if let Some(mode) = fixed {
+                approvals.mode = mode;
+            }
+            let auto = approvals.mode == ApprovalMode::Auto;
+            let continue_turns = retries && (mission || saved.continue_turns.unwrap_or(true));
+            // Once the person has seen the list, only a session opt-out still ties
+            // follow-ups to approvals. The mission manager alone asks for more work.
+            let followup_turns = continue_turns
+                && !mission
+                && followup
+                && approvals.auto_followup
+                && approvals.max_auto_followups > 0
+                && (auto || (fixed.is_none() && saved.confirmed.is_some()));
+            SessionSettings {
+                approvals,
+                approve_folder: folder && auto,
+                copy_conversation: folder && switch && saved.switch_logins.unwrap_or(true),
+                continue_turns,
+                followup_turns,
+            }
+        };
+
+        let paths = home.map(|home| (ApprovalSettings::path(&home), home.join(Saved::FILE)));
+        let (send, requests) = mpsc::channel::<oneshot::Sender<Reply>>();
+        std::thread::Builder::new()
+            .name("vapor-settings".into())
+            .spawn(move || {
+                let mut approvals = Cached::<ApprovalSettings>::default();
+                let mut saved = Cached::<Saved>::default();
+                for request in requests {
+                    if let Some((permissions, settings)) = &paths {
+                        approvals.refresh(permissions, |file| {
+                            let (mut value, errors) = ApprovalSettings::resolve(Some(file), None);
+                            if !errors.is_empty() {
+                                value.auto_followup = false;
+                                problems.extend(errors);
+                            }
+                            value
+                        });
+                        saved.refresh(settings, |file| {
+                            file.and_then(|text| Saved::read(Some(text)))
+                                .unwrap_or_else(|_| Saved::careful())
+                        });
+                    }
+                    let settings = decide(approvals.value.clone(), &saved.value);
+                    let _ = request.send((settings, std::mem::take(&mut problems)));
+                }
+            })?;
+        Ok(Self(send))
+    }
+
+    /// The terminal can poll the reply while it keeps taking keys and printing output.
+    pub(crate) fn request(&self) -> oneshot::Receiver<Reply> {
+        let (send, reply) = oneshot::channel();
+        let _ = self.0.send(send);
+        reply
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Stamp {
+    identity: Option<(u64, u64)>,
+    changed: Option<(i64, i64)>,
+    modified: SystemTime,
+    len: u64,
+}
+
+#[derive(Default)]
+struct Cached<T> {
+    stamp: Option<Stamp>,
+    value: T,
+}
+
+impl<T> Cached<T> {
+    fn refresh(&mut self, path: &Path, parse: impl FnOnce(Result<&str, String>) -> T) {
+        // Follow links to settings kept in a repository. The daemon replaces the target.
+        let read = || {
+            let meta = fs::metadata(path)?;
+            let stamp = Stamp {
+                identity: file_identity(&meta),
+                changed: file_change_time(&meta),
+                modified: meta.modified()?,
+                len: meta.len(),
+            };
+            if self.stamp.as_ref() == Some(&stamp) {
+                return Ok(None);
+            }
+            if !meta.is_file() {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+            }
+            Ok(Some((stamp, fs::read(path)?)))
+        };
+        match read() {
+            Ok(Some((stamp, bytes))) => {
+                self.value = parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string()));
+                self.stamp = Some(stamp);
+            }
+            // With no previous read, only an absent file means defaults. Retry I/O
+            // failures on the next decision, even if the metadata stays the same.
+            Err(error)
+                if self.stamp.is_none()
+                    && (error.kind() != std::io::ErrorKind::NotFound || path.is_symlink()) =>
+            {
+                self.value = parse(Err(error.to_string()));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vapor_proto::ProviderKind;
+
+    fn home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join(".config/vapor")).unwrap();
+        home
+    }
+
+    fn replace(path: &Path, text: &str) {
+        let new = path.with_extension("new");
+        fs::write(&new, text).unwrap();
+        fs::rename(new, path).unwrap();
+    }
+
+    fn reader(home: &Path) -> Reader {
+        Reader::start(
+            &RunnerConfig::new(ProviderKind::Claude, "/work"),
+            None,
+            false,
+            Some(home.to_owned()),
+            |_| None,
+        )
+        .unwrap()
+    }
+
+    fn now(reader: &Reader) -> SessionSettings {
+        reader.request().blocking_recv().unwrap().0
+    }
+
+    #[test]
+    fn open_session_follows_each_file_and_confirmation_separately() {
+        let home = home();
+        let approvals = ApprovalSettings::path(home.path());
+        let saved = home.path().join(Saved::FILE);
+        let session = reader(home.path());
+        let initial = now(&session);
+        assert!(initial.approve_folder && initial.copy_conversation);
+        assert!(initial.continue_turns && initial.followup_turns);
+
+        replace(&approvals, r#"{"mode":"review"}"#);
+        let review = now(&session);
+        assert_eq!(review.approvals.mode, ApprovalMode::Review);
+        assert!(!review.approve_folder && !review.followup_turns);
+        assert!(review.continue_turns && review.copy_conversation);
+
+        replace(&saved, r#"{"confirmed":1,"switch-logins":false}"#);
+        let confirmed = now(&session);
+        assert!(!confirmed.copy_conversation && !confirmed.approve_folder);
+        assert!(confirmed.followup_turns);
+        for text in [
+            r#"{"mode":"off","auto_followup":false}"#,
+            r#"{"max_auto_followups":0}"#,
+        ] {
+            replace(&approvals, text);
+            let retry = now(&session);
+            assert!(retry.continue_turns && !retry.followup_turns);
+        }
+        replace(&approvals, r#"{"mode":"off"}"#);
+        assert!(now(&session).followup_turns);
+        replace(&saved, r#"{"confirmed":1,"continue-turns":false}"#);
+        replace(&approvals, "{}");
+        let stopped = now(&session);
+        assert!(stopped.approve_folder && stopped.copy_conversation);
+        assert!(!stopped.continue_turns && !stopped.followup_turns);
+        replace(&saved, "{}");
+        assert_eq!(now(&session), initial);
+    }
+
+    #[test]
+    fn launch_choices_survive_confirmation_and_file_changes() {
+        let home = home();
+        let saved = home.path().join(Saved::FILE);
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        let start = |config: &RunnerConfig, mode, env: &str| {
+            Reader::start(
+                config,
+                mode,
+                false,
+                Some(home.path().to_owned()),
+                |name| match name {
+                    "VAPOR_APPROVALS" => Some(env.into()),
+                    "VAPOR_AUTO_SWITCH_SLOT" => Some("0".into()),
+                    _ => None,
+                },
+            )
+            .unwrap()
+        };
+        let off = start(&config, Some(ApprovalMode::Off), "auto");
+        let review = start(&config, None, "review");
+        let auto = start(&config, Some(ApprovalMode::Auto), "off");
+        assert_eq!(now(&auto).approvals.mode, ApprovalMode::Auto);
+        assert!(!now(&off).approve_folder);
+        replace(&saved, r#"{"confirmed":2}"#);
+        let choice = now(&off);
+        assert_eq!(choice.approvals.mode, ApprovalMode::Off);
+        assert!(!choice.followup_turns && !choice.copy_conversation);
+        assert!(choice.continue_turns);
+        let choice = now(&review);
+        assert_eq!(choice.approvals.mode, ApprovalMode::Review);
+        assert!(!choice.followup_turns && !choice.approve_folder);
+
+        config.auto_followup = false;
+        let retry = now(&start(&config, None, ""));
+        assert!(!retry.followup_turns && retry.continue_turns);
+        config.auto_approve_folder = false;
+        let questions = Reader::start(
+            &config,
+            Some(ApprovalMode::Off),
+            false,
+            Some(home.path().to_owned()),
+            |_| None,
+        )
+        .unwrap();
+        assert!(!now(&questions).copy_conversation);
+    }
+
+    #[test]
+    fn only_the_manager_follows_up_and_mission_retries_still_respect_launch_flags() {
+        let home = home();
+        replace(
+            &home.path().join(Saved::FILE),
+            r#"{"continue-turns":false,"switch-logins":false}"#,
+        );
+        replace(&ApprovalSettings::path(home.path()), r#"{"mode":"off"}"#);
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        let mission = |config: &RunnerConfig| {
+            Reader::start(config, None, true, Some(home.path().to_owned()), |_| None).unwrap()
+        };
+        let session = mission(&config);
+        let running = now(&session);
+        assert!(running.continue_turns);
+        assert!(!running.copy_conversation && !running.approve_folder);
+        replace(&ApprovalSettings::path(home.path()), "{}");
+        assert!(!now(&session).followup_turns);
+        config.auto_continue = false;
+        assert!(!now(&mission(&config)).continue_turns);
+    }
+
+    #[test]
+    fn bad_contents_disable_only_that_files_actions_until_repaired() {
+        let home = home();
+        let approvals = ApprovalSettings::path(home.path());
+        let saved = home.path().join(Saved::FILE);
+        replace(&saved, r#"{"confirmed":1}"#);
+        let session = reader(home.path());
+        for text in ["{", r#"{"mode":"typo"}"#] {
+            replace(&approvals, text);
+            let (bad, problems) = session.request().blocking_recv().unwrap();
+            assert!(!problems.is_empty());
+            assert!(!bad.approve_folder && !bad.followup_turns);
+            assert!(bad.continue_turns && bad.copy_conversation);
+        }
+        replace(&approvals, "{}");
+        replace(&saved, r#"{"continue-turns":"no"}"#);
+        let bad = now(&session);
+        assert!(bad.approve_folder);
+        assert!(!bad.copy_conversation && !bad.continue_turns && !bad.followup_turns);
+        replace(&saved, "{}");
+        assert!(now(&session).followup_turns);
+    }
+
+    #[test]
+    fn failed_reads_keep_prior_choices_and_do_not_cache_the_failure() {
+        let home = home();
+        let saved = home.path().join(Saved::FILE);
+        let approvals = ApprovalSettings::path(home.path());
+        replace(&saved, r#"{"switch-logins":false}"#);
+        replace(&approvals, r#"{"mode":"review"}"#);
+        let session = reader(home.path());
+        let prior = now(&session);
+        for path in [&saved, &approvals] {
+            fs::remove_file(path).unwrap();
+            fs::create_dir(path).unwrap();
+        }
+        assert_eq!(now(&session), prior);
+        let fresh = now(&reader(home.path()));
+        assert!(!fresh.continue_turns && !fresh.approve_folder);
+        for path in [&saved, &approvals] {
+            fs::remove_dir(path).unwrap();
+            replace(path, "{}");
+        }
+        let recovered = now(&session);
+        assert!(recovered.copy_conversation && recovered.approve_folder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_files_skip_parsing_and_atomic_replacements_through_links_count() {
+        let home = home();
+        let target = home.path().join("target");
+        let path = home.path().join(Saved::FILE);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let session = reader(home.path());
+        assert!(!now(&session).continue_turns);
+        replace(&target, "{}");
+        assert!(now(&session).continue_turns);
+        let mut cache = Cached::<String>::default();
+        replace(&target, "one");
+        let modified = fs::metadata(&target).unwrap().modified().unwrap();
+        cache.refresh(&path, |text| text.unwrap().to_owned());
+        cache.refresh(&path, |_| panic!("parsed unchanged settings"));
+        replace(&target, "two");
+        fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        cache.refresh(&path, |text| text.unwrap().to_owned());
+        assert_eq!(cache.value, "two");
+    }
+}

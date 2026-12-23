@@ -30,6 +30,7 @@ mod missions;
 mod presence;
 mod prompt_history;
 mod session_approval;
+mod settings;
 mod shared_pass;
 pub mod shepherd;
 mod signins;

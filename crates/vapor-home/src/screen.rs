@@ -148,8 +148,10 @@ pub struct Screen {
     focus: Which,
     /// When the prompt got the highlight back without the person asking for it.
     prompt_returned: Option<Since>,
-    /// The part that had the screen in the last frame, or the models to choose from.
+    /// The open list, where it began, and whether it needed the whole column.
     open: Option<Which>,
+    list_at: Option<usize>,
+    alone: bool,
     board: bool,
     /// The Rex block that shows this screen.
     block: Option<String>,
@@ -187,6 +189,8 @@ pub struct Screen {
     room: u16,
     /// What each closed part may take in a large pane.
     rooms: [Option<u16>; 6],
+    /// Keep the other parts in their usual form while one list changes length.
+    closed: Option<([Option<u16>; 6], bool)>,
     frame: Frame,
     targets: Targets,
     /// Something changed since the last frame, and whether the daemon was the cause.
@@ -228,6 +232,8 @@ impl Screen {
             focus: Which::Prompt,
             prompt_returned: None,
             open: None,
+            list_at: None,
+            alone: false,
             board: false,
             block,
             cols: 80,
@@ -254,6 +260,7 @@ impl Screen {
             prompt_rows: 1,
             room: 1,
             rooms: [None; 6],
+            closed: None,
             frame: Frame::empty(80),
             targets: Targets::default(),
             stale: true,
@@ -291,6 +298,10 @@ impl Screen {
         // Text has other rows on another width, so the place where the person read is gone.
         self.scroll.free &= cols == self.cols;
         self.scroll.tapped = None;
+        if (self.cols, self.rows) != (cols, rows) {
+            self.list_at = None;
+            self.closed = None;
+        }
         self.tiles.scroll.free &= cols == self.cols;
         (self.cols, self.rows) = (cols, rows);
         self.keep_focus();
@@ -419,9 +430,9 @@ impl Screen {
         order
     }
 
-    /// The part that has the screen under the prompt. Of two open ones, that is the one with
-    /// the highlight, or else the one that had it before. While a closed one has the highlight,
-    /// none may hide it.
+    /// The list that gets the column if space runs out. Of two open ones, prefer the one
+    /// with the highlight, or else the one that had it before. A closed part with the
+    /// highlight must stay in view.
     fn open_part(&self) -> Option<Which> {
         let beside = |which| which == Which::Sessions && self.has_tiles();
         let opens = |which: &Which| {
@@ -468,16 +479,83 @@ impl Screen {
             self.words_at = self.ms;
         }
         self.measure();
-        self.rooms = [None; 6];
         let open = self.open_part();
         if open != self.open {
+            self.list_at = open.and_then(|which| {
+                let first =
+                    self.frame.rows.iter().find(|r| {
+                        r.region == Region::Main && r.which == which && !r.spots.is_empty()
+                    });
+                first.map(|r| usize::from(r.y))
+            });
             self.open = open;
             self.scroll = Scroll::default();
         }
+        let (mut stack, mut foot) = self.stack(None);
+        self.alone = false;
+        if let Some(which) = open
+            && !self.fits(&mut stack, which, foot)
+        {
+            let list = stack.parts.swap_remove(which as usize - 1);
+            (stack, foot) = self.stack(Some(list));
+            self.alone = true;
+        }
+        let high = self.rows - u16::from(foot);
+        self.frame = stack.place_in(self.columns.main, high, &mut self.scroll);
+        self.frame.cols = self.cols;
+        if foot {
+            self.count_hidden();
+        }
+        self.wall();
+        self.beside();
+        self.targets.prepare(&self.frame, self.by_daemon);
+        self.by_daemon = false;
+        self.want();
+        &self.frame
+    }
+
+    /// Use shorter forms below the list before moving it up into the spare rows.
+    fn fits(&mut self, stack: &mut Stack, which: Which, foot: bool) -> bool {
+        let rows = usize::from(self.rows) - usize::from(foot);
+        let mut used = stack.measure(which, self.list_at);
+        for i in (0..stack.parts.len()).rev() {
+            let part = stack.parts[i].0;
+            if part == which {
+                continue;
+            }
+            let below = part as usize > which as usize;
+            let spare = if below {
+                stack.space.unwrap_or_default()
+            } else {
+                0
+            };
+            let over = (used + spare).saturating_sub(rows);
+            if over == 0 {
+                break;
+            }
+            let lines = &mut stack.parts[i].1;
+            let room = &mut self.rooms[part as usize];
+            if room.is_some() {
+                *room = u16::try_from(lines.len().saturating_sub(over)).ok();
+                *lines = self.lines(part);
+                used = stack.measure(which, self.list_at);
+            }
+        }
+        if used > rows && stack.roomy {
+            stack.roomy = false;
+            used = stack.measure(which, self.list_at);
+        }
+        used <= rows
+    }
+
+    /// Try all the parts with the usual prompt first. Only a list that doesn't fit
+    /// needs the short prompt, fixed headings, and the count of hidden requests.
+    fn stack(&mut self, only: Option<(Which, Vec<Line>)>) -> (Stack, bool) {
+        self.rooms = [None; 6];
         let narrow = self.cx(Which::Prompt).narrow();
         let rows = usize::from(self.rows);
 
-        self.prompt_rows = if open.is_some() {
+        self.prompt_rows = if only.is_some() {
             1
         } else {
             (self.rows / 3).max(1)
@@ -497,7 +575,10 @@ impl Screen {
             // The board starts at its top, and what stands there without it does, too.
             self.scroll = Scroll::default();
         }
-        let open = open.filter(|_| !has_board);
+        let open = only
+            .as_ref()
+            .map(|(which, _)| *which)
+            .filter(|_| !has_board);
         if open.is_some() || self.first_run() {
             head.retain(|l| !layout::is_blank(l));
             if narrow || self.first_run() {
@@ -533,7 +614,7 @@ impl Screen {
         }
 
         let large = self.columns.side.is_some() || self.rows >= HIGH && !narrow;
-        let large = large && self.open.is_none() && !self.first_run();
+        let large = large && only.is_none() && !self.first_run();
         // The row stays free without a request, too, so that nothing moves when one comes.
         let covers = has_board || open.is_some_and(|open| open != Which::Queue);
         let foot = covers && !large && self.rows >= FOOT;
@@ -542,12 +623,23 @@ impl Screen {
         let room = usize::from(high).saturating_sub(used);
         self.room = u16::try_from(room).unwrap_or(1).max(1);
         let board = if has_board { board } else { Vec::new() };
-        let roomy = large && self.share((head.len() + board.len()).saturating_sub(2));
-        let parts = ALL[1..]
-            .iter()
-            .filter(|w| self.open.is_none_or(|o| o == **w))
-            .map(|w| (*w, self.lines(*w)))
-            .collect();
+        let roomy = if !large {
+            false
+        } else if let Some((rooms, roomy)) = self.closed.filter(|_| self.open.is_some()) {
+            self.rooms = rooms;
+            roomy
+        } else {
+            let roomy = self.share((head.len() + board.len()).saturating_sub(2));
+            self.closed = Some((self.rooms, roomy));
+            roomy
+        };
+        let parts = match only {
+            None => ALL[1..].iter().map(|w| (*w, self.lines(*w))).collect(),
+            // The queue pages its text and usage sizes its graphs by the room available.
+            Some((which @ (Which::Queue | Which::Usage), _)) => vec![(which, self.lines(which))],
+            // Keep the list we measured. A search can have thousands of results.
+            Some(list) => vec![list],
+        };
         let stack = Stack {
             head,
             board,
@@ -557,18 +649,9 @@ impl Screen {
             // All but the queue. With space above them, they stay where they are when a request
             // comes.
             low: if large { 4 } else { 0 },
+            space: None,
         };
-        self.frame = stack.place_in(self.columns.main, high, &mut self.scroll);
-        self.frame.cols = self.cols;
-        if foot {
-            self.count_hidden();
-        }
-        self.wall();
-        self.beside();
-        self.targets.prepare(&self.frame, self.by_daemon);
-        self.by_daemon = false;
-        self.want();
-        &self.frame
+        (stack, foot)
     }
 
     /// An open list and the board can fill a small pane, also while something needs the person.
@@ -1381,7 +1464,7 @@ impl Screen {
 
     /// Moves the highlight to the next part that shows something.
     fn step(&mut self, down: bool) {
-        let open = self.open_part();
+        let open = self.open_part().filter(|_| self.alone);
         let shown: Vec<_> = self
             .order()
             .into_iter()
@@ -1451,6 +1534,7 @@ fn only_words(from: &FromDaemon) -> bool {
         closed: None,
         recently_closed: None,
         summaries: None,
+        settings: None,
         needs: None,
         missions: None,
         usage: None,

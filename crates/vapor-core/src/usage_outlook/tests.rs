@@ -175,7 +175,7 @@ fn a_pool_that_lasts_is_on_pace_or_has_some_to_spare() {
             login("Claude A", 80.0, dec(23, 13), 0.1),
             login("Claude B", 43.0, dec(21, 13), 0.4),
         ],
-        spare(42, dec(23, 13), false),
+        spare(26, dec(23, 13), false),
     );
     check(
         "spare on two",
@@ -183,12 +183,12 @@ fn a_pool_that_lasts_is_on_pace_or_has_some_to_spare() {
             login("Claude A", 71.0, dec(21, 19), 0.1),
             login("Claude B", 43.0, dec(21, 13), 0.1),
         ],
-        spare(82, dec(21, 13), true),
+        spare(47, dec(21, 13), true),
     );
     check(
         "spare on the only one",
         &[login("Claude A", 70.0, dec(21, 13), 0.4)],
-        spare(46, dec(21, 13), false),
+        spare(32, dec(21, 13), false),
     );
     let many: Vec<_> = (0..12)
         .map(|n| login(&format!("Claude {n}"), 5.0, dec(21, 13), 0.0))
@@ -196,12 +196,48 @@ fn a_pool_that_lasts_is_on_pace_or_has_some_to_spare() {
     check(
         "a little on each of many",
         &many,
-        spare(100, dec(21, 13), false),
+        spare(5, dec(21, 13), false),
     );
     check(
         "a gap of a quarter of an hour is no run-out",
         &[login("Claude A", 48.4, NOW + 48 * HOUR, 1.0)],
         on_pace(NOW + 48 * HOUR),
+    );
+}
+
+// Trial 69. [usage.line]
+#[test]
+fn the_line_and_the_curve_count_points_of_the_same_full_week() {
+    let expires = NOW + 30 * HOUR;
+    let spare = |percent| Outlook::Spare {
+        percent,
+        expires,
+        several: false,
+    };
+    // 116 of 300 points remain. In 30 hours the three logins spend 54,
+    // leaving 62 of 300 to expire.
+    let meters = [("A", 48.0), ("B", 36.0), ("C", 32.0)].map(|(id, left)| {
+        History {
+            age: 0,
+            ..History::new(left, expires, 0.6)
+        }
+        .of(id)
+    });
+    let curve = curves::all(&meters, NOW, false).unwrap();
+    assert_eq!(curve.past.last(), Some(&387));
+    check("39% left", &meters, spare(21));
+    let mut big = login("A", 92.0, expires, 0.0);
+    check("all that is left expires", from_ref(&big), spare(92));
+    big.size = 2.0;
+    check(
+        "two shares and one",
+        &[big, login("B", 11.0, expires, 0.0)],
+        spare(65),
+    );
+    check(
+        "less than half a point",
+        &[login("A", 0.4, expires, 0.0)],
+        on_pace(expires),
     );
 }
 
@@ -323,6 +359,13 @@ fn a_claimed_week_of_claude_keeps_its_own_reset() {
         credits: vec![dec(31, 9)],
         ..login(id, left, resets, speed)
     };
+    // All five points left today are spent. The 57 that expire after the
+    // claim belong to the new allowance.
+    check(
+        "a future credit cannot expire out of today's balance",
+        &[with_credit("Claude A", 5.0, NOW + 48 * HOUR, 1.0)],
+        on_pace(NOW + 48 * HOUR),
+    );
     // It is empty after 12 hours and a half, and again 62 hours and a half later.
     check(
         "an own reset days later",
@@ -510,7 +553,7 @@ fn sessions_stop_at_the_reserve_and_resume_in_the_last_hour() {
     assert_eq!(
         outlook(from_ref(&only), reset - HOUR, true),
         Outlook::Spare {
-            percent: 100,
+            percent: 5,
             expires: reset,
             several: false,
         }
@@ -915,7 +958,12 @@ proptest! {
         let meters = pool(&logins);
         let curve = curves::all(&meters, NOW, false).unwrap();
         let left = |hours: u64| curve.ahead.get(usize::try_from(hours).unwrap().checked_sub(1)?);
-        if let Outlook::Depleted { at, resets, .. } = outlook(&meters, NOW, false) {
+        let line = outlook(&meters, NOW, false);
+        if let Outlook::Spare { percent, .. } = line {
+            let left = (*curve.past.last().unwrap() + 5) / 10;
+            prop_assert!(percent > 0 && u16::from(percent) <= left);
+        }
+        if let Outlook::Depleted { at, resets, .. } = line {
             let (before, after) = ((at - NOW) / HOUR, (at - NOW).div_ceil(HOUR));
             if let Some(left) = left(before) {
                 // No login is faster than 4% an hour.

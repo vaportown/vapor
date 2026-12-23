@@ -1993,6 +1993,7 @@ async fn run_provider(
     // A bare client command selects the first provider.
     config.pin_initial_provider = task_id.is_none();
     let mut native_resume = false;
+    let mut mission = false;
     let mut kept = restore.as_ref().map(|item| item.options.clone());
     let mut recoverable = task_id.is_none();
     if let Some(tid) = task_id {
@@ -2012,7 +2013,7 @@ async fn run_provider(
         }
         let task = own_record(&client, tid).await?;
         recoverable = !task.facets.contains_key("vapor.trigger");
-        follow_record(&mut config, &task);
+        mission = follow_record(&mut config, &task);
         if let Some(started) = picked_for(&task) {
             config.started = Some((home, started));
         }
@@ -2082,12 +2083,22 @@ async fn run_provider(
     config.auto_continue = autopilot.continue_turns;
     config.auto_followup &= autopilot.followup_turns;
     config.primer = autopilot.primer;
-    let (mut approvals, problems) = crate::approvals::ApprovalSettings::load();
+    let settings = crate::swap::settings::Reader::start(
+        &config,
+        autopilot.approvals,
+        mission,
+        vapor_os::paths::local_client_home(),
+        |name| env::var(name).ok(),
+    )
+    .map_err(|error| format!("Vapor couldn't start reading session settings. {error}"))?;
+    let (initial, problems) = config
+        .settings
+        .insert(settings)
+        .request()
+        .await
+        .map_err(|_| "Vapor couldn't read session settings.")?;
     for problem in problems.iter().filter(|_| handover.is_none()) {
         eprintln!("vapor: {problem}");
-    }
-    if let Some(mode) = autopilot.approvals {
-        approvals.mode = mode;
     }
     let auto_review_scope = if task_id.is_some() {
         LaunchAutoReviewScope::Task {
@@ -2099,9 +2110,9 @@ async fn run_provider(
     config.native_auto_review = resolve_native_auto_review(
         auto_review_scope,
         autopilot.approvals.is_some(),
-        approvals.mode,
+        initial.approvals.mode,
     );
-    config.approvals = approvals;
+    config.approvals = initial.approvals;
     if let Some(options) = &kept {
         crate::rex::recovery::apply(&mut config, options)?;
     }
@@ -2511,7 +2522,7 @@ fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::S
 }
 
 /// What a session's record says about how Vapor runs it.
-fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) {
+fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> bool {
     let says = |facet: &str, value: bool| {
         let said = task.facets.get(facet).and_then(serde_json::Value::as_bool);
         said == Some(value)
@@ -2520,7 +2531,9 @@ fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) {
     config.native_auto_review = !says("vapor.native_auto_review", false);
     // The manager of a mission says what its sessions do next. A follow-up from somebody else
     // would come between.
-    config.auto_followup = vapor_proto::missions::mission_of(task).is_none();
+    let mission = vapor_proto::missions::mission_of(task).is_some();
+    config.auto_followup = !mission;
+    mission
 }
 
 /// The conversation a session record launched to resume another names, when it is one.
