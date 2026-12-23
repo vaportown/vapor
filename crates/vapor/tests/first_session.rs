@@ -498,51 +498,57 @@ fn after_an_update_vapor_replaces_the_old_daemon_and_opens_in_its_group() {
 }
 
 #[test]
-fn an_old_daemon_ends_its_work_first_unless_the_person_presses_enter() {
+fn an_old_daemon_ends_its_work_first() {
+    an_old_daemon(false);
+}
+
+#[test]
+fn an_old_daemon_is_replaced_at_once_when_the_person_presses_enter() {
+    an_old_daemon(true);
+}
+
+fn an_old_daemon(enter: bool) {
     const QUESTION: &str = "Press Enter to restart it now.";
-    for enter in [false, true] {
-        let (_folder, daemon) = Daemon::start(false);
-        daemon.is_old();
-        let busy = daemon.home.0.join("busy");
-        fs::write(&busy, "").unwrap();
-        // Lose the first health reply and hold the feed until setup draws.
-        let slow = daemon.home.0.join("slow");
+    let (_folder, daemon) = Daemon::start(false);
+    daemon.is_old();
+    let busy = daemon.home.0.join("busy");
+    fs::write(&busy, "").unwrap();
+    // Lose the first health reply and hold the feed until setup draws.
+    let slow = daemon.home.0.join("slow");
+    fs::write(&slow, "").unwrap();
+    let mut hold = daemon.old_feed.lock().unwrap();
+    let mut first = daemon.vapor();
+    first.until(|text| text.contains(FIRST_RUN));
+    // The screen loses one feed reply, then sees a 404 and starts again.
+    // With Enter, the new process loses its health reply. Without Enter, it loses its feed reply.
+    *hold = [None, Some(404)].into();
+    if enter {
         fs::write(&slow, "").unwrap();
-        let mut hold = daemon.old_feed.lock().unwrap();
-        let mut first = daemon.vapor();
-        first.until(|text| text.contains(FIRST_RUN));
-        // The screen loses one feed reply, then sees a 404 and starts again.
-        // Lose the new process's health reply in one round and its feed reply in the other.
-        *hold = [None, Some(404)].into();
-        if enter {
-            fs::write(&slow, "").unwrap();
-        } else {
-            hold.push_back(None);
-        }
-        drop(hold);
-        first.until(|text| text.contains(QUESTION));
-        assert!(!slow.exists() && daemon.old_feed.lock().unwrap().is_empty());
-        let mut second = daemon.vapor();
-        second.press("\r");
-        second.until(|text| text.contains(QUESTION));
-        // That Enter came before the question.
-        assert!(!second.sees(Duration::from_millis(600), |text| text.contains(STARTS)));
-        assert_eq!(daemon.restarts(), 0);
-        // VtScreen keeps the first screen's rows when Vapor leaves the alternate screen.
-        // Wait for the service call and a new frame that clears the question.
-        let reopened = |text: &str| {
-            !text.contains(QUESTION) && text.contains(FIRST_RUN) && daemon.restarts() > 0
-        };
-        if enter {
-            first.press("\r");
-            second.until(reopened);
-        } else {
-            drop(second);
-            fs::remove_file(busy).unwrap();
-        }
-        first.until(reopened);
-        assert_eq!(daemon.restarts(), 1);
+    } else {
+        hold.push_back(None);
     }
+    drop(hold);
+    first.until(|text| text.contains(QUESTION));
+    assert!(!slow.exists() && daemon.old_feed.lock().unwrap().is_empty());
+    let mut second = daemon.vapor();
+    second.press("\r");
+    second.until(|text| text.contains(QUESTION));
+    // That Enter came before the question.
+    assert!(!second.sees(Duration::from_millis(600), |text| text.contains(STARTS)));
+    assert_eq!(daemon.restarts(), 0);
+    // VtScreen keeps the first screen's rows when Vapor leaves the alternate screen.
+    // Wait for the service call and a new frame that clears the question.
+    let reopened =
+        |text: &str| !text.contains(QUESTION) && text.contains(FIRST_RUN) && daemon.restarts() > 0;
+    if enter {
+        first.press("\r");
+        second.until(reopened);
+    } else {
+        drop(second);
+        fs::remove_file(busy).unwrap();
+    }
+    first.until(reopened);
+    assert_eq!(daemon.restarts(), 1);
 }
 
 #[test]

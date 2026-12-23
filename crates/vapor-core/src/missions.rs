@@ -304,7 +304,7 @@ pub struct Trouble {
     /// Why the last one failed. The next one reads this.
     pub why: String,
     pub retry_at: Option<Secs>,
-    /// The newest log entry when the last one failed.
+    /// The end of the log when the last failed turn began.
     pub read: u64,
 }
 
@@ -583,12 +583,22 @@ impl Worker {
 }
 
 impl Manager {
-    /// Reads what the store kept. If that can't be read, the program starts over and tells the
-    /// manager. `sessions` is how many sessions the mission had, so that no name comes back.
+    /// Only a manager read in full may decide anything or release a folder.
+    pub fn decode(json: &str) -> Result<Self, &'static str> {
+        const WHY: &str = "Vapor can't read this mission's saved worker records. \
+                           The mission is paused. Its workers may still be running.";
+        // Serde also accepts a positional array for a struct with default fields.
+        if !json.trim_start().starts_with('{') {
+            return Err(WHY);
+        }
+        serde_json::from_str(json).map_err(|_| WHY)
+    }
+
+    /// For display only. Never write the fallback back to the store.
     pub fn read(json: &str, sessions: u32) -> (Self, Option<Line>) {
-        match serde_json::from_str(json) {
+        match Self::decode(json) {
             Ok(manager) => (manager, None),
-            Err(_) => (
+            Err(why) => (
                 Self {
                     hired: sessions,
                     ..Self::default()
@@ -596,9 +606,7 @@ impl Manager {
                 Some(Line {
                     author: Author::Vapor,
                     kind: EntryKind::Problem,
-                    text: "Vapor couldn't read what it knew about this mission's workers. Check \
-                           which of them still work, and start what is missing."
-                        .into(),
+                    text: why.into(),
                     session: None,
                     key: None,
                 }),
@@ -773,9 +781,9 @@ impl<'a> View<'a> {
             (Pane::Asked(session) | Pane::Started(session), Stage::Ended { .. }) => {
                 worker.session = Some(session);
             }
-            (Pane::Never(_), Stage::Ended { why, closing }) => {
+            (Pane::Never(_), Stage::Ended { why, closing }) if *closing => {
                 *closing = false;
-                if *why == Why::Again {
+                if matches!(why, Why::Again | Why::Archived) {
                     worker.stage = Stage::Queued;
                 }
             }
@@ -790,10 +798,16 @@ impl<'a> View<'a> {
         let mut work = Work::new(self);
         work.step.manager.turn = None;
         if work.active() {
+            // A new decision invalidates the answer. A failed attempt still
+            // counts toward the warning and the delay between retries.
+            let stale = work.void(turn);
+            if stale {
+                work.retry_turn();
+            }
             match outcome {
                 Outcome::Limit => {}
                 Outcome::Failed(why) => work.trouble(turn, why),
-                Outcome::Answer(..) if work.void(turn) => work.step.manager.voided += 1,
+                Outcome::Answer(..) if stale => {}
                 Outcome::Answer(answer, next) => {
                     if let Err(why) = work.apply(turn, &answer, next) {
                         work = Work::new(self);
@@ -823,6 +837,8 @@ impl<'a> View<'a> {
             ..
         } = self;
         let may_open = mission.status == Status::Active && self.seen.rex;
+        let may_type = mission.status == Status::Active
+            && !matches!(self.seen.folder, Folder::Shared { taken: true });
         let mut todo = Vec::new();
         if let Some(pane) = &manager.chat.opening {
             let key = pane.key.clone();
@@ -860,9 +876,12 @@ impl<'a> View<'a> {
                     // It was stopped before Rex answered.
                     None => Do::Settle { key, session },
                 }),
-                Stage::Open => {
+                Stage::Open if may_type && worker.owes => {
                     if let (Some(session), Some(tell)) = (&worker.session, &worker.tell)
-                        && tell.at.is_some()
+                        && tell.at.is_some_and(|at| !passed(now, at, TYPED))
+                        && let Some(seen) = self.seen.sessions.get(session)
+                        && matches!(seen.doing, Doing::Idle { .. })
+                        && seen.turn.as_ref().map(|(id, _)| id) == tell.after.as_ref()
                     {
                         todo.push(Do::Type {
                             session: session.clone(),
@@ -1011,15 +1030,13 @@ impl<'a> Work<'a> {
         if m.look_at.is_none_or(|at| at > now + FURTHEST) {
             m.look_at = Some(now);
         }
-        // The daemon stopped in the middle of the turn. The turn has changed nothing.
-        if m.turn.as_ref().is_some_and(|t| seen.turn != Some(t.id)) {
-            m.turn = None;
-        }
-        // Its answer won't count, so it may as well stop.
-        let turn = self.step.manager.turn.as_ref();
-        if turn.is_some_and(|t| self.void(t)) {
-            self.step.manager.turn = None;
-            self.step.manager.voided += 1;
+        if let Some(turn) = self.view.manager.turn.as_ref() {
+            if self.void(turn) {
+                self.retry_turn();
+            } else if seen.turn != Some(turn.id) {
+                // The daemon stopped in the middle of the turn. It changed nothing.
+                self.step.manager.turn = None;
+            }
         }
         if mission.status != Status::Archived {
             self.back();
@@ -1622,6 +1639,15 @@ impl<'a> Work<'a> {
         })
     }
 
+    fn retry_turn(&mut self) {
+        let manager = &mut self.step.manager;
+        manager.turn = None;
+        manager.voided += 1;
+        // The reason for the first turn may be gone, and a decision by the
+        // chat doesn't by itself wake the manager.
+        manager.look_at = Some(self.view.now);
+    }
+
     /// Starts a turn of the manager if something asks for one and nothing holds it back.
     fn ask(&mut self) {
         let View {
@@ -1755,7 +1781,8 @@ impl<'a> Work<'a> {
     fn trouble(&mut self, turn: &Turn, why: String) {
         let trouble = &mut self.step.manager.trouble;
         trouble.failed += 1;
-        trouble.read = self.view.mission.last_line;
+        // An edit that arrived during this attempt still needs its first try.
+        trouble.read = turn.read;
         if !trouble.logins.contains(&turn.login) {
             trouble.logins.push(turn.login.clone());
         }
@@ -1978,7 +2005,15 @@ impl<'a> Work<'a> {
         if self.step.status == Status::Archived && !self.step.manager.archived {
             self.step.manager.archived = true;
             for i in 0..self.step.manager.workers.len() {
-                if !self.step.manager.workers[i].ended() {
+                let worker = &mut self.step.manager.workers[i];
+                // Close panes, but keep work that hadn't reached a worker yet.
+                if matches!(worker.stage, Stage::Queued | Stage::Ended { .. }) {
+                    continue;
+                }
+                if worker.tell.is_some() {
+                    worker.keep_words();
+                    self.end(i, Why::Again);
+                } else {
                     self.end(i, Why::Archived);
                 }
             }

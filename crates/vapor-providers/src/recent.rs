@@ -17,6 +17,7 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use tail::{Tail, Take};
 use vapor_core::followup::{is_question_reply, is_vapor_automated_prompt};
 use vapor_proto::home::{LineKind, MOMENTS, Moment, MomentKind, MomentLine, Secs};
@@ -39,6 +40,11 @@ pub struct Record {
     tail: Tail,
     take: Take,
     shelf: Shelf,
+    rollouts: Option<SystemTime>,
+}
+
+fn folder_changed(path: &Path) -> Option<SystemTime> {
+    path.parent()?.metadata().ok()?.modified().ok()
 }
 
 impl Record {
@@ -59,8 +65,33 @@ impl Record {
             home: home.into(),
             ..Shelf::default()
         };
+        let rollouts = (login.provider == ProviderKind::Codex)
+            .then(|| folder_changed(&path))
+            .flatten();
         let tail = Tail::new(path);
-        Some(Self { tail, take, shelf })
+        Some(Self {
+            tail,
+            take,
+            shelf,
+            rollouts,
+        })
+    }
+
+    /// Codex can start another file for the same ID. Look up the newest rollout only
+    /// when the directory changes, so an ordinary append needs no directory scan.
+    pub fn follow_rollout(&mut self, find: impl FnOnce() -> Option<Self>) {
+        if let Some(before) = self.rollouts
+            && let Some(now) = folder_changed(&self.tail.path)
+            && before != now
+            && let Some(mut latest) = find()
+        {
+            if latest.tail.path != self.tail.path {
+                latest.shelf.changed = true;
+                *self = latest;
+            } else {
+                self.rollouts = Some(now);
+            }
+        }
     }
 
     /// Reads what is new, or older moments while there are few, and says whether one came or
@@ -107,7 +138,8 @@ impl Shelf {
         self.changed = true;
         self.entries.push_back(Entry {
             call: call.to_owned(),
-            open: false,
+            // A named edit call is a proposal until its result arrives.
+            open: kind == MomentKind::Edited && !call.is_empty(),
             moment: Moment {
                 at: self.now,
                 kind,
@@ -122,9 +154,12 @@ impl Shelf {
     }
 
     /// The moment whose result came.
-    fn result(&mut self, call: &str) -> Option<&mut Moment> {
+    fn result(&mut self, call: &str, finished: bool) -> Option<&mut Moment> {
         let its = |entry: &&mut Entry| !call.is_empty() && entry.call == call;
         let entry = self.entries.iter_mut().rev().find(its)?;
+        if entry.open && !finished {
+            return None;
+        }
         (self.changed, entry.open) = (true, false);
         Some(&mut entry.moment)
     }
@@ -191,6 +226,16 @@ fn printed(moment: &mut Moment, text: &str, code: i64) {
     if moment.lines.is_empty() {
         came_back(moment, &format!("Exit code {code}"), LineKind::Failed);
     }
+}
+
+/// The tool ran, but the file stayed as it was. Replace the proposed lines even
+/// when the client gave no reason.
+fn unsuccessful_edit(moment: &mut Moment, refused: bool) {
+    moment.kind = MomentKind::Used;
+    moment.text.insert_str(0, "Edit ");
+    (moment.added, moment.removed) = (None, None);
+    let outcome = if refused { "refused" } else { "failed" };
+    came_back(moment, outcome, LineKind::Failed);
 }
 
 /// Counts the lines that an edit changed, and puts the first ones under a moment.

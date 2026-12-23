@@ -115,11 +115,19 @@ impl Feed {
             self.looked = Instant::now();
             let state = self.state.clone();
             let mut home = crate::blocking::run(move || read(&state)).await.ok()?;
+            // Withdraw the old reason with the new request, even during a slow read.
+            home.recent = self.eyes.clear_moved();
             if let Some(mut event) = event(self.sent.as_ref(), &mut home) {
                 match &mut event {
-                    HomeEvent::All(all) => all.recent = self.eyes.all(),
-                    HomeEvent::Change(change) => self.eyes.forget(&change.gone),
+                    HomeEvent::All(all) => all.recent.extend(self.eyes.all()),
+                    HomeEvent::Change(change) => {
+                        // Removing a session already removes its words.
+                        let gone = &change.gone;
+                        self.eyes.forget(gone);
+                        change.recent.retain(|r| !gone.contains(&r.session));
+                    }
                 }
+                home.recent.clear();
                 self.sent = Some(home);
                 return Some(event);
             }
