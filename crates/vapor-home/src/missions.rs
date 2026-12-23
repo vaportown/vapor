@@ -19,7 +19,7 @@ use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
     age, cut, wrap,
 };
-use vapor_core::usage_outlook::{day, short, until, when};
+use vapor_core::usage_outlook::{clock, day, short, until, when};
 use vapor_proto::home::{
     Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Secs, Session,
     SessionState,
@@ -165,17 +165,16 @@ fn any(home: &Home, now: Secs) -> bool {
     home.missions.iter().any(shows)
 }
 
-/// The mark of a session in the same state.
-fn mark(state: MissionState) -> Piece {
-    Piece::state(match state {
-        MissionState::Working => SessionState::Working,
-        MissionState::NeedsYou => SessionState::NeedsYou,
-        MissionState::WaitingForUsage { until } => SessionState::WaitingForUsage { until },
-        MissionState::Done => SessionState::Done,
-        MissionState::Resting | MissionState::Paused | MissionState::Archived => {
-            return Piece::new(Tone::Dim, "○");
-        }
-    })
+/// The sign of a session in the same state, as `tiles::sign` has it.
+fn sign(state: MissionState) -> Piece {
+    let (tone, sign) = match state {
+        MissionState::NeedsYou => (Tone::NeedsYou, "!"),
+        MissionState::Working => (Tone::Working, "●"),
+        MissionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
+        MissionState::Done => (Tone::Done, "○"),
+        MissionState::Resting | MissionState::Paused | MissionState::Archived => (Tone::Dim, "○"),
+    };
+    Piece::new(tone, sign)
 }
 
 /// What a mission does, such as `2 workers`, `no usage until 3pm`, or `paused`. Absent while
@@ -204,8 +203,13 @@ fn check(mission: &Mission, cx: &Cx) -> Option<String> {
     if let MissionState::WaitingForUsage { until: Some(_) } = mission.state {
         return None;
     }
-    let at = when(mission.next_check?, cx.now, cx.utc_offset);
-    Some(format!("check {at}"))
+    let at = mission.next_check?;
+    // The row has the minute, so this has it, too. `when` rounds to hours after `in 59m`.
+    let words = match at.saturating_sub(cx.now) {
+        3_570.. => clock(at, cx.now, cx.utc_offset),
+        _ => when(at, cx.now, cx.utc_offset),
+    };
+    Some(format!("check {words}"))
 }
 
 /// What it used in the last seven days. Vapor may not know.
@@ -386,7 +390,7 @@ fn table(missions: &[&Mission], scale: Scale, cx: &Cx) -> Vec<Line> {
             words.or(40, "").ends()
         });
         let left = vec![
-            Token::of(mark(mission.state)),
+            Token::of(sign(mission.state)),
             Token::title(Tone::Title, one_line(&mission.title), least),
             Token::new(Tone::Dim, &*mission.code).or(30, "").gap("  "),
             bars.unwrap_or_else(Token::none).gap("  "),
@@ -406,7 +410,7 @@ fn titles(missions: &[&Mission], cx: &Cx) -> Vec<Line> {
     let least = least.min(longest.unwrap_or(0));
     let row = |mission: &&Mission| {
         let title = Token::title(Tone::Title, one_line(&mission.title), least);
-        let left = vec![Token::of(mark(mission.state)), title];
+        let left = vec![Token::of(sign(mission.state)), title];
         (left, vec![state(mission, cx)])
     };
     fit::table(&missions.iter().map(row).collect::<Vec<_>>(), cx.width)
@@ -485,7 +489,7 @@ fn words_in(tone: Tone, rows: Vec<String>) -> impl Iterator<Item = Line> {
 /// Its mark and its title, or as much of the title as fits in the first row.
 fn title(mission: &Mission, title: &str) -> Line {
     let words = Piece::new(Tone::Title, title);
-    let left = vec![mark(mission.state), Piece::new(Tone::Text, " "), words];
+    let left = vec![sign(mission.state), Piece::new(Tone::Text, " "), words];
     Line::new(&*mission.id, left)
 }
 
@@ -751,7 +755,7 @@ impl Missions {
         for session in open_workers(mission, home) {
             let title = Piece::new(Tone::Text, session.title.as_str());
             let mut line = under(vec![
-                Piece::state(session.state),
+                tiles::sign(session, home),
                 Piece::new(Tone::Text, " "),
                 title,
             ]);
