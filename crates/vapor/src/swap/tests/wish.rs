@@ -735,8 +735,9 @@ fn the_last_conversation_goes_on_as_it_ran_whichever_login_has_it() {
             .unwrap();
     }
     for (chosen, id, runs) in [
-        (None, CONVERSATION, "claude-opus-5-6 max with ultracode"),
         (Some(&one), older, "claude-opus-5-6 medium"),
+        // This start copies the conversation to the first login.
+        (None, CONVERSATION, "claude-opus-5-6 max with ultracode"),
     ] {
         let store = LocalPoolStore::in_memory();
         for login in [&one, &two] {
