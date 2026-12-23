@@ -17,7 +17,6 @@ use std::path::Path;
 const LONG_RUN: &[&str] = &[
     "account_fixture_rejects_an_external_home_before_writing",
     "import_accounts_is_insert_only_and_preserves_existing_state",
-    "the_first_terminal_topic_names_the_session_and_its_pane",
 ];
 
 /// The command in `scripts/long-tests.sh` that runs them, as the whole line.
