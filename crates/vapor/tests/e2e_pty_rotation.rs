@@ -1521,6 +1521,10 @@ exit 8
         antigravity_quota_to_codex(AgyTurn::LateHistory, b"");
     }
 
+    fn real_pty_antigravity_moves_when_its_sign_in_expires() {
+        agy_notice_to_codex(AgyTurn::SignInExpired, b"", samples::ANTIGRAVITY_IDLE);
+    }
+
     /// Type as soon as the notice appears. The client reads the bytes before
     /// painting the idle editor, with no echo of the draft yet.
     struct TypeAtNotice {
@@ -1558,6 +1562,7 @@ exit 8
 
     enum AgyTurn {
         Interrupted,
+        SignInExpired,
         RecapOnly,
         Completed,
         ShortAnswer,
@@ -1640,6 +1645,7 @@ exit 8
             || matches!(
                 turn,
                 AgyTurn::Completed
+                    | AgyTurn::SignInExpired
                     | AgyTurn::ShortAnswer
                     | AgyTurn::QuotaAfterShortAnswer
                     | AgyTurn::FullAnswerFirst
@@ -1679,6 +1685,13 @@ exit 8
         };
         let log = if late || writer.is_empty() {
             String::new()
+        } else if matches!(turn, AgyTurn::SignInExpired) {
+            format!(
+                r#"{writer}
+stamp=$({STAMP})
+printf '{{"step_index":1,"created_at":"%s","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"private request"}}\n' "$stamp" >&3
+printf '{{"step_index":2,"created_at":"%s","type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":"authentication expired; please sign in again"}}\n' "$stamp" >&3"#
+            )
         } else if full_writer
             || matches!(
                 turn,
@@ -1927,7 +1940,10 @@ perl -MTime::HiRes=sleep -e '
             vapor_providers::stage::is_recap_prompt(&prompt),
             !matches!(
                 turn,
-                AgyTurn::Interrupted | AgyTurn::LateHistory | AgyTurn::PreviewCatchesUp
+                AgyTurn::Interrupted
+                    | AgyTurn::SignInExpired
+                    | AgyTurn::LateHistory
+                    | AgyTurn::PreviewCatchesUp
             )
         );
         assert!(prompt.contains(&bundle.handoff_id));
@@ -1937,6 +1953,12 @@ perl -MTime::HiRes=sleep -e '
             vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
         );
         let events = events.lock().unwrap();
+        if matches!(turn, AgyTurn::SignInExpired) {
+            assert!(events.iter().any(|event| matches!(event,
+                PoolEvent::LimitHit { reason, .. }
+                    if reason == vapor_providers::interrupted::ANTIGRAVITY_SIGN_IN_EXPIRED
+            )));
+        }
         assert_eq!(
             events
                 .iter()
@@ -8267,6 +8289,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         check_rollout_limit(RolloutLimit::UnknownScreen);
     }
 
+    fn real_pty_codex_moves_after_losing_its_sign_in_without_claiming_a_reset() {
+        check_rollout_limit(RolloutLimit::SignInExpired);
+    }
+
     fn real_pty_codex_question_holds_a_logged_limit_until_the_person_answers() {
         check_rollout_limit(RolloutLimit::Question);
     }
@@ -8424,6 +8450,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         Replaced,
         Append,
         UnknownScreen,
+        SignInExpired,
         Question,
         QueuedQuestion,
         RedrawDuringAdmission,
@@ -8577,7 +8604,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             || stale
             || appended
             || rewritten
-            || matches!(case, RolloutLimit::UnknownScreen | RolloutLimit::Resumed);
+            || matches!(
+                case,
+                RolloutLimit::UnknownScreen | RolloutLimit::SignInExpired | RolloutLimit::Resumed
+            );
         let publish = format!(
             "exec 3>&-\nmv '{}' '{}'",
             pending.display(),
@@ -8725,10 +8755,13 @@ exec perl -0777 -MTime::HiRes=time,sleep -MPOSIX=strftime -e '
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root_rollout.display()
             ),
+            RolloutLimit::SignInExpired => format!("cat '{}'", frame_file(&dir, "expired", samples::CODEX_IDLE)),
             RolloutLimit::UnknownScreen | RolloutLimit::Resumed => "printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'".into(),
         };
         let child_client = dir.join("mock_codex_child.sh");
-        let result = if warning {
+        let result = if case == RolloutLimit::SignInExpired {
+            r#""last_agent_message":null,"error":{"message":"Your access token could not be refreshed. Please log out and sign in again.","codex_error_info":"unauthorized"}"#
+        } else if warning {
             r#""last_agent_message":"Ready to publish.""#
         } else if matches!(
             case,
@@ -9028,7 +9061,16 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             .count();
         let refused = attempted && !warning;
         assert_eq!(hits, usize::from(refused), "one limit per refusal");
-        assert_eq!(claims.load(Ordering::SeqCst), u64::from(refused));
+        if case == RolloutLimit::SignInExpired {
+            assert!(events.lock().unwrap().iter().any(|event| matches!(event,
+                PoolEvent::LimitHit { reason, resolved_by_reset: false, .. }
+                if reason == vapor_providers::interrupted::CODEX_SIGN_IN_EXPIRED
+            )));
+        }
+        assert_eq!(
+            claims.load(Ordering::SeqCst),
+            u64::from(refused && case != RolloutLimit::SignInExpired)
+        );
         if resumed
             || typing_at_launch
             || new_turn
@@ -10567,6 +10609,134 @@ exit 8
         }
     }
 
+    // [limit.switch] Codex ran the second turn on Reserve. The next login
+    // must use the model and effort the person chose before that turn.
+    fn real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room() {
+        const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
+        let dir = unique_temp_dir("codex-reserve-model");
+        let cwd = dir.to_string_lossy().into_owned();
+        let message = |role: &str, kind: &str, text: &str| {
+            serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"response_item",
+                "payload":{"type":"message","role":role,"content":[{"type":kind,"text":text}]}})
+        };
+        let turn = |id: &str, model: &str, effort: &str, request: &str, answer: &str| {
+            let event = |kind: &str| {
+                serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"event_msg",
+                    "payload":{"type":kind,"turn_id":id}})
+            };
+            vec![
+                event("task_started"),
+                serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"turn_context",
+                    "payload":{"turn_id":id,"cwd":cwd,"model":model,"effort":effort}}),
+                message("user", "input_text", request),
+                message("assistant", "output_text", answer),
+                event("task_complete"),
+            ]
+        };
+        let mut rows = vec![
+            serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"session_meta",
+            "payload":{"id":ID,"cwd":cwd,"source":"cli","model_provider":"openai"}}),
+        ];
+        rows.extend(turn(
+            "turn-1",
+            "gpt-6.3-astra",
+            "ultra",
+            "Move the export to the new interface.",
+            "Done.",
+        ));
+        rows.extend(turn(
+            "turn-2",
+            "gpt-reserve",
+            "medium",
+            "Now update its tests.",
+            "The tests are updated.",
+        ));
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(dir.join("rows"), rows).unwrap();
+        let shown = samples::CODEX_IDLE
+            .replace(
+                "• Done.",
+                "› Now update its tests.\r\n\r\n• Automatically switched to Luna Reserve medium due to usage limits.\r\n\r\n• The tests are updated.",
+            )
+            .replace("GPT-6.2-Astra high", "Luna Reserve medium");
+        assert!(shown.contains("switched to Luna") && shown.contains("Luna Reserve medium ·"));
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nday=\"$CODEX_HOME/sessions/2026/12/22\"\nmkdir -p \"$day\"\n\
+                 exec 3>>\"$day/rollout-2026-12-22T12-00-00-{ID}.jsonl\"\ncat rows >&3\n\
+                 stty raw -echo min 0 time 50\n: > typed-first\ncat '{}'\n\
+                 dd bs=1 count=1 >> typed-first 2>/dev/null\nexit 8\n",
+                frame_file(&dir, "reserve", &shown)
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nprintf '%s\\n' \"$@\" > options\n\
+                 stty raw -echo min 0 time 20\ncat '{}'\n\
+                 dd bs=65536 count=1 of=typed 2>/dev/null\nexit 0\n",
+                frame_file(&dir, "idle", samples::CODEX_IDLE)
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        // The first login's week ends sooner. Its last reading still shows room.
+        for (id, age_secs) in [("codex:a", 3_600), ("codex:b", 0)] {
+            let profile = dir.join(id.replace(':', "-"));
+            fs::create_dir_all(&profile).unwrap();
+            let mut account = make_claude_account(id, id, &profile);
+            account.provider = ProviderKind::Codex;
+            account.usage = Some(claude_reading(age_secs, 50, 50));
+            store.upsert_account(account).unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
+        config.extra_args = [
+            "--model",
+            "gpt-6.3-astra",
+            "-c",
+            r#"model_reasoning_effort="ultra""#,
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "codex:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        assert_eq!(
+            outcome.active_account_id.0,
+            "codex:b",
+            "the session stayed on the weaker model:\n{}",
+            screen.as_string()
+        );
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert!(fs::read(dir.join("typed-first")).unwrap().is_empty());
+        let options = fs::read_to_string(dir.join("options")).unwrap();
+        assert!(
+            options.lines().any(|arg| arg == "gpt-6.3-astra"),
+            "{options}"
+        );
+        assert!(
+            options
+                .lines()
+                .any(|arg| arg == r#"model_reasoning_effort="ultra""#),
+            "{options}"
+        );
+        assert!(!options.contains("gpt-reserve"), "{options}");
+    }
+
     /// A sign-in can run out in the middle of a turn, or end because the person signed in
     /// somewhere else. Claude Code then ends the turn with a row of its own and stands at its
     /// empty prompt. Another login has room, so it must receive the unfinished request.
@@ -10697,6 +10867,7 @@ exit 8
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
         real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
+        real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
@@ -10835,6 +11006,7 @@ exit 8
         real_pty_new_work_in_the_log_cancels_a_continuation_enter,
         real_pty_does_not_submit_a_replaced_continuation,
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
+        real_pty_codex_moves_after_losing_its_sign_in_without_claiming_a_reset,
         real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens,
         real_pty_original_progress_during_admission_cancels_the_rotation,
         real_pty_input_during_admission_stays_with_the_original,
@@ -10886,6 +11058,7 @@ exit 8
         real_pty_antigravity_quota_redraw_after_log_progress_cannot_retry_the_old_refusal,
         real_pty_antigravity_quota_late_writer_with_new_work_keeps_the_original,
         real_pty_antigravity_quota_late_writer_with_older_work_can_switch,
+        real_pty_antigravity_moves_when_its_sign_in_expires,
         real_pty_gemini_limit_tries_available_opus_in_the_same_conversation,
         real_pty_gemini_limit_wraps_the_full_opus_command_in_54_columns,
         real_pty_gemini_limit_yields_when_the_original_logs_work_during_the_lookup,
