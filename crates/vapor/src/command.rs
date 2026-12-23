@@ -884,6 +884,16 @@ struct Autopilot {
     approvals: Option<crate::approvals::ApprovalMode>,
 }
 
+impl Autopilot {
+    const OFF: Self = Self {
+        approve_folder: false,
+        continue_turns: false,
+        followup_turns: false,
+        primer: false,
+        approvals: Some(crate::approvals::ApprovalMode::Off),
+    };
+}
+
 /// Strips `--no-auto-approve` / `--no-auto-continue` from provider args (anything after a
 /// bare `--` belongs to the provider) and applies `VAPOR_AUTO_APPROVE` /
 /// `VAPOR_AUTO_CONTINUE`: unset, empty or a plain "on" (`1`, `true`, `on`, `yes`) leaves a
@@ -1001,16 +1011,33 @@ pub async fn run_from_env() -> ExitCode {
     if let [check, protocol] = args.as_slice()
         && check == crate::swap::handover::CHECK_COMMAND
     {
-        return if crate::swap::handover::accepts(protocol) {
+        use crate::swap::handover::{accepts, lists_logins};
+        return if accepts(protocol) && lists_logins() {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(1)
         };
     }
-    // A handed-over session draws only what its client draws.
-    let handed = env::var_os(crate::swap::handover::HANDOVER_ENV).is_some();
+    let handed = match crate::swap::handover::inherited() {
+        // The client runs already, so it goes on whatever this release can't read. Its
+        // session draws only what the client draws.
+        Some(Ok(handed)) => {
+            let telemetry = crate::telemetry::begin(&args);
+            let (provider, extra_args) = match parse_args(args) {
+                Ok(Command::RunProvider {
+                    provider,
+                    extra_args,
+                }) => (provider, extra_args),
+                _ => (handed.client.provider, Vec::new()),
+            };
+            let launch = SessionLaunch::Handed(Box::new(handed));
+            let result = run_session_command(provider, None, extra_args, launch).await;
+            return finish(telemetry, result);
+        }
+        unread => unread.and_then(Result::err),
+    };
     if let Some(hint) = crate::compat::aliases::hint(&args)
-        && !handed
+        && handed.is_none()
         && std::io::IsTerminal::is_terminal(&std::io::stderr())
     {
         eprintln!("{hint}");
@@ -1043,7 +1070,7 @@ pub async fn run_from_env() -> ExitCode {
     };
 
     if !telemetry.is_trail_wait_report()
-        && !handed
+        && handed.is_none()
         && !matches!(
             cmd,
             Command::OpenCode(_)
@@ -1058,7 +1085,19 @@ pub async fn run_from_env() -> ExitCode {
     {
         crate::update_cli::daily_notice();
     }
-    match run_command(cmd).await {
+    let result = match handed {
+        Some(unread) if matches!(cmd, Command::RunProvider { .. }) => {
+            crate::host_tty::reset_lost_handover();
+            Err(unread)
+        }
+        _ => run_command(cmd).await,
+    };
+    finish(telemetry, result)
+}
+
+/// Says what went wrong, and gives the program its exit code.
+fn finish(telemetry: crate::telemetry::Run, result: Result<i32, String>) -> ExitCode {
+    match result {
         Ok(code) => {
             telemetry.finish(crate::telemetry::Outcome::Exit(code));
             ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
@@ -1865,11 +1904,12 @@ fn shell_folder() -> Option<String> {
     Some(folder.to_string_lossy().into_owned())
 }
 
-#[derive(PartialEq, Eq)]
 enum SessionLaunch {
     Provider,
     NativeResume,
     Rex(Box<vapor_providers::rex_recovery::Checkpoint>),
+    /// The client runs already: an earlier release handed its session to this one.
+    Handed(Box<crate::swap::handover::Handover>),
 }
 
 async fn run_session_command(
@@ -1881,22 +1921,20 @@ async fn run_session_command(
     // A session handed over across exec holds the person's terminal raw and in the
     // client's modes. Take both over before anything that can fail, so a failure below
     // still restores them.
-    let handover = match crate::swap::handover::inherited() {
-        Some(Ok(handed)) => Some(handed),
-        Some(Err(err)) => {
-            crate::host_tty::reset_lost_handover();
-            return Err(err);
-        }
-        None => None,
+    let _terminal = match &launch {
+        SessionLaunch::Handed(handed) => Some(crate::host_tty::hold_handed(&handed.host)),
+        _ => None,
     };
-    let _terminal = handover
-        .as_ref()
-        .map(|handed| crate::host_tty::hold_handed(&handed.host));
     let _release = crate::update_cli::hold_release();
-    let client = if matches!(launch, SessionLaunch::Rex(_)) {
-        VaporClient::local_from_env()?
-    } else {
-        VaporClient::from_env()?
+    let client = match &launch {
+        SessionLaunch::Rex(_) => VaporClient::local_from_env()?,
+        // A client that runs already goes on without the pool's file, and without a daemon.
+        SessionLaunch::Handed(_) => VaporClient::from_env()
+            .or_else(|_| VaporClient::local_from_env())
+            .unwrap_or_else(
+                |_| VaporClient::standalone(crate::client::LocalPoolStore::in_memory()),
+            ),
+        _ => VaporClient::from_env()?,
     };
     let spawned = Arc::new(AtomicBool::new(false));
     let result = run_provider(
@@ -1906,7 +1944,6 @@ async fn run_session_command(
         extra_args,
         Arc::clone(&spawned),
         launch,
-        handover,
     )
     .await;
     if result.is_err()
@@ -1948,18 +1985,27 @@ async fn run_provider(
     mut extra_args: Vec<String>,
     spawned: Arc<AtomicBool>,
     launch: SessionLaunch,
-    handover: Option<crate::swap::handover::Handover>,
 ) -> Result<i32, String> {
     let handle = tokio::runtime::Handle::current();
-    let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())?;
-    let mut handover = handover;
-    if handover.is_some() && (task_id.is_some() || launch != SessionLaunch::Provider) {
-        return Err("A dispatched session cannot be handed over.".into());
-    }
+    let reopens = matches!(launch, SessionLaunch::NativeResume);
+    let (restore, mut handover) = match launch {
+        SessionLaunch::Rex(item) => (Some(item), None),
+        SessionLaunch::Handed(handed) => (None, Some(*handed)),
+        SessionLaunch::Provider | SessionLaunch::NativeResume => (None, None),
+    };
+    let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())
+        .or_else(|error| handover.is_some().then_some(Autopilot::OFF).ok_or(error))?;
 
-    let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
+    let cwd = match &handover {
+        // The folder can be gone or renamed. The client's records keep the name it had.
+        Some(handed) => handed.client.cwd.clone(),
+        None => env::current_dir()
+            .map_err(|e| format!("Resolve session directory: {e}"))?
+            .to_string_lossy()
+            .into_owned(),
+    };
     let rex_env = RexEnv::detect();
-    let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());
+    let mut config = RunnerConfig::new(provider, cwd.clone());
     // A bare client command selects the first provider.
     config.pin_initial_provider = task_id.is_none();
     let mut native_resume = false;
@@ -1987,7 +2033,7 @@ async fn run_provider(
         if let Some(started) = picked_for(&task) {
             config.started = Some((home, started));
         }
-        if launch == SessionLaunch::NativeResume && !task.resumes_native_conversation() {
+        if reopens && !task.resumes_native_conversation() {
             return Err("This task does not name a native Claude resume.".into());
         }
         match resume_from(&task)? {
@@ -2007,7 +2053,6 @@ async fn run_provider(
             None => config.initial_prompt = Some(task.prompt),
         }
     }
-    let cwd = cwd.to_string_lossy().into_owned();
     // A session opened to resume a native session resumes that one: arguments that name
     // or start another would leave it unclear which, so they are refused.
     if let Some(resume) = &config.resume
@@ -2054,7 +2099,7 @@ async fn run_provider(
     config.auto_followup = autopilot.followup_turns;
     config.primer = autopilot.primer;
     let (mut approvals, problems) = crate::approvals::ApprovalSettings::load();
-    for problem in problems {
+    for problem in problems.iter().filter(|_| handover.is_none()) {
         eprintln!("vapor: {problem}");
     }
     if let Some(mode) = autopilot.approvals {
@@ -2073,12 +2118,11 @@ async fn run_provider(
         approvals.mode,
     );
     config.approvals = approvals;
-    let (restore, resume_work) = if let SessionLaunch::Rex(item) = launch {
-        crate::rex::recovery::apply(&mut config, &item)?;
-        let may_continue = crate::rex::recovery::claim(&client, &mut config, &item).await?;
-        (Some(item), may_continue)
+    let resume_work = if let Some(item) = &restore {
+        crate::rex::recovery::apply(&mut config, item)?;
+        crate::rex::recovery::claim(&client, &mut config, item).await?
     } else {
-        (None, false)
+        false
     };
 
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
@@ -2450,8 +2494,6 @@ async fn run_provider(
     Ok(outcome?.exit_code)
 }
 
-/// The conversation a session record launched to resume another names, when it is one.
-/// Its `prompt`, when it has one, goes to the client after the resume.
 /// The picked model, while the session still runs the client it was picked for. After
 /// a move to another client no login there offers it, and none could be leased.
 fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::Started> {
@@ -2461,6 +2503,8 @@ fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::S
         .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()))
 }
 
+/// The conversation a session record launched to resume another names, when it is one.
+/// Its `prompt`, when it has one, goes to the client after the resume.
 /// A record meant to resume that names none usable is refused rather than started on its
 /// placeholder prompt.
 fn resume_from(

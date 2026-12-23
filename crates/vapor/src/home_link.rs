@@ -13,7 +13,7 @@ use std::sync::{Arc, mpsc::Sender};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use vapor_home::link::{FromDaemon, Link};
-use vapor_home::run::{Exit, Options};
+use vapor_home::run::{Exit, FeedLimit, FeedReader, Options};
 use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest, Refusal};
 
 /// Set on the copy that replaced an earlier one, so a daemon that is older than this
@@ -48,6 +48,7 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
     let options = Options {
         saved: vapor_os::paths::state_dir().map(|dir| dir.join("home-screen.json")),
         setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
+        feed: Some(daemon.feed_limit.clone()),
         folder,
         ..Options::from_env()
     };
@@ -101,6 +102,7 @@ impl Daemon {
             reply_within: REPLY_WITHIN,
             line_limit: LINE_LIMIT,
             tries: TRIES,
+            feed_limit: FeedLimit::default(),
         })
     }
 
@@ -154,6 +156,7 @@ struct Daemon {
     reply_within: Duration,
     line_limit: u64,
     tries: u8,
+    feed_limit: FeedLimit,
 }
 
 /// Why the feed ended.
@@ -179,10 +182,25 @@ enum Failed {
 /// A response's status, and a reader that holds its body.
 type Response = (u16, BufReader<Box<dyn crate::http1::Stream>>);
 
+struct Updates {
+    reader: FeedReader,
+    into: Sender<FromDaemon>,
+}
+
+impl Updates {
+    fn send(&mut self, message: FromDaemon) -> bool {
+        self.reader.admit() && self.into.send(message).is_ok()
+    }
+}
+
 impl Link for Daemon {
     fn listen(&self, into: Sender<FromDaemon>) {
         let daemon = self.clone();
-        std::thread::spawn(move || daemon.follow(&into));
+        let mut updates = Updates {
+            reader: self.feed_limit.reader(),
+            into,
+        };
+        std::thread::spawn(move || daemon.follow(&mut updates));
     }
 
     fn ask(&self, number: u64, request: HomeRequest, into: Sender<FromDaemon>) {
@@ -212,7 +230,7 @@ fn next_wait(wait: Duration) -> Duration {
 
 impl Daemon {
     /// Reads the feed, and opens it again for as long as the screen listens.
-    fn follow(&self, into: &Sender<FromDaemon>) {
+    fn follow(&self, into: &mut Updates) {
         let runtime = match runtime() {
             Ok(runtime) => runtime,
             Err(words) => {
@@ -263,7 +281,7 @@ impl Daemon {
             };
             let words = FromDaemon::Offline { words, stuck };
             if said.as_ref() != Some(&words) {
-                if into.send(words.clone()).is_err() {
+                if !into.send(words.clone()) {
                     return;
                 }
                 said = Some(words);
@@ -274,7 +292,7 @@ impl Daemon {
     }
 
     /// One connection to the feed. Sets `read` once an event arrives.
-    async fn feed(&self, into: &Sender<FromDaemon>, read: &mut bool) -> Ended {
+    async fn feed(&self, into: &mut Updates, read: &mut bool) -> Ended {
         let lost = || Ended::Lost("Lost the daemon. Trying again.".into());
         let token = match (self.token)() {
             Ok(token) => token,
@@ -324,7 +342,7 @@ impl Daemon {
                 return lost();
             };
             *read = true;
-            if into.send(FromDaemon::Event(event)).is_err() {
+            if !into.send(FromDaemon::Event(event)) {
                 return Ended::Closed;
             }
         }

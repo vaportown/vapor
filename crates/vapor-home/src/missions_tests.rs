@@ -313,6 +313,7 @@ fn ran(lines: usize) -> Recent {
             added: None,
             removed: None,
         }],
+        more: false,
     }
 }
 

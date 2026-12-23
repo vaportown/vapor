@@ -218,6 +218,7 @@ impl Seen {
             session,
             seq: self.seq,
             moments,
+            more: record.more(),
         })
     }
 }
