@@ -661,7 +661,7 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
     lines[0].right.extend(release);
 
     let all = &home.usage.logins;
-    let order = model.iter().flat_map(|m| &m.order);
+    let order = model.iter().flat_map(|m| m.order_for(choice.effort));
     let login = |id: &String| all.iter().find(|login| login.id == *id);
     let logins: Vec<_> = order.filter_map(login).collect();
     let names: Vec<_> = logins.iter().map(|login| usage::name(login, all)).collect();

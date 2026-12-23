@@ -681,12 +681,22 @@ async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
     let mut profile = Profile {
         binary: "opencode".into(),
         root: root.path().join("managed"),
-        prompt: Some("--help me".into()),
+        conversation: Some(crate::command::opencode::Conversation {
+            id: "ses_12345678901234567890123456".into(),
+            prompt: Some("--help me".into()),
+        }),
     };
     let command = profile.launch(&target, fixture.host, SESSION);
-    let prompted = ["--standalone", "--prompt=--help me"];
+    let prompted = [
+        "--standalone",
+        "--session=ses_12345678901234567890123456",
+        "--prompt=--help me",
+    ];
     assert_eq!(command.get_args().collect::<Vec<_>>(), prompted);
-    profile.prompt = None;
+    profile.conversation.as_mut().unwrap().prompt = None;
+    let resumed = profile.launch(&target, fixture.host, SESSION);
+    assert_eq!(resumed.get_args().collect::<Vec<_>>(), &prompted[..2]);
+    profile.conversation = None;
     let command = profile.launch(&target, fixture.host, SESSION);
     assert_eq!(command.get_args().collect::<Vec<_>>(), ["--standalone"]);
     let env = command
