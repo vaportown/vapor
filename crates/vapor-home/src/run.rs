@@ -1551,11 +1551,11 @@ mod tests {
         voice.say(r#"{"is":"draft","text":"then test"}"#);
         edits.hush(&mut screen);
         assert!(edits.at > at);
-        let text = |edits: &Edits, screen: &Screen| {
+        let text = |edits: &Edits, screen: &mut Screen| {
             let last = edits.save(screen.save(None), None);
             last.screen.parts["prompt"]["field"]["text"].clone()
         };
-        assert_eq!(text(&edits, &screen), "Fix it. then test");
+        assert_eq!(text(&edits, &mut screen), "Fix it. then test");
 
         // Nor does it lose what was typed after an Enter that still waits for the last words.
         voice.say(r#"{"is":"over"}"#);
@@ -1573,7 +1573,7 @@ mod tests {
             screen.input(Input::Key(crate::view::Key::plain(code)), ms);
         }
         edits.hush(&mut screen);
-        assert_eq!(text(&edits, &screen), "Fix it. then test\nN");
+        assert_eq!(text(&edits, &mut screen), "Fix it. then test\nN");
     }
 
     // [screen.letters]
