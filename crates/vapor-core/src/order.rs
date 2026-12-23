@@ -166,6 +166,50 @@ pub fn has_room(login: &Login, now: u64) -> bool {
     list.has_room(login)
 }
 
+/// When the daemon looks whether to claim the free reset of a login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claims {
+    /// A session at its limit asks. The list has weighed the other logins.
+    Asked,
+    /// No session asks.
+    Unasked,
+    /// No session asks, and the Mac may be asleep later until the offer ends.
+    LastCall,
+}
+
+/// Whether so little is left that the next turns use it up.
+pub fn as_good_as_full(week: &QuotaWindow, sessions: u32, now: u64) -> bool {
+    left(week, now) <= nothing_left(sessions > 1)
+}
+
+/// Whether the daemon claims the free reset of a login, by its newest reading of the week. In
+/// the last hour of an offer there is nothing left to keep it for, so any share that comes back
+/// is enough.
+pub fn pays(
+    client: ProviderKind,
+    week: &QuotaWindow,
+    claims: Claims,
+    ends: Option<u64>,
+    sessions: u32,
+    now: u64,
+) -> bool {
+    let (left, full) = (left(week, now), as_good_as_full(week, sessions, now));
+    let back = comes_back(client, if full { ALL } else { ALL - left }, week, now);
+    let goes_on = |ahead| week.resets_at_secs.is_none_or(|at| at > now + ahead);
+    let ends_within = |ahead| ends.is_some_and(|at| at <= now + ahead);
+    if ends_within(HOUR) {
+        return back > 0;
+    }
+    match claims {
+        // A full five-hour limit alone never uses one up.
+        Claims::Asked => {
+            back >= FIVE_POINTS && goes_on(HOUR) && (left <= TENTH || ends_within(DAY))
+        }
+        Claims::Unasked => back >= THIRD && goes_on(DAY) && full,
+        Claims::LastCall => back >= THIRD && goes_on(HOUR),
+    }
+}
+
 macro_rules! rules {
     ($($rule:ident)*) => {
         /// What the list goes by. A test turns off each one alone, and some case has to notice.
@@ -212,9 +256,32 @@ fn left(limit: &QuotaWindow, now: u64) -> u64 {
 /// How little of a limit counts as nothing.
 fn nothing(login: &Login, on: impl Fn(Rule) -> bool) -> u64 {
     match login.at_work {
-        1.. if on(Rule::SeveralTurns) => SEVERAL_TURNS,
-        _ if on(Rule::OneTurn) => ONE_TURN,
+        1.. if on(Rule::SeveralTurns) => nothing_left(true),
+        _ if on(Rule::OneTurn) => nothing_left(false),
         _ => 0,
+    }
+}
+
+fn nothing_left(several_sessions: bool) -> u64 {
+    if several_sessions {
+        SEVERAL_TURNS
+    } else {
+        ONE_TURN
+    }
+}
+
+/// What a claim gives back of a limit, as a share of all of it. Claude keeps the day of its
+/// reset. Codex starts anew, so what is left until its own reset is lost.
+fn comes_back(client: ProviderKind, used: u64, limit: &QuotaWindow, now: u64) -> u64 {
+    match client {
+        ProviderKind::Claude => used,
+        ProviderKind::Codex => {
+            // Some plans have one limit for the month.
+            let length = limit.window_secs.max(WEEK);
+            let ahead = limit.resets_at_secs.unwrap_or(0).saturating_sub(now);
+            (used + ahead.min(length) * ALL / length).saturating_sub(ALL)
+        }
+        ProviderKind::Antigravity => 0,
     }
 }
 
@@ -289,8 +356,6 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             })
     }
 
-    /// What a claim gives back, as a share of a week. Claude keeps the day of its reset. Codex
-    /// starts a new week, so what is left of the old one is lost.
     fn worth(&self, login: &Login, week: &QuotaWindow) -> u64 {
         let used = if self.is_full(login, week) {
             ALL
@@ -298,12 +363,8 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             ALL - self.left(week)
         };
         match login.client {
-            ProviderKind::Antigravity => 0,
-            ProviderKind::Codex if self.on(Rule::CodexWeek) => {
-                let ahead = week.resets_at_secs.unwrap_or(0).saturating_sub(self.now);
-                (used + ahead.min(WEEK) * ALL / WEEK).saturating_sub(ALL)
-            }
-            ProviderKind::Claude | ProviderKind::Codex => used,
+            ProviderKind::Codex if !self.on(Rule::CodexWeek) => used,
+            client => comes_back(client, used, week, self.now),
         }
     }
 

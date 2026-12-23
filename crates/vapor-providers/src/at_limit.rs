@@ -12,9 +12,10 @@ use vapor_core::ranking::{limit_is_a_guess, operator_hold, window_limited};
 use vapor_proto::home::Secs;
 use vapor_proto::{
     AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
-    ProviderKind, QuotaGroup, QuotaWindow,
+    ProviderKind, QuotaGroup, QuotaWindow, UsageSnapshot,
 };
 
+const DAY: Secs = 24 * 3_600;
 /// The mark on a login whose last tenth is kept for missions.
 pub const RESERVE: &str = "mission_reserve";
 const NOTES: &str = "vapor.at_limit";
@@ -46,6 +47,14 @@ impl Notes {
     }
 }
 
+/// The limit that a free reset is for. A plan that has one for the month shows it in the place
+/// of the five hours.
+pub fn week(usage: &UsageSnapshot) -> Option<&QuotaWindow> {
+    let month = usage.five_hour.as_ref();
+    let month = month.filter(|limit| limit.window_secs > DAY);
+    usage.weekly.as_ref().or(month)
+}
+
 /// Describes a login for a session that would run `model` there, such as `opus`.
 pub fn describe(login: &AccountRecord, model: Option<&str>, now: Secs) -> Login {
     let usage = login.usage.as_ref();
@@ -66,7 +75,11 @@ pub fn describe(login: &AccountRecord, model: Option<&str>, now: Secs) -> Login 
             tightest(|group| group.five_hour.as_ref()),
             tightest(|group| group.weekly.as_ref()),
         ),
-        Some(usage) => (usage.five_hour.as_ref(), usage.weekly.as_ref()),
+        Some(usage) => {
+            let (five_hour, week) = (usage.five_hour.as_ref(), week(usage));
+            let is_month = usage.weekly.is_none() && week.is_some();
+            (five_hour.filter(|_| !is_month), week)
+        }
         None => (None, None),
     };
     let own_week = model.and_then(|model| claude_usage::model_weeks(login, Some(model)).next());
@@ -113,8 +126,8 @@ mod tests {
     use super::*;
     use vapor_core::order::{Offered, Session, Step, at_limit};
     use vapor_core::ranking::{LIMIT_SEEN, METER_LIMIT, hold_readiness};
+    use vapor_proto::AccountId;
     use vapor_proto::home::Family;
-    use vapor_proto::{AccountId, UsageSnapshot};
 
     const NOW: Secs = 1_800_000_000;
     const HOUR: Secs = 3_600;
@@ -227,6 +240,23 @@ mod tests {
         assert_eq!(answer("agy:local", "neon", &[agy]), (1, Step::Stay));
         let old = login("agy:local", None, limit(0, Some(90 * HOUR)));
         assert_eq!(describe(&old, None, NOW).week, limit(0, Some(90 * HOUR)));
+    }
+
+    // [limit.claim]
+    #[test]
+    fn a_plan_with_one_limit_for_the_month_has_it_as_its_week() {
+        let mut month = limit(0, Some(400 * HOUR));
+        month.as_mut().unwrap().window_secs = 720 * HOUR;
+        let mut row = login("codex:a", month.clone(), None);
+        let said = describe(&row, None, NOW);
+        assert_eq!((said.five_hour, said.week), (None, month.clone()));
+        // Beside a week it stays what it is.
+        row.usage.as_mut().unwrap().weekly = limit(40, Some(90 * HOUR));
+        let said = describe(&row, None, NOW);
+        assert_eq!(
+            (said.five_hour, said.week),
+            (month, limit(40, Some(90 * HOUR)))
+        );
     }
 
     #[test]
