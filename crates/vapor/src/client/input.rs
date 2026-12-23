@@ -15,13 +15,6 @@ impl VaporClient {
         current: impl Fn() -> bool,
     ) -> Option<vapor_proto::InboxMessage> {
         use vapor_proto::{selection_effects::request_id, session_input};
-        if !self
-            .endpoint
-            .as_ref()
-            .is_some_and(|ep| ep.is_local() && !ep.is_tls())
-        {
-            return None;
-        }
         let generation = self.reports.wrapper_generation();
         let token = self.reports.input_token(&presence.session_id).await?;
         let turn = if let Some(channel) = channel
