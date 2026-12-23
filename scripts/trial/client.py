@@ -1361,7 +1361,8 @@ class Client:
                 until = self.limited + 71 if self.limited and self.pointer < 0 else self.until
                 if self.marked and time.time() >= self.marked:
                     self.unmark(good=True)
-                for at in (self.marked, *(ends for ends, _, _ in self.helpers[:1])):
+                refused = self.since + 0.6 if self.limited and time.time() < self.since + 0.6 else None  # The next report is due then.
+                for at in (self.marked, refused, *(ends for ends, _, _ in self.helpers[:1])):
                     until = min(until or at, at) if at else until
                 if until:
                     wait = min(wait, max(0, until - time.time()))
