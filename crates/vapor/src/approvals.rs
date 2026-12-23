@@ -3776,6 +3776,155 @@ mod tests {
         }
     }
 
+    const CLIENTS: [VtProvider; 3] = [
+        VtProvider::ClaudeCode,
+        VtProvider::Codex,
+        VtProvider::Antigravity,
+    ];
+
+    /// What a pane `rows` high shows of a request to delete `files` files.
+    fn tall(provider: VtProvider, files: usize, rows: u16) -> ApprovalRequest {
+        let mut screen = vapor_vt::VtScreen::new(rows, 80, 0);
+        screen.feed(vapor_vt::samples::command_request(provider, files).as_bytes());
+        vapor_vt::read_approval_request(provider, &screen).unwrap()
+    }
+
+    // Regression: Vapor read nothing of a request that didn't fit, so nobody learned that
+    // the session waited.
+    // [queue.unsure]
+    #[test]
+    fn a_request_taller_than_its_pane_is_one_item_while_the_pane_changes() {
+        for provider in CLIENTS {
+            let [part, more, whole] = [24, 40, 120].map(|rows| tall(provider, 80, rows));
+            for mode in [ApprovalMode::Auto, ApprovalMode::Off] {
+                let mut rig = Rig::new(mode);
+                let mut opened = rig.frame(0, Some(&part), 0);
+                if mode == ApprovalMode::Auto {
+                    // The client's next write can still show the rest.
+                    assert_eq!(opened, ApproverStep::default());
+                    assert_eq!(rig.approver.notice(), None);
+                    opened = rig.frame(15, Some(&part), 15);
+                }
+                assert!(opened.judge.is_none() && opened.keys.is_none());
+                let record = opened.records.last().unwrap();
+                assert_eq!(record.state, ApprovalState::Escalated);
+                // The rows that can be seen may hold a secret without its name.
+                assert_eq!(record.summary, "Part of the request was off the screen.");
+                let notice = rig.approver.notice();
+                assert_eq!(rig.approver.waiting_message(), Some(PART_OFF_SCREEN));
+
+                // One item with the same words. It has answers while the pane shows all.
+                for (ms, shown, answers) in [
+                    (1_000, &part, false),
+                    (2_000, &more, false),
+                    (3_000, &whole, true),
+                    (4_000, &part, false),
+                    (5_000, &whole, true),
+                ] {
+                    for quiet in [0, 15, 500] {
+                        let step = rig.frame(ms + quiet, Some(shown), quiet);
+                        assert_eq!(step, ApproverStep::default());
+                        let frame = ApprovalFrame::Visible(shown, Duration::from_millis(quiet));
+                        let key = rig.approver.person_key(|| Some(0), frame, true, &rig.modes);
+                        assert_eq!(key, None);
+                        assert_eq!(rig.approver.notice(), notice);
+                    }
+                    assert_eq!(rig.approver.offered_menu().is_some(), answers, "{ms} ms");
+                }
+
+                rig.prompt = true;
+                let done = rig.at(9_000, None, None).records;
+                assert_eq!(done.len(), 1);
+                assert_eq!(done[0].approval_id, record.approval_id);
+                assert_eq!(done[0].summary, whole.summary);
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_with_only_the_end_of_a_menu_stops_a_review_when_it_stays() {
+        for provider in CLIENTS {
+            let [part, whole] = [24, 120].map(|rows| tall(provider, 30, rows));
+            for stays in [false, true] {
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                let id = rig.frame(0, Some(&whole), 0).judge.unwrap().0;
+                for (ms, quiet) in [(100, 0), (114, 14)] {
+                    let step = rig.frame(ms, Some(&part), quiet);
+                    assert_eq!(step, ApproverStep::default());
+                }
+                approve(&mut rig, &id);
+                if stays {
+                    let held = rig.frame(115, Some(&part), 15);
+                    assert!(held.keys.is_none());
+                    assert_eq!(held.records[0].state, ApprovalState::Escalated);
+                    let cause = rig.approver.review_cause(&id);
+                    assert_eq!(cause, Some(ReviewCause::Unreadable));
+                    assert!(rig.frame(200, Some(&whole), 85).keys.is_none());
+                } else {
+                    assert!(rig.frame(115, Some(&whole), 0).keys.is_none());
+                    assert_eq!(rig.frame(130, Some(&whole), 15).keys, Some(&b"\r"[..]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn another_request_with_only_its_end_in_view_gets_its_own_item() {
+        for provider in CLIENTS {
+            let next = tall(provider, 80, 24);
+            for answered in [false, true] {
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                let first = if answered {
+                    let menu = tall(provider, 30, 120);
+                    let id = rig.at(0, Some(&menu), None).judge.unwrap().0;
+                    approve(&mut rig, &id);
+                    assert!(rig.at(20, Some(&menu), None).keys.is_some());
+                    id
+                } else {
+                    let step = rig.at(0, Some(&tall(provider, 30, 24)), None);
+                    step.records[1].approval_id.clone()
+                };
+                let settling = rig.frame(100, Some(&next), 0);
+                assert_eq!(settling, ApproverStep::default());
+                let step = rig.frame(115, Some(&next), 15);
+                assert!(step.judge.is_none() && step.keys.is_none());
+                let [done, _, open] = &step.records[..] else {
+                    panic!("{:?}", step.records)
+                };
+                assert_eq!(done.approval_id, first);
+                let state = if answered {
+                    ApprovalState::Approved
+                } else {
+                    ApprovalState::Withdrawn
+                };
+                assert_eq!(done.state, state);
+                assert_ne!(open.approval_id, first);
+                assert_eq!(open.state, ApprovalState::Escalated);
+                assert_eq!(rig.approver.waiting_message(), Some(PART_OFF_SCREEN));
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_frame_without_the_whole_layout_gets_one_chance_to_finish() {
+        let menu = vapor_vt::samples::CLAUDE_COMMAND_APPROVAL;
+        let rule = "╌".repeat(40);
+        let half = menu.replace(&format!("{rule}\r\n Do you"), " Do you");
+        let (half, whole) = (read_claude_command(&half), read_claude_command(menu));
+        assert!(half.part.is_some() && half.display_limit().is_none());
+        for stays in [false, true] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            assert_eq!(rig.frame(0, Some(&half), 0), ApproverStep::default());
+            if stays {
+                let held = rig.frame(15, Some(&half), 15);
+                assert_eq!(held.records[1].state, ApprovalState::Escalated);
+                assert!(rig.approver.waiting_message().is_some());
+            } else {
+                assert!(rig.frame(14, Some(&whole), 0).judge.is_some());
+            }
+        }
+    }
+
     #[test]
     fn a_clipped_intermediate_frame_keeps_the_next_readable_request_eligible() {
         let (mut rig, _) = approved_rig();

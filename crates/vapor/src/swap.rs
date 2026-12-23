@@ -2148,7 +2148,11 @@ impl LivePty {
             Some(ScreenQuestion::Permission(
                 "Asking whether to copy this conversation from another account",
             ))
-        } else if view.menu && self.native_activity() != SessionActivity::NeedsYou {
+        } else if view.menu
+            // A report that names the wait says more. Claude Code's "dialog open" doesn't.
+            && (self.reported.as_ref())
+                .is_none_or(ReportedStatuses::allows_limit_dialog_beside_work)
+        {
             Some(ScreenQuestion::Permission("Waiting for your answer"))
         } else {
             None

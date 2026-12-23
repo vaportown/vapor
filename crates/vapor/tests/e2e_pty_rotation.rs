@@ -5819,7 +5819,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         frame: &str,
         tenths: u32,
     ) -> (String, Vec<ApprovalRecord>, Vec<AttentionKind>) {
-        run_approval_with(label, frame, tenths, false)
+        run_approval_with(label, frame, tenths, false, 200)
     }
 
     fn run_approval_with(
@@ -5827,6 +5827,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         frame: &str,
         tenths: u32,
         redraw: bool,
+        cols: u16,
     ) -> (String, Vec<ApprovalRecord>, Vec<AttentionKind>) {
         let dir = unique_temp_dir(label);
         let cfg = dir.join("cfg");
@@ -5841,7 +5842,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
             .unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId(format!("e2e-{label}"));
-        config.cols = 200;
+        config.cols = cols;
         config.pace = fast_pace();
         config.approvals.mode = ApprovalMode::Auto;
 
@@ -6060,6 +6061,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             samples::CLAUDE_COMMAND_APPROVAL,
             40,
             true,
+            200,
         );
         assert!(captured.contains("DONE keys=[0a]"), "captured:\n{captured}");
         assert_eq!(
@@ -6085,6 +6087,24 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             needs_you.contains(&AttentionKind::Permission),
             "{needs_you:?}"
         );
+    }
+
+    /// Nobody has opened this session's pane, so it has 24 rows. Only the end of the
+    /// request is on the screen.
+    // [queue.unsure]
+    fn real_pty_a_request_taller_than_its_pane_needs_the_person() {
+        let frame = samples::command_request(vapor_vt::ProviderKind::ClaudeCode, 80);
+        let (captured, records, needs_you) =
+            run_approval_with("approval-tall", &frame, 15, false, 80);
+        assert!(captured.contains("DONE keys=[]"), "captured:\n{captured}");
+        assert_eq!(records[0].state, ApprovalState::Escalated, "{records:?}");
+        assert!(records.iter().all(|r| r.judge.is_none()), "{records:?}");
+        assert_eq!(needs_you, [AttentionKind::Permission]);
+        let said = vapor_vt::encode_osc_7501(
+            vapor_vt::ProgramStatus::Blocked,
+            "Part of the request is off the screen. Review it in the session.",
+        );
+        assert!(captured.contains(&said), "captured:\n{captured}");
     }
 
     /// Claude Code's question about a conversation another account started, or its
@@ -11449,6 +11469,7 @@ exit 8
         real_pty_rotation_resumes_the_fork_a_session_made,
         real_pty_rotation_records_a_placement_it_keeps,
         real_pty_escalates_a_hard_floor_command_without_a_key,
+        real_pty_a_request_taller_than_its_pane_needs_the_person,
         real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_rotation_reports_the_paid_choice_returned_after_enter,
