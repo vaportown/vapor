@@ -32,12 +32,8 @@ struct Extras {
     second: usize,
 }
 
-/// Cells that a title keeps before the words at the right give way. A shorter one leaves them
-/// what it doesn't need. In a pane of 54 columns, the client, the login, and the model fit beside
-/// the longest title.
-fn least(title: &str, width: u16) -> usize {
-    title.width().min(if width < 50 { 24 } else { 27 })
-}
+/// From this width on, a row has room for the model with its level beside a title of 35 cells.
+const ROOMY: u16 = 63;
 
 /// The one place that decides how much of the list a number of free rows shows.
 const fn extras(room: usize, titles: usize, rest: usize, names: usize) -> Extras {
@@ -218,14 +214,20 @@ impl Sessions {
 
     /// The words of the row with the title. The same word of every row has the same place.
     fn title(&self, home: &Home, cx: &Cx, session: &Session) -> (Vec<Token>, Vec<Token>) {
-        let left = vec![
-            Token::of(tiles::sign(session, home)).cells(1),
-            Token::title(
-                Tone::Title,
-                &*session.title,
-                least(&session.title, cx.width),
-            ),
-        ];
+        // In a search and in the other order, each row names its group.
+        let roomy = cx.width >= ROOMY && !self.by_time && !self.searches();
+        // Cells that a title keeps before the words at the right give way. A shorter one leaves
+        // them what it doesn't need.
+        let least = session.title.width().min(match cx.width {
+            _ if roomy => 35,
+            ..50 => 24,
+            _ => 27,
+        });
+        // The sign opens the chapters, as the right arrow does. The rest of the row opens the
+        // session.
+        let sign = Token::of(tiles::sign(session, home)).cells(1);
+        let sign = sign.tap(format!("chapters {}", session.id));
+        let left = vec![sign, Token::title(Tone::Title, &*session.title, least)];
         let group = self.whereabouts(home, session).unwrap_or_default();
         let group = Token::new(Tone::Dim, group).or(1, "");
         let when = match session.state {
@@ -236,12 +238,13 @@ impl Sessions {
             _ => age(cx.now, session.updated),
         };
         let when = Token::new(Tone::Dim, when).cells(4).ends();
-        let mut right = vec![group, tiles::login(session, home)];
-        // Beside a preview that says it in full, the title needs the cells more.
-        if cx.beside.is_none() {
-            right.push(tiles::model_word(session));
-        }
-        right.push(when);
+        // Beside a preview, which says it in full, a tight row names only Ultra.
+        let model = if cx.beside.is_none() || roomy {
+            tiles::model_word(session)
+        } else {
+            tiles::ultra(session)
+        };
+        let right = vec![group, tiles::login(session, home), model, when];
         (left, right)
     }
 
@@ -294,13 +297,6 @@ impl Sessions {
             let title = title.pieces(Tone::Title, usize::MAX);
             line.left.pop();
             line.left.extend(title);
-        }
-        // The sign opens the chapters, as the right arrow does. The rest of the row opens the
-        // session.
-        if !draw.chapters.get(id).is_empty()
-            && let Some(Piece::Text { tap, .. }) = line.left.first_mut()
-        {
-            *tap = Some(Tap(format!("chapters {id}")));
         }
         (line.key, line.tap) = (id.into(), tap.clone());
         rows.push((Some(Item::Session(id.into())), line));

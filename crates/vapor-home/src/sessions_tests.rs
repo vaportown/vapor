@@ -541,22 +541,32 @@ fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
         at: Item::Session("s7".into()),
         ..Sessions::default()
     };
+    let beside = std::cell::Cell::new(None);
     let ends = |id: &str, width, end: &str| {
         let cx = Cx {
             room: Some(40),
+            beside: beside.get(),
             ..cx(width)
         };
         let rows = part.lines(&home, &cx);
         let row = rows.iter().find(|line| line.key == id).unwrap().text();
         assert!(row.ends_with(end), "{width}: {row}");
     };
-    ends("s7", 60, "Cld·clb Fable max  Ultra   1m");
-    ends("s10", 60, "Cdx·coa Sol max  Ultra     6m");
+    ends("s7", 68, "Cld·clb Fable max  Ultra   1m");
+    ends("s10", 68, "Cdx·coa Sol max  Ultra     6m");
     ends("s7", 55, "Cld·clb Fable max·u   1m");
     ends("s7", 47, "Cld·clb max·u    1m");
     ends("s0", 47, "Cld·clb Opus     2m");
     ends("s7", 42, "  clb max·u   1m");
     ends("s7", 41, "  clb   1m");
+    // The preview beside the list has the model, so a tight row names only Ultra.
+    beside.set(Some((44, 37)));
+    ends("s7", 50, "Cld·clb max·u   1m");
+    ends("s0", 50, "Cld·clb         2m");
+    ends("s7", 42, "  Cld·clb   1m");
+    // In a pane of 156 columns there is room for both.
+    ends("s7", 65, "service  Cld·clb Fable max·u   1m");
+    ends("s0", 65, "Cld·clb Opus high     2m");
     let Foot { left, right } = part.foot(&home, &cx(90));
     let foot = fit::line(left, right, 90).text();
     assert!(foot.contains(" · Fable max with Ultra · "), "{foot}");
@@ -923,25 +933,36 @@ fn chapters_open_under_their_session() {
 #[test]
 fn a_tap_on_the_sign_opens_the_chapters_and_a_second_one_closes_them() {
     let mut home = busy();
-    let mut part = opened(&home);
-    let sign = |part: &Sessions, home: &Home, id: &str| {
-        let mut lines = part.lines(home, &cx(75)).into_iter();
-        let row = lines.find(|line| line.key == id).unwrap();
-        match &row.left[0] {
-            Piece::Text { tap, .. } => tap.clone(),
-            _ => None,
-        }
+    // Among the other parts, and as the whole list.
+    let short = Cx {
+        room: Some(20),
+        ..cx(75)
     };
-    let tap = sign(&part, &home, "s0").unwrap();
-    assert_eq!(part.tap(&tap, &home, &cx(75)), Did::Done);
-    assert!(draw(&part, &home, 75).contains("   4  Fix the race"));
-    part.tap(&tap, &home, &cx(75));
-    assert!(part.told.is_empty());
-    assert_eq!(part.at, Item::Session("s0".into()));
-    // Without chapters the sign is a part of the row, which opens the session.
-    assert_eq!(sign(&part, &home, "s1"), None);
+    for (mut part, cx) in [(Sessions::default(), short), (opened(&home), cx(75))] {
+        let sign = |part: &Sessions, id: &str| {
+            let mut lines = part.lines(&home, &cx).into_iter();
+            let row = lines.find(|line| line.key == id).unwrap();
+            match &row.left[0] {
+                Piece::Text { tap, .. } => tap.clone().unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let tap = sign(&part, "s0");
+        assert_eq!(part.tap(&tap, &home, &cx), Did::Done);
+        let lines = part.lines(&home, &cx).into_iter();
+        let keys: Vec<_> = lines.map(|line| line.key).collect();
+        assert!(keys.contains(&"s0/4".to_string()), "{keys:?}");
+        part.tap(&tap, &home, &cx);
+        assert!(part.told.is_empty());
+        assert_eq!(part.at, Item::Session("s0".into()));
+        // Without chapters the whole row opens the session.
+        let tap = sign(&part, "s1");
+        assert_eq!(part.tap(&tap, &home, &cx), open(&home, "s1"));
+        assert!(part.told.is_empty());
+    }
 
     // The preview can lead to one in a folded group.
+    let mut part = opened(&home);
     let mut outside = home.sessions.iter().filter(|s| s.place == Place::Elsewhere);
     let id = outside.next().unwrap().id.clone();
     home.chapters[0].session.clone_from(&id);
@@ -1030,6 +1051,30 @@ fn a_letter_takes_under_eight_milliseconds() {
         let took = start.elapsed();
         println!("{letter}: {took:?}");
         assert!(took.as_millis() < 8, "{letter} took {took:?}");
+    }
+}
+
+// [screen.fast]
+/// What an arrow key costs this list among 400 sessions, without the rest of the screen.
+#[test]
+#[ignore = "measures time"]
+fn an_arrow_among_four_hundred_sessions_takes_under_eight_milliseconds() {
+    let home = crate::sample::many(400);
+    let lists = [
+        ("short", Sessions::default(), Some(40)),
+        ("whole", opened(&home), None),
+    ];
+    for (name, mut part, room) in lists {
+        let cx = Cx { room, ..cx(75) };
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            part.key(Key::plain(Code::Down), &home, &cx);
+            part.lines(&home, &cx);
+            part.foot(&home, &cx);
+        }
+        let took = start.elapsed().as_secs_f64() * 1_000.0 / 50.0;
+        println!("PERF_METRIC home_arrow_in_{name}_list_of_400_ms={took:.2}");
+        assert!(took < 8.0, "{name}: {took}");
     }
 }
 

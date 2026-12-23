@@ -836,6 +836,15 @@ pub(crate) fn model_word(session: &Session) -> Token {
     }
 }
 
+/// Only Ultra, for rows that have no room for the model. A session without it has nothing there.
+pub(crate) fn ultra(session: &Session) -> Token {
+    match level(session) {
+        (Some(level), true) => Token::new(Tone::Dim, format!("{level}·u")).or(2, ""),
+        (None, true) => Token::new(Tone::Dim, "Ultra").or(2, ""),
+        (_, false) => Token::none(),
+    }
+}
+
 /// A client in three letters, for rows that have room for no more.
 pub(crate) const fn brief(client: Client) -> &'static str {
     match client {

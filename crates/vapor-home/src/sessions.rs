@@ -229,6 +229,11 @@ impl Sessions {
         Chapters::of(home.chapters.iter().chain(&self.closed_chapters))
     }
 
+    fn has_chapters(&self, id: &str, home: &Home) -> bool {
+        let mut all = home.chapters.iter().chain(&self.closed_chapters);
+        all.any(|chapter| chapter.session == id)
+    }
+
     /// The best match first, and then the newest.
     fn sort(&self, sessions: &mut [&Session]) {
         sessions.sort_by_key(|session| {
@@ -648,7 +653,7 @@ impl Sessions {
             }
             (Code::Enter, Item::Count) if !self.open => self.start(home, cx),
             (Code::Right, Item::Session(id)) => {
-                if self.chapters(home).get(&id).is_empty() {
+                if !self.has_chapters(&id, home) {
                     return Did::And(Then::Say("This session has no chapters so far.".into()));
                 }
                 self.told.insert(id);
@@ -790,8 +795,8 @@ impl Part for Sessions {
             }
             ("sort", _) => self.reorder(home, cx),
             ("head", head) => self.press_head(head, home, cx),
-            ("chapters", id) => self.turn_chapters(id, home),
-            ("open", id) => {
+            ("chapters", id) if self.has_chapters(id, home) => self.turn_chapters(id, home),
+            ("open" | "chapters", id) => {
                 self.at = Item::Session(id.into());
                 did = open(home, id);
             }
