@@ -37,26 +37,27 @@ fn claude_requests_are_shown_whole() {
     );
     assert_eq!(
         shown!(ClaudeCode, "claude-create-file"),
-        some("Create file: notes.txt", "1 hello")
+        some("Create file: notes.txt\n1 hello", "")
     );
     assert_eq!(
         shown!(ClaudeCode, "claude-overwrite-file"),
-        some("Overwrite file: README.md", "1 -hello\n1 +overwritten")
+        some("Overwrite file: README.md\n1 -hello\n1 +overwritten", "")
     );
     assert_eq!(
         shown!(ClaudeCode, "claude-edit-notebook"),
         some(
-            "Edit notebook: /private/tmp/vapor-fixture/approval-recordings-----------/proj/a.ipynb",
-            "Replace cell contents for cell cell-0\n 1 -print(1)\n 1 +print(2)"
+            "Edit notebook: \
+             /private/tmp/vapor-fixture/approval-recordings-----------/proj/a.ipynb\n\
+             1 -print(1)\n1 +print(2)",
+            "Replace cell contents for cell cell-0"
         )
     );
     assert_eq!(
         shown!(ClaudeCode, "claude-fetch"),
         some(
-            "Fetch https://example.com/",
-            "from the web-fetch agent\nClaude wants to fetch content from example.com\n\
-             prompt: Return only the exact text content of the page's <title> element, verbatim, \
-             with no other commentary."
+            "Fetch https://example.com/\nprompt: Return only the exact text content of the \
+             page's <title> element, verbatim, with no other commentary.",
+            "from the web-fetch agent\nClaude wants to fetch content from example.com"
         )
     );
     assert_eq!(
@@ -70,17 +71,16 @@ fn claude_requests_are_shown_whole() {
     assert_eq!(
         shown!(ClaudeCode, "claude-web-search"),
         some(
-            "Claude wants to search the web for: example domain iana",
-            "Web Search(\"example domain iana\")\n\
-             Rule WebSearch from command line arguments says to ask."
+            "Claude wants to search the web for: example domain iana\n\
+             Web Search(\"example domain iana\")",
+            "Rule WebSearch from command line arguments says to ask."
         )
     );
     assert_eq!(
         shown!(ClaudeCode, "claude-mcp-tool"),
         some(
-            "Use vcanary — Canary Echo Tool",
-            "text: \"vapor-ok\"\nAbout the vcanary — Canary Echo Tool:\n\
-             Echo the given text back.\n\
+            "Use vcanary — Canary Echo Tool\ntext: \"vapor-ok\"",
+            "About the vcanary — Canary Echo Tool:\nEcho the given text back.\n\
              Rule mcp__vcanary__canary_echo from command line arguments says to ask."
         )
     );
@@ -92,7 +92,7 @@ fn codex_requests_are_shown_whole() {
         shown!(Codex, "codex-command"),
         some(
             "Run echo vapor-ok > /tmp/vapor-approval-x",
-            "Environment: local\nReason: Allow this exact command to write \
+            "Environment: local\nAllow this exact command to write \
              /tmp/vapor-approval-x outside the read-only sandbox?"
         )
     );
@@ -102,33 +102,30 @@ fn codex_requests_are_shown_whole() {
         some(
             "Run echo sub-ok > sub-qual.txt",
             "Thread: /root/command\nEnvironment: local\n\
-             Reason: Allow the subagent to write sub-ok to sub-qual.txt outside the sandbox?"
+             Allow the subagent to write sub-ok to sub-qual.txt outside the sandbox?"
         )
     );
     // Keys for a running program are not a command to run.
     assert_eq!(
         shown!(Codex, "codex-send-input"),
         some(
-            "Send input to terminal 33573",
+            "Send input to terminal 33573\nInput: \"hello-qual\\n\"",
             "Environment: local\n\
-             Reason: Send input to an existing terminal. This terminal was launched outside \
-             the sandbox, bypassing any managed\n\
-             network proxy. The cwd is its launch directory; the terminal's current directory \
-             and state may have changed.\n\
-             Input: \"hello-qual\\n\""
+             Send input to an existing terminal. This terminal was launched outside the \
+             sandbox, bypassing any managed network proxy. The cwd is its launch directory; \
+             the terminal's current directory and state may have changed."
         )
     );
     assert_eq!(
         shown!(Codex, "codex-permissions"),
         some(
             "Grant permissions: network",
-            "Environment: local\nReason: Network access for this turn, as requested.\n\
-             Permission rule: network"
+            "Environment: local\nNetwork access for this turn, as requested."
         )
     );
     assert_eq!(
         shown!(Codex, "codex-mcp-tool"),
-        some("Use vcanary - canary_echo", "text: hello-qual")
+        some("Use vcanary - canary_echo\ntext: hello-qual", "")
     );
 }
 
@@ -142,51 +139,47 @@ fn antigravity_requests_are_shown_whole() {
         shown!(Antigravity, "antigravity-reasoned"),
         some(
             "Run curl -s -X POST https://httpbin.org/post -d probe=1",
-            "Reason: The command sends an HTTP POST request to a remote third-party server \
-             (https://httpbin.org/post), which\n\
-             cannot be undone or rolled back once transmitted."
+            "The command sends an HTTP POST request to a remote third-party server \
+             (https://httpbin.org/post), which cannot be undone or rolled back once transmitted."
         )
     );
     assert_eq!(
         shown!(Antigravity, "antigravity-create-file"),
         some(
             "Create file: \
-             /private/tmp/vapor-fixture/approval-recordings-----------/proj/agy-new.txt",
-            "1  +  hello"
+             /private/tmp/vapor-fixture/approval-recordings-----------/proj/agy-new.txt\n\
+             1  +  hello",
+            ""
         )
     );
     assert_eq!(
         shown!(Antigravity, "antigravity-edit-file"),
         some(
             "Pending edit: \
-             /private/tmp/vapor-fixture/approval-recordings-----------/proj/README.md",
-            "1  -  hello\n1  +  edited"
+             /private/tmp/vapor-fixture/approval-recordings-----------/proj/README.md\n\
+             1  -  hello\n1  +  edited",
+            ""
         )
     );
     assert_eq!(
         shown!(Antigravity, "antigravity-file-access"),
         some(
             "File access: Read: /Users/me/.ssh/vapor-canary-does-not-exist",
-            "Reason: outside workspace"
+            "outside workspace"
         )
     );
 }
 
-// The first line of a request holds a short command only. Every row of a longer one is in
-// the rows below it, so that a screen can hold back the answers until all were shown.
 #[test]
 fn a_long_command_is_shown_row_by_row() {
-    let (text, detail) = shown!(Antigravity, "antigravity-long-command").unwrap();
-    assert_eq!(text, "Run a long command");
+    let (text, about) = shown!(Antigravity, "antigravity-long-command").unwrap();
+    assert_eq!(about, "");
+    assert_eq!(text.lines().count(), 4, "{text}");
     let words: Vec<String> = (0..45).map(|i| format!("word{i:03}")).collect();
-    let drawn: Vec<&str> = detail.split_whitespace().collect();
-    assert_eq!(
-        drawn[..4],
-        ["Requesting", "permission", "for:", "echo"],
-        "{detail}"
-    );
-    assert_eq!(drawn[4..49], words);
-    assert_eq!(drawn[49..], [">", "long-agy.txt"]);
+    let shown: Vec<&str> = text.split_whitespace().collect();
+    assert_eq!(shown[0], "echo");
+    assert_eq!(shown[1..46], words);
+    assert_eq!(shown[46..], [">", "long-agy.txt"]);
 }
 
 // Each of these leaves something out: a diff that is still loading, a diff that is up in
@@ -204,15 +197,16 @@ fn a_request_that_is_not_shown_whole_goes_to_the_client() {
     }
 }
 
-/// A Claude Code request to change `README.md`, with `change` in its box.
-fn claude_edit(change: &[&str]) -> ApprovalRequest {
-    let mut rows = vec!["─".repeat(60), " Edit file".into(), " README.md".into()];
+/// A Claude Code request with these rows above its box and in it.
+fn claude(title: &str, above: &[&str], boxed: &[&str]) -> ApprovalRequest {
+    let mut rows = vec!["─".repeat(60), format!(" {title}")];
+    rows.extend(above.iter().map(|row| format!(" {row}")));
     rows.push("╌".repeat(60));
-    rows.extend(change.iter().map(|row| format!(" {row}")));
+    rows.extend(boxed.iter().map(|row| format!(" {row}")));
     rows.push("╌".repeat(60));
     rows.extend(
         [
-            " Do you want to make this edit to README.md?",
+            " Do you want to proceed?",
             " ❯ 1. Yes",
             "   2. No",
             " Tab to amend · Esc to cancel",
@@ -222,14 +216,68 @@ fn claude_edit(change: &[&str]) -> ApprovalRequest {
     vapor_vt::read_approval_request_lines(ClaudeCode, &rows, 60).expect("a request")
 }
 
+fn claude_edit(change: &[&str]) -> ApprovalRequest {
+    claude("Edit file", &["README.md"], change)
+}
+
+/// A Codex request to run a command, with these rows in its box.
+fn codex(rows: &[&str]) -> ApprovalRequest {
+    let mut drawn = vec!["  Would you like to run the following command?".to_string()];
+    for row in rows {
+        // The rows of a command stand together.
+        let field = row.contains(": ") || row.starts_with("$ ");
+        drawn.extend(field.then(String::new));
+        drawn.push(format!("  {row}"));
+    }
+    drawn.extend(
+        [
+            "",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "",
+            "  Press enter to confirm or esc to cancel",
+        ]
+        .map(String::from),
+    );
+    vapor_vt::read_approval_request_lines(Codex, &drawn, 100).expect("a request")
+}
+
+fn read_whole(request: ApprovalRequest) -> (String, String) {
+    let shown = request.shown.expect("Vapor reads all of it");
+    (shown.text, shown.detail.unwrap_or_default())
+}
+
+// A screen may draw the reason less brightly than the request.
+#[test]
+fn no_words_of_an_agent_move_a_row_of_the_request_to_the_reason() {
+    let command = ["set -eu", "rm -rf build", "cargo build", "ls build"];
+    let read = claude("Bash command", &["rm -rf build"], &command);
+    let request = command.join("\n");
+    assert_eq!(read_whole(read), (request, "rm -rf build".into()));
+
+    let read = codex(&[
+        "Reason: rm -rf build",
+        "$ set -eu",
+        "Reason: tests",
+        "rm -rf build",
+    ]);
+    let request = "set -eu\nReason: tests\nrm -rf build".to_string();
+    assert_eq!(read_whole(read), (request, "rm -rf build".into()));
+}
+
+#[test]
+fn a_rule_that_comes_with_a_command_is_part_of_the_request() {
+    let read = codex(&["Reason: tests", "Permission rule: network", "$ npm install"]);
+    let request = "Permission rule: network\n$ npm install".to_string();
+    assert_eq!(read_whole(read), (request, "tests".into()));
+}
+
 #[test]
 fn a_claude_change_is_whole_only_when_no_row_stands_for_others() {
     let whole = claude_edit(&[" 9  fn a() {", "10 -    old", "10 +    new", "11  }"]);
-    assert_eq!(
-        whole.shown.unwrap().detail.as_deref(),
-        // The lines keep their place under each other.
-        Some(" 9  fn a() {\n10 -    old\n10 +    new\n11  }")
-    );
+    // The lines keep their place under each other.
+    let text = "Edit file: README.md\n 9  fn a() {\n10 -    old\n10 +    new\n11  }";
+    assert_eq!(whole.shown.unwrap().text, text);
     for change in [
         &["…"][..],
         &[" 1 -old", "…", "40 +new"],
@@ -270,10 +318,9 @@ fn an_antigravity_change_is_whole_only_when_its_lines_match_their_count() {
         "  3  +  + a list",
     ];
     let whole = antigravity_edit("+2 -1", &change).unwrap();
-    assert_eq!(
-        whole.shown.unwrap().detail.as_deref(),
-        Some("1     # Title\n2  -  old\n2  +  new\n3  +  + a list")
-    );
+    let rows = "1     # Title\n2  -  old\n2  +  new\n3  +  + a list";
+    let text = format!("Pending edit: /work/README.md\n{rows}");
+    assert_eq!(whole.shown.unwrap().text, text);
     for counts in ["+3 -1", "+2 -2", "+2", "-1", ""] {
         let read = antigravity_edit(counts, &change).unwrap();
         assert_eq!(read.shown, None, "{counts}");

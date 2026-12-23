@@ -30,13 +30,15 @@ const VERB: usize = 8;
 /// The times of chapters do the same in a preview with this many columns.
 const TIME: usize = 9;
 const WIDE: u16 = 60;
+/// Cells for the age of a session or the day it was closed, with a space before it.
+const AGE: usize = 8;
 /// Rows of a command, or of what the person asked. The session itself has the rest.
 const LONG: usize = 6;
 
 /// A session among the others, in at most `cx.rows` rows.
 pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) -> Vec<Line> {
     let height = usize::from(cx.rows);
-    let mut rows = vec![title(session, cx)];
+    let mut rows = vec![title(session, &session.title, cx)];
     let room = height.saturating_sub(1).min(2);
     let summary = start(&doing(session, home, cx), under(cx), room);
     rows.extend(summary.into_iter().map(|row| words(Tone::Dim, row)));
@@ -88,21 +90,30 @@ pub fn preview(
     home: &Home,
     cx: &Cx,
 ) -> Vec<Line> {
-    let mut title = title(session, cx);
+    let all = usize::from(cx.rows);
+    // In the list a long title is cut, so here is the place to read it.
+    let mut name = start(&session.title, under(cx).saturating_sub(AGE), 3).into_iter();
+    let mut title = title(session, &name.next().unwrap_or_default(), cx);
     title.tap = Some(open(session));
     let mut rows = vec![title];
+    rows.extend(name.map(|row| words(Tone::Title, row)));
     rows.extend(facts(session, home, under(cx)));
-    rows.push(Line::blank());
-    if chapters.is_empty() {
-        let doing = start(&doing(session, home, cx), under(cx), 3);
-        rows.extend(doing.into_iter().map(|row| words(Tone::Text, row)));
+    let about = if chapters.is_empty() {
+        let doing = start(&doing(session, home, cx), under(cx), 3).into_iter();
+        doing.map(|row| words(Tone::Text, row)).collect()
     } else {
-        rows.extend(contents(chapters, cx));
-    }
-    rows.push(Line::blank());
-    let left = usize::from(cx.rows).saturating_sub(rows.len());
-    rows.extend(record(past(session, recent), cx.width, left));
-    rows.truncate(usize::from(cx.rows));
+        contents(chapters, cx)
+    };
+    let mut add = |part: Vec<Line>| {
+        if !part.is_empty() {
+            rows.push(Line::blank());
+            rows.extend(part);
+        }
+        all.saturating_sub(rows.len() + 1)
+    };
+    let left = add(about);
+    add(record(past(session, recent), cx.width, left));
+    rows.truncate(all);
     for row in &mut rows {
         row.key.clone_from(&session.id);
     }
@@ -204,7 +215,7 @@ fn open(session: &Session) -> Tap {
     Tap(format!("open {}", session.id))
 }
 
-fn title(session: &Session, cx: &Cx) -> Line {
+fn title(session: &Session, name: &str, cx: &Cx) -> Line {
     let updated = match session.state {
         SessionState::Closed => day(session.updated, cx.utc_offset),
         _ => age(cx.now, session.updated),
@@ -212,7 +223,7 @@ fn title(session: &Session, cx: &Cx) -> Line {
     let left = vec![
         Piece::state(session.state),
         Piece::new(Tone::Text, " "),
-        Piece::new(Tone::Title, &*session.title),
+        Piece::new(Tone::Title, name),
     ];
     Line::new("", left).right(vec![Piece::new(Tone::Dim, updated)])
 }
@@ -269,8 +280,9 @@ pub(crate) fn start(text: &str, width: usize, most: usize) -> Vec<String> {
 }
 
 /// An agent writes Markdown. This leaves out the signs around bold words and code, before a
-/// heading, and at the ends of a block of code.
-fn plain(text: &str) -> String {
+/// heading, and at the ends of a block of code, the address of a link, and lines that only
+/// draw a line.
+pub(crate) fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut block = false;
     for line in text.lines() {
@@ -278,8 +290,12 @@ fn plain(text: &str) -> String {
             block = !block;
             continue;
         }
+        let drawn = line.contains("--") && line.chars().all(|c| "|-: ".contains(c));
+        let second = line.trim().is_empty() && (out.is_empty() || out.ends_with("\n\n"));
         if block {
             out.push_str(line);
+        } else if drawn || second {
+            continue;
         } else {
             let heading = line.trim_start_matches('#').strip_prefix(' ');
             let heading = heading.filter(|_| line.starts_with('#'));
@@ -291,7 +307,16 @@ fn plain(text: &str) -> String {
     out
 }
 
-/// Adds a line without the signs around bold words and code.
+/// The words of the link that `text` starts with, and what follows it.
+fn link(text: &str) -> Option<(&str, &str)> {
+    let (words, rest) = text.strip_prefix('[')?.split_once("](")?;
+    let (address, rest) = rest.split_once(')')?;
+    let link = !words.contains(['[', ']']) && !address.contains(char::is_whitespace);
+    link.then_some((words, rest))
+}
+
+/// Adds a line without the signs around bold words and code, and without the addresses of
+/// its links.
 fn unmark(line: &str, out: &mut String) {
     let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
     let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
@@ -307,6 +332,12 @@ fn unmark(line: &str, out: &mut String) {
         });
         if let Some(tail) = bold {
             (rest, before) = (tail, Some('*'));
+            continue;
+        }
+        // `handlers[0](event)` is no link.
+        if let Some((words, tail)) = link(rest).filter(|_| !code && !word(before)) {
+            unmark(words, out);
+            (rest, before) = (tail, Some(')'));
             continue;
         }
         if c == '`' {

@@ -566,6 +566,7 @@ mod tests {
     #[test]
     fn an_old_login_learns_the_folder_that_only_the_persons_shell_names() {
         alone_in_shell(&[("CLAUDE_CONFIG_DIR", "mine")], |home| async move {
+            home.daemon_runs();
             fs::create_dir(home.0.join("mine")).unwrap();
             fs::write(home.0.join("mine/named-login"), "ann@example.com/1").unwrap();
             let folder = |home: &Home| home.logins().remove(0).2;

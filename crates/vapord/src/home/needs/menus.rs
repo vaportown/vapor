@@ -31,7 +31,7 @@ pub(crate) const MAX_BODY: usize = 2 * MAX_TEXT + 4096;
 const HOLD: Duration = Duration::from_secs(20);
 /// How long an answer waits for a wrapper that is reconnecting.
 const COLLECT: Duration = Duration::from_secs(2);
-/// `COLLECT`, the three seconds in which a wrapper may press, and the way back.
+/// `COLLECT`, the three seconds in which a wrapper may begin to press, and the way back.
 const PRESS: Duration = Duration::from_secs(6);
 /// A client that goes on needs a moment until its session says so.
 pub(super) const SETTLE: Duration = Duration::from_secs(3);

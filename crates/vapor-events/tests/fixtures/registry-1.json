@@ -163,7 +163,7 @@
       "types": [
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "harness.added"
         },
         {
@@ -178,13 +178,18 @@
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "harness.held"
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "harness.released"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "harness.signed_in"
         },
         {
           "class": "fact",
@@ -208,7 +213,7 @@
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "harness.reset.claimed"
         },
         {

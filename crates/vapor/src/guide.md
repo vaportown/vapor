@@ -4,7 +4,7 @@ Vapor started this session. It wraps the client you run in, moves the session to
 
 ## Ask the person
 
-- `vapor ask "<question>"` asks and waits, then prints the answer as JSON. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. The person can also answer in their own words. Then `resolution.action` is `reply`, and `resolution.text` has the answer.
+- `vapor ask "<question>"` asks and waits, then prints the answer as JSON. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. The person can also answer in their own words. Then `resolution.action` is `reply`, and `resolution.text` has the answer. With `--many`, the options that they chose come first, each on its own line.
 - The exit code says what happened: 0 answered, 2 the wait ran out, 3 the question expired, 4 it was withdrawn or replaced, and 5 the person dismissed it.
 - A shell tool may stop a long wait. Add `--key <key>` so that asking again finds the open question, or `--no-wait` to return at once.
 - `vapor report "<title>" --body "<text>"` leaves something to read later and never interrupts. Add `--problem` when something went wrong. Write a long report as a Markdown file in the project, and name the file.
@@ -50,9 +50,9 @@ A mission is a piece of work that goes on until it is done. It has a brief, a lo
 - `vapor harness ls` lists harnesses and whether each is ready. `vapor harness health` compares them. `vapor harness resets` lists past resets and limits.
 - One fuel is $0.01 at standard API rates. `vapor trail fuel` reports priced usage, and `vapor trail forecast --account <name> --fuel <n>` tests whether work fits before a quota resets.
 - `vapor trail list --project <name>` and `vapor trail show <id>` read the records of past sessions. Text from `--include-text` is private. Never commit it.
-- `vapor harness login <claude|codex|antigravity>` adds a login, and `vapor harness login <id>` signs one in again. The person signs in, so ask them first.
-- With the person's approval, `vapor harness add --provider <claude|codex|agy> --email <email>` adds a harness. Check `vapor sessions` before you remove one, and let its sessions finish unless the person says otherwise.
-- `vapor harness hold <id>` keeps new sessions off a harness, `unhold` lifts it, and `renew` renews a Claude Code sign-in.
+- `vapor harness hold <id>` keeps new sessions off a harness, `unhold` lifts it, and `renew` renews a Claude Code sign-in. With the person's approval, `vapor harness add --provider <claude|codex|agy> --email <email>` adds a harness. The event log records each change with this session's ID.
+- To sign in, the person runs `vapor harness login <id>` in a terminal of their own, or `vapor harness login <claude|codex|antigravity>` for a new login.
+- Only the person removes a harness, chooses the active one, or spends a free reset. Tell them the command: `vapor harness rm <id>`, `vapor harness switch <id>`, or `vapor harness claim-reset <id>`.
 
 ## Find earlier work
 
@@ -72,7 +72,7 @@ Vapor also answers the client's question about trusting the launch folder. With 
 ## This session
 
 - `VAPOR_SESSION_ID` stays the same across switches. `VAPOR_ACCOUNT_ID` names the current harness. `VAPOR_TASK_ID` is set in sessions Vapor started in a Rex pane.
-- `vapor doctor` checks the daemon, Rex, the logins, and the settings for permission requests, and names the fix for each problem. With `--json`, read each check's `status`, because the command exits 0 even when it finds a problem. `vapor doctor codex` checks the Codex package.
+- `vapor doctor` checks the daemon, Rex, the logins, the last update of Antigravity, and the settings for permission requests, and names the fix for each problem. With `--json`, read each check's `status`, because the command exits 0 even when it finds a problem. `vapor doctor codex` checks the Codex package.
 - `vapor sessions resume` lists sessions lost to a crash or reboot, and `vapor sessions resume <id>` reopens one. Run it only when the person asks.
 - The person can switch automatic help off. `--no-primer` or `VAPOR_PRIMER=0` drops the note that points here. `--no-auto-approve`, `--no-auto-continue`, and `--no-auto-followup` stop the matching behavior. `--approvals review` asks the person about each request, and `--approvals off` asks without a judge.
 

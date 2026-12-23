@@ -11,6 +11,7 @@ pub use command::run_from_env;
 const _: () = assert!(vapor_os::secrets::TEST_BUILD);
 
 mod agy_login;
+mod agy_update;
 mod approvals;
 mod attention;
 mod auto_claim;
@@ -81,6 +82,7 @@ impl Drop for TempDir {
 }
 
 mod local_auth;
+mod logins;
 #[cfg(test)]
 mod long_run;
 mod model_dispatch;
