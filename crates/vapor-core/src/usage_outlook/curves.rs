@@ -78,10 +78,10 @@ pub fn all(meters: &[Meter], now: u64, reserve: bool) -> Option<Curve> {
     if first.map(|first| first.at).min()? + ENOUGH > now {
         return None;
     }
-    let pool = pool(&meters, now, reserve);
+    let pool = pool(&meters, now);
     let full: f64 = pool.iter().map(|t| t.size * 100.0).sum();
     let ahead = speeds(&meters, now).map_or_else(Vec::new, |(recent, usual)| {
-        let walk = Walk::new(pool, now, recent, usual);
+        let walk = Walk::new(pool, now, recent, usual, reserve);
         let end = walk.end.min(now + WEEK_AHEAD);
         let hours = (now + HOUR..=end).step_by(HOUR as usize);
         let left = |t: u64| {

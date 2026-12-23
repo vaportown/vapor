@@ -14,6 +14,7 @@ use crate::tiles;
 use crate::view::{
     CellWidth, Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap,
 };
+use vapor_core::ranking::RESERVE_ENDS_SECS;
 use vapor_core::usage_outlook::{LATE, curves::empty_at};
 use vapor_proto::home::{
     Changed, Client, FIVE_HOURS, Home, HomeReply, HomeRequest, Login, LoginAct, LoginState,
@@ -186,9 +187,9 @@ fn last_word(login: &Login, now: Secs) -> (String, Tone) {
         LoginState::Empty => "empty",
         LoginState::Unknown if login.trouble.is_some() => "see why",
         LoginState::Unknown => "not read",
-        LoginState::Ready | LoginState::Kept => match (late(login, now), login.speed) {
+        LoginState::Kept => "for missions",
+        LoginState::Ready => match (late(login, now), login.speed) {
             (Some(age), _) => return (format!("{age} old"), Tone::Dim),
-            _ if login.state == LoginState::Kept => "missions",
             (_, None) => "",
             (_, Some(0)) => "idle",
             (_, Some(tenths)) => return (rate(tenths), Tone::Text),
@@ -564,27 +565,42 @@ impl Cells {
     /// The row of a login, and a second one with its five hours where there is room.
     fn login(&self, login: &Login, name: &str, two: bool, cx: &Cx) -> Vec<Line> {
         let usable = is_usable(login);
-        let all = week(login);
+        // Keep the label beside the percentage it describes, even with only one row.
+        let kept_five = five_hours(login).filter(|five| {
+            let held = |w: &Window| w.resets.is_none_or(|at| at > cx.now + RESERVE_ENDS_SECS);
+            login.state == LoginState::Kept
+                && held(five)
+                && week(login).is_some_and(|w| !held(w) || five.left < w.left)
+        });
+        let all = kept_five.filter(|_| !two).or_else(|| week(login));
         let cells = u16::try_from(self.graph).unwrap_or(0);
         let has_curve = two && self.graph >= CURVE;
         let bar = all.filter(|_| cells > 0 && !has_curve);
         let bar = bar.map(|week| Piece::Bar {
             left: week.left,
             cells,
-            pace: week.resets.filter(|_| usable).map(|at| {
-                let rest = at.saturating_sub(cx.now).min(WEEK);
-                u8::try_from(rest * 100 / WEEK).unwrap_or(100)
-            }),
+            pace: week
+                .resets
+                .filter(|_| usable && week.name != FIVE_HOURS)
+                .map(|at| {
+                    let rest = at.saturating_sub(cx.now).min(WEEK);
+                    u8::try_from(rest * 100 / WEEK).unwrap_or(100)
+                }),
         });
         let curve = has_curve.then(|| curve::small(login, (cells, 2)));
         let mut graphs = curve.unwrap_or_default().into_iter().chain(bar);
         let tone = if usable { Tone::Text } else { Tone::Dim };
+        let mut last = last_word(login, cx.now);
+        if !two && kept_five.is_some() {
+            last.0 = "5h for missions".into();
+        }
+        let second_label = (two && kept_five.is_some()).then(|| std::mem::take(&mut last.0));
         let first = self.row(
             (name, Tone::Text),
             graphs.next(),
             all.map(|week| (week.left, tone)),
             short_limit(login).or(all).and_then(|window| window.resets),
-            last_word(login, cx.now),
+            last,
             cx,
         );
         if !two {
@@ -607,7 +623,7 @@ impl Cells {
             graphs.next(),
             five.map(|five| (five.left, Tone::Dim)),
             five.and_then(|five| five.resets),
-            (own, Tone::Dim),
+            (second_label.unwrap_or(own), Tone::Dim),
             cx,
         );
         vec![Line::new("", first), Line::new("", second)]
@@ -934,7 +950,7 @@ impl Usage {
 impl Part for Usage {
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let usage = &home.usage;
-        let Some(says) = forecast::line(usage.outlook, cx.now, cx.utc_offset) else {
+        let Some(says) = forecast::for_logins(usage, cx.now, cx.utc_offset) else {
             return Vec::new();
         };
         let says = forecast::within(says, usize::from(cx.width));
@@ -1172,6 +1188,51 @@ impl Part for Usage {
         }
         Did::Done
     }
+}
+
+// Finding 4. [usage.line] [usage.login]
+#[test]
+fn the_row_shows_what_missions_keep_and_the_line_says_when_sessions_resume() {
+    let mut home = crate::sample::quiet();
+    let noon = 12 * HOUR;
+    home.usage.logins.truncate(1);
+    let login = &mut home.usage.logins[0];
+    login.state = LoginState::Kept;
+    login.read = Some(noon - LATE - 1);
+    login.windows[0].left = 5;
+    login.windows[0].resets = Some(noon + 4 * HOUR);
+    home.usage.outlook = Outlook::Depleted {
+        at: noon,
+        resets: Some(noon + 3 * HOUR),
+        to_claim: 0,
+    };
+    for width in [40, 60, 80] {
+        let cx = Cx {
+            width,
+            rows: 20,
+            focused: true,
+            now: noon,
+            utc_offset: 0,
+            room: None,
+            tiles: false,
+            beside: None,
+        };
+        let lines = Usage::default().lines(&home, &cx);
+        assert_eq!(lines[0].text(), "Sessions paused until 3pm");
+        assert!(lines[2].text().contains("5%"));
+        assert!(lines[2].text().contains("for missions"));
+    }
+    home.usage.logins[0].state = LoginState::Ready;
+    home.usage.logins[0].windows[0].left = 12;
+    home.usage.outlook = Outlook::Depleted {
+        at: noon + HOUR,
+        resets: Some(noon + 3 * HOUR),
+        to_claim: 0,
+    };
+    assert_eq!(
+        forecast::for_logins(&home.usage, noon, 0).unwrap(),
+        "Sessions pause 1pm, back 3pm"
+    );
 }
 
 #[cfg(test)]

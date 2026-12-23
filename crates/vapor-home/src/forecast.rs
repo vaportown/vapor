@@ -7,8 +7,32 @@
 //! minutes within a day.
 
 use crate::view::CellWidth;
+use vapor_core::ranking::RESERVE_ENDS_SECS;
 pub use vapor_core::usage_outlook::{about, day, until, when};
-use vapor_proto::home::{Outlook, Secs};
+use vapor_proto::home::{LoginState, Outlook, Secs, Usage};
+
+/// The time work resumes can be the end of a reserve, an hour before the reset.
+pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<String> {
+    if let Outlook::Depleted { at, resets, .. } = usage.outlook {
+        let reserved = usage.logins.iter().any(|login| {
+            login.state == LoginState::Kept
+                || login.windows.iter().any(|window| {
+                    window.only.is_none()
+                        && window.resets.zip(resets).is_some_and(|(reset, back)| {
+                            reset.saturating_sub(back) == RESERVE_ENDS_SECS
+                        })
+                })
+        });
+        if reserved && at > now {
+            let at = about(at, now, utc_offset);
+            return Some(match resets {
+                Some(end) => format!("Sessions pause {at}, back {}", when(end, now, utc_offset)),
+                None => format!("Sessions pause {at}"),
+            });
+        }
+    }
+    line(usage.outlook, now, utc_offset)
+}
 
 /// The line above the logins. Before the first login there is none: first run takes its place.
 pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
@@ -23,6 +47,10 @@ pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
         Outlook::NotSetUp => return None,
         Outlook::NoneUsable => "Every login is on hold or signed out".into(),
         Outlook::NotRead => "Reading usage…".into(),
+        Outlook::Depleted { at, resets, .. } if at <= now => match resets {
+            Some(end) => format!("Sessions paused {}", until(end, now, utc_offset)),
+            None => "Sessions paused".into(),
+        },
         Outlook::Depleted {
             at,
             resets,

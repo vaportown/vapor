@@ -430,19 +430,69 @@ fn a_mission_holds_back_the_last_tenth_of_the_last_login() {
     };
     assert_eq!(at, NOW + 74_700, "25 points instead of 35");
     let little = [login("Claude A", 9.0, dec(21, 13), 1.2)];
-    assert_eq!(
-        outlook(&little, NOW, true),
-        Outlook::Empty {
-            resets: Some(dec(21, 13)),
-            to_claim: 0
-        }
-    );
+    assert_eq!(outlook(&little, NOW, true), depleted(NOW, dec(21, 12)));
     let soon = [login("Claude A", 9.0, NOW + 50 * MINUTE, 1.2)];
     assert_eq!(
         outlook(&soon, NOW, true),
         outlook(&soon, NOW, false),
         "nothing is held in the last hour"
     );
+}
+
+// Finding 4. [missions.reserve] [usage.forecast]
+#[test]
+fn sessions_stop_at_the_reserve_and_resume_in_the_last_hour() {
+    let noon = dec(17, 12);
+    let reset = noon + 4 * HOUR;
+    let mut only = meter("Codex", vec![reading(noon, 95.0, reset)]);
+    only.credits.push(noon + DAY);
+    let mut only = with_five(only, 80.0, reset);
+    assert_eq!(
+        outlook(from_ref(&only), noon, true),
+        depleted(noon, reset - HOUR)
+    );
+    only.readings[0].to_secs = reset - HOUR - 1;
+    assert_eq!(
+        outlook(from_ref(&only), reset - HOUR - 1, true),
+        depleted(reset - HOUR - 1, reset - HOUR)
+    );
+    assert_eq!(
+        outlook(from_ref(&only), reset - HOUR, true),
+        Outlook::Spare {
+            percent: 100,
+            expires: reset,
+            several: false,
+        }
+    );
+
+    // 12% left, using 2% an hour. The last 10% stays until 3pm.
+    let work = meter(
+        "Claude",
+        vec![
+            reading(noon - RECENT, 82.0, reset),
+            reading(noon, 88.0, reset),
+        ],
+    );
+    assert_eq!(
+        outlook(from_ref(&work), noon, true),
+        depleted(noon + HOUR, reset - HOUR)
+    );
+    // Start the curve halfway through the hour so it samples the released 10% before reset.
+    let curve = curves::all(&[work], noon + HOUR / 2, true).unwrap();
+    assert_eq!(curve.ahead, [100, 100, 90]);
+}
+
+#[test]
+fn each_shared_window_keeps_its_last_tenth_until_its_own_last_hour() {
+    let reset = NOW + 4 * HOUR;
+    let short = with_five(login("A", 60.0, NOW + DAY, 0.0), 5.0, reset);
+    let week = login("B", 9.0, NOW + 6 * HOUR, 0.0);
+    assert_eq!(
+        outlook(&[short, week], NOW, true),
+        depleted(NOW, reset - HOUR)
+    );
+    let both = with_five(login("A", 5.0, NOW + 6 * HOUR, 0.0), 5.0, reset);
+    assert_eq!(outlook(&[both], NOW, true), depleted(NOW, NOW + 5 * HOUR));
 }
 
 #[test]
@@ -552,6 +602,8 @@ fn the_run_out_stays_until_the_estimate_has_moved_enough() {
     assert_eq!(shown(50, 41), out(41));
     assert_eq!(shown(3, 4), out(4), "an hour of four");
     assert_eq!(shown(50, 1), out(1), "within the hour every minute counts");
+    let release = depleted(NOW + 42 * HOUR, NOW + 44 * HOUR);
+    assert_eq!(steady(Some(out(50)), release, NOW), release);
     assert_eq!(steady(None, out(9), NOW), out(9));
     let pace = on_pace(dec(21, 13));
     assert_eq!(steady(Some(out(50)), pace, NOW), pace);
