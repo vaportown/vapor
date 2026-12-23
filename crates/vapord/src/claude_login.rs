@@ -266,55 +266,53 @@ pub(crate) fn content(
     }
 }
 
-/// Opens the harness's record, or updates the one open when its title or body
-/// would change; a probe pass that reads the same expiry writes nothing.
 fn notify(state: &DaemonState, id: &AccountId, label: &str, expires_at: u64, reason: Option<&str>) {
+    let now = DaemonState::now_secs();
+    tell(state, &key(id), content(id, label, expires_at, now, reason));
+}
+
+/// Opens the record with this key, or updates the one open when its title or body
+/// would change; a probe pass that reads the same expiry writes nothing.
+pub(crate) fn tell(state: &DaemonState, key: &str, next: Content) {
     let Ok(db) = state.vapor_store() else {
         return;
     };
-    let now = DaemonState::now_secs();
-    let next = content(id, label, expires_at, now, reason);
-    if let Ok(Some(open)) = db.unresolved_notification(&key(id))
+    if let Ok(Some(open)) = db.unresolved_notification(key)
         && open.content.title == next.title
         && open.content.body == next.body
     {
         return;
     }
     let written = fresh_id().and_then(|new_id| {
-        db.open_notification(internal(state), &new_id, &key(id), next)
+        db.open_notification(internal(state), &new_id, key, next)
             .map(|r| r.map_err(|refused| format!("{refused:?}")))
     });
     match written {
         Ok(_) => crate::notifications_v2::note_written(state, &db),
-        Err(err) => eprintln!(
-            "vapord: the sign-in notification for {} was not recorded: {err}",
-            id.0
-        ),
+        Err(err) => eprintln!("vapord: the notification {key} was not recorded: {err}"),
     }
 }
 
-/// Resolves the harness's record as cleared, when one is open.
 fn clear(state: &DaemonState, id: &AccountId) {
+    settle(state, &key(id));
+}
+
+/// Resolves the record with this key as cleared, when one is open.
+pub(crate) fn settle(state: &DaemonState, key: &str) {
     let Ok(db) = state.vapor_store() else {
         return;
     };
-    match db.unresolved_notification(&key(id)) {
+    match db.unresolved_notification(key) {
         Ok(Some(row)) => {
             if let Err(err) =
                 db.notification_step(internal(state), &row.id, &Step::Resolve(Reason::Cleared))
             {
-                eprintln!(
-                    "vapord: the sign-in notification for {} was not resolved: {err}",
-                    id.0
-                );
+                eprintln!("vapord: the notification {key} was not resolved: {err}");
             }
             crate::notifications_v2::note_written(state, &db);
         }
         Ok(None) => {}
-        Err(err) => eprintln!(
-            "vapord: the sign-in notification for {} was not read: {err}",
-            id.0
-        ),
+        Err(err) => eprintln!("vapord: the notification {key} was not read: {err}"),
     }
 }
 
@@ -326,7 +324,7 @@ fn sign_in_yourself(id: &AccountId) -> String {
 /// The canonical folder of a Claude profile on this machine that one harness owns.
 /// Paths are compared canonical, so a symlink or a trailing slash cannot hide a
 /// second owner.
-async fn local_profile(state: &DaemonState, account: &AccountRecord) -> Option<PathBuf> {
+pub(crate) async fn local_profile(state: &DaemonState, account: &AccountRecord) -> Option<PathBuf> {
     let host = state.host_id();
     let canonical = |dir: Option<&String>| -> Option<PathBuf> {
         let path = Path::new(dir?);
@@ -355,7 +353,7 @@ async fn local_profile(state: &DaemonState, account: &AccountRecord) -> Option<P
 /// Why the renewal of a harness did not start: a refusal that records nothing.
 const PROFILE_BUSY: &str = "A renewal for this Claude profile is already running.";
 
-fn default_browser() -> BrowserFactory {
+pub(crate) fn default_browser() -> BrowserFactory {
     Arc::new(|| {
         use vapor_providers::claude_reset::{resolve_browser_token, resolve_browser_url};
         Box::new(HttpBrowserClient::new(

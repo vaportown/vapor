@@ -265,6 +265,31 @@ fn a_reset_counts_only_if_vapor_claims_it_by_itself_and_in_time() {
 }
 
 #[test]
+fn a_claimed_week_of_claude_keeps_its_own_reset() {
+    let with_credit = |id, left, resets, speed| Meter {
+        credits: vec![dec(31, 9)],
+        ..login(id, left, resets, speed)
+    };
+    // It is empty after 12 hours and a half, and again 62 hours and a half later.
+    check(
+        "an own reset days later",
+        &[with_credit("Claude A", 20.0, dec(21, 19), 1.6)],
+        depleted(NOW + 270_000, dec(21, 19)),
+    );
+    let tomorrow = dec(18, 11);
+    check(
+        "Vapor waits for a reset within the day",
+        &[with_credit("Claude A", 10.0, tomorrow, 1.0)],
+        depleted(NOW + 36_000, tomorrow),
+    );
+    check(
+        "a week of Codex starts over",
+        &[with_credit("Codex A", 10.0, tomorrow, 1.0)],
+        on_pace(tomorrow),
+    );
+}
+
+#[test]
 fn a_week_that_has_not_started_has_no_reset() {
     check(
         "Codex A starts its seven days at its first use",
@@ -566,6 +591,7 @@ fn times_are_short_and_on_the_readers_clock() {
     let india = 5 * 3_600 + 1_800;
     assert_eq!(when(NOW + 4 * HOUR, NOW, india), "Fri 12:30am");
     assert_eq!(when(NOW + 3 * HOUR, NOW, india), "11:30pm");
+    assert_eq!(day_and_time(NOW + 4 * HOUR + 30 * MINUTE, 0), "Thu 7:30pm");
     assert_eq!(day(1_835_395_200, 0), "29 Feb", "a leap year");
     assert_eq!(day(1_835_395_200, -3_600), "28 Feb");
 }

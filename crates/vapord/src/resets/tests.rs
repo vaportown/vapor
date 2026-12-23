@@ -1,0 +1,417 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Claude is a stand-in here. The tests of `claude_reset.rs` read recorded pages.
+
+use super::*;
+use crate::home::needs;
+use std::time::Instant;
+use vapor_core::RoutingPolicy;
+use vapor_proto::QuotaWindow;
+use vapor_proto::home::{Given, Reply};
+use vapor_providers::browser::BrowserTransport;
+
+const ORG: &str = "11111111-2222-4333-8444-555555555555";
+
+/// Takes the place of Vapor Browser and of Claude Code.
+pub(super) struct StandIn {
+    pub browser: BrowserFactory,
+    pub reading: Arc<dyn Fn() -> (String, ClaudeUsageReport) + Send + Sync>,
+}
+
+/// The account on Claude's side.
+struct Account {
+    used: BasisPoints,
+    resets: u64,
+    /// The rows of the list that have a button.
+    offers: Vec<String>,
+    /// A press is lost.
+    ignores: bool,
+    presses: usize,
+}
+
+struct Browser {
+    account: Arc<StdMutex<Account>>,
+    now: StdMutex<Instant>,
+}
+
+impl BrowserTransport for Browser {
+    fn now(&self) -> Instant {
+        *lock(&self.now)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        *lock(&self.now) += duration;
+    }
+
+    fn list_connected_profiles(&self, _: Instant) -> Result<Vec<String>, String> {
+        Ok(vec!["claude:work".into()])
+    }
+
+    fn open_tab(&self, url: &str, _: &str, _: Instant) -> Result<String, String> {
+        Ok(url.into())
+    }
+
+    fn eval_js(&self, url: &str, expression: &str, _: Instant) -> Result<Value, String> {
+        let mut account = lock(&self.account);
+        if !expression.ends_with("()") {
+            account.presses += 1;
+            if !account.ignores {
+                account.used = BasisPoints::ZERO;
+                account.offers.remove(0);
+            }
+            return Ok(Value::Bool(true));
+        }
+        let none = if account.offers.is_empty() {
+            "No resets right now"
+        } else {
+            ""
+        };
+        let page = serde_json::json!({
+            "url": "https://claude.ai/new",
+            "title": "New session - Claude",
+            "text": format!("Settings Organization ID {ORG} Your usage {none}"),
+            "rows": if url == USAGE_PAGE { account.offers.clone() } else { Vec::new() },
+            "dialogs": [],
+        });
+        Ok(Value::String(page.to_string()))
+    }
+
+    fn close_tab(&self, _: &str) {}
+
+    fn show_window(&self, _: &str, _: bool, _: Option<&str>, _: Instant) -> Result<(), String> {
+        panic!("a look at the offers never shows a window");
+    }
+}
+
+/// A row of the list on this machine's clock, such as "Weekly reset Expires Dec 24 at 11:59 PM
+/// Reset for free".
+fn row(ends: u64) -> String {
+    let offset = utc_offset(ends);
+    let date = day(ends, offset);
+    let (date, month) = date.split_once(' ').unwrap();
+    let minutes = ends.saturating_add_signed(offset.into()) / 60 % 1_440;
+    let (hour, minute) = (minutes / 60, minutes % 60);
+    let half = if hour < 12 { "AM" } else { "PM" };
+    let hour = (hour + 11) % 12 + 1;
+    format!("Weekly reset Expires {month} {date} at {hour}:{minute:02} {half} Reset for free")
+}
+
+/// One login, with a reset on offer for two more days.
+struct Scene {
+    state: DaemonState,
+    id: AccountId,
+    account: Arc<StdMutex<Account>>,
+    ends: u64,
+    _dir: tempfile::TempDir,
+}
+
+impl Scene {
+    /// The week resets by itself in four days, and the pool knows how much of it is used.
+    async fn new(used: u16) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Some(dir.path().join("pool.json"));
+        let state = DaemonState::new(RoutingPolicy::default(), state, None);
+        let ends = (DaemonState::now_secs() + 2 * DAY) / 60 * 60;
+        let account = Arc::new(StdMutex::new(Account {
+            used: BasisPoints(used),
+            resets: ends + 2 * DAY,
+            offers: vec![row(ends)],
+            ignores: false,
+            presses: 0,
+        }));
+        let (page, meter) = (Arc::clone(&account), Arc::clone(&account));
+        *lock(&state.resets().stand_in) = Some(StandIn {
+            browser: Arc::new(move || {
+                Box::new(Browser {
+                    account: Arc::clone(&page),
+                    now: StdMutex::new(Instant::now()),
+                })
+            }),
+            reading: Arc::new(move || (ORG.into(), reading(&lock(&meter)))),
+        });
+        let scene = Self {
+            state,
+            id: AccountId("claude:work".into()),
+            account,
+            ends,
+            _dir: dir,
+        };
+        scene.read(1).await;
+        scene
+    }
+
+    /// The pool takes a reading while this many sessions run on the login.
+    async fn read(&self, sessions: u32) {
+        let row = AccountRecord {
+            facets: Default::default(),
+            id: self.id.clone(),
+            label: "work@example.test".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: Some(reading(&lock(&self.account)).snapshot),
+            active_sessions: sessions,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        self.state.upsert_account(row).await.unwrap();
+    }
+
+    /// What follows a pass over the logins.
+    async fn pass(&self) {
+        self.state.look_after(&self.id, false, "").await;
+    }
+
+    async fn used(&self) -> u16 {
+        let row = self.state.account(&self.id).await.unwrap();
+        week(row.usage.as_ref(), DaemonState::now_secs()).0.0
+    }
+
+    /// Lets everything in the background end. The clock stands still, so this takes no time.
+    async fn rest(&self) {
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    }
+
+    fn presses(&self) -> usize {
+        lock(&self.account).presses
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Account)) {
+        change(&mut lock(&self.account));
+    }
+
+    /// The words of what waits for the person, and the answers.
+    fn items(&self) -> Vec<(String, Vec<String>)> {
+        let items = needs::read(&self.state).into_iter().map(|need| {
+            let Reply::One { answers } = need.reply else {
+                panic!("no answers: {need:?}");
+            };
+            (need.text, answers.into_iter().map(|a| a.label).collect())
+        });
+        items.collect()
+    }
+
+    async fn answer(&self, action: &str) {
+        let need = needs::read(&self.state).remove(0);
+        let given = Given::One(action.into());
+        let done = needs::answer(&self.state, need.id, need.seen, given).await;
+        done.ok().unwrap();
+    }
+
+    fn until(&self) -> String {
+        day_and_time(self.ends, utc_offset(self.ends))
+    }
+}
+
+fn reading(account: &Account) -> ClaudeUsageReport {
+    ClaudeUsageReport {
+        snapshot: UsageSnapshot {
+            observed_at_secs: DaemonState::now_secs(),
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: account.used,
+                resets_at_secs: Some(account.resets),
+                window_secs: 7 * DAY,
+            }),
+            groups: Vec::new(),
+            earned_reset_available: false,
+        },
+        fable_weekly: None,
+        five_hour_limit_reset_offered: None,
+        summary_windows: None,
+        reset_meter_verified: true,
+    }
+}
+
+#[test]
+fn a_reset_is_for_the_moment_before_the_limit_or_before_it_ends() {
+    // Thursday, 17 December 2026, 3pm UTC.
+    let now = 1_797_519_600;
+    let due = |used, sessions, resets, ends: Option<u64>| {
+        let week = (BasisPoints(used), Some(now + resets));
+        due(week, sessions, ends.map(|ends| now + ends), now, |_| 0)
+    };
+    let (far, never) = (3 * DAY, None);
+    assert!(!due(9_800, 1, far, never));
+    assert!(due(9_900, 1, far, never));
+    assert!(!due(9_600, 2, far, never));
+    assert!(
+        due(9_700, 2, far, never),
+        "several sessions use it up sooner"
+    );
+    assert!(
+        !due(10_000, 2, DAY, never),
+        "the week starts over by itself"
+    );
+    // The offer ends at 5pm today.
+    let soon = Some(2 * HOUR);
+    assert!(due(3_400, 1, far, soon));
+    assert!(!due(3_300, 1, far, soon), "too little comes back");
+    assert!(!due(3_400, 1, HOUR, soon));
+    assert!(!due(3_400, 1, far, Some(3 * HOUR)), "there is time left");
+
+    let last = |hours| (last_call(now + hours * HOUR, |_| 0) - now) / HOUR;
+    assert_eq!(last(8), 6, "11pm: 9pm");
+    assert_eq!(last(10), 6, "1am: 9pm the day before");
+    assert_eq!(last(18), 6, "9am: 9pm the day before");
+    assert_eq!(last(20), 18, "11am: 9am");
+    // Midnight in Tokyo.
+    let tokyo = last_call(now + 2 * DAY, |_| 9 * 3_600);
+    assert_eq!(tokyo, now + 2 * DAY - 3 * HOUR, "9pm there");
+}
+
+#[tokio::test(start_paused = true)]
+async fn vapor_uses_a_reset_just_before_the_limit() {
+    let scene = Scene::new(9_800).await;
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!(scene.presses(), 0);
+    let login = crate::home::usage::read(&scene.state).logins.remove(0);
+    let shown = (login.to_claim, login.claim_by, login.claims_itself);
+    assert_eq!(shown, (1, Some(scene.ends), true));
+
+    // The pool's number may be old, so Vapor reads the login again before it presses.
+    scene.change(|account| account.used = BasisPoints(9_900));
+    scene.read(1).await;
+    scene.change(|account| account.used = BasisPoints(9_500));
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!(scene.presses(), 0);
+
+    scene.change(|account| account.used = BasisPoints(9_900));
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.used().await), (1, 0));
+    scene.pass().await;
+    let login = crate::home::usage::read(&scene.state).logins.remove(0);
+    assert_eq!((login.to_claim, scene.items()), (0, vec![]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_changes_nothing_is_said_once() {
+    let scene = Scene::new(9_900).await;
+    scene.change(|account| account.ignores = true);
+    scene.pass().await;
+    scene.rest().await;
+    let words = format!(
+        "The free reset of Claude work@example.test did nothing\nVapor pressed \"Reset for \
+         free\", and the week isn't back. Vapor doesn't try again. Look at {USAGE_PAGE}."
+    );
+    let item = vec![(words, vec!["Dismiss".to_owned()])];
+    for _ in 0..3 {
+        assert_eq!((scene.presses(), scene.items()), (1, item.clone()));
+        scene.pass().await;
+        scene.rest().await;
+    }
+    scene.answer("dismiss").await;
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.items()), (1, vec![]));
+    // Only the person can press again.
+    let login = crate::home::usage::read(&scene.state).logins.remove(0);
+    assert_eq!((login.to_claim, login.claims_itself), (1, false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn vapor_asks_about_a_login_that_it_may_not_use() {
+    let held = "Vapor isn't using this login, so it leaves this to you.";
+    let off = "Automatic claims are off, so Vapor leaves this to you.";
+    for (why, answer, presses) in [
+        (held, "approve", 1),
+        (off, "approve", 1),
+        (held, "dismiss", 0),
+    ] {
+        let scene = Scene::new(10_000).await;
+        if why == held {
+            let hold = scene.state.hold_account(&scene.id, "travel".into());
+            hold.await.unwrap();
+        } else {
+            scene.state.set_auto_claim_reset(false);
+        }
+        let until = scene.until();
+        let words =
+            format!("Claude work@example.test has a free reset until {until}. Claim it?\n{why}");
+        let answers = vec!["Claim it".to_owned(), "Dismiss".to_owned()];
+        for _ in 0..2 {
+            scene.pass().await;
+            scene.rest().await;
+            let item = vec![(words.clone(), answers.clone())];
+            assert_eq!((scene.presses(), scene.items()), (0, item));
+        }
+        scene.answer(answer).await;
+        scene.rest().await;
+        scene.pass().await;
+        assert_eq!((scene.presses(), scene.items()), (presses, vec![]), "{why}");
+        assert_eq!(scene.used().await == 0, presses == 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_that_vapor_doesnt_know_are_for_the_person() {
+    let scene = Scene::new(9_900).await;
+    scene.change(|account| {
+        let row = &mut account.offers[0];
+        *row = row.replace("Weekly reset", "Weekly reset $5");
+    });
+    scene.pass().await;
+    scene.rest().await;
+    let words = format!(
+        "Claude work@example.test has a free reset until {}\nClaude's usage page has words that \
+         Vapor doesn't know. You can claim it on {USAGE_PAGE}.",
+        scene.until()
+    );
+    let item = vec![(words, vec!["Dismiss".to_owned()])];
+    assert_eq!((scene.presses(), scene.items()), (0, item));
+    scene.answer("dismiss").await;
+    scene.pass().await;
+    assert_eq!(scene.items(), vec![]);
+
+    // Someone used it, so the question goes away.
+    let scene = Scene::new(9_900).await;
+    scene.state.set_auto_claim_reset(false);
+    scene.pass().await;
+    assert_eq!(scene.items().len(), 1);
+    scene.change(|account| account.offers.clear());
+    scene.state.resets().look_again();
+    scene.pass().await;
+    assert_eq!(scene.items(), vec![]);
+}
+
+// The numbers of a pool can be minutes old when a session stops at a limit.
+#[tokio::test(start_paused = true)]
+async fn a_limit_in_a_session_uses_a_reset_if_the_week_is_what_ran_out() {
+    for (used, presses) in [(10_000, 1), (6_000, 0)] {
+        let scene = Scene::new(3_800).await;
+        scene.pass().await;
+        scene.change(|account| account.used = BasisPoints(used));
+        scene.state.note_login_limit(&scene.id).await;
+        scene.rest().await;
+        assert_eq!(scene.presses(), presses, "{used}");
+        let row = scene.state.account(&scene.id).await.unwrap();
+        assert_eq!(row.readiness == AccountReadiness::Ready, presses == 1);
+        assert_eq!(scene.items(), vec![]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_person_claims_when_they_like() {
+    let scene = Scene::new(4_000).await;
+    let claim = || scene.state.claim_reset(&scene.id, ClaimRequester::Person);
+    assert_eq!(claim().await.unwrap().status, ClaimResetStatus::Submitted);
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.used().await), (1, 0));
+    let none = claim().await.unwrap();
+    assert_eq!(none.status, ClaimResetStatus::NotOffered);
+    assert_eq!(none.claim_url.as_deref(), Some(USAGE_PAGE));
+
+    // Without a browser, there is still an address.
+    *lock(&scene.state.resets().stand_in) = None;
+    let none = claim().await.unwrap();
+    assert_eq!(none.status, ClaimResetStatus::Unavailable);
+    assert_eq!(none.reason.as_deref(), Some("Vapor Browser isn't running."));
+}

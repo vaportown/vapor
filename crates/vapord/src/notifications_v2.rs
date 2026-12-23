@@ -329,6 +329,7 @@ fn take_step(
             && receipt.applied
         {
             crate::claude_login::answered(state, &row.key, &given.action);
+            crate::resets::answered(state, &row.key, &given.action);
         }
     }
     Ok(done)

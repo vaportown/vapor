@@ -518,7 +518,10 @@ impl<'a> Tank<'a> {
         self.credits.retain(|by| *by > t);
         self.credits.remove(0);
         self.fill();
-        self.reset = Some(t + self.period);
+        // Claude's week keeps the reset that it had.
+        if self.slides {
+            self.reset = Some(t + self.period);
+        }
         if let Some(five) = &mut self.five {
             five.left = 100.0;
             five.reset = None;
@@ -527,9 +530,12 @@ impl<'a> Tank<'a> {
 }
 
 /// The login whose reset Vapor would claim at `t`: the reset hasn't expired, and the login
-/// would wait more than an hour for its own.
+/// would wait more than an hour for its own, or more than a day if that stays when it was.
 fn claimable(pool: &[Tank], t: u64) -> Option<usize> {
-    let waits = |tank: &Tank| tank.reset.is_some_and(|at| at > t + HOUR);
+    let waits = |tank: &Tank| {
+        let least = if tank.slides { HOUR } else { DAY };
+        tank.reset.is_some_and(|at| at > t + least)
+    };
     pool.iter()
         .enumerate()
         .filter(|(_, tank)| waits(tank))
@@ -667,6 +673,11 @@ pub fn about(at: Secs, now: Secs, utc_offset: i32) -> String {
         return format!("in {}m", minutes.max(1));
     }
     Wall::new(at, utc_offset, HOUR as i64).words(now, utc_offset)
+}
+
+/// The same time with its day, also today: `Fri 3:59am`.
+pub fn day_and_time(at: Secs, utc_offset: i32) -> String {
+    Wall::new(at, utc_offset, 60).words(at.saturating_sub(2 * DAY), utc_offset)
 }
 
 /// The date, such as `3 Jan`.

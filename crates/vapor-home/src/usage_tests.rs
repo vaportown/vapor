@@ -293,7 +293,12 @@ fn a_reset_that_waits_for_the_person_has_a_row_of_its_own() {
         let lines = text(&Usage::default().lines(&home, &cx(48)));
         lines.lines().nth(3).unwrap().to_owned()
     };
-    assert_eq!(shown(|_| {}), "", "Vapor claims this one");
+    assert_eq!(shown(|_| {}), "", "Vapor claims this one, and it stays");
+    assert_eq!(
+        shown(|login| login.claim_by = Some(NOW + 18 * HOUR)),
+        "   Free reset until Fri 9:20am",
+        "Vapor claims this one soon"
+    );
     assert_eq!(
         shown(|login| {
             login.claims_itself = false;

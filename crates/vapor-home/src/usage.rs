@@ -190,8 +190,13 @@ fn last_word(login: &Login, now: Secs) -> (String, Tone) {
     (word.into(), Tone::Dim)
 }
 
-/// A reset that waits for the person. Its last day has to be in view, also on a phone.
+/// A free reset: one that waits for the person, or the last week of one that Vapor claims. Its
+/// last day has to be in view, also on a phone.
 fn offer(login: &Login, cx: &Cx) -> Option<String> {
+    if login.claims_itself {
+        let ends = login.claim_by.filter(|at| *at < cx.now + WEEK)?;
+        return Some(format!("Free reset {}", until(ends, cx.now, cx.utc_offset)));
+    }
     let by = login.claim_by.map(|at| {
         let when = when(at, cx.now, cx.utc_offset);
         let within = when
@@ -199,7 +204,7 @@ fn offer(login: &Login, cx: &Cx) -> Option<String> {
             .map(|time| format!("within {time}"));
         within.unwrap_or_else(|| format!("by {when}"))
     });
-    (login.to_claim > 0 && !login.claims_itself).then(|| match by {
+    (login.to_claim > 0).then(|| match by {
         Some(by) => {
             let long = format!("Free reset, use it {by}");
             let fits = long.width() + usize::from(INDENT) <= usize::from(cx.width);

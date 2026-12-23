@@ -234,6 +234,7 @@ struct RuntimeNotes {
     local_logins: RwLock<crate::signins::Logins>,
     /// Each local Claude harness's sign-in expiry, and its renewals.
     claude_logins: crate::claude_login::LoginNotes,
+    resets: crate::resets::Notes,
     trouble: crate::probe::Trouble,
     usage_payers: crate::probe::Payers,
     /// Host-exclusive login slot switch state (e.g., Antigravity).
@@ -251,7 +252,6 @@ struct RuntimeNotes {
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     reset_checks: Arc<reset_checks::Checks>,
-    browser_reset_lock: Mutex<()>,
     event_log: crate::events_v2::EventLogNotes,
     tokens: crate::tokens::TokenNotes,
     wrappers: crate::connections::Wrappers,
@@ -294,6 +294,7 @@ impl Default for RuntimeNotes {
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
+            resets: crate::resets::Notes::default(),
             trouble: crate::probe::Trouble::default(),
             usage_payers: crate::probe::Payers::default(),
             slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
@@ -319,7 +320,6 @@ impl Default for RuntimeNotes {
             .into(),
             auto_claims: Mutex::default(),
             reset_checks: Arc::default(),
-            browser_reset_lock: Mutex::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
             wrappers: crate::connections::Wrappers::default(),
@@ -810,6 +810,19 @@ impl DaemonState {
     /// Each local Claude harness's sign-in expiry, and its renewals.
     pub(crate) fn claude_logins(&self) -> &crate::claude_login::LoginNotes {
         &self.inner.runtime.claude_logins
+    }
+
+    pub(crate) fn resets(&self) -> &crate::resets::Notes {
+        &self.inner.runtime.resets
+    }
+
+    /// Where the daemon keeps its private files.
+    pub(crate) fn state_dir(&self) -> PathBuf {
+        let dir = self.inner.state_path.as_deref().and_then(Path::parent);
+        dir.filter(|dir| !dir.as_os_str().is_empty()).map_or_else(
+            || default_home_dir().join(".config/vapor"),
+            Path::to_path_buf,
+        )
     }
 
     /// Host-exclusive login slot switch state (e.g., Antigravity).
@@ -2155,9 +2168,6 @@ impl DaemonState {
             self.persist().await?;
             self.mission_accounts_changed();
             for acc in &applied.changed {
-                if acc.provider == ProviderKind::Claude && acc.usage.is_none() {
-                    crate::probe::invalidate_claude_reset_cache(&acc.id.0);
-                }
                 self.emit_event(PoolEvent::AccountUpdated(acc.clone()));
             }
         }
@@ -2236,6 +2246,7 @@ impl DaemonState {
                 .store(true, Ordering::Release);
             self.mission_accounts_changed();
             self.emit_event(PoolEvent::AccountUpdated(stored));
+            self.reset_at_limit(account_id);
         }
     }
 
@@ -2367,9 +2378,6 @@ impl DaemonState {
             if ledger.account_revision(account_id) != revision {
                 return Ok(ledger.get_account(account_id).cloned());
             }
-            if native.is_some() {
-                crate::probe::invalidate_claude_reset_cache(&account_id.0);
-            }
             claude_auth::finish_unhold(&mut ledger, account_id, revision, native, Self::now_secs())
         };
         if let Some(ref stored) = updated {
@@ -2397,7 +2405,7 @@ impl DaemonState {
                 .map_err(RemoveAccountStateError::Ledger)?
         };
 
-        crate::probe::invalidate_claude_reset_cache(&account_id.0);
+        self.forget_resets(account_id);
         self.forget_claude_login(account_id);
         self.persist().await.map_err(RemoveAccountStateError::Io)?;
         crate::events_v2::record_harness_removed(self, account_id);
@@ -2624,9 +2632,6 @@ impl DaemonState {
                 provider: stored.provider,
                 usage: usage.clone(),
             });
-            if source == MeterUpdate::Reset {
-                self.usage_notes().spend(&stored.id);
-            }
             crate::home::usage::keep_reading(self, &stored.id, &usage).await;
         }
         if matches!(source, MeterUpdate::Probe | MeterUpdate::Enrollment)
@@ -2778,6 +2783,14 @@ impl DaemonState {
                         continue;
                     };
                     let previous_usage = current.usage.clone();
+                    // A claim can read a login after this pass did. A clock that was ahead must
+                    // not keep every later reading out.
+                    if let (Some(last), Some(read)) = (&previous_usage, &account.usage)
+                        && last.observed_at_secs > read.observed_at_secs
+                        && last.observed_at_secs <= Self::now_secs()
+                    {
+                        continue;
+                    }
                     let before = accounts
                         .iter()
                         .find(|r| r.id == account.id)
@@ -2847,11 +2860,17 @@ impl DaemonState {
                             needs_seat_comparison = true;
                         }
                     }
-                    if let Some(banked) = banked {
+                    if let Some(ends) = banked {
+                        let by_vapor = true;
+                        let banked = crate::home::usage::Banked { ends, by_vapor };
                         self.usage_notes().bank(&account.id, banked);
                     }
                     let fresh = account.usage.is_some();
-                    if let Some(usage) = account.usage {
+                    if let Some(mut usage) = account.usage {
+                        if account.provider == ProviderKind::Claude {
+                            let offer = self.usage_notes().offer(&account.id, now);
+                            usage.earned_reset_available = offer.is_some();
+                        }
                         // A cached reading can predate the stored one, so a fall in use
                         // between them is no reset. Time a reset by this probe: a
                         // reading can carry an older clock forward.
@@ -2869,6 +2888,7 @@ impl DaemonState {
                         // A limit that a session reached belongs to the account it ran on.
                         if self.inner.runtime.usage_payers.note(&account.id, payer) {
                             updated = ledger.confirm_account_quota_reset(&account.id).or(updated);
+                            self.forget_offers(&account.id);
                         }
                     } else if clear {
                         updated = ledger.clear_account_usage(&account.id);
@@ -3009,6 +3029,7 @@ impl DaemonState {
         }
         self.auto_claim_resets(&native_codex, codex_bin).await;
         self.note_claude_logins(logins).await;
+        self.look_after_resets(claude_bin);
         Ok(self.snapshot().await)
     }
 
@@ -3316,15 +3337,7 @@ impl DaemonState {
         }
         let codex_bin = codex_bin.to_owned();
         let config_dir = account.config_dir.as_deref().map(PathBuf::from);
-        let state_dir = self
-            .inner
-            .state_path
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| default_home_dir().join(".config").join("vapor"));
-        let journal_path = state_dir.join("codex-resets.json");
+        let journal_path = self.state_dir().join("codex-resets.json");
         let account_id_str = account.id.0.clone();
 
         let outcome = crate::blocking::run(move || {
@@ -3367,70 +3380,13 @@ impl DaemonState {
                         claim_url: None,
                         source: "native:codex".into(),
                     };
-                    let (committed, recheck, claimed) = {
-                        let mut ledger = self.inner.ledger.write().await;
-                        if ledger.account_revision(&account.id) != Some(revision) {
-                            return Ok(changed());
-                        }
-                        let mut updated = ledger
-                            .get_account(&account.id)
-                            .cloned()
-                            .expect("enrolled harness");
-                        let now = Self::now_secs();
-                        let previous_limit =
-                            vapor_core::lease::account_quota_deadline(&updated, now);
-                        let mut claimed = Vec::new();
-                        if let Some(usage) = claim.updated_usage {
-                            claimed = vapor_core::quota_history::detect_resets(
-                                &updated.id,
-                                updated.provider,
-                                updated.usage.as_ref(),
-                                &usage,
-                                now,
-                                vapor_proto::QuotaResetCause::Claimed,
-                            );
-                            updated.usage = Some(usage);
-                        }
-                        // A reset only clears the quota. Let the ledger recover the
-                        // login or hold that was in effect beneath it.
-                        ledger.upsert_account(updated);
-                        ledger.confirm_account_quota_reset(&account.id);
-                        let recheck = vapor_providers::onboarding::defer_early_recovery(
-                            &mut ledger,
-                            &account.id,
-                            previous_limit,
-                            now,
-                        );
-                        (
-                            ledger
-                                .account_revision(&account.id)
-                                .expect("enrolled harness"),
-                            recheck,
-                            claimed,
-                        )
-                    };
-
-                    self.record_quota_marks(&claimed);
-                    self.persist().await?;
-                    self.publish_meter(&account, committed, MeterUpdate::Reset, |event| {
-                        self.emit_event(event);
-                    })
-                    .await;
-                    if self.inner.ledger.read().await.account_revision(&account.id)
-                        != Some(committed)
+                    if !self
+                        .finish_reset(&account, revision, claim.updated_usage)
+                        .await?
                     {
                         return Ok(changed());
                     }
-                    if recheck {
-                        // The provider has already committed this reset. A failed
-                        // comparison must not turn success into a second claim.
-                        let _ = self
-                            .reconcile_local_accounts(
-                                &self.effective_home_dir(),
-                                vapor_providers::onboarding::Reconcile::Enrolled,
-                            )
-                            .await;
-                    }
+                    self.usage_notes().spend(&account.id);
                 }
 
                 Ok(ClaimResetResponse {
@@ -3455,63 +3411,71 @@ impl DaemonState {
         }
     }
 
-    async fn claude_reset_reading(
+    /// Records a reset that the provider has confirmed, with the reading that shows it. Returns
+    /// `false` when the login has changed since `revision`, so that another one never gets it.
+    pub(crate) async fn finish_reset(
         &self,
         account: &AccountRecord,
-    ) -> Option<(crate::probe::ClaudeResetPayer, vapor_proto::UsageSnapshot)> {
-        let home = self.effective_home_dir();
-        let profile = match account.config_dir.as_deref() {
-            Some(profile) => PathBuf::from(profile),
-            None if vapor_providers::claude_auth::enrolled_default(account, &home) => {
-                vapor_providers::claude_auth::inherited_profile()
-                    .unwrap_or_else(|| home.join(".claude"))
+        revision: u64,
+        usage: Option<vapor_proto::UsageSnapshot>,
+    ) -> io::Result<bool> {
+        let (committed, recheck, claimed) = {
+            let mut ledger = self.inner.ledger.write().await;
+            if ledger.account_revision(&account.id) != Some(revision) {
+                return Ok(false);
             }
-            None => return None,
+            let mut updated = ledger
+                .get_account(&account.id)
+                .cloned()
+                .expect("enrolled harness");
+            let now = Self::now_secs();
+            let previous_limit = vapor_core::lease::account_quota_deadline(&updated, now);
+            let mut claimed = Vec::new();
+            if let Some(usage) = usage {
+                claimed = vapor_core::quota_history::detect_resets(
+                    &updated.id,
+                    updated.provider,
+                    updated.usage.as_ref(),
+                    &usage,
+                    now,
+                    vapor_proto::QuotaResetCause::Claimed,
+                );
+                updated.usage = Some(usage);
+            }
+            // A reset only clears the quota. Let the ledger recover the
+            // login or hold that was in effect beneath it.
+            ledger.upsert_account(updated);
+            ledger.confirm_account_quota_reset(&account.id);
+            let recheck = vapor_providers::onboarding::defer_early_recovery(
+                &mut ledger,
+                &account.id,
+                previous_limit,
+                now,
+            );
+            let committed = ledger.account_revision(&account.id);
+            (committed.expect("enrolled harness"), recheck, claimed)
         };
-        if !profile.is_absolute()
-            || !profile.is_dir()
-            || !crate::trail::local_enrollment(account, self.host_id())
-        {
-            return None;
+
+        self.record_quota_marks(&claimed);
+        self.persist().await?;
+        self.publish_meter(account, committed, MeterUpdate::Reset, |event| {
+            self.emit_event(event);
+        })
+        .await;
+        if self.inner.ledger.read().await.account_revision(&account.id) != Some(committed) {
+            return Ok(false);
         }
-        let unique_local = self
-            .inner
-            .ledger
-            .read()
-            .await
-            .accounts()
-            .filter(|other| {
-                other.provider == ProviderKind::Claude
-                    && other.config_dir == account.config_dir
-                    && crate::trail::local_enrollment(other, self.host_id())
-            })
-            .count()
-            == 1;
-        if !unique_local {
-            return None;
+        if recheck {
+            // The provider has already committed this reset. A failed
+            // comparison must not turn success into a second claim.
+            let _ = self
+                .reconcile_local_accounts(
+                    &self.effective_home_dir(),
+                    vapor_providers::onboarding::Reconcile::Enrolled,
+                )
+                .await;
         }
-        let bin = vapor_providers::claude_auth::bin();
-        let payer = |status: serde_json::Value| crate::probe::claude_reset_payer(&status, &profile);
-        let answers = async {
-            let before = crate::trail::claude_status(&bin, &profile)
-                .await
-                .and_then(payer)?;
-            let reading = crate::probe::probe_claude_usage_native(
-                &bin,
-                account.config_dir.as_deref(),
-                Self::now_secs(),
-            )
-            .await
-            .ok()?;
-            let after = crate::trail::claude_status(&bin, &profile)
-                .await
-                .and_then(payer)?;
-            (before == after && reading.reset_meter_verified).then_some((before, reading.snapshot))
-        };
-        // The person's command waits a minute for a claim, and the browser may need half of it.
-        tokio::time::timeout(Duration::from_secs(25), answers)
-            .await
-            .ok()?
+        Ok(true)
     }
 
     /// Claims an earned reset for `account_id`: over Codex's own interface, or on Claude's
@@ -3555,111 +3519,10 @@ impl DaemonState {
                 .await;
         }
 
-        let Ok(_claim) = self.inner.runtime.browser_reset_lock.try_lock() else {
-            return Ok(ClaimResetResponse {
-                account_id: account.id,
-                provider: account.provider,
-                status: ClaimResetStatus::NotClaimed,
-                reason: Some(
-                    "Another reset check is in progress. Refresh usage before asking again.".into(),
-                ),
-                reason_code: None,
-                claim_url: None,
-                source: "pool".into(),
-            });
-        };
         if account.provider == ProviderKind::Claude {
-            let browser_url = vapor_providers::claude_reset::resolve_browser_url();
-            let browser_token = vapor_providers::claude_reset::resolve_browser_token();
-            let state_dir = self
-                .inner
-                .state_path
-                .as_deref()
-                .and_then(Path::parent)
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| default_home_dir().join(".config").join("vapor"));
-            let journal_path = state_dir.join("claude-resets.json");
-            let account_id_str = account.id.0.clone();
-            let Some((payer, usage)) = self.claude_reset_reading(&account).await else {
-                return Ok(ClaimResetResponse {
-                    account_id: account.id,
-                    provider: account.provider,
-                    status: ClaimResetStatus::Unavailable,
-                    reason: Some(
-                        "Verify this profile’s Claude sign-in and usage before claiming its reset."
-                            .into(),
-                    ),
-                    reason_code: None,
-                    claim_url: None,
-                    source: "native:claude-browser".into(),
-                });
-            };
-            let Some(personal_plan) = payer.personal_plan else {
-                return Ok(ClaimResetResponse {
-                    account_id: account.id,
-                    provider: account.provider,
-                    status: ClaimResetStatus::Unavailable,
-                    reason: Some("Vapor Browser must verify the same personal Claude plan to redeem a reset.".into()),
-                    reason_code: None,
-                    claim_url: None,
-                    source: "native:claude-browser".into(),
-                });
-            };
-            if self.inner.ledger.read().await.account_revision(account_id) != Some(revision) {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Account changed during reset verification",
-                ));
-            }
-            let window_key = usage
-                .weekly
-                .as_ref()
-                .and_then(|window| window.resets_at_secs)
-                .map_or_else(String::new, |at| at.to_string());
-            let outcome = crate::blocking::run(move || {
-                let now = Self::now_secs();
-                let eligibility =
-                    vapor_providers::reset_eligibility::ResetEligibility::from_native(&usage, now);
-                vapor_providers::claude_reset::claim_claude_reset_via_browser(
-                    &browser_url,
-                    browser_token.as_deref(),
-                    &account_id_str,
-                    Some(&payer.email),
-                    &window_key,
-                    &journal_path,
-                    now,
-                    Duration::from_secs(30),
-                    requester,
-                    eligibility,
-                    personal_plan,
-                )
-            })
-            .await
-            .map_err(io::Error::other)?;
-
-            crate::probe::invalidate_claude_reset_cache(&account.id.0);
-            if outcome.status == ClaimResetStatus::Submitted {
-                let state = self.clone();
-                spawn_background(async move {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    if let Err(err) = state.probe_local_usage().await {
-                        eprintln!(
-                            "vapord: follow-up probe after claude browser claim_reset failed: {err}"
-                        );
-                    }
-                });
-            }
-
-            return Ok(ClaimResetResponse {
-                account_id: account.id,
-                provider: account.provider,
-                status: outcome.status,
-                reason: outcome.reason,
-                reason_code: None,
-                claim_url: outcome.claim_url,
-                source: "native:claude-browser".to_string(),
-            });
+            let turn_within = crate::resets::TURN_WITHIN;
+            let answer = self.claim_claude_reset(account, requester, turn_within);
+            return Ok(answer.await);
         }
 
         if account.provider == ProviderKind::Antigravity {

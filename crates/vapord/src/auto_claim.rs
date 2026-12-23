@@ -7,7 +7,6 @@
 //! Reset credits are consumable, so every condition must hold on a native reading from
 //! this probe pass, and an attempt that may have spent a credit is never retried here.
 
-use std::path::Path;
 use std::sync::atomic::Ordering;
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, BasisPoints, ProviderKind};
 use vapor_providers::codex_rpc::ClaimRequester;
@@ -57,18 +56,10 @@ impl DaemonState {
     /// probe lock, so automatic claims never overlap.
     pub(crate) async fn auto_claim_resets(&self, observed: &[(AccountId, u64)], codex_bin: &str) {
         // Without persisted state there is no private journal to remember an attempt.
-        let Some(state_path) = self.state_path() else {
-            return;
-        };
-        if !self.auto_claim_flag().load(Ordering::Relaxed) {
+        if self.state_path().is_none() || !self.auto_claim_flag().load(Ordering::Relaxed) {
             return;
         }
-        let journal = state_path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| crate::state::default_home_dir().join(".config/vapor"))
-            .join("codex-resets.json");
+        let journal = self.state_dir().join("codex-resets.json");
         for (id, revision) in observed {
             let now = Self::now_secs();
             let Some(row) = self.account(id).await.filter(|row| exhausted(row, now)) else {

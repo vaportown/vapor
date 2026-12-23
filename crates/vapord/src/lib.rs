@@ -89,6 +89,7 @@ mod model_dispatch;
 mod notifications_v2;
 pub mod probe;
 mod reports_v2;
+mod resets;
 pub mod rex_client;
 mod rex_link;
 mod slot_switch;

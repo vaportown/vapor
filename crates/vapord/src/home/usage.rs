@@ -36,11 +36,19 @@ pub(crate) struct Notes {
     same_client: AtomicBool,
     /// Only writers wait here. A lease reads the reserve while holding the ledger.
     mission_changes: Mutex<()>,
-    /// When each reset that a Codex login has banked expires.
-    banked: Mutex<BTreeMap<AccountId, Vec<Option<Secs>>>>,
+    banked: Mutex<BTreeMap<AccountId, Banked>>,
     /// What was changed last about each login, or nothing until the event log has been read.
     changed: Mutex<Option<BTreeMap<AccountId, Change>>>,
     shown: Mutex<Option<Shown>>,
+}
+
+/// The free resets that a login can use.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Banked {
+    /// When each expires, where the provider says so. The one that expires first comes first.
+    pub ends: Vec<Option<Secs>>,
+    /// Vapor knows how to claim them without the person.
+    pub by_vapor: bool,
 }
 
 /// What a screen got last, and what it was made of.
@@ -66,15 +74,24 @@ impl Notes {
         self.same_client.swap(on, Ordering::Relaxed)
     }
 
-    /// Codex names these with each reading, the one that expires first at the start.
-    pub(crate) fn bank(&self, id: &AccountId, resets: Vec<Option<Secs>>) {
+    /// Codex names them with each reading. Claude's come from claude.ai.
+    pub(crate) fn bank(&self, id: &AccountId, resets: Banked) {
         lock(&self.banked).insert(id.clone(), resets);
+    }
+
+    /// The end of the reset that a claim would use, and whether Vapor can claim it.
+    pub(crate) fn offer(&self, id: &AccountId, now: Secs) -> Option<(Option<Secs>, bool)> {
+        let mut all = lock(&self.banked);
+        let banked = all.get_mut(id)?;
+        banked.ends.retain(|by| by.is_none_or(|by| by > now));
+        banked.ends.first().map(|by| (*by, banked.by_vapor))
     }
 
     /// A claim used the first one.
     pub(crate) fn spend(&self, id: &AccountId) {
-        if let Some(resets) = lock(&self.banked).get_mut(id).filter(|all| !all.is_empty()) {
-            resets.remove(0);
+        let mut all = lock(&self.banked);
+        if let Some(banked) = all.get_mut(id).filter(|banked| !banked.ends.is_empty()) {
+            banked.ends.remove(0);
         }
     }
 

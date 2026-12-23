@@ -72,7 +72,7 @@ fn unsaved(error: io::Error) -> No {
 }
 
 async fn read_again(state: &DaemonState, id: &AccountId) -> Result<(), No> {
-    crate::probe::invalidate_negative_claude_reset_caches();
+    state.resets().look_again();
     let pass = state.probe_local_usage_shared(PROBE_REPLY_WAIT).await;
     was_read(pass, state.usage_trouble().all().remove(id))
 }

@@ -823,7 +823,7 @@ async fn commit_handoff(
 async fn probe_usage(
     State(state): State<DaemonState>,
 ) -> Result<Json<PoolSnapshot>, (StatusCode, String)> {
-    crate::probe::invalidate_negative_claude_reset_caches();
+    state.resets().look_again();
     state
         .probe_local_usage_shared(crate::state::PROBE_REPLY_WAIT)
         .await
@@ -834,7 +834,7 @@ async fn probe_usage(
 async fn local_probe_usage(
     State(state): State<DaemonState>,
 ) -> Result<Json<PoolSnapshot>, (StatusCode, String)> {
-    crate::probe::invalidate_negative_claude_reset_caches();
+    state.resets().look_again();
     state
         .probe_local_usage_shared(crate::state::PROBE_REPLY_WAIT)
         .await
