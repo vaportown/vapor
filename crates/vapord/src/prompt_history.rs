@@ -29,8 +29,6 @@ pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .merge(automatic::routes())
         .route("/v1/history/chapters", get(chapters::read))
-        .route("/v1/history/turn", get(chapters::media::turn))
-        .route("/v1/history/attachment", get(chapters::media::attachment))
         .route("/v1/history/session-summaries", post(chapters::summaries))
         .route("/v1/history/forget", post(forget))
 }
@@ -431,18 +429,19 @@ mod tests {
                 .await
                 .unwrap();
             let meta: vapor_events::Meta = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
-            assert_eq!(
-                meta.has_feature(vapor_proto::chapters::TIMELINE_FEATURE),
-                expected
-            );
-            assert_eq!(meta.has_feature("history-session-summaries-v1"), expected);
-            assert_eq!(meta.has_feature("history-session-summaries-v2"), expected);
-            assert_eq!(meta.has_feature("history-reply-excerpt-v1"), expected);
-            assert_eq!(meta.has_feature("history-turn-original-v1"), expected);
-            assert_eq!(meta.has_feature("history-auto-summaries-v1"), expected);
-            assert_eq!(meta.has_feature("history-auto-summaries-v2"), expected);
-            assert_eq!(meta.has_feature("routing-review-v1"), expected);
+            for feature in [
+                "history-chapters-v1",
+                "history-session-timeline-v1",
+                "history-turn-completion-v1",
+                "history-session-summaries-v1",
+                "history-session-summaries-v2",
+                "history-reply-excerpt-v1",
+                "history-auto-summaries-v1",
+                "history-auto-summaries-v2",
+            ] {
+                assert_eq!(meta.has_feature(feature), expected, "{feature}");
+            }
+            assert!(!meta.has_feature("history-turn-original-v1"));
             assert_eq!(
                 meta.has_feature(vapor_proto::session_approval::FEATURE),
                 expected
@@ -462,11 +461,6 @@ mod tests {
                     feature.name == vapor_proto::session_approval::FEATURE
                         && feature.levels.iter().any(|level| level == "native-hook-v1")
                 }),
-                expected
-            );
-            assert!(!meta.has_feature("rename"));
-            assert_eq!(
-                meta.has_feature(vapor_proto::chapters::COMPLETION_FEATURE),
                 expected
             );
         }
@@ -496,6 +490,39 @@ mod tests {
             assert_eq!(response.status(), status);
             if status == StatusCode::OK {
                 assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_session_cannot_read_chapters_or_summaries_with_the_persons_token() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None)
+            .with_host_id(vapor_proto::HostId("fixture".into()));
+        state.set_local_token("local-test".into());
+        let pid = std::process::id();
+        let session = vapor_proto::SessionId("pane".into());
+        state
+            .register_wrapper(&session, Some(state.host_id()), pid)
+            .await
+            .unwrap();
+        let app = crate::http::router(state);
+        let query = json!({"host_id":"fixture","tasks":[{"task_id":"focus","session_id":"pane"}]});
+        for peer in [Peer::Process(pid), Peer::Unknown] {
+            let chapters =
+                Request::get("/v1/history/chapters?host_id=fixture&task_id=focus&session_id=pane");
+            let summaries = Request::post("/v1/history/session-summaries")
+                .header(header::CONTENT_TYPE, "application/json");
+            for (request, body) in [
+                (chapters, Body::empty()),
+                (summaries, Body::from(query.to_string())),
+            ] {
+                let request = request
+                    .extension(ConnectInfo(peer))
+                    .header(header::AUTHORIZATION, "Bearer local-test")
+                    .body(body)
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
             }
         }
     }
