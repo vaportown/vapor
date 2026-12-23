@@ -35,6 +35,8 @@ const BESIDE: u16 = 51;
 const FEWEST: usize = 4;
 /// Rows of the curve above the logins, at most.
 const TALLEST: usize = 8;
+/// Cells before what stands under a login.
+const INDENT: u16 = 2;
 /// Cells before the words of a fact.
 const LABEL: usize = 12;
 const HOUR: Secs = 3_600;
@@ -188,7 +190,7 @@ fn last_word(login: &Login, now: Secs) -> (String, Tone) {
     (word.into(), Tone::Dim)
 }
 
-/// A reset that waits for the person.
+/// A reset that waits for the person. Its last day has to be in view, also on a phone.
 fn offer(login: &Login, cx: &Cx) -> Option<String> {
     let by = login.claim_by.map(|at| {
         let when = when(at, cx.now, cx.utc_offset);
@@ -198,7 +200,15 @@ fn offer(login: &Login, cx: &Cx) -> Option<String> {
         within.unwrap_or_else(|| format!("by {when}"))
     });
     (login.to_claim > 0 && !login.claims_itself).then(|| match by {
-        Some(by) => format!("Free reset, use it {by}"),
+        Some(by) => {
+            let long = format!("Free reset, use it {by}");
+            let fits = long.width() + usize::from(INDENT) <= usize::from(cx.width);
+            if fits {
+                long
+            } else {
+                format!("Free reset {by}")
+            }
+        }
         None => "Free reset on offer".into(),
     })
 }
@@ -834,7 +844,10 @@ impl Usage {
             Vec::new()
         };
         let under = offer.into_iter().chain(under);
-        lines.extend(under.map(|line| Line { indent: 2, ..line }));
+        lines.extend(under.map(|line| Line {
+            indent: INDENT,
+            ..line
+        }));
         for line in &mut lines {
             line.key.clone_from(&login.id);
             // An empty row belongs to the pill above it.
@@ -909,6 +922,7 @@ impl Part for Usage {
         let Some(says) = forecast::line(usage.outlook, cx.now, cx.utc_offset) else {
             return Vec::new();
         };
+        let says = forecast::within(says, usize::from(cx.width));
         let tone = match usage.outlook {
             Outlook::NoneUsable => Tone::Low,
             _ => Tone::Title,
