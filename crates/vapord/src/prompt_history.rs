@@ -747,7 +747,7 @@ mod tests {
             "rex_session": "", "headline": "",
             "title": "Tune the pager", "provider": "claude", "state": "exited",
             "host_id": state.host_id(), "created_at_secs": 1, "updated_at_secs": 2,
-            "facets": {"vapor.native_session": {"provider": "claude", "id": "c1"}},
+            "facets": {"vapor.native_session": {"provider": "claude", "id": "11111111-1111-1111-1111-111111111111"}},
         }))
         .unwrap();
         state.hold_tasks().upsert(task);
