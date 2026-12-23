@@ -1801,12 +1801,7 @@ fn merged_line(prs: &[(&str, u64)]) -> String {
         .iter()
         .map(|(repo, pr)| pr_labels(repo, *pr).swap_remove(0))
         .collect();
-    match named.as_slice() {
-        [] => String::new(),
-        [one] => format!("Pull request {one} merged."),
-        [one, two] => format!("Pull requests {one} and {two} merged."),
-        [rest @ .., last] => format!("Pull requests {}, and {last} merged.", rest.join(", ")),
-    }
+    vapor_core::landing::merged_line(&named)
 }
 
 /// The line that reports several merged pull requests at once, and how many of
@@ -1970,7 +1965,7 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
         NotifyKind::AdvisoryFailed => format!(
             "Pull request {label} merged, and the check {check} failed after the merge at commit {sha}. {log}"
         ),
-        NotifyKind::Merged => format!("Pull request {label} merged."),
+        NotifyKind::Merged => vapor_core::landing::merged_line(&[label.to_owned()]),
         NotifyKind::NoChecks => format!(
             "No check ran on pull request {label} at commit {sha} within five minutes, so Vapor did not merge it and stopped watching."
         ),
@@ -4866,6 +4861,130 @@ mod tests {
         let (line, count) = merged_lines(&many);
         assert!(fits(&line) && (1..10).contains(&count), "{count}: {line}");
         assert!(!fits(&merged_line(&many[..=count])));
+    }
+
+    /// After a limit a session goes on with a line that is work, and a line that
+    /// is only news asks for nothing. A sender or a kind of line without an answer
+    /// here fails.
+    #[test]
+    fn every_line_a_session_is_sent_is_known_as_work_or_as_news() {
+        use vapor_core::messaging::{SENDERS, format_courteous_message, is_notice};
+        use vapor_core::shepherd::{PrLiveObservation, ShepherdEffect, evaluate_tracked_pr};
+        use vapor_proto::{TrackedPrAction, TrackedPrRecord, selection_effects::PREFIX};
+
+        let work = |line: String| (line, false);
+        let news = |line: String| (line, true);
+        let mut state = LandingState::new("owner/name", 84, "", true, 0);
+        state.head_sha = HEAD.into();
+        let landing = |kind: NotifyKind| {
+            let line = message(kind, &state, None);
+            match kind {
+                NotifyKind::Merged => news(line),
+                NotifyKind::Failed
+                | NotifyKind::AdvisoryFailed
+                | NotifyKind::NoChecks
+                | NotifyKind::MergeFailed
+                | NotifyKind::Conflicting => work(line),
+            }
+        };
+        let reminder = |action: TrackedPrAction| {
+            let mut seen = PrLiveObservation {
+                state: PrState::Open,
+                is_draft: false,
+                head_sha: HEAD.into(),
+                conflicting: false,
+                failed_check: None,
+                latest_external_activity_at: None,
+                latest_external_author: None,
+                latest_external_excerpt: None,
+                updated_at_secs: 10,
+            };
+            match action {
+                TrackedPrAction::Conflict => seen.conflicting = true,
+                TrackedPrAction::ChecksFailed => seen.failed_check = Some("build".into()),
+                TrackedPrAction::ReviewRequested => seen.latest_external_activity_at = Some(9),
+                TrackedPrAction::Stale => seen.updated_at_secs = 1,
+                TrackedPrAction::MergedFollowup => seen.state = PrState::Merged,
+                TrackedPrAction::None | TrackedPrAction::ReadyToMerge => return None,
+            }
+            let mut tracked: TrackedPrRecord = serde_json::from_value(serde_json::json!({
+                "id": "pr-1", "repo": "owner/name", "pr": 84, "url": "", "kind": "external",
+                "origin_session": "s-1", "state": "open",
+                "followup": {"target_repo": "owner/other", "goal": "remove the workaround"},
+                "created_at_secs": 1, "updated_at_secs": 1,
+            }))
+            .unwrap();
+            let effects = evaluate_tracked_pr(&mut tracked, &seen, true, 10, 5);
+            effects.into_iter().find_map(|effect| match effect {
+                ShepherdEffect::NotifyLiveSession { text, .. } => Some(work(text)),
+                _ => None,
+            })
+        };
+        for sender in SENDERS {
+            let lines: Vec<(String, bool)> = match sender {
+                "ask" => vec![work(
+                    "You asked \"Which branch?\". The person answered \"main\".".into(),
+                )],
+                "mission" | "msg" | "reply" => ["Move the parser.", "PR #84 merged. Rebase."]
+                    .into_iter()
+                    .map(|text| {
+                        work(format_courteous_message(text, Some("manager"), None, false))
+                    })
+                    .collect(),
+                "shepherd" => {
+                    let lines: Vec<_> = [
+                        TrackedPrAction::Conflict,
+                        TrackedPrAction::ChecksFailed,
+                        TrackedPrAction::ReviewRequested,
+                        TrackedPrAction::Stale,
+                        TrackedPrAction::MergedFollowup,
+                    ]
+                    .into_iter()
+                    .filter_map(reminder)
+                    .collect();
+                    assert_eq!(lines.len(), 5);
+                    lines
+                }
+                "landing-ended" => vec![
+                    work(timeout_message(
+                        &two_merges().landing("l-a").unwrap().unwrap(),
+                        false,
+                    )),
+                    work(
+                        "Vapor stopped watching owner/name#84 because it now supports only GitHub."
+                            .into(),
+                    ),
+                ],
+                "landing-queue" => vec![work(format!(
+                    "Pull request owner/name#84 may still merge. {MERGE_QUEUE_WARNING}"
+                ))],
+                "landing-recall" => vec![work(
+                    "Pull request owner/name#84 may still merge. Vapor could not confirm cancellation after 120 attempts.".into(),
+                )],
+                MESSAGE_SOURCE => {
+                    let failed = message(NotifyKind::Failed, &state, None);
+                    let again = |on| work(failure_again(&failed, &state, on).unwrap());
+                    vec![
+                        landing(NotifyKind::Failed),
+                        landing(NotifyKind::Merged),
+                        landing(NotifyKind::AdvisoryFailed),
+                        landing(NotifyKind::NoChecks),
+                        landing(NotifyKind::MergeFailed),
+                        landing(NotifyKind::Conflicting),
+                        again(FailedOn::Merged),
+                        again(FailedOn::TimedOut),
+                        work(conflicting_again(&state)),
+                        work(merge_failed_again(&state)),
+                        news(merged_line(&[("a/b", 1), ("a/c", 2)])),
+                        news(merged_line(&[("a/b", 1), ("a/c", 2), ("not named", 3)])),
+                    ]
+                }
+                other => panic!("say which lines of `{other}` are work and which are news"),
+            };
+            for (line, is_news) in lines {
+                assert_eq!(is_notice(&format!("{PREFIX}{line}")), is_news, "{line}");
+            }
+        }
     }
 
     #[test]
