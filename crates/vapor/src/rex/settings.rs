@@ -217,7 +217,7 @@ mod tests {
             }
             let error = append(&file, &lines, || {
                 fs::rename(&file, &saved).unwrap();
-                fs::copy(&saved, &file).unwrap();
+                fs::write(&file, fs::read(&saved).unwrap()).unwrap();
                 Err("reload failed".into())
             })
             .unwrap_err();
