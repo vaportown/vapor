@@ -197,6 +197,10 @@ print(json.dumps(answer))'
         self.home.front("Describe the work", within=60)
         screen = self.home.screen(f"screen-{self.screens}")
         screen.sees("Describe the work")
+        if "Keep these" in screen.text():  # What Vapor does by itself, listed once, with the person's own values.
+            screen.picture("list")
+            screen.key("enter")
+            screen.misses("Keep these")
         if "Add the key" in screen.text():
             screen.tap("No")
             screen.misses("Add the key")
