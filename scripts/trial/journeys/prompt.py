@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The prompt and what it starts: the list of models, names, earlier prompts, a login without room, two Enters, and a restart of the screen."""
+import sys
+
 from home import choice, comes, until
 from journeys import journey
 
@@ -95,6 +97,27 @@ def used_up(home):
     me.sees("No login has room for", "Fix the upload")
     me.picture("used-up")
     home.check(not home.calls("prompt"), "a client got the prompt although its login is used up")
+
+
+@journey("prompt.voice", limit=60)
+def speak(home):
+    """Nobody can speak to this machine. The screen says why, and the prompt goes on as before."""
+    if sys.platform == "darwin":
+        return  # There the program would ask for the microphone.
+    home.login("claude")
+    home.begin()
+    me = home.screen()
+    me.sees("Describe the work")
+    home.check("oice" not in me.text(), "a machine that can't listen offers the key to speak")
+    me.type("/voice")
+    me.key("enter")
+    me.sees("Voice needs a Mac")
+    me.picture("no-voice")
+    me.type("Fix the upload")
+    me.key("enter")
+    me.sees("Started Opus")
+    new = home.client("Fix the upload")
+    home.check(new["first"] == "Fix the upload", f"the client got “{new['first']}”")
 
 
 @journey("prompt.default", limit=120)

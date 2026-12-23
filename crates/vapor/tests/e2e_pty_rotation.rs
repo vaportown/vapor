@@ -13528,6 +13528,99 @@ sleep 30
     }
 
     // [limit.switch]
+    /// With `/resume` a person opens a conversation inside Claude Code that stopped at a limit,
+    /// maybe a minute ago in another pane. Nobody has asked this login for anything there, so the
+    /// old refusal says nothing about it.
+    fn real_pty_claude_stays_when_a_refused_conversation_is_opened_inside_it() {
+        let mut left = Vec::new();
+        for in_file in [false, true] {
+            let dir = unique_temp_dir("claude-resume-inside");
+            let cwd = dir.to_string_lossy().into_owned();
+            let ids = ["1", "2"].map(|n| format!("0f8e6c1a-aaaa-4bbb-8ccc-00000000000{n}"));
+            let store = LocalPoolStore::in_memory();
+            for login in ["a", "b"] {
+                let profile = dir.join(login);
+                fs::create_dir_all(profile.join("sessions")).unwrap();
+                fs::create_dir_all(profile.join("projects").join(slug_for_cwd(&cwd))).unwrap();
+                let id = format!("claude:{login}");
+                let account = make_claude_account(&id, login, &profile);
+                store.upsert_account(account).unwrap();
+            }
+            let frames = [samples::CLAUDE_IDLE, samples::CLAUDE_LIMIT_HISTORY];
+            let frames = [0, 1].map(|n| frame_file(&dir, &format!("frame-{n}"), frames[n]));
+            let opens = [0, 1].map(|n| {
+                format!(
+                    "printf '{{\"pid\":%s,\"cwd\":\"{cwd}\",\"sessionId\":\"{}\",\"status\":\"idle\"}}' \
+                     $$ > \"$CLAUDE_CONFIG_DIR/sessions/$$.json\"\ncat '{}'\nIFS= read -r line\n",
+                    ids[n], frames[n]
+                )
+            });
+            let refused = if in_file {
+                format!(
+                    "printf '{{\"type\":\"assistant\",\"timestamp\":\"%s\",\"sessionId\":\"{id}\",\
+                     \"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":\
+                     \"usage_limit_reached\",\"message\":{{\"model\":\"<synthetic>\",\"content\":\
+                     \"You have reached a usage limit.\"}}}}\\n' \"$({STAMP})\" \
+                     > \"$CLAUDE_CONFIG_DIR/projects/{}/{id}.jsonl\"\nsleep 0.1\n",
+                    slug_for_cwd(&cwd),
+                    id = ids[1]
+                )
+            } else {
+                String::new()
+            };
+            let client = dir.join("client.sh");
+            write_executable_script(
+                &client,
+                &format!(
+                    "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncase \"$CLAUDE_CONFIG_DIR\" in */a) ;;\n\
+                     *) cat '{}'; IFS= read -r line; exit 3;; esac\n{}[ \"$line\" = /resume ] || exit 4\n{refused}{}\
+                     [ \"$line\" = bye ] || exit 5\n",
+                    frames[0], opens[0], opens[1]
+                ),
+            );
+            let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+            // A prompt on the command line keeps Vapor from naming the conversation.
+            config.extra_args = vec!["Fix the pricing table on phones".into()];
+            config.pace = fast_pace();
+            config.handoff_dir = dir.join("handoffs");
+            let (tx, typed) = mpsc::channel();
+            let (tell, told) = mpsc::channel::<Option<String>>();
+            let person = std::thread::spawn(move || {
+                let mut told = told.iter().flatten();
+                let opened = told.next();
+                tx.send(b"/resume\r".to_vec()).unwrap();
+                let then = told.next();
+                // Long enough for a move to begin.
+                std::thread::sleep(Duration::from_secs(2));
+                let _ = tx.send(b"bye\r".to_vec());
+                [opened, then]
+            });
+            let (events, sink) = event_log();
+            let screen = SharedBuf::default();
+            let outcome = PtySessionRunner::new(config, store)
+                .with_spawn_customizer(move |_, mut spec| {
+                    spec.program = client.to_string_lossy().into_owned();
+                    spec
+                })
+                .with_spawn_callback(move |_, _, _, native| {
+                    let _ = tell.send(native.map(str::to_owned));
+                })
+                .with_report_callback(move |event, _| sink(event))
+                .run_with_writer(screen.clone(), Some(typed))
+                .unwrap();
+            assert_eq!(person.join().unwrap(), ids.map(Some));
+            let limit = |event: &PoolEvent| matches!(event, PoolEvent::LimitHit { .. });
+            let refused = events.lock().unwrap().iter().any(limit);
+            if refused || outcome.exit_code != 0 || outcome.swap_epoch != SwapEpoch(0) {
+                let screen = screen.as_string();
+                left.push(format!(
+                    "in the file: {in_file}, limit: {refused}\n{screen}"
+                ));
+            }
+        }
+        assert!(left.is_empty(), "{}", left.join("\n"));
+    }
+
     /// `vapor codex resume <id>` starts on the login that has the conversation, although another
     /// one comes first. The conversation began in another folder. At each limit the next login
     /// opens the same conversation in that folder, with the message that waited in the first
@@ -13673,9 +13766,14 @@ sleep 15
     fn real_pty_codex_goes_on_in_the_conversation_that_the_person_began_last() {
         const OLD: &str = "01a29d9f-6a00-7222-8333-444455556666";
         const NEW: &str = "01a29d9f-9b00-7222-8333-444455557777";
-        for base in [
-            "",
-            r#","forked_from_id":"01a29d9f-6a00-7222-8333-444455556666""#,
+        for (base, late) in [
+            ("", false),
+            (
+                r#","forked_from_id":"01a29d9f-6a00-7222-8333-444455556666""#,
+                false,
+            ),
+            // The other conversation gets a request while the next client starts.
+            ("", true),
         ] {
             let dir = unique_temp_dir("codex-two-conversations");
             let cwd = dir.to_string_lossy().into_owned();
@@ -13688,6 +13786,9 @@ sleep 15
                 account.usage = Some(claude_reading(age_secs, 50, 50));
                 store.upsert_account(account).unwrap();
             }
+            if !late {
+                fs::write(dir.join("asked"), "").unwrap();
+            }
             let client = dir.join("client");
             write_executable_script(
                 &client,
@@ -13697,6 +13798,7 @@ sleep 15
 stty -echo
 echo "${{CODEX_HOME##*/}}: $*" >> '{cwd}/starts'
 if [ "$(wc -l < '{cwd}/starts')" -gt 1 ]; then
+    while [ ! -e '{cwd}/asked' ]; do sleep 0.05; done
     cat '{idle}'
     IFS= read -r line || exit 3
     printf '%s' "$line" > '{cwd}/received'
@@ -13705,21 +13807,34 @@ fi
 day=$CODEX_HOME/sessions/2026/12/22
 exec 3>>"$day/rollout-2026-12-22T12-00-00-{OLD}.jsonl" 4>>"$day/rollout-2026-12-22T13-00-00-{NEW}.jsonl"
 row() {{ printf '{{"timestamp":"%s","type":"%s","payload":{{%s}}}}\n' "$({STAMP})" "$2" "$3" >&$1; }}
-turn() {{
+began() {{
     row $1 session_meta '"id":"'$2'","cwd":"{cwd}","source":"cli","thread_source":"user","model_provider":"openai"'"$3"
+}}
+turn() {{
     row $1 event_msg '"type":"task_started","turn_id":"'$2'"'
     row $1 turn_context '"turn_id":"'$2'","cwd":"{cwd}","model":"gpt-6.3-astra","effort":"high"'
-    row $1 response_item '"type":"message","role":"user","content":[{{"type":"input_text","text":"'"$4"'"}}]'
-    row $1 event_msg '"type":"item_completed","turn_id":"'$2'","item":{{"type":"UserMessage","content":[{{"type":"text","text":"'"$4"'"}}]}}'
+    row $1 response_item '"type":"message","role":"user","content":[{{"type":"input_text","text":"'"$3"'"}}]'
+    row $1 event_msg '"type":"item_completed","turn_id":"'$2'","item":{{"type":"UserMessage","content":[{{"type":"text","text":"'"$3"'"}}]}}'
 }}
-turn 3 {OLD} '' 'Finish the export.'
+limited() {{
+    row $1 event_msg '"type":"task_complete","turn_id":"'$2'","last_agent_message":null,"error":{{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}'
+}}
+began 3 {OLD} ''
+turn 3 {OLD} 'Finish the export.'
 row 3 response_item '"type":"message","role":"assistant","content":[{{"type":"output_text","text":"The export is finished."}}]'
 row 3 event_msg '"type":"task_complete","turn_id":"{OLD}","last_agent_message":"The export is finished."'
-turn 4 {NEW} '{base}' 'Write the import.'
+began 4 {NEW} '{base}'
+turn 4 {NEW} 'Write the import.'
 cat '{working}'
 sleep 0.3
-row 4 event_msg '"type":"task_complete","turn_id":"{NEW}","last_agent_message":null,"error":{{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}'
+limited 4 {NEW}
 cat '{limit}'
+if [ ! -e '{cwd}/asked' ]; then
+    while [ "$(wc -l < '{cwd}/starts')" -lt 2 ]; do sleep 0.05; done
+    turn 3 later 'Write the report.'
+    limited 3 later
+    : > '{cwd}/asked'
+fi
 sleep 15
 "#,
                     idle = frame_file(&dir, "idle", samples::CODEX_IDLE),
@@ -13751,11 +13866,17 @@ sleep 15
                 "{starts:?}\ntyped: {received}\nnotes: {notes}\n{}",
                 screen.as_string()
             );
-            assert_eq!(starts.len(), 2, "{seen}");
-            assert!(!starts[1].contains(&format!("resume {OLD}")), "{seen}");
+            let (count, on_screen, other, asked) = if late {
+                (3, OLD, NEW, "Write the report.")
+            } else {
+                (2, NEW, OLD, "Write the import.")
+            };
+            assert_eq!(starts.len(), count, "{seen}");
+            let last = starts[count - 1];
+            assert!(!last.contains(&format!("resume {other}")), "{seen}");
             assert!(
-                starts[1].ends_with(&format!("resume {NEW}"))
-                    || format!("{} {received} {notes}", starts[1]).contains("Write the import."),
+                last.ends_with(&format!("resume {on_screen}"))
+                    || format!("{last} {received} {notes}").contains(asked),
                 "the next login knows nothing of the work: {seen}"
             );
         }
@@ -15678,6 +15799,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
         real_pty_claude_two_moves_in_a_row_keep_what_was_said_in_between,
+        real_pty_claude_stays_when_a_refused_conversation_is_opened_inside_it,
         real_pty_codex_goes_on_in_the_same_conversation_on_each_login,
         real_pty_codex_goes_on_in_the_conversation_that_the_person_began_last,
         real_pty_codex_work_goes_on_in_a_new_conversation_where_the_service_refuses_the_same,

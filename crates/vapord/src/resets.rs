@@ -14,7 +14,7 @@ pub(crate) mod codex;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 use vapor_core::order::{Claims, as_good_as_full, pays};
@@ -36,6 +36,7 @@ use vapor_providers::codex_rpc::ClaimRequester;
 use vapor_providers::model_cache::client;
 use vapor_providers::onboarding::duplicate_readiness;
 use vapor_providers::reset_eligibility::{MeterChange, ResetScope, reset_evidence};
+use vapor_store::locks::{Mutex as StdMutex, MutexGuard};
 
 use crate::auto_claim::unattended_allowed;
 use crate::claude_login::{BrowserFactory, default_browser, local_profile, settle, tell};
@@ -69,7 +70,8 @@ pub(crate) struct Notes {
     turn: tokio::sync::Mutex<()>,
     /// One pass over the logins at a time.
     round: tokio::sync::Mutex<()>,
-    seats: Arc<StdMutex<Seats>>,
+    /// The page's reader in `vapor-providers` locks it, too, and it knows only this kind.
+    seats: Arc<std::sync::Mutex<Seats>>,
     logins: StdMutex<BTreeMap<AccountId, Seen>>,
     #[cfg(test)]
     stand_in: StdMutex<Option<tests::StandIn>>,
@@ -134,7 +136,7 @@ impl Notes {
     /// The person may have signed in somewhere. A refresh cannot shorten
     /// the wait for a disabled or unfamiliar button.
     pub(crate) fn look_again(&self) {
-        lock(&self.seats).clear();
+        self.seats.lock().unwrap_or_else(|e| e.into_inner()).clear();
         for seen in lock(&self.logins).values_mut() {
             if !matches!(seen.unread, Some(Problem::Blocked(_) | Problem::OtherWords)) {
                 (seen.look, seen.claim) = (0, 0);

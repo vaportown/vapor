@@ -249,8 +249,10 @@ case "$part" in
   trial-*)
     # The parts above build for their tests: such programs open no password store, and a session never moves into an
     # update. These are like a release's, only not optimized.
+    # Only the daemon's locks are the ones of a test. They panic at what could make it stand still for good.
     step build-programs env CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false \
-      cargo build --locked --bin vapor-runtime --bin vapor-plugin-host --message-format=short
+      cargo build --locked --config 'profile.dev.package.vapor-store.debug-assertions=true' \
+      --bin vapor-runtime --bin vapor-plugin-host --message-format=short
     complete
     sh scripts/stage-runtime.sh target/debug "$RUNNER_TEMP/bin"
     sh scripts/stage-trail.sh "$RUNNER_TEMP/bin"

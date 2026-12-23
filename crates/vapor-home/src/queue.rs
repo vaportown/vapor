@@ -429,8 +429,8 @@ fn page(cx: &Cx) -> usize {
     usize::from(cx.rows).saturating_sub(5).max(1)
 }
 
-/// What an item is. Each sign says one thing.
-fn sign(need: &Need) -> Piece {
+/// What an item is. Each sign says one thing, and its session has the same one.
+pub(crate) fn sign(need: &Need) -> Piece {
     let (tone, sign) = match need.kind {
         _ if need.failed => (Tone::NeedsYou, "✗"),
         NeedKind::Permission if need.care => (Tone::NeedsYou, "!"),
@@ -441,6 +441,13 @@ fn sign(need: &Need) -> Piece {
         NeedKind::Review => (Tone::Good, "✓"),
     };
     Piece::new(tone, sign)
+}
+
+/// Whether an agent waits for the answer. Finished work and an empty login are in the queue as
+/// well, and can come first there.
+pub(crate) const fn stops(need: &Need) -> bool {
+    use NeedKind::{Permission, Question, SignIn};
+    matches!(need.kind, Permission | Question | SignIn)
 }
 
 /// The same in words, and in fewer letters.
@@ -455,7 +462,7 @@ const fn name(kind: NeedKind) -> (&'static str, &'static str) {
 }
 
 /// The same for the foot, which has more room.
-const fn called(need: &Need) -> &'static str {
+pub(crate) const fn called(need: &Need) -> &'static str {
     match need.kind {
         _ if need.failed => "Problem",
         NeedKind::Permission if need.care => "High-risk permission",

@@ -1789,7 +1789,7 @@ fn an_old_refusal_stays_history_until_somebody_asks_the_client_for_something() {
     let limited = |pty: &LivePty| is_limit_state(ScreenView::read(pty).classification).is_some();
     pty.draw(conversation);
     assert!(limited(&pty), "a client that opened nothing");
-    pty.opening_history = Some(0);
+    pty.opening_history = Some((0, 0));
     // A client draws the conversation again after its window changed.
     for _ in 0..2 {
         pty.draw(conversation);
@@ -1816,7 +1816,7 @@ fn an_old_refusal_in_a_codex_conversation_is_history() {
     };
     pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
     assert_eq!(state(&pty), (true, false), "a client that opened nothing");
-    pty.opening_history = Some(0);
+    pty.opening_history = Some((0, 0));
     pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
     assert_eq!(state(&pty), (false, true));
     pty.enters_written.set(1);
@@ -2451,6 +2451,7 @@ fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
         wake_tx,
         cwd: cwd_str.clone(),
         started_at: started_after,
+        opened_at: None,
         probed_output: None,
         probe: None,
         probe_finished: None,
@@ -2567,6 +2568,7 @@ fn codex_in_flight_probe_returns_pending_not_no_transcript() {
         wake_tx,
         cwd: "/Users/dev/src/vapor".into(),
         started_at: UNIX_EPOCH,
+        opened_at: None,
         probed_output: Some(output),
         probe: Some(ConversationProbe { output, result }),
         probe_finished: Some(output),
