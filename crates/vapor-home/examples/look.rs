@@ -17,7 +17,6 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 use vapor_home::columns::HIGH;
 use vapor_home::first_run::{FirstRun, Found, Here};
 use vapor_home::grid::sgr;
@@ -28,7 +27,7 @@ use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
-use vapor_home::view::{Code, Key, Which};
+use vapor_home::view::{CellWidth, Code, Key, Which};
 use vapor_proto::home::{Client, Home, LoginState, Outlook, Rex, Summaries};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]

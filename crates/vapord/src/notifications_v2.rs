@@ -80,6 +80,13 @@ pub(crate) struct NotificationNotes {
 }
 
 impl NotificationNotes {
+    /// A session that starts again may ask for the same thing.
+    fn forget(&self, id: &str) {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.remove(id);
+        self.menus.forget(id);
+    }
+
     fn retry_browser(&self, id: &str) {
         self.browser_retries
             .lock()
@@ -226,14 +233,12 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
     }
     // Cache only committed records. A dismissal after a failed write must
     // still find the Browser notification that is open in the database.
-    let mut seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
     if ended {
-        seen.remove(&task.id);
-        notes.menus.forget(&task.id);
+        notes.forget(&task.id);
     } else {
+        let mut seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
         seen.insert(task.id.clone(), current);
     }
-    drop(seen);
     wake_readers(state, &db);
 }
 
@@ -350,7 +355,7 @@ pub(crate) fn note_mailbox_disposition(state: &DaemonState, response: &Value) {
 }
 
 /// One clock tick at `at`: every record whose expiry or snooze end has come takes its
-/// step. Returns how many changed.
+/// step, and what an ended session asked is withdrawn. Returns how many changed.
 pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> {
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     let mut changed = 0;
@@ -364,8 +369,26 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
             changed += 1;
         }
     }
+    changed += withdraw_ended(state, &db)?;
     if changed > 0 {
         wake_readers(state, &db);
+    }
+    Ok(changed)
+}
+
+/// Withdraws what sessions asked that have ended. The wrapper of one that was killed never
+/// reports it.
+fn withdraw_ended(state: &DaemonState, db: &VaporStore) -> Result<usize, String> {
+    let mut changed = 0;
+    for session in db.sessions_with_open_notifications()? {
+        // A report from a session that starts again waits until this one is done.
+        let _reports = state.report_lock();
+        let task = state.get_task(&session);
+        if task.is_none_or(|t| matches!(t.state, TaskState::Exited | TaskState::Failed)) {
+            let w = write(state, None, "", Trust::Internal);
+            changed += db.sync_session_needs(w, &session, None, true)?;
+            state.notifications().forget(&session);
+        }
     }
     Ok(changed)
 }
@@ -373,21 +396,11 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
 /// Brings every session's records up to date with the session table at start, and
 /// withdraws records of sessions the table no longer holds.
 pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
-    let tasks = state.list_tasks();
-    for task in &tasks {
+    for task in &state.list_tasks() {
         session_changed(state, task);
     }
     let db = state.vapor_store().map_err(|e| e.to_string())?;
-    for session in db.sessions_with_open_notifications()? {
-        if !tasks.iter().any(|t| t.id == session) {
-            db.sync_session_needs(
-                write(state, None, "", Trust::Internal),
-                &session,
-                None,
-                true,
-            )?;
-        }
-    }
+    withdraw_ended(state, &db)?;
     wake_readers(state, &db);
     Ok(())
 }

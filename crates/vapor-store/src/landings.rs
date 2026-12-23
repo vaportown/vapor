@@ -621,6 +621,32 @@ impl VaporStore {
         })
     }
 
+    /// On startup, bring forward watches this build can no longer poll.
+    /// Leave the retry schedules of all other watches alone.
+    pub fn landing_wake_where(
+        &self,
+        host: &str,
+        now: u64,
+        wake: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let guard = self.lock();
+        guard.conn.with_tx(|conn| {
+            let future = conn.query(
+                "SELECT id, url FROM landings WHERE host = ?1 AND next_poll > ?2",
+                &[host.into(), now.into()],
+            )?;
+            for row in future {
+                if wake(row.text(1)) {
+                    conn.execute(
+                        "UPDATE landings SET next_poll = ?2 WHERE id = ?1",
+                        &[row.text(0).into(), now.into()],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// The landings of `host` whose next poll is at or before `now`, the longest
     /// overdue first, at most `limit`.
     pub fn landing_due(
