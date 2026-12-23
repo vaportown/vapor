@@ -16,7 +16,7 @@ use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::claude_running::Running;
 use vapor_providers::model_cache::{self, Lists};
-use vapor_providers::{claude, claude_payer};
+use vapor_providers::{claude, claude_payer, codex};
 
 /// The login pays for a session, and its options name the level. Claude Code would prefer what
 /// the shell says about either. Returns what to tell the person.
@@ -140,8 +140,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// What the conversation ran with that opens again. What was typed beside it is the
     /// person's newest word, so it also outlives a move before the first reply.
     pub(super) fn remember_what_it_resumes(&self) {
-        let named = claude::resumed_conversation(&self.config.extra_args).map(|(_, id)| id);
-        if let Some(resume) = self.opens().or_else(|| self.holder_of(&named?))
+        if self.opens().is_none() {
+            let (client, args) = (self.config.provider, &self.config.extra_args);
+            let id = match client {
+                ProviderKind::Claude => claude::resumed_conversation(args).map(|(_, id)| id),
+                ProviderKind::Codex => codex::named_conversation(args).map(str::to_owned),
+                ProviderKind::Antigravity => None,
+            };
+            let named = id.and_then(|id| self.holder_of(client, &id));
+            self.named.replace(named);
+        }
+        if let Some(resume) = self.starts_from()
             && let Ok(login) = self.find_account(&resume.account)
         {
             self.follow(&login, &resume.id, u64::MAX);

@@ -31,6 +31,8 @@ struct ReportedRecord {
 #[derive(Default)]
 pub(super) struct ReportedStatuses {
     records: VecDeque<ReportedRecord>,
+    /// How often the client's own state changed. Its background work has records of its own.
+    pub(super) changes: u64,
 }
 
 impl ReportedStatuses {
@@ -39,7 +41,12 @@ impl ReportedStatuses {
     pub(super) fn update(&mut self, report: StatusReport) {
         let status = Status::from_report(&report);
         let modal_dialog = is_modal_dialog_report(&report);
-        if let Some(index) = self.records.iter().position(|r| r.id == report.id) {
+        let known = self.records.iter().position(|r| r.id == report.id);
+        let before = known.map(|index| self.records[index].status.activity);
+        if report.id.is_none() && before != Some(status.activity) {
+            self.changes += 1;
+        }
+        if let Some(index) = known {
             self.records.remove(index);
         } else if self.records.len() == Self::MAX_RECORDS {
             self.records.pop_front();
@@ -104,6 +111,11 @@ impl ReportedStatuses {
         self.records.iter().any(|record| {
             record.id.as_deref() == Some(id) && record.status.activity == SessionActivity::NeedsYou
         })
+    }
+
+    /// What the client says it does, once it has said anything.
+    pub(super) fn activity(&self) -> Option<SessionActivity> {
+        (!self.records.is_empty()).then(|| self.current().activity)
     }
 
     pub(super) fn current(&self) -> Status {
