@@ -13,7 +13,7 @@ use std::sync::{Arc, mpsc::Sender};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use vapor_home::link::{FromDaemon, Link};
-use vapor_home::run::{Exit, Options};
+use vapor_home::run::{Exit, FeedLimit, FeedReader, Options};
 use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest, Refusal};
 
 /// Set on the copy that replaced an earlier one, so a daemon that is older than this
@@ -48,6 +48,7 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
     let options = Options {
         saved: vapor_os::paths::state_dir().map(|dir| dir.join("home-screen.json")),
         setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
+        feed: Some(daemon.feed_limit.clone()),
         folder,
         ..Options::from_env()
     };
@@ -91,10 +92,6 @@ impl Daemon {
     fn local() -> Result<Self, String> {
         crate::client::require_person_context("This screen").map_err(|_| INSIDE.to_owned())?;
         let at = crate::client::local_endpoint()?;
-        if at.is_tls() {
-            let say = "This screen reads only the daemon on this computer, without TLS.";
-            return Err(say.into());
-        }
         // Only the managed service is ours to start.
         let managed = DaemonEndpoint::parse(DEFAULT_DAEMON_URL).is_ok_and(|default| default == at);
         Ok(Self {
@@ -105,6 +102,7 @@ impl Daemon {
             reply_within: REPLY_WITHIN,
             line_limit: LINE_LIMIT,
             tries: TRIES,
+            feed_limit: FeedLimit::default(),
         })
     }
 
@@ -158,6 +156,7 @@ struct Daemon {
     reply_within: Duration,
     line_limit: u64,
     tries: u8,
+    feed_limit: FeedLimit,
 }
 
 /// Why the feed ended.
@@ -183,17 +182,30 @@ enum Failed {
 /// A response's status, and a reader that holds its body.
 type Response = (u16, BufReader<Box<dyn crate::http1::Stream>>);
 
+struct Updates {
+    reader: FeedReader,
+    into: Sender<FromDaemon>,
+}
+
+impl Updates {
+    fn send(&mut self, message: FromDaemon) -> bool {
+        self.reader.admit() && self.into.send(message).is_ok()
+    }
+}
+
 impl Link for Daemon {
     fn listen(&self, into: Sender<FromDaemon>) {
         let daemon = self.clone();
-        std::thread::spawn(move || daemon.follow(&into));
+        let mut updates = Updates {
+            reader: self.feed_limit.reader(),
+            into,
+        };
+        std::thread::spawn(move || daemon.follow(&mut updates));
     }
 
     fn ask(&self, number: u64, request: HomeRequest, into: Sender<FromDaemon>) {
         let daemon = self.clone();
         std::thread::spawn(move || {
-            // Sent once, whatever happens: a second answer could approve the next
-            // request, and a second start could run the work twice.
             let reply = runtime()
                 .and_then(|runtime| runtime.block_on(daemon.act(&request)))
                 .unwrap_or_else(|say| HomeReply::Refused {
@@ -218,7 +230,7 @@ fn next_wait(wait: Duration) -> Duration {
 
 impl Daemon {
     /// Reads the feed, and opens it again for as long as the screen listens.
-    fn follow(&self, into: &Sender<FromDaemon>) {
+    fn follow(&self, into: &mut Updates) {
         let runtime = match runtime() {
             Ok(runtime) => runtime,
             Err(words) => {
@@ -269,7 +281,7 @@ impl Daemon {
             };
             let words = FromDaemon::Offline { words, stuck };
             if said.as_ref() != Some(&words) {
-                if into.send(words.clone()).is_err() {
+                if !into.send(words.clone()) {
                     return;
                 }
                 said = Some(words);
@@ -280,7 +292,7 @@ impl Daemon {
     }
 
     /// One connection to the feed. Sets `read` once an event arrives.
-    async fn feed(&self, into: &Sender<FromDaemon>, read: &mut bool) -> Ended {
+    async fn feed(&self, into: &mut Updates, read: &mut bool) -> Ended {
         let lost = || Ended::Lost("Lost the daemon. Trying again.".into());
         let token = match (self.token)() {
             Ok(token) => token,
@@ -330,7 +342,7 @@ impl Daemon {
                 return lost();
             };
             *read = true;
-            if into.send(FromDaemon::Event(event)).is_err() {
+            if !into.send(FromDaemon::Event(event)) {
                 return Ended::Closed;
             }
         }
@@ -340,30 +352,52 @@ impl Daemon {
     async fn act(&self, request: &HomeRequest) -> Result<HomeReply, String> {
         const UNSURE: &str =
             "Vapor didn't answer. It may still have happened, so look before you try again.";
-        let token = (self.token)()?;
         let json = serde_json::to_vec(request).map_err(|e| e.to_string())?;
         let target = format!("POST {}", wire::ACT);
+        // Only starts carry a key the daemon remembers across a restart.
         let exchange = async {
-            let (status, body) =
-                self.send(&target, &token, Some(&json))
-                    .await
-                    .map_err(|failed| match failed {
-                        Failed::Connect => "The daemon isn't running, so nothing was sent.",
-                        Failed::Lost => UNSURE,
-                    })?;
-            if status != 200 {
-                return Err(format!("The daemon refused this with error {status}."));
+            let retries = if matches!(request, HomeRequest::Start { .. }) {
+                self.tries
+            } else {
+                0
+            };
+            let mut wait = FIRST_WAIT;
+            let mut why = "The daemon isn't running, so nothing was sent.";
+            for attempt in 0..=retries {
+                // The first retry is immediate. Later ones give the daemon time to start.
+                if attempt > 1 {
+                    tokio::time::sleep(wait).await;
+                    wait = next_wait(wait);
+                }
+                let token = (self.token)()?;
+                match self.post(&target, &token, &json).await {
+                    Ok(reply) => return Ok(reply),
+                    Err(Failed::Lost) => why = UNSURE,
+                    Err(Failed::Connect) => {}
+                }
             }
-            let mut reply = Vec::new();
-            body.take(self.line_limit)
-                .read_to_end(&mut reply)
-                .await
-                .map_err(|_| UNSURE)?;
-            serde_json::from_slice(&reply).map_err(|_| UNSURE.to_owned())
+            Err(why.to_owned())
         };
         tokio::time::timeout(self.reply_within, exchange)
             .await
             .map_err(|_| UNSURE)?
+    }
+
+    /// A refusal is an answer. Only a broken connection can lead to another attempt.
+    async fn post(&self, target: &str, token: &str, json: &[u8]) -> Result<HomeReply, Failed> {
+        let (status, body) = self.send(target, token, Some(json)).await?;
+        if status != 200 {
+            return Ok(HomeReply::Refused {
+                why: Refusal::Failed,
+                say: format!("The daemon refused this with error {status}."),
+            });
+        }
+        let mut reply = Vec::new();
+        body.take(self.line_limit)
+            .read_to_end(&mut reply)
+            .await
+            .map_err(|_| Failed::Lost)?;
+        serde_json::from_slice(&reply).map_err(|_| Failed::Lost)
     }
 
     /// Sends one request and reads the response's head.

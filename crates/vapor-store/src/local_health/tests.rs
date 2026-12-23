@@ -2220,7 +2220,8 @@ fn arrival_to_output_is_a_bounded_join_even_when_the_wrapper_reports_first() {
         }
         let json = serde_json::to_string(&window).unwrap();
         assert!(!json.contains("private-") && !json.contains("personal-"));
-        assert!(!json.contains("10213") && !json.contains("11162"));
+        // The report also has the time of day, which can end in the same digits.
+        assert!([":10213", ":11162"].iter().all(|raw| !json.contains(raw)));
         permit.record_native(
             scope,
             "another-turn",

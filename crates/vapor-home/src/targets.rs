@@ -69,6 +69,7 @@ struct Seen {
     /// A question has its words: the same prompt with another command in it is a new question.
     words: String,
     asks: bool,
+    more: bool,
     /// The first cell of its column, and its row.
     place: (u16, u16),
     /// How far it stands from the highlight.
@@ -93,6 +94,8 @@ pub struct Targets {
     rows: Vec<Seen>,
     /// The row that Enter is about.
     target: usize,
+    /// The preview shows every row that an answer is about.
+    whole: bool,
 }
 
 impl Targets {
@@ -131,13 +134,18 @@ impl Targets {
                 nth,
                 words,
                 asks: row.asks,
+                more: row.more,
                 place,
                 from,
                 still,
                 came,
             });
         }
-        *self = Self { rows, target };
+        *self = Self {
+            rows,
+            target,
+            whole: frame.whole,
+        };
     }
 
     /// The rows in view of the item that this row belongs to, in the same region.
@@ -155,8 +163,22 @@ impl Targets {
     /// The item with the highlight didn't come, change, or get there by itself a moment ago,
     /// so Enter means it.
     pub fn steady(&self, ms: u64) -> bool {
-        self.item(self.target)
-            .all(|s| s.came.is_none_or(|came| ms >= came + HOLD))
+        let mut item = self.item(self.target);
+        item.all(|s| s.came.is_none_or(|came| ms >= came + HOLD)) && self.has_read(self.target, ms)
+    }
+
+    /// Someone who answers the item of this row can have read all of its words. When some of
+    /// them are only in the preview, all of them have to have stood there for a moment.
+    pub fn has_read(&self, row: usize, ms: u64) -> bool {
+        let Some(at) = self.rows.get(row) else {
+            return false;
+        };
+        if at.region == Region::Side || self.item(row).all(|s| !s.more) {
+            return true;
+        }
+        let there = |s: &&Seen| s.asks && s.item() == (Region::Side, at.which, &at.key);
+        let mut words = self.rows.iter().filter(there).peekable();
+        self.whole && words.peek().is_some() && words.all(|s| ms >= s.still + HOLD)
     }
 }
 
@@ -174,7 +196,7 @@ fn words(row: &Row) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{Scroll, Stack};
+    use crate::layout::{Margins, Scroll, Stack};
     use crate::view::{Line, Piece, Tone};
 
     fn frame(cols: u16, rows: Vec<Line>) -> Frame {
@@ -321,6 +343,36 @@ mod tests {
         assert!(enter(&["b", "c", "d"], "c", 6_000, true));
         // It went to another item by itself.
         assert!(!enter(&["b", "d"], "d", 7_000, true));
+    }
+
+    // [queue.show-all]
+    #[test]
+    fn an_answer_waits_until_the_preview_has_shown_the_whole_request() {
+        let beside = |rows| {
+            let mut short = answers();
+            short[0].more = true;
+            let mut frame = frame(60, short);
+            let line = |n| Line {
+                asks: true,
+                ..Line::new("n1", vec![Piece::new(Tone::Text, format!("line {n}"))])
+            };
+            let lines = (0..9).map(line).collect();
+            let (margins, mut scroll) = (Margins::around(60, 50), Scroll::default());
+            frame.beside(margins, rows, Which::Queue, lines, &mut scroll);
+            frame
+        };
+        let mut targets = Targets::default();
+        let mut ready = |rows: u16, noted: u64, ms: u64| {
+            targets.note(&beside(rows), noted, false);
+            let title_answers_and_the_next_item = [2, 3, 5];
+            let read = title_answers_and_the_next_item.map(|row| targets.has_read(row, ms));
+            (targets.steady(ms), read)
+        };
+        let not_yet = (false, [false, false, true]);
+        assert_eq!(ready(0, 0, 9_000), not_yet, "the preview has no rows");
+        assert_eq!(ready(10, 10_000, 19_000), not_yet, "one of them is missing");
+        assert_eq!(ready(11, 20_000, 20_399), not_yet);
+        assert_eq!(ready(11, 20_000, 20_400), (true, [true; 3]));
     }
 
     // [queue.show-all]

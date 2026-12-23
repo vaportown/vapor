@@ -245,7 +245,6 @@ fn scoped_router(
                 crate::prompt_history::routes()
                     .merge(crate::home::routes())
                     .merge(crate::home::missions::routes())
-                    .merge(crate::state::rex_panes::routes())
                     .route("/v1/tasks/{id}/archive", post(archive_selected)),
                 state.clone(),
                 rule,
