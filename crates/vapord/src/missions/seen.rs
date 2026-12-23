@@ -164,6 +164,7 @@ impl Eyes {
             }
         }
         SeenSession {
+            elsewhere: None,
             doing,
             turn: noted.turn.clone(),
             silent: silent.as_secs(),

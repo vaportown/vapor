@@ -99,6 +99,33 @@ fn validate_exact_inline_line(raw: &str, mode: MessageDeliveryMode) -> Result<St
     Ok(sanitized)
 }
 
+/// A cancelled long poll can leave a database read running. Retire its inbox
+/// delivery only when HTTP takes the answer, the last point we can observe
+/// with a 0.7.85 caller. Keep the receipt write off the connection thread.
+pub fn ask_answer_response(
+    value: serde_json::Value,
+    received: impl FnOnce() + Send + 'static,
+) -> Response {
+    use http_body_util::BodyExt;
+
+    let answered = value["state"] == "resolved" && value["resolution"]["reason"] == "answered";
+    let response = Json(value).into_response();
+    if !answered || !response.status().is_success() {
+        return response;
+    }
+    let mut receipt = Some(received);
+    response.map(|body| {
+        axum::body::Body::new(body.map_frame(move |frame| {
+            if frame.is_data()
+                && let Some(write) = receipt.take()
+            {
+                drop(crate::blocking::run(write));
+            }
+            frame
+        }))
+    })
+}
+
 /// Never type a shortened or edited answer. The full record stays available
 /// even when the answer cannot fit on a single terminal line.
 fn ask_answer_line(row: &NotificationRow) -> Option<String> {
@@ -113,7 +140,10 @@ fn ask_answer_line(row: &NotificationRow) -> Option<String> {
     {
         return None;
     }
-    let question = serde_json::json!(row.content.title);
+    let question = match &row.content.body {
+        Some(body) => serde_json::json!(format!("{}\n{body}", row.content.title)),
+        None => serde_json::json!(row.content.title),
+    };
     let answer = match resolution.action.as_deref()? {
         "reply" => serde_json::json!(resolution.text.as_deref()?),
         "choose" | "choose_many" => resolution.value.clone()?,
@@ -863,13 +893,48 @@ mod tests {
 
     // [queue.answer-once]
     #[tokio::test]
+    async fn a_cancelled_poll_does_not_consume_the_answer() {
+        let value = serde_json::json!({
+            "id": "ntf_one",
+            "state": "resolved",
+            "resolution": {"reason": "answered", "action": "reply", "text": "Friday."},
+        });
+        let response = |reply| {
+            let (sent, receive) = tokio::sync::oneshot::channel();
+            let body = ask_answer_response(reply, move || sent.send(()).unwrap()).into_body();
+            (body, receive)
+        };
+        // The read completed, but the connection went away before the HTTP
+        // server took the body. Leave the inbox delivery pending.
+        let (body, receipt) = response(value.clone());
+        drop(body);
+        assert!(receipt.await.is_err());
+
+        let (body, receipt) = response(serde_json::json!({"state":"open","resolution":null}));
+        let bytes = to_bytes(body, 1024).await.unwrap();
+        assert!(!bytes.is_empty());
+        assert!(receipt.await.is_err());
+
+        let (body, receipt) = response(value.clone());
+        let bytes = to_bytes(body, 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            value
+        );
+        receipt.await.unwrap();
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
     async fn retrying_answer_delivery_queues_one_message_for_the_asking_session() {
         use serde_json::{Value, json};
 
         let (state, record) = adopted("wrapper-1").await;
         let db = state.vapor_store().unwrap();
         let router = crate::http::router_with_auth(state.clone(), Some("local".into()));
-        let ask = json!({"request_id":"one", "title":"Which branch?", "session":"wrapper-1"});
+        let ask = json!({
+            "request_id":"one", "title":"Which branch?", "body":"For the preview.", "session":"wrapper-1"
+        });
         let (status, body) = call(
             &router,
             post_guarded("/v2/notifications", &ask.to_string(), "local"),
@@ -889,6 +954,7 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].wrapper_session, "wrapper-1");
         assert!(messages[0].text.contains("Which branch?"));
+        assert!(messages[0].text.contains("For the preview."));
         assert!(messages[0].text.contains("Use staging."));
         let claim = |wrapper| {
             state

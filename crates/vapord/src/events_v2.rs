@@ -544,6 +544,7 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                 state.event_log().keep_sessions(&records);
             }
             let closing = state.event_log().closing.subscribe();
+            let state = state.clone();
             let pruned = crate::blocking::run(move || {
                 // Shutdown does not wait for a long run: it stops between batches.
                 let stop = || *closing.borrow();
@@ -563,6 +564,8 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                     .map_err(|e| format!("report id retention failed: {e}")),
                     crate::notifications_v2::prune_text(&db, at, &stop)
                         .map_err(|e| format!("notification retention failed: {e}")),
+                    crate::handoffs::prune(&state, SystemTime::now())
+                        .map_err(|e| format!("handoff cleanup failed: {e}")),
                 ]
             })
             .await;

@@ -477,6 +477,24 @@ pub struct ListQuery {
     pub limit: usize,
 }
 
+// 0.7.85 did not offer the free-text alternative to a choice.
+// Leave the original question and all its options as the person saw them.
+fn same_question(old: &Content, next: &Content) -> bool {
+    if old == next {
+        return true;
+    }
+    let mut earlier = next.clone();
+    if let Some(request) = &mut earlier.request
+        && request
+            .actions
+            .iter()
+            .any(|a| matches!(a.id.as_str(), "choose" | "choose_many"))
+    {
+        request.actions.retain(|action| action.id != "reply");
+    }
+    old == &earlier
+}
+
 /// Opens a record, or updates the unresolved record with its key, in the caller's
 /// transaction. Returns the record and whether it is new.
 #[inline(never)]
@@ -491,6 +509,29 @@ pub(crate) fn open_in(
         && let Some(session) = &content.refs.session
     {
         content.refs.mission = crate::missions::of_session(conn, session)?;
+    }
+    // An unkeyed ask uses its request ID as the suffix. A new process has
+    // a fresh ID, even when the question it lost is still open. Search and
+    // open under the same write lock. Explicit keys keep their own scope.
+    if content.need == Need::Question
+        && let (Some(session), Some(request)) = (&content.refs.session, w.request_id)
+        && key == format!("session/{session}/ask/{request}")
+    {
+        for candidate in conn.query(
+            &format!(
+                "SELECT {COLUMNS} FROM notifications WHERE session=?1 AND title=?2 \
+               AND state <> 'resolved' AND kind='needs_you' AND need='question' \
+               AND key LIKE 'session/%/ask/%' ORDER BY opened, id"
+            ),
+            &[session.as_str().into(), content.title.as_str().into()],
+        )? {
+            let old = decode(&candidate)?;
+            if old.key.starts_with(&format!("session/{session}/ask/"))
+                && same_question(&old.content, &content)
+            {
+                return Ok((old, false));
+            }
+        }
     }
     if let Some(old) = unresolved(conn, key)? {
         let (merged, changed) = machine::merge(&old.content, content);
@@ -568,6 +609,20 @@ fn step_in(
         write(conn, &row, false, w.now)?;
         record(conn, &row, effect.events(), w)?;
         crate::missions::settled(conn, &row, w.now)?;
+        // Save the delivery with the answer, including for questions opened
+        // by 0.7.85. A restart before the inbox write must not lose it.
+        if effect == Effect::Answered
+            && row.content.need == Need::Question
+            && let Some(session) = &row.content.refs.session
+            && row.key.starts_with(&format!("session/{session}/ask/"))
+        {
+            conn.execute(
+                "INSERT OR IGNORE INTO notification_deliveries \
+                 (notification,surface,device,round,state,firing,at) \
+                 VALUES(?1,'session_inbox','',0,'pending','answer',?2)",
+                &[row.id.as_str().into(), int(w.now.millis())],
+            )?;
+        }
     } else if *step == Step::Due {
         // An older Vapor also asked for the clock to send a reminder. Without a new time, the
         // clock would find this record again on each tick.
@@ -727,6 +782,35 @@ impl VaporStore {
             response,
             applied: effect != Effect::Nothing,
         })))
+    }
+
+    /// Answers not yet returned to their waiting process or queued in its inbox.
+    pub fn pending_ask_answers(&self, through: u64) -> Result<Vec<NotificationRow>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .conn
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM notifications WHERE id IN \
+                (SELECT notification FROM notification_deliveries \
+                 WHERE surface='session_inbox' AND firing='answer' AND at<=?1) \
+                 ORDER BY changed, id"
+                ),
+                &[int(through)],
+            )?
+            .iter()
+            .map(decode)
+            .collect()
+    }
+
+    pub fn finish_ask_answer(&self, id: &str) -> Result<(), String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.execute(
+            "DELETE FROM notification_deliveries WHERE notification=?1 \
+             AND surface='session_inbox' AND firing='answer'",
+            &[id.into()],
+        )?;
+        Ok(())
     }
 
     /// The unresolved record with `key`, if there is one.

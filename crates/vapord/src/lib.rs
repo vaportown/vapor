@@ -21,6 +21,7 @@ mod client_update;
 mod connections;
 pub mod events_v2;
 mod forge_client;
+mod handoffs;
 mod home;
 pub mod http;
 pub mod inbox;
