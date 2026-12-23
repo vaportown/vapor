@@ -169,7 +169,7 @@ fn any(home: &Home, now: Secs) -> bool {
 /// The sign of a session in the same state, as `tiles::sign` has it.
 fn sign(state: MissionState) -> Piece {
     let (tone, sign) = match state {
-        MissionState::NeedsYou => (Tone::NeedsYou, "!"),
+        MissionState::NeedsYou => (Tone::Caution, "!"),
         MissionState::Working => (Tone::Working, "●"),
         MissionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
         MissionState::Done => (Tone::Done, "○"),
@@ -299,7 +299,7 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
     };
     let dim = |words: String| Token::new(Tone::Dim, words);
     match (mission.state, close(mission)) {
-        (MissionState::NeedsYou, _) => Token::new(Tone::NeedsYou, "needs you"),
+        (MissionState::NeedsYou, _) => Token::new(Tone::Caution, "needs you"),
         (MissionState::WaitingForUsage { until: Some(at) }, _) if at > cx.now => {
             let at = time(at);
             let words = dim(format!("waits until {at}"));

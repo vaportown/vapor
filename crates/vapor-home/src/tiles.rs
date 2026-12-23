@@ -11,17 +11,18 @@
 //! without colors. A lower tile first loses what the session did, then what it said, and then
 //! its summary.
 
-use crate::doing;
+use crate::ends::{self, tight_ultra, with_ultra};
 use crate::fit::{self, Token};
 use crate::picker::short;
 use crate::view::{self, CellWidth, Cx, Ground, Head, Line, Piece, Tap, Tone, age, cut, wrap};
+use crate::{doing, queue};
 use std::borrow::Cow;
 use std::path::Path;
 use vapor_core::find::Text;
 use vapor_core::usage_outlook::{day, when};
 use vapor_proto::home::{
-    Chapter, Client, Effort, Family, Home, LineKind, Login, Moment, MomentKind, Need, NeedKind,
-    Recent, Secs, Session, SessionState,
+    Chapter, Client, Family, Home, LineKind, Login, Moment, MomentKind, Need, NeedKind, Recent,
+    Secs, Session, SessionState,
 };
 
 /// Rows of a tile above what its session said: the title, two rows of summary, and a blank one.
@@ -383,7 +384,12 @@ fn open(session: &Session) -> Tap {
 /// The sign before a session, the same in every list. The last row of the screen writes it out.
 pub(crate) fn sign(session: &Session, home: &Home) -> Piece {
     let (tone, sign) = match session.state {
-        SessionState::NeedsYou => (Tone::NeedsYou, "!"),
+        // The sign of its request, as in the queue. Without one it stays amber, because red is
+        // for a high risk.
+        SessionState::NeedsYou => match need(session, home) {
+            Some(need) => return queue::sign(need),
+            None => (Tone::Caution, "!"),
+        },
         // As a closed one, it goes on where it was.
         _ if session.cut_off => (Tone::Low, "↺"),
         SessionState::Closed => (Tone::Dim, "↺"),
@@ -477,10 +483,15 @@ pub(crate) fn subtitle(
     rows.map(|row| vec![Piece::new(tone, row)]).collect()
 }
 
-/// What a session waits for.
+/// The request that stops a session. Finished work and an empty login are in the queue as well,
+/// and can come first there, but neither of them waits for an answer.
 fn need<'a>(session: &Session, home: &'a Home) -> Option<&'a Need> {
+    use NeedKind::{Permission, Question, SignIn};
     let mut needs = home.needs.iter();
-    needs.find(|need| need.session.as_ref() == Some(&session.id))
+    needs.find(|need| {
+        need.session.as_ref() == Some(&session.id)
+            && matches!(need.kind, Permission | Question | SignIn)
+    })
 }
 
 /// The first rows of a text, without the blank ones. The last ends in `…` when more follows.
@@ -819,15 +830,6 @@ pub(crate) fn launch_line(session: &Session, home: &Home) -> Option<String> {
     Some(words)
 }
 
-/// The level of a session, and whether it runs with Ultra. Codex counts Ultra among its levels,
-/// as the one above `max`.
-fn level(session: &Session) -> (Option<&'static str>, bool) {
-    match session.effort {
-        Some(Effort::Ultra) => (Some(Effort::Max.name()), true),
-        effort => (effort.map(Effort::name), session.ultra),
-    }
-}
-
 /// `Opus max`, or `Opus max with Ultra`.
 pub(crate) fn model(session: &Session) -> String {
     match session.family {
@@ -837,10 +839,8 @@ pub(crate) fn model(session: &Session) -> String {
 }
 
 fn at_level(model: &str, session: &Session) -> String {
-    let (level, ultra) = level(session);
-    let level = level.map_or(String::new(), |level| format!(" {level}"));
-    let ultra = if ultra { " with Ultra" } else { "" };
-    format!("{model}{level}{ultra}")
+    let level = ends::level_in_words(session.effort, session.ultra);
+    format!("{model}{level}")
 }
 
 /// The same with the release that runs, such as `Opus 5.6 max`, where somebody has said it.
@@ -861,13 +861,16 @@ fn release(session: &Session, home: &Home) -> String {
 pub(crate) fn model_word(session: &Session) -> Token {
     let family = session.family.map(Family::name);
     let family = family.unwrap_or(session.client.name());
-    match level(session) {
-        (Some(level), true) => Token::new(Tone::Dim, format!("{family} {level}  Ultra"))
-            .or(1, format!("{family} {level}·u"))
-            .or(2, format!("{level}·u"))
-            .or(5, ""),
-        (None, true) => Token::new(Tone::Dim, format!("{family}  Ultra"))
-            .or(1, format!("{family}·u"))
+    match ends::apart(session.effort, session.ultra) {
+        (Some(level), true) => {
+            let whole = format!("{family} {}", level.name());
+            Token::new(Tone::Dim, with_ultra(&whole))
+                .or(1, tight_ultra(&whole))
+                .or(2, tight_ultra(level.name()))
+                .or(5, "")
+        }
+        (None, true) => Token::new(Tone::Dim, with_ultra(family))
+            .or(1, tight_ultra(family))
             .or(5, ""),
         (_, false) => Token::new(Tone::Dim, model(session))
             .or(2, family)
@@ -877,8 +880,8 @@ pub(crate) fn model_word(session: &Session) -> Token {
 
 /// Only Ultra, for rows that have no room for the model.
 pub(crate) fn ultra(session: &Session) -> Option<String> {
-    match level(session) {
-        (Some(level), true) => Some(format!("{level}·u")),
+    match ends::apart(session.effort, session.ultra) {
+        (Some(level), true) => Some(tight_ultra(level.name())),
         (None, true) => Some("Ultra".into()),
         (_, false) => None,
     }
@@ -931,7 +934,10 @@ pub(crate) fn account(client: Client, login: Option<&Login>, cx: &Cx) -> [Token;
 pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
     let at = |at: Secs| when(at, cx.now, cx.utc_offset);
     let state = match session.state {
-        SessionState::NeedsYou => "needs you".into(),
+        SessionState::NeedsYou => need(session, home).map_or_else(
+            || "needs you".into(),
+            |need| queue::called(need).to_lowercase(),
+        ),
         _ if session.cut_off => "interrupted".into(),
         SessionState::Working => "working".into(),
         SessionState::WaitingForUsage { until } => match until.filter(|until| *until > cx.now) {

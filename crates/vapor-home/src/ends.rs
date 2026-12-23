@@ -52,9 +52,7 @@ fn level(effort: Effort, ultra: bool, tone: Tone) -> Token {
         other => other.name(),
     };
     match (ultra, effort) {
-        (true, _) => {
-            Token::new(tone, format!("{}  Ultra", effort.name())).or(15, format!("{short}·u"))
-        }
+        (true, _) => Token::new(tone, with_ultra(effort.name())).or(15, tight_ultra(short)),
         (false, Effort::Medium) => Token::new(tone, effort.name()).or(10, short),
         (false, _) => Token::new(tone, short),
     }
@@ -477,13 +475,28 @@ fn release(family: Family, home: &Home) -> String {
     release.unwrap_or_else(|| picker::full(family, home))
 }
 
-/// ` max with Ultra`, to stand behind a model. Codex counts Ultra among its levels, as the one
+/// A level, and whether Ultra comes on top. Codex counts Ultra among its levels, as the one
 /// above `max`.
-pub(crate) fn level_in_words(effort: Option<Effort>, ultra: bool) -> String {
-    let (effort, ultra) = match effort {
+pub(crate) const fn apart(effort: Option<Effort>, ultra: bool) -> (Option<Effort>, bool) {
+    match effort {
         Some(Effort::Ultra) => (Some(Effort::Max), true),
         effort => (effort, ultra),
-    };
+    }
+}
+
+/// `max  Ultra`, where a row has room.
+pub(crate) fn with_ultra(level: &str) -> String {
+    format!("{level}  Ultra")
+}
+
+/// `max·u`, for a tight row.
+pub(crate) fn tight_ultra(level: &str) -> String {
+    format!("{level}·u")
+}
+
+/// ` max with Ultra`, to stand behind a model.
+pub(crate) fn level_in_words(effort: Option<Effort>, ultra: bool) -> String {
+    let (effort, ultra) = apart(effort, ultra);
     let effort = effort.map_or(String::new(), |effort| format!(" {}", effort.name()));
     let ultra = if ultra { " with Ultra" } else { "" };
     format!("{effort}{ultra}")

@@ -53,8 +53,9 @@ pub enum Tone {
     Working,
     /// The microphone is open. This `●` is orange.
     Live,
-    /// Something has stopped, and only the person can get it going again. This is red, and
-    /// nothing else is: what goes on by itself, such as at the next reset, is dim.
+    /// The sign of a request with a high risk, or of something that failed. This is red. Any
+    /// other request has an amber sign or one in the color of text, and what goes on by itself,
+    /// such as at the next reset, has a dim one.
     NeedsYou,
     Done,
     /// The same red for words, such as those of a refused prompt or a signed-out login.
