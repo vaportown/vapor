@@ -4087,7 +4087,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .with_oversight(oversight)
             .with_answers(self.approval_control.answers.clone()),
         );
-        approver.apply_session_policy(last_policy.enabled, false, now_secs());
+        approver.apply_session_policy(last_policy.setting(), false, now_secs());
         approver.set_review_route(active.review_route);
         let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, ReviewResult)>();
 
@@ -5566,7 +5566,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.copier.yield_current();
                 }
                 if let Some(record) =
-                    approver.apply_session_policy(policy.enabled, interrupted, now_secs())
+                    approver.apply_session_policy(policy.setting(), interrupted, now_secs())
                 {
                     approver.report_approval(
                         record,
