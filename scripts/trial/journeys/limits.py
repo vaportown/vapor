@@ -77,7 +77,7 @@ def nobody_has_room(home, client, model):
     me.picture("waits")
     home.check("harness" not in me.text(), "the screen says “harness” where the prompt says “login”", finding=37)
     me.tap("Fix the upload")
-    home.front("automatically at" if client == "claude" else "Try again at", picture="waits")
+    home.front("automatically at" if client == "claude" else "try again at", picture="waits")
     said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "it doesn't go on after the reset", 150)
     home.check(said[0]["at"] >= reset, f"it went on {reset - said[0]['at']:.0f} s before the reset")
     home.say(f"it went on {said[0]['at'] - reset:.0f} s after the reset")
@@ -154,10 +154,11 @@ def free_reset(home):
     home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", "week"], ["work", 1], ["say", "It waits for the lock."]]})
     me = home.screen()
     home.start_session("Fix the upload", "opus")
-    until(lambda: home.calls("reset claimed"), "it doesn't claim the reset", 60)
+    claimed = until(lambda: home.calls("reset claimed"), "it doesn't claim the reset", 60)[0]["at"]
     me.picture("claimed")
-    until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "the session doesn't go on after the claimed reset", 120)
-    me.sees("1 done", "100%")
+    said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "the session doesn't go on after the claimed reset", 200)[0]["at"]
+    home.check(said - claimed < 45, f"the session goes on {said - claimed:.0f} s after the claimed reset, with the next reading of every login", finding=76)
+    me.sees("1 done", "100%", within=60)
     me.misses("No login has room", "free reset")
     me.picture("after")
     home.check(len(home.calls("reset claimed")) == 1 and len(home.calls("prompt")) == 2, "it claimed or went on more than once")

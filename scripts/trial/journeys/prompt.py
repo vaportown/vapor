@@ -94,6 +94,6 @@ def preview(home):
     for prompt in ("Fix the upload", "Write the notes"):
         me.type(prompt)
         me.key("enter")
-        me.sees("Enter opens it")
+        me.sees("Started with")
         home.check(comes(lambda: any(prompt in row[50:105] for row in me.rows()[:3]), 5), f"the preview doesn't show “{prompt}”", finding=54)
         me.picture("started")

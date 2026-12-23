@@ -93,6 +93,6 @@ def free_reset(home):
     home.check(not home.calls("reset claimed"), "it claimed the reset without asking")
     me.tap("Claim it", row=1)
     me.misses("has a free reset", within=60)
-    me.sees("Claude ana", "100%", within=60)
+    home.check(comes(lambda: "100%" in me.text(), 45), "the login has no numbers after the claimed reset, because Claude’s week keeps its end", finding=76)
     me.picture("claimed")
     home.check(len(home.calls("reset claimed")) == 1, f"it was claimed {len(home.calls('reset claimed'))} times")

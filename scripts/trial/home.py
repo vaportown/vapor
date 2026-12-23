@@ -395,17 +395,17 @@ class Screen:
         self.act(f"pastes {words[:60]}")
         self.home.app.paste(words)
 
-    def place(self, words, row=0):
-        """The column and the row of the middle of these words, where they stand for the time number `row`."""
+    def place(self, words, row=0, cols=None):
+        """The column and the row of the middle of these words, where they stand for the time number `row` in the first `cols` columns."""
         def look():
-            hits = [(line.index(words) + len(words) // 2, y) for y, line in enumerate(self.tape.read().lines()) if words in line]
+            hits = [(line.index(words) + len(words) // 2, y) for y, line in enumerate(self.tape.read().lines()) if words in line[:cols]]
             return hits[row] if len(hits) > row else None
         return until(look, f"no “{words}” to tap on the {self.name}")
 
-    def tap(self, words, row=0):
-        self.place(words, row)
+    def tap(self, words, row=0, cols=None):
+        self.place(words, row, cols)
         self.act(f"taps {words}")
-        self.home.app.click(*self.place(words, row))
+        self.home.app.click(*self.place(words, row, cols))
 
     def size(self, cols, rows, theme=None):
         self.home.app.resize(cols, rows, theme)
