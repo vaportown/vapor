@@ -926,7 +926,7 @@ mod tests {
             }
             assert!(!talk.late(after(119), &limits), "{state:?}");
             assert!(talk.late(after(120), &limits), "{state:?}");
-            assert_eq!(talk.heard, [over.clone()], "{state:?}");
+            assert_eq!(talk.heard, std::slice::from_ref(&over), "{state:?}");
         }
     }
 

@@ -202,25 +202,30 @@ func allowed() async -> Bool {
 func fetch(_ transcriber: DictationTranscriber, _ locale: Locale, _ orders: AsyncStream<Order>)
     async throws
 {
+    let status = await AssetInventory.status(forModules: [transcriber])
+    if status == .installed { return }
+    if status == .unsupported { throw Why.language }
+    func get() async throws {
+        do {
+            let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber])
+            try await request?.downloadAndInstall()
+        } catch {
+            complain(error)
+            throw Why.fetch
+        }
+    }
+    // Dictation or another app already brought the model to this Mac. macOS calls it installed for
+    // this program only after a request, which takes a fifth of a second and loads nothing.
+    let here = await DictationTranscriber.installedLocales.map { $0.identifier(.bcp47) }
+    if here.contains(locale.identifier(.bcp47)) { return try await get() }
+
     let code = locale.language.languageCode?.identifier ?? locale.identifier
     let name = Locale(identifier: "en").localizedString(forLanguageCode: code) ?? code
-    switch await AssetInventory.status(forModules: [transcriber]) {
-    case .installed: return
-    case .unsupported: throw Why.language
-    case .downloading: break
-    default:
+    if status != .downloading {
         say("missing", ["language": name, "megabytes": 600])
         for await order in orders where order == .fetch { break }
     }
-    do {
-        try await saying("fetching", ["language": name]) {
-            let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber])
-            try await request?.downloadAndInstall()
-        }
-    } catch {
-        complain(error)
-        throw Why.fetch
-    }
+    try await saying("fetching", ["language": name]) { try await get() }
     say("fetched", ["language": name])
     _exit(0)
 }
