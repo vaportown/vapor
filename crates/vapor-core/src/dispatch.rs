@@ -81,7 +81,11 @@ mod tests {
     #[test]
     fn a_prompt_names_its_project_only_at_the_start() {
         for (prompt, project, rest) in [
-            ("@vapor fix the lint errors", Some("vapor"), "fix the lint errors"),
+            (
+                "@vapor fix the lint errors",
+                Some("vapor"),
+                "fix the lint errors",
+            ),
             ("  @vapor: fix lint", Some("vapor"), "fix lint"),
             ("@vapor. fix lint", Some("vapor"), "fix lint"),
             ("@vapor-mac_2   ", Some("vapor-mac_2"), ""),
@@ -102,7 +106,9 @@ mod tests {
 
     #[test]
     fn only_a_panes_id_counts_as_one() {
-        assert!(panel::valid_block("block:01a25af8-0000-7000-8000-000000000000"));
+        assert!(panel::valid_block(
+            "block:01a25af8-0000-7000-8000-000000000000"
+        ));
         for id in ["", "block:", "block:a b", "block:a?b", "session:1", "Vapor"] {
             assert!(!panel::valid_block(id), "{id:?}");
         }

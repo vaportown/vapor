@@ -19,21 +19,21 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use vapor_core::{RexBlockSlot, RexSessionInfo, RexWindowInfo, RoutingPolicy, SplitDirection};
+use vapor_core::RoutingPolicy;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
     ApprovalState, AttachTaskRequest, AttentionKind, BasisPoints, ClaimResetResponse,
-    ClaimResetStatus, DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
-    FocusTaskResponse, HandoffReceipt, HostId, ImportAccountsResponse, Lease, LeaseToken,
-    ModelTier, PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, QuotaWindow,
-    RemoveAccountConflict, RemoveAccountResponse, SessionActivity, SessionId, SwapEpoch,
-    TaskAttention, TaskOrigin, TaskRecord, TaskState, UsageSnapshot,
+    ClaimResetStatus, DismissTaskResponse, EmitEventRequest, FocusTaskResponse, HandoffReceipt,
+    HostId, ImportAccountsResponse, Lease, LeaseToken, ModelTier, PoolEvent, PoolSnapshot,
+    ProjectInfo, ProviderKind, QuotaWindow, RemoveAccountConflict, RemoveAccountResponse,
+    SessionActivity, SessionId, SwapEpoch, TaskAttention, TaskOrigin, TaskRecord, TaskState,
+    UsageSnapshot,
 };
 use vapord::http::{
     HealthResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseRequest,
     RenewLeaseResponse, serve_tcp,
 };
-use vapord::rex_client::{BlockProcess, RexClient, RexSpawnResult, locate_focus_target};
+use vapord::rex_client::RexClient;
 use vapord::state::{DaemonState, FocusError};
 
 // macOS can delay a burst of freshly spawned shell fixtures beyond the production
@@ -1186,102 +1186,26 @@ async fn hold_unhold_and_delete_account_endpoints() {
 
 #[derive(Default)]
 struct MockRexState {
-    lose_resume_reply: Option<bool>,
-    unconfirmed_resumes: std::collections::HashMap<String, RexSpawnResult>,
-    resume_lookup_unavailable: bool,
-    reject_new_session: bool,
-    inspect_launch: Option<vapor_store::VaporStore>,
-    sessions: Vec<RexSessionInfo>,
-    next_id: usize,
-    focus_calls: Vec<(String, Option<String>, Option<String>)>,
-    focus_hold: Option<(
-        tokio::sync::oneshot::Sender<()>,
-        std::sync::mpsc::Receiver<()>,
-    )>,
-    /// Each relabel as (block, label).
+    /// How often it was asked to show a pane.
+    focus_calls: usize,
     closed: Vec<String>,
     block_pid: Option<u32>,
     hold_after_close: bool,
-    inspect_receipt: Option<(
-        tokio::sync::oneshot::Sender<()>,
-        std::sync::mpsc::Receiver<()>,
-    )>,
     close_receipt: Option<(
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
     )>,
-    /// Blocks whose program has ended.
-    exited: Vec<String>,
     /// Blocks Rex has, when a test asks for pane presence; `None` answers "cannot say".
     live_blocks: Option<Vec<String>>,
     /// Each key press as (block, key).
     keys: Vec<(String, String)>,
 }
 
-fn full_window_slot(block_id: &str) -> RexBlockSlot {
-    RexBlockSlot {
-        block_id: block_id.to_string(),
-        x: 0,
-        y: 0,
-        w: 1000,
-        h: 1000,
-        reusable: false,
-    }
-}
-
-/// A Rex client that opens no pane and starts no program: every launch is
-/// refused. The trigger, event log, and report tests run their daemons with it,
-/// so nothing they do can reach a terminal or a client.
+/// A Rex client that does nothing. The trigger, event log, and report tests run their
+/// daemons with it, so nothing they do can reach a terminal or a client.
 struct RefusingRex;
 
-impl RexClient for RefusingRex {
-    fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
-        Ok(Vec::new())
-    }
-    fn create_session(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: ProviderKind,
-    ) -> Result<RexSpawnResult, String> {
-        Err("this test opens no pane".into())
-    }
-    fn create_window(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: ProviderKind,
-    ) -> Result<RexSpawnResult, String> {
-        Err("this test opens no pane".into())
-    }
-    fn split_block(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: SplitDirection,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: ProviderKind,
-    ) -> Result<RexSpawnResult, String> {
-        Err("this test opens no pane".into())
-    }
-    fn focus_block(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        _: Option<&str>,
-    ) -> Result<FocusTaskResponse, String> {
-        Err("this test opens no pane".into())
-    }
-}
+impl RexClient for RefusingRex {}
 
 /// A daemon state for a test that never launches a session.
 fn refusing_state() -> DaemonState {
@@ -1296,44 +1220,6 @@ struct HeldFocusRex {
 }
 
 impl RexClient for HeldFocusRex {
-    fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
-        Ok(Vec::new())
-    }
-    fn create_session(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: ProviderKind,
-    ) -> Result<RexSpawnResult, String> {
-        Err("this test opens no pane".into())
-    }
-    fn create_window(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: ProviderKind,
-    ) -> Result<RexSpawnResult, String> {
-        Err("this test opens no pane".into())
-    }
-    fn split_block(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: SplitDirection,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: ProviderKind,
-    ) -> Result<RexSpawnResult, String> {
-        Err("this test opens no pane".into())
-    }
     fn focus_block(
         &self,
         session: &str,
@@ -1528,199 +1414,6 @@ impl MockRexClient {
 }
 
 impl RexClient for MockRexClient {
-    fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
-        Ok(self.inner.lock().unwrap().sessions.clone())
-    }
-
-    fn find_unconfirmed_resume(&self, task_id: &str) -> Result<Option<RexSpawnResult>, String> {
-        let state = self.inner.lock().unwrap();
-        if state.resume_lookup_unavailable {
-            return Err("Rex could not check the pane".into());
-        }
-        Ok(state.unconfirmed_resumes.get(task_id).cloned())
-    }
-
-    fn spawn_resumed_task(
-        &self,
-        plan: &vapor_core::RoutePlan,
-        task_id: &str,
-    ) -> Result<RexSpawnResult, String> {
-        let lose_reply = self.inner.lock().unwrap().lose_resume_reply.take();
-        if lose_reply == Some(false) {
-            return Err("Rex did not answer in time".into());
-        }
-        let launched = self.create_session(
-            &plan.session_label,
-            &plan.cwd,
-            &plan.window_label,
-            &plan.pane_label,
-            task_id,
-            ProviderKind::Claude,
-        )?;
-        if lose_reply == Some(true) {
-            self.inner
-                .lock()
-                .unwrap()
-                .unconfirmed_resumes
-                .insert(task_id.into(), launched);
-            return Err("Rex did not answer in time".into());
-        }
-        Ok(launched)
-    }
-
-    fn create_session(
-        &self,
-        label: &str,
-        cwd: &str,
-        window_label: &str,
-        _pane_label: &str,
-        _task_id: &str,
-        _provider: ProviderKind,
-    ) -> Result<RexSpawnResult, String> {
-        let mut st = self.inner.lock().unwrap();
-        if st.reject_new_session {
-            return Err("Rex rejected the new session".into());
-        }
-        if let Some(db) = &st.inspect_launch {
-            let tasks = db.list_tasks().map_err(|error| error.to_string())?;
-            if !tasks
-                .iter()
-                .any(|task| task.id == _task_id && task.state == TaskState::Launching)
-            {
-                return Err("missing durable launch intent".into());
-            }
-        }
-        st.next_id += 1;
-        let sess_id = format!("rex-sess-{}", st.next_id);
-        let win_id = format!("rex-win-{}", st.next_id);
-        let blk_id = format!("rex-blk-{}", st.next_id);
-        st.sessions.push(RexSessionInfo {
-            id: sess_id.clone(),
-            label: label.to_string(),
-            cwd: Some(cwd.to_string()),
-            windows: vec![RexWindowInfo {
-                slots: vec![full_window_slot(&blk_id)],
-                id: win_id.clone(),
-                label: Some(window_label.to_string()),
-                block_ids: vec![blk_id.clone()],
-            }],
-        });
-        Ok(RexSpawnResult {
-            session_id: sess_id,
-            window_id: Some(win_id),
-            block_id: Some(blk_id),
-        })
-    }
-
-    fn create_window(
-        &self,
-        session_id: &str,
-        _cwd: &str,
-        window_label: &str,
-        _pane_label: &str,
-        _task_id: &str,
-        _provider: ProviderKind,
-    ) -> Result<RexSpawnResult, String> {
-        let mut st = self.inner.lock().unwrap();
-        st.next_id += 1;
-        let win_id = format!("rex-win-{}", st.next_id);
-        let blk_id = format!("rex-blk-{}", st.next_id);
-        let sess = st
-            .sessions
-            .iter_mut()
-            .find(|s| s.id == session_id)
-            .ok_or_else(|| format!("missing session {session_id}"))?;
-        sess.windows.push(RexWindowInfo {
-            slots: vec![full_window_slot(&blk_id)],
-            id: win_id.clone(),
-            label: Some(window_label.to_string()),
-            block_ids: vec![blk_id.clone()],
-        });
-        Ok(RexSpawnResult {
-            session_id: session_id.to_string(),
-            window_id: Some(win_id),
-            block_id: Some(blk_id),
-        })
-    }
-
-    fn split_block(
-        &self,
-        session_id: &str,
-        window_id: &str,
-        anchor_block_id: &str,
-        direction: SplitDirection,
-        _cwd: &str,
-        _pane_label: &str,
-        _task_id: &str,
-        _provider: ProviderKind,
-    ) -> Result<RexSpawnResult, String> {
-        let mut st = self.inner.lock().unwrap();
-        st.next_id += 1;
-        let blk_id = format!("rex-blk-{}", st.next_id);
-        let sess = st
-            .sessions
-            .iter_mut()
-            .find(|s| s.id == session_id)
-            .ok_or_else(|| format!("missing session {session_id}"))?;
-        let win = sess
-            .windows
-            .iter_mut()
-            .find(|w| w.id == window_id)
-            .ok_or_else(|| format!("missing window {window_id}"))?;
-        // As Rex does: the anchor keeps the left or top half, and the new block follows it
-        // in layout order.
-        assert!(win.block_ids.iter().any(|id| id == anchor_block_id));
-        let Some(at) = win
-            .slots
-            .iter()
-            .position(|slot| slot.block_id == anchor_block_id)
-        else {
-            // A window set up without a layout: only the order of blocks is known.
-            win.block_ids.push(blk_id.clone());
-            return Ok(RexSpawnResult {
-                session_id: session_id.to_string(),
-                window_id: Some(window_id.to_string()),
-                block_id: Some(blk_id),
-            });
-        };
-        let old = win.slots[at].clone();
-        let keep = |span: u16| span * (100 - direction.added_percent()) / 100;
-        let (kept, added) = match direction {
-            SplitDirection::Right | SplitDirection::RightTwoThirds => (
-                RexBlockSlot {
-                    w: keep(old.w),
-                    ..old.clone()
-                },
-                RexBlockSlot {
-                    block_id: blk_id.clone(),
-                    x: old.x + keep(old.w),
-                    w: old.w - keep(old.w),
-                    ..old.clone()
-                },
-            ),
-            SplitDirection::Below | SplitDirection::BelowTwoThirds => (
-                RexBlockSlot {
-                    h: keep(old.h),
-                    ..old.clone()
-                },
-                RexBlockSlot {
-                    block_id: blk_id.clone(),
-                    y: old.y + keep(old.h),
-                    h: old.h - keep(old.h),
-                    ..old.clone()
-                },
-            ),
-        };
-        win.slots[at] = kept;
-        win.slots.insert(at + 1, added);
-        win.block_ids = win.slots.iter().map(|slot| slot.block_id.clone()).collect();
-        Ok(RexSpawnResult {
-            session_id: session_id.to_string(),
-            window_id: Some(window_id.to_string()),
-            block_id: Some(blk_id),
-        })
-    }
-
     fn focus_exact_block(&self, block: &str) -> Result<FocusTaskResponse, String> {
         self.focus_block("", None, Some(block))
     }
@@ -1731,57 +1424,26 @@ impl RexClient for MockRexClient {
         rex_window: Option<&str>,
         rex_block: Option<&str>,
     ) -> Result<FocusTaskResponse, String> {
-        self.inner.lock().unwrap().focus_calls.push((
-            rex_session.to_string(),
-            rex_window.map(ToString::to_string),
-            rex_block.map(ToString::to_string),
-        ));
-        let hold = self.inner.lock().unwrap().focus_hold.take();
-        if let Some((started, release)) = hold {
-            let _ = started.send(());
-            release
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|_| "Focus test timed out")?;
-        }
-        let sessions = self.inner.lock().unwrap().sessions.clone();
-        let target = locate_focus_target(&sessions, rex_session, rex_window, rex_block);
+        let mut st = self.inner.lock().unwrap();
+        st.focus_calls += 1;
+        let open = |block: &str| {
+            let live = st.live_blocks.as_ref();
+            live.is_none_or(|live| live.iter().any(|b| b == block))
+        };
         Ok(FocusTaskResponse {
-            focused_block: target.block_id.is_some(),
+            focused_block: rex_block.is_some_and(open),
             needs_app_activate: true,
-            rex_session: target.session_id.unwrap_or_else(|| rex_session.to_string()),
-            rex_window: target
-                .window_id
-                .or_else(|| rex_window.map(ToString::to_string)),
-            rex_block: target
-                .block_id
-                .or_else(|| rex_block.map(ToString::to_string)),
-            rex_session_label: target.session_label,
+            rex_session: rex_session.to_string(),
+            rex_window: rex_window.map(ToString::to_string),
+            rex_block: rex_block.map(ToString::to_string),
+            rex_session_label: None,
         })
-    }
-
-    fn block_process(
-        &self,
-        _session_id: &str,
-        block_id: &str,
-    ) -> Result<Option<BlockProcess>, String> {
-        let st = self.inner.lock().unwrap();
-        let exited = st.exited.iter().any(|b| b == block_id);
-        Ok(Some(if exited {
-            BlockProcess::Exited
-        } else {
-            BlockProcess::Running
-        }))
     }
 
     fn block_root_pid(&self, _session: &str, _block: &str) -> Result<Option<u32>, String> {
         Ok(self.inner.lock().unwrap().block_pid)
     }
     fn block_exists(&self, block_id: &str) -> Result<Option<bool>, String> {
-        let pause = self.inner.lock().unwrap().inspect_receipt.take();
-        if let Some((started, finish)) = pause {
-            started.send(()).unwrap();
-            finish.recv_timeout(Duration::from_secs(10)).unwrap();
-        }
         let st = self.inner.lock().unwrap();
         Ok(st
             .live_blocks
@@ -1818,150 +1480,53 @@ impl RexClient for MockRexClient {
         if let Some(live) = st.live_blocks.as_mut() {
             live.retain(|b| b != block_id);
         }
-        for session in &mut st.sessions {
-            for window in &mut session.windows {
-                window.slots.retain(|slot| slot.block_id != block_id);
-                window.block_ids.retain(|id| id != block_id);
-            }
-        }
         Ok(())
     }
 }
 
 #[tokio::test]
-async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
-    let dir = unique_temp_dir("dispatch-lifecycle");
-    let home = dir.join("home");
-    let vapor_repo = home.join("src").join("vapor");
-    std::fs::create_dir_all(vapor_repo.join(".git")).unwrap();
-    let state_path = dir.join("pool.json");
-
-    let mock_rex = Arc::new(MockRexClient::new());
-    let state = DaemonState::load_or_new(RoutingPolicy::default(), Some(state_path.clone()), None)
-        .unwrap()
-        .with_home_dir(home.clone())
-        .with_rex_client(mock_rex.clone());
+async fn a_session_attaches_reports_ends_and_is_dismissed_over_http() {
+    let mock = Arc::new(MockRexClient::new());
+    let (task, other) = (launching("one", "fix lint"), launching("two", "run tests"));
+    let (dir, state) = state_with("lifecycle", &mock, &[task.clone(), other]);
+    std::fs::create_dir_all(dir.join("home/src/vapor/.git")).unwrap();
     let mut rx = state.subscribe();
     let attach_host = state.host_id().clone();
     let (addr, handle) = spawn_test_server(state).await;
+    let one = format!("/v1/tasks/{}", task.id);
 
-    // 1. GET /v1/projects discovers ~/src/vapor before any Rex session is open.
+    // 1. GET /v1/projects discovers ~/src/vapor, and says that sessions run there.
     let (status, body) = http_request(addr, "GET", "/v1/projects", None).await;
     assert_eq!(status, 200);
     let projects: Vec<ProjectInfo> = serde_json::from_str(&body).expect("parse projects");
     assert_eq!(projects.len(), 1);
     assert_eq!(projects[0].name, "vapor");
-    assert!(!projects[0].active_rex_session);
-
-    // 2. First dispatch creates a new Rex session in window "ci".
-    let req1 = DispatchRequest {
-        host_id: None,
-        prompt: {
-            let prefix = "    @vapor fix ci lint errors\n";
-            let padding =
-                "\\".repeat(vapor_core::dispatch::MAX_DIRECT_PROMPT_BYTES - prefix.len() - 1);
-            format!("{prefix}{padding}\n")
-        },
-        project: None,
-        cwd: None,
-        provider: Some(ProviderKind::Claude),
-    };
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        "/v1/dispatch",
-        Some(&serde_json::to_string(&req1).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 200);
-    let resp1: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch 1");
-    assert_eq!(resp1.task.project, "vapor");
-    assert_eq!(resp1.task.title, "fix-ci-lint");
-    assert_eq!(resp1.task.state, TaskState::Launching);
-    assert_eq!(resp1.task.rex_session, "rex-sess-1");
-    assert_eq!(resp1.task.rex_window.as_deref(), Some("rex-win-1"));
-    assert_eq!(resp1.task.rex_block.as_deref(), Some("rex-blk-1"));
-
-    // WebSocket/broadcast receives TaskUpdated.
-    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(ev, PoolEvent::TaskUpdated(t) if t.id == resp1.task.id));
-
-    // GET /v1/projects now marks vapor as active_rex_session = true.
-    let (status, body) = http_request(addr, "GET", "/v1/projects", None).await;
-    assert_eq!(status, 200);
-    let projects: Vec<ProjectInfo> = serde_json::from_str(&body).expect("parse projects 2");
     assert!(projects[0].active_rex_session);
 
-    // 3. A second dispatch opens its own pane in the same Rex session.
-    let req2 = DispatchRequest {
-        host_id: None,
-        prompt: "@vapor run test suite".to_string(),
-        project: None,
-        cwd: None,
-        provider: Some(ProviderKind::Codex),
-    };
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        "/v1/dispatch",
-        Some(&serde_json::to_string(&req2).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 200);
-    let resp2: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch 2");
-    assert_eq!(resp2.task.rex_session, "rex-sess-1");
-    assert_eq!(resp2.task.rex_block.as_deref(), Some("rex-blk-2"));
-    let _ = rx.recv().await;
-
-    // 4. A third dispatch names no client and opens another pane.
-    let req3 = DispatchRequest {
-        host_id: None,
-        prompt: "@vapor check build release".to_string(),
-        project: None,
-        cwd: None,
-        provider: None,
-    };
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        "/v1/dispatch",
-        Some(&serde_json::to_string(&req3).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 200);
-    let resp3: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch 3");
-    assert_eq!(resp3.task.rex_session, "rex-sess-1");
-    assert_eq!(resp3.task.rex_block.as_deref(), Some("rex-blk-3"));
-    let _ = rx.recv().await;
-
-    // 5. GET /v1/tasks lists all 3 tasks; GET /v1/tasks/{id} returns task 1.
+    // 2. GET /v1/tasks lists both sessions; GET /v1/tasks/{id} returns the first.
     let (status, body) = http_request(addr, "GET", "/v1/tasks", None).await;
     assert_eq!(status, 200);
     let tasks: Vec<TaskRecord> = serde_json::from_str(&body).expect("parse tasks");
-    assert_eq!(tasks.len(), 3);
+    assert_eq!(tasks.len(), 2);
 
-    let (status, body) =
-        http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
+    let (status, body) = http_request(addr, "GET", &one, None).await;
     assert_eq!(status, 200);
     let fetched: TaskRecord = serde_json::from_str(&body).expect("parse task 1");
-    assert_eq!(fetched.prompt, req1.prompt);
+    assert_eq!(fetched.prompt, task.prompt);
 
-    // 6. POST /v1/tasks/{id}/attach transitions task 1 to Working.
+    // 3. POST /v1/tasks/{id}/attach transitions the first to Working.
     let attach = AttachTaskRequest {
         native_session_id: None,
         pid: 9876,
         host_id: Some(attach_host),
         session_id: SessionId("sess-task-1".into()),
         account_id: AccountId("claude:work".into()),
-        rex_block: Some("rex-blk-1".into()),
+        rex_block: task.rex_block.clone(),
     };
     let (status, body) = http_request(
         addr,
         "POST",
-        &format!("/v1/tasks/{}/attach", resp1.task.id),
+        &format!("{one}/attach"),
         Some(&serde_json::to_string(&attach).unwrap()),
     )
     .await;
@@ -1970,9 +1535,14 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     assert_eq!(attached.state, TaskState::Working);
     assert_eq!(attached.pid, Some(9876));
     assert_eq!(attached.account_id, Some(AccountId("claude:work".into())));
-    let _ = rx.recv().await;
+    // The open screens hear of it.
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev, PoolEvent::TaskUpdated(t) if t.id == task.id));
 
-    // 7. LimitHit starts an automatic account switch, so the task keeps working; only a
+    // 4. LimitHit starts an automatic account switch, so the task keeps working; only a
     //    SessionStatus with a reason makes it wait on the person. SessionEnded(0) -> Exited.
     let limit_ev = EmitEventRequest {
         event: PoolEvent::LimitHit {
@@ -1991,8 +1561,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     )
     .await;
     assert_eq!(status, 204);
-    let (status, body) =
-        http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
+    let (status, body) = http_request(addr, "GET", &one, None).await;
     assert_eq!(status, 200);
     let switching: TaskRecord = serde_json::from_str(&body).unwrap();
     assert_eq!(switching.state, TaskState::Working);
@@ -2018,8 +1587,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     )
     .await;
     assert_eq!(status, 204);
-    let (status, body) =
-        http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
+    let (status, body) = http_request(addr, "GET", &one, None).await;
     assert_eq!(status, 200);
     let waiting: TaskRecord = serde_json::from_str(&body).unwrap();
     assert_eq!(waiting.state, TaskState::Waiting);
@@ -2034,7 +1602,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
             session_id: SessionId("sess-task-1".into()),
             account_id: AccountId("claude:work".into()),
             provider: ProviderKind::Claude,
-            cwd: vapor_repo.to_string_lossy().into_owned(),
+            cwd: task.cwd.clone(),
             exit_code: 0,
             transcript_path: None,
             duration_secs: 45,
@@ -2048,20 +1616,13 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     )
     .await;
     assert_eq!(status, 204);
-    let (status, body) =
-        http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
+    let (status, body) = http_request(addr, "GET", &one, None).await;
     assert_eq!(status, 200);
     let exited: TaskRecord = serde_json::from_str(&body).unwrap();
     assert_eq!(exited.state, TaskState::Exited);
 
-    // 8. POST /v1/tasks/{id}/focus invokes RexClient::focus_block.
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        &format!("/v1/tasks/{}/focus", resp1.task.id),
-        None,
-    )
-    .await;
+    // 5. POST /v1/tasks/{id}/focus invokes RexClient::focus_block.
+    let (status, body) = http_request(addr, "POST", &format!("{one}/focus"), None).await;
     assert_eq!(status, 200);
     let focus: FocusTaskResponse = serde_json::from_str(&body).expect("parse focus");
     assert!(focus.focused_block);
@@ -2069,35 +1630,55 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
         focus.needs_app_activate,
         "the app was not switched, so the caller is told to do it"
     );
-    assert_eq!(focus.rex_session, "rex-sess-1");
-    assert_eq!(focus.rex_session_label.as_deref(), Some("vapor"));
-    assert_eq!(focus.rex_window.as_deref(), Some("rex-win-1"));
-    assert_eq!(focus.rex_block.as_deref(), Some("rex-blk-1"));
+    assert_eq!(focus.rex_block, task.rex_block);
 
-    // 9. DELETE /v1/tasks/{id} dismisses the task and broadcasts TaskRemoved.
-    let (status, body) = http_request(
-        addr,
-        "DELETE",
-        &format!("/v1/tasks/{}", resp1.task.id),
-        None,
-    )
-    .await;
+    // 6. DELETE /v1/tasks/{id} dismisses the task and broadcasts TaskRemoved.
+    let (status, body) = http_request(addr, "DELETE", &one, None).await;
     assert_eq!(status, 200);
     let dismissed: DismissTaskResponse = serde_json::from_str(&body).expect("parse dismiss");
     assert!(dismissed.dismissed);
 
-    let (status, _) =
-        http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
+    let (status, _) = http_request(addr, "GET", &one, None).await;
     assert_eq!(status, 404);
 
-    // 10. Verify SQLite persistence round-trip beside pool.json.
-    assert!(dir.join("vapor.db").is_file());
-    let reloaded =
-        DaemonState::load_or_new(RoutingPolicy::default(), Some(state_path), None).unwrap();
-    assert_eq!(reloaded.list_tasks().len(), 2);
+    // 7. Verify SQLite persistence round-trip beside pool.json.
+    let path = Some(dir.join("pool.json"));
+    let reloaded = DaemonState::load_or_new(RoutingPolicy::default(), path, None).unwrap();
+    assert_eq!(reloaded.list_tasks().len(), 1);
 
     handle.abort();
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A session whose pane has opened and whose wrapper hasn't attached yet.
+fn launching(id: &str, prompt: &str) -> TaskRecord {
+    let now = DaemonState::now_secs();
+    serde_json::from_value(serde_json::json!({
+        "id": id, "host_id": "here", "origin": "dispatch", "provider": "claude",
+        "cwd": "/work/vapor", "project": "vapor", "title": prompt, "prompt": prompt,
+        "headline": "", "state": "launching", "rex_session": "rex-group",
+        "rex_block": format!("block-{id}"), "created_at_secs": now, "updated_at_secs": now,
+    }))
+    .unwrap()
+}
+
+/// A daemon with a mock Rex that finds `tasks` in its database.
+fn state_with(
+    label: &str,
+    mock: &Arc<MockRexClient>,
+    tasks: &[TaskRecord],
+) -> (support::TempDir, DaemonState) {
+    let dir = unique_temp_dir(label);
+    let db = vapor_store::VaporStore::open(&dir.join("vapor.db"), "here").unwrap();
+    for task in tasks {
+        db.upsert_task(task).unwrap();
+    }
+    drop(db);
+    let (path, here) = (dir.join("pool.json"), HostId("here".into()));
+    let state = DaemonState::load_for_host(RoutingPolicy::default(), Some(path), None, here)
+        .unwrap()
+        .with_home_dir(dir.join("home"))
+        .with_rex_client(mock.clone());
+    (dir, state)
 }
 
 fn switch_request(state: &DaemonState) -> AcquireLeaseRequest {
@@ -2115,12 +1696,12 @@ fn switch_request(state: &DaemonState) -> AcquireLeaseRequest {
 }
 
 #[tokio::test]
-async fn a_dispatched_session_can_register_the_replacement_without_a_receipt() {
-    let (_dir, state) = state_with_project("register-switch", &Arc::new(MockRexClient::new()));
+async fn a_started_session_can_register_the_replacement_without_a_receipt() {
+    let mut task = launching("one", "switch");
+    task.provider = ProviderKind::Codex;
+    let mock = Arc::new(MockRexClient::new());
+    let (_dir, state) = state_with("register-switch", &mock, std::slice::from_ref(&task));
     let mut request = switch_request(&state);
-    let mut dispatch = dispatch_req("switch");
-    dispatch.provider = Some(request.provider);
-    let task = state.dispatch_task(dispatch).await.unwrap().task;
     let register = |lease: &Lease, id: &str| AttachTaskRequest {
         session_id: lease.session_id.clone(),
         account_id: lease.account_id.clone(),
@@ -2791,155 +2372,6 @@ async fn a_pid_taken_over_by_a_newer_process_is_settled_when_the_daemon_starts()
 }
 
 #[tokio::test]
-async fn dispatch_validates_prompt_and_cwd_and_serializes_concurrent_spawns() {
-    let dir = unique_temp_dir("dispatch-hardening");
-    let home = dir.join("home");
-    let vapor_repo = home.join("src").join("vapor");
-    std::fs::create_dir_all(vapor_repo.join(".git")).unwrap();
-
-    let mock_rex = Arc::new(MockRexClient::new());
-    let state = DaemonState::new(RoutingPolicy::default(), None, None)
-        .with_home_dir(home.clone())
-        .with_rex_client(mock_rex.clone());
-    let (addr, handle) = spawn_test_server(state).await;
-
-    // 1. Empty prompt body after @project prefix -> 400 Bad Request.
-    let empty_body_req = DispatchRequest {
-        host_id: None,
-        prompt: "@vapor   ".to_string(),
-        project: None,
-        cwd: None,
-        provider: None,
-    };
-    let (status, _) = http_request(
-        addr,
-        "POST",
-        "/v1/dispatch",
-        Some(&serde_json::to_string(&empty_body_req).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 400);
-
-    // 2. Non-existent cwd -> 400 Bad Request.
-    let bad_cwd_req = DispatchRequest {
-        host_id: None,
-        prompt: "fix lint".to_string(),
-        project: None,
-        cwd: Some(dir.join("does-not-exist").to_string_lossy().into_owned()),
-        provider: None,
-    };
-    let (status, _) = http_request(
-        addr,
-        "POST",
-        "/v1/dispatch",
-        Some(&serde_json::to_string(&bad_cwd_req).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 400);
-
-    // 3. Concurrent dispatches to the same project/bucket are serialized:
-    // 3 concurrent ci tasks must produce 1 session with one group of 3 panes, never 3 sessions.
-    let mut futs = Vec::new();
-    for idx in 0..3 {
-        let req = DispatchRequest {
-            host_id: None,
-            prompt: format!("@vapor fix ci flake {idx}"),
-            project: None,
-            cwd: None,
-            provider: Some(ProviderKind::Claude),
-        };
-        let payload = serde_json::to_string(&req).unwrap();
-        futs.push(tokio::spawn(async move {
-            http_request(addr, "POST", "/v1/dispatch", Some(&payload)).await
-        }));
-    }
-    for fut in futs {
-        let (status, _) = fut.await.unwrap();
-        assert_eq!(status, 200);
-    }
-
-    let sessions = mock_rex.list_sessions().unwrap();
-    assert_eq!(
-        sessions.len(),
-        1,
-        "concurrent dispatches must create exactly 1 session, got: {sessions:?}"
-    );
-    assert_eq!(sessions[0].windows.len(), 1);
-    assert_eq!(sessions[0].windows[0].block_ids.len(), 3);
-
-    handle.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn ordinary_dispatch_records_work_class_unless_a_provider_is_pinned() {
-    use ProviderKind::{Claude, Codex};
-    enum Expected {
-        Class(&'static str),
-        Pin(ProviderKind),
-    }
-    use Expected::{Class, Pin};
-
-    let home = unique_temp_dir("dispatch-work-class");
-    let state_path = home.join("pool.json");
-    let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None)
-        .with_home_dir(home.to_path_buf())
-        .with_rex_client(Arc::new(MockRexClient::new()));
-    let mut expected = Vec::new();
-    for (prompt, provider, route) in [
-        ("Draft release notes", None, Class("taste")),
-        ("Review the architecture", None, Class("complex")),
-        ("Rename a fixture", None, Class("routine")),
-        ("Draft release notes", Some(Codex), Pin(Codex)),
-        ("Review the architecture", Some(Claude), Pin(Claude)),
-    ] {
-        let task = state
-            .dispatch_task(DispatchRequest {
-                provider,
-                ..dispatch_req(prompt)
-            })
-            .await
-            .unwrap()
-            .task;
-        // The wrapper reads this flag from
-        // the task to constrain the first lease, before any limit is reached.
-        let initial = matches!(route, Pin(_)).then_some(serde_json::Value::Bool(true));
-        assert_eq!(
-            task.facets.get("vapor.initial_provider"),
-            initial.as_ref(),
-            "{prompt}"
-        );
-        assert_eq!(task.facets["vapor.native_auto_review"], true);
-        expected.push((task.id, route));
-    }
-    drop(state);
-
-    let restored =
-        DaemonState::load_or_new(RoutingPolicy::default(), Some(state_path), None).unwrap();
-    for (id, route) in expected {
-        let task = restored.get_task(&id).expect("persisted dispatch task");
-        match route {
-            Class(class) => assert_eq!(
-                task.facets["vapor.routing"]["work_class"], class,
-                "{}",
-                task.prompt
-            ),
-            Pin(provider) => {
-                assert_eq!(task.provider, provider, "{}", task.prompt);
-                assert_eq!(task.facets["vapor.initial_provider"], true);
-                assert!(
-                    !task.facets.contains_key("vapor.routing"),
-                    "{}",
-                    task.prompt
-                );
-            }
-        }
-    }
-    drop(restored);
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-#[tokio::test]
 async fn load_or_new_restores_unexpired_leases_and_recomputes_counts() {
     let dir = unique_temp_dir("lease-restore");
     let state_path = dir.join("pool.json");
@@ -3036,16 +2468,14 @@ async fn load_or_new_restores_unexpired_leases_and_recomputes_counts() {
 }
 
 #[tokio::test]
-async fn projects_and_dispatched_tasks_are_tagged_with_local_host_id() {
+async fn projects_are_tagged_with_local_host_id() {
     let dir = unique_temp_dir("host-tag");
     let repo_dir = dir.join("src").join("alpha");
     std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
 
-    let mock_rex = Arc::new(MockRexClient::new());
-    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+    let state = refusing_state()
         .with_home_dir(dir.to_path_buf())
-        .with_host_id(HostId("studio-m4".to_string()))
-        .with_rex_client(mock_rex);
+        .with_host_id(HostId("studio-m4".to_string()));
 
     let projects = state.list_projects().await;
     assert_eq!(projects.len(), 1);
@@ -3058,33 +2488,6 @@ async fn projects_and_dispatched_tasks_are_tagged_with_local_host_id() {
     assert_eq!(hosts[0]["host_id"], "studio-m4");
     assert_eq!(hosts[0]["project_count"], 1);
     server.abort();
-
-    assert!(
-        state
-            .dispatch_task(DispatchRequest {
-                prompt: "run tests".to_string(),
-                project: None,
-                cwd: None,
-                provider: None,
-                host_id: Some(HostId("another-host".to_string())),
-            })
-            .await
-            .is_err()
-    );
-    assert!(state.list_tasks().is_empty());
-
-    let resp = state
-        .dispatch_task(DispatchRequest {
-            prompt: "@alpha run unit tests".to_string(),
-            project: None,
-            cwd: None,
-            provider: Some(ProviderKind::Claude),
-            host_id: None,
-        })
-        .await
-        .expect("dispatch");
-    assert_eq!(resp.task.host_id, Some(HostId("studio-m4".to_string())));
-
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3216,40 +2619,11 @@ async fn bearer_auth_middleware_protects_v1_http_and_ws_while_leaving_health_ope
     handle.abort();
 }
 
-fn dispatch_req(prompt: &str) -> DispatchRequest {
-    DispatchRequest {
-        host_id: None,
-        prompt: prompt.to_string(),
-        project: Some("vapor".into()),
-        cwd: None,
-        provider: Some(ProviderKind::Claude),
-    }
-}
-
-/// A daemon with a mock Rex and a `~/src/vapor` project to dispatch into.
-fn state_with_project(label: &str, mock: &Arc<MockRexClient>) -> (support::TempDir, DaemonState) {
-    let dir = unique_temp_dir(label);
-    let home = dir.join("home");
-    std::fs::create_dir_all(home.join("src").join("vapor").join(".git")).unwrap();
-    let state = DaemonState::new(RoutingPolicy::default(), None, None)
-        .with_home_dir(home)
-        .with_rex_client(mock.clone());
-    (dir, state)
-}
-
 #[tokio::test]
-async fn a_failed_wrapper_launch_settles_only_the_unattached_dispatched_task() {
-    let (_dir, state) = state_with_project("launch-failure", &Arc::new(MockRexClient::new()));
-    let task = state
-        .dispatch_task(dispatch_req("first"))
-        .await
-        .unwrap()
-        .task;
-    let live = state
-        .dispatch_task(dispatch_req("second"))
-        .await
-        .unwrap()
-        .task;
+async fn a_failed_wrapper_launch_settles_only_the_session_that_never_attached() {
+    let (task, live) = (launching("one", "first"), launching("two", "second"));
+    let mock = Arc::new(MockRexClient::new());
+    let (_dir, state) = state_with("launch-failure", &mock, &[task.clone(), live.clone()]);
     attach(&state, &live, "running").await;
     let (addr, server) = spawn_test_server(state.clone()).await;
     for id in [&task.id, &task.id, &live.id] {
@@ -3336,13 +2710,9 @@ async fn wait_for_title(state: &DaemonState, id: &str, want: &str) {
 #[tokio::test]
 async fn focusing_a_pane_refuses_a_stale_block_or_wrapper() {
     let mock = Arc::new(MockRexClient::new());
-    let (_dir, state) = state_with_project("focus-pane", &mock);
+    let task = launching("one", "review");
+    let (_dir, state) = state_with("focus-pane", &mock, std::slice::from_ref(&task));
     let (addr, server) = spawn_test_server(state.clone()).await;
-    let task = state
-        .dispatch_task(dispatch_req("review"))
-        .await
-        .unwrap()
-        .task;
     let stale = format!("/v1/tasks/{}/focus-pane?block=block%3Aold", task.id);
     let (status, _) = http_request(addr, "POST", &stale, None).await;
     assert_eq!(status, 409);
@@ -3353,10 +2723,10 @@ async fn focusing_a_pane_refuses_a_stale_block_or_wrapper() {
     );
     let (status, _) = http_request(addr, "POST", &format!("{target}&wrapper=stale"), None).await;
     assert_eq!(status, 409);
-    assert!(mock.inner.lock().unwrap().focus_calls.is_empty());
+    assert_eq!(mock.inner.lock().unwrap().focus_calls, 0);
     let (status, body) = http_request(addr, "POST", &target, None).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(mock.inner.lock().unwrap().focus_calls.len(), 1);
+    assert_eq!(mock.inner.lock().unwrap().focus_calls, 1);
     let unscoped = format!("/v1/tasks/{}/focus-pane", task.id);
     for invalid in [unscoped, format!("{target}&block=other")] {
         assert_eq!(http_request(addr, "POST", &invalid, None).await.0, 400);
@@ -3364,26 +2734,13 @@ async fn focusing_a_pane_refuses_a_stale_block_or_wrapper() {
     let competing = claim_existing_pane(&state, task.rex_block.as_deref().unwrap());
     state.adopt_session(competing).await.unwrap();
     assert_eq!(http_request(addr, "POST", &target, None).await.0, 409);
-    assert_eq!(mock.inner.lock().unwrap().focus_calls.len(), 1);
+    assert_eq!(mock.inner.lock().unwrap().focus_calls, 1);
     end_session(&state, "successor");
-    // Rex lost the block, but the task and its old tab survived.
-    {
-        let mut live = mock.inner.lock().unwrap();
-        let window = live
-            .sessions
-            .iter_mut()
-            .flat_map(|s| s.windows.iter_mut())
-            .find(|w| Some(&w.id) == task.rex_window.as_ref())
-            .unwrap();
-        window.block_ids = vec!["block:somebody-else".into()];
-        window.slots.clear();
-    }
+    // Rex lost the block.
+    mock.inner.lock().unwrap().live_blocks = Some(Vec::new());
     let (status, body) = http_request(addr, "POST", &target, None).await;
     assert_eq!(status, 409, "{body}");
-    assert_eq!(mock.inner.lock().unwrap().focus_calls.len(), 2);
-    let (status, _) =
-        http_request(addr, "POST", &format!("/v1/tasks/{}/focus", task.id), None).await;
-    assert_eq!(status, 200, "the app can open a surviving tab");
+    assert_eq!(mock.inner.lock().unwrap().focus_calls, 2);
     server.abort();
     let _ = server.await;
 }
@@ -3407,13 +2764,9 @@ async fn sessions_never_accept_manual_titles() {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
     let mock = Arc::new(MockRexClient::new());
-    let (_dir, state) = state_with_project("automatic-title", &mock);
+    let task = launching("one", "router");
+    let (_dir, state) = state_with("automatic-title", &mock, std::slice::from_ref(&task));
     let app = vapord::http::router_with_auth(state.clone(), Some("fixture-person".into()));
-    let task = state
-        .dispatch_task(dispatch_req("router"))
-        .await
-        .unwrap()
-        .task;
     for body in [r#"{"title":"My name"}"#, r#"{"title":null}"#] {
         let request = Request::builder()
             .method("POST")
@@ -3430,37 +2783,20 @@ async fn sessions_never_accept_manual_titles() {
 #[tokio::test]
 async fn the_first_terminal_topic_names_the_session() {
     let mock = Arc::new(MockRexClient::new());
-    let (_dir, state) = state_with_project("rename", &mock);
-
-    // The launch slug and request fallback agree before the first terminal topic.
-    let task = state
-        .dispatch_task(dispatch_req("fix-router-lint"))
-        .await
-        .unwrap()
-        .task;
-    assert_eq!(task.title, "fix-router-lint");
+    // The start of the prompt is the title until the client names its topic.
+    let task = launching("one", "Fix the lint of the router");
+    let (_dir, state) = state_with("rename", &mock, std::slice::from_ref(&task));
     attach(&state, &task, "sess-rename").await;
 
     // The client's own name and an empty title say nothing about the work.
     report_title(&state, "sess-rename", "Claude Code");
     report_title(&state, "sess-rename", "");
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(state.get_task(&task.id).unwrap().title, "fix-router-lint");
+    settle().await;
+    assert_eq!(state.get_task(&task.id).unwrap().title, task.title);
 
     // A real title renames the task.
     report_title(&state, "sess-rename", "Router lint cleanup");
     wait_for_title(&state, &task.id, "Router lint cleanup").await;
-}
-
-#[tokio::test]
-async fn mission_dispatch_records_intent_before_rex_can_start_a_process() {
-    let mock = Arc::new(MockRexClient::new());
-    let (_home, state) = state_with_project("mission-launch", &mock);
-    mock.inner.lock().unwrap().inspect_launch = Some(state.vapor_store().unwrap());
-    state
-        .dispatch_task(dispatch_req("review the project"))
-        .await
-        .unwrap();
 }
 
 /// A command approval of the wrapper session `session`, under review.
@@ -3481,730 +2817,6 @@ fn reviewing(session: &str) -> vapor_proto::ApprovalRecord {
         requested_at_secs: 1_765_000_000,
         decided_at_secs: None,
     }
-}
-
-/// A pid no process holds: a child that already exited and was reaped.
-fn dead_pid() -> u32 {
-    let mut child = std::process::Command::new("true").spawn().unwrap();
-    let pid = child.id();
-    child.wait().unwrap();
-    pid
-}
-
-#[tokio::test]
-async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
-    for opened in [None, Some(false), Some(true)] {
-        let mock = Arc::new(MockRexClient::new());
-        let (_dir, state) = state_with_project("resume-lost-receipt", &mock);
-        let id = "0f8e6c1a-1111-4222-8333-444455556666";
-        // Keep the opening request and pane slug identical through the failed
-        // lookup. Publish a different title during a successful lookup below.
-        let original = state
-            .dispatch_task(dispatch_req("resume-me"))
-            .await
-            .unwrap()
-            .task;
-        state
-            .attach_task(
-                &original.id,
-                AttachTaskRequest {
-                    native_session_id: Some(id.into()),
-                    pid: dead_pid(),
-                    host_id: Some(state.host_id().clone()),
-                    session_id: SessionId("original".into()),
-                    account_id: AccountId("claude:work".into()),
-                    rex_block: None,
-                },
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
-        {
-            let mut rex = mock.inner.lock().unwrap();
-            rex.sessions.clear();
-            rex.reject_new_session = opened.is_none();
-            rex.lose_resume_reply = opened;
-        }
-        let (addr, server) = spawn_test_server(state.clone()).await;
-        let path = format!("/v1/tasks/{}/resume", original.id);
-        let (status, body) = http_request(addr, "POST", &path, None).await;
-        assert_eq!(status, 502, "opened={opened:?}: {body}");
-        let retained = state.get_task(&original.id).unwrap();
-        assert_eq!(retained.resumable_conversation(), Some(id));
-        assert_eq!(retained.title, "resume-me");
-        let pending = state
-            .list_tasks()
-            .into_iter()
-            .find(|t| t.id != original.id)
-            .unwrap();
-        assert!(!pending.has_launch_evidence());
-        assert_eq!(pending.resumable_conversation(), None);
-        if opened.is_some() {
-            assert_eq!(pending.state, TaskState::Launching);
-            mock.inner.lock().unwrap().resume_lookup_unavailable = true;
-            let (status, _) = http_request(addr, "POST", &path, None).await;
-            assert_eq!(status, 502);
-            assert_eq!(state.list_tasks().len(), 2);
-            // A lookup that Rex can't answer leaves the original as it was.
-            let current = state.get_task(&original.id).unwrap();
-            assert_eq!(unnamed(current), unnamed(retained));
-            mock.inner.lock().unwrap().resume_lookup_unavailable = false;
-        } else {
-            assert_eq!(pending.state, TaskState::Failed);
-            mock.inner.lock().unwrap().reject_new_session = false;
-        }
-        // Either entry point can retry. An uncertain attempt must not open
-        // a second pane when the first one is present.
-        let native = format!("/v1/tasks/{id}/resume");
-        let receipt = (opened == Some(true)).then(|| {
-            let (started, begun) = tokio::sync::oneshot::channel();
-            let (release, finish) = std::sync::mpsc::channel();
-            mock.inner.lock().unwrap().inspect_receipt = Some((started, finish));
-            (begun, release)
-        });
-        let rename = async {
-            if let Some((begun, release)) = receipt {
-                // Rex is checking the pane with the old record in hand. Wait
-                // for the new topic to reach the list before it answers.
-                begun.await.unwrap();
-                let mut updates = state.subscribe();
-                report_title(&state, "original", "Resume queue");
-                while state.get_task(&original.id).unwrap().title != "Resume queue" {
-                    updates.recv().await.unwrap();
-                }
-                release.send(()).unwrap();
-            }
-        };
-        let (first, second, renamed) = tokio::join!(
-            http_request(addr, "POST", &native, None),
-            http_request(addr, "POST", &path, None),
-            tokio::time::timeout(Duration::from_secs(5), rename),
-        );
-        renamed.expect("Rex must check the existing pane while naming finishes");
-        for (status, body) in [&first, &second] {
-            assert_eq!(*status, 200, "{body}");
-        }
-        let response = |body: &str| {
-            serde_json::from_str::<vapor_proto::ResumeTaskResponse>(body)
-                .unwrap()
-                .task
-        };
-        let resumed = response(&first.1);
-        assert!(resumed.has_launch_evidence());
-        assert_eq!(resumed.id, response(&second.1).id);
-        assert_eq!(pending.id == resumed.id, opened == Some(true));
-        assert_eq!(mock.inner.lock().unwrap().sessions.len(), 1);
-        let closed = state.get_task(&original.id).unwrap();
-        assert_eq!(closed.state, TaskState::Exited);
-        if opened == Some(true) {
-            assert_eq!(closed.title, "Resume queue");
-            let saved = state.vapor_store().unwrap().get_task(&original.id).unwrap();
-            assert_eq!(saved.unwrap().title, closed.title);
-        } else {
-            assert_eq!(closed.title, "resume-me");
-            let retired = state.get_task(&pending.id).unwrap();
-            assert_eq!(retired.state, TaskState::Failed);
-            assert_eq!(retired.resumable_conversation(), None);
-            let late = state
-                .attach_task(
-                    &retired.id,
-                    AttachTaskRequest {
-                        native_session_id: Some(id.into()),
-                        pid: std::process::id(),
-                        host_id: Some(state.host_id().clone()),
-                        session_id: SessionId("too-late".into()),
-                        account_id: AccountId("claude:work".into()),
-                        rex_block: Some("delayed".into()),
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(
-                late.is_none(),
-                "a delayed wrapper cannot start a second conversation"
-            );
-        }
-        // An acknowledged pane can exit before the wrapper registers.
-        // Asking through either name must then reach one live replacement.
-        mock.inner
-            .lock()
-            .unwrap()
-            .exited
-            .push(resumed.rex_block.clone().unwrap());
-        let (status, body) = http_request(addr, "POST", &path, None).await;
-        assert_eq!(status, 200, "{body}");
-        let fresh = response(&body);
-        assert_ne!(fresh.id, resumed.id);
-        assert!(fresh.has_launch_evidence());
-        assert_eq!(
-            state.get_task(&resumed.id).unwrap().state,
-            TaskState::Exited
-        );
-        for retry in [&native, &path] {
-            let (status, body) = http_request(addr, "POST", retry, None).await;
-            assert_eq!(status, 200, "{body}");
-            assert_eq!(response(&body).id, fresh.id);
-        }
-        assert_eq!(mock.inner.lock().unwrap().sessions.len(), 2);
-        server.abort();
-        let _ = server.await;
-    }
-}
-
-async fn assert_resume_saved(state: &DaemonState, resumed: &TaskRecord) {
-    // The response already commits the launch. Only the automatic title and its
-    // update time can change while the two reads are in flight.
-    fn launch(mut task: TaskRecord) -> TaskRecord {
-        task.title.clear();
-        task.updated_at_secs = 0;
-        task
-    }
-
-    let db = state.vapor_store().unwrap();
-    let expected = launch(resumed.clone());
-    let read = || {
-        let saved = db.get_task(&resumed.id).unwrap().unwrap();
-        let live = state.get_task(&resumed.id).unwrap();
-        assert_eq!(launch(saved.clone()), expected);
-        assert_eq!(launch(live.clone()), expected);
-        (saved, live)
-    };
-    let (mut saved, mut live) = read();
-    // Naming publishes to the session list before its SQLite write finishes.
-    // Let the writer finish on its own, then compare every field.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while saved != live {
-            tokio::task::yield_now().await;
-            (saved, live) = read();
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("resume did not persist: saved {saved:?}, live {live:?}"));
-}
-
-#[tokio::test]
-async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
-    let (_dir, state) = state_with_project("resume-lost", &Arc::new(MockRexClient::new()));
-    let conversation = "0f8e6c1a-1111-4222-8333-444455556666";
-    let lost = state
-        .dispatch_task(dispatch_req("train the model"))
-        .await
-        .unwrap()
-        .task;
-    let plain = state
-        .dispatch_task(dispatch_req("no conversation reported"))
-        .await
-        .unwrap()
-        .task;
-    for (task, native) in [(&lost, Some(conversation)), (&plain, None)] {
-        state
-            .attach_task(
-                &task.id,
-                AttachTaskRequest {
-                    native_session_id: native.map(str::to_owned),
-                    pid: dead_pid(),
-                    host_id: Some(state.host_id().clone()),
-                    session_id: SessionId(format!("sess-{}", task.id)),
-                    account_id: AccountId("claude:work".into()),
-                    rex_block: None,
-                },
-            )
-            .await
-            .unwrap()
-            .expect("task exists");
-    }
-
-    // Naming changes updated_at_secs, which seeds the resume ID. Let it finish
-    // before each failure so the two reads agree even across a second boundary.
-    wait_for_title(&state, &lost.id, &lost.prompt).await;
-    // The machine went down: both wrappers are gone.
-    assert_eq!(state.reap_dead_tasks().await.unwrap(), 2);
-    let failed = state.get_task(&lost.id).unwrap();
-    assert_eq!(failed.state, TaskState::Failed);
-    assert_eq!(failed.resumable_conversation(), Some(conversation));
-    assert!(failed.headline.contains("vapor sessions resume"));
-    assert_eq!(
-        state.get_task(&plain.id).unwrap().headline,
-        "Session ended unexpectedly"
-    );
-
-    let (addr, server) = spawn_test_server(state.clone()).await;
-    let path = format!("/v1/tasks/{}/resume", lost.id);
-    let (status, body) = http_request(addr, "POST", &path, None).await;
-    assert_eq!(status, 200, "{body}");
-    let resumed = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body)
-        .unwrap()
-        .task;
-    assert_eq!(
-        resumed.id,
-        format!("{}-resume-{}", lost.id, failed.updated_at_secs)
-    );
-    assert_eq!(resumed.provider, ProviderKind::Claude);
-    assert_eq!(resumed.cwd, failed.cwd);
-    // Only a host-issued attempt can rely on registration before launch.
-    assert!(resumed.resumes_native_conversation());
-    for suffix in ["+1", "01", "1-resume-1", "18446744073709551616", ""] {
-        let mut malformed = resumed.clone();
-        malformed.id = format!("{}-resume-{suffix}", lost.id);
-        assert!(!malformed.resumes_native_conversation(), "{suffix:?}");
-    }
-    let mut old = resumed.clone();
-    old.facets
-        .get_mut(vapor_proto::RESUME_FACET)
-        .unwrap()
-        .as_object_mut()
-        .unwrap()
-        .remove("register_before_start");
-    assert!(!old.resumes_native_conversation());
-    assert_eq!(
-        resumed.facets[vapor_proto::RESUME_FACET],
-        serde_json::json!({"from": lost.id, "id": conversation, "account_id": "claude:work", "register_before_start": true})
-    );
-    assert_eq!(
-        resumed.facets[vapor_proto::NATIVE_SESSION_FACET]["id"],
-        conversation,
-        "a resume that never starts can itself be resumed"
-    );
-    assert_resume_saved(&state, &resumed).await;
-    let settled = state.get_task(&lost.id).unwrap();
-    assert_eq!(settled.state, TaskState::Exited);
-    assert_eq!(settled.headline, format!("Resumed as {}", resumed.id));
-
-    // Asking again answers with the same session; one without a conversation is refused.
-    let (status, body) = http_request(addr, "POST", &path, None).await;
-    assert_eq!(status, 200, "{body}");
-    let again = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body).unwrap();
-    assert_eq!(again.task.id, resumed.id);
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        &format!("/v1/tasks/{}/resume", plain.id),
-        None,
-    )
-    .await;
-    assert_eq!(status, 409);
-    // The refusal names the way to open that conversation anyway.
-    assert!(
-        body.contains("vapor claude --resume <conversation-id>"),
-        "{body}"
-    );
-    let (status, _) = http_request(addr, "POST", "/v1/tasks/nope/resume", None).await;
-    assert_eq!(status, 404);
-    assert_eq!(
-        state
-            .list_tasks()
-            .iter()
-            .filter(|t| t.id.contains("-resume-"))
-            .count(),
-        1,
-        "one resumed session"
-    );
-
-    wait_for_title(&state, &resumed.id, &resumed.prompt).await;
-    // The resumed session's wrapper could not start: it can be resumed in turn.
-    let (status, _) = http_request(
-        addr,
-        "POST",
-        &format!("/v1/tasks/{}/launch-failed", resumed.id),
-        None,
-    )
-    .await;
-    assert_eq!(status, 204);
-    let stalled = state.get_task(&resumed.id).unwrap();
-    assert_eq!(stalled.state, TaskState::Failed);
-    assert_eq!(stalled.resumable_conversation(), Some(conversation));
-    assert!(
-        stalled.headline.contains("Could not resume"),
-        "{}",
-        stalled.headline
-    );
-    let retry = format!("/v1/tasks/{}/resume", resumed.id);
-    let ((status, body), (other_status, other_body)) = tokio::join!(
-        http_request(addr, "POST", &retry, None),
-        http_request(addr, "POST", &retry, None),
-    );
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(other_status, 200, "{other_body}");
-    let retried = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body)
-        .unwrap()
-        .task;
-    let other = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&other_body)
-        .unwrap()
-        .task;
-    assert_eq!(other.id, retried.id);
-    assert_eq!(
-        state
-            .list_tasks()
-            .iter()
-            .filter(|task| task.id.contains("-resume-"))
-            .count(),
-        2,
-        "one replacement for each of the two failed wrappers"
-    );
-    assert_ne!(
-        retried.id, stalled.id,
-        "a failed wrapper cannot resume itself"
-    );
-    assert_eq!(retried.state, TaskState::Launching);
-    assert_eq!(
-        retried.facets[vapor_proto::RESUME_FACET]["from"],
-        stalled.id
-    );
-    let mut suffix = stalled.updated_at_secs;
-    if format!("{}-resume-{suffix}", lost.id) == stalled.id {
-        suffix = suffix.wrapping_add(1);
-    }
-    assert_eq!(retried.id, format!("{}-resume-{suffix}", lost.id));
-
-    // The next wrapper claims its resume, then fails before spawning Claude.
-    // The pane survives. The original session ID must follow this lost claim
-    // once and both callers must see the same new attempt.
-    state
-        .attach_task(
-            &retried.id,
-            AttachTaskRequest {
-                native_session_id: Some(conversation.into()),
-                pid: dead_pid(),
-                host_id: Some(state.host_id().clone()),
-                session_id: SessionId("sess-resume-before-spawn".into()),
-                account_id: AccountId("claude:work".into()),
-                rex_block: None,
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    state.task_launch_failed(retried.id.clone()).await.unwrap();
-    assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
-    let claimed = state.get_task(&retried.id).unwrap();
-    assert_eq!(claimed.resumable_conversation(), Some(conversation));
-    let (one, two) = tokio::join!(state.resume_task(&lost.id), state.resume_task(&retried.id));
-    let next = one.unwrap().unwrap();
-    assert_ne!(next.id, retried.id);
-    assert_eq!(next.id, two.unwrap().unwrap().id);
-    assert_eq!(next.state, TaskState::Launching);
-    assert_eq!(next.facets[vapor_proto::RESUME_FACET]["from"], retried.id);
-
-    // A session that ended on its own with an error was not lost.
-    let ended = state
-        .dispatch_task(dispatch_req("exits with an error"))
-        .await
-        .unwrap()
-        .task;
-    state
-        .attach_task(
-            &ended.id,
-            AttachTaskRequest {
-                native_session_id: Some(conversation.into()),
-                pid: std::process::id(),
-                host_id: Some(state.host_id().clone()),
-                session_id: SessionId("sess-ended".into()),
-                account_id: AccountId("claude:work".into()),
-                rex_block: None,
-            },
-        )
-        .await
-        .unwrap();
-    state.emit_event(PoolEvent::SessionEnded {
-        session_id: SessionId("sess-ended".into()),
-        account_id: AccountId("claude:work".into()),
-        provider: ProviderKind::Claude,
-        cwd: "/tmp".into(),
-        exit_code: 1,
-        transcript_path: None,
-        duration_secs: 1,
-    });
-    let ended = state.get_task(&ended.id).unwrap();
-    assert_eq!(ended.state, TaskState::Failed);
-    assert_eq!(ended.resumable_conversation(), None);
-    server.abort();
-    let _ = server.await;
-}
-
-/// Writes a transcript of Claude conversation `id` that ran in `cwd` under `profile`,
-/// last written at `secs`.
-fn claude_transcript(profile: &std::path::Path, cwd: &str, id: &str, secs: u64) {
-    let path = vapor_providers::claude::conversation_path(profile, cwd, id);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &path,
-        format!("{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"sessionId\":\"{id}\"}}\n"),
-    )
-    .unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
-        .unwrap();
-}
-
-#[tokio::test]
-async fn a_conversation_started_outside_vapor_resumes_by_its_id_in_a_new_pane() {
-    let mock = Arc::new(MockRexClient::new());
-    let (dir, state) = state_with_project("resume-untracked", &mock);
-    let project = dir.join("home").join("src").join("vapor");
-    let cwd = project.to_str().unwrap();
-    let conversation = "0f8e6c1a-1111-4222-8333-444455556666";
-    // Two Claude harnesses keep a copy; the second wrote to it last.
-    for (name, secs) in [("a", 100), ("b", 200)] {
-        let profile = dir.join(name);
-        claude_transcript(&profile, cwd, conversation, secs);
-        let mut account = make_account(&format!("claude:{name}"), ProviderKind::Claude);
-        account.config_dir = Some(profile.to_string_lossy().into_owned());
-        state.upsert_account(account).await.unwrap();
-    }
-
-    let (addr, server) = spawn_test_server(state.clone()).await;
-    let path = format!("/v1/tasks/{conversation}/resume");
-    let (status, body) = http_request(addr, "POST", &path, None).await;
-    assert_eq!(status, 200, "{body}");
-    let resumed = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body)
-        .unwrap()
-        .task;
-    assert_eq!(resumed.id, format!("resume-{conversation}-200"));
-    assert_eq!(resumed.provider, ProviderKind::Claude);
-    assert_eq!(resumed.cwd, cwd, "the folder its transcript recorded");
-    assert!(resumed.rex_block.is_some(), "it opened in its own pane");
-    assert!(
-        mock.inner
-            .lock()
-            .unwrap()
-            .sessions
-            .iter()
-            .any(|s| s.cwd.as_deref() == Some(cwd)),
-        "the pane opened in the recorded folder"
-    );
-    assert_eq!(
-        resumed.facets[vapor_proto::RESUME_FACET],
-        serde_json::json!({"from": conversation, "id": conversation, "account_id": "claude:b"})
-    );
-    assert_resume_saved(&state, &resumed).await;
-
-    // Asking again answers with the session already open for it.
-    let (status, body) = http_request(addr, "POST", &path, None).await;
-    assert_eq!(status, 200, "{body}");
-    let again = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body).unwrap();
-    assert_eq!(again.task.id, resumed.id);
-    assert_eq!(
-        state
-            .list_tasks()
-            .iter()
-            .filter(|t| t.id.starts_with("resume-"))
-            .count(),
-        1
-    );
-
-    // A conversation no profile keeps is not found, and the answer says where Vapor looked.
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        "/v1/tasks/0f8e6c1a-9999-4222-8333-444455556666/resume",
-        None,
-    )
-    .await;
-    assert_eq!(status, 404);
-    assert!(body.contains("every Claude harness"), "{body}");
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn concurrent_resumes_of_a_default_profile_conversation_open_once() {
-    let mock = Arc::new(MockRexClient::new());
-    let (dir, state) = state_with_project("resume-concurrent-default", &mock);
-    let home = dir.join("home");
-    let project = home.join("src").join("vapor");
-    let cwd = project.to_str().unwrap();
-    let id = "0f8e6c1a-1111-4222-8333-444455556666";
-    claude_transcript(&home.join(".claude"), cwd, id, 100);
-    let mut account = make_account("claude:local", ProviderKind::Claude);
-    account.config_dir = Some(dir.join("local-claude").to_string_lossy().into_owned());
-    state.upsert_account(account).await.unwrap();
-    let (addr, server) = spawn_test_server(state.clone()).await;
-    let path = format!("/v1/tasks/{id}/resume");
-    let (first, second) = tokio::join!(
-        http_request(addr, "POST", &path, None),
-        http_request(addr, "POST", &path, None),
-    );
-    assert_eq!(first.0, 200, "{}", first.1);
-    assert_eq!(second.0, 200, "{}", second.1);
-    let task_id = |body: &str| {
-        serde_json::from_str::<vapor_proto::ResumeTaskResponse>(body)
-            .unwrap()
-            .task
-            .id
-    };
-    assert_eq!(task_id(&first.1), task_id(&second.1));
-    assert_eq!(
-        state
-            .list_tasks()
-            .iter()
-            .filter(|task| task.id.starts_with("resume-"))
-            .count(),
-        1
-    );
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn rejected_native_resume_withdraws_the_staged_copy_and_allows_a_retry() {
-    let mock = Arc::new(MockRexClient::new());
-    mock.inner.lock().unwrap().reject_new_session = true;
-    let (dir, state) = state_with_project("resume-rejected-default", &mock);
-    let home = dir.join("home");
-    let project = home.join("src").join("vapor");
-    let cwd = project.to_str().unwrap();
-    let id = "0f8e6c1a-1111-4222-8333-444455556666";
-    claude_transcript(&home.join(".claude"), cwd, id, 100);
-    let enrolled = dir.join("local-claude");
-    let mut account = make_account("claude:local", ProviderKind::Claude);
-    account.config_dir = Some(enrolled.to_string_lossy().into_owned());
-    state.upsert_account(account).await.unwrap();
-    let (addr, server) = spawn_test_server(state.clone()).await;
-    let path = format!("/v1/tasks/{id}/resume");
-    let (status, body) = http_request(addr, "POST", &path, None).await;
-    assert_eq!(status, 502, "{body}");
-    let placed = vapor_providers::claude::conversation_path(&enrolled, cwd, id);
-    assert!(!placed.exists());
-    mock.inner.lock().unwrap().reject_new_session = false;
-    let (status, body) = http_request(addr, "POST", &path, None).await;
-    assert_eq!(status, 200, "{body}");
-    assert!(
-        placed.is_file(),
-        "the accepted launch retains its staged copy"
-    );
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn native_resume_recovers_after_a_missing_rex_reply() {
-    for pane_opened in [false, true] {
-        let mock = Arc::new(MockRexClient::new());
-        mock.inner.lock().unwrap().lose_resume_reply = Some(pane_opened);
-        let (dir, state) = state_with_project("resume-unconfirmed", &mock);
-        let home = dir.join("home");
-        let project = home.join("src").join("vapor");
-        let cwd = project.to_str().unwrap();
-        let id = "0f8e6c1a-1111-4222-8333-444455556666";
-        claude_transcript(&home.join(".claude"), cwd, id, 100);
-        let mut account = make_account("claude:local", ProviderKind::Claude);
-        account.config_dir = Some(dir.join("local-claude").to_string_lossy().into_owned());
-        state.upsert_account(account).await.unwrap();
-        let (addr, server) = spawn_test_server(state.clone()).await;
-        let path = format!("/v1/tasks/{id}/resume");
-        let (status, body) = http_request(addr, "POST", &path, None).await;
-        assert_eq!(status, 502, "{body}");
-        let pending = state
-            .list_tasks()
-            .into_iter()
-            .find(|task| task.state == TaskState::Launching)
-            .unwrap();
-        assert!(pending.rex_block.is_none());
-
-        mock.inner.lock().unwrap().resume_lookup_unavailable = true;
-        let (status, body) = http_request(addr, "POST", &path, None).await;
-        assert_ne!(status, 200, "{body}");
-        assert_eq!(
-            state.get_task(&pending.id).unwrap().state,
-            TaskState::Launching
-        );
-        mock.inner.lock().unwrap().resume_lookup_unavailable = false;
-
-        let (status, body) = http_request(addr, "POST", &path, None).await;
-        assert_eq!(
-            status, 200,
-            "pane opened before timeout={pane_opened}: {body}"
-        );
-        let resumed: vapor_proto::ResumeTaskResponse = serde_json::from_str(&body).unwrap();
-        assert_eq!(resumed.task.id == pending.id, pane_opened);
-        assert_eq!(resumed.task.rex_block.as_deref(), Some("rex-blk-1"));
-        assert_eq!(mock.inner.lock().unwrap().sessions.len(), 1);
-
-        if pane_opened {
-            let copied = "55555555-aaaa-4222-8333-444455556666";
-            let mut owner = AttachTaskRequest {
-                pid: std::process::id(),
-                host_id: Some(state.host_id().clone()),
-                session_id: SessionId("first-wrapper".into()),
-                account_id: AccountId("claude:local".into()),
-                rex_block: Some("rex-blk-1".into()),
-                native_session_id: Some(copied.into()),
-            };
-            assert!(
-                state
-                    .attach_task(&pending.id, owner.clone())
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-            owner.session_id = SessionId("competing-wrapper".into());
-            assert!(
-                state
-                    .attach_task(&pending.id, owner)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-        }
-        if !pane_opened {
-            // A wrapper from an already retired launch can reach the daemon late.
-            let req = AttachTaskRequest {
-                pid: std::process::id(),
-                host_id: Some(state.host_id().clone()),
-                session_id: SessionId("late-wrapper".into()),
-                account_id: AccountId("claude:local".into()),
-                rex_block: Some("late-block".into()),
-                native_session_id: Some(id.into()),
-            };
-            assert!(state.attach_task(&pending.id, req).await.unwrap().is_none());
-            assert_eq!(
-                state.get_task(&pending.id).unwrap().state,
-                TaskState::Failed
-            );
-        }
-        server.abort();
-        let _ = server.await;
-    }
-}
-
-#[tokio::test]
-async fn native_resume_retries_when_the_acknowledged_wrapper_exits_before_registering() {
-    let mock = Arc::new(MockRexClient::new());
-    let (dir, state) = state_with_project("resume-exited-before-attach", &mock);
-    let home = dir.join("home");
-    let project = home.join("src").join("vapor");
-    let id = "0f8e6c1a-1111-4222-8333-444455556666";
-    claude_transcript(&home.join(".claude"), project.to_str().unwrap(), id, 100);
-    state
-        .upsert_account(make_account("claude:local", ProviderKind::Claude))
-        .await
-        .unwrap();
-    let (addr, server) = spawn_test_server(state.clone()).await;
-    let path = format!("/v1/tasks/{id}/resume");
-    let (status, body) = http_request(addr, "POST", &path, None).await;
-    assert_eq!(status, 200, "{body}");
-    let before: vapor_proto::ResumeTaskResponse = serde_json::from_str(&body).unwrap();
-    assert!(before.task.session_id.is_none());
-    mock.inner
-        .lock()
-        .unwrap()
-        .exited
-        .push(before.task.rex_block.unwrap());
-
-    let (status, body) = http_request(addr, "POST", &path, None).await;
-    assert_eq!(status, 200, "{body}");
-    let after: vapor_proto::ResumeTaskResponse = serde_json::from_str(&body).unwrap();
-    assert_ne!(before.task.id, after.task.id);
-    assert_eq!(
-        state.get_task(&before.task.id).unwrap().state,
-        TaskState::Failed
-    );
-    server.abort();
-    let _ = server.await;
 }
 
 /// A limit a session reports keeps its harness out of routing until the reset its meters
