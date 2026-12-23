@@ -63,7 +63,7 @@ def used_up(home):
     home.check(not home.calls("prompt"), "a client got the prompt although its login is used up")
 
 
-@journey("prompt.start-once", "screen.restart", limit=120)
+@journey("prompt.start", "screen.restart", limit=120)
 def two_enters(home):
     """The second Enter comes before the first one is answered. Then the screen ends with a prompt that wasn't sent."""
     home.login("claude")
