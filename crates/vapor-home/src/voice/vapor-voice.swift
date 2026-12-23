@@ -253,8 +253,12 @@ func listen(_ path: String?, _ orders: AsyncStream<Order>, _ changed: @escaping 
     let transcriber = DictationTranscriber(locale: locale, preset: .progressiveLongDictation)
     try await fetch(transcriber, locale, orders)
 
-    let formats = [transcriber]
-    guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: formats)
+    // Alone, the recognizer writes "no" or "yes" where nobody speaks after a pause, and Enter
+    // would start with that. A Mac without the detector goes on without it, and loads nothing.
+    let detector = SpeechDetector()
+    var modules: [any SpeechModule] = [transcriber]
+    if await AssetInventory.status(forModules: [detector]) == .installed { modules.append(detector) }
+    guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules)
     else { throw Why.other }
     let (input, feed) = AsyncStream<AnalyzerInput>.makeStream()
     let ear = Ear(format, feed)
@@ -269,7 +273,7 @@ func listen(_ path: String?, _ orders: AsyncStream<Order>, _ changed: @escaping 
             }
         } catch { fail(error) }
     }
-    let analyzer = SpeechAnalyzer(modules: [transcriber])
+    let analyzer = SpeechAnalyzer(modules: modules)
     let context = AnalysisContext()
     context.contextualStrings[.general] = names
     try await analyzer.setContext(context)
@@ -278,7 +282,8 @@ func listen(_ path: String?, _ orders: AsyncStream<Order>, _ changed: @escaping 
     var open = true
     /// The last syllable may still be on its way from the microphone.
     func close() async {
-        if open { try? await Task.sleep(for: .milliseconds(150)) }
+        guard open else { return }
+        try? await Task.sleep(for: .milliseconds(150))
         sound.close()
         open = false
     }
