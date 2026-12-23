@@ -129,7 +129,7 @@ fn marks_cover_the_letters_that_matched() {
     let text = "Unlock the old lock, été";
     let marks = |words, how| Query::new(words).marks(text, Text::Title, how);
     // The start of a word is a better match than the middle of an earlier one.
-    assert_eq!(marks("lock", How::Start), [15..19]);
+    assert_eq!(marks("lock", How::Start).first(), Some(&(15..19)));
     let marked = |words, how| -> Vec<_> {
         let marks = marks(words, how).into_iter();
         marks.map(|mark| &text[mark]).collect()

@@ -238,19 +238,20 @@ impl Word {
                 break;
             }
         }
+        let mut marks = Vec::new();
         if let Some(end) = inside {
             let from = end - self.letters.len();
-            return vec![letters[from].0.start..letters[end - 1].0.end];
+            marks.push(letters[from].0.start..letters[end - 1].0.end);
+            return marks;
         }
         if !apart || !self.may_stand_apart(kind) {
-            return Vec::new();
+            return marks;
         }
         // Back from the letter that completed the word.
         let mut want = whole;
         let end = letters
             .iter()
             .position(|(_, could_be)| could_be & want != 0);
-        let mut marks = Vec::new();
         for (at, could_be) in letters[..end.map_or(0, |end| end + 1)].iter().rev() {
             if could_be & want != 0 {
                 marks.push(at.clone());

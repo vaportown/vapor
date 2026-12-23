@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use crate::sample::{self, NOW, busy};
+use crate::sample::{NOW, busy};
 use proptest::prelude::*;
 
 fn cx(width: u16) -> Cx {
@@ -188,10 +188,9 @@ fn a_yes_to_summaries_needs_a_look_at_what_it_means() {
     let did = part.tap(&offer, &home, &cx(75));
     assert_ne!(asks(&did), Some(&on));
     let text = draw(&part, &home, 75);
-    assert!(
-        text.contains("at most 20 cents a day at API prices"),
-        "{text}"
-    );
+    let words: Vec<_> = text.split_whitespace().collect();
+    let means = "your Claude logins pay: at most 20 cents a day at API prices.";
+    assert!(words.join(" ").contains(means), "{text}");
     let did = part.tap(&offer, &home, &cx(75));
     assert_eq!(asks(&did), Some(&on));
     for summaries in [Summaries::Off, Summaries::On] {
@@ -243,6 +242,6 @@ fn what_the_person_folded_survives_a_restart() {
     after.restore(part.save());
     assert_eq!((after.by_time, &after.turned), (true, &part.turned));
     assert_eq!(after.turned.len(), 1);
-    after.restore(sample::quiet().version.into());
+    after.restore(Value::Null);
     assert!(!after.by_time);
 }
