@@ -6,17 +6,22 @@
 //! so the way back leads to the same model at the same level. Only the person changes it.
 
 use super::running::Kept;
-use super::{PtySessionRunner, RunnerConfig, mode};
+use super::{
+    AdmissionResult, InputRouter, LivePty, NextConversation, PtySessionRunner, ResumeConversation,
+    RunnerConfig, SharedPtyWriter, mode,
+};
 use crate::autopilot::AddedAnswerer;
 use portable_pty::CommandBuilder;
+use std::io::{self, Write};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use vapor_core::contracts::{PoolTransport, SpawnSpec};
 use vapor_core::strength;
 use vapor_proto::dispatch::{Launched, Started};
 use vapor_proto::home::Client;
 use vapor_proto::settings::Quality;
-use vapor_proto::{AccountId, AccountRecord, ProviderKind, TaskRecord};
+use vapor_proto::{AccountId, AccountRecord, Lease, ProviderKind, TaskRecord};
 use vapor_providers::claude_running::Running;
 use vapor_providers::model_cache::{self, Lists};
 use vapor_providers::rex_recovery::Options;
@@ -82,7 +87,51 @@ pub(super) fn asks_first(spec: &mut SpawnSpec, provider: ProviderKind, goes_on: 
     }
 }
 
+/// How long the person's keys wait at most for a client that starts once more.
+const PATIENCE: Duration = Duration::from_secs(8);
+
+/// Keeps what the person types until it is clear which client gets it.
+#[derive(Clone, Default)]
+struct Meanwhile(Arc<Mutex<(Vec<u8>, Option<SharedPtyWriter>)>>);
+
+impl Meanwhile {
+    fn goes_to(&self, client: SharedPtyWriter) {
+        if let Ok(mut held) = self.0.lock() {
+            let _ = type_into(&client, &std::mem::take(&mut held.0));
+            held.1 = Some(client);
+        }
+    }
+}
+
+impl Write for Meanwhile {
+    fn write(&mut self, keys: &[u8]) -> io::Result<usize> {
+        let mut held = self.0.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+        match &held.1 {
+            Some(client) => type_into(client, keys)?,
+            None => held.0.extend_from_slice(keys),
+        }
+        Ok(keys.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn type_into(client: &SharedPtyWriter, keys: &[u8]) -> io::Result<()> {
+    let mut client = client.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+    client.write_all(keys)?;
+    client.flush()
+}
+
 impl RunnerConfig {
+    /// Whether the person picks the conversation in Claude Code's own list.
+    pub(super) fn picks_in_a_list(&self) -> bool {
+        self.provider == ProviderKind::Claude
+            && !claude::prints(&self.extra_args)
+            && claude::opens_its_list(&self.extra_args)
+    }
+
     /// Goes on with what the person chose for this session, as its record has it.
     pub(crate) fn take_choice(
         &mut self,
@@ -225,12 +274,101 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if let Some(resume) = self.starts_from()
             && let Ok(login) = self.find_account(&resume.account)
         {
-            self.follow(&login, &resume.id, u64::MAX);
-            let kind = self.config.provider;
-            let typed = &self.config.extra_args[self.config.saved_args..];
-            let was = self.kept.borrow().get(&kind).cloned().unwrap_or_default();
-            self.settle(kind, &was, Kept::typed(kind, typed).or(was.clone()));
+            self.goes_on_as_in(&login, &resume.id);
         }
+    }
+
+    /// What a conversation ran with counts for the session that opens it, beside what the person
+    /// typed at this start.
+    fn goes_on_as_in(&self, login: &AccountRecord, id: &str) {
+        self.follow(login, id, u64::MAX);
+        let kind = self.config.provider;
+        let typed = &self.config.extra_args[self.config.saved_args..];
+        let was = self.kept.borrow().get(&kind).cloned().unwrap_or_default();
+        self.settle(kind, &was, Kept::typed(kind, typed).or(was.clone()));
+    }
+
+    /// Claude Code opens a conversation from its own list without `max` and Ultra. Says whether
+    /// the one that the client names ran with more than the client was started with.
+    pub(super) fn lost_in_the_list(&self, active: &LivePty) -> bool {
+        let Some(id) = &active.native_id else {
+            return false;
+        };
+        self.goes_on_as_in(&active.account, id);
+        let (all, given) = (self.kept.borrow(), self.typed());
+        let max = |kept: &Kept| kept.effort() == Some("max");
+        let lost = all.get(&active.provider).is_some_and(|ran| {
+            max(ran) && !max(&given) || ran.has_ultracode() && !given.has_ultracode()
+        });
+        if lost {
+            // The next start looks at the answer.
+            self.check_replacement_settings();
+        }
+        lost
+    }
+
+    /// Puts a client in view that has the same conversation open with all that it ran with. If
+    /// that one doesn't get ready, the old one stays. What the person types meanwhile waits for
+    /// the one that they see next. Says whether that is the new one.
+    pub(super) fn opens_once_more(
+        &self,
+        active: &mut LivePty,
+        lease: &Lease,
+        router: &InputRouter,
+        out: &mut impl Write,
+    ) -> Result<bool, String> {
+        let types_into = |client: SharedPtyWriter| {
+            if let Ok(mut target) = router.target.lock() {
+                *target = client;
+            }
+        };
+        let meanwhile = Meanwhile::default();
+        types_into(Arc::new(Mutex::new(Box::new(meanwhile.clone()))));
+        let next = self.starts_beside(active, lease);
+        let old = next.map(|next| std::mem::replace(active, next));
+        meanwhile.goes_to(Arc::clone(&active.writer));
+        types_into(Arc::clone(&active.writer));
+        let Some(old) = old else {
+            return Ok(false);
+        };
+        let modes = old.modes.reset_bytes();
+        old.end();
+        self.keep_conversation_files();
+        // Its history can end at a limit that is long over.
+        active.opening_history = active.opening_history.map(|_| router.enters());
+        out.write_all(&modes)
+            .and_then(|()| {
+                active.show_launch_notice(out);
+                out.write_all(&active.modes.restore_bytes())?;
+                active.paint_screen(out)
+            })
+            .map_err(|error| format!("failed to draw the conversation: {error}"))?;
+        Ok(true)
+    }
+
+    /// A second client with the conversation of this one, once it stands at its empty prompt.
+    fn starts_beside(&self, active: &LivePty, lease: &Lease) -> Option<LivePty> {
+        let account = active.account.clone();
+        let picked = NextConversation::Running(ResumeConversation {
+            id: active.native_id.clone()?,
+            account: account.id.clone(),
+        });
+        self.next_conversation.replace(picked);
+        // The login is known, so nobody waits for the service here.
+        let known = self.launch_accounts.replace(Some(vec![account]));
+        let next = self.spawn_for_lease(lease, false);
+        self.launch_accounts.replace(known);
+        self.next_conversation.take();
+        let mut next = next.ok()?;
+        let until = Instant::now() + PATIENCE;
+        let admitted = self.admit_replacement(&mut next, || Instant::now() < until);
+        if matches!(admitted, AdmissionResult::Admitted) {
+            return Some(next);
+        }
+        next.kill_and_reap();
+        self.take_back_passed_over(&mut next);
+        self.pending_carries.borrow_mut().clear();
+        None
     }
 
     /// What the client of this login runs, and what the person chose.

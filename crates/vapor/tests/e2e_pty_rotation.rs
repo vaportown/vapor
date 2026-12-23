@@ -6362,6 +6362,104 @@ cat '{}'
         }
     }
 
+    // [sessions.options]
+    /// The person picks a conversation in Claude Code's own list. It ran at `max` with Ultra, and
+    /// the client leaves out both. One with both takes its place, and gets what the person typed
+    /// while it started. If that one can't start, the first one goes on and gets the words.
+    fn real_pty_a_conversation_from_claude_codes_list_gets_max_and_ultra_back() {
+        const ID: &str = "0f8e6c1a-aaaa-4bbb-8ccc-00000000000a";
+        const MESSAGE: &str = "Also cover the timeout.\r";
+        for (then, gets, not) in [
+            ("sleep 0.6", "second", "first"),
+            ("sleep 0.6; exit 3", "first", "second"),
+        ] {
+            let dir = unique_temp_dir("own-list");
+            let cwd = dir.to_string_lossy().into_owned();
+            let profile = dir.join("a");
+            let project = profile.join("projects").join(slug_for_cwd(&cwd));
+            fs::create_dir_all(&project).unwrap();
+            fs::create_dir_all(profile.join("sessions")).unwrap();
+            let rows = [
+                serde_json::json!({"type":"attachment","sessionId":ID,"cwd":cwd,
+                    "attachment":{"type":"ultra_effort_enter"}}),
+                serde_json::json!({"type":"user","sessionId":ID,"cwd":cwd,
+                    "message":{"role":"user","content":"Move the export."}}),
+                serde_json::json!({"type":"assistant","sessionId":ID,"cwd":cwd,"effort":"max",
+                    "message":{"id":"msg_1","role":"assistant","model":"claude-opus-5-6",
+                        "stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}),
+            ];
+            let rows = rows.map(|row| format!("{row}\n")).concat();
+            fs::write(project.join(format!("{ID}.jsonl")), rows).unwrap();
+            let client = dir.join("client.sh");
+            // The first one waits for the Enter in its list.
+            write_executable_script(
+                &client,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+case " $* " in
+*" --resume {ID} "*)
+    printf '%s\n' "$@" > second-args
+    {then}
+    name=second;;
+*)
+    dd bs=1 count=1 > /dev/null 2>&1
+    name=first;;
+esac
+printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{ID}","status":"idle"}}' $$ > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+cat '{idle}'
+dd bs=1 count={size} of=$name-words 2>/dev/null
+"#,
+                    idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                    size = MESSAGE.len(),
+                ),
+            );
+            let store = LocalPoolStore::in_memory();
+            let login = make_claude_account("claude:a", "A", &profile);
+            store.upsert_account(login).unwrap();
+            let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+            config.extra_args = vec!["--resume".into()];
+            config.pace = fast_pace();
+            config.primer = false;
+            config.handoff_dir = dir.join("handoffs");
+            let (tx, typed) = mpsc::channel();
+            let started = dir.join("second-args");
+            let person = std::thread::spawn(move || {
+                tx.send(b"\r".to_vec()).unwrap();
+                let until = std::time::Instant::now() + Duration::from_secs(15);
+                while !started.exists() && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                for part in MESSAGE.as_bytes().chunks(5) {
+                    let _ = tx.send(part.to_vec());
+                }
+            });
+            let screen = SharedBuf::default();
+            let outcome = PtySessionRunner::new(config, store)
+                .with_spawn_customizer(move |_, mut spec| {
+                    spec.program = client.to_string_lossy().into_owned();
+                    spec
+                })
+                .run_with_writer(screen.clone(), Some(typed))
+                .unwrap();
+            person.join().unwrap();
+            let screen = screen.as_string();
+            assert_eq!(outcome.exit_code, 0, "{screen}");
+            let args = fs::read_to_string(dir.join("second-args")).unwrap();
+            for option in [
+                "--model\nclaude-opus-5-6\n",
+                "--effort\nmax\n",
+                r#""ultracode":true"#,
+            ] {
+                assert!(args.contains(option), "no {option} in {args}");
+            }
+            let words = |name: &str| fs::read_to_string(dir.join(format!("{name}-words")));
+            assert_eq!(words(gets).unwrap(), MESSAGE, "{screen}");
+            assert!(words(not).unwrap_or_default().is_empty(), "{screen}");
+        }
+    }
+
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
         check_continuation(true, false, false);
     }
@@ -15606,6 +15704,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
         real_pty_a_later_client_follows_the_switch_of_that_time,
+        real_pty_a_conversation_from_claude_codes_list_gets_max_and_ultra_back,
         real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting,
         real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
         real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow,

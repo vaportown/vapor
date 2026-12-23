@@ -3206,6 +3206,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         model_oversight(active.launch.model.as_deref())
     }
 
+    /// A new client is there. A verdict for the old PTY cannot answer a prompt in it.
+    fn reviews(&self, active: &LivePty, approver: &mut ApproverAtExit) -> OversightLevel {
+        if let Some(record) = approver.client_switched(now_secs()) {
+            approver.emit(record);
+        }
+        let oversight = self.session_oversight(active);
+        approver.set_oversight(oversight);
+        let judges = self.config.approvals.judges.effective_for(oversight);
+        approver.set_judge_deadline(judges.review_deadline());
+        approver.set_review_route(active.review_route);
+        oversight
+    }
+
     fn guard_approver(&self, approver: Approver) -> ApproverAtExit {
         ApproverAtExit {
             approver,
@@ -3719,6 +3732,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let asks = self.config.auto_approve_folder && !adopted;
         let mut answerer = self.folder_answerer(asks, &active, active.started, false);
         let first_start = active.started;
+        // Before the first request, a conversation from the client's own list can stand there
+        // with less than it ran with.
+        let mut listed = !adopted && self.config.picks_in_a_list();
+        let mut less = false;
         // Codex draws an idle editor before it has configured the session.
         // Enter on that screen queues even a /btw command as a follow-up.
         // A prompt supplied at launch owns the first turn.
@@ -5156,15 +5173,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if let Some(fid) = transcript_failure_id {
                         consumed_transcript_failures.insert(fid);
                     }
-                    // A verdict for the old PTY cannot answer a prompt in its replacement.
-                    if let Some(record) = approver.client_switched(now_secs()) {
-                        approver.emit(record);
-                    }
-                    oversight = self.session_oversight(&active);
-                    approver.set_oversight(oversight);
-                    let updated_judges = self.config.approvals.judges.effective_for(oversight);
-                    approver.set_judge_deadline(updated_judges.review_deadline());
-                    approver.set_review_route(active.review_route);
+                    oversight = self.reviews(&active, &mut approver);
                     park = None;
                     limit_input = None;
                     warning_selection = None;
@@ -5691,7 +5700,51 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     );
                 }
                 failures.set_native_id(active.native_id.as_deref());
+                less = listed && self.lost_in_the_list(&active);
                 self.registers(&active.account, active.native_id.as_deref());
+            } else if less
+                && view.at_empty_prompt
+                && !router.has_draft()
+                && active.output_current()
+                && let Some(lease) = rotation.active_lease().cloned()
+            {
+                (listed, less) = (false, false);
+                if self.opens_once_more(&mut active, &lease, &router, &mut host_out)? {
+                    pending_output = None;
+                    heartbeat.follow(
+                        Some(&lease),
+                        &active.account,
+                        active.trail_source.clone(),
+                        active.conversation_source.clone(),
+                    );
+                    active.heartbeat = Some(Arc::clone(&heartbeat.shared));
+                    if let Some(recorder) = &mut recovery {
+                        recorder.follow(
+                            &self.config,
+                            &active.account,
+                            Some(&self.used(active.account.provider)),
+                            active.child.process_id(),
+                            active.native_id.as_deref(),
+                            &mut host_out,
+                        );
+                    }
+                    oversight = self.reviews(&active, &mut approver);
+                    limit_turns.client_switched(router.typing());
+                    answerer = FolderAnswerer::finished(Instant::now());
+                    let since = unix_ms(active.started_at);
+                    continuation.client_replaced(since);
+                    followup.client_replaced(since, router.typing().generation);
+                    inbox.client_replaced();
+                    failures = FailureReader::new(&active, &active.cwd);
+                    idle_transcript = TranscriptWatch::default();
+                    self.registers(&active.account, active.native_id.as_deref());
+                    view = ScreenView::read(&active);
+                    judged_progress = active.native_progress;
+                    continue;
+                }
+            }
+            if at_work(view.classification) {
+                (listed, less) = (false, false);
             }
             // Verdicts that came back, then the request on screen. A frame part-way drawn
             // is not read: a request does not leave the screen while it is redrawn.
