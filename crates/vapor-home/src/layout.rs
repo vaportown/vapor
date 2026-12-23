@@ -176,7 +176,17 @@ impl Row {
         self.cut.missing && (self.which == Which::Setup && !self.asks || self.is_summary_offer())
     }
 
-    /// The cells of the shade behind an item. It goes one cell beyond the words, as pills do.
+    /// The cells of the shade behind the highlight and behind what the pointer is on. In the
+    /// lists it runs from edge to edge. A tile with the highlight begins at the mark.
+    pub fn shaded(&self, lit: bool) -> Range<u16> {
+        match self.wide {
+            true if lit => self.margins.mark()..self.around().end,
+            true => self.around(),
+            false => self.margins.across(),
+        }
+    }
+
+    /// The cells of a tile. They go one cell beyond the words, as pills do.
     pub const fn around(&self) -> Range<u16> {
         let Margins { left, width, .. } = self.margins;
         left - 1..left + width + 1
@@ -217,6 +227,26 @@ impl Frame {
             previews: false,
             whole: false,
         }
+    }
+
+    /// Which rows belong to the item with the highlight. One shade lies behind all of them,
+    /// also behind an empty row in the middle. A text field has the cursor instead.
+    pub fn lit(&self) -> Vec<bool> {
+        let mut lit = vec![false; self.rows.len()];
+        let marked = |row: &Row| row.marked && row.cursor.is_none() && row.form == Form::Row;
+        for (i, row) in self.rows.iter().enumerate().filter(|(_, row)| marked(row)) {
+            lit[i] = true;
+            if row.key.is_empty() {
+                continue;
+            }
+            let same = |other: &Row| other.item() == row.item();
+            let first = self.rows.iter().position(same).unwrap_or(i);
+            let last = self.rows.iter().rposition(same).unwrap_or(i);
+            for (on, other) in lit.iter_mut().zip(&self.rows).take(last + 1).skip(first) {
+                *on |= same(other) || other.key.is_empty();
+            }
+        }
+        lit
     }
 
     /// The row that this cell belongs to.
