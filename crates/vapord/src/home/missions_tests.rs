@@ -188,11 +188,14 @@ async fn a_running_session_keeps_its_record() {
 
     // A session from a terminal keeps it until its wrapper ends.
     let (record, _) = session(&state, "one", None).await;
-    assert!(attach(&record, "one", own).await);
-    assert!(!attach(&record, "two", own + 1).await);
-    let mut gone = std::process::Command::new("true").spawn().unwrap();
-    gone.wait().unwrap();
-    assert!(attach(&record, "one", gone.id()).await);
+    let mut wrapper = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(attach(&record, "one", wrapper.id()).await);
+    assert!(!attach(&record, "two", own).await);
+    drop(wrapper.stdin.take());
+    wrapper.wait().unwrap();
     assert!(attach(&record, "two", own).await);
 
     // One that this daemon opened keeps it also when nothing runs in it.

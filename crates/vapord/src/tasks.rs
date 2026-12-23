@@ -871,7 +871,8 @@ mod tests {
                 110,
             )
             .expect("switched");
-        assert_eq!(store.get("task-1").unwrap().pid, None);
+        // The same wrapper starts the next client.
+        assert_eq!(store.get("task-1").unwrap().pid, Some(1234));
 
         let again = store
             .attach(

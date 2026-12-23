@@ -42,6 +42,7 @@ mod session_marks;
 mod to_daemon;
 mod work_list;
 use crate::shared::{account_runway, label, session_row, session_table_header, terminal_safe};
+use to_daemon::{Registration, ToDaemon};
 
 #[derive(Debug)]
 struct FileLock(fs::File);
