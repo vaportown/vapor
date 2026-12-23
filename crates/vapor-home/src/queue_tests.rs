@@ -632,16 +632,35 @@ fn a_long_request_stands_beside_its_answers() {
     let before = blocks.collect::<String>();
     assert!(before.contains("I read how") && before.contains("docs/keys.md"));
 
-    // Without room for all of it at once, it is read page by page, and only then answered.
-    let low = Cx {
-        beside: Some((width, 18)),
-        ..column(40)
-    };
-    let list = drawn(queue.lines(&home, &low));
-    assert!(list.ends_with("   11 more lines\n   [Show all]   Later  | Open"));
-    let whole = drawn(queue.preview(&key(need), &home, &small(18)));
-    assert!(whole.contains("host-11") && !whole.contains("Allow once"));
-    assert!(whole.contains("\n    Later  | Open"));
+    // Without room for all of it at once, it is read page by page, and only then answered. The
+    // agent's words have no say in that, because they can arrive after the request.
+    let last = "\n\n   I read how the keys are made.\n\n!";
+    let mut home = home;
+    home.needs[0].detail = None;
+    let need = &home.needs[0];
+    let mut fits = 0;
+    for rows in 10..40 {
+        let low = Cx {
+            beside: Some((width, rows)),
+            ..column(40)
+        };
+        let list = drawn(queue.lines(&home, &low));
+        let whole = queue.preview(&key(need), &home, &small(rows));
+        let used = whole.len();
+        let whole = drawn(whole);
+        assert!(whole.contains("host-11"));
+        if whole.contains("Allow once") {
+            fits += 1;
+            assert!(used <= usize::from(rows), "{rows}: {whole}");
+            assert!(list.ends_with("10 more lines\n   [Allow once]   Reject    Later  | Open"));
+        } else {
+            assert_eq!(fits, 0);
+            assert!(whole.ends_with("\n    Later  | Open"));
+            assert!(list.ends_with("10 more lines\n   [Show all]   Later  | Open"));
+        }
+        assert_eq!(whole.contains(last), fits > 2, "{rows}: {whole}");
+    }
+    assert!(fits > 2);
 }
 
 #[test]

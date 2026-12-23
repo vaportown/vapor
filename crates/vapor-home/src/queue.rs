@@ -359,9 +359,9 @@ fn row(need: &Need, text: Piece, cx: &Cx) -> Line {
     }
 }
 
-/// Everything about an item that stands above its answers in the preview, and what happened
-/// before it.
-fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment]) {
+/// An item in the preview: everything that stands above its answers, what happened before it, and
+/// whether the answers fit under all of it.
+fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment], bool) {
     let width = usize::from(cx.width);
     let mut lines = vec![Line {
         stick: Stick::Top,
@@ -377,28 +377,32 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment]) 
     let words = |text: String| row(need, Piece::new(Tone::Text, text), cx);
     let about = need.detail.iter().flat_map(|about| wrap(about, width, 0));
     let mut why: Vec<_> = about.map(words).collect();
-    if why.is_empty() {
-        (why, before) = tiles::last_words(before, width, WHY);
-    }
     if !why.is_empty() {
-        lines.append(&mut why);
-        lines.push(Line::blank());
+        why.push(Line::blank());
     }
     // Two cells stay free at the right end of the ground.
     let request = request(need, width.saturating_sub(2));
     let edge = || std::iter::once(Line::blank());
-    let ground = edge().chain(request.into_iter().map(words)).chain(edge());
-    lines.extend(ground.map(|line| Line {
+    let request = edge().chain(request.into_iter().map(words)).chain(edge());
+    let answers = 1 + pills(need, &choices(need, true), None, &[], cx).len();
+    let request = request.map(|line| Line {
         ground: Ground::Alarm,
         ..line
-    }));
+    });
+    let request: Vec<_> = request.collect();
+    let used = lines.len() + why.len() + request.len() + answers;
+    let free = usize::from(cx.rows).checked_sub(used);
+    // What the agent said last can arrive after its request, so it only takes what is left.
+    if let Some(free @ 2..) = free.filter(|_| why.is_empty()) {
+        (why, before) = tiles::last_words(before, width, WHY.min(free - 1));
+        if !why.is_empty() {
+            why.push(Line::blank());
+        }
+    }
+    lines.extend(why);
+    lines.extend(request);
     lines.push(Line::blank());
-    (lines, before)
-}
-
-/// Whether the answers fit under so many rows of the preview.
-fn fit(need: &Need, rows: usize, cx: &Cx) -> bool {
-    rows + pills(need, &choices(need, true), None, &[], cx).len() <= usize::from(cx.rows)
+    (lines, before, free.is_some())
 }
 
 fn item(need: &Need) -> Tap {
@@ -467,10 +471,7 @@ impl Queue {
         };
         if self.page.is_none() {
             let long = shown.text.len();
-            let in_preview = |(width, rows)| {
-                let cx = beside(width, rows, cx);
-                fit(need, whole(need, home, &cx).0.len(), &cx)
-            };
+            let in_preview = |(width, rows)| whole(need, home, &beside(width, rows, cx)).2;
             // The list has a heading and a blank row.
             let room = usize::from(cx.rows).saturating_sub(if self.open { 2 } else { 0 });
             if long > START + 1 && cx.beside.is_some_and(in_preview) {
@@ -796,10 +797,10 @@ impl Part for Queue {
             return Vec::new();
         };
         let cx = beside(cx.width, cx.rows, cx);
-        let (mut lines, before) = whole(need, home, &cx);
+        let (mut lines, before, fits) = whole(need, home, &cx);
         // The answers come after the last word of the request, and both are in view together.
         // Otherwise the person reads it in the queue, page by page.
-        let mut choices = choices(need, fit(need, lines.len(), &cx));
+        let mut choices = choices(need, fits);
         choices.retain(|choice| *choice != Choice::ShowAll);
         let mut answers = pills(need, &choices, None, self.ticks(need), &cx);
         if need.reply == Reply::Text && choices.contains(&Choice::Write) {
@@ -809,9 +810,12 @@ impl Part for Queue {
             line.indent = INDENT;
         }
         lines.extend(answers);
-        lines.push(Line::blank());
-        let left = usize::from(cx.rows).saturating_sub(lines.len());
-        lines.extend(tiles::record(before, cx.width + INDENT, left));
+        let left = usize::from(cx.rows).saturating_sub(lines.len() + 1);
+        let record = tiles::record(before, cx.width + INDENT, left);
+        if !record.is_empty() {
+            lines.push(Line::blank());
+            lines.extend(record);
+        }
         for line in &mut lines {
             line.key = key(need);
         }
