@@ -72,7 +72,7 @@ pub struct Queue {
     at: Option<(String, String)>,
     index: usize,
     /// Which of the item's choices is highlighted, once the person has moved.
-    on: Option<usize>,
+    on: Option<Choice>,
     /// The ticked answers of each version of an item.
     ticked: HashMap<(String, String), Vec<usize>>,
     /// The person reads the item by itself. This is the row with the highlight, or the number
