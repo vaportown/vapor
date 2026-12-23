@@ -430,7 +430,7 @@ class Client:
         self.code, self.size = None, None
         self.hook, self.unheard, self.slow = None, [], 0
         self.whole, self.marked, self.above, self.last, self.at, self.top, self.split = None, None, "", None, 0, 0, 0
-        self.columns, self.moves, self.framed = [], False, False
+        self.columns, self.moves, self.framed = [], True, False
         if NAME == "claude" and not self.old:
             self.title = read(f"{X}/title.json", "")  # As if the person had typed /rename.
         self.keys, self.decode = "", codecs.getincrementaldecoder("utf-8")("replace")
@@ -1041,8 +1041,8 @@ class Client:
 
     def ask_terminal(self):
         """After its first frame Claude asks for the terminal's name, and whether it takes reports and frames. Then it writes some signs into
-        the row of the cursor and asks after each where the cursor is. It draws that row again, and only if all answers are true it moves rows
-        later."""
+        the row of the cursor and asks after each where the cursor is, and draws that row again. If an answer isn't true, it never moves rows.
+        Without any answer nobody knows what it does, so here it moves them: that is harder to follow."""
         self.put("\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c\x1b[?2026$p\x1b[c")
         (w, _), lines = self.last
         row, column = self.cursor(lines, w)
@@ -1287,8 +1287,8 @@ class Client:
                 self.framed = self.framed or re.fullmatch(r"\x1b\[\?2026;[123]\$y", m[0]) is not None
                 if place := re.fullmatch(r"\x1b\[\d+;(\d+)R", m[0]):
                     self.columns.append(int(place[1]))
-                    self.moves = self.columns == [18] * 2 + [19] * 9 + [20, 17]
                     if len(self.columns) == 13:
+                        self.moves = self.columns == [18] * 2 + [19] * 9 + [20, 17]
                         note("terminal", columns=self.columns, moves=self.moves, framed=self.framed)
                 self.keys = s[m.end():]
                 continue
