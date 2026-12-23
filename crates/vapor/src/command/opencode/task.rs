@@ -59,7 +59,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     let task = own_record(&client, id).await?;
     let (began, now) = (Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH));
     let now = now.unwrap_or_default().as_secs();
-    let session = SessionId(format!("vapor-{pid}-{now}"));
+    let session = SessionId::new(pid, now);
     let request = AttachTaskRequest {
         pid,
         host_id: host_identity::load_host_id(&home),

@@ -4,9 +4,9 @@
 //! One item for the sessions that ended with Rex. A restart of Rex or of the machine ends every
 //! session, and nothing brings them back unless the person turned recovery on.
 //!
-//! A session that is lost gets a mark, the time of its last word, unless the recovery has saved
-//! it. The mark goes when there is nothing left to ask: the session is open again, it ended
-//! alone, the person closed it or dismissed the item, or its mission brings it back.
+//! A session that is lost gets a mark, the time when its wrapper began, unless the recovery has
+//! saved it. The mark goes when there is nothing left to ask: the session is open again, it
+//! ended alone, the person closed it or dismissed the item, or its mission brings it back.
 
 use super::{No, actions};
 use crate::state::DaemonState;
@@ -21,9 +21,8 @@ const KEY: &str = "rex/ended-sessions";
 const REOPEN: &str = "approve";
 const DISMISS: &str = "dismiss";
 /// The mark's name in the session's [`LOST_FACET`].
-pub(crate) const HEARD: &str = "heard";
-/// While Rex goes down, a session may still speak and the link may still be up, for this many
-/// seconds.
+pub(crate) const BEGAN: &str = "began";
+/// When Rex goes down, its sessions may end this many seconds before the link says so.
 const ENDING: u64 = 10;
 
 /// The sessions that the item names. Absent when the daemon has yet to compare it with them.
@@ -37,10 +36,10 @@ enum End {
     Unsure,
 }
 
-/// How a session ended that was last `heard` and then found lost `at` these times. The Rex that
-/// runs `started` after the sessions of the one before it fell silent, and before its own spoke.
-fn end(heard: u64, at: u64, started: u64, now: u64) -> End {
-    if heard <= started + ENDING {
+/// How a session ended whose wrapper `began` and was found lost `at` these times. The Rex that
+/// runs has `started` before every session in it, and no session outlives its Rex.
+fn end(began: u64, at: u64, started: u64, now: u64) -> End {
+    if began < started {
         End::WithRex
     } else if now < at + ENDING {
         End::Unsure
@@ -49,10 +48,10 @@ fn end(heard: u64, at: u64, started: u64, now: u64) -> End {
     }
 }
 
-/// The times of the last word and of the loss.
+/// When its wrapper began, and when it was found lost.
 fn mark(task: &TaskRecord) -> Option<(u64, u64)> {
     let lost = task.facets.get(LOST_FACET)?;
-    Some((lost[HEARD].as_u64()?, lost["at"].as_u64()?))
+    Some((lost[BEGAN].as_u64()?, lost["at"].as_u64()?))
 }
 
 pub(crate) fn marked(task: &TaskRecord) -> bool {
@@ -64,7 +63,7 @@ pub(crate) fn forget(task: &mut TaskRecord) {
     if let Some(lost) = task.facets.get_mut(LOST_FACET)
         && let Some(lost) = lost.as_object_mut()
     {
-        lost.remove(HEARD);
+        lost.remove(BEGAN);
     }
 }
 
@@ -84,7 +83,7 @@ async fn offered(state: &DaemonState) -> Option<Vec<String>> {
     let recovers = !lost.is_empty() && crate::blocking::run(on).await.ok()?;
     let mut offered = Vec::new();
     for task in lost {
-        let Some((heard, at)) = mark(&task) else {
+        let Some((began, at)) = mark(&task) else {
             continue;
         };
         let reopens = !recovers
@@ -92,7 +91,7 @@ async fn offered(state: &DaemonState) -> Option<Vec<String>> {
             && actions::lost_pane(&task).is_some()
             && actions::conversation(&task).is_some()
             && actions::successor(state, &task).is_none();
-        match end(heard, at, started, DaemonState::now_secs()) {
+        match end(began, at, started, DaemonState::now_secs()) {
             End::WithRex if reopens => offered.push(task.id),
             End::Unsure if reopens => {}
             _ => state.change_session(&task.id, forget).await,
