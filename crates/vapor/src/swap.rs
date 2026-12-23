@@ -5041,7 +5041,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
 
-                if !advisory_only && !limit.reported && !sign_in_expired {
+                if !advisory_only && !limit.reported && !login_blocked {
                     self.start_limit(&active, selection);
                 }
                 // Inline Codex earned-reset redemption: try claiming before rotating.

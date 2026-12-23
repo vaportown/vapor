@@ -409,6 +409,12 @@ struct DaemonStateInner {
     state_path: Option<PathBuf>,
 }
 
+/// The wrapper also reports expired sign-ins and provider holds as LimitHit.
+pub(crate) fn is_usage_limit(provider: ProviderKind, reason: &str) -> bool {
+    !expired_sign_in(provider, reason)
+        && !vapor_providers::interrupted::provider_hold(provider, reason)
+}
+
 fn expired_sign_in(provider: ProviderKind, reason: &str) -> bool {
     use vapor_providers::interrupted::{
         ANTIGRAVITY_SIGN_IN_EXPIRED, CLAUDE_SIGN_IN_EXPIRED, CODEX_SIGN_IN_EXPIRED,
@@ -958,9 +964,7 @@ impl DaemonState {
                 provider,
                 reason,
                 ..
-            } if !expired_sign_in(*provider, reason)
-                && !vapor_providers::interrupted::provider_hold(*provider, reason) =>
-            {
+            } if is_usage_limit(*provider, reason) => {
                 self.record_internal_health_event(
                     account_id,
                     *provider,

@@ -256,11 +256,9 @@ fn record_limit(state: &DaemonState, report: &Report) {
         return;
     }
     match &report.event {
-        PoolEvent::LimitHit { reason, .. }
-            if reason == vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED =>
-        {
-            return;
-        }
+        PoolEvent::LimitHit {
+            provider, reason, ..
+        } if !crate::state::is_usage_limit(*provider, reason) => return,
         PoolEvent::LimitHit { .. }
         | PoolEvent::HandoffCommitted(_)
         | PoolEvent::SessionEnded { .. } => {}
@@ -1088,6 +1086,36 @@ mod tests {
             Ok(answer) => answer,
             Err(Refusal(status, message)) => panic!("{status}: {message}"),
         }
+    }
+
+    #[test]
+    fn blocked_logins_do_not_count_as_session_limits() {
+        use vapor_providers::interrupted::{
+            ANTIGRAVITY_SIGN_IN_EXPIRED, CLAUDE_ACCOUNT_HELD, CLAUDE_SIGN_IN_EXPIRED,
+            CODEX_SIGN_IN_EXPIRED,
+        };
+        let (_dir, state) = file_state("blocked-login-history");
+        for (i, (provider, reason)) in [
+            (ProviderKind::Claude, CLAUDE_SIGN_IN_EXPIRED),
+            (ProviderKind::Codex, CODEX_SIGN_IN_EXPIRED),
+            (ProviderKind::Antigravity, ANTIGRAVITY_SIGN_IN_EXPIRED),
+            (ProviderKind::Claude, CLAUDE_ACCOUNT_HELD),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event = PoolEvent::LimitHit {
+                session_id: SessionId(format!("s{i}")),
+                account_id: AccountId(format!("{}:a", provider.as_str())),
+                provider,
+                reason: reason.into(),
+                resolved_by_reset: false,
+            };
+            let wire = body(&format!("blocked-{i}"), "harness.limit.reached", &event);
+            accepted(&state, &Writer::Person, &wire);
+        }
+        let history = state.quota_history(None, 0).unwrap();
+        assert_eq!(history.session_limits.unwrap().total, 0);
     }
 
     #[tokio::test]
