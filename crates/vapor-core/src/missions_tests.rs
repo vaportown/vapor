@@ -1843,6 +1843,71 @@ fn an_opening_is_settled_when_its_mission_pauses() {
 }
 
 #[test]
+fn an_archived_start_can_go_ahead_only_if_the_pane_never_opened() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("Fix it.")).unwrap();
+    bed.set(Status::Archived);
+    assert!(bed.todo().contains(&settle(W1, None)));
+    bed.opened(W1, Pane::Never("nothing opened".into()));
+    bed.does(CHAT, Doing::Closed(How::Person));
+    bed.look();
+    assert!(bed.todo().is_empty());
+    bed.set(Status::Active);
+    assert!(bed.todo().contains(&open("m-1-w1-2", "w1", None)));
+}
+
+// [missions.stop]
+#[test]
+fn a_saved_instruction_waits_for_resume_and_uses_the_same_key() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.finishes(W1, "t1", "Done.");
+    bed.wait(20);
+    bed.act(Author::Chat, tell("w1", "One more page.")).unwrap();
+    let pending = bed.todo();
+    assert!(matches!(pending[..], [Do::Type { .. }]));
+    bed.set(Status::Paused);
+    bed.manager = Manager::read(&bed.manager.json(), 0).0;
+    bed.wait(10);
+    assert!(bed.todo().is_empty());
+    bed.seen.folder = Folder::Shared { taken: true };
+    bed.set(Status::Active);
+    assert!(bed.todo().is_empty());
+    bed.seen.folder = Folder::Shared { taken: false };
+    bed.look();
+    assert_eq!(bed.todo(), pending);
+
+    bed.set(Status::Paused);
+    bed.finishes(W1, "t2", "Already done.");
+    bed.wait(20);
+    bed.set(Status::Active);
+    assert!(bed.todo().is_empty());
+    assert!(bed.worker("w1").tell.is_none());
+}
+
+// [missions.stop]
+#[test]
+fn archiving_closes_the_pane_but_keeps_waiting_work_for_reopening() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.finishes(W1, "t1", "Done.");
+    bed.wait(20);
+    bed.act(Author::Chat, tell("w1", "One more page.")).unwrap();
+    bed.set(Status::Paused);
+    bed.act(Author::Chat, start("Check links.")).unwrap();
+    bed.set(Status::Archived);
+    assert_eq!(bed.todo(), [close(CHAT), close(W1)]);
+    bed.does(CHAT, Doing::Closed(How::Person));
+    bed.does(W1, Doing::Closed(How::Person));
+    bed.wait(DAY);
+    assert!(bed.todo().is_empty());
+    bed.set(Status::Active);
+    assert!(bed.todo().contains(&open("m-1-w1-2", "w1", Some(W1))));
+    assert_eq!(bed.worker("w1").say.as_deref(), Some("One more page."));
+    assert!(bed.todo().contains(&open("m-1-w2", "w2", None)));
+}
+
+#[test]
 fn text_that_started_nothing_leaves_the_folder_while_its_mission_is_paused() {
     let mut bed = Bed::checked();
     bed.hire();
@@ -1851,10 +1916,16 @@ fn text_that_started_nothing_leaves_the_folder_while_its_mission_is_paused() {
     bed.act(Author::Chat, tell("w1", "One more page.")).unwrap();
     bed.set(Status::Paused);
     bed.wait(119);
+    assert!(bed.todo().is_empty());
     assert!(bed.in_folder());
     bed.wait(1);
     assert!(!bed.in_folder());
+    assert!(bed.todo().is_empty());
+    bed.seen.folder = Folder::Shared { taken: true };
     bed.set(Status::Active);
+    assert!(bed.todo().is_empty());
+    bed.seen.folder = Folder::Shared { taken: false };
+    bed.look();
     assert_eq!(bed.todo(), [close(W1)], "it opens again with the text");
 }
 
