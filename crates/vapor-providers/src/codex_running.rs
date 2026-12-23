@@ -106,6 +106,31 @@ mod tests {
         assert_eq!(running.effort.as_deref(), Some("max"));
     }
 
+    /// Second look at start-fixes. Plan mode has its own level, and Codex writes it down as soon
+    /// as the person switches to that mode. The level that the session works at stays.
+    #[test]
+    fn second_look_plan_mode_does_not_change_the_level_of_the_session() {
+        let row = |mode: &str, effort: &str| {
+            let model = "gpt-6.2-sol";
+            serde_json::json!({"type": "event_msg", "payload": {
+                "type": "thread_settings_applied", "thread_id": "own",
+                "thread_settings": {
+                    "model": model, "reasoning_effort": effort,
+                    "collaboration_mode": {
+                        "mode": mode, "settings": {"model": model, "reasoning_effort": effort},
+                    },
+                },
+            }})
+            .to_string()
+        };
+        let mut running = Running::default();
+        with_thread("own", || {
+            note(&mut running, &row("default", "max"));
+            note(&mut running, &row("plan", "medium"));
+        });
+        assert_eq!(running.effort.as_deref(), Some("max"));
+    }
+
     #[test]
     fn the_newest_turn_says_what_the_conversation_runs_with() {
         let mut running = Running::default();

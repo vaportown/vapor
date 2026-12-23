@@ -552,6 +552,15 @@ mod tests {
         assert_eq!(read(&rows).model.as_deref(), Some("claude-sonnet-5-6"));
     }
 
+    /// Second look at start-fixes. Claude Code shows the ID itself for a model whose name it
+    /// doesn't know, such as one that is newer than the program. That ID is the model.
+    #[test]
+    fn second_look_an_id_in_the_answer_to_model_stays_as_it_is() {
+        let words = "Set model to `claude-opus-5-9` and saved as your default for new sessions";
+        let said = read(&[reply("claude-opus-5-6", Some("high")), output(words)]);
+        assert_eq!(said.model.as_deref(), Some("claude-opus-5-9"));
+    }
+
     fn model_row(id: &str) -> String {
         serde_json::json!({
             "parentUuid": "p", "isSidechain": false, "type": "attachment", "sessionId": "s",
