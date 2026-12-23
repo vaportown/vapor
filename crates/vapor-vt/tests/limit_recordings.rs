@@ -5,14 +5,87 @@
 
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, FolderStep, LimitedModel, VtScreen, antigravity_limit_id,
-    classify_antigravity, classify_claude_code, claude_limited_model, offers_paid_usage,
-    read_claude_limit_menu,
+    classify_antigravity, classify_claude_code, claude_limit_in_history, claude_limited_model,
+    offers_paid_usage, read_claude_limit_menu, samples,
 };
 
 fn replay(bytes: &[u8]) -> VtScreen {
     let mut screen = VtScreen::new(40, 120, 0);
     screen.feed(bytes);
     screen
+}
+
+#[test]
+fn claude_quotes_in_answers_and_tool_output_are_not_refusals() {
+    let idle = |history: &str| replay(samples::CLAUDE_IDLE.replace("⏺ Done.", history).as_bytes());
+    let notice = "  ⎿  You've hit your Opus limit · resets 10pm";
+    for history in [
+        "❯ You've hit your Opus limit · resets 10pm",
+        "⏺ You've hit your Opus limit · resets 10pm",
+        "⏺ Now using usage credits",
+        "⏺ Bash(cat notice.txt)\r\n  ⎿  You've hit your usage limit",
+        "⏺ Bash(cat notice.txt)\r\n  ⎿  Now using usage credits",
+        &format!("⏺ The client printed this line.\r\n\r\n{notice}"),
+        &format!("⏺ Bash(cat notice.txt)\r\n{notice}"),
+        &format!("● Read(a long file name\r\n     on two rows)\r\n{notice}"),
+    ] {
+        let screen = idle(history);
+        assert_eq!(
+            classify_claude_code(&screen),
+            ClaudeCodeState::EmptyInputBox,
+            "{history}"
+        );
+        assert!(screen.claude_limit_notice().is_none());
+        assert!(!claude_limit_in_history(&screen.visible_lines()));
+    }
+    // The same row can be a real refusal on the request after a tool returned.
+    let live = idle(&format!(
+        "⏺ Bash(cat notice.txt)\r\n  ⎿  All clear\r\n{notice}"
+    ));
+    assert_eq!(
+        classify_claude_code(&live),
+        ClaudeCodeState::ClientResetWait
+    );
+    assert!(claude_limit_in_history(&live.visible_lines()));
+    let next = idle(&format!("⏺ Earlier answer.\r\n\r\n❯ Go on.\r\n{notice}"));
+    assert_eq!(
+        classify_claude_code(&next),
+        ClaudeCodeState::ClientResetWait
+    );
+}
+
+#[test]
+fn a_resumed_conversation_can_show_a_limit_that_already_ended() {
+    let vapor = include_bytes!("fixtures/limits/claude-resumed-vapor.raw");
+    let bare = include_bytes!("fixtures/limits/claude-resumed-bare.raw");
+    for bytes in [&vapor[..4_561], &vapor[..10_407], &bare[..3_817]] {
+        let screen = replay(bytes);
+        assert_eq!(
+            classify_claude_code(&screen),
+            ClaudeCodeState::EmptyInputBox
+        );
+        assert!(screen.claude_limit_notice().is_none());
+        assert_eq!(claude_limited_model(&screen), None);
+    }
+}
+
+#[test]
+fn an_antigravity_quote_cannot_supply_a_refusal_even_with_an_error_id() {
+    let notice = "⚠ You have exhausted your quota on this model.";
+    let id = "Error ID: 11111111-2222-4333-8444-555555555555-1234";
+    let editor = samples::ANTIGRAVITY_IDLE.trim_start_matches("\x1b[2J\x1b[H");
+    for prefix in ["● ", "  ", "  ⎿  ", "> "] {
+        let frame = format!("{prefix}{notice}\r\n{id}\r\n\r\n{editor}");
+        let screen = replay(frame.as_bytes());
+        assert_eq!(
+            classify_antigravity(&screen),
+            AntigravityState::EmptyInputBox
+        );
+        assert!(screen.antigravity_limit().is_none());
+        assert!(antigravity_limit_id(&screen).is_none());
+    }
+    let live = replay(format!("{notice}\r\n{id}\r\n\r\n{editor}").as_bytes());
+    assert!(live.antigravity_limit().unwrap().model_only());
 }
 
 #[test]

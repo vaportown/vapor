@@ -570,6 +570,22 @@ fn is_composer_top_banner(line: &str) -> bool {
         || (trimmed.chars().any(is_hint_separator) && contains_ci(trimmed, "/effort"))
 }
 
+/// Claude uses the same gutter for a tool's output and its own refusal. Follow
+/// wrapped rows back to the start of the answer or tool call. An earlier gutter
+/// already holds that tool's result, so the next one can be a new refusal.
+fn follows_answer_or_tool_call(before: &[String]) -> bool {
+    for row in before.iter().rev().filter(|row| !is_blank(row)) {
+        let body = row.trim_start();
+        if body.starts_with(['⏺', '●', '•']) {
+            return true;
+        }
+        if body.starts_with(['⎿', '❯', '›', '>']) || indent(row) == 0 {
+            break;
+        }
+    }
+    false
+}
+
 fn inline_limit_ending_at(above: &[String], end: usize) -> Option<&[String]> {
     let earliest = end.saturating_sub(INLINE_LIMIT_ROWS - 1);
     for start in (earliest..=end).rev() {
@@ -584,8 +600,10 @@ fn inline_limit_ending_at(above: &[String], end: usize) -> Option<&[String]> {
                     && !trimmed.starts_with(['⏺', '❯', '›', '>', '⎿', '─', '•', '∷', '…'])
                     && !contains_ci(trimmed, "ctrl+o to expand")
             });
-            return (cont_valid && matches_inline_limit_words(body, cont))
-                .then_some(&above[start..=end]);
+            return (cont_valid
+                && matches_inline_limit_words(body, cont)
+                && !follows_answer_or_tool_call(&above[..start]))
+            .then_some(&above[start..=end]);
         }
         if is_blank(&above[start]) {
             return None;
@@ -845,7 +863,8 @@ const MODEL_NAME_CHARS: usize = 24;
 pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
     let (heading, _) = model_limit_parts(lines)?;
     let last = heading.last()?;
-    let rows = if eq_norm_words(last, "What do you want to do?") {
+    let inline = eq_norm_words(last, "What do you want to do?");
+    let rows = if inline {
         let question = lines.iter().rposition(|row| row == last)?;
         let (rule, above) = lines[..question].split_last()?;
         let rule = rule.trim_end();
@@ -855,14 +874,24 @@ pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
         let end = above.iter().rposition(|row| !is_blank(row))?;
         inline_limit_ending_at(above, end)?
     } else {
-        &heading[heading.len().saturating_sub(HEADING_ROWS)..]
+        let heading = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
+        heading
+            .rsplit(|row| is_frame_rule(row.trim_end(), '─') || is_frame_rule(row.trim_end(), '▔'))
+            .next()?
     };
     let text = rows
         .iter()
         .map(|row| row.trim())
         .collect::<Vec<_>>()
         .join(" ");
-    let rest = split_once_ci(&text, "hit your ")?.1;
+    // In older menus the heading itself must begin with the refusal. A quote
+    // inside an answer or a command can contain the same words.
+    let body = if inline {
+        text.strip_prefix('⎿')?
+    } else {
+        notice_body(&text)
+    };
+    let rest = strip_prefix_norm_words(body, "You've hit your")?.trim_start();
     if strip_prefix_norm_words(rest, "limit for this model").is_some() {
         return Some(LimitedModel::Unnamed);
     }
@@ -2014,6 +2043,17 @@ mod tests {
             named("Sonnet")
         );
         assert_eq!(menu(&[notice, RULE, question]), named("Sonnet"));
+        // A real wait menu can follow a tool that printed a different model's limit.
+        for quote in ["⏺ Bash(cat notice.txt)", "⏺ The previous error was"] {
+            assert_eq!(menu(&[quote, notice, "", RULE, question]), None);
+        }
+        assert_eq!(menu(&["⏺ You've hit your Opus limit"]), None);
+        assert_eq!(menu(&["❯ You've hit your Opus limit"]), None);
+        assert_eq!(menu(&["⏺ Bash(cat notice.txt)", notice]), None);
+        assert_eq!(
+            menu(&[RULE, "  You've hit your Fable limit"]),
+            named("Fable")
+        );
         for newer in [
             "❯ A new request",
             "⏺ A later answer",
