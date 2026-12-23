@@ -52,8 +52,9 @@ def other_client(home):
     home.login("codex")
     me, first = begin(home)
     moved(home, first, "codex")
-    text = home.front("Continued", picture="continued")
-    home.check("Codex" in text.split("Continued", 1)[1][:60], "the line in the pane doesn't name the new client", finding=71)
+    home.front("Continued", picture="continued")
+    line = next(line for line in home.app.text().splitlines() if "Continued" in line)
+    home.check("Codex" in line, f"the line in the pane doesn't name the new client: {line}", finding=71)
     me.sees("Codex")
     me.picture("after")
 
@@ -62,11 +63,13 @@ def nobody_has_room(home, client, model):
     """The only login is used up. The session waits, says so, and goes on after the reset."""
     home.login(client)
     home.begin()
-    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 60], ["say", "It waits for the lock."]]})
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 60], ["work", 3], ["say", "It waits for the lock."]]})
     me = home.screen()
     home.start_session("Fix the upload", model)
     first = home.client("Fix the upload")
     until(lambda: home.client(str(first["pid"]))["state"] == "limit", "it reaches no limit")
+    # Vapor would read the time of the reset by itself within three minutes.
+    home.act(do="login", id=f"{client}:ana-example", act={"do": "read_again"})
     me.sees("Fix the upload", "limit")
     me.picture("waits")
     home.check("harness" not in me.text(), "the item says “harness” where the prompt says “login”", finding=37)
@@ -92,19 +95,19 @@ def codex_waits(home):
 
 @journey("limit.draft", limit=150)
 def draft(home):
-    """The person types while the replacement starts, so the session stays where the draft is."""
-    home.login("claude")
-    ben = home.login("claude", "ben@example.com", ".claude-ben")
+    """The person types while the replacement starts, so the session stays where the draft is. Only Codex has a prompt at its limit."""
+    home.login("codex")
+    ben = home.login("codex", "ben@example.com", ".codex-ben")
     home.begin()
-    home.vapor("harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com")
+    home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
     home.plan(**WORK)
     me = home.screen()
-    home.start_session("Fix the upload", "opus")
+    home.start_session("Fix the upload", "sol")
     first = home.client("Fix the upload")
     me.tap("Fix the upload")
     home.front("Fix the upload")
     home.set("slow", 4)
-    until(lambda: any(r["pid"] != first["pid"] and "--append-system-prompt" in r["args"] for r in home.calls("called")), "no other client starts", 45)
+    until(lambda: any(r["pid"] != first["pid"] and "developer_instructions" in str(r["args"]) for r in home.calls("called")), "no other client starts", 45)
     home.app.type("and look at")
     until(lambda: home.client(str(first["pid"]))["typed"], "the draft doesn't arrive in the session", 20)
     home.check(home.client(str(first["pid"]))["typed"] == "and look at", "the draft isn't whole")

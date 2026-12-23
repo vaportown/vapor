@@ -158,3 +158,46 @@ def cut_off(home):
     home.check("Allow once" not in me.text(), "it offers Allow once for a command that nobody can read")
     me.tap("Clean the parts again")
     home.front("part-80.o")
+
+
+@journey("approvals.judge", "approvals.person", limit=150)
+def judged(home):
+    """With the settings that Vapor comes with, a judge allows the tests, and nobody asks it about a file with secrets."""
+    for client in ("claude", "codex"):
+        home.login(client)
+    home.begin()
+    home.set("judge", [{"when": "make check", "decision": "approve", "rationale": "It runs the tests of this folder."}])
+    home.plan(**{"Run the tests": [["run", "make check", "See whether they pass"], ["say", "All of them pass."]],
+                 "Read the keys": [["run", "cat ~/.aws/credentials", "See which account it is"], ["say", "It is the account for tests."]]})
+    me = home.screen()
+    for client in ("claude", "codex"):
+        home.start_session(f"Run the tests with {client}", MODELS[client])
+        until(lambda: (client, "say") in [(r["client"], r["step"]) for r in home.calls("step")], f"nobody allows {client} to run the tests", 40)
+    home.check("make check" not in me.text(), "it asks the person about the tests")
+    me.sees("2 done")
+    me.picture("tests-allowed")
+    for client in ("claude", "codex"):
+        home.start_session(f"Read the keys with {client}", MODELS[client])
+        me.sees("cat ~/.aws/credentials", "Allow once", "Reject", within=30)
+        me.picture(f"secrets-{client}")
+        me.tap("Reject")
+        me.misses("cat ~/.aws/credentials")
+    asked = [r for r in home.calls("manager turn") if "credentials" in r["prompt"]]
+    home.check(not asked, "a judge was asked about a file with secrets")
+    home.check(sum(not (c == "hook" or c.startswith("Yes")) for _, c in answers(home)) == 2, f"the clients got {answers(home)}")
+
+
+@journey("queue.first", "queue.answer-once", limit=120)
+def choices(home):
+    """A session asks a question with three answers. One is tapped, and the session gets exactly that one."""
+    home.login("claude")
+    home.begin()
+    home.plan(**{"Name the page": [["ask", "What should the settings page be called?", ["Settings", "Preferences", "Options"]], ["say", "It has a name."]]})
+    me = home.screen()
+    home.start_session("Name the page", "opus")
+    me.sees("What should the settings page be called?", "Settings", "Preferences", "Options", "Other…", "Later")
+    me.picture("choices")
+    me.tap("Preferences")
+    me.misses("What should the settings page be called?")
+    said = until(lambda: [r["text"] for r in home.calls("program ended")], "the session got no answer")
+    home.check(len(said) == 1 and "Preferences" in said[0] and "Settings" not in said[0], f"the session got {said}")

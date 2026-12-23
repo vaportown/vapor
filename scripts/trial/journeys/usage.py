@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """What the logins have left, in which order Vapor uses them, and what a person can do with one."""
+import re, sqlite3, time
+
 from journeys import journey
+
+DAY = 86400
 
 
 @journey("usage.order", "usage.login", "usage.actions", limit=150)
@@ -23,19 +27,46 @@ def two_logins(home):
     me.sees("Hold")
     me.picture("opened")
     me.tap("Hold")
+    me.tap("Until you resume it")
     me.sees("on hold")
     me.picture("held")
     home.start_session("Name the page", "opus")
     home.check("ana" in str(home.client("Name the page")["login"]), "it started with a login on hold")
 
 
-@journey("usage.line", "usage.forecast", limit=100)
-def one_day(home):
-    """The line above the logins, with a reset that comes soon and much left."""
-    home.login("claude", five=20, five_resets=2, week=10, week_resets=5)
-    home.login("codex", five=90, five_resets=4, week=40, week_resets=90)
-    home.begin()
-    me = home.screen()
-    me.sees("Claude ana", "90%")
-    me.picture("expires")
-    home.check("Speed up" not in me.text() or "of its week" in me.text(), "“Speed up” gives a share without saying of what", finding=69)
+def history(home, *logins):
+    """Eight days of made-up readings, a reading for each half hour in which somebody works. The daemon must be stopped.
+    `logins` are (ID, hours until the week resets, percent of it used)."""
+    db, now = sqlite3.connect(home.root / ".local/share/vapor/vapor.db"), int(time.time())
+    with db:
+        db.execute("delete from usage_readings")
+        for login, resets, used in logins:
+            ends = now + int(resets * 3600)
+            for begin, end, total in ((ends - 14 * DAY, ends - 7 * DAY, 80), (ends - 7 * DAY, now - 200, used)):
+                times = [t for t in range(max(begin, now - 8 * DAY), end, 1800) if 8 <= time.gmtime(t).tm_hour < 20]
+                for n, at in enumerate(times):
+                    db.execute("insert into usage_readings values (?,?,?,?,?,?,?,?)",
+                               (login, at, at + 1740, round(100 * total * (n + 1) / len(times)), begin + 7 * DAY, 7 * DAY, None, None))
+    db.close()
+
+
+@journey("usage.line", "usage.forecast", limit=120)
+def one_week(home):
+    """The line above the logins, with a week behind it: much is left shortly before the reset, or it runs out before."""
+    for name, resets, used, words in (("expires", 30, 60, "expires"), ("runs-out", 120, 75, "empty")):
+        home.login("claude", week=used, week_resets=resets, five=20)
+        if name == "expires":
+            home.begin()
+        home.stop("vapord")
+        history(home, ("claude:ana-example", resets, used))
+        home.start_daemon()
+        home.act(do="login", id="claude:ana-example", act={"do": "read_again"})
+        me = home.screen(name)
+        me.sees("Claude ana", f"{100 - used}%")
+        me.picture(name)
+        text = me.text()
+        home.say(name, text[text.index("Describe the work"):][:300])
+        left = re.search(r"(\d+)% expires", text)
+        if name == "expires":
+            home.check(left and int(left[1]) <= 100 - used, f"it says {left and left[0]}, and only {100 - used}% are left", finding=69)
+        me.end()

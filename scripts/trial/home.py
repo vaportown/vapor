@@ -338,8 +338,9 @@ class Screen:
         app = self.home.app
         if app.shown != self.tab[0] or app.front()[0] != self.tab[1]:
             app.show(*self.tab)
+        until(self.text, f"the {self.name} stays empty")
         end = time.monotonic() + 2  # A clock on the screen may move for ever.
-        while self.tape.read() and time.monotonic_ns() - self.tape.changed < 450e6 and time.monotonic() < end:
+        while self.tape.read() and time.monotonic_ns() - max(self.last, self.tape.changed) < 450e6 and time.monotonic() < end:
             time.sleep(0.02)
         self.home.say(what)
         self.last = time.monotonic_ns()

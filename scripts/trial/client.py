@@ -273,11 +273,14 @@ def fill(schema, words, name=""):
 
 def manager(prompt, schema):
     """One turn that Vapor asks for on the side: a review, a follow-up, or a mission's manager.
-    `manager.json` says what a manager answers, one entry per turn."""
+    `manager.json` says what a manager answers, one entry per turn, and `judge.json` what a judge allows."""
     note("manager turn", prompt=prompt[:300] + " … " + prompt[-6000:] if len(prompt) > 6400 else prompt, schema=schema)
     if "whether Vapor approves a coding agent" in prompt:
-        answer = {"decision": "escalate", "rationale": "The person should decide this."}
-        time.sleep(2)
+        # What a judge allows: {"when": words of the request, "decision": "approve", "rationale": …}. All else goes to the person.
+        hit = next((t for t in read(f"{X}/judge.json", []) if t["when"] in prompt), {})
+        answer = {"decision": hit.get("decision", "escalate"), "rationale": hit.get("rationale", "The person should decide this.")}
+        time.sleep(1)
+        note("judge answers", answer=answer)
     elif "whether Vapor follows up on a coding agent" in prompt:
         turns = read(f"{X}/follow-ups.json", [])
         hit = next((t for t in turns if t["when"] in prompt), None)
@@ -874,7 +877,8 @@ class Client:
 
     def told(self, q):
         """From `Home.tell`."""
-        note("told", **q)
+        if q["do"] != "look":
+            note("told", **q)
         if q["do"] == "steps":
             self.steps = q["steps"]
             self.next()

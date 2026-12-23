@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """Closed sessions, and sessions that ended with Rex, come back with their conversations."""
+import time
+
 from home import choice, comes, until
 from journeys import journey
 
@@ -24,7 +26,7 @@ def closed(home):
         home.app.type("/exit")
         home.app.key("enter")
         me.misses("1 done")
-        me.key("ctrl+f")
+        me.tap("1 closed")
         me.sees("Closed", title)
         me.picture(f"closed-{client}")
         home.check("Exited with status 0" not in me.text(), "a closed session says “Exited with status 0”", finding=70)
@@ -53,6 +55,7 @@ def rex_ended(home):
     home.start_session("Clean the build", "astra")
     me.sees("rm -rf build", "1 done")
     me.picture("before")
+    time.sleep(12)
     was = home.clients()
     home.picture("sessions", home.vapor("sessions"))
     home.stop("rex")
