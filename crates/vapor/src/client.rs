@@ -2146,7 +2146,12 @@ impl VaporClient {
     ///
     /// Best-effort no-op if `vapord` is unreachable or not configured.
     pub async fn emit_event(&self, event: &PoolEvent) -> Result<(), String> {
-        self.report_event(event, &mut None).await.map(|_| ())
+        if let Some(ep) = &self.endpoint
+            && self.reports.send(ep, event).await == Sent::UseV1
+        {
+            self.emit_v1(ep, event).await?;
+        }
+        Ok(())
     }
 
     /// The session sender is the sole listener for a lost wrapper registration.
@@ -2163,10 +2168,14 @@ impl VaporClient {
         let Some(ep) = &self.endpoint else {
             return Ok(Sent::Unsupported);
         };
-        match self.reports.send_with_id(ep, event, retry_id).await {
-            Sent::UseV1 => {}
-            outcome => return Ok(outcome),
+        // Let the sender process newer state before trying this report again.
+        match self.reports.send_with_id(ep, event, retry_id, &[]).await {
+            Sent::UseV1 => self.emit_v1(ep, event).await,
+            outcome => Ok(outcome),
         }
+    }
+
+    async fn emit_v1(&self, ep: &DaemonEndpoint, event: &PoolEvent) -> Result<Sent, String> {
         let payload = EmitEventRequest {
             event: event.clone(),
         };
