@@ -324,19 +324,38 @@ struct Edits {
 }
 
 impl Edits {
+    /// A thread has something new. What somebody says is an edit, like what they type. True when
+    /// there is something to save.
+    fn learned(&mut self, screen: &mut Screen, ms: u64) -> bool {
+        let before = screen.is_busy().then(|| screen.saved_parts());
+        screen.learned(ms);
+        before.is_some_and(|before| self.note(before, screen, Instant::now()))
+    }
+
+    /// The screen closes. The words that somebody read there stay in the text, although the voice
+    /// hasn't confirmed them yet.
+    fn hush(&mut self, screen: &mut Screen) {
+        let before = screen.is_busy().then(|| screen.saved_parts());
+        screen.close_voice();
+        if let Some(before) = before {
+            self.note(before, screen, Instant::now());
+        }
+    }
+
+    /// True when something has changed.
     fn note(
         &mut self,
         before: serde_json::Map<String, serde_json::Value>,
         screen: &Screen,
         at: Instant,
-    ) {
+    ) -> bool {
         let after = screen.saved_parts();
         if before == after {
-            return;
+            return false;
         }
         self.active = true;
         let (Some(old), Some(new)) = (before.get("prompt"), after.get("prompt")) else {
-            return;
+            return true;
         };
         if old["field"]["text"] != new["field"]["text"]
             || old["pick"] != new["pick"]
@@ -353,6 +372,7 @@ impl Edits {
                 .saturating_add(1)
                 .max(u64::try_from(nanos).unwrap_or(u64::MAX));
         }
+        true
     }
 
     fn save(&self, mut screen: Saved, start: Option<(u64, HomeRequest)>) -> Save {
@@ -532,7 +552,11 @@ fn drive_loop<'a>(
                     screen.daemon(from, ms);
                     keep_due = keep_due.or(Some(ms + KEEP));
                 }
-                Event::Learned => screen.learned(ms),
+                Event::Learned => {
+                    if edits.learned(&mut screen, ms) {
+                        keep_due = keep_due.or(Some(ms + KEEP));
+                    }
+                }
                 Event::End(signal) => {
                     break 'ended signal.map_or(Ended::HungUp, Ended::Signal);
                 }
@@ -667,6 +691,7 @@ fn drive_loop<'a>(
     }
     let _ = host.write(last.as_bytes());
     if let Some(into) = keeper {
+        edits.hush(&mut screen);
         let mut last = screen.save(own.look(options));
         if ended == Ended::Exit(Exit::Restart)
             && let Some(path) = &options.saved

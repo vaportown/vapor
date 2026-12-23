@@ -651,6 +651,18 @@ pub trait Part {
     /// The highlight left.
     fn leave(&mut self) {}
 
+    /// The highlight or the whole pane has gone to another place, so nobody speaks into this part
+    /// any more. An open microphone closes, and the words stay. True when one was open.
+    fn hush(&mut self) -> bool {
+        false
+    }
+
+    /// Words came that nobody may send unread, such as the last ones of a voice that failed. The
+    /// part says so once, and Enter then waits until they have been on screen for a moment.
+    fn misheard(&mut self) -> bool {
+        false
+    }
+
     /// An open list takes the column under the prompt only when the other parts no longer
     /// fit with it. The board belongs to the prompt and adds rows of its own.
     fn open(&self) -> bool {

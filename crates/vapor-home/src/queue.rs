@@ -736,7 +736,7 @@ impl Queue {
         match end {
             End::Over => {}
             End::Failed(why) => self.unheard = Some(why),
-            End::Full => self.unheard = Some(FULL.into()),
+            End::Full(_) => self.unheard = Some(FULL.into()),
             End::Send(_) => {
                 let at = self.at.clone();
                 let mut items = self.items(home, cx).into_iter();
