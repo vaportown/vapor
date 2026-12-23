@@ -396,7 +396,12 @@ pub(crate) async fn qualified_helper(
         candidates.push(account.clone());
     }
     if fallback && candidates.is_empty() {
-        return Err("capacity");
+        // A missing, signed-out, or paused backup must not replace the
+        // reason Claude couldn't write with a wait for capacity.
+        let busy = accounts.iter().any(|account| {
+            fallback::capacity_may_return(account, state.host_id(), &[family.provider()])
+        });
+        return Err(if busy { "capacity" } else { "unqualified" });
     }
     let waiting = if candidates
         .iter()
@@ -1718,6 +1723,7 @@ async fn local_status_members_fit_the_metadata_pipe_without_widening_selection()
 #[tokio::test]
 async fn a_finished_turn_gets_a_chapter_with_a_summary() {
     use vapor_events::{Append, Class, EventType, Subject, Timestamp, Trust};
+    use vapor_store::summaries::automatic::{Progress, Settings};
     const HOST: &str = "local-host";
     const SESSION: &str = "claude:0123456789abcdef01234567";
     const EXCHANGE: &str = "e_0123456789abcdef01234567";
@@ -1863,16 +1869,58 @@ esac
 
     let lane = index.digest_lane(HOST, SESSION).unwrap().unwrap();
     assert_eq!(lane[0].chapter_title.as_deref(), Some("Login repair"));
+    db.note_summary(&approval.job, SummaryResult::Published, 16)
+        .unwrap();
+    db.finish_summary(&approval.job, Progress::CaughtUp, 16)
+        .unwrap();
+
+    // The person adds readers while the session is still open. Its first
+    // turn must still pass the worker's start-time check and stay cached.
+    let expanded = db
+        .configure_summary_destinations(
+            HOST,
+            Settings {
+                source: "all",
+                daily: 20,
+                turn: 2,
+                choice: Choice::default(),
+                expected_revision: Some(status.revision()),
+            },
+            Some(&Fallback::SESSION_WRITERS),
+            17,
+        )
+        .unwrap();
+    assert_eq!(expanded.revision(), status.revision() + 1);
+    assert_eq!(expanded.last_generated_at_secs, 16);
+    assert!(
+        db.with_summary_approval(&approval, 17, || ())
+            .unwrap()
+            .is_none()
+    );
+    assert!(db.next_summary(HOST, 17).unwrap().is_none());
+    let job = db
+        .next_summary(HOST, 18)
+        .unwrap()
+        .expect("the queued session");
+    assert!(source.started_at_secs > job.policy.since);
+    assert!(matches!(
+        index.prepare_digest(HOST, &source).unwrap(),
+        DigestState::Cached
+    ));
+
     // The next turn is handed the stored summary of this chapter.
     let next = history::DigestSource {
         exchange_id: "e_111111111111111111111111".into(),
         member_exchange_ids: vec!["e_111111111111111111111111".into()],
         previous_exchange_id: Some(EXCHANGE.into()),
         turn: 2,
+        started_at_secs: 18,
         ..source
     };
     let history::DigestState::Ready {
         current_chapter_summary,
+        generation,
+        expected_previous_revision,
         ..
     } = index.prepare_digest(HOST, &next).unwrap()
     else {
@@ -1883,4 +1931,36 @@ esac
             .unwrap()
             .contains("The login test passes again.")
     );
+    let approval = Approval { job, ..approval };
+    let mut grant = grant;
+    grant.vendors = approval.job.policy.vendors();
+    grant.exchange_id.clone_from(&next.exchange_id);
+    let reserved = db
+        .reserve_summary(
+            (&approval, &grant),
+            (generation, expected_previous_revision),
+            ("gpt-6.1-terra", "low"),
+            db.summary_capacity(HOST, 18).unwrap(),
+            18,
+            |_, _| Ok(Some(())),
+        )
+        .unwrap();
+    assert!(matches!(reserved, Reserved::Granted));
+    let text = DigestText {
+        short_turn: "Added a regression test".into(),
+        chapter: ChapterText {
+            title: "Login repair".into(),
+            summary: "The login fix now has a regression test.".into(),
+        },
+        finalized: None,
+    };
+    let commit = db
+        .with_summary_approval(&approval, 19, || {
+            index.commit_digest(HOST, &next, generation, expected_previous_revision, text)
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(commit, DigestCommit::Applied { .. }));
+    assert_eq!(index.digest_lane(HOST, SESSION).unwrap().unwrap().len(), 2);
 }

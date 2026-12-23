@@ -23,6 +23,8 @@ use vapor_proto::home::{
     SessionState, Target,
 };
 
+mod letters;
+
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
 pub type Parts = [Box<dyn Part>; 6];
 
@@ -156,8 +158,8 @@ struct Look {
 struct Said {
     key: &'static str,
     words: String,
-    /// The next key takes them away, but not before this time.
-    until: u64,
+    /// A reply needs time to read. Other words go with the next key.
+    reply: Option<Since>,
 }
 
 struct PasteNotice {
@@ -204,6 +206,8 @@ pub struct Screen {
     /// Until then, events of the daemon wait here.
     still_until: u64,
     last_key: u64,
+    /// Letters that may still be the start of a sentence.
+    letters: letters::Letters,
     searching: bool,
     held: VecDeque<FromDaemon>,
     /// A change went missing. Later ones don't fit until the feed starts again.
@@ -288,6 +292,7 @@ impl Screen {
             tapped: None,
             still_until: 0,
             last_key: 0,
+            letters: letters::Letters::default(),
             searching: false,
             held: VecDeque::new(),
             missed: false,
@@ -365,7 +370,13 @@ impl Screen {
         let held = self.held.front().map(|_| 0);
         let away = self.away.as_ref().and_then(|away| away.say_at);
         let daemon = held.or(away).map(|at| at.max(self.still_until));
-        let all = [daemon, self.words_due, self.look.due].into_iter();
+        let all = [
+            daemon,
+            self.words_due,
+            self.look.due,
+            self.letters.wake_at(),
+        ]
+        .into_iter();
         all.flatten().min()
     }
 
@@ -544,6 +555,19 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        // A paste notice can cover the reply for as long as the paste takes.
+        if !self.stale
+            && self.paste_notice.is_none()
+            && let Some(said) = &mut self.said
+            && let Some(since) = &mut said.reply
+            && self
+                .frame
+                .rows
+                .iter()
+                .any(|r| r.which == Which::Prompt && r.key == said.key)
+        {
+            since.show(ms);
+        }
         if let Some(notice) = &mut self.paste_notice
             && notice.stopped
             && !self.stale
@@ -1108,6 +1132,7 @@ impl Screen {
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
+        self.after_letters(&input, arrived);
         if input == Input::Key(Key::plain(Code::Esc)) && self.paste_notice.take().is_some() {
             return;
         }
@@ -1197,12 +1222,19 @@ impl Screen {
         let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
         let enter =
             key.code == Code::Enter && !key.ctrl && !key.alt && (!key.shift || accepts_shift);
+        // Space on the summary switch also sends a yes, even if the wheel hid the price.
+        let space = self.focus == Which::Usage
+            && key.code == Code::Char(' ')
+            && self
+                .frame
+                .target()
+                .is_none_or(|at| self.frame.rows[at].is_summary_offer());
         let again = self.pressed.is_some_and(|at| arrived < at + HOLD);
         self.pressed = enter.then_some(arrived);
         self.still_until = self.ms + HOLD;
         self.touched = true;
         let free = [&mut self.scroll, &mut self.tiles.scroll].map(Scroll::follow);
-        if enter && (again || hidden || !self.can_enter(free != [false; 2], arrived)) {
+        if (enter || space) && (again || hidden || !self.can_enter(free != [false; 2], arrived)) {
             return;
         }
         self.hush();
@@ -1218,17 +1250,20 @@ impl Screen {
         if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
             return;
         }
-        let did = self.offer(which, key, arrived);
-        if did != Did::Pass {
-            self.move_to(which);
-            self.done(which, did);
-            return;
+        match self.offer(which, key, arrived) {
+            Did::Pass => {}
+            Did::Letter(then) => return self.letter_acted(which, key, then, arrived),
+            did => {
+                self.move_to(which);
+                self.done(which, did);
+                return;
+            }
         }
         match key.code {
             _ if ctrl('c') && quitting => self.effects.push(Effect::End(Exit::Quit)),
             _ if ctrl('c') => {
                 self.quitting = true;
-                self.say("Press Ctrl+C again to quit.".into(), 0);
+                self.say("Press Ctrl+C again to quit.".into(), None);
             }
             Code::Up | Code::Down if plain => self.step(key.code == Code::Down),
             Code::Right if plain && self.has_tiles() && self.shows(Which::Sessions) => {
@@ -1366,7 +1401,7 @@ impl Screen {
             self.said = Some(Said {
                 key: queue::FINISHED,
                 words: queue::NOTICE.into(),
-                until: 0,
+                reply: None,
             });
         }
         true
@@ -1496,7 +1531,7 @@ impl Screen {
                 let did = self.parts[part as usize].edited(text, &self.home, &cx);
                 self.done(part, did);
             }
-            Err(words) => self.say(words, 0),
+            Err(words) => self.say(words, None),
         }
     }
 
@@ -1517,6 +1552,9 @@ impl Screen {
     pub fn settle(&mut self, ms: u64) {
         self.ms = ms;
         self.send_look();
+        if self.letters.wake_at().is_some_and(|due| ms >= due) {
+            self.letters_count();
+        }
         if ms >= self.still_until {
             self.take_in(ms);
         }
@@ -1652,7 +1690,7 @@ impl Screen {
             return;
         }
         if let Did::And(Then::Say(words)) = did {
-            self.say(words, self.ms + READ);
+            self.say(words, Some(Since::Pending));
             self.keep_focus();
         } else {
             self.done(part, did);
@@ -1663,13 +1701,14 @@ impl Screen {
     // ---- What follows ----
 
     fn done(&mut self, part: Which, did: Did) {
-        match did {
-            Did::Pass | Did::Done => {}
-            Did::And(Then::Ask(request)) => self.ask(part, request),
-            Did::And(Then::Focus(which)) => self.move_to(which),
-            Did::And(Then::Say(words)) => self.say(words, 0),
-            Did::And(Then::Edit(text)) => self.effects.push(Effect::Edit(part, text)),
-            Did::And(Then::Quit) => self.effects.push(Effect::End(Exit::Quit)),
+        if let Did::And(then) | Did::Letter(Some(then)) = did {
+            match then {
+                Then::Ask(request) => self.ask(part, request),
+                Then::Focus(which) => self.move_to(which),
+                Then::Say(words) => self.say(words, None),
+                Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
+                Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
+            }
         }
         self.keep_focus();
     }
@@ -1704,16 +1743,27 @@ impl Screen {
         self.effects.push(Effect::Ask(self.asked_so_far, request));
     }
 
-    fn say(&mut self, words: String, until: u64) {
+    pub(crate) fn draft_lost(&mut self) {
+        self.say(
+            "Vapor couldn't keep your draft.".into(),
+            Some(Since::Pending),
+        );
+    }
+
+    fn say(&mut self, words: String, reply: Option<Since>) {
         self.said = Some(Said {
             key: CHOICE,
             words,
-            until,
+            reply,
         });
     }
 
     fn hush(&mut self) {
-        self.said.take_if(|said| self.ms >= said.until);
+        self.said.take_if(|said| match said.reply {
+            None => true,
+            Some(Since::Pending) => false,
+            Some(Since::Shown(at)) => self.ms.saturating_sub(at) >= READ,
+        });
     }
 
     fn move_to(&mut self, which: Which) {

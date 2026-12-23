@@ -1,25 +1,29 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! An OpenCode session that Vapor's screen or a mission started in a Rex pane.
+//! OpenCode sessions in Vapor's list. Vapor's screen or a mission opened them in a Rex pane, or
+//! somebody started them by hand.
 
-use super::{Action, Conversation, finish, personal};
+use super::{Action, Conversation, finish, personal, valid_model, wallet::now};
 use crate::client::{VaporClient, spawn_session_task};
 use crate::command::{
     own_record,
     to_daemon::{self, Registration, ToDaemon},
 };
-use std::path::Path;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use vapor_core::naming::title_from_intent;
 use vapor_proto::dispatch::{Attachment, Launched, Started};
 use vapor_proto::home::{Client, Family};
 use vapor_proto::{
-    AccountId, AttachTaskRequest, AttentionKind, PoolEvent, ProviderKind, SessionActivity,
-    SessionId, TaskAttention, TaskRecord,
+    AccountId, AdoptSessionRequest, AttachTaskRequest, AttentionKind, PoolEvent, ProviderKind,
+    SessionActivity, SessionId, TaskAttention, TaskRecord,
 };
 use vapor_providers::{host_identity, mission_receipts, model_cache, session_options::WithOptions};
+use vapor_search::history::scrub;
 
 /// How long the model rests before the session waits for the person. OpenCode sends the next
 /// request of the same turn sooner.
@@ -48,21 +52,21 @@ async fn claim(
     }
 }
 
+fn home() -> Result<PathBuf, String> {
+    vapor_os::paths::local_client_home()
+        .ok_or_else(|| "Set HOME to an absolute path before running vapor opencode.".into())
+}
+
 /// Runs the session `id`, and tells the daemon when it starts, waits, and ends.
 pub(super) async fn run(id: &str) -> Result<i32, String> {
     crate::client::require_person_context("OpenCode")?;
-    let home = vapor_os::paths::local_client_home()
-        .ok_or("Set HOME to an absolute path before running vapor opencode.")?;
+    let home = home()?;
     let client = VaporClient::from_env()?;
     if !claim(&home, id, client.task_launch_failed(id)).await? {
         eprintln!("This session was closed or is already running.");
         return Ok(1);
     }
-    let pid = std::process::id();
     let task = own_record(&client, id).await?;
-    let (began, now) = (Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH));
-    let now = now.unwrap_or_default().as_secs();
-    let session = SessionId::new(pid, now);
     let conversation = match conversation(&task) {
         Ok(conversation) => conversation,
         Err(why) => {
@@ -72,91 +76,159 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     };
     let prompted = conversation.prompt.is_some();
     let native = conversation.id.clone();
-    let request = AttachTaskRequest {
-        pid,
-        host_id: host_identity::load_host_id(&home),
-        session_id: session.clone(),
-        account_id: login(),
-        rex_block: crate::rex::RexEnv::detect().block,
-        native_session_id: task
-            .facets
-            .contains_key(vapor_proto::RESUME_FACET)
-            .then(|| native.clone()),
-    };
-    let (says, messages) = mpsc::unbounded_channel();
-    let sender = spawn_session_task(
-        &tokio::runtime::Handle::current(),
-        to_daemon::tell(client, session.0.clone(), messages, Default::default()),
-    );
-    let mut reports = Reports { id, request, says };
-    reports.starting(now);
+    let (reports, sender) = Reports::new(Some(id), &home, task.cwd.clone(), client);
+    let resumes = task.facets.contains_key(vapor_proto::RESUME_FACET);
+    reports.starting(resumes.then(|| native.clone()));
     let started = match action(&home, &task) {
         Ok(action) => personal(action, Some(conversation)).await,
         Err(why) => Err(why),
     };
     if let Ok(Some(running)) = &started {
-        reports.launched(native, running.model().to_owned());
+        reports.launched(Some(native), running.model());
     }
     let result = run_client(started, prompted, &reports).await;
-    reports.event(PoolEvent::SessionEnded {
-        session_id: session,
-        account_id: login(),
-        provider: ProviderKind::Claude,
-        cwd: task.cwd,
-        exit_code: *result.as_ref().unwrap_or(&1),
-        transcript_path: None,
-        duration_secs: began.elapsed().as_secs(),
-    });
-    drop(reports);
-    to_daemon::finish(sender).await;
+    reports.ended(&result, sender).await;
+    result
+}
+
+/// Runs a session that somebody started by hand. They answer OpenCode's questions here, so the
+/// daemon hears of the session once it runs. It goes on without a daemon, too.
+pub(super) async fn by_hand(action: Action) -> Result<i32, String> {
+    let (home, client) = (home()?, VaporClient::local_from_env()?);
+    let folder = std::env::current_dir().map_err(|e| e.to_string())?;
+    let conversation = Conversation {
+        id: new_conversation(),
+        prompt: None,
+    };
+    let native = conversation.id.clone();
+    let Some(running) = personal(action, Some(conversation)).await? else {
+        return Ok(0);
+    };
+    let (asked, model) = (running.asked(), running.model().to_owned());
+    let folder = folder.to_string_lossy().into_owned();
+    let (reports, sender) = Reports::new(None, &home, folder, client);
+    reports.launched(None, &model);
+    let result = {
+        let runs = run_client(Ok(Some(running)), false, &reports);
+        tokio::pin!(runs);
+        tokio::select! {
+            result = &mut runs => result,
+            () = reports.begun(asked, native, &model) => runs.await,
+        }
+    };
+    reports.ended(&result, sender).await;
     result
 }
 
 /// The broker must keep serving the client while the daemon is away.
 struct Reports<'a> {
-    id: &'a str,
+    /// The record that Vapor made when it opened the pane. The daemon makes one for a session
+    /// that somebody started by hand.
+    id: Option<&'a str>,
     request: AttachTaskRequest,
+    folder: String,
+    began: Instant,
     says: mpsc::UnboundedSender<ToDaemon>,
 }
 
-impl Reports<'_> {
-    fn starting(&self, now: u64) {
-        self.attach(None);
+impl<'a> Reports<'a> {
+    fn new(
+        id: Option<&'a str>,
+        home: &Path,
+        folder: String,
+        client: VaporClient,
+    ) -> (Self, JoinHandle<()>) {
+        let pid = std::process::id();
+        let request = AttachTaskRequest {
+            pid,
+            host_id: host_identity::load_host_id(home),
+            session_id: SessionId::new(pid, now().unwrap_or_default()),
+            account_id: login(),
+            rex_block: crate::rex::RexEnv::detect().block,
+            native_session_id: None,
+        };
+        let (says, messages) = mpsc::unbounded_channel();
+        let session = request.session_id.0.clone();
+        let sender = spawn_session_task(
+            &tokio::runtime::Handle::current(),
+            to_daemon::tell(client, session, messages, Default::default()),
+        );
+        let reports = Self {
+            id,
+            request,
+            folder,
+            began: Instant::now(),
+            says,
+        };
+        (reports, sender)
+    }
+
+    fn starting(&self, native: Option<String>) {
+        self.register(native, None);
         // The person agrees to the cost here, and may be looking at something else.
         let asks = TaskAttention {
             kind: AttentionKind::Question,
             message: "OpenCode asks before it starts.".into(),
-            since_secs: now,
+            since_secs: now().unwrap_or_default(),
         };
         self.status(SessionActivity::NeedsYou, Some(asks));
     }
 
-    fn launched(&mut self, native: String, model: String) {
-        self.request.native_session_id = Some(native);
-        self.attach(Some(Launched {
-            client: Client::OpenCode,
-            model,
-            effort: None,
-            changed: false,
-        }));
+    fn launched(&self, native: Option<String>, model: &str) {
+        self.register(native, Some(model.to_owned()));
     }
 
-    fn attach(&self, launch: Option<Launched>) {
-        let options = launch.as_ref().map(|ran| {
+    /// OpenCode saves a conversation with its first request. Before that there is nothing to
+    /// open again, so the daemon hears of the conversation only here, and of a title with it.
+    async fn begun(&self, mut asked: watch::Receiver<Option<String>>, native: String, model: &str) {
+        let title = match asked.wait_for(Option::is_some).await {
+            Ok(words) => words.as_deref().and_then(title),
+            Err(_) => return,
+        };
+        self.launched(Some(native), model);
+        if let Some(title) = title {
+            self.event(PoolEvent::SessionTitle {
+                session_id: self.request.session_id.clone(),
+                title,
+            });
+        }
+    }
+
+    fn register(&self, native: Option<String>, model: Option<String>) {
+        let options = model.as_ref().map(|model| {
             Box::new(vapor_providers::rex_recovery::Options {
-                model: Some(ran.model.clone()),
+                model: Some(model.clone()),
                 permissions: "off".into(),
                 ..Default::default()
             })
         });
-        let attachment = WithOptions {
-            request: Attachment {
-                request: self.request.clone(),
-                launch,
-            },
-            options,
+        let request = AttachTaskRequest {
+            native_session_id: native,
+            ..self.request.clone()
         };
-        let registration = Registration::Attach(self.id.to_owned(), attachment);
+        let registration = if let Some(id) = self.id {
+            let launch = model.map(|model| Launched {
+                client: Client::OpenCode,
+                model,
+                effort: None,
+                changed: false,
+            });
+            let request = Attachment { request, launch };
+            Registration::Attach(id.to_owned(), WithOptions { request, options })
+        } else {
+            let request = AdoptSessionRequest {
+                pid: request.pid,
+                host_id: request.host_id,
+                session_id: request.session_id,
+                account_id: request.account_id,
+                provider: ProviderKind::Claude,
+                cwd: self.folder.clone(),
+                rex_session: crate::rex::RexEnv::detect().session,
+                rex_block: request.rex_block,
+                native_session_id: request.native_session_id,
+            };
+            Registration::Adopt(WithOptions { request, options })
+        };
         let _ = self.says.send(ToDaemon::Register(registration));
     }
 
@@ -172,6 +244,26 @@ impl Reports<'_> {
     fn event(&self, event: PoolEvent) {
         let _ = self.says.send(ToDaemon::event(event));
     }
+
+    async fn ended(self, result: &Result<i32, String>, sender: JoinHandle<()>) {
+        self.event(PoolEvent::SessionEnded {
+            session_id: self.request.session_id.clone(),
+            account_id: login(),
+            provider: ProviderKind::Claude,
+            cwd: self.folder.clone(),
+            exit_code: *result.as_ref().unwrap_or(&1),
+            transcript_path: None,
+            duration_secs: self.began.elapsed().as_secs(),
+        });
+        drop(self);
+        to_daemon::finish(sender).await;
+    }
+}
+
+/// The title that a person's first request gives. Rex shows it, and a request may begin with a
+/// key or a password. `@` names a file here.
+fn title(words: &str) -> Option<String> {
+    title_from_intent(scrub(words).trim_start().trim_start_matches('@'))
 }
 
 async fn run_client(
@@ -235,24 +327,37 @@ fn conversation(task: &TaskRecord) -> Result<Conversation, String> {
             prompt: resume["prompt"].as_str().map(str::to_owned),
         });
     }
-    let random = vapor_providers::trail::random_conversation_id().replace('-', "");
     Ok(Conversation {
-        id: format!("ses_{}", &random[..26]),
+        id: new_conversation(),
         prompt: Some(task.prompt.clone()),
     })
 }
 
+fn new_conversation() -> String {
+    let random = vapor_providers::trail::random_conversation_id().replace('-', "");
+    format!("ses_{}", &random[..26])
+}
+
 fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
     let family = Started::of(task).map(|started| started.family);
-    let family = family
-        .filter(|family| family.client() == Client::OpenCode)
-        .ok_or("This session doesn't run in OpenCode.")?;
+    let family = family.filter(|family| family.client() == Client::OpenCode);
     // The normal local and paid start paths still check availability and ask for confirmation.
     let saved = task
         .facets
         .get(vapor_providers::session_options::FACET)
         .and_then(|options| options["model"].as_str())
         .map(str::to_owned);
+    let Some(family) = family else {
+        // Somebody started it by hand. OpenRouter's IDs begin with a lab, and Ollama's have a tag.
+        let ours = task.account_id.as_ref() == Some(&login());
+        let saved = saved.filter(|_| ours);
+        let id = saved.ok_or("This session doesn't run in OpenCode.")?;
+        return Ok(if valid_model(&id) {
+            Action::Start(Some(id))
+        } else {
+            Action::Local(Some(id))
+        });
+    };
     if family == Family::Local {
         return Ok(Action::Local(saved));
     }
@@ -296,7 +401,7 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
-    fn reports() -> (Reports<'static>, UnboundedReceiver<ToDaemon>) {
+    fn reports(id: Option<&str>) -> (Reports<'_>, UnboundedReceiver<ToDaemon>) {
         let (says, messages) = mpsc::unbounded_channel();
         let request = AttachTaskRequest {
             pid: 11,
@@ -308,8 +413,10 @@ mod tests {
         };
         (
             Reports {
-                id: "task",
+                id,
                 request,
+                folder: "/w".into(),
+                began: Instant::now(),
                 says,
             },
             messages,
@@ -328,7 +435,7 @@ mod tests {
 
     #[tokio::test]
     async fn canceling_setup_reports_an_interruption_without_starting_a_client() {
-        let (reports, messages) = reports();
+        let (reports, messages) = reports(Some("task"));
         assert_eq!(run_client(Ok(None), true, &reports).await, Ok(130));
         let error = "Could not start OpenCode.".to_owned();
         assert_eq!(
@@ -341,7 +448,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_session_waits_for_the_person_only_when_its_turn_is_over() {
         let works = watch::Sender::new(false);
-        let (reports, mut messages) = reports();
+        let (reports, mut messages) = reports(Some("task"));
         let followed = follow(works.subscribe(), true, &reports);
         let played = async move {
             sleep(REST * 2).await;
@@ -365,10 +472,10 @@ mod tests {
 
     #[test]
     fn setup_queues_the_question_then_the_new_conversation_without_a_daemon_reply() {
-        let (mut reports, mut messages) = reports();
-        reports.starting(1);
+        let (reports, mut messages) = reports(Some("task"));
+        reports.starting(None);
         let native = "ses_abcdefghijklmnopqrstuvwxyz";
-        reports.launched(native.into(), "local-test".into());
+        reports.launched(Some(native.into()), "local-test");
 
         let attach = |messages: &mut UnboundedReceiver<ToDaemon>| {
             let ToDaemon::Register(Registration::Attach(_, attachment)) =
@@ -395,10 +502,68 @@ mod tests {
         assert!(messages.is_empty());
     }
 
+    #[tokio::test]
+    async fn a_session_started_by_hand_has_a_conversation_from_its_first_request() {
+        let (reports, mut messages) = reports(None);
+        let adopted = |messages: &mut UnboundedReceiver<ToDaemon>| {
+            let ToDaemon::Register(Registration::Adopt(adopted)) = messages.try_recv().unwrap()
+            else {
+                panic!("expected a session that the daemon has no record of");
+            };
+            assert_eq!(adopted.request.cwd, "/w");
+            assert_eq!(adopted.request.account_id, login());
+            assert_eq!(adopted.options.unwrap().model.as_deref(), Some("gemma:2b"));
+            adopted.request.native_session_id
+        };
+        reports.launched(None, "gemma:2b");
+        assert_eq!(adopted(&mut messages), None);
+
+        // Nobody asked for anything.
+        let asked = watch::Sender::new(None);
+        let ends = asked.subscribe();
+        drop(asked);
+        reports.begun(ends, "ses_1".into(), "gemma:2b").await;
+        assert!(messages.is_empty());
+
+        let asked = watch::Sender::new(Some("@README.md  Shorten this\nand that".to_owned()));
+        reports
+            .begun(asked.subscribe(), "ses_1".into(), "gemma:2b")
+            .await;
+        assert_eq!(adopted(&mut messages).as_deref(), Some("ses_1"));
+        let ToDaemon::Event(event, None) = messages.try_recv().unwrap() else {
+            panic!("expected a title");
+        };
+        assert!(
+            matches!(&*event, PoolEvent::SessionTitle { title, .. } if title == "README.md Shorten this"),
+            "{event:?}"
+        );
+        assert!(messages.is_empty());
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn a_session_started_by_hand_opens_again_with_its_model() {
+        let of = |login: &str, model: &str| {
+            let task = serde_json::from_value(json!({
+                "id": "session-1", "prompt": "", "title": "w", "provider": "claude",
+                "cwd": "/w", "project": "w", "rex_session": "", "state": "launching",
+                "headline": "", "created_at_secs": 1, "updated_at_secs": 1, "account_id": login,
+                "facets": {vapor_providers::session_options::FACET: {"model": model}},
+            }));
+            action(Path::new("/"), &task.unwrap())
+        };
+        let paid = "qwen/qwen4-coder".to_owned();
+        assert_eq!(of("opencode", &paid), Ok(Action::Start(Some(paid.clone()))));
+        for local in ["gemma:2b", "hf.co/lab/model:q4"] {
+            assert_eq!(of("opencode", local), Ok(Action::Local(Some(local.into()))));
+        }
+        assert!(of("claude:a", "opus").is_err());
+    }
+
     // [sessions.reopen]
     #[tokio::test]
     async fn a_resumed_conversation_waits_for_input() {
-        let (reports, mut messages) = reports();
+        let (reports, mut messages) = reports(Some("task"));
         let (works, working) = watch::channel(false);
         drop(works);
         follow(working, false, &reports).await;
