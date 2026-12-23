@@ -279,7 +279,19 @@ mod options {
         login: &AccountId,
         used: Option<&Kept>,
     ) -> Option<Options> {
-        let mut options = client_options::capture(config, kind, login, used)?;
+        // A checkpoint restores a session without the person, so it takes all of them or none.
+        let (options, all) = known(config, kind, login, used);
+        all.then_some(options)
+    }
+
+    /// The options that can be saved, and whether these are all of them.
+    pub(super) fn known(
+        config: &RunnerConfig,
+        kind: ProviderKind,
+        login: &AccountId,
+        used: Option<&Kept>,
+    ) -> (Options, bool) {
+        let (mut options, all) = client_options::known(config, kind, login, used);
         if let Some((reader, _)) = &config.settings {
             let mode = match (reader.limit, reader.permissions.fixed) {
                 (ApprovalMode::Auto, Some(ApprovalMode::Auto)) => "fixed-auto",
@@ -292,7 +304,7 @@ mod options {
                 mode.to_owned()
             };
         }
-        Some(options)
+        (options, all)
     }
 }
 

@@ -11,17 +11,6 @@ use vapor_providers::model_cache;
 use vapor_providers::rex_recovery::Options;
 use vapor_providers::trail::{model_id, uuid};
 
-/// A checkpoint restores a session without the person, so it takes all of the options or none.
-pub(super) fn capture(
-    config: &RunnerConfig,
-    kind: ProviderKind,
-    login: &AccountId,
-    used: Option<&Kept>,
-) -> Option<Options> {
-    let (options, all) = known(config, kind, login, used);
-    all.then_some(options)
-}
-
 /// The options that a session can be opened with again, and whether these are all of them.
 pub(super) fn known(
     config: &RunnerConfig,
@@ -206,7 +195,8 @@ mod tests {
         let mut config = RunnerConfig::new(kind, "/work");
         config.initial_prompt = Some("private turn".into());
         config.extra_args = args.iter().map(|s| s.to_string()).collect();
-        capture(&config, kind, &AccountId("a".into()), None)
+        let (options, all) = known(&config, kind, &AccountId("a".into()), None);
+        all.then_some(options)
     }
 
     #[test]
@@ -228,7 +218,7 @@ mod tests {
                 Some(vapor_proto::home::Effort::High),
             ),
         ));
-        let options = capture(&config, Claude, &AccountId("a".into()), None).unwrap();
+        let (options, _) = known(&config, Claude, &AccountId("a".into()), None);
         assert_eq!(
             arguments(Claude, &options).unwrap(),
             ["--model", "claude-opus-9", "--effort", "high"]
