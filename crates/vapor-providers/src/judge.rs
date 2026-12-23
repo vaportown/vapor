@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vapor_core::approval::{OversightLevel, VERDICT_SCHEMA, Verdict, parse_verdict};
 use vapor_core::followup::{
-    DEFAULT_MAX_CONSECUTIVE_FOLLOWUPS, FOLLOWUP_PROMPT_MARKER, FOLLOWUP_SCHEMA, FollowupVerdict,
+    DEFAULT_MAX_CONSECUTIVE_FOLLOWUPS, FOLLOWUP_SCHEMA, FollowupVerdict,
     MAX_CONSECUTIVE_FOLLOWUPS_CAP, parse_followup_verdict,
 };
 use vapor_proto::{
@@ -35,6 +35,7 @@ use vapor_proto::{
 
 use crate::adapter_for;
 use crate::claude_usage::{CLAUDE_USAGE_FLAGS, PrivateTempDir, read_bounded};
+use crate::digest::agy::forget;
 
 mod reply;
 pub(crate) use reply::decode as strict_frame;
@@ -599,152 +600,88 @@ impl JudgeStandby {
     }
 }
 
-const JUDGE_PROMPT_MARKER: &str = "You decide whether Vapor approves a coding agent";
-
-fn is_strict_lower_uuid(s: &str) -> bool {
-    s.len() == 36
-        && s.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_digit() || matches!(b, b'a'..=b'f'),
-        })
-}
-
-fn agy_brain_root(account: &AccountRecord, home: Option<&Path>) -> Option<PathBuf> {
+fn agy_home(account: &AccountRecord) -> Option<PathBuf> {
     if account.provider != ProviderKind::Antigravity {
         return None;
     }
-    if let Some(raw) = account
+    if let Some(profile) = account
         .config_dir
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let path = Path::new(raw);
-        return path
-            .ends_with(".gemini/antigravity-cli")
-            .then(|| path.join("brain"));
+        let path = Path::new(profile);
+        if path.is_absolute() && path.ends_with(".gemini/antigravity-cli") {
+            return Some(path.parent()?.parent()?.to_owned());
+        }
+        return None;
     }
     if cfg!(test) {
         return None;
     }
-    home.filter(|h| !h.as_os_str().is_empty())
-        .map(|h| h.join(".gemini/antigravity-cli/brain"))
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
 }
 
-fn note_agy_init_session(frame: &Value, slot: Option<&Mutex<Option<String>>>) {
-    if frame["event"].as_str() == Some("init")
-        && let Some(id) = frame["session_id"].as_str()
-        && is_strict_lower_uuid(id)
-        && let Some(slot) = slot
-        && let Ok(mut guard) = slot.lock()
-        && guard.is_none()
-    {
-        *guard = Some(id.to_owned());
-    }
+struct AgyReview {
+    command: Command,
+    brain: PathBuf,
+    started: (vapor_os::process::ProgramVersion, SystemTime),
+    model: String,
+    first: Vec<u8>,
 }
 
-fn drain_unread_agy_init(stdout: &mut ChildStdout, slot: &Mutex<Option<String>>) {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while buf.len() < 16 * 1024
-        && matches!(
-            vapor_os::process::wait_readable(stdout, Duration::ZERO),
-            Ok(true)
-        )
-    {
-        match stdout.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-        }
-    }
-    for line in buf.split(|&b| b == b'\n') {
-        if let Ok(frame) = reply::decode(line) {
-            note_agy_init_session(&frame, Some(slot));
-        }
-    }
-}
+impl AgyReview {
+    const INIT_LIMIT: usize = 16 * 1024;
 
-fn dir_spawned_recently(meta: &fs::Metadata, spawned_at: SystemTime) -> bool {
-    let floor = spawned_at
-        .checked_sub(Duration::from_secs(2))
-        .unwrap_or(UNIX_EPOCH);
-    meta.created()
-        .or_else(|_| meta.modified())
-        .is_ok_and(|stamp| stamp >= floor)
-}
+    fn needs_input(&self) -> bool {
+        self.first.len() < Self::INIT_LIMIT && !self.first.ends_with(b"\n")
+    }
 
-fn only_system_generated_entries(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        if entry.file_name() != ".system_generated" {
-            return false;
-        }
-    }
-    true
-}
-
-fn cleanup_agy_brain_dir(brain_root: &Path, session_id: &str, spawned_at: SystemTime) {
-    if !is_strict_lower_uuid(session_id) {
-        return;
-    }
-    let dir = brain_root.join(session_id);
-    let Ok(meta) = fs::symlink_metadata(&dir) else {
-        return;
-    };
-    if !meta.file_type().is_dir() {
-        return;
-    }
-    let transcript = dir.join(".system_generated/logs/transcript.jsonl");
-    let removable = match fs::symlink_metadata(&transcript) {
-        Ok(t_meta) if t_meta.file_type().is_file() => match fs::File::open(&transcript)
-            .map_err(|e| e.to_string())
-            .and_then(|mut f| read_bounded(&mut f, 64 * 1024))
+    fn record(&mut self, bytes: &[u8]) {
+        if self.needs_input()
+            && let Some(line) = bytes.split_inclusive(|&b| b == b'\n').next()
         {
-            Ok(bytes) => {
-                let head = String::from_utf8_lossy(&bytes);
-                if head.contains(JUDGE_PROMPT_MARKER) || head.contains(FOLLOWUP_PROMPT_MARKER) {
-                    true
-                } else if bytes.len() >= 64 * 1024 {
-                    false
-                } else {
-                    let no_user_turns = head.lines().filter(|l| !l.trim().is_empty()).all(|line| {
-                        serde_json::from_str::<Value>(line)
-                            .is_ok_and(|v| v["source"] != "USER" && v["type"] != "USER_INPUT")
-                    });
-                    no_user_turns
-                        && dir_spawned_recently(&meta, spawned_at)
-                        && only_system_generated_entries(&dir)
+            self.first
+                .extend_from_slice(&line[..line.len().min(Self::INIT_LIMIT - self.first.len())]);
+        }
+    }
+
+    fn finish(mut self, stdout: Option<&mut ChildStdout>) {
+        // An unused or cancelled reviewer can still have its init in the pipe.
+        if let Some(stdout) = stdout {
+            let mut chunk = [0; 4096];
+            while self.needs_input()
+                && matches!(
+                    vapor_os::process::wait_readable(stdout, Duration::ZERO),
+                    Ok(true)
+                )
+            {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => self.record(&chunk[..n]),
                 }
             }
-            Err(_) => false,
-        },
-        Ok(_) => false,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            dir_spawned_recently(&meta, spawned_at) && only_system_generated_entries(&dir)
         }
-        Err(_) => false,
-    };
-    if removable {
-        let _ = fs::remove_dir_all(&dir);
+        if self.first.ends_with(b"\n")
+            && let Ok(frame) = reply::decode(&self.first)
+            && frame["event"] == "init"
+            && frame["init"]["model"] == self.model
+            && let Some(cwd) = frame["init"]["cwd"].as_str()
+            && self.command.get_current_dir() == Some(Path::new(cwd))
+            && let Some(id) = frame["conversation_id"].as_str()
+        {
+            forget::later(self.command, self.brain, id.to_owned(), self.started);
+        }
     }
-}
-
-struct AgyBrainCleanup {
-    brain_root: PathBuf,
-    session_id: Arc<Mutex<Option<String>>>,
-    spawned_at: SystemTime,
 }
 
 // Every reviewer owns exactly one process group. All exits, including
 // cancellation and early pipe errors, go through the same cleanup path.
 struct ReviewProcess {
     child: Child,
-    agy_cleanup: Option<AgyBrainCleanup>,
+    agy_cleanup: Option<Box<AgyReview>>,
 }
 
 impl ReviewProcess {
@@ -754,37 +691,13 @@ impl ReviewProcess {
             agy_cleanup: None,
         })
     }
-
-    fn with_agy_account(
-        mut self,
-        account: &AccountRecord,
-    ) -> (Self, Option<Arc<Mutex<Option<String>>>>) {
-        let home = std::env::var_os("HOME");
-        let Some(brain_root) = agy_brain_root(account, home.as_deref().map(Path::new)) else {
-            return (self, None);
-        };
-        let session_id = Arc::new(Mutex::new(None));
-        self.agy_cleanup = Some(AgyBrainCleanup {
-            brain_root,
-            session_id: Arc::clone(&session_id),
-            spawned_at: SystemTime::now(),
-        });
-        (self, Some(session_id))
-    }
 }
 
 impl Drop for ReviewProcess {
     fn drop(&mut self) {
         let _ = end_reviewer(&mut self.child, vapor_os::process::kill_group);
-        if let Some(cleanup) = &self.agy_cleanup {
-            if cleanup.session_id.lock().ok().is_some_and(|g| g.is_none())
-                && let Some(mut stdout) = self.child.stdout.take()
-            {
-                drain_unread_agy_init(&mut stdout, &cleanup.session_id);
-            }
-            if let Some(id) = cleanup.session_id.lock().ok().and_then(|g| g.clone()) {
-                cleanup_agy_brain_dir(&cleanup.brain_root, &id, cleanup.spawned_at);
-            }
+        if let Some(cleanup) = self.agy_cleanup.take() {
+            cleanup.finish(self.child.stdout.as_mut());
         }
     }
 }
@@ -811,7 +724,6 @@ struct StandbyWorker {
     account_id: AccountId,
     spawned_at: Instant,
     stdin: Option<ChildStdin>,
-    agy_session_id: Option<Arc<Mutex<Option<String>>>>,
     process: ReviewProcess,
     _dir: PrivateTempDir,
 }
@@ -1623,7 +1535,11 @@ mod standby_folders {
 
 fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<StandbyWorker, String> {
     let dir = PrivateTempDir::create()?;
-    let work = dir.path().join("work");
+    let work = dir
+        .path()
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .join("work");
     fs::create_dir(&work).map_err(|e| format!("cannot create the helper's folder: {e}"))?;
     let spec = adapter_for(choice.provider).build_spawn_spec(
         account,
@@ -1631,33 +1547,62 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
         None,
         &[],
     )?;
+    spawn_standby_with(choice, account, dir, &work, &spec, Stdio::null())
+}
+
+fn spawn_standby_with(
+    choice: &JudgeChoice,
+    account: &AccountRecord,
+    dir: PrivateTempDir,
+    work: &Path,
+    spec: &vapor_core::SpawnSpec,
+    stderr: Stdio,
+) -> Result<StandbyWorker, String> {
     let args = match choice.provider {
         ProviderKind::Claude => claude_stream_argv(&choice.model),
         ProviderKind::Antigravity => agy_judge_argv(&choice.model),
         ProviderKind::Codex => return Err("codex does not use stream-json standby".into()),
     };
-    let mut command = Command::new(&spec.program);
-    command.args(&args).current_dir(&work);
-    for key in API_KEY_VARS {
-        command.env_remove(key);
-    }
-    for (key, value) in &spec.env {
-        command.env(key, value);
-    }
-    let process = ReviewProcess::spawn(
+    let home = agy_home(account);
+    let program = home
+        .as_ref()
+        .and_then(|_| crate::mission_routing::executable(&spec.program));
+    let new = || {
+        let mut command = Command::new(program.as_deref().unwrap_or(Path::new(&spec.program)));
+        command.current_dir(work);
+        for key in API_KEY_VARS {
+            command.env_remove(key);
+        }
+        for (key, value) in &spec.env {
+            command.env(key, value);
+        }
+        if let Some(home) = &home {
+            command.env("HOME", home);
+        }
+        command
+    };
+    let mut command = new();
+    let cleanup = home.as_ref().and_then(|home| {
+        program.as_ref()?;
+        Some(Box::new(AgyReview {
+            started: forget::started_at(&command, work)?,
+            command: new(),
+            brain: home.join(".gemini/antigravity-cli/brain"),
+            model: choice.model.clone(),
+            first: Vec::new(),
+        }))
+    });
+    command.args(&args);
+    let mut process = ReviewProcess::spawn(
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
+            .stderr(stderr),
     )
     .map_err(|e| format!("cannot start `{}`: {e}", spec.program))?;
     #[cfg(unix)]
     let _ = standby_folders::mark(dir.path(), process.child.id());
-    let (mut process, agy_session_id) = if choice.provider == ProviderKind::Antigravity {
-        process.with_agy_account(account)
-    } else {
-        (process, None)
-    };
+    process.agy_cleanup = cleanup;
     let child = &mut process.child;
     let mut stdin = child.stdin.take().ok_or("no input pipe")?;
     if choice.provider == ProviderKind::Claude {
@@ -1675,7 +1620,6 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
         account_id: account.id.clone(),
         spawned_at: Instant::now(),
         stdin: Some(stdin),
-        agy_session_id,
         process,
         _dir: dir,
     })
@@ -1691,11 +1635,11 @@ struct PendingFrame {
 }
 
 struct StandbyReader<'a> {
-    stdout: ChildStdout,
+    stdout: &'a mut ChildStdout,
     review: Review<'a>,
     deadline: Instant,
     provider: ProviderKind,
-    agy_session: Option<&'a Mutex<Option<String>>>,
+    agy: Option<&'a mut AgyReview>,
     pending: Option<PendingFrame>,
     delivery: Option<mpsc::Receiver<()>>,
     startup_bytes: u64,
@@ -1724,7 +1668,7 @@ impl StandbyReader<'_> {
         loop {
             let left = self.remaining()?;
             let readable = |timeout| {
-                vapor_os::process::wait_readable(&self.stdout, timeout)
+                vapor_os::process::wait_readable(self.stdout, timeout)
                     .map_err(|_| "cannot check the reviewer's output")
             };
             if let Some(frame) = &mut self.pending {
@@ -1774,12 +1718,10 @@ impl StandbyReader<'_> {
 
     fn answer_with<T: PartialEq>(&mut self, parse: fn(&str) -> Result<T, String>) -> Attempt<T> {
         let provider = self.provider;
-        let agy_session = self.agy_session;
-        let answer = read_standby_with_session_and_parser(
+        let answer = read_standby_with_parser(
             (&mut *self).take(MAX_OUTPUT_BYTES as u64 + 1),
             provider,
             |pipe| pipe.startup_bytes,
-            agy_session,
             parse,
         )
         .map_err(|e| self.failure.take().unwrap_or(e))?;
@@ -1801,6 +1743,9 @@ impl Read for StandbyReader<'_> {
             return Err(io::Error::other("review interrupted"));
         }
         let n = self.stdout.read(bytes)?;
+        if let Some(agy) = &mut self.agy {
+            agy.record(&bytes[..n]);
+        }
         if self.pending.is_some() {
             self.startup_bytes += n as u64;
         }
@@ -1853,30 +1798,13 @@ fn read_standby<R: Read>(
     provider: ProviderKind,
     startup_bytes: impl Fn(&R) -> u64,
 ) -> Result<Verdict, String> {
-    read_standby_with_session(stdout, provider, startup_bytes, None)
+    read_standby_with_parser(stdout, provider, startup_bytes, parse_approval_answer)
 }
 
-#[cfg(test)]
-fn read_standby_with_session<R: Read>(
+fn read_standby_with_parser<R: Read, T: PartialEq>(
     stdout: io::Take<R>,
     provider: ProviderKind,
     startup_bytes: impl Fn(&R) -> u64,
-    agy_session: Option<&Mutex<Option<String>>>,
-) -> Result<Verdict, String> {
-    read_standby_with_session_and_parser(
-        stdout,
-        provider,
-        startup_bytes,
-        agy_session,
-        parse_approval_answer,
-    )
-}
-
-fn read_standby_with_session_and_parser<R: Read, T: PartialEq>(
-    stdout: io::Take<R>,
-    provider: ProviderKind,
-    startup_bytes: impl Fn(&R) -> u64,
-    agy_session: Option<&Mutex<Option<String>>>,
     parse: fn(&str) -> Result<T, String>,
 ) -> Result<T, String> {
     let limit = stdout.limit();
@@ -1905,9 +1833,6 @@ fn read_standby_with_session_and_parser<R: Read, T: PartialEq>(
                 .rposition(|&b| b == b'\n')
                 .map_or(0, |i| i as u64 + 1);
         let frame = review_object(&mut reader, &mut line, false)?;
-        if provider == ProviderKind::Antigravity {
-            note_agy_init_session(&frame, agy_session);
-        }
         if start < startup_bytes(reader.get_ref().get_ref()) {
             check_startup_frame(provider, &frame)?;
             finish_event(&mut reader)?;
@@ -1944,7 +1869,7 @@ impl StandbyWorker {
             .stdin
             .take()
             .ok_or("standby reviewer has no input pipe")?;
-        let stdout = self.process.child.stdout.take().ok_or("no output pipe")?;
+        let stdout = self.process.child.stdout.as_mut().ok_or("no output pipe")?;
         let line = serde_json::to_vec(payload).map_err(|e| format!("encode prompt: {e}"))?;
         let (written, ready) = mpsc::channel();
         let (release, proceed) = mpsc::channel();
@@ -1953,13 +1878,12 @@ impl StandbyWorker {
             release: proceed,
         };
         let delivery = review.start_delivery(stdin, line, deadline, Some(gate))?;
-        let agy_session = self.agy_session_id.as_deref();
         StandbyReader {
             stdout,
             review,
             deadline,
             provider: self.choice.provider,
-            agy_session,
+            agy: self.process.agy_cleanup.as_deref_mut(),
             pending: Some(PendingFrame {
                 written: ready,
                 release,
@@ -5678,23 +5602,22 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
             account_id: AccountId("fixture".into()),
             spawned_at: Instant::now(),
             stdin: process.child.stdin.take(),
-            agy_session_id: None,
             process,
             _dir: dir,
         }
     }
 
     fn released_stream<'a>(
-        worker: &mut StandbyWorker,
+        worker: &'a mut StandbyWorker,
         review: Review<'a>,
         delivery: mpsc::Receiver<()>,
     ) -> StandbyReader<'a> {
         StandbyReader {
-            stdout: worker.process.child.stdout.take().unwrap(),
+            stdout: worker.process.child.stdout.as_mut().unwrap(),
             review,
             deadline: Instant::now() + Duration::from_secs(5),
             provider: worker.choice.provider,
-            agy_session: None,
+            agy: None,
             pending: None,
             delivery: Some(delivery),
             startup_bytes: 0,
@@ -6374,149 +6297,149 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
         assert!(claude_stream_argv("sonnet").contains(&"--json-schema".to_string()));
     }
 
-    #[test]
-    fn agy_review_process_removes_ephemeral_judge_brain_directory_on_drop() {
-        let tmp = PrivateTempDir::create().unwrap();
-        let config_dir = tmp.path().join(".gemini/antigravity-cli");
-        let judge_uuid = "d58202c2-8212-424c-b4ca-7ae6acf88565";
-        let user_uuid = "11111111-2222-4333-8444-555555555555";
+    const REVIEW_ID: &str = "22222222-3333-4444-8555-666666666666";
+    const OTHER_ID: &str = "11111111-2222-4333-8444-555555555555";
 
-        let judge_brain = config_dir.join("brain").join(judge_uuid);
-        let judge_logs = judge_brain.join(".system_generated/logs");
-        fs::create_dir_all(&judge_logs).unwrap();
-        let prompt = vapor_core::approval::judge_prompt(&vapor_core::approval::ApprovalContext {
-            client: "antigravity",
-            kind: vapor_proto::ApprovalActionKind::Command,
-            request: "cargo test",
-            client_reason: None,
-            cwd: "/work/app",
-            task: Some("Run unit tests"),
-            screen_tail: "",
-        })
-        .unwrap();
-        fs::write(
-            judge_logs.join("transcript.jsonl"),
-            serde_json::json!({
-                "type": "USER_INPUT",
-                "source": "USER",
-                "text": prompt,
-            })
-            .to_string()
-                + "\n",
-        )
-        .unwrap();
-
-        // An actual user conversation in the same brain root is never deleted, even if a
-        // malicious or buggy stream emitted its UUID.
-        let user_brain = config_dir.join("brain").join(user_uuid);
-        let user_logs = user_brain.join(".system_generated/logs");
-        fs::create_dir_all(&user_logs).unwrap();
-        fs::write(
-            user_logs.join("transcript.jsonl"),
-            r#"{"type":"USER_INPUT","source":"USER","text":"Refactor src/lib.rs"}"#,
-        )
-        .unwrap();
-
-        let run_mock_agy = |emitted_uuid: &str| {
-            let script = format!(
-                r#"
-                printf '%s\n' '{{"event":"init","session_id":"{emitted_uuid}"}}'
-                printf x >&2
-                IFS= read -r _line &&
-                printf '%s\n' '{{"event":"step_update","step_update":{{"step_type":"agent_response","state":"DONE","text_delta":"{{\"decision\":\"approve\",\"rationale\":\"Safe test.\"}}"}}}}'
-                "#
-            );
-            let mut process = ReviewProcess::spawn(
-                Command::new("sh")
-                    .env_clear()
-                    .args(["-c", &script])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped()),
-            )
-            .unwrap();
-            process
-                .child
-                .stderr
-                .take()
-                .unwrap()
-                .read_exact(&mut [0])
-                .unwrap();
-            let mut acc = account("agy:local", ProviderKind::Antigravity);
-            acc.config_dir = Some(config_dir.to_string_lossy().into_owned());
-            let (mut process, agy_session_id) = process.with_agy_account(&acc);
-            let mut worker = StandbyWorker {
-                choice: default_judges()[1].clone(),
-                account_id: acc.id,
-                spawned_at: Instant::now(),
-                stdin: process.child.stdin.take(),
-                agy_session_id,
-                process,
-                _dir: PrivateTempDir::create().unwrap(),
-            };
-            let payload = serde_json::json!({
-                "event": "user",
-                "message": { "content": &prompt },
-            });
-            let verdict = worker
-                .send(
-                    &payload,
-                    Instant::now() + Duration::from_secs(5),
-                    Review::ALWAYS,
-                )
-                .unwrap();
-            assert!(matches!(verdict, Verdict::Approve { .. }));
+    fn agy_reviewer(home: &Path, edit: impl FnOnce(&mut Value), answer: &str) -> StandbyWorker {
+        let dir = PrivateTempDir::create().unwrap();
+        let work = dir.path().canonicalize().unwrap().join("work");
+        fs::create_dir(&work).unwrap();
+        let mut acc = account("agy:local", ProviderKind::Antigravity);
+        acc.config_dir = Some(
+            home.join(".gemini/antigravity-cli")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        // Give the recorded 1.6.3 frame this process's own folder and ID.
+        let mut first = reply::decode(include_bytes!("digest/agy/init.jsonl")).unwrap();
+        let choice = JudgeChoice {
+            provider: ProviderKind::Antigravity,
+            model: first["init"]["model"].as_str().unwrap().to_owned(),
         };
-
-        run_mock_agy(judge_uuid);
-        run_mock_agy(user_uuid);
-        run_mock_agy("../../outside");
-
-        assert!(
-            !judge_brain.exists(),
-            "ephemeral judge brain/<uuid> directory should be removed when ReviewProcess drops"
+        first["init"]["cwd"] = serde_json::json!(work);
+        first["conversation_id"] = REVIEW_ID.into();
+        let mut later = first.clone();
+        later["conversation_id"] = OTHER_ID.into();
+        edit(&mut first);
+        fs::write(home.join("first"), format!("{first}\n{later}\n")).unwrap();
+        let step = serde_json::json!({
+            "event": "step_update",
+            "step_update": {"step_type":"agent_response", "state":"DONE", "text_delta":answer}
+        });
+        fs::write(home.join("answer"), format!("{step}\n")).unwrap();
+        let program = home.join("agy");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+test "$HOME/agy" = "$0"
+test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
+if [ "$1" = conversations ]; then
+    printf '%s\n' "$*" >> "$HOME/removed"
+    exit 0
+fi
+brain="$HOME/.gemini/antigravity-cli/brain"
+mkdir -p "$brain/{REVIEW_ID}" "$brain/{OTHER_ID}"
+cat "$HOME/first"
+printf x >&2
+IFS= read -r line && cat "$HOME/answer"
+"#
         );
-        assert!(
-            user_brain.exists(),
-            "non-judge user conversation brain/<uuid> must never be removed"
-        );
-
-        // An unused pre-warmed standby worker that emitted init on startup and was retired
-        // before receiving any prompt also cleans up its empty brain/<uuid> folder on drop.
-        let standby_uuid = "22222222-3333-4444-8555-666666666666";
-        let standby_brain = config_dir.join("brain").join(standby_uuid);
-        fs::create_dir_all(standby_brain.join(".system_generated/logs")).unwrap();
-        let standby_script = format!(
-            r#"
-            printf '%s\n' '{{"event":"init","session_id":"{standby_uuid}"}}'
-            printf x >&2
-            cat >/dev/null
-            "#
-        );
-        let mut standby_proc = ReviewProcess::spawn(
-            Command::new("sh")
-                .env_clear()
-                .args(["-c", &standby_script])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )
-        .unwrap();
-        standby_proc
+        vapor_test_support::write_executable(&program, script, 0o700);
+        let mut spec = adapter_for(choice.provider)
+            .build_spawn_spec(&acc, &work.to_string_lossy(), None, &[])
+            .unwrap();
+        spec.program = program.to_string_lossy().into_owned();
+        let mut worker =
+            spawn_standby_with(&choice, &acc, dir, &work, &spec, Stdio::piped()).unwrap();
+        worker
+            .process
             .child
             .stderr
             .take()
             .unwrap()
             .read_exact(&mut [0])
             .unwrap();
-        let mut acc = account("agy:local", ProviderKind::Antigravity);
-        acc.config_dir = Some(config_dir.to_string_lossy().into_owned());
-        let (standby_proc, _) = standby_proc.with_agy_account(&acc);
-        drop(standby_proc);
-        assert!(
-            !standby_brain.exists(),
-            "unused pre-warmed standby brain/<uuid> should be cleaned up on drop"
+        worker
+    }
+
+    fn check_review_cleanup(home: &Path, worker: StandbyWorker) {
+        let brain = home.join(".gemini/antigravity-cli/brain");
+        let drain = forget::hold();
+        drop(worker);
+        assert!(brain.join(REVIEW_ID).is_dir());
+        drain();
+        assert_eq!(
+            fs::read_to_string(home.join("removed")).unwrap(),
+            format!("conversations clean --yes {REVIEW_ID}\n")
         );
+        assert!(!brain.join(REVIEW_ID).exists());
+        assert!(brain.join(OTHER_ID).is_dir());
+    }
+
+    #[test]
+    fn agy_review_process_removes_ephemeral_judge_brain_directory_on_drop() {
+        let tmp = PrivateTempDir::create().unwrap();
+        let mut worker = agy_reviewer(
+            tmp.path(),
+            |_| {},
+            r#"{"decision":"approve","rationale":"Safe test."}"#,
+        );
+        let verdict = worker
+            .send(
+                &serde_json::json!({"event":"user","message":{"content":"Review this command."}}),
+                Instant::now() + Duration::from_secs(5),
+                Review::ALWAYS,
+            )
+            .unwrap();
+        assert!(matches!(verdict, Verdict::Approve { .. }));
+        check_review_cleanup(tmp.path(), worker);
+    }
+
+    #[test]
+    fn second_look_a_reviewer_on_antigravity_1_6_3_leaves_no_conversation() {
+        let tmp = PrivateTempDir::create().unwrap();
+        let unused = agy_reviewer(tmp.path(), |_| {}, "");
+        check_review_cleanup(tmp.path(), unused);
+    }
+
+    #[test]
+    fn cancelled_review_still_cleans_up_its_own_conversation() {
+        let tmp = PrivateTempDir::create().unwrap();
+        let mut worker = agy_reviewer(tmp.path(), |_| {}, "");
+        assert!(
+            worker
+                .send(
+                    &Value::Null,
+                    Instant::now() + Duration::from_secs(5),
+                    Review::watch(&|| false),
+                )
+                .is_err()
+        );
+        check_review_cleanup(tmp.path(), worker);
+    }
+
+    #[test]
+    fn agy_reviewer_cannot_use_a_foreign_or_later_init() {
+        for field in ["cwd", "model", "conversation_id"] {
+            let tmp = PrivateTempDir::create().unwrap();
+            let worker = agy_reviewer(
+                tmp.path(),
+                |frame| {
+                    if field == "conversation_id" {
+                        frame[field] = "../../outside".into();
+                    } else {
+                        frame["init"][field] = "another".into();
+                    }
+                },
+                "",
+            );
+            drop(worker);
+            forget::hold()();
+            let brain = tmp.path().join(".gemini/antigravity-cli/brain");
+            assert!(!tmp.path().join("removed").exists());
+            assert!(brain.join(REVIEW_ID).is_dir());
+            assert!(brain.join(OTHER_ID).is_dir());
+        }
     }
 
     #[test]
@@ -6676,24 +6599,21 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
             })
         );
 
-        // Ephemeral Antigravity brain dir created by a follow-up judge is cleaned up on drop.
-        let root = PrivateTempDir::create().unwrap();
-        let brain = root.path().join("brain");
-        let id = "11111111-2222-3333-4444-555555555555";
-        let dir = brain.join(id);
-        let logs = dir.join(".system_generated/logs");
-        fs::create_dir_all(&logs).unwrap();
-        fs::write(
-            logs.join("transcript.jsonl"),
-            serde_json::json!({
-                "type": "USER_INPUT",
-                "source": "USER_EXPLICIT",
-                "content": format!("{FOLLOWUP_PROMPT_MARKER} when idle.")
-            })
-            .to_string(),
-        )
-        .unwrap();
-        cleanup_agy_brain_dir(&brain, id, SystemTime::now());
-        assert!(!dir.exists(), "followup judge brain dir must be removed");
+        let tmp = PrivateTempDir::create().unwrap();
+        let mut worker = agy_reviewer(
+            tmp.path(),
+            |_| {},
+            r#"{"decision":"needs_person","rationale":"Needs a choice between v1 and v2.","prompt":""}"#,
+        );
+        let verdict = worker
+            .send_with(
+                &serde_json::json!({"event":"user","message":{"content":"Check the follow-up."}}),
+                Instant::now() + Duration::from_secs(5),
+                Review::ALWAYS,
+                parse_followup_answer,
+            )
+            .unwrap();
+        assert!(matches!(verdict, FollowupVerdict::NeedsPerson { .. }));
+        check_review_cleanup(tmp.path(), worker);
     }
 }

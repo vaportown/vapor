@@ -162,6 +162,41 @@ impl Screen {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_feed_closes_a_command_even_when_it_prints_nothing() {
+    let bed = Bed::new().await;
+    let path = format!(".claude/projects/-work-api/{TALK}.jsonl");
+    let call = json!({"type":"tool_use","id":"1","name":"Bash","input":{"command":"make test"}});
+    let reply = json!({"type":"tool_result","tool_use_id":"1","content":"","is_error":false});
+    bed.append(
+        &path,
+        &json!({"type":"assistant","message":{"role":"assistant","content":[call]}}),
+    );
+
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    let mut step = screen
+        .home
+        .recent("a")
+        .unwrap()
+        .moments
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(step.text, "make test");
+    assert!(step.open);
+
+    bed.append(
+        &path,
+        &json!({"type":"user","message":{"role":"user","content":[reply]},
+        "toolUseResult":{"stdout":"","stderr":""}}),
+    );
+    assert!(screen.next().await);
+    step.open = false;
+    assert_eq!(screen.home.recent("a").unwrap().moments.last(), Some(&step));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_look_brings_the_words_at_once_and_then_what_is_new() {
     let bed = Bed::new().await;
     let mut screen = Screen::open(&bed, None).await;
