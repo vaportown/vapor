@@ -340,7 +340,7 @@ async fn state_persistence_round_trip() {
     assert!(
         entries.iter().all(|file| matches!(
             file.as_str(),
-            "pool.json" | "vapor.db" | "vapor.db-shm" | "vapor.db-wal" | "vapor.db.session-views"
+            "pool.json" | "vapor.db" | "vapor.db-shm" | "vapor.db-wal"
         )),
         "unexpected state files: {entries:?}"
     );

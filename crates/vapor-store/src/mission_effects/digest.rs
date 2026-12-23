@@ -1,10 +1,10 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! A person's one-turn grant and the host's non-repeatable subscription call.
-//! Effect receipts contain no transcript, generated prose, profile, or file path.
+//! What one summary may read and cost, and the identity that keeps its call from running twice.
 
-use super::{MissionEffect, VaporStore, admission::request_digest, executor::settle};
+#[cfg(test)]
+use super::VaporStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vapor_proto::ProviderKind;
@@ -68,6 +68,14 @@ pub(crate) fn charged_since(
     Ok(rows[0].get_u64(0))
 }
 
+fn request_digest(command: &str, args: &Value) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut canonical = json!([command, args]);
+    canonical.sort_all_objects();
+    let encoded = serde_json::to_vec(&canonical).map_err(|err| err.to_string())?;
+    Ok(format!("sha256:{:x}", Sha256::digest(encoded)))
+}
+
 pub(super) fn identity(
     host: &str,
     grant: &Request,
@@ -98,193 +106,10 @@ pub struct Measured<'a> {
     pub basis: &'a str,
 }
 
-#[derive(serde::Serialize)]
-pub struct Published {
-    pub revision: u64,
-    pub starts_chapter: bool,
-    pub outcome: vapor_proto::missions::DigestOutcome,
-    pub outstanding_questions: u8,
-}
-
-/// Claim before any confidential read. No subscription work starts at this point.
-/// A crashed preflight can be re-acquired. A lost model response cannot be retried.
-impl VaporStore {
-    pub fn claim_digest(&self, effect: &MissionEffect, at: u64) -> Result<bool, String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(host) = inner.effects_host() else {
-            return Ok(false);
-        };
-        inner.conn.with_tx(|db| {
-            let rows=db.query_cached(
-                "SELECT e.state,e.args,e.claim,a.claim,a.claim_state,a.status,EXISTS(
-                    SELECT 1 FROM mission_digest_calls d WHERE d.mission=e.mission AND d.effect=e.key)
-                 FROM mission_effects e JOIN mission_actors a ON a.id=e.mission WHERE e.mission=?1 AND e.key=?2
-                 AND e.command='turn.summarize@1' AND e.state IN ('planned','started') AND e.next_attempt<=?3 AND a.origin_host=?4",
-                &[effect.mission.as_str().into(),effect.key.as_str().into(),at.into(),host.into()])?;
-            let Some(row)=rows.first() else {return Ok(false)};
-            if row.get_u64(6)!=0 {
-                // A call may have reached the provider. Never infer a price or run it again.
-                settle(db,&effect.mission,&effect.key,"unknown",Some("interrupted"),None,at)?;
-                return Ok(false)
-            }
-            let args:Value=row.json(1).map_err(|_|"invalid turn grant")?;
-            let reason=if row.get_u64(2)!=row.get_u64(3) || row.get_string(4)!="held" {Some("claim_lost")}
-                else if row.get_string(5)!="active" {Some("paused")}
-                else if request(&args).is_none() {Some("invalid")}
-                else if super::executor::unknown_blocks(db,&effect.mission,&effect.key)? {Some("unknown_pending")}
-                else {None};
-            if let Some(reason)=reason {
-                settle(db,&effect.mission,&effect.key,"failed",Some(reason),None,at)?;
-                return Ok(false)
-            }
-            db.execute_cached("UPDATE mission_effects SET state='started',started_at=coalesce(started_at,?3),next_attempt=?4
-                WHERE mission=?1 AND key=?2",&[effect.mission.as_str().into(),effect.key.as_str().into(),at.into(),at.saturating_add(180).into()])?;
-            Ok(true)
-        })
-    }
-
-    pub fn digest_capacity(&self, observed_at: u64) -> Result<CapacityQuote, String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let host = inner.effects_host().ok_or("inactive effects")?;
-        Ok(CapacityQuote {
-            observed_at,
-            charged_since: charged_since(&inner.conn, host, observed_at)?,
-        })
-    }
-
-    /// A grant can only reserve its Mission's original allowance. A fresh meter
-    /// after an interrupted call lets other Missions proceed under their own budgets.
-    pub fn reserve_digest(
-        &self,
-        effect: &MissionEffect,
-        generation: u64,
-        previous: u64,
-        model: &str,
-        quote: CapacityQuote,
-        at: u64,
-    ) -> Result<Reserved, String> {
-        let Some(grant) = request(&effect.args) else {
-            return Ok(Reserved::Refused("invalid"));
-        };
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(host) = inner.effects_host() else {
-            return Ok(Reserved::Refused("claim_lost"));
-        };
-        let digest = request_digest("turn.summarize", &effect.args)?;
-        let identity = identity(host, &grant, generation, previous)?;
-        inner.conn.with_tx(|db| {
-            let allowed = db.query_cached(
-                "SELECT 1 FROM mission_effects e JOIN mission_actors a ON a.id=e.mission
-                 WHERE e.mission=?1 AND e.key=?2 AND e.state='started' AND e.command='turn.summarize@1'
-                 AND e.claim=a.claim AND a.claim_state='held' AND a.status='active' AND a.origin_host=?3 AND e.args_digest=?4",
-                &[effect.mission.as_str().into(), effect.key.as_str().into(), host.into(), digest.into()],
-            )?;
-            if allowed.is_empty() { return Ok(Reserved::Refused("claim_lost")); }
-            if !db.query_cached("SELECT 1 FROM mission_digest_calls WHERE identity=?1", &[identity.as_str().into()])?.is_empty() {
-                return Ok(Reserved::Refused("duplicate"));
-            }
-            let meter_at = quote.observed_at;
-            if meter_at > at || at.saturating_sub(meter_at)>300 ||
-                charged_since(db, host, meter_at)? != quote.charged_since ||
-                !db.query_cached("SELECT 1 FROM mission_digest_calls WHERE host=?1 AND amount IS NULL
-                 AND (mission=?2 OR begun>=?3) LIMIT 1",
-                 &[host.into(),effect.mission.as_str().into(),meter_at.saturating_sub(120).into()])?.is_empty() {
-                return Ok(Reserved::Refused("capacity"));
-            }
-            db.execute_cached(
-                "INSERT OR IGNORE INTO mission_budgets(owner,budget_id,window_start,limit_microfuel)
-                 VALUES(?1,'turn.summarize',?2,?3)",
-                &[effect.mission.as_str().into(), at.into(), grant.max_microfuel.into()],
-            )?;
-            let rows = db.query_cached("SELECT limit_microfuel-spent-reserved-debt FROM mission_budgets
-                 WHERE owner=?1 AND budget_id='turn.summarize'", &[effect.mission.as_str().into()])?;
-            let remaining = rows.first().and_then(|r|r.0.first()?.as_i64()).unwrap_or(0);
-            if remaining < grant.max_microfuel as i64 { return Ok(Reserved::Refused("budget")); }
-            db.execute_cached("INSERT INTO mission_digest_calls(identity,host,mission,effect,model,begun,reserved)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                 &[identity.into(), host.into(), effect.mission.as_str().into(), effect.key.as_str().into(), model.into(), at.into(), grant.max_microfuel.into()])?;
-            db.execute_cached("UPDATE mission_budgets SET reserved=reserved+?2 WHERE owner=?1 AND budget_id='turn.summarize'",
-                 &[effect.mission.as_str().into(), grant.max_microfuel.into()])?;
-            db.execute_cached("INSERT INTO mission_budget_entries(owner,budget_id,effect,movement,amount,at)
-                 VALUES(?1,'turn.summarize',?2,'reserve',?3,?4)",
-                 &[effect.mission.as_str().into(), effect.key.as_str().into(), grant.max_microfuel.into(), at.into()])?;
-            Ok(Reserved::Granted)
-        })
-    }
-
-    /// Settle the observed expense before any possibly failing result verification or publication.
-    /// A late matching receipt clears the original reservation exactly once.
-    pub fn charge_digest(
-        &self,
-        effect: &MissionEffect,
-        cost: Measured<'_>,
-        at: u64,
-    ) -> Result<bool, String> {
-        if cost.microfuel > i64::MAX as u64 || cost.basis.is_empty() || cost.basis.len() > 128 {
-            return Ok(false);
-        }
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(host) = inner.effects_host() else {
-            return Ok(false);
-        };
-        inner.conn.with_tx(|db| {
-            let rows=db.query_cached("SELECT d.reserved,d.amount,d.basis FROM mission_digest_calls d
-                JOIN mission_effects e ON e.mission=d.mission AND e.key=d.effect WHERE d.mission=?1 AND d.effect=?2
-                AND d.host=?3 AND e.state IN ('started','unknown')", &[effect.mission.as_str().into(),effect.key.as_str().into(),host.into()])?;
-            let Some(row)=rows.first() else { return Ok(false) };
-            if let Some(prior) = row.0.get(1).and_then(|v|v.as_i64()) {
-                return Ok(u64::try_from(prior).ok()==Some(cost.microfuel) && row.get_opt_string(2).as_deref()==Some(cost.basis));
-            }
-            db.execute_cached("UPDATE mission_digest_calls SET amount=?3,basis=?4 WHERE mission=?1 AND effect=?2",
-                &[effect.mission.as_str().into(),effect.key.as_str().into(),cost.microfuel.into(),cost.basis.into()])?;
-            db.execute_cached("UPDATE mission_budgets SET reserved=reserved-?2,spent=spent+?3 WHERE owner=?1 AND budget_id='turn.summarize'",
-                &[effect.mission.as_str().into(),row.get_u64(0).into(),cost.microfuel.into()])?;
-            db.execute_cached("INSERT INTO mission_budget_entries(owner,budget_id,effect,movement,amount,at)
-                VALUES(?1,'turn.summarize',?2,'charge',?3,?4)", &[effect.mission.as_str().into(),effect.key.as_str().into(),cost.microfuel.into(),at.into()])?;
-            Ok(true)
-        })
-    }
-
-    pub fn finish_digest(
-        &self,
-        effect: &MissionEffect,
-        published: Option<Published>,
-        reason: Option<&'static str>,
-        at: u64,
-    ) -> Result<bool, String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(host) = inner.effects_host() else {
-            return Ok(false);
-        };
-        inner.conn.with_tx(|db| {
-            let rows = db.query_cached("SELECT d.reserved,d.amount,d.model,d.basis FROM mission_effects e JOIN mission_actors a ON a.id=e.mission
-                LEFT JOIN mission_digest_calls d ON d.mission=e.mission AND d.effect=e.key WHERE e.mission=?1 AND e.key=?2
-                AND a.origin_host=?3 AND e.state IN ('started','unknown') AND e.command='turn.summarize@1'",
-                &[effect.mission.as_str().into(),effect.key.as_str().into(),host.into()])?;
-            let Some(row)=rows.first() else {return Ok(false)};
-            let mut result = None;
-            if row.0.first().and_then(|v|v.as_i64()).is_some() {
-                let Some(amount)=row.0.get(1).and_then(|v|v.as_i64()) else {
-                    return settle(db,&effect.mission,&effect.key,"unknown",Some("usage"),None,at)
-                };
-                let mut value=json!({"revision":published.as_ref().map(|r|r.revision),"model":row.get_string(2),
-                    "microfuel":amount,"price_basis":row.get_string(3)});
-                if let Some(observation)=published {
-                    value["observation"]=json!({"policy":"turn.summarize@1","starts_chapter":observation.starts_chapter,
-                        "outcome":observation.outcome,"outstanding_questions":observation.outstanding_questions});
-                }
-                result=Some(value);
-            }
-            settle(db,&effect.mission,&effect.key,if reason.is_some() {"failed"} else {"ok"},reason,result.as_ref(),at)
-        })
-    }
-}
-
 #[test]
 fn opt_in_only_observes_new_local_events_and_revocation_survives_restart() {
-    let fixture = crate::mission_shadow::tests::Fixture::new();
-    let path = fixture.path();
-    let open = || VaporStore::open(&path, "fixture").unwrap();
+    let dir = crate::TestDir::new("vapor-summaries");
+    let open = || VaporStore::open(&dir.join("vapor.db"), "fixture").unwrap();
     let db = open();
     let event = |db: &VaporStore, trust: &str, host: &str, record: &str| {
         db.inner
@@ -314,7 +139,6 @@ fn opt_in_only_observes_new_local_events_and_revocation_survives_restart() {
     let job = db.next_summary("fixture", 101).unwrap().unwrap();
     assert_eq!(job.record, "new");
     assert_eq!(job.policy.per_turn_microfuel, 2_000_000);
-    assert!(!db.mission_effects_enabled());
     assert!(db.next_summary("fixture", 101).unwrap().is_none());
     event(&db, "internal", "fixture", "new");
     db.finish_summary(&job, super::automatic::Progress::Done, 102)

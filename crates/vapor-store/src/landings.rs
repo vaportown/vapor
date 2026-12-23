@@ -1036,10 +1036,8 @@ impl VaporStore {
     /// started in the same terminal (`/new` or `/clear`) does not receive notifications
     /// from the previous conversation.
     ///
-    /// Provably untyped `requeue = 0` mission-effect prompts transition to `cancelled`;
-    /// remaining waiting or claimed rows transition to `failed`/`stale`. Running
-    /// landings keep polling and merging, and re-registering a landing from the new
-    /// conversation clears `muted`.
+    /// Running landings keep polling and merging, and re-registering a landing from the
+    /// new conversation clears `muted`.
     pub fn inbox_reset(
         &self,
         wrapper_session: &str,
@@ -1048,22 +1046,6 @@ impl VaporStore {
     ) -> Result<usize, String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let changed = guard.conn.with_tx(|conn| {
-            let has_requeue = !conn
-                .query_cached(
-                    "SELECT 1 FROM pragma_table_info('session_inbox') WHERE name = 'requeue'",
-                    &[],
-                )?
-                .is_empty();
-            let cancelled = if has_requeue {
-                conn.execute(
-                    "UPDATE session_inbox SET state = 'cancelled', outcome = 'cancelled', \
-                     settled_at = ?2, carrier = NULL \
-                     WHERE wrapper_session = ?1 AND state = 'queued' AND requeue = 0",
-                    &[wrapper_session.into(), now.into()],
-                )?
-            } else {
-                0
-            };
             let retired = conn.execute(
                 "UPDATE session_inbox SET state = 'failed', outcome = ?2, settled_at = ?3, \
                  carrier = NULL WHERE wrapper_session = ?1 AND state IN ('queued', 'claimed')",
@@ -1074,7 +1056,7 @@ impl VaporStore {
                  WHERE wrapper_session = ?1 OR (?2 IS NOT NULL AND session = ?2)",
                 &[wrapper_session.into(), opt_text(session_record)],
             )?;
-            Ok(cancelled + retired)
+            Ok(retired)
         })?;
         // The same lock covers the join and the successful reset. Match
         // either identity, as for registrations already stored above.
@@ -2111,37 +2093,5 @@ mod tests {
             .inbox_reset("wrapper-reattached", Some("record-1"), 150)
             .unwrap();
         assert!(store.landing("l-1").unwrap().unwrap().sessions[0].muted);
-
-        // A never-claimed `requeue = 0` mission-effect row cancels cleanly rather than `stale`.
-        store.enable_mission_shadow(HOST).unwrap();
-        store.enable_mission_effects().unwrap();
-        {
-            let guard = store.inner.lock().unwrap();
-            guard
-                .conn
-                .execute(
-                    "INSERT INTO session_inbox \
-                     (id, session, wrapper_session, text, source, state, created, requeue) \
-                     VALUES ('mission/m1#fx=k1', 'record-1', 'wrapper-1', 'hi', 'mission', 'queued', 160, 0)",
-                    &[],
-                )
-                .unwrap();
-        }
-        assert_eq!(
-            store
-                .inbox_reset("wrapper-1", Some("record-1"), 165)
-                .unwrap(),
-            1
-        );
-        let cancelled = store
-            .inbox("record-1")
-            .unwrap()
-            .into_iter()
-            .find(|r| r.id == "mission/m1#fx=k1")
-            .unwrap();
-        assert_eq!(
-            (cancelled.state.as_str(), cancelled.outcome.as_deref()),
-            ("cancelled", Some("cancelled"))
-        );
     }
 }
