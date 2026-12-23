@@ -71,7 +71,8 @@ impl Bed {
     /// The person or the chat sets another limit, as the store does.
     fn sets(&mut self, limit: Option<u32>) {
         self.mission.limit = limit;
-        self.write(Author::Person, EntryKind::Decision, "Changed the limit.");
+        let words = limit.map_or(Limit::Off, Limit::Fuel).logged();
+        self.write(Author::Person, EntryKind::Decision, &words);
         self.look();
     }
 
@@ -266,6 +267,18 @@ fn an_answer_never_undoes_what_the_person_decided_after_it() {
     bed.sets(Some(600));
     assert_eq!(bed.mission.limit, Some(600));
 
+    // An answer that would raise the newer limit is older all the same.
+    for answer in ["Raise it to 1,000", "Take the limit away", "Wait"] {
+        let mut bed = Bed::full();
+        bed.choose(LIMIT, answer);
+        bed.sets(Some(600));
+        let limit = &bed.manager.limit;
+        assert_eq!((bed.mission.limit, limit.waits_at), (Some(600), None));
+        bed.choose(LIMIT, "Raise it to 1,000");
+        bed.look();
+        assert_eq!(bed.mission.limit, Some(1_000));
+    }
+
     let answers: [fn(&mut Bed); 2] = [
         |bed| bed.choose(LIMIT, "Raise it to 1,000"),
         |bed| bed.typed("1,000"),
@@ -398,6 +411,11 @@ fn only_what_is_known_counts_towards_the_limit() {
     bed.seen.week = Some(week);
     bed.wait(HOUR);
     assert!(!bed.holds() && bed.asks.is_empty());
+    // Less than a whole fuel is still missing.
+    week.days[0].0 += FUEL - 1;
+    bed.seen.week = Some(week);
+    bed.wait(HOUR);
+    assert!(!bed.holds() && bed.asks.is_empty());
     week.days[0].0 += 1;
     bed.seen.week = Some(week);
     bed.wait(HOUR);
@@ -522,13 +540,15 @@ proptest! {
     fn a_mission_goes_on_at_the_first_midnight_that_leaves_room(
         limit in 1..2_000_u32,
         days in prop::array::uniform7(0..700_u32),
+        part in 0..FUEL,
     ) {
-        let week = week(T0, days);
+        let mut week = week(T0, days);
+        week.days[0].0 += part;
         let after = |at: Secs| {
             let left = week.days.iter().filter(|(_, ends)| *ends > at);
-            left.map(|(used, _)| used).sum::<u128>().div_ceil(FUEL)
+            left.map(|(used, _)| used).sum::<u128>()
         };
-        let limit_parts = u128::from(limit);
+        let limit_parts = u128::from(limit) * FUEL;
         match week.until(limit) {
             None => prop_assert!(after(T0) < limit_parts),
             Some(until) => {

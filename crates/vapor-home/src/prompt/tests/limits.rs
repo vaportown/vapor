@@ -295,76 +295,103 @@ fn does() -> impl Strategy<Value = Does> {
     ]
 }
 
-proptest! {
-    /// Each word is typed at once, wherever the highlight stands and whatever is open. In the end
-    /// it is in the prompt, in one that started or waits, or one undo away.
-    #[test]
-    fn no_word_gets_lost(
-        acts in proptest::collection::vec((does(), proptest::sample::select(vec!["w", "u", "1", "y", "x", "l"])), 0..24),
-    ) {
-        let mut screen = screen(Prompt::default(), first(crate::sample::busy()));
-        let (mut ms, mut words) = (10_000, Vec::new());
-        let (mut asked, mut started): (Vec<(u64, String)>, _) = (Vec::new(), String::new());
-        let read = |screen: &Screen| {
-            let mut saved = screen.saved_parts()["prompt"].clone();
-            // It only tells a second try from another start, and nobody sees it.
-            saved["again"].take();
-            saved.to_string()
-        };
-        for (n, (does, letter)) in acts.into_iter().enumerate() {
-            // Its first letter does something of its own in some lists.
-            let word = format!("{letter}{n}q");
-            for key in keys(&word) {
-                ms += 50;
-                screen.input(Input::Key(key), ms);
-                screen.prepare();
-            }
-            words.push(word);
-            ms += 1_000;
-            match does {
-                Does::Press(name) => screen.input(Input::Key(keys(name)[0]), ms),
-                Does::PasteLines => {
-                    let word = format!("line{n}q");
-                    screen.input(Input::Paste(format!("{word}\n").repeat(3_000)), ms);
-                    words.push(word);
-                }
-                Does::Resize(cols, rows) => screen.resize(cols, rows),
-                Does::Restart => {
-                    // Undo ends here, so only what it would bring back may go.
-                    let kept = read(&screen);
-                    words.retain(|word| kept.contains(&**word) || started.contains(&**word));
-                    let saved = screen.save(None);
-                    screen = self::screen(Prompt::default(), saved);
-                    asked.clear();
-                }
-                Does::Answer(starts) => {
-                    if let Some((number, prompt)) = (!asked.is_empty()).then(|| asked.remove(0)) {
-                        let reply = if starts {
-                            started += &prompt;
-                            HomeReply::Started { id: format!("s{n}") }
-                        } else {
-                            HomeReply::Refused { why: Refusal::Rex, say: "Rex is busy.".into() }
-                        };
-                        screen.daemon(FromDaemon::Reply(number, reply), ms);
-                        screen.settle(ms + 500);
-                    }
-                }
-            }
+fn walk() -> impl Strategy<Value = Vec<(Does, &'static str)>> {
+    let letters = proptest::sample::select(vec!["w", "u", "1", "y", "x", "l"]);
+    proptest::collection::vec((does(), letters), 0..24)
+}
+
+/// Each word is typed at once, wherever the highlight stands and whatever is open. In the end
+/// it is in the prompt, in one that started or waits, or one undo away.
+fn every_word_stays(acts: Vec<(Does, &str)>) -> Result<(), TestCaseError> {
+    let mut screen = screen(Prompt::default(), first(crate::sample::busy()));
+    let (mut ms, mut words) = (10_000, Vec::new());
+    let (mut asked, mut started): (Vec<(u64, String)>, _) = (Vec::new(), String::new());
+    let read = |screen: &Screen| {
+        let mut saved = screen.saved_parts()["prompt"].clone();
+        // It only tells a second try from another start, and nobody sees it.
+        saved["again"].take();
+        saved.to_string()
+    };
+    for (n, (does, letter)) in acts.into_iter().enumerate() {
+        // Its first letter does something of its own in some lists.
+        let word = format!("{letter}{n}q");
+        for key in keys(&word) {
+            ms += 50;
+            screen.input(Input::Key(key), ms);
             screen.prepare();
-            for effect in screen.effects() {
-                if let Effect::Ask(number, HomeRequest::Start { prompt, .. }) = effect {
-                    asked.push((number, prompt));
+        }
+        words.push(word);
+        ms += 1_000;
+        match does {
+            Does::Press(name) => screen.input(Input::Key(keys(name)[0]), ms),
+            Does::PasteLines => {
+                let word = format!("line{n}q");
+                screen.input(Input::Paste(format!("{word}\n").repeat(3_000)), ms);
+                words.push(word);
+            }
+            Does::Resize(cols, rows) => screen.resize(cols, rows),
+            Does::Restart => {
+                // Undo ends here, so only what it would bring back may go.
+                let kept = read(&screen);
+                words.retain(|word| kept.contains(&**word) || started.contains(&**word));
+                let saved = screen.save(None);
+                screen = self::screen(Prompt::default(), saved);
+                asked.clear();
+            }
+            Does::Answer(starts) => {
+                if let Some((number, prompt)) = (!asked.is_empty()).then(|| asked.remove(0)) {
+                    let reply = if starts {
+                        started += &prompt;
+                        HomeReply::Started {
+                            id: format!("s{n}"),
+                        }
+                    } else {
+                        HomeReply::Refused {
+                            why: Refusal::Rex,
+                            say: "Rex is busy.".into(),
+                        }
+                    };
+                    screen.daemon(FromDaemon::Reply(number, reply), ms);
+                    screen.settle(ms + 500);
                 }
             }
         }
-        let mut seen = started + &read(&screen);
-        for _ in 0..60 {
-            ms += 1_000;
-            screen.input(Input::Key(keys("ctrl+z")[0]), ms);
-            seen += &read(&screen);
+        screen.prepare();
+        for effect in screen.effects() {
+            if let Effect::Ask(number, HomeRequest::Start { prompt, .. }) = effect {
+                asked.push((number, prompt));
+            }
         }
-        for word in words {
-            prop_assert!(seen.contains(&word), "{word} is gone");
+    }
+    let mut seen = started + &read(&screen);
+    for _ in 0..60 {
+        words.retain(|word| !seen.contains(&**word));
+        if words.is_empty() {
+            break;
         }
+        ms += 1_000;
+        screen.input(Input::Key(keys("ctrl+z")[0]), ms);
+        seen = read(&screen);
+    }
+    words.retain(|word| !seen.contains(&**word));
+    prop_assert!(words.is_empty(), "{words:?} are gone");
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+    #[test]
+    fn no_word_gets_lost(acts in walk()) {
+        every_word_stays(acts)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1_000))]
+    /// Now and then the few walks above miss something, and somebody else finds it.
+    #[test]
+    #[ignore = "It takes too long in a debug build. The speed test's build runs it."]
+    fn no_word_gets_lost_on_a_thousand_walks(acts in walk()) {
+        every_word_stays(acts)?;
     }
 }

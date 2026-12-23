@@ -196,6 +196,7 @@ fn nearly_empty(used: BasisPoints, sessions: u32) -> bool {
 
 /// Whether to use a reset now: just before the limit, or else before the offer ends if at least
 /// a third of the week comes back. Near the week's own reset, the offer waits for the next week.
+/// In its last hour there is nothing left to keep it for, so any share that comes back will do.
 fn due(
     (used, resets): (BasisPoints, Option<u64>),
     sessions: u32,
@@ -205,7 +206,10 @@ fn due(
 ) -> bool {
     let over = |secs| resets.is_none_or(|at| at > now + secs);
     let last_call = ends.is_some_and(|ends| now >= last_call(ends, utc_offset));
-    (nearly_empty(used, sessions) && over(DAY)) || (last_call && used.0 >= 3_333 && over(HOUR))
+    let last_hour = ends.is_some_and(|ends| now + HOUR >= ends);
+    (nearly_empty(used, sessions) && over(DAY))
+        || (last_call && used.0 >= 3_333 && over(HOUR))
+        || (last_hour && used > BasisPoints::ZERO)
 }
 
 /// The last sensible time to use an offer: two hours before it ends, or 9pm before a night in

@@ -19,6 +19,48 @@ fn login(id: &str, week: Option<u16>) -> AccountRecord {
     login
 }
 
+// [prompt.default]
+/// The default has no room, and the person saw that Astra stands in. The login behind it was
+/// Vapor's choice, so another one can take its place.
+#[test]
+fn a_session_begins_on_the_client_that_stands_in_and_stays_what_it_is() {
+    use vapor_proto::dispatch::Started;
+    use vapor_proto::home::{Effort, Family};
+    let dir = tempfile::tempdir().unwrap();
+    let opus = |used| {
+        let mut login = login("claude:a", Some(used));
+        login.provider = ProviderKind::Claude;
+        login
+    };
+    let begins = |logins: &[AccountRecord]| {
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_string_lossy());
+        config.primer = false;
+        config.initial_prompt = Some("Fix the build".into());
+        config.first_login = Some(AccountId("codex:b".into()));
+        let wish = Started::new(Family::Opus, Some(Effort::Max));
+        config.started = Some((dir.path().to_owned(), wish));
+        let store = LocalPoolStore::in_memory();
+        for login in logins {
+            store.upsert_account(login.clone()).unwrap();
+        }
+        let runner = PtySessionRunner::new(config, store);
+        let lease = runner.acquire(asks(&runner.config), None).unwrap()?;
+        let login = runner.find_account(&lease.account_id).unwrap();
+        let argv = runner.build_spawn_spec(&login, true).unwrap().argv;
+        Some((login.id.0, argv.join(" ")))
+    };
+    let [first, chosen] = ["codex:a", "codex:b"].map(|id| login(id, Some(0)));
+    let (id, line) = begins(&[opus(10_000), first.clone(), chosen]).unwrap();
+    assert_eq!(id, "codex:b");
+    for part in ["--model gpt-6.3-astra", "\"max\"", "Fix the build"] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    let (id, _) = begins(&[opus(10_000), first]).unwrap();
+    assert_eq!(id, "codex:a");
+    let (id, line) = begins(&[opus(0)]).unwrap();
+    assert!(id == "claude:a" && line.contains("opus"), "{id}: {line}");
+}
+
 // [limit.other-client]
 /// One login of the next client lacks its first model, and one has it at a lower level. Both
 /// would come before the one that has what the session needs.
@@ -100,15 +142,9 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     assert_eq!(starts(&[&paid], &as_is), paid_id);
     let one_client = |config: &mut RunnerConfig| config.allow_cross_provider = false;
     assert_eq!(starts(&[&paid, &elsewhere], &one_client), paid_id);
-    // The mission named it, and the worker opens again where it was.
+    // The mission named it.
     let named = |config: &mut RunnerConfig| config.first_login = Some(paid.id.clone());
     assert_eq!(starts(&[&paid, &full], &named), paid_id);
-    let again = |config: &mut RunnerConfig| {
-        let id = "01a29d9f-6a00-7222-8333-444455556666".into();
-        let account = paid.id.clone();
-        config.resume = Some(ResumeConversation { id, account });
-    };
-    assert_eq!(starts(&[&paid, &full], &again), paid_id);
     // What the person starts goes there as before.
     let person = |config: &mut RunnerConfig| config.worker = false;
     assert_eq!(starts(&[&paid, &full], &person), paid_id);
@@ -124,6 +160,70 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     };
     assert_eq!(moves(&as_is), None);
     assert_eq!(moves(&person), paid_id);
+}
+
+// [missions.wait]
+/// The worker began while its client had no other login.
+#[test]
+fn a_worker_opens_again_on_a_subscription_that_came_later() {
+    use vapor_proto::home::{Effort, Family};
+    let dir = tempfile::tempdir().unwrap();
+    let all = &["low", "high", "max"][..];
+    offers(
+        dir.path(),
+        &[
+            ("codex:paid", "astra", "gpt-6.3-astra", all),
+            ("codex:plan", "astra", "gpt-6.3-astra", all),
+            ("codex:small", "sol", "gpt-6.2-sol", all),
+            ("claude:plan", "opus", "claude-opus-5-6", all),
+        ],
+    );
+    let saved = dir.path().join(vapor_proto::settings::Saved::FILE);
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    fs::write(saved, r#"{"switch-logins":false}"#).unwrap();
+    let paid = login("codex:paid", None);
+    let opens = |other: &AccountRecord, tried: &[&str], switches: bool| {
+        let mut config = RunnerConfig::new(ProviderKind::Codex, "/work");
+        config.worker = true;
+        let astra = vapor_proto::dispatch::Started::new(Family::Astra, Some(Effort::Max));
+        config.started = Some((dir.path().to_owned(), astra));
+        config.resume = Some(ResumeConversation {
+            id: "01a29d9f-6a00-7222-8333-444455556666".into(),
+            account: paid.id.clone(),
+        });
+        if !switches {
+            let home = Some(dir.path().to_owned());
+            let choices = Permissions::default();
+            let reader = settings::Reader::start(&config, choices, false, home, |_| None).unwrap();
+            let initial = reader.request().blocking_recv().unwrap().0;
+            config.use_settings(reader, initial);
+        }
+        let store = LocalPoolStore::in_memory();
+        for login in [&paid, other] {
+            store.upsert_account(login.clone()).unwrap();
+        }
+        let runner = PtySessionRunner::new(config, store);
+        let mut request = asks(&runner.config);
+        let tried = tried.iter().map(|id| AccountId((*id).into()));
+        request.exclude_accounts = tried.collect();
+        let lease = runner.acquire(request, None).unwrap();
+        lease.expect("it always opens").account_id.0
+    };
+    let plan = login("codex:plan", Some(0));
+    assert_eq!(opens(&plan, &[], true), "codex:plan");
+    let full = login("codex:plan", Some(10_000));
+    assert_eq!(opens(&full, &[], true), "codex:plan");
+
+    // The person switched moves off, or the conversation couldn't go there.
+    assert_eq!(opens(&plan, &[], false), "codex:paid");
+    assert_eq!(opens(&plan, &["codex:plan"], true), "codex:paid");
+    let mut out = plan.clone();
+    out.readiness = AccountReadiness::SignedOut;
+    let mut elsewhere = login("claude:plan", Some(0));
+    elsewhere.provider = ProviderKind::Claude;
+    for other in [out, elsewhere, login("codex:small", Some(0))] {
+        assert_eq!(opens(&other, &[], true), "codex:paid");
+    }
 }
 
 /// A pool in which a login joins between the list and the lease.

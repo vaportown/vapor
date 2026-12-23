@@ -208,6 +208,8 @@ pub struct Screen {
     focus: Which,
     /// When the prompt got the highlight back without the person asking for it.
     prompt_returned: Option<Since>,
+    /// Since when words are on screen that nobody may send unread. See [`Part::misheard`].
+    unread: Option<Since>,
     /// The open list, where it began, and whether it needed the whole column.
     open: Option<Which>,
     list_at: Option<usize>,
@@ -319,6 +321,7 @@ impl Screen {
             home: home.unwrap_or_else(Home::empty),
             focus,
             prompt_returned: None,
+            unread: None,
             open: None,
             list_at: None,
             alone: false,
@@ -470,7 +473,7 @@ impl Screen {
     /// A restart loses these fields. Allow a minute after the last key to
     /// finish using them, since the old feed has already stopped.
     pub(crate) fn restart_at(&self) -> u64 {
-        if self.parts.iter().any(|part| part.is_busy()) {
+        if self.is_busy() {
             return self.ms + 1_000;
         }
         let editing = match self.focus {
@@ -735,9 +738,8 @@ impl Screen {
                 .rows
                 .extend(warning.map(|r| (r.y, r.margins.from..r.margins.end())));
         }
-        if let Some(since) = &mut self.prompt_returned {
-            since.show(ms);
-        }
+        let since = [&mut self.prompt_returned, &mut self.unread];
+        since.into_iter().flatten().for_each(|since| since.show(ms));
     }
 
     /// Lays out the next frame. More keys may come before the terminal sees it.
@@ -749,6 +751,11 @@ impl Screen {
         }
         if !std::mem::take(&mut self.stale) {
             return &self.frame;
+        }
+        for part in &mut self.parts {
+            if part.misheard() {
+                self.unread = Some(Since::Pending);
+            }
         }
         if self.words_due.take().is_some() {
             self.words_at = self.ms;
@@ -1586,6 +1593,11 @@ impl Screen {
             // It changes the pace. The pointer may have left too, and no terminal says so.
             Input::Focus(here) => {
                 self.stale |= !here && self.pointer.take().is_some();
+                if !here && self.close_voice() {
+                    let words = "Voice stopped when you left this pane. Press F2 to go on.";
+                    self.say(words.into(), None);
+                    self.stale = true;
+                }
             }
         }
     }
@@ -1766,6 +1778,9 @@ impl Screen {
     /// The item with the highlight is in view and hasn't come or changed by itself a moment
     /// ago. The wheel may have left a part of it behind an edge.
     fn can_enter(&self, scrolled: bool, arrived: u64) -> bool {
+        if self.unread.is_some_and(|since| !since.held(arrived)) {
+            return false;
+        }
         if self.focus == Which::Prompt {
             return self.prompt_returned.is_none_or(|since| since.held(arrived));
         }
@@ -1891,6 +1906,10 @@ impl Screen {
         }
         self.pressed = Some(arrived);
         self.quitting = false;
+        // Somebody aimed at what stood here before the words came.
+        if self.unread.is_some_and(|since| !since.held(arrived)) {
+            return;
+        }
         let Some(hit) = hit else {
             return;
         };
@@ -2069,11 +2088,25 @@ impl Screen {
         }
     }
 
+    /// Somebody speaks into one of the parts.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.parts.iter().any(|part| part.is_busy())
+    }
+
+    /// Closes an open microphone, whichever part has it. What was said stays there.
+    pub(crate) fn close_voice(&mut self) -> bool {
+        let mut open = false;
+        for part in &mut self.parts {
+            open |= part.hush();
+        }
+        open
+    }
+
     /// Setup or the folder picker learned something about this computer.
     pub fn learned(&mut self, ms: u64) {
         self.ms = ms;
         // What somebody says is their own doing, like a key, so Enter needn't wait after it.
-        self.by_daemon |= !self.parts.iter().any(|part| part.is_busy());
+        self.by_daemon |= !self.is_busy();
         self.stale = true;
         // What a thread has read or heard is for one of these two.
         for which in [Which::Prompt, Which::Queue] {
@@ -2240,6 +2273,8 @@ impl Screen {
         if which == self.focus {
             return;
         }
+        // The queue can keep its place while the highlight is away, but nobody speaks into it.
+        self.parts[self.focus as usize].hush();
         self.side.start = None;
         let order = self.order();
         let place = |which| order.iter().position(|w| *w == which);

@@ -81,7 +81,7 @@ def asked_while_away(home):
     home.check(sorted(answers) == ["claude", "codex"], f"the clients got these answers: {answers}")
 
 
-@journey("approvals.judge", "queue.answer-once", limit=120, new=True)
+@journey("approvals.judge", "queue.answer-once", limit=120)
 def allowed_while_away(home):
     """The person allows a request while the daemon is away. Claude Code's hook still waits, and no judge gets the request."""
     home.login("claude")

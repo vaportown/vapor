@@ -258,7 +258,12 @@ class App:
         return {"session_id": self.shown, "block_id": pane}
 
     def text(self, pane=None):
-        return self.call(TERMINAL + "format", **(pane or self.pane()), args={"format": "text"}).get("content", "")
+        try:
+            return self.call(TERMINAL + "format", **(pane or self.pane()), args={"format": "text"}).get("content", "")
+        except RexError as error:
+            if "block not found" not in str(error):
+                raise
+            return ""  # It closed in this moment.
 
     def resize(self, cols=None, rows=None, theme=None):
         old = self.window
