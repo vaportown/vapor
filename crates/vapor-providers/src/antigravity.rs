@@ -778,13 +778,10 @@ impl AntigravityAdapter {
                     .any(|turn| contains_private_transcript_path(&turn.text))
                 && source
                     .path
-                    .and_then(|path| {
-                        crate::interrupted::read_tail(path, crate::interrupted::DEFAULT_TAIL_BYTES)
-                            .ok()
-                    })
-                    .is_some_and(|tail| {
+                    .and_then(|path| crate::completed_turn::antigravity_steps(path).ok())
+                    .is_some_and(|steps| {
                         crate::interrupted::agy_continues_handoff(
-                            &tail,
+                            &steps,
                             &typed_input::join_lines(&prior.continuation_prompt),
                         )
                     })
@@ -1624,10 +1621,45 @@ mod tests {
         prior.staged_transcript_path = Some("/private/original.jsonl".into());
         let path = tmp_dir.join("transcript.jsonl");
         let prompt = typed_input::join_lines(&prior.continuation_prompt);
-        for (request, keep) in [(&*prompt, true), ("A different request.", false)] {
-            let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-01-02T12:00:00Z","content":request});
-            let tool = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-01-02T12:00:01Z","tool_calls":[{"name":"private call"}]});
-            fs::write(&path, format!("{user}\n{tool}\n")).unwrap();
+        let user = |request: &str| json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-01-02T12:00:00Z","content":request});
+        let model = |step: serde_json::Value| {
+            let mut step = step;
+            step["source"] = "MODEL".into();
+            step["created_at"] = "2026-01-02T12:00:01Z".into();
+            step
+        };
+        let tool = model(
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"private call"}]}),
+        );
+        let said =
+            model(json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"The build runs."}));
+        let running = model(
+            json!({"type":"GENERIC","status":"RUNNING","content":"private output ".repeat(200_000)}),
+        );
+        let news = json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"2026-01-02T12:00:01Z","content":"The build ended."});
+        let mut cut = user("A different request.");
+        cut["truncated_fields"] = json!(["content"]);
+        for (rows, keep) in [
+            (vec![user(&prompt), tool.clone()], true),
+            (vec![user("A different request."), tool.clone()], false),
+            // A job of three megabytes, and its end that woke the agent up again.
+            (
+                vec![
+                    user(&prompt),
+                    tool.clone(),
+                    running,
+                    said.clone(),
+                    news,
+                    tool.clone(),
+                ],
+                true,
+            ),
+            // The handoff was answered, or the person has asked for something else since.
+            (vec![user(&prompt), tool.clone(), said], false),
+            (vec![user(&prompt), tool.clone(), cut, tool.clone()], false),
+        ] {
+            let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            fs::write(&path, rows).unwrap();
             let next = AntigravityAdapter::build_session_handoff(
                 &sid,
                 "/tmp/repo",
@@ -1650,11 +1682,8 @@ mod tests {
             assert_eq!(next.recent_turns.len(), if keep { 2 } else { 0 });
             assert!(next.redacted_screen_tail.contains("Visible progress."));
             assert!(next.staged_transcript_path.is_none() && next.watermark.is_none());
-            assert!(
-                !serde_json::to_string(&next)
-                    .unwrap()
-                    .contains("private call")
-            );
+            let written = serde_json::to_string(&next).unwrap();
+            assert!(!written.contains("private call") && !written.contains("private output"));
         }
 
         #[cfg(unix)]

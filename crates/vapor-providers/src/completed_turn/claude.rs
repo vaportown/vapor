@@ -14,6 +14,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vapor_proto::PublicTurn;
 
+use super::follow::KeptRows;
 use super::{CompletedTurn, MAX_PRIOR_TURNS, turn_id};
 use crate::claude::{
     AssistantMessage, BackgroundTracker, HELD_ROW, Inbox, arrived, extract_text_content,
@@ -82,9 +83,9 @@ pub(crate) fn has_turn(rows: &str) -> bool {
     fold.last.is_some() || !fold.newest.is_empty()
 }
 
-impl Fold {
+impl KeptRows for Fold {
     /// Takes in the next whole row.
-    pub(super) fn push(&mut self, line: &str) {
+    fn push(&mut self, line: &str) {
         let line = line.trim();
         if line.is_empty() || is_bookkeeping(line) {
             return;
@@ -98,6 +99,33 @@ impl Fold {
         }
     }
 
+    /// The kept rows in the file's order.
+    fn text(&self) -> String {
+        let (jobs, waiting) = (self.jobs.running(), self.inbox.waiting());
+        let held = (!jobs.is_empty() || !waiting.is_empty()).then(|| -> Kept {
+            let row = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting});
+            (u64::MAX, row.to_string().into())
+        });
+        // Where one row is kept twice, the later copy is the fuller one.
+        let rows: BTreeMap<u64, &str> = (held.iter().chain(&self.last).chain(&self.work))
+            .chain(self.waiting.iter().map(|(row, _)| row))
+            .chain(self.prior.iter().flatten())
+            .chain(&self.requests)
+            .chain(&self.newest)
+            .chain(self.failures.iter().map(|(_, row)| row))
+            .chain(&self.forms)
+            .map(|(at, row)| (*at, &**row))
+            .collect();
+        let mut text = String::with_capacity(rows.values().map(|row| row.len() + 1).sum());
+        for row in rows.values() {
+            text.push_str(row);
+            text.push('\n');
+        }
+        text
+    }
+}
+
+impl Fold {
     fn observe(&mut self, row: &Value, line: &str) {
         self.jobs.observe(row);
         // A helper agent's rows say nothing about the conversation itself.
@@ -240,31 +268,6 @@ impl Fold {
 
     fn keep_whole(&self, line: &str) -> Kept {
         (self.rows, strip_media_from_jsonl_line(line).into())
-    }
-
-    /// The kept rows in the file's order.
-    pub(super) fn text(&self) -> String {
-        let (jobs, waiting) = (self.jobs.running(), self.inbox.waiting());
-        let held = (!jobs.is_empty() || !waiting.is_empty()).then(|| -> Kept {
-            let row = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting});
-            (u64::MAX, row.to_string().into())
-        });
-        // Where one row is kept twice, the later copy is the fuller one.
-        let rows: BTreeMap<u64, &str> = (held.iter().chain(&self.last).chain(&self.work))
-            .chain(self.waiting.iter().map(|(row, _)| row))
-            .chain(self.prior.iter().flatten())
-            .chain(&self.requests)
-            .chain(&self.newest)
-            .chain(self.failures.iter().map(|(_, row)| row))
-            .chain(&self.forms)
-            .map(|(at, row)| (*at, &**row))
-            .collect();
-        let mut text = String::with_capacity(rows.values().map(|row| row.len() + 1).sum());
-        for row in rows.values() {
-            text.push_str(row);
-            text.push('\n');
-        }
-        text
     }
 }
 

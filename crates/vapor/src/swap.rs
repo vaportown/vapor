@@ -4280,7 +4280,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     Some(Err(_)) => 4,
                     _ => 0,
                 };
-                if active.provider == ProviderKind::Claude
+                if active.provider != ProviderKind::Codex
                     && looks > 0
                     && (misses < looks || transcript_failure_id.is_some())
                 {
@@ -12467,7 +12467,10 @@ mod tests {
             submission: Submission::Submitted,
         };
         let carry = || {
-            let window = read_limit_tail(reader.provider, &reader.active_path().unwrap()).unwrap();
+            let path = reader.active_path().unwrap();
+            // The first read of a long file happens on a thread, unless somebody waits for it.
+            vapor_providers::completed_turn::read_completed_turn(reader.provider, &path);
+            let window = read_limit_tail(reader.provider, &path).unwrap();
             pending.carry(&reader, true, window.for_automation())
         };
         // The client refused before it wrote the handoff down. The work still goes on.

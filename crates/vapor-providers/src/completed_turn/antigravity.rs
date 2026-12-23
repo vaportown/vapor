@@ -4,15 +4,19 @@
 //! A finished step prevents replay. Reviewing it also requires complete text.
 
 use crate::stage::TranscriptRevision;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vapor_proto::{ProviderKind, PublicTurn};
 
-use super::{CompletedTurn, EXPANDED_TAIL_BYTES, MAX_PRIOR_TURNS, read_turn_tail, turn_id};
-use crate::interrupted::{agy_checkpoint, agy_refusal, read_tail, record_latest_ms, record_ms};
+use super::{
+    CompletedTurn, DEFAULT_TAIL_BYTES, EXPANDED_TAIL_BYTES, MAX_PRIOR_TURNS, follow, turn_id,
+};
+use crate::interrupted::{
+    agy_checkpoint, agy_refusal, read_tail_window, record_latest_ms, record_ms,
+};
 
 pub(crate) fn agy_has_tool_calls(step: &Value) -> bool {
     for key in ["tool_calls", "function_calls"] {
@@ -61,10 +65,21 @@ fn agy_complete_text(step: &Value, full: Option<&str>) -> Option<String> {
         .or_else(|| text.strip_suffix('…'))
         .or_else(|| text.strip_suffix("..."))
         .unwrap_or(text);
+    let time = |row: &Value| record_ms(&row["created_at"]);
     let mut found = None;
     for line in full.lines().rev().filter(|line| !line.trim().is_empty()) {
-        let row: Value = serde_json::from_str(line).ok()?;
+        let row = match serde_json::from_str::<Value>(line) {
+            Ok(row) => row,
+            // Before the step, a damaged row changes nothing. After it, it can be a question.
+            Err(_) if found.is_some() => continue,
+            Err(_) => return None,
+        };
         if agy_checkpoint(&row) {
+            continue;
+        }
+        // The person can take a conversation back to an earlier step. The numbers go on from
+        // there, so an older row with the same or a higher number is one that was taken back.
+        if found.is_some() && time(&row).is_some() && time(&row) < time(step) {
             continue;
         }
         if row["step_index"].as_u64() != Some(index) {
@@ -131,9 +146,16 @@ fn answer_body(step: &Value) -> bool {
     agy_step_text(step).is_some() || agy_content_truncated(step)
 }
 
-fn last_step(path: &Path, at_limit: bool) -> Result<Option<Value>, ()> {
-    let window = read_turn_tail(ProviderKind::Antigravity, path).map_err(|_| ())?;
-    parse_last_step(window.records(), at_limit)
+/// Only the end of the file counts here, so this never waits for a long one.
+fn last_step(path: &Path) -> Result<Option<Value>, ()> {
+    for limit in [DEFAULT_TAIL_BYTES, EXPANDED_TAIL_BYTES] {
+        let (records, from_start) = read_tail_window(path, limit).map_err(|_| ())?;
+        let step = parse_last_step(&records, false)?;
+        if step.is_some() || from_start {
+            return Ok(step);
+        }
+    }
+    Err(())
 }
 
 fn parse_last_step(records: &str, at_limit: bool) -> Result<Option<Value>, ()> {
@@ -195,10 +217,10 @@ pub fn antigravity_retry_current(primary: &TranscriptRevision) -> bool {
         return false;
     };
     if before.is_some() {
-        let Ok(Some(preview)) = last_step(primary.path(), false) else {
+        let Ok(Some(preview)) = last_step(primary.path()) else {
             return false;
         };
-        let Ok(other) = last_step(&sibling, false) else {
+        let Ok(other) = last_step(&sibling) else {
             return false;
         };
         if !matches!(
@@ -223,9 +245,9 @@ impl ObservedTail {
     fn read(revision: TranscriptRevision) -> Option<(Self, Option<Value>)> {
         let mut file = vapor_os::private_file::open_regular(revision.path()).ok()?;
         let len = revision.watermark.byte_len;
-        // Match read_turn_tail's two windows, including the byte before
-        // a clipped tail that determines whether its first line is whole.
-        for limit in [super::DEFAULT_TAIL_BYTES, EXPANDED_TAIL_BYTES] {
+        // As in last_step, but with the byte before a clipped tail, which
+        // determines whether its first line is whole.
+        for limit in [DEFAULT_TAIL_BYTES, EXPANDED_TAIL_BYTES] {
             let offset = len.saturating_sub(limit as u64 + 1);
             file.seek(SeekFrom::Start(offset)).ok()?;
             let mut bytes = vec![0; (len - offset) as usize];
@@ -237,16 +259,13 @@ impl ObservedTail {
                 &bytes
             };
             let records = String::from_utf8_lossy(whole);
-            if clipped
-                && limit == super::DEFAULT_TAIL_BYTES
-                && !super::tail_has_boundary(ProviderKind::Antigravity, &records)
-            {
+            let step = parse_last_step(&records, true).ok()?;
+            if clipped && limit == DEFAULT_TAIL_BYTES && step.is_none() {
                 continue;
             }
             if clipped && records.is_empty() {
                 return None;
             }
-            let step = parse_last_step(&records, true).ok()?;
             let digest = Sha256::digest(&bytes).into();
             return Some((
                 Self {
@@ -435,31 +454,25 @@ fn sibling_revision(path: &Path) -> Option<Option<TranscriptRevision>> {
     }
 }
 
-pub(super) fn read(path: &Path) -> Option<CompletedTurn> {
+/// The kept steps of the conversation at `path`. Waits for a long file.
+pub(crate) fn steps(path: &Path) -> io::Result<String> {
+    follow::read(ProviderKind::Antigravity, path, true)
+}
+
+pub(super) fn read(path: &Path, wait: bool) -> io::Result<Option<CompletedTurn>> {
     // The two files can flush in either order. A partial record or
     // replacement of either snapshot must wait for a fresh read.
-    let primary = TranscriptRevision::read(path).ok()?;
+    let primary = TranscriptRevision::read(path)?;
     let sibling = path.with_file_name("transcript_full.jsonl");
-    let before = sibling_revision(&sibling)?;
-    let window = read_turn_tail(ProviderKind::Antigravity, path).ok()?;
-    let tail = window.for_automation()?.strip_suffix('\n')?;
-    // A long tool result can push the full request past the usual
-    // window even when the compact transcript fits.
-    let bytes = if tail.contains("\"truncated_fields\"") {
-        EXPANDED_TAIL_BYTES
-    } else {
-        super::DEFAULT_TAIL_BYTES
+    let Some(before) = sibling_revision(&sibling) else {
+        return Ok(None);
     };
-    let full = before
-        .as_ref()
-        .map(|_| read_tail(&sibling, bytes))
-        .transpose()
-        .ok()?;
-    if full.as_ref().is_some_and(|text| !text.ends_with('\n')) {
-        return None;
-    }
-    let turn = antigravity_completed_turn(tail, full.as_deref())?;
-    (primary.unchanged() && sibling_revision(&sibling)? == before).then_some(turn)
+    let read = |path: &Path| follow::read(ProviderKind::Antigravity, path, wait);
+    let steps = read(path)?;
+    let full = before.as_ref().map(|_| read(&sibling)).transpose()?;
+    let turn = antigravity_completed_turn(&steps, full.as_deref());
+    let current = primary.unchanged() && sibling_revision(&sibling) == Some(before);
+    Ok(turn.filter(|_| current))
 }
 
 #[test]

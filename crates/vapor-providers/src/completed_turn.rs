@@ -332,17 +332,20 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
 mod antigravity;
 mod claude;
 mod follow;
+mod steps;
 pub use antigravity::{
     AntigravityLimitSnapshot, antigravity_completed_turn, antigravity_retry_current,
 };
-pub(crate) use antigravity::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
+pub(crate) use antigravity::{
+    agy_content_truncated, agy_has_tool_calls, agy_step_text, steps as antigravity_steps,
+};
 pub use claude::claude_completed_turn;
 pub(crate) use claude::{compact as compact_claude, has_turn as claude_has_turn};
 
-/// The end of a conversation. Claude's holds the whole exchange, however long it is. A long
-/// result in another client's file can push the request, open questions, and earlier work out
-/// of both windows. The refusal at the end still counts then. The handoff reads the whole file
-/// and names the request.
+/// The end of a conversation. Claude's and Antigravity's hold the whole exchange, however long
+/// it is. A long result in Codex's file can push the request, open questions, and earlier work
+/// out of both windows. The refusal at the end still counts then. The handoff reads the whole
+/// file and names the request.
 pub struct TurnTail {
     provider: ProviderKind,
     records: String,
@@ -449,26 +452,20 @@ pub fn read_limit_tail(provider: ProviderKind, path: &Path) -> std::io::Result<T
 
 fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::Result<TurnTail> {
     use crate::interrupted::read_tail_window;
-    if provider == ProviderKind::Claude {
+    if provider != ProviderKind::Codex {
         return Ok(TurnTail {
             provider,
-            records: follow::claude(path, false)?,
+            records: follow::read(provider, path, false)?,
             start_known: true,
             clipped_codex: None,
             local: std::sync::OnceLock::new(),
         });
     }
     let read = |size| -> std::io::Result<TurnTail> {
-        let original = if provider == ProviderKind::Codex {
-            Some(crate::stage::TranscriptRevision::read(path)?)
-        } else {
-            None
-        };
+        let original = crate::stage::TranscriptRevision::read(path)?;
         let (records, from_start) = read_tail_window(path, size)?;
-        let start_known = from_start || tail_has_boundary(provider, &records);
-        if let Some(revision) = &original
-            && crate::stage::TranscriptRevision::read(path)? != *revision
-        {
+        let start_known = from_start || tail_has_boundary(&records);
+        if crate::stage::TranscriptRevision::read(path)? != original {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "Codex is still writing",
@@ -480,7 +477,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
             start_known,
             // Keep the same validation when the second read happened
             // to reach the start. A delayed end can still be replayed.
-            clipped_codex: original.filter(|_| !from_start || size == EXPANDED_TAIL_BYTES),
+            clipped_codex: (!from_start || size == EXPANDED_TAIL_BYTES).then_some(original),
             local: std::sync::OnceLock::new(),
         })
     };
@@ -493,10 +490,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
         // A complete, very large tool result and a partial row both
         // leave the raw tail empty. Only the checked reader can tell
         // them apart and preserve the activity timestamp for a limit.
-        if at_limit
-            && provider == ProviderKind::Codex
-            && let Some(checked) = wider.for_automation().filter(|s| !s.is_empty())
-        {
+        if at_limit && let Some(checked) = wider.for_automation().filter(|s| !s.is_empty()) {
             wider.records = checked.to_owned();
             return Ok(wider);
         }
@@ -508,14 +502,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
     Ok(wider)
 }
 
-fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
-    if provider == ProviderKind::Antigravity {
-        return tail.lines().rev().any(|line| {
-            line.contains("USER_INPUT")
-                && serde_json::from_str::<Value>(line)
-                    .is_ok_and(|step| step["type"] == "USER_INPUT")
-        });
-    }
+fn tail_has_boundary(tail: &str) -> bool {
     // A client may replay the same start (or end) after the original
     // request and form have scrolled out of this read. A clipped window
     // needs a start for the current turn and evidence of a previous
@@ -563,10 +550,11 @@ fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
 /// [`poll_completed_turn`].
 #[must_use]
 pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<CompletedTurn> {
-    if provider == ProviderKind::Claude {
-        return claude_completed_turn(&follow::claude(path, true).ok()?);
+    match provider {
+        ProviderKind::Claude => claude_completed_turn(&follow::read(provider, path, true).ok()?),
+        ProviderKind::Codex => poll_completed_turn(provider, path).ok()?,
+        ProviderKind::Antigravity => antigravity::read(path, true).ok()?,
     }
-    poll_completed_turn(provider, path).ok()?
 }
 
 /// As [`read_completed_turn`], without waiting for a long read or for a client that is
@@ -578,7 +566,7 @@ pub fn poll_completed_turn(
     let parse = match provider {
         ProviderKind::Claude => claude_completed_turn,
         ProviderKind::Codex => codex_completed_turn,
-        ProviderKind::Antigravity => return Ok(antigravity::read(path)),
+        ProviderKind::Antigravity => return antigravity::read(path, false),
     };
     let window = read_turn_tail(provider, path)?;
     Ok(window.for_automation().and_then(parse))
@@ -1650,7 +1638,7 @@ mod tests {
             |id: &str| json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":id}});
         let end =
             |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id}});
-        let known = |events: &[Value]| tail_has_boundary(ProviderKind::Codex, &lines(events));
+        let known = |events: &[Value]| tail_has_boundary(&lines(events));
         // The unseen prefix can include another start with the same
         // ID, the original request and unanswered questions.
         assert!(!known(&[start("b"), end("b")]));
