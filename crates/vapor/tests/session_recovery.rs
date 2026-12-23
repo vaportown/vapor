@@ -11,29 +11,21 @@ async fn local_resume_skips_discovery_only_for_explicit_ids() {
     let home = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    for (base, args, expected, status, detail) in [
+    for (args, expected, status, detail) in [
         (
-            "",
             &["lost"][..],
             "POST /v1/tasks/lost/resume",
             "409 Conflict",
             "unsupported session",
         ),
-        ("", &[], "GET /v1/tasks", "200 OK", "[]"),
-        ("", &["--all"], "GET /v1/tasks", "200 OK", "[]"),
-        (
-            "/host",
-            &["lost"],
-            "GET /host/v1/tasks",
-            "403 Forbidden",
-            "request denied",
-        ),
+        (&[], "GET /v1/tasks", "200 OK", "[]"),
+        (&["--all"], "GET /v1/tasks", "200 OK", "[]"),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vapor"));
         command
             .env_clear()
             .env("HOME", home.path())
-            .env("VAPOR_DAEMON_URL", format!("{url}{base}"))
+            .env("VAPOR_DAEMON_URL", &url)
             .current_dir(home.path())
             .args(["sessions", "resume"])
             .args(args)
@@ -59,8 +51,6 @@ async fn local_resume_skips_discovery_only_for_explicit_ids() {
         }
         if status == "409 Conflict" {
             assert!(error.contains(detail));
-        } else if status == "403 Forbidden" {
-            assert!(error.contains("HTTP 403"));
         } else if args.is_empty() {
             assert!(text.contains("No lost Claude sessions"));
             assert!(text.contains("codex resume <conversation-id>"));

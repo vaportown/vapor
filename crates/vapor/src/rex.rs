@@ -1,13 +1,11 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Rex terminal integration helpers: environment detection, binary discovery,
-//! URL opening via `rex open`, and `vapor rex status` formatting.
+//! Rex terminal integration helpers: environment detection, binary discovery, and
+//! `vapor rex status` formatting.
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::Duration;
 
 pub(crate) mod recovery;
 pub(crate) mod settings;
@@ -82,58 +80,6 @@ pub fn find_rex_binary_in(
     None
 }
 
-fn open_command(url: &str) -> Result<Command, String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("cannot open empty URL".to_string());
-    }
-    if !is_inside_rex() {
-        return Err("not running inside a Rex session".to_string());
-    }
-    let binary =
-        find_rex_binary().ok_or_else(|| "rex binary not found in PATH or Rex.app".to_string())?;
-
-    let mut command = Command::new(binary);
-    command.args(["open", trimmed]);
-    Ok(command)
-}
-
-fn check_open(command: &Command, status: std::io::Result<ExitStatus>) -> Result<(), String> {
-    let binary = Path::new(command.get_program());
-    let status = status.map_err(|e| format!("failed to invoke `{}`: {e}", binary.display()))?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "`{} open` exited with status {status}",
-            binary.display()
-        ))
-    }
-}
-
-/// Opens `url` using `rex open <url>` when running inside Rex.
-pub fn open_url_via_rex(url: &str) -> Result<(), String> {
-    let mut command = open_command(url)?;
-    let status = command.status();
-    check_open(&command, status)
-}
-
-/// Only the terminal UI may read keys or paint the screen. Dropping the
-/// request on exit or loss of access also stops its helper.
-pub(crate) async fn open_terminal_link(url: &str) -> Result<(), String> {
-    let mut command = tokio::process::Command::from(open_command(url)?);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let status = tokio::time::timeout(Duration::from_secs(5), command.status())
-        .await
-        .map_err(|_| "Rex timed out. Check Rex before trying again.")?;
-    check_open(command.as_std(), status)
-}
-
 /// Formats a human-readable Rex integration summary for `vapor rex status`.
 pub fn rex_status_summary() -> String {
     let rex_env = RexEnv::detect();
@@ -195,16 +141,6 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    #[tokio::test]
-    async fn empty_terminal_link_is_rejected_before_rex_lookup() {
-        assert!(
-            open_terminal_link("  ")
-                .await
-                .unwrap_err()
-                .contains("empty URL")
-        );
-    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);

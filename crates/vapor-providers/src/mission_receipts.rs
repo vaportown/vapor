@@ -166,6 +166,7 @@ fn hold(home: &Path, session: &str, pid: u32) -> io::Result<Option<File>> {
         return Ok(None);
     };
     if !mark.is_empty() {
+        release(&file)?;
         return Ok(None);
     }
     write_mark(&mut file, &pid.to_string())?;

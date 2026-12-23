@@ -8,9 +8,9 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## The screen
 
-- The screen shows the prompt, what needs you, sessions, missions, and usage, in that order, and leaves out a row that has nothing to say. `[screen.rows]`
+- The screen shows the prompt, what needs you, sessions, missions, and usage, in that order, leaves out a row that has nothing to say, and in a wider window adds a preview and the sessions at the right. `[screen.rows]`
 - Letters and pasted text go to the text cursor, which starts in the prompt. `[screen.letters]`
-- A click or a tap can do everything that a key can do on a row. `[screen.tap]`
+- A click or a tap can do everything that a key can do on a row, and pointing at a row changes only the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
 - The prompt, the choice under it, and the answers fit at 40, 60, and 80 columns. `[screen.widths]`
 - The first frame appears within 50 ms, a key press shows within 8 ms, and an unchanged screen writes nothing. `[screen.fast]`
@@ -47,7 +47,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 - The row counts the agent sessions in open Rex panes as working or done, and leaves out those of a mission. `[sessions.count]`
 - The list shows Rex's groups, tabs, and panes in Rex's order, and follows when they move. `[sessions.rex-order]`
-- Vapor moves nothing in Rex, makes at most two groups, and renames only those two. `[sessions.rex-untouched]`
+- Vapor moves nothing in Rex. It makes at most three groups, one for its own screen, one for sessions, and one for missions, and renames only those. `[sessions.rex-untouched]`
 - Every session has a title, and every part of its work has a chapter with a summary. `[sessions.chapters]`
 - The list shows all, working, done, or closed sessions, in Rex's order or by last update. `[sessions.filter]`
 - Search covers titles and every chapter, puts the best match first, and answers a letter within 8 ms over 1,500 chapters. `[sessions.search]`
@@ -63,7 +63,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - A manager's turn takes effect whole or not at all, and never when you changed the brief, answered, or decided something meanwhile. `[missions.turn]`
 - One start opens one pane, even after a crash. `[missions.start-once]`
 - A mission's workers can run on any client. Its manager needs a login of Claude Code, Codex, or Antigravity. `[missions.any-client]`
-- While a mission is active, the last login with room keeps 10% for managers, and a session uses that only after you press Enter in it. `[missions.reserve]`
+- While a mission is active, the last login with room keeps 10% for managers until an hour before its reset, and a session uses that only after you press Enter in it. `[missions.reserve]`
 - When every login is empty, missions wait and go on at the first reset. `[missions.wait]`
 - A paused or archived mission starts nothing. `[missions.stop]`
 
@@ -71,7 +71,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 - One line says when every login will be empty and what resets next, or how much will expire unused. `[usage.line]`
 - The forecast counts only resets that are scheduled or that Vapor claims by itself. `[usage.forecast]`
-- Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. `[usage.order]`
+- Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. One with less than a tenth of its five-hour limit left comes last. `[usage.order]`
 - Each login shows what is left, when it resets, and its speed over three hours, or why it can't be used. `[usage.login]`
 - Opening a login offers to sign in, hold, claim a reset, make it active, or remove it. `[usage.actions]`
 - With no login set up, the steps to add one take the place of these rows, and the prompt keeps its text. `[usage.first-run]`

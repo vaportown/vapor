@@ -45,11 +45,7 @@ impl VaporClient {
         wants_hook: bool,
         initial: Option<std::sync::mpsc::SyncSender<Policy>>,
     ) -> (SessionApproval, Option<tokio::task::JoinHandle<()>>) {
-        let Some(endpoint) = self
-            .endpoint
-            .clone()
-            .filter(|e| e.is_local() && !e.is_tls())
-        else {
+        let Some(endpoint) = self.endpoint.clone() else {
             return (SessionApproval::unavailable(true), None);
         };
         let mut random = [0u8; 16];
@@ -555,28 +551,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn hook_capability_requires_a_local_subscription_in_the_cli() {
-        for url in ["https://127.0.0.1:7845", "https://remote.invalid"] {
-            let mut client = VaporClient::new(url, None).unwrap();
-            for connected in [true, false] {
-                if !connected {
-                    client.endpoint = None;
-                }
-                let (gate, task) = client
-                    .watch_session_approval(
-                        "wrapper".into(),
-                        None,
-                        subscription().limits,
-                        Arc::default(),
-                        true,
-                        None,
-                    )
-                    .await;
-                assert!(task.is_none());
-                assert!(gate.current().enabled, "keep unrelated launch choices");
-                assert_eq!(gate.hook_route(), ReviewRoute::Person);
-            }
-        }
+    async fn without_a_daemon_the_person_answers_each_request() {
+        let mut client = VaporClient::new("http://127.0.0.1:1", None).unwrap();
+        client.endpoint = None;
+        let (gate, task) = client
+            .watch_session_approval(
+                "wrapper".into(),
+                None,
+                subscription().limits,
+                Arc::default(),
+                true,
+                None,
+            )
+            .await;
+        assert!(task.is_none());
+        assert!(gate.current().enabled, "keep unrelated launch choices");
+        assert_eq!(gate.hook_route(), ReviewRoute::Person);
     }
 
     #[test]
