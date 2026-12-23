@@ -3206,8 +3206,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let (initial_lease, active) = match &handover {
             Some(handed) => self.adopt_handed(handed)?,
             None => {
-                self.name_what_continues();
-                self.lease_and_spawn()?
+                let notice = self.name_what_continues()?;
+                let (lease, mut active) = self.lease_and_spawn()?;
+                active.launch_notice = active.launch_notice.or(notice);
+                (lease, active)
             }
         };
         self.run_active(host_out, host_in, handover, initial_lease, active)
@@ -4331,6 +4333,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && router
                     .since_last_typed()
                     .is_none_or(|ago| ago >= self.config.pace.idle_settle)
+                // Codex reads its limits again after a refusal, which can take 15 seconds. Then
+                // it sends the person's next message. Until then only the client has that one.
+                && !(now_for_limit.duration_since(active.last_change) < self.config.pace.person_left
+                    && active.provider == ProviderKind::Codex
+                    && vapor_vt::codex_holds_messages(&active.screen.visible_lines()))
             {
                 failures
                     .read_fresh_failure(active.last_change)

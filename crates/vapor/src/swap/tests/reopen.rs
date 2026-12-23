@@ -408,3 +408,58 @@ fn claude_is_never_asked_to_resume_a_codex_conversation() {
         "{argv:?}"
     );
 }
+
+/// Claude Code copied the conversation for another login, so nothing comes to its first ID any
+/// more. Somebody who types that ID gets what was said since, or a choice if the agent went on
+/// in two copies.
+#[test]
+fn a_typed_id_from_before_a_move_leads_to_where_the_conversation_went_on() {
+    use serde_json::json;
+    let ids = [2, 3, 4].map(|n| format!("01a29d9f-6a00-7222-8333-00000000000{n}"));
+    let [copy, branch, other] = ids.each_ref().map(String::as_str);
+    let dir = unique_temp_dir("reopened-by-an-old-id");
+    let cwd = dir.to_string_lossy().into_owned();
+    let logins = full_and_free(ProviderKind::Claude, &dir);
+    let write = |login: &AccountRecord, id: &str, owner: &str, answered: Option<&str>| {
+        let first = "2026-12-23T08:00:00.000Z";
+        let from = answered.map(|_| json!({"sessionId": CONVERSATION, "messageUuid": first}));
+        let row = |kind: &str, at: &str| json!({"type": kind, "uuid": at, "timestamp": at});
+        let mut rows = vec![
+            json!({"type": "session-owner", "accountUuid": owner, "sessionId": id}),
+            row("user", first),
+        ];
+        rows[1]["forkedFrom"] = json!(from);
+        rows.extend(answered.map(|at| row("assistant", at)));
+        let folder = Path::new(login.config_dir.as_deref().unwrap());
+        let path = claude::conversation_path(folder, &cwd, id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows: Vec<_> = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(path, rows.concat()).unwrap();
+    };
+    let typed = |words: &[&str]| {
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.extra_args = words.iter().map(|word| word.to_string()).collect();
+        let mut runner = PtySessionRunner::new(config, pool(&logins));
+        let told = runner.name_what_continues()?.is_some();
+        Ok::<_, String>((told, runner.config.extra_args.join(" ")))
+    };
+    write(&logins[0], CONVERSATION, "one", None);
+    write(&logins[1], copy, "two", Some("2026-12-23T12:00:00.000Z"));
+    // The person made this one with `/branch`, and can go back to the original.
+    write(&logins[0], branch, "one", Some("2026-12-23T14:00:00.000Z"));
+    let opens = |id: &str| format!("--resume {id}");
+    assert_eq!(typed(&["--resume", CONVERSATION]), Ok((true, opens(copy))));
+    for id in [copy, branch] {
+        assert_eq!(typed(&["--resume", id]), Ok((false, opens(id))));
+    }
+    // A script and a fork mean this very ID.
+    for option in ["--print", "--fork-session"] {
+        let words = [option, "--resume", CONVERSATION];
+        assert_eq!(typed(&words), Ok((false, words.join(" "))));
+    }
+    write(&logins[0], other, "three", Some("2026-12-23T16:00:00.000Z"));
+    let ask = typed(&["--resume", CONVERSATION]).unwrap_err();
+    let listed = |id: &str| ask.find(&format!(" vapor claude --resume {id}"));
+    assert!(listed(other) < listed(copy), "{ask}");
+    assert!(listed(other).is_some() && listed(branch).is_none(), "{ask}");
+}
