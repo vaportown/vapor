@@ -135,6 +135,8 @@ const CODEX_OFF: &[&str] = &[
 
 /// Without an agent of its own it would search the web and start other agents, which no rule
 /// here can stop. The rules are for what a later version may add. Paid credits stay unused.
+pub(crate) const AGY_SETTINGS: &str = r#"{"agentMode":"","toolPermission":"strict","useG1Credits":false,"allowNonWorkspaceAccess":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#;
+
 const ANTIGRAVITY: &[&str] = &[
     "--sandbox",
     "--no-server",
@@ -142,17 +144,18 @@ const ANTIGRAVITY: &[&str] = &[
     "--agent",
     "vapor-manager",
     "--settings",
-    r#"{"agentMode":"","toolPermission":"strict","useG1Credits":false,"allowNonWorkspaceAccess":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#,
+    AGY_SETTINGS,
     "--input-format",
     "stream-json",
     "--output-format",
     "stream-json",
 ];
 
-/// That agent, for the file `vapor-manager.md` in the turn's folder.
-const AGENT: &str = r#"---
-name: vapor-manager
-description: "Decide what a mission does next"
+pub(crate) fn agy_agent(name: &str, description: &str, instruction: &str) -> String {
+    format!(
+        r#"---
+name: {name}
+description: "{description}"
 mainAgent: true
 subagent: false
 excludeDefaultComponents: true
@@ -162,8 +165,10 @@ model: inherit
 commandExecutionPolicy: "off"
 ---
 
-Return only the requested JSON.
-"#;
+{instruction}
+"#
+    )
+}
 
 /// Whether this client is on this computer.
 pub fn installed(provider: ProviderKind) -> bool {
@@ -250,9 +255,14 @@ impl Job<'_> {
             // Its own way to fix the shape gets in the way of plain JSON, so it only gets the
             // words.
             ProviderKind::Antigravity => {
+                let agent = agy_agent(
+                    "vapor-manager",
+                    "Decide what a mission does next",
+                    "Return only the requested JSON.",
+                );
                 let agents = self.dir.join(".agents/agents");
                 std::fs::create_dir_all(&agents)
-                    .and_then(|()| std::fs::write(agents.join("vapor-manager.md"), AGENT))
+                    .and_then(|()| std::fs::write(agents.join("vapor-manager.md"), agent))
                     .map_err(|e| e.to_string())?;
                 command.args(ANTIGRAVITY).args(self.model);
                 command.args(["--print", ""]);

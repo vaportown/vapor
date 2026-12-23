@@ -826,6 +826,33 @@ fn setting_the_clock_back_cannot_buy_a_seventh_turn() {
 }
 
 #[test]
+fn a_queued_turn_spends_the_reserve_only_when_it_starts() {
+    let mut bed = Bed::new();
+    bed.now += 120;
+    bed.seen.room = Room::Reserve(login("a"));
+    bed.store(bed.view().plan().unwrap());
+    let id = bed.turn().id;
+    bed.seen.turn = Some(id);
+    bed.now += MINUTE;
+    for room in [
+        Room::Empty { until: None },
+        Room::Reserve(login("b")),
+        Room::Free(login("a")),
+    ] {
+        bed.seen.room = room;
+        assert!(bed.view().begin(id).is_none());
+    }
+    assert!(bed.manager.began.is_empty());
+    assert_eq!(bed.manager.reserve_at, None);
+    bed.seen.room = Room::Reserve(login("a"));
+    bed.store(bed.view().begin(id).unwrap());
+    assert_eq!(bed.manager.reserve_at, Some(bed.now));
+    assert_eq!(bed.manager.began, [bed.now]);
+    assert_eq!(bed.turn().since, bed.now);
+    assert!(bed.view().begin(id).is_none());
+}
+
+#[test]
 fn a_reserve_turn_still_counts_when_the_clock_is_restored() {
     let mut bed = Bed::checked();
     let first = bed.now;
