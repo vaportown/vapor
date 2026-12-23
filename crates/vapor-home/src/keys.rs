@@ -53,6 +53,7 @@ const KITTY_ESC: &[u8] = b"\x1b[27u";
 pub struct Parser {
     /// The start of a sequence that hasn't ended.
     part: Vec<u8>,
+    began: Option<u64>,
     paste: Option<Vec<u8>>,
     /// A marker and the number of its bytes seen before the timeout.
     late: Option<(&'static [u8], usize)>,
@@ -70,11 +71,18 @@ enum Step {
 
 impl Parser {
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Input>) {
+        self.feed_at(bytes, out, 0);
+    }
+
+    /// Only the first input can have begun in an earlier read. Return its arrival time.
+    pub(crate) fn feed_at(&mut self, bytes: &[u8], out: &mut Vec<Input>, arrived: u64) -> u64 {
+        let mut first = arrived;
+        let mut began = self.began.take();
         self.part.extend_from_slice(bytes);
         if let Some((marker, seen)) = self.late {
             let rest = &marker[seen..];
             if self.part.len() < rest.len() && rest.starts_with(&self.part) {
-                return;
+                return first;
             }
             self.late = None;
             if self.part.starts_with(rest) {
@@ -101,7 +109,7 @@ impl Parser {
                 paste.extend_from_slice(&bytes[..at.min(LONGEST_PASTE - paste.len())]);
                 if end.is_none() {
                     self.part = bytes.split_off(at);
-                    return;
+                    return first;
                 }
                 bytes = bytes.split_off(at + PASTE_END.len());
                 self.end_paste(out);
@@ -109,20 +117,27 @@ impl Parser {
             let mut at = 0;
             loop {
                 if at == bytes.len() {
-                    return;
+                    return first;
                 }
                 match step(&bytes[at..]) {
                     Step::More => {
                         if bytes.len() - at <= LONGEST_SEQUENCE {
                             self.part = bytes.split_off(at);
+                            self.began = began.or(Some(arrived));
                         }
-                        return;
+                        return first;
                     }
                     Step::Took(n, input) => {
+                        if let Some(start) = began.take()
+                            && input.is_some()
+                        {
+                            first = start;
+                        }
                         at += n;
                         out.extend(input);
                     }
                     Step::Paste(n) => {
+                        began = None;
                         bytes.drain(..at + n);
                         self.paste = Some(Vec::new());
                         break;
@@ -152,6 +167,7 @@ impl Parser {
 
     /// The input ended. A lone Esc was the Esc key, but a cut marker isn't Alt+[.
     pub fn settle(&mut self, out: &mut Vec<Input>) {
+        self.began = None;
         if self.late.take().is_some() {
             // The next keys looked like the rest of the marker but never finished it.
             self.feed(&[], out);
@@ -496,6 +512,27 @@ mod tests {
         ] {
             assert_eq!(read(bytes), [], "{bytes:?}");
         }
+    }
+
+    // [screen.guard]
+    #[test]
+    fn a_split_tap_or_enter_arrived_with_its_first_byte() {
+        for bytes in [&b"\x1b[<0;12;3M"[..], b"\x1b[13u", b"\x1bOM"] {
+            for cut in 1..bytes.len() {
+                let mut parser = Parser::default();
+                let mut inputs = Vec::new();
+                parser.feed_at(&bytes[..cut], &mut inputs, 399);
+                assert!(inputs.is_empty());
+                assert_eq!(parser.feed_at(&bytes[cut..], &mut inputs, 401), 399);
+                assert_eq!(inputs, [one(bytes)]);
+            }
+        }
+        // A broken sequence doesn't move the next key back in time.
+        let mut parser = Parser::default();
+        let mut inputs = Vec::new();
+        parser.feed_at(b"\x1b[<0;", &mut inputs, 399);
+        assert_eq!(parser.feed_at(b"\r", &mut inputs, 401), 401);
+        assert_eq!(inputs, [pressed(Code::Enter, 0)]);
     }
 
     #[test]

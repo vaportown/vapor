@@ -32,6 +32,9 @@ const START: usize = 2;
 const WHY: usize = 6;
 /// In a wide pane, a title has a mark before it. What belongs to it begins where its words do.
 const INDENT: u16 = 2;
+/// Cells for the wait at the right end of a title. They are the same for a long and a short one,
+/// so that no row changes while the person reads.
+const WAIT: usize = 8;
 /// What an empty field for an answer says.
 const HINT: &str = "Write an answer";
 /// Rows of a written answer that show at once.
@@ -366,8 +369,8 @@ fn brief<'a>(needs: impl IntoIterator<Item = &'a Need>, cx: &Cx) -> bool {
     thumbs(cx) || cx.room.is_some() && needs.into_iter().any(over)
 }
 
-fn title(need: &Need, brief: bool, cx: &Cx) -> Line {
-    let mut left = vec![Piece::new(Tone::Title, &need.from)];
+fn title(need: &Need, name: &str, brief: bool, cx: &Cx) -> Line {
+    let mut left = vec![Piece::new(Tone::Title, name)];
     if cx.room.is_some() {
         let mark = Piece::state(SessionState::NeedsYou);
         left.splice(0..0, [mark, Piece::new(Tone::Text, " ")]);
@@ -393,10 +396,13 @@ fn row(need: &Need, text: Piece, cx: &Cx) -> Line {
 /// whether the answers fit under all of it.
 fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Moment]>, bool) {
     let width = usize::from(cx.width);
-    let mut lines = vec![Line {
-        stick: Stick::Top,
-        ..title(need, true, cx)
-    }];
+    // The queue cuts a long title, so here is the place to read it.
+    let mut name = tiles::start(&need.from, width.saturating_sub(WAIT), 3).into_iter();
+    let first = title(need, &name.next().unwrap_or_default(), true, cx);
+    let others = name.map(|name| row(need, Piece::new(Tone::Title, name), cx));
+    let stick = Stick::Top;
+    let title = std::iter::once(first).chain(others);
+    let mut lines: Vec<_> = title.map(|line| Line { stick, ..line }).collect();
     let mut past: &[Moment] = &[];
     let session = need.session.as_ref().and_then(|id| home.session(id));
     if let Some(session) = session {
@@ -714,7 +720,7 @@ impl Queue {
         let need = shown.need;
         let mut lines = vec![Line {
             marked: here,
-            ..title(need, brief, cx)
+            ..title(need, &need.from, brief, cx)
         }];
         let all = shown.text.len();
         let shows = if shown.cut { all.min(START) } else { all };
@@ -749,7 +755,7 @@ impl Queue {
         let at = self.reads(&shown, cx).unwrap_or(0);
         let mut lines = vec![Line {
             stick: Stick::Top,
-            ..title(need, brief([need], cx), cx)
+            ..title(need, &need.from, brief([need], cx), cx)
         }];
         let name = rows(need, cx);
         let last = shown.text.len().saturating_sub(1);
@@ -831,7 +837,7 @@ impl Part for Queue {
             if need.reply == Reply::Pane && session(need).is_some() {
                 text.right.push(pill(Choice::Open, need, "Open", false));
             }
-            lines.extend([title(need, brief, cx), text]);
+            lines.extend([title(need, &need.from, brief, cx), text]);
         }
         lines
     }
