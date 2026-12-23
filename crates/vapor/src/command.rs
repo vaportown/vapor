@@ -2823,7 +2823,7 @@ mod tests {
         }))
         .unwrap();
         let follows_up = |task: &vapor_proto::TaskRecord| {
-            let mut config = RunnerConfig::new(ProviderKind::Claude, "/w".into());
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/w");
             follow_record(&mut config, task);
             config.auto_followup
         };
