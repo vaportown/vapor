@@ -75,6 +75,16 @@ impl Attachment {
     }
 }
 
+// Trail supplies the original prompts. Remove Vapor's instructions before joining requests.
+fn summary_request(segments: &[Segment]) -> String {
+    segments
+        .iter()
+        .filter_map(|segment| segment.prompt.as_deref())
+        .map(vapor_providers::recent::mission_request)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn excerpt(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.into();
@@ -902,11 +912,9 @@ impl Job<'_> {
         &self,
         selected: Selected,
     ) -> Result<(String, String, String), &'static str> {
-        let (mut prompts, mut answers, mut captions) = (Vec::new(), Vec::new(), Vec::new());
+        let prompt = summary_request(&selected.segments);
+        let (mut answers, mut captions) = (Vec::new(), Vec::new());
         for segment in selected.segments {
-            if let Some(s) = segment.prompt {
-                prompts.push(s)
-            }
             if let Some(s) = segment.final_reply {
                 answers.push(s)
             }
@@ -917,7 +925,7 @@ impl Job<'_> {
                 captions.push(a.caption()?);
             }
         }
-        let prompt = cleaned(self.state, &prompts.join("\n")).await?;
+        let prompt = cleaned(self.state, &prompt).await?;
         let answer = cleaned(self.state, &answers.join("\n")).await?;
         let labels = cleaned(self.state, &captions.join("\n")).await?;
         if labels.lines().count() != captions.len()
@@ -1403,6 +1411,28 @@ fn a_codex_rendering_placeholder_never_leads_the_pending_turn() {
     let prose = "Unable to render here. Open the guide.";
     for (sid, answer) in [("codex:fixture", prose), ("claude:fixture", placeholder)] {
         assert_eq!(preview(sid, answer, labels), format!("{answer}\n{labels}"));
+    }
+}
+
+#[test]
+fn the_summary_reads_the_mission_request_and_the_follow_up() {
+    let chat = "You are the chat of a Vapor mission. The person talks to you here. \
+                Vapor starts workers.\n\nThe newest entries of the log:\n\n- w1: Ready.\n\n\
+                The brief:\n\nCheck the parser.";
+    let worker = "You are w1, a worker of the Vapor mission \"Parser\". Do the work below \
+                  and nothing else. You work in /work/app.\n\nYour work:\n\nAdd tests.";
+    for (opening, request) in [(chat, "Check the parser."), (worker, "Add tests.")] {
+        let segments: Vec<Segment> = serde_json::from_value(json!([
+            {"prompt": "Continue."},
+            {"prompt": opening, "final_reply": "Started."},
+            {"final_reply": "Ready."},
+            {"prompt": "Show the results."}
+        ]))
+        .unwrap();
+        assert_eq!(
+            summary_request(&segments),
+            format!("Continue.\n{request}\nShow the results.")
+        );
     }
 }
 

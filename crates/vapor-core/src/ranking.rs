@@ -291,6 +291,32 @@ pub fn is_account_eligible(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn operator_hold_distinguishes_both_holds_from_provider_limits() {
+        use AccountReadiness::{Held, Limited, Ready, SignedOut};
+
+        let limited = |reason: &str, resets_at_secs| Limited {
+            reason: reason.into(),
+            resets_at_secs,
+        };
+        for (state, held) in [
+            (Ready, false),
+            (SignedOut, false),
+            (
+                Held {
+                    reason: "maintenance".into(),
+                },
+                true,
+            ),
+            (limited("Held until reset: maintenance", Some(120)), true),
+            (limited("Held until reset: maintenance", None), false),
+            (limited(LIMIT_SEEN, Some(120)), false),
+            (limited(METER_LIMIT, Some(120)), false),
+            (limited("provider", None), false),
+        ] {
+            assert_eq!(operator_hold(&state), held, "{state:?}");
+        }
+    }
 
     #[test]
     fn a_limit_seen_in_a_session_holds_until_the_reset_its_meters_name() {

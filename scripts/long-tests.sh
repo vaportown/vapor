@@ -2,7 +2,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-# Run the ignored PTY and daemon tests after the timed workspace run.
+# Run the ignored PTY, provider, and daemon tests after the timed workspace run.
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -33,6 +33,8 @@ VAPORD_LONG_RUN=(
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
   command::shutdown::tests::a_sigterm_right_after_registration_reaches_the_shutdown_path
   probe::tests::a_global_agy_meter_cannot_be_copied_to_multiple_accounts
+  probe::tests::a_limit_stays_with_the_account_that_reached_it
+  probe::tests::native_claude_probe_lifts_session_limit_on_model_only_cap_and_preserves_timed_hold
   probe::tests::probes_antigravity_via_agy_usage_json
   probe::tests::probes_multiple_accounts_concurrently
   probe::tests::a_native_usage_drop_between_probes_is_kept_as_a_reset
@@ -48,7 +50,7 @@ VAPORD_LONG_RUN=(
   state::tests::usage_probes_sync_meter_readiness_across_exhaustion_and_recovery
 )
 
-if [[ "$#" -eq 0 ]]; then set -- pty daemon_api vapord_lib; fi
+if [[ "$#" -eq 0 ]]; then set -- pty providers daemon_api vapord_lib; fi
 if [[ "$#" -gt 1 ]]; then
   # A failure in one part doesn't hide those of the next.
   failed=0
@@ -57,7 +59,10 @@ if [[ "$#" -gt 1 ]]; then
 fi
 case "$1" in
   pty)
-    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test e2e_pty_rotation --quiet -- --ignored
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --no-fail-fast --test e2e_pty_rotation --test first_session --quiet -- --ignored
+    ;;
+  providers)
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --package vapor-providers --lib --quiet -- --ignored
     ;;
   daemon_api)
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test daemon_api --quiet -- --ignored
@@ -78,7 +83,7 @@ case "$1" in
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
     ;;
   *)
-    echo "Unknown part $1. Choose pty, daemon_api, or vapord_lib." >&2
+    echo "Unknown part $1. Choose pty, providers, daemon_api, or vapord_lib." >&2
     exit 2
     ;;
 esac
