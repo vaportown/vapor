@@ -762,6 +762,22 @@ fn an_answer_that_vapor_knows_is_called_what_it_does() {
     let shown: Vec<_> = answers.iter().map(|a| (&*a.id, &*a.label)).collect();
     assert_eq!(shown, [(ALLOW, "Allow once"), (REJECT, "Reject")]);
 
+    // Vapor checks only what a client shows in its own pane.
+    let leave = r#"{"answer_path": "mailbox", "actions": [
+        {"id": "allow_always", "label": "Always allow"}, {"id": "reject_once", "label": "No"}]}"#;
+    let checks = |need, signal: &str, request| {
+        let mut content = content("Go?", None, request);
+        (content.need, content.origin.signal) = (need, signal.into());
+        !unchecked(&content)
+    };
+    for request in [leave, mixed, CHOICE] {
+        assert!(!checks(Asks::Permission, "agent", request));
+        assert!(!checks(Asks::Permission, "person", request));
+        assert!(checks(Asks::Permission, "daemon", request));
+    }
+    assert!(!checks(Asks::Question, "agent", leave));
+    assert!(checks(Asks::Question, "agent", CHOICE));
+
     let renew = r#"{"answer_path": "mailbox", "actions": [{"id": "dismiss", "label": "Dismiss"},
         {"id": "approve", "label": "Renew sign-in"}]}"#;
     assert_eq!(labels(&offers(renew)), ["Approve", "Dismiss"]);
