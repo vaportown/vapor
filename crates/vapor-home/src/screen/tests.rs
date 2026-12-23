@@ -1217,7 +1217,7 @@ fn a_light_shade_follows_the_pointer_in_every_pane() {
         let rows = stage.screen.frame().rows.iter().filter(|row| row.shown);
         rows.map(|row| row.key.clone()).collect()
     };
-    for cols in [40, 54, 99] {
+    for cols in [40, 54, 91] {
         let mut stage = Stage::sized(cols, 40, &["s1", "s2"]);
         assert_eq!(shaded(&mut stage), [""; 0]);
         stage.point(Which::Sessions, "s2", 1_000);
@@ -1520,7 +1520,7 @@ fn what_was_tapped_stays_under_the_finger_until_the_next_key() {
 
 // [screen.rows]
 #[test]
-fn sessions_stand_beside_the_preview_from_150_columns_on() {
+fn sessions_stand_beside_the_preview_from_219_columns_on() {
     let regions = |cols| {
         let mut stage = Stage::sized(cols, 50, &["s1", "s2"]);
         let rows = stage.screen.frame().rows.iter();
@@ -1528,9 +1528,9 @@ fn sessions_stand_beside_the_preview_from_150_columns_on() {
             .map(|row| row.region)
             .collect::<Vec<_>>()
     };
-    assert_eq!(regions(99), [Region::Main]);
-    assert_eq!(regions(149), [Region::Main]);
-    assert_eq!(regions(150), [Region::Tiles; 3]);
+    assert_eq!(regions(91), [Region::Main]);
+    assert_eq!(regions(218), [Region::Main]);
+    assert_eq!(regions(219), [Region::Tiles; 3]);
 }
 
 #[test]

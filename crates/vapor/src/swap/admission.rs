@@ -78,10 +78,12 @@ impl LivePty {
         question: Option<&Q>,
     ) -> bool {
         let quiet = now.duration_since(self.last_output);
-        if let Some(key) = answerer.observe(now, question, quiet, false, &self.modes)
-            && !matches!(self.send_keys_if(key, || true), Ok(true))
-        {
-            answerer.key_withheld();
+        if let Some(key) = answerer.observe(now, question, quiet, false, &self.modes) {
+            if !matches!(self.send_keys_if(key, || true), Ok(true)) {
+                answerer.key_withheld();
+            } else if key == b"\r" {
+                self.pressed_enter();
+            }
         }
         question.is_some() && answerer.answering(now)
     }
@@ -201,6 +203,9 @@ pub(super) fn wait_for_replacement_admission(
         }
 
         let now = Instant::now();
+        if rep.end_answered_question(now) {
+            view = ScreenView::read(rep);
+        }
         rep.observe_launch_choice(gate, &view, 0);
         if !rep.check_launch_settings(&view, &mut answerer, &mut pending_output) {
             continue;

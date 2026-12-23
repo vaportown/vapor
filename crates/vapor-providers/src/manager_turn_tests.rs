@@ -220,6 +220,7 @@ impl Bench {
             launch: None,
             cut_off: false,
             uses_current_settings: false,
+            ultra: false,
             branch: None,
         }];
         let logins = [Login {
@@ -927,14 +928,27 @@ fn a_limit_is_told_from_a_failure() {
             json!({"type": "turn.failed", "error": {"message": message}}),
         )
     };
-    let words = "You've hit your limit · resets 3pm";
-    let claude = json!({"type": "result", "subtype": "success", "is_error": true, "result": words});
+    let claude = |words: &str| {
+        let frame =
+            json!({"type": "result", "subtype": "success", "is_error": true, "result": words});
+        of(ProviderKind::Claude, frame)
+    };
     let words = "Individual quota reached.";
     let antigravity = json!({"event": "result", "result": {"status": "ERROR", "error": words}});
     let script = "echo 'ERROR: You have hit your usage limit.' >&2; exit 1";
     for outcome in [
-        of(ProviderKind::Claude, claude),
+        claude("You've hit your limit · resets 3pm"),
+        claude("You've hit your weekly limit · resets Dec 28 at 1pm (Europe/Berlin)"),
+        claude("You've hit your 5-hour limit · resets 3pm"),
+        claude("You've hit your session limit · resets 3pm"),
+        claude("You’ve hit your Opus limit · resets Dec 28 at 1pm"),
+        claude("You've hit your org's monthly spend limit · contact your admin to increase it"),
+        claude("You're out of usage credits · /usage-credits to buy more"),
+        claude("You're out of extra usage · resets 3pm"),
         codex("You've hit your usage limit. Try again at 3 PM."),
+        codex("You've hit your usage limit for GPT-6.3-Astra. Switch to another model now."),
+        codex("Your workspace is out of credits. Add credits to continue."),
+        codex("You hit your spend cap set in your workspace."),
         of(ProviderKind::Antigravity, antigravity),
         run(shell(ProviderKind::Codex, script, Vec::new())),
     ] {
@@ -945,16 +959,22 @@ fn a_limit_is_told_from_a_failure() {
     let outcome = hear(ProviderKind::Codex, said(ProviderKind::Codex, &answer));
     assert!(matches!(outcome, Outcome::Answer(..)), "{outcome:?}");
     for provider in CLIENTS {
-        let words = "w1 hit your usage limit, so I wait.";
-        assert_eq!(
-            hear(provider, said(provider, words)),
-            Outcome::Failed(format!("The client said: {words}"))
-        );
+        for words in [
+            "w1 hit your usage limit, so I wait.",
+            "w1 hit your weekly limit, so I wait.",
+        ] {
+            assert_eq!(
+                hear(provider, said(provider, words)),
+                Outcome::Failed(format!("The client said: {words}"))
+            );
+        }
     }
     assert_eq!(
         codex("The model gpt-9 does not exist."),
         Outcome::Failed("The client said: The model gpt-9 does not exist.".into())
     );
+    let long = claude("Prompt is too long: 210000 tokens are over the limit of 200000");
+    assert!(matches!(long, Outcome::Failed(_)), "{long:?}");
     assert_eq!(
         codex("Not logged in. Run codex login."),
         Outcome::Failed("Its login has to sign in again".into())
