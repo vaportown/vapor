@@ -491,6 +491,7 @@ fn needs() -> Vec<Need> {
                 id: (*id).into(),
                 label: (*label).into(),
                 covers: None,
+                opens: false,
             })
             .collect()
     };

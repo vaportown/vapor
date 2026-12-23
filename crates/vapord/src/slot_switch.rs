@@ -131,7 +131,7 @@ fn notify_key(id: &AccountId) -> String {
     format!("{KEY_PREFIX}{}", id.0)
 }
 
-fn notify_switch_needed(state: &DaemonState, id: &AccountId, label: &str, reason: &str) {
+pub(crate) fn notify_switch_needed(state: &DaemonState, id: &AccountId, label: &str, reason: &str) {
     let Ok(db) = state.vapor_store() else {
         return;
     };
@@ -178,6 +178,24 @@ fn notify_switch_needed(state: &DaemonState, id: &AccountId, label: &str, reason
     }) {
         crate::notifications_v2::note_written(state, &db);
     }
+}
+
+/// The person asked for the switch in the queue, so it may bring the browser forward. Its item
+/// goes away with the switch, and says why one failed.
+pub(crate) fn switch_now(state: &DaemonState, id: &AccountId) {
+    if lock(&state.slot_switches().switching).contains(&ProviderKind::Antigravity) {
+        return;
+    }
+    let (state, id) = (state.clone(), id.clone());
+    crate::spawn_background(async move {
+        let reason = match state.switch_exclusive_slot(&id, true).await {
+            Ok(done) => done.reason.filter(|_| !done.switched),
+            Err(error) => Some(format!("Vapor couldn't save the switch: {error}.")),
+        };
+        if let (Some(reason), Some(login)) = (reason, state.account(&id).await) {
+            notify_switch_needed(&state, &id, &login.label, &reason);
+        }
+    });
 }
 
 pub(crate) fn clear_switch_notification(state: &DaemonState, id: &AccountId) {
