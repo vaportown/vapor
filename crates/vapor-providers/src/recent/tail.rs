@@ -57,12 +57,17 @@ impl Tail {
         }
     }
 
+    /// Whether the next look goes further back.
+    pub(super) fn more(&self) -> bool {
+        !self.steps.as_slice().is_empty()
+    }
+
     /// Goes further back, or reads the lines that came since the last time. A file that isn't
     /// the same any more starts over.
     pub(super) fn read(&mut self, shelf: &mut Shelf, take: Take) -> io::Result<()> {
         let meta = std::fs::symlink_metadata(&self.path)?;
         let seen = Some((file_identity(&meta), meta.len(), meta.modified().ok()));
-        if self.seen == seen && self.steps.as_slice().is_empty() {
+        if self.seen == seen && !self.more() {
             return Ok(());
         }
         let mut file = open_regular(&self.path)?;
@@ -71,6 +76,7 @@ impl Tail {
             self.steps = BACK.iter();
         }
         if let Some(back) = self.steps.next() {
+            // The screen has to hear of a look that finds nothing older, too.
             shelf.changed |= !shelf.entries.is_empty();
             shelf.entries.clear();
             // One byte more shows whether a line begins there.
