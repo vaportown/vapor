@@ -137,6 +137,8 @@ impl Bench {
         ];
         let model = |family, room| Model {
             family,
+            name: None,
+            cost: None,
             release: None,
             newest: None,
             by_effort: Vec::new(),
@@ -487,12 +489,13 @@ fn a_manager_reads_no_password_that_a_worker_asked_about() {
             seq: if read { 2 } else { 4 },
             author: Author::Person,
             kind: EntryKind::Answer,
-            text: "The log shows TOKEN=hunter2. Use it?\n\nAnswer: No. Use TOKEN=theirs.".into(),
+            text: "The log shows TOKEN=hunter2. Use it?\n\nAnswer: Yes, TOKEN=hunter2.".into(),
+            session: Some("m-1-w1".into()),
             ..bench.log[2].clone()
         });
         let prompt = bench.with(|facts| facts.write(&dir).unwrap());
         let log = std::fs::read_to_string(dir.join("log.md")).unwrap();
-        assert!(log.contains("TOKEN=theirs"), "{log}");
+        assert!(log.contains("Answer: Yes"), "{log}");
         for text in [prompt, log] {
             assert!(!text.contains("hunter2"), "{text}");
         }
@@ -786,7 +789,7 @@ fn hear(provider: ProviderKind, lines: Vec<String>) -> Outcome {
 }
 
 fn run(call: Call) -> Outcome {
-    call.run(PLENTY, &|| false).unwrap()
+    call.run(PLENTY, &|| false).outcome.unwrap()
 }
 
 /// What each client prints when its turn ends with `message`.
@@ -926,10 +929,10 @@ fn a_turn_ends_its_client_when_it_runs_out_of_time_or_has_to_stop() {
         shell(ProviderKind::Codex, script, Vec::new())
     };
     assert_eq!(
-        endless().run(Duration::ZERO, &|| false),
+        endless().run(Duration::ZERO, &|| false).outcome,
         Some(Outcome::Failed("It ran out of time".into()))
     );
-    assert_eq!(endless().run(PLENTY, &|| true), None);
+    assert_eq!(endless().run(PLENTY, &|| true).outcome, None);
 }
 
 #[test]

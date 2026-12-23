@@ -226,6 +226,50 @@ fn a_session_that_opens_on_another_login_keeps_its_conversation() {
     }
 }
 
+// [sessions.reopen] [move.same-client]
+/// Claude Code copies a conversation for the login that opens it, and only the copy grows.
+/// Vapor 0.7.85 saved the ID from before. A branch that the person made isn't such a copy.
+#[test]
+fn a_restored_session_opens_the_copy_that_was_made_for_its_login() {
+    const COPY: &str = "01a29d9f-6a00-7222-8333-444455557777";
+    for (made_for, expected) in [("full", COPY), ("another", CONVERSATION)] {
+        let dir = unique_temp_dir("restored-copy");
+        let cwd = dir.to_string_lossy().into_owned();
+        let logins = full_and_free(ProviderKind::Claude, &dir);
+        let file = |id: &str| vapor_providers::claude::conversation_path(Path::new(""), &cwd, id);
+        let row = |at: &str, from: Option<&str>| {
+            let from = from.map(|id| serde_json::json!({"sessionId": id}));
+            serde_json::json!({"type": "user", "uuid": at, "timestamp": at, "forkedFrom": from})
+        };
+        let (early, late) = ("2026-12-23T08:00:00.000Z", "2026-12-23T14:00:00.000Z");
+        for (id, owner, rows) in [
+            (CONVERSATION, "another", vec![row(early, None)]),
+            (
+                COPY,
+                made_for,
+                vec![row(early, Some(CONVERSATION)), row(late, None)],
+            ),
+        ] {
+            let path = dir.join("full").join(file(id));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let owner = serde_json::json!({"type": "session-owner", "accountUuid": owner});
+            let rows = std::iter::once(owner).chain(rows);
+            let rows: String = rows.map(|row| format!("{row}\n")).collect();
+            fs::write(path, rows).unwrap();
+        }
+        let (config, restore) = reopened("Rex", &logins[0], &cwd, &file(CONVERSATION));
+        let runner =
+            PtySessionRunner::new(config, pool(&logins)).with_rex_recovery(true, restore, None);
+        for login in &logins {
+            let argv = runner.build_spawn_spec(login, true).unwrap().argv;
+            let opens = argv.windows(2).any(|pair| pair == ["--resume", expected]);
+            assert!(opens, "{made_for}: {argv:?}");
+            let has = dir.join(login.id.0.as_str()).join(file(expected));
+            assert!(has.is_file(), "{made_for}: {}", login.id.0);
+        }
+    }
+}
+
 // [sessions.reopen] [limit.other-client]
 /// A Codex session that was opened again goes on in Claude Code when no Codex login has room.
 /// Claude Code starts a new conversation for it. Vapor neither looks for the Codex file in

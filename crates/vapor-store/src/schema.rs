@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
 /// In the order they run. Each one can run again on a database that has its tables.
-const SCRIPTS: [&str; 13] = [
+const SCRIPTS: [&str; 14] = [
     include_str!("schema.sql"),
     include_str!("session_input.sql"),
     include_str!("missions.sql"),
@@ -23,6 +23,7 @@ const SCRIPTS: [&str; 13] = [
     include_str!("usage_readings.sql"),
     include_str!("shepherd.sql"),
     include_str!("retired.sql"),
+    include_str!("used.sql"),
 ];
 
 /// The `_vapor_meta` value an open records once it has migrated a store: this version, its

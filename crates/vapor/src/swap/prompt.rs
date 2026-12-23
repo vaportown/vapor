@@ -116,10 +116,10 @@ impl LivePty {
                 && (is_admitted_state(state) || person_typed())
         };
         let draw_window = step * PROMPT_DRAWN_STEPS;
-        let progress = self.progress_seq;
+        let progress = self.turn_progress();
         let before_key = |pty: &Self, typed| {
             last_edit(pty);
-            pty.progress_seq == progress && pty.delivery_refusal(typed, false).is_none()
+            pty.turn_progress() == progress && pty.delivery_refusal(typed, false).is_none()
         };
         let before_paste = |pty: &Self| before_key(pty, false);
         let mut settled =
@@ -293,7 +293,7 @@ impl LivePty {
         let before_enter = self.screen.screen_epoch();
         saw_our_draft.set(self.shows_prompt(&collapsed));
         let working = |pty: &Self, state| {
-            pty.native_activity() == SessionActivity::Working
+            pty.turn_activity() == SessionActivity::Working
                 || osc_status_for_screen(state) == Some(ProgramStatus::Working)
         };
         let mut accepted = false;
