@@ -12,6 +12,7 @@
 //! the models that it means, and a round mark, because choosing one lets go of the other.
 
 use crate::view::{CellWidth, Cx, Line, Piece, Tap, Tone, wrap};
+use std::cmp::Ordering::{Equal, Greater, Less};
 use std::collections::BTreeMap;
 use vapor_proto::home::HomeRequest;
 use vapor_proto::settings::{Quality, QualityRow, Setting, Settings};
@@ -284,10 +285,10 @@ impl List {
 
         let mut at = Vec::new();
         for (n, rows) in items.into_iter().enumerate() {
-            let space = match n {
-                n if n < values => cx.narrow(),
-                n if n == values => apart && n > 0,
-                _ => airy,
+            let space = match n.cmp(&values) {
+                Less => cx.narrow(),
+                Equal => apart && n > 0,
+                Greater => airy,
             };
             if space {
                 lines.push(Line::blank());
@@ -313,16 +314,12 @@ impl List {
         let words = |tone| move |row: String| vec![Piece::new(tone, row)];
         let room = width.saturating_sub(beside.unwrap_or(0)).min(MOST);
         let rows = self.about.iter().map(|says| wrap(says, room, 0).len());
-        let says = sentence(says, room, rows.max().unwrap_or(1)).into_iter();
+        let says = sentence(says, room).into_iter();
+        let mut says: Vec<_> = says.map(words(Tone::Dim)).collect();
+        says.resize(rows.max().unwrap_or(0), Vec::new());
         let name = wrap(&quality_heading(), width, 0).into_iter();
         let name = name.map(words(Tone::Text)).collect();
-        rows_of(
-            "list",
-            (0, name),
-            says.map(words(Tone::Dim)).collect(),
-            beside,
-            0,
-        )
+        rows_of("list", (0, name), says, beside, 0)
     }
 }
 
@@ -376,7 +373,7 @@ impl Item {
         let approve = Setting::ApprovePermissions;
         let mut first =
             self.on && self.what == What::Switch(approve) && self.says == approve.says();
-        let rows = sentence(&self.says, room, 1).into_iter();
+        let rows = sentence(&self.says, room).into_iter();
         rows.map(|row| {
             let end = row.find('.').map(|at| at + 1);
             let at = if first { end.unwrap_or(row.len()) } else { 0 };
@@ -437,15 +434,14 @@ fn rows_of(
         .collect()
 }
 
-/// The text in as few rows as it needs, and in no fewer than `least`. A single word in the last
-/// row looks left over, so the rows above it get shorter, as long as that takes no row more.
-fn sentence(text: &str, room: usize, least: usize) -> Vec<String> {
+/// The text in as few rows as it needs. A single word in the last row looks left over, so the
+/// rows above it get shorter, as long as that takes no row more.
+fn sentence(text: &str, room: usize) -> Vec<String> {
     let rows = wrap(text, room, 0);
-    let count = rows.len().max(least);
+    let count = rows.len();
     (1..=room)
         .rev()
         .map(|room| wrap(text, room, 0))
-        .skip_while(|rows| rows.len() < count)
         .take_while(|rows| rows.len() == count)
         .find(|rows| count == 1 || rows[count - 1].contains(' '))
         .unwrap_or(rows)

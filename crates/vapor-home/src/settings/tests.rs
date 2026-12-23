@@ -63,8 +63,8 @@ fn lines(list: &List, width: u16, what: What) -> Vec<Line> {
 
 fn text(lines: &[Line]) -> String {
     let rows = lines.iter().map(|line| {
-        let indent = usize::from(line.indent);
-        format!("{:indent$}{}", "", line.text())
+        let text = format!("{}{}", " ".repeat(line.indent.into()), line.text());
+        text.trim_end().to_owned()
     });
     rows.collect::<Vec<_>>().join("\n")
 }
@@ -334,12 +334,11 @@ Model quality for new sessions  Best uses up your limits sooner.
     // A model that the person saved goes before both, until they choose one of them.
     settings.quality.as_mut().unwrap().saved = Some("Opus high".into());
     let saved = "\
-Model quality for new sessions  You saved Opus high. Choose Best or Balanced
-                                to use that instead.
+Model quality for new sessions  You saved Opus high. Choose Best or
+                                Balanced to use that instead.
 ( ) Best                        Opus and Astra max, Neon xhigh.
 ( ) Balanced                    Opus, Astra, and Neon at medium.";
-    // It would be a sentence of three rows for no reason in a wider column.
-    assert_eq!(shown(&settings, &none).replace("  \n", "\n"), saved);
+    assert_eq!(shown(&settings, &none), saved);
     for (quality, then) in [(Quality::Best, best), (Quality::Balanced, &balanced)] {
         let then = then.replacen('\n', "\n\n", 1);
         assert_eq!(shown(&settings, &choose(quality)), then);
@@ -383,29 +382,18 @@ fn switching_says_whether_it_can_go_to_another_client() {
 
 #[test]
 fn what_nobody_expects_stands_out_while_it_is_so() {
-    let which = What::Switch(Setting::ApprovePermissions);
-    let bright = |settings: &Settings, width| {
-        let lines = lines(&all(settings), width, which);
-        let pieces = lines.iter().flat_map(|line| words(&line.left));
-        let bright = pieces.filter(|(tone, _)| *tone == Tone::Text).skip(1);
+    let approve = Setting::ApprovePermissions;
+    let bright = |on, fixed, room| {
+        let list = all(&with(|settings| set(settings, approve, on, fixed)));
+        let says = item(&list, What::Switch(approve)).says(room).concat();
+        let says = words(&says).into_iter();
+        let bright = says.filter(|(tone, _)| *tone == Tone::Text);
         bright.map(|(_, words)| words).collect::<Vec<_>>().join(" ")
     };
-    let settings = sample::quiet().settings;
-    for width in [27, 37, 57, 75, 140] {
-        assert_eq!(bright(&settings, width), "Pushes and deploys go through.");
-        let off = with(|settings| set(settings, which_setting(which), false, None));
-        assert_eq!(bright(&off, width), "");
-        let fixed = with(|settings| set(settings, which_setting(which), true, Some(FIXED)));
-        let name = lines(&all(&fixed), width, which);
-        let name = name.iter().flat_map(|line| words(&line.left));
-        assert!(name.into_iter().all(|(tone, _)| tone == Tone::Dim));
-    }
-}
-
-fn which_setting(what: What) -> Setting {
-    match what {
-        What::Switch(setting) => setting,
-        What::Quality(_) => panic!("{what:?}"),
+    for room in [23, 33, 38, 44] {
+        assert_eq!(bright(true, None, room), "Pushes and deploys go through.");
+        assert_eq!(bright(false, None, room), "");
+        assert_eq!(bright(true, Some(FIXED), room), "");
     }
 }
 
@@ -580,9 +568,8 @@ proptest! {
             if n == 2 {
                 whole.push(SWITCHES.into());
             }
-            whole.push(item.name(usize::MAX).concat().iter().flat_map(|piece| words(
-                std::slice::from_ref(piece),
-            )).map(|(_, words)| words.to_owned()).collect());
+            let name = item.name(usize::MAX).concat();
+            whole.extend(words(&name).into_iter().map(|(_, name)| name.to_owned()));
             whole.push(item.says.clone());
         }
         let without_spaces = |text: &str| text.split_whitespace().collect::<String>();
