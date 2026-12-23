@@ -364,6 +364,12 @@ pub(crate) async fn manager_room(
     room_for_manager(&rows, state.host_id(), avoid, repairs, now)
 }
 
+/// A login that is signed in and shows no limit is billed for each token.
+fn per_token(row: &AccountRecord) -> bool {
+    let limit = |usage: &UsageSnapshot| usage.five_hour.is_some() || usage.weekly.is_some();
+    row.readiness == AccountReadiness::Ready && !row.usage.as_ref().is_some_and(limit)
+}
+
 fn room_for_manager(
     rows: &[AccountRecord],
     host: &HostId,
@@ -371,22 +377,24 @@ fn room_for_manager(
     repairs: u32,
     now: u64,
 ) -> ManagerRoom {
+    // Nobody presses Enter for a manager's turn. So it costs money only where the person has
+    // no other login, not even one that is signed out.
+    let only = rows.iter().all(per_token);
+    let rows = || rows.iter().filter(|row| only || !per_token(row));
     let room = |row: &AccountRecord| {
         let client = model_cache::client(row.provider);
         manager_model(client, repairs)
             .map_or(Room::NoLogin, |model| model_cache::room(row, model, now))
     };
     let spare = |row: &AccountRecord| leaves_reserve(row, &[], now);
-    let first = rows
-        .iter()
+    let first = rows()
         .filter(|row| crate::trail::local_ready(row, host, now) && room(row) == Room::Ready)
         .min_by_key(|row| (avoid.contains(&row.id), !spare(row), rank_key(row, now)));
     match first {
         Some(row) if spare(row) => ManagerRoom::Free(row.id.clone()),
         Some(row) => ManagerRoom::Reserve(row.id.clone()),
         None => {
-            let first = rows
-                .iter()
+            let first = rows()
                 .filter_map(|row| room_again(row, room(row), now))
                 .min();
             let known = first.filter(|(_, is_a_guess)| !is_a_guess);
@@ -763,6 +771,9 @@ mod tests {
         let last = login("last", 900, 90_000);
         let reserve = ManagerRoom::Reserve(last.id.clone());
         assert_eq!(room(&with(last), &[]), reserve);
+        let mut out = login("out", 0, 0);
+        (out.usage, out.readiness) = (None, AccountReadiness::SignedOut);
+        assert_eq!(room(&with(out), &[]), ManagerRoom::Empty { until: None });
         // Without another login, the mission runs on what the person has.
         for only in paid {
             let free = ManagerRoom::Free(only.id.clone());

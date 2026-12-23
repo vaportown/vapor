@@ -13,7 +13,9 @@ use vapor_os::private_file::{self, Create};
 use vapor_proto::home::{FORMAT, Home};
 
 const RESTART_PREFIX: &str = "home-screen.restart-";
-const RESTART_LIFETIME: Duration = Duration::from_secs(60);
+/// The new program waits for its daemon before it reads this file. An old daemon can take 20
+/// seconds to end, and the new one gets another minute to start.
+const RESTART_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 /// What the last screen showed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
