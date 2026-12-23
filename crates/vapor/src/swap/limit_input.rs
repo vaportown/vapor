@@ -12,6 +12,8 @@ pub(super) struct LimitTurns {
     seen: u64,
     /// Last successfully delivered draft submitted at a client prompt.
     submitted: u64,
+    /// The menu on screen, by the input before it, and the keys among that.
+    menu: Option<(u64, u64)>,
     /// A shortcut delivered to the visible Codex menu. Retire its draft
     /// only when the client has confirmed an empty editor on a reread.
     shortcut: Option<Box<ApprovalShortcut>>,
@@ -163,9 +165,8 @@ impl LimitTurns {
         };
         let pressed = shortcut.generation;
         self.shortcut = None;
-        let flushed = router.input_generation();
-        if empty && router.selection().generation == pressed {
-            router.forget_draft_at(flushed);
+        if empty {
+            router.forget_draft_at(pressed);
         }
     }
 
@@ -177,11 +178,7 @@ impl LimitTurns {
         editor: impl FnOnce() -> bool,
     ) -> bool {
         let previous = std::mem::replace(&mut self.seen, before.read);
-        let submit = before
-            .router
-            .input
-            .submitted_selection
-            .load(Ordering::SeqCst);
+        let submit = before.router.input.submitted();
         if submit <= previous || submit > before.generation || !editor() {
             return false;
         }
@@ -189,10 +186,15 @@ impl LimitTurns {
         true
     }
 
-    pub(super) fn first(&self, before: MenuSelection<'_>, menu_start: Option<u64>) -> u64 {
-        menu_start
-            .unwrap_or(before.generation)
-            .max(self.submitted.min(before.generation))
+    /// The keys from before the limit, or from before the menu that it replaced. A menu
+    /// counts the pointer too, so its start says only that it is the same menu.
+    pub(super) fn first(&mut self, before: MenuSelection<'_>, menu_start: Option<u64>) -> u64 {
+        self.menu = menu_start.map(|start| match self.menu {
+            Some(menu) if menu.0 == start => menu,
+            _ => (start, before.generation),
+        });
+        let keys = self.menu.map_or(before.generation, |(_, keys)| keys);
+        keys.max(self.submitted.min(before.generation))
     }
 }
 

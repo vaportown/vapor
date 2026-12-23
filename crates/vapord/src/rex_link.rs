@@ -1156,6 +1156,7 @@ async fn a_full_group_keeps_its_tabs_and_reports_its_current_name() {
         title: None,
         family: Family::Fable,
         effort: None,
+        ultra: false,
         folder: "/".into(),
         mission: None,
     };

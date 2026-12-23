@@ -26,6 +26,7 @@ fn cx(width: u16) -> Cx {
         now: NOW,
         utc_offset: 0,
         room: None,
+        tall: false,
         tiles: false,
         beside: None,
     }
@@ -60,8 +61,11 @@ fn need(id: &str, from: &str, text: &str, reply: Reply) -> Need {
         mission: None,
         text: text.into(),
         detail: None,
+        held: None,
+        care: false,
         reply,
         since: NOW - 240,
+        until: None,
         seen: "1".into(),
     }
 }
