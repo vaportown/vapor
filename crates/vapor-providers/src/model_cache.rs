@@ -379,7 +379,7 @@ fn ask(job: &Job<'_>, home: &Path) -> Result<Vec<Listed>, String> {
     command.current_dir(&place);
     Ok(match job.login.provider {
         ProviderKind::Claude => {
-            command.env("CLAUDE_CONFIG_DIR", folder);
+            crate::claude_auth::use_folder(&mut command, &job.program, folder);
             claude(&claude_catalog(&mut command, deadline)?)
         }
         ProviderKind::Codex => {
