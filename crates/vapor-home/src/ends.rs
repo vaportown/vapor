@@ -7,7 +7,7 @@
 use crate::fit::{Token, table};
 use crate::forecast;
 use crate::picker::{self, Hit, Pick};
-use crate::view::{CHOICE, CellWidth, Cx, Foot, Head, Line, Piece, Tone, Which};
+use crate::view::{CHOICE, CellWidth, Cx, Foot, Head, LIST, Line, Piece, Tone, Which};
 use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, LoginState, Room, Target};
 
 /// From this width on, keys are words, such as `Shift+Tab`.
@@ -191,6 +191,31 @@ pub(crate) fn head(pick: &Pick, home: &Home, cx: &Cx) -> Head {
         .tap(Hit::Models.tap())
 }
 
+/// The name of a key, as a word where there is room for it and else as a sign.
+pub(crate) const fn key<'a>(cx: &Cx, word: &'a str, sign: &'a str) -> &'a str {
+    if cx.width < WORDS { sign } else { word }
+}
+
+/// The heading of the names after an `@`, or of the commands after a `/`.
+pub(crate) fn picks(commands: bool, cx: &Cx) -> Line {
+    let words = cx.width >= WORDS;
+    let (name, does) = match commands {
+        true if words => ("/ Commands", "Enter run"),
+        true => ("/ Commands", "↵ run"),
+        false if words => ("@ Pick", "Tab/Space apply"),
+        false if cx.narrow() => ("@ Pick", "⇥ apply"),
+        false => ("@ Pick", "⇥/Space apply"),
+    };
+    let arrows = match cx.narrow() {
+        _ if words => "arrows · ",
+        true => "",
+        false => "↑↓ · ",
+    };
+    let keys = Piece::new(Tone::Dim, format!("{arrows}{does} · "));
+    let esc = Piece::tap(Tone::Dim, "Esc text", Hit::Undo.tap());
+    Line::heading(LIST, name).right(vec![keys, esc])
+}
+
 /// Words that do something when they are clicked, with a dot between them.
 pub(crate) fn keys(words: &[(&str, Hit)]) -> Vec<Piece> {
     let mut pieces = Vec::new();
@@ -267,6 +292,8 @@ pub(crate) enum Enter {
     Start,
     /// A list is open, and nothing is written yet.
     Choose,
+    /// It does what a command says.
+    Run,
     /// It opens what was started last.
     Open,
 }
@@ -276,6 +303,7 @@ pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
     let (does, hit) = match enter {
         Enter::Start => ("start", Hit::Start),
         Enter::Choose => ("choose", Hit::Start),
+        Enter::Run => ("run", Hit::Start),
         Enter::Open => ("open", Hit::Open),
     };
     let key = if cx.width < WORDS { "↵" } else { "Enter" };

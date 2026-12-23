@@ -1516,3 +1516,26 @@ fn the_last_closed_session_returns_to_the_prompt_without_sending() {
             Effect::Ask(_, HomeRequest::Start {prompt, from: Some(_), ..}) if prompt == "Check the build")));
     }
 }
+
+#[test]
+fn a_command_leads_from_the_prompt_to_the_closed_sessions() {
+    for (cols, rows) in [(40, 20), (54, 24), (80, 40), (240, 60)] {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        let mut ms = 1_000;
+        for letter in "/resume".chars() {
+            ms += 100;
+            press(&mut screen, Code::Char(letter), ms);
+        }
+        assert!(text(&mut screen).contains("/ COMMANDS"), "{cols}");
+        let asked = press(&mut screen, Code::Enter, 3_000);
+        let closed =
+            |effect: &Effect| matches!(effect, Effect::Ask(_, HomeRequest::FindClosed { .. }));
+        assert!(asked.iter().any(closed), "{cols}: {asked:?}");
+        assert_eq!((screen.focus, draft(&screen)), (Which::Sessions, "".into()));
+        assert!(text(&mut screen).contains("closed"), "{cols}");
+        for ms in [4_000, 5_000] {
+            press(&mut screen, Code::Esc, ms);
+        }
+        assert_eq!(screen.focus, Which::Prompt, "{cols}");
+    }
+}

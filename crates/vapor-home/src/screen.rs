@@ -1950,6 +1950,12 @@ impl Screen {
             match then {
                 Then::Ask(request) => self.ask(part, request),
                 Then::Focus(which) => self.move_to(which),
+                Then::Tap(which, tap) => {
+                    self.move_to(which);
+                    let cx = self.cx(which);
+                    let did = self.parts[which as usize].tap(&tap, &self.home, &cx);
+                    self.done(which, did);
+                }
                 Then::Say(words) => self.say(words, None),
                 Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
                 Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
