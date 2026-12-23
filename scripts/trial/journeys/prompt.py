@@ -97,7 +97,7 @@ def used_up(home):
     home.check(not home.calls("prompt"), "a client got the prompt although its login is used up")
 
 
-@journey("prompt.models", limit=120)
+@journey("prompt.default", limit=120)
 def stands_in(home):
     """The default has no room. The prompt names an equal model on another client and says why, and Enter starts that one."""
     home.login("claude", five=100, five_resets=1.5)
