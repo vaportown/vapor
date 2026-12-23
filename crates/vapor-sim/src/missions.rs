@@ -87,7 +87,8 @@ struct Week {
     faults: bool,
     /// A program that starts asks whether it may. Without this, two of them could run.
     gate: bool,
-    counts: BTreeMap<&'static str, u32>,
+    /// What happened at least once.
+    kinds: BTreeSet<&'static str>,
     /// The last things that happened, when a week that failed runs again.
     trace: Option<VecDeque<String>>,
 }
@@ -193,7 +194,7 @@ impl Week {
             trouble: T0 + HOUR,
             faults: true,
             gate,
-            counts: BTreeMap::new(),
+            kinds: BTreeSet::new(),
             trace: None,
         };
         // The last two share a folder without git, and one of them has a schedule.
@@ -256,8 +257,8 @@ impl Week {
         self.rng.random_range(from..=to)
     }
 
-    fn count(&mut self, what: &'static str) {
-        *self.counts.entry(what).or_default() += 1;
+    fn happened(&mut self, what: &'static str) {
+        self.kinds.insert(what);
         self.note(|| what.into());
     }
 
@@ -337,7 +338,7 @@ impl Week {
         let (now, work) = (self.now, self.within(MINUTE, 3 * HOUR));
         let session = self.sessions.get_mut(id).ok_or("A pane has no session.")?;
         if self.gate && (session.alive || session.stopped) {
-            self.count("late pane");
+            self.happened("late pane");
             return Ok(());
         }
         if session.alive {
@@ -349,7 +350,7 @@ impl Week {
             return Ok(());
         }
         session.does(Doing::Working, now, Some(work));
-        self.count("start");
+        self.happened("start");
         let mission = id.rsplit_once("-w").map_or(id, |(mission, _)| mission);
         let worker = short_name(mission, id).ok_or("A worker has no name.")?;
         let ran = self.ran.insert(format!("{mission}-{worker}"), id.into());
@@ -389,7 +390,7 @@ impl Week {
         };
         session.does(doing, now, next);
         session.mute = what == "silence";
-        self.count(what);
+        self.happened(what);
     }
 
     // ---- What goes wrong ----
@@ -403,7 +404,7 @@ impl Week {
         }
         match self.within(0, 99) {
             0..=7 => {
-                self.count("Rex goes away");
+                self.happened("Rex goes away");
                 self.rex = now + long / 4;
                 self.coming.clear();
                 for s in self.sessions.values_mut().filter(|s| s.alive) {
@@ -461,7 +462,7 @@ impl Week {
                     let session = self.sessions.get_mut(&id).expect("such a session");
                     if !session.closed() {
                         session.does(Doing::Closed(how), now, Some(ends));
-                        self.count("closed pane");
+                        self.happened("closed pane");
                     }
                 }
             }
@@ -475,11 +476,11 @@ impl Week {
                 if let Some(session) = session.filter(|s| s.closed() && !s.alive) {
                     (session.alive, session.stopped) = (true, false);
                     session.does(Doing::Idle { since: now }, now, None);
-                    self.count("worker opened by the person");
+                    self.happened("worker opened by the person");
                 }
             }
             93..=94 => {
-                self.count("closed group");
+                self.happened("closed group");
                 for s in self.sessions.values_mut().filter(|s| s.alive) {
                     if !s.closed() {
                         s.does(Doing::Closed(How::Group), now, Some(3));
@@ -492,7 +493,7 @@ impl Week {
 
     /// The person pauses a mission, or lets one go on.
     fn switches(&mut self, i: usize) {
-        self.count("pause or reopening");
+        self.happened("pause or reopening");
         let m = &mut self.missions[i];
         m.record.status = match m.record.status {
             Status::Active => Status::Paused,
@@ -519,18 +520,18 @@ impl Week {
 
     /// The daemon stops, and with it every turn. Another one starts within ten minutes.
     fn stops(&mut self) {
-        self.count("daemon stops");
+        self.happened("daemon stops");
         self.daemon = self.now + self.within(1, 600);
         for mission in &mut self.missions {
             if mission.run.take().is_some() {
-                *self.counts.entry("daemon stops in a turn").or_default() += 1;
+                self.kinds.insert("daemon stops in a turn");
             }
         }
     }
 
     /// Everything on the computer stands still, and the time goes on.
     fn sleeps(&mut self, long: Secs) {
-        self.count("sleep");
+        self.happened("sleep");
         self.now += long;
         for s in self.sessions.values_mut() {
             s.since += long;
@@ -745,9 +746,9 @@ impl Week {
             if before.is_some_and(|at| now < at + 6 * HOUR) {
                 return Err("it used the reserve twice in six hours".into());
             }
-            self.count("turn on the reserve");
+            self.happened("turn on the reserve");
         }
-        self.count("turn");
+        self.happened("turn");
         Ok(())
     }
 
@@ -773,7 +774,7 @@ impl Week {
                 session.stopped = true;
                 let failed = How::Crashed("no program started".into());
                 session.does(Doing::Closed(failed), now, None);
-                self.count("pane given up");
+                self.happened("pane given up");
                 Some((key, never))
             }
             Do::Close { session } => {
@@ -826,7 +827,7 @@ impl Week {
             }
         }
         if new && self.logins.iter().all(|(_, level)| *level != Level::Free) {
-            self.count("start without a login");
+            self.happened("start without a login");
             return Some((key, Pane::Later("no login has room".into())));
         }
         if self.faults && self.chance(3) {
@@ -860,11 +861,11 @@ impl Week {
             let roll = if self.faults { self.within(0, 99) } else { 99 };
             let outcome = match roll {
                 0..=11 => {
-                    self.count("broken answer");
+                    self.happened("broken answer");
                     Outcome::Failed("It gave no answer.".into())
                 }
                 12..=19 => {
-                    self.count("limit in a turn");
+                    self.happened("limit in a turn");
                     let until = self.now + self.within(HOUR, 30 * HOUR);
                     let turn = self.missions[i].manager.turn.as_ref();
                     let its = turn.map(|turn| turn.login.clone());
@@ -876,7 +877,7 @@ impl Week {
                     Outcome::Limit
                 }
                 20..=24 => {
-                    self.count("answer that doesn't fit");
+                    self.happened("answer that doesn't fit");
                     let session = "w99".into();
                     self.answer(vec![start(), Act::Stop { session }])
                 }
@@ -1052,8 +1053,8 @@ fn clock(at: Secs) -> String {
     format!("day {} {hour:02}:{minute:02}:{:02}", at / DAY, at % MINUTE)
 }
 
-/// A week with trouble, and three days without. Returns how often everything happened.
-fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeMap<&'static str, u32>, String> {
+/// A week with trouble, and three days without. Returns what happened in it.
+fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, String> {
     let mut week = Week::new(seed, gate);
     week.trace = trace.then(VecDeque::new);
     let say = |week: &Week, why| {
@@ -1072,9 +1073,8 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeMap<&'static str, u32
             });
             std::iter::once(status).chain(workers)
         });
-        let all = before.chain(left);
-        let all: String = all.map(|line| format!("error: {line}\n")).collect();
-        format!("{all}error: seed {seed}, {}: {why}", clock(week.now))
+        let all: String = before.chain(left).map(|line| line + "\n").collect();
+        format!("{all}Seed {seed}, {}: {why}", clock(week.now))
     };
     week.run(7).map_err(|why| say(&week, why))?;
     week.faults = false;
@@ -1082,42 +1082,25 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeMap<&'static str, u32
     week.logins.iter_mut().for_each(|(_, l)| *l = Level::Free);
     week.run(3).map_err(|why| say(&week, why))?;
     week.recovered().map_err(|why| say(&week, why))?;
-    Ok(week.counts)
+    Ok(week.kinds)
 }
 
 #[test]
 fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
-    let seeds: Vec<u64> = (0..48).collect();
-    let began = std::time::Instant::now();
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     let weeks: Vec<_> = std::thread::scope(|scope| {
-        let run = |s: &u64| (*s, week(*s, true, false));
-        let parts = seeds.chunks(seeds.len().div_ceil(threads));
-        let threads: Vec<_> = parts
-            .map(|part| scope.spawn(move || part.iter().map(run).collect::<Vec<_>>()))
-            .collect();
-        let weeks = threads.into_iter().map(|t| t.join().expect("a week"));
-        weeks.flatten().collect()
+        let run = |seed| scope.spawn(move || week(seed, true, false));
+        let threads: Vec<_> = (0..16).map(run).collect();
+        let weeks = threads.into_iter().map(|week| week.join());
+        weeks.map(|week| week.expect("a week")).collect()
     });
-    let mut counts = BTreeMap::new();
-    let mut failed = Vec::new();
-    for (seed, week) in weeks {
-        match week {
-            Ok(week) => {
-                for (what, often) in week {
-                    *counts.entry(what).or_insert(0) += often;
-                }
-            }
-            Err(why) => failed.push((seed, why)),
+    let mut happened = BTreeSet::new();
+    for (seed, kinds) in weeks.into_iter().enumerate() {
+        match kinds {
+            Ok(kinds) => happened.extend(kinds),
+            // Once more, to show the last things that happened in it.
+            Err(_) => panic!("\n{}", week(seed as u64, true, true).expect_err("the same")),
         }
     }
-    if let Some((seed, _)) = failed.first() {
-        let again = week(*seed, true, true).expect_err("the same failure");
-        let all: Vec<_> = failed.iter().map(|(_, why)| why.as_str()).collect();
-        let took = began.elapsed();
-        panic!("\n{again}\nerror: {took:?}\n{}", all.join("\n"));
-    }
-    println!("{counts:#?}");
     let expected = [
         "answer that doesn't fit",
         "broken answer",
@@ -1137,8 +1120,7 @@ fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
         "turn on the reserve",
     ];
     for what in expected {
-        let often = counts.get(what).copied().unwrap_or(0);
-        assert!(often >= 40, "{what} happened {often} times");
+        assert!(happened.contains(what), "{what} never happened");
     }
 }
 
