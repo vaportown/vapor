@@ -2618,9 +2618,13 @@ fn a_voice_that_stops_by_itself_sends_nothing_and_says_why() {
     let home = home([name(), store()]);
     let (mut queue, voice) = speaking(&home);
     press(&mut queue, &home, &[Code::Enter]);
-    // It has fetched a language, and nobody has agreed to an open microphone.
-    let ended = r#"{"is":"fetched","language":"German"}"#;
-    assert_eq!(hear(&mut queue, &home, &voice, &[ended]), None);
+    // Whichever of these the voice takes after Enter, it ends without the last words.
+    let ends = [
+        r#"{"is":"fetched","language":"German"}"#,
+        r#"{"is":"failed","why":"lost"}"#,
+    ];
+    assert_eq!(hear(&mut queue, &home, &voice, &ends), None);
+    assert_eq!(voice.now().state, State::Off);
     let why = |queue: &Queue| {
         let rows = queue.lines(&home, &cx(WIDE));
         rows.iter().any(|row| row.text().ends_with('.'))
