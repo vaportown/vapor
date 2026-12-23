@@ -1087,7 +1087,7 @@ impl DaemonState {
     /// A session update or removal is published under the publish order lock (see
     /// [`crate::events_v2::EventLogNotes`]). The daemon's own session changes go through
     /// [`Self::publish_session`] or [`Self::publish_removal`]; a session event that
-    /// reaches here as it is, from the v1 emit route, is only ordered.
+    /// reaches here as it is, is only ordered.
     fn publish_as(
         &self,
         event: PoolEvent,
@@ -1395,6 +1395,9 @@ impl DaemonState {
     }
 
     /// Attaches a live `vapor` PTY process and session to a dispatched task.
+    ///
+    /// A record that this daemon opened takes only the wrapper that holds its start. Any
+    /// other one goes to a new session once its own wrapper has ended.
     pub async fn attach_task(
         &self,
         id: &str,
@@ -1407,6 +1410,9 @@ impl DaemonState {
         let state = self.clone();
         let id = id.to_owned();
         let updated = crate::blocking::run(move || -> io::Result<Option<TaskRecord>> {
+            let home = state.effective_home_dir();
+            let holds = vapor_providers::mission_receipts::holds(&home, &id, req.pid);
+            let wrapper = crate::connections::wrapper(&state, &id);
             let mut store = state
                 .inner
                 .tasks
@@ -1415,12 +1421,20 @@ impl DaemonState {
             let local_wrapper = req.host_id.as_ref() == Some(state.host_id())
                 && req.pid != 0
                 && vapor_proto::dispatch::usable_launch_id(&req.session_id.0);
-            if !local_wrapper
-                && store
-                    .by_id(&id)
-                    .is_some_and(crate::home::actions::opened_here)
-            {
-                return Ok(None);
+            let free = store.by_id(&id).is_none_or(|task| {
+                // It registers again after a switch to another login.
+                let again = task.session_id.as_ref() == Some(&req.session_id);
+                if crate::home::actions::opened_here(task) {
+                    local_wrapper && (again || holds)
+                } else {
+                    again || wrapper.is_none_or(|pid| pid == req.pid)
+                }
+            });
+            if !free {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "This session belongs to another terminal.",
+                ));
             }
             if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;

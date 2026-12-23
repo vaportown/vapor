@@ -26,9 +26,6 @@ pub(super) struct Health(Option<Arc<Mutex<Session>>>);
 
 impl Health {
     pub(super) fn start(config: &RunnerConfig, task: Option<&str>) -> Self {
-        if config.private_mailbox {
-            return Self::default();
-        }
         let id = config.session_id.0.clone();
         let Some(observer) = Observer::for_session(id.clone()) else {
             return Self::default();

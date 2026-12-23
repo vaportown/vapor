@@ -154,12 +154,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             return Ok(Outcome::Rotate);
         }
         let policy = self.approval_control.current();
-        if !self.config.allow_model_fallback
-            || !policy.enabled
-            || self.config.mission_class.is_some()
-            || self.config.mission_run_id.is_some()
-            || self.mission_route.borrow().is_some()
-        {
+        if !self.config.allow_model_fallback || !policy.enabled {
             return Ok(Outcome::Rotate);
         }
 

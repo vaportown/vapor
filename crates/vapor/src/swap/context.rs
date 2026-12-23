@@ -20,11 +20,10 @@ impl<'a> ConversationContext<'a> {
         let initial_goal = config
             .initial_prompt
             .as_deref()
-            .filter(|p| !config.private_mailbox && !p.trim().is_empty());
+            .filter(|p| !p.trim().is_empty());
         Self {
             initial_goal,
             facts: SessionFacts {
-                private_mailbox: config.private_mailbox,
                 cwd: config.cwd.clone(),
                 home: std::env::var("HOME").ok(),
                 task: initial_goal.map(|p| p.chars().take(2_000).collect()),
@@ -34,19 +33,15 @@ impl<'a> ConversationContext<'a> {
     }
 
     pub(super) fn followup_goal(&self) -> Option<&str> {
-        if self.facts.private_mailbox {
-            return None;
-        }
         self.initial_goal.or(self.facts.task.as_deref())
     }
 
     /// On exit, report the last title regardless of the usual pause.
     pub(super) fn take_title(&mut self, now: Option<Instant>) -> Option<String> {
-        let title = match now {
+        match now {
             Some(now) => self.titles.take_due(now),
             None => self.titles.take_last(),
-        };
-        title.filter(|_| !self.facts.private_mailbox)
+        }
     }
 
     // A typed reset and a native conversation change retire exactly

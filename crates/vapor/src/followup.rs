@@ -253,7 +253,7 @@ impl AutoFollowup {
     }
 
     /// True while a follow-up draft is pasted in the composer awaiting Enter confirmation.
-    /// Other automatic typers (`Continuation`, `Inbox`, `checkpoint_reminder`, `InboxWatch`)
+    /// Other automatic typers (`Continuation`, `Inbox`, `InboxWatch`)
     /// must yield while this returns `true`.
     #[must_use]
     pub(crate) fn typing(&self) -> bool {
