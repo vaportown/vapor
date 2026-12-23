@@ -7018,6 +7018,7 @@ impl DaemonState {
             let ledger = self.inner.ledger.read().await;
             let mut snapshot = ledger.snapshot(Self::now_secs());
             self.local_leases().save(&mut snapshot, self.host_id())?;
+            self.as_saved(&mut snapshot.accounts);
             snapshot
         };
         crate::blocking::run(move || save_snapshot_atomic(&path, &snapshot))

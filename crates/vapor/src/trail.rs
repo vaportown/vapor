@@ -216,13 +216,18 @@ impl NativeSource {
                     .enable_all()
                     .build()
                     .ok()?;
+                let mut command = tokio::process::Command::new(&self.bin);
+                vapor_providers::claude_auth::use_folder(
+                    command.as_std_mut(),
+                    &self.bin,
+                    &self.profile,
+                );
                 let output = runtime
                     .block_on(async {
                         tokio::time::timeout(
                             std::time::Duration::from_secs(4),
-                            tokio::process::Command::new(&self.bin)
+                            command
                                 .args(["auth", "status", "--json"])
-                                .env("CLAUDE_CONFIG_DIR", &self.profile)
                                 .current_dir(cwd)
                                 .stdin(std::process::Stdio::null())
                                 .stderr(std::process::Stdio::null())

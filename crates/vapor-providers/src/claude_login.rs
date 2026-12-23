@@ -352,12 +352,12 @@ impl CliLogin {
         let mut command = Command::new(bin);
         command
             .args(["auth", "login", "--claudeai", "--email", email])
-            .env("CLAUDE_CONFIG_DIR", profile)
             .env("BROWSER", &helper)
             .current_dir(&login.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        crate::claude_auth::use_folder(&mut command, bin, profile);
         let child = vapor_os::process::own_group(&mut command)
             .spawn()
             .map_err(|e| format!("Vapor could not start Claude Code: {e}"))?;

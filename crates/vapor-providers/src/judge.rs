@@ -1541,11 +1541,6 @@ fn spawn_standby(
     for (key, value) in &spec.env {
         command.env(key, value);
     }
-    if choice.provider == ProviderKind::Claude
-        && let Some(dir) = inherited_config_dir(&spec.env, std::env::var_os("CLAUDE_CONFIG_DIR"))
-    {
-        command.env("CLAUDE_CONFIG_DIR", dir);
-    }
     let process = ReviewProcess::start(
         command
             .stdin(Stdio::piped())
@@ -2488,27 +2483,7 @@ fn isolated_command(
     for (key, value) in &spec.env {
         command.env(key, value);
     }
-    if provider == ProviderKind::Claude
-        && let Some(dir) = inherited_config_dir(&spec.env, std::env::var_os("CLAUDE_CONFIG_DIR"))
-    {
-        command.env("CLAUDE_CONFIG_DIR", dir);
-    }
     Ok((command, dir))
-}
-
-/// The `CLAUDE_CONFIG_DIR` a judge keeps from Vapor's own environment: the one a session
-/// on a harness that names no folder would use. A harness that names one overrides it.
-fn inherited_config_dir(
-    harness_env: &[(String, String)],
-    inherited: Option<std::ffi::OsString>,
-) -> Option<std::ffi::OsString> {
-    if harness_env
-        .iter()
-        .any(|(key, _)| key == "CLAUDE_CONFIG_DIR")
-    {
-        return None;
-    }
-    inherited.filter(|dir| !dir.is_empty())
 }
 
 #[derive(Clone, Copy)]
@@ -5128,20 +5103,6 @@ mod tests {
         ] {
             assert!(API_KEY_VARS.contains(&key), "{key}");
         }
-    }
-
-    // Regression: a judge on a harness that names no folder lost the `CLAUDE_CONFIG_DIR`
-    // its sessions use and ran on `~/.claude` instead.
-    #[test]
-    fn a_judge_on_a_harness_without_a_folder_keeps_the_inherited_one() {
-        let inherited = Some(std::ffi::OsString::from("/profiles/work"));
-        assert_eq!(inherited_config_dir(&[], inherited.clone()), inherited);
-        let named = [(
-            "CLAUDE_CONFIG_DIR".to_string(),
-            "/profiles/home".to_string(),
-        )];
-        assert_eq!(inherited_config_dir(&named, inherited), None);
-        assert_eq!(inherited_config_dir(&[], Some("".into())), None);
     }
 
     #[test]

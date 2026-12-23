@@ -258,6 +258,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let mut state =
         DaemonState::load_for_host(RoutingPolicy::default(), cfg.state, cfg.reset_hook, host_id)
             .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
+    state.find_claude_folder().await;
     state.local_health(vapor_store::local_health::Development::local());
 
     let plugins_dir = crate::plugins::default_plugins_dir(&home);

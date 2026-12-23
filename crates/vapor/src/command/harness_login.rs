@@ -337,20 +337,33 @@ impl SignIn {
 
     async fn save_renewed(&self, row: &AccountRecord, account: &Account) -> Result<(), String> {
         // Minutes can pass in the browser, so change the login as it is now.
-        let rows = self.rows(row.provider).await?;
-        let Some(mut now) = rows.into_iter().find(|now| now.id == row.id) else {
+        let mut rows = self.rows(row.provider).await?;
+        let Some(index) = rows.iter().position(|now| now.id == row.id) else {
             return Err(format!("`{}` was removed from Vapor.", row.id.0));
         };
-        let renamed = vapor_proto::login_address(&now.label).is_some()
-            && !now.label.eq_ignore_ascii_case(&account.email);
+        let mut now = rows.swap_remove(index);
+        let renamed = claude_auth::address_in_name(&now.label)
+            .is_some_and(|address| !address.eq_ignore_ascii_case(&account.email));
         let blocked = needed_sign_in(&now.readiness);
+        // Vapor 0.7 could save a Claude login without its folder. The person signed in to it
+        // here, so its folder is known. On a Mac, another login can be in the same folder.
+        let place = Place::of(&now, &self.home);
+        let found = now.provider == ProviderKind::Claude
+            && now.config_dir.as_deref().is_none_or(str::is_empty)
+            && !rows
+                .iter()
+                .any(|other| Place::of(other, &self.home).shares_files_with(&place, &self.home));
+        if found {
+            let folder = place.files(&self.home);
+            now.config_dir = Some(folder.to_string_lossy().into_owned());
+        }
         if renamed {
             now.label.clone_from(&account.email);
         }
         if blocked {
             now.readiness = AccountReadiness::Ready;
         }
-        if renamed || blocked {
+        if renamed || blocked || found {
             self.client.upsert_account(&now).await?;
         }
         Ok(())
@@ -380,7 +393,12 @@ impl SignIn {
                 }
             }
             match in_this_terminal(command).await {
-                Ok(true) => *done = true,
+                Ok(true) => {
+                    *done = true;
+                    if place.client == ProviderKind::Claude {
+                        claude_auth::ask_again(&place.files(&self.home));
+                    }
+                }
                 Ok(false) => {
                     return Err(Failed::Because(format!(
                         "{client} didn't finish signing in."
@@ -653,15 +671,18 @@ fn active_login(
 /// The client's program, pointed at the place of a login.
 fn in_place(program: &Path, place: &Place) -> Command {
     let mut command = Command::new(program);
-    let variable = match place.client {
-        ProviderKind::Claude => "CLAUDE_CONFIG_DIR",
-        ProviderKind::Codex => "CODEX_HOME",
-        ProviderKind::Antigravity => return command,
-    };
-    match &place.folder {
-        Some(folder) => command.env(variable, folder),
-        None => command.env_remove(variable),
-    };
+    match (place.client, &place.folder) {
+        (ProviderKind::Claude, Some(folder)) => {
+            claude_auth::use_folder(command.as_std_mut(), program, folder);
+        }
+        (ProviderKind::Claude, None) => {
+            command.env_remove("CLAUDE_CONFIG_DIR");
+        }
+        (ProviderKind::Codex, Some(folder)) => {
+            command.env("CODEX_HOME", folder);
+        }
+        (ProviderKind::Codex, None) | (ProviderKind::Antigravity, _) => {}
+    }
     command
 }
 
@@ -874,6 +895,15 @@ echo "$who" > "$login"
     /// Runs the test `name` in a process of its own, where the home folder is empty and the
     /// clients are stand-ins.
     fn alone<F: Future<Output = ()>>(name: &str, test: impl FnOnce(Home) -> F) {
+        alone_in_shell(name, &[], test);
+    }
+
+    /// Like [`alone`], in a shell that names folders below the home folder.
+    fn alone_in_shell<F: Future<Output = ()>>(
+        name: &str,
+        folders: &[(&str, &str)],
+        test: impl FnOnce(Home) -> F,
+    ) {
         const HOME: &str = "VAPOR_SIGN_IN_TEST_HOME";
         if let Some(home) = env::var_os(HOME) {
             let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -888,7 +918,8 @@ echo "$who" > "$login"
             .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
             .env_clear()
             .envs([("PATH", "/usr/bin:/bin")])
-            .envs([(HOME, &home), ("HOME", &home)]);
+            .envs([(HOME, &home), ("HOME", &home)])
+            .envs(folders.iter().map(|(name, below)| (name, home.join(below))));
         for (variable, client, script) in [
             ("VAPOR_CLAUDE_BIN", "claude", CLAUDE),
             ("VAPOR_CODEX_BIN", "codex", CODEX),
@@ -956,7 +987,7 @@ echo "$who" > "$login"
                 assert_eq!(
                     home.logins(),
                     [
-                        login("claude:ann-example", "ann@example.com", None),
+                        login("claude:ann-example", "ann@example.com", Some(".claude")),
                         login(
                             "claude:bob-example",
                             "bob@example.com",
@@ -991,7 +1022,7 @@ echo "$who" > "$login"
                 assert_eq!(
                     home.logins(),
                     [
-                        login("claude:ann-example", "ann@example.com", None),
+                        login("claude:ann-example", "ann@example.com", Some(".claude")),
                         login(
                             "claude:bob-example",
                             "bob@example.com",
@@ -1060,6 +1091,78 @@ echo "$who" > "$login"
                         .await
                         .is_err()
                 );
+            },
+        );
+    }
+
+    /// Vapor 0.7 saved this for `vapor harness add --provider claude`, and it kept no trace of
+    /// a folder that the shell named.
+    fn as_0_7_saved(home: &Home, label: &str) {
+        let place = Place {
+            client: ProviderKind::Claude,
+            folder: None,
+        };
+        let account = Account {
+            email: label.into(),
+            subject: None,
+        };
+        let mut row = logins::record(&place, &account);
+        row.id = AccountId("claude:old".into());
+        home.store().upsert_account(row).unwrap();
+    }
+
+    #[test]
+    fn signing_in_to_a_login_without_a_folder_saves_its_folder() {
+        alone(
+            "signing_in_to_a_login_without_a_folder_saves_its_folder",
+            |home| async move {
+                as_0_7_saved(&home, "ann@example.com (local)");
+                home.person_picks(&["ann@example.com/1"]);
+                let old = || Who::Harness("claude:old".into());
+                assert_eq!(home.login(old(), &[]).await, Ok(0));
+                assert_eq!(home.calls("--email ann@example.com in its own folder"), 1);
+                let saved = [login(
+                    "claude:old",
+                    "ann@example.com (local)",
+                    Some(".claude"),
+                )];
+                assert_eq!(home.logins(), saved);
+            },
+        );
+    }
+
+    #[test]
+    fn the_folder_that_the_shell_names_is_saved_with_the_login() {
+        alone_in_shell(
+            "the_folder_that_the_shell_names_is_saved_with_the_login",
+            &[("CLAUDE_CONFIG_DIR", "mine")],
+            |home| async move {
+                fs::create_dir(home.0.join("mine")).unwrap();
+                fs::write(home.0.join("mine/named-login"), "ann@example.com/1").unwrap();
+                let shell = async || {
+                    let client = VaporClient::standalone(home.store());
+                    logins::save_shell_folder(&client, &home.0).await.unwrap()
+                };
+                // The login that used the shell's folder all along gets it, whatever its name.
+                as_0_7_saved(&home, "Claude (default)");
+                assert!(shell().await.is_some());
+                let saved = [login("claude:old", "Claude (default)", Some("mine"))];
+                assert_eq!(home.logins(), saved);
+                assert!(shell().await.is_none(), "it is saved now");
+                // One that is called by another address isn't that login.
+                home.store()
+                    .remove_account(&AccountId("claude:old".into()), true)
+                    .unwrap();
+                as_0_7_saved(&home, "bob@example.com");
+                assert!(shell().await.is_some());
+                assert_eq!(
+                    home.logins(),
+                    [
+                        login("claude:ann-example", "ann@example.com", Some("mine")),
+                        login("claude:old", "bob@example.com", None),
+                    ]
+                );
+                assert_eq!(home.calls("auth login"), 0);
             },
         );
     }
