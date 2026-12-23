@@ -1670,15 +1670,22 @@ mod tests {
         let agy = home.join("agy");
         vapor_test_support::write_executable(
             &agy,
-            r#"#!/usr/bin/env python3
-import json, shlex, subprocess, sys
-if sys.argv[1:] == ["usage", "--json"]:
-    print('{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.0}]}')
-else:
-    assert sys.argv[1] == "--settings"
-    command = json.loads(sys.argv[2])["statusLine"]["command"]
-    frame = dict(email=ADDRESS, plan_tier="Pro", quota={"week": {}})
-    subprocess.run(shlex.split(command), input=json.dumps(frame), text=True, check=True)
+            r#"#!/bin/sh
+if [ "$*" = "usage --json" ]; then
+  echo '{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.0}]}'
+  exit
+fi
+exec python3 -I -S -c '
+import json, os, shlex, sys
+assert sys.argv[1] == "--settings"
+command = shlex.split(json.loads(sys.argv[2])["statusLine"]["command"])
+frame = dict(email=ADDRESS, plan_tier="Pro", quota={"week": {}})
+read, write = os.pipe()
+os.write(write, json.dumps(frame).encode())
+os.close(write)
+os.dup2(read, 0)
+os.execv(command[0], command)
+' "$@"
 "#
             .replace("ADDRESS", &serde_json::to_string(email).unwrap()),
             0o700,

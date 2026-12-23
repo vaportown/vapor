@@ -329,31 +329,31 @@ fn the_list_follows_rex() {
         draw(&part, &home, 75),
         "❯Find in titles and chapters
  Vapor  7 sessions
->● Fix the flaky upload test  Cld·clb Opus high     2m
+>● Fix the flaky upload test  Cld·clb Opus high          2m
    flaky-upload 4/8 · Editing upload_test.rs  3 in the background
- ! Rotate the signing keys  Cdx·coa Sol high      4m
+ ! Rotate the signing keys  Cdx·coa Sol high           4m
    Run ./scripts/rotate-keys.sh --env staging --dry-run
- ! Add rate limits to the public API  Cld·clb Opus high     3m
+ ! Add rate limits to the public API  Cld·clb Opus high          3m
    Which store should hold the counters?
- ! Name the new settings page  Cld·clb Sonnet high   2m
+ ! Name the new settings page  Cld·clb Sonnet high        2m
    What should the page be called?
- ! Compare the two map libraries  Agy·ant Neon high     1m
+ ! Compare the two map libraries  Agy·ant Neon high          1m
    Signed out. Sign in to continue.
- ○ Draft the 2.4 release notes  Cld·clb Sonnet high  14m
+ ○ Draft the 2.4 release notes  Cld·clb Sonnet high       14m
    PR #402 merged · Lists the new upload lock and nine fixes.
- ○ Trim the install script  Cdx·coa Terra low     1h
+ ○ Trim the install script  Cdx·coa Terra low          1h
    Removed two checks that the package does itself.
  api  4 sessions
- ● Split billing into its own service  Cld·clb Fable max     1m
+ ● Split billing into its own service  Cld·clb Fable max  Ultra   1m
    split-billing 11/40 · review 1/3 · main  4 in the background
- ● Write the billing migration  Cld·clb Opus xhigh    3m
+ ● Write the billing migration  Cld·clb Opus xhigh         3m
    Compacting its conversation
- ● Port the search filters  Cdx·coa Astra high    5m
+ ● Port the search filters  Cdx·coa Astra high         5m
    /src/api · main
- ● Cut the cold start time  Cdx·coa Sol xhigh     6m
+ ● Cut the cold start time  Cdx·coa Sol xhigh          6m
    PR #421 checks passed · Measuring a cold start · main
  site  1 session
- ○ Fix the pricing table on phones  Cld·clb Sonnet high   2h
+ ○ Fix the pricing table on phones  Cld·clb Sonnet high        2h
    The columns wrap below 400 pixels.
  Outside Rex  1 session folded
  ↺ 12 closed in the last 7 days"
@@ -475,6 +475,132 @@ fn the_last_row_names_the_release_that_runs() {
         "{}",
         foot(&home)
     );
+}
+
+// [screen.widths]
+#[test]
+fn the_last_row_has_the_title_that_its_own_row_cuts() {
+    let home = busy();
+    let foot = |id: &str, beside, width| {
+        let part = Sessions {
+            at: Item::Session(id.into()),
+            ..Sessions::default()
+        };
+        let cx = Cx {
+            room: Some(40),
+            beside,
+            ..cx(width)
+        };
+        let Foot { left, right } = part.foot(&home, &cx);
+        fit::line(left, right, width).text()
+    };
+    let whole = "working · Claude B · Opus high  Enter open";
+    assert_eq!(foot("s0", None, 50), whole);
+    let cut = "Split billing into its own service  Enter open";
+    assert_eq!(foot("s7", None, 50), cut);
+    let wide = "working · Claude B · Fable max with Ultra · /src/api  Enter open";
+    assert_eq!(foot("s7", None, 75), wide);
+    // The preview has it, too.
+    let beside = "Claude B · Fable max with Ultra  Enter open";
+    assert_eq!(foot("s7", Some((44, 37)), 50), beside);
+}
+
+// [sessions.chapters]
+#[test]
+fn the_last_row_says_what_a_chapter_is_about() {
+    let mut home = busy();
+    let foot = |home: &Home, width| {
+        let part = Sessions {
+            at: Item::Chapter("s0".into(), 4),
+            told: ["s0".to_string()].into(),
+            ..Sessions::default()
+        };
+        let cx = Cx {
+            room: Some(40),
+            ..cx(width)
+        };
+        let Foot { left, right } = part.foot(home, &cx);
+        fit::line(left, right, width).text()
+    };
+    let about = "The retry starts before the lock is released.";
+    assert_eq!(foot(&home, 75), format!("{about}  Enter open"));
+    // Its row has only the title here, so the words stay as long as they fit.
+    assert_eq!(foot(&home, 50), format!("{about}  ↵"));
+    assert_eq!(foot(&home, 30), "The retry starts before th…  ↵");
+    for chapter in &mut home.chapters {
+        chapter.summary.clear();
+    }
+    assert_eq!(foot(&home, 50), "Fix the race  Enter open");
+}
+
+// [screen.widths]
+#[test]
+fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
+    let mut home = busy();
+    // Codex has it among its levels.
+    home.sessions[10].effort = Some(vapor_proto::home::Effort::Ultra);
+    let part = Sessions {
+        at: Item::Session("s7".into()),
+        ..Sessions::default()
+    };
+    let beside = std::cell::Cell::new(None);
+    let ends = |id: &str, width, end: &str| {
+        let cx = Cx {
+            room: Some(40),
+            beside: beside.get(),
+            ..cx(width)
+        };
+        let rows = part.lines(&home, &cx);
+        let row = rows.iter().find(|line| line.key == id).unwrap().text();
+        assert!(row.ends_with(end), "{width}: {row}");
+    };
+    ends("s7", 68, "Cld·clb Fable max  Ultra   1m");
+    ends("s10", 68, "Cdx·coa Sol max  Ultra     6m");
+    ends("s7", 55, "Cld·clb Fable max·u   1m");
+    ends("s7", 47, "Cld·clb max·u    1m");
+    ends("s0", 47, "Cld·clb Opus     2m");
+    ends("s7", 42, "  clb max·u   1m");
+    ends("s7", 41, "  clb   1m");
+    // The preview beside the list has the model, so a tight row names only Ultra. No other
+    // title is shorter because of that.
+    beside.set(Some((44, 37)));
+    ends(
+        "s7",
+        50,
+        "● Split billing into its own…  max·u  Cld·clb   1m",
+    );
+    ends(
+        "s2",
+        50,
+        "! Add rate limits to the public API  Cld·clb   3m",
+    );
+    // In a pane of 156 columns there is room for both.
+    ends("s7", 65, "service  Cld·clb Fable max·u   1m");
+    ends("s0", 65, "Cld·clb Opus high     2m");
+    let Foot { left, right } = part.foot(&home, &cx(90));
+    let foot = fit::line(left, right, 90).text();
+    assert!(foot.contains(" · Fable max with Ultra · "), "{foot}");
+}
+
+// [screen.widths]
+#[test]
+fn the_mark_of_a_client_takes_the_place_of_its_letters() {
+    let home = busy();
+    let ends = |pictures, width, end: &str| {
+        let cx = Cx {
+            room: Some(40),
+            pictures,
+            ..cx(width)
+        };
+        let rows = Sessions::default().lines(&home, &cx);
+        let row = rows.iter().find(|line| line.key == "s7").unwrap().text();
+        assert!(row.ends_with(end), "{width}: {row}");
+    };
+    ends(true, 68, "  (Claude) clb Fable max  Ultra   1m");
+    // The mark takes two cells, so it stays in a row that has no room for the letters.
+    ends(true, 46, "  (Claude) clb max·u    1m");
+    ends(false, 46, "  clb max·u    1m");
+    ends(true, 42, "  clb max·u   1m");
 }
 
 // [sessions.reopen]
@@ -834,6 +960,49 @@ fn chapters_open_under_their_session() {
     assert!(matches!(did, Did::And(Then::Say(_))));
 }
 
+// [sessions.chapters] [screen.tap]
+#[test]
+fn a_tap_on_the_sign_opens_the_chapters_and_a_second_one_closes_them() {
+    let mut home = busy();
+    // Among the other parts, and as the whole list.
+    let short = Cx {
+        room: Some(20),
+        ..cx(75)
+    };
+    for (mut part, cx) in [(Sessions::default(), short), (opened(&home), cx(75))] {
+        let sign = |part: &Sessions, id: &str| {
+            let mut lines = part.lines(&home, &cx).into_iter();
+            let row = lines.find(|line| line.key == id).unwrap();
+            match &row.left[0] {
+                Piece::Text { tap, .. } => tap.clone().unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let tap = sign(&part, "s0");
+        assert_eq!(part.tap(&tap, &home, &cx), Did::Done);
+        let lines = part.lines(&home, &cx).into_iter();
+        let keys: Vec<_> = lines.map(|line| line.key).collect();
+        assert!(keys.contains(&"s0/4".to_string()), "{keys:?}");
+        part.tap(&tap, &home, &cx);
+        assert!(part.told.is_empty());
+        assert_eq!(part.at, Item::Session("s0".into()));
+        // Without chapters the whole row opens the session.
+        let tap = sign(&part, "s1");
+        assert_eq!(part.tap(&tap, &home, &cx), open(&home, "s1"));
+        assert!(part.told.is_empty());
+    }
+
+    // The preview can lead to one in a folded group.
+    let mut part = opened(&home);
+    let mut outside = home.sessions.iter().filter(|s| s.place == Place::Elsewhere);
+    let id = outside.next().unwrap().id.clone();
+    home.chapters[0].session.clone_from(&id);
+    assert!(!titles(&part, &home).contains(&home.session(&id).unwrap().title));
+    part.tap(&Tap(format!("chapters {id}")), &home, &cx(75));
+    assert_eq!(part.at, Item::Session(id));
+    assert!(draw(&part, &home, 75).contains("   1  Set up the branch"));
+}
+
 #[test]
 fn a_session_that_closes_is_looked_up_again() {
     let mut home = busy();
@@ -882,6 +1051,33 @@ fn a_search_edit_builds_the_list_only_once() {
     }
 }
 
+// [screen.fast]
+#[test]
+fn a_key_that_moves_the_highlight_writes_the_words_only_once() {
+    let home = busy();
+    let short = Cx {
+        room: Some(20),
+        ..cx(75)
+    };
+    for (mut part, cx) in [(Sessions::default(), short), (opened(&home), cx(75))] {
+        for code in [Code::Right, Code::Down, Code::Down, Code::Up, Code::Left] {
+            LISTS.set(0);
+            part.key(Key::plain(code), &home, &cx);
+            part.lines(&home, &cx);
+            part.foot(&home, &cx);
+            assert_eq!(LISTS.get(), 1, "{code:?}");
+            // The rows without words are the same ones.
+            let keys = |rows: Vec<Row>| -> Vec<_> {
+                let keys = rows.into_iter();
+                keys.map(|(item, line)| (item, line.key, line.marked))
+                    .collect()
+            };
+            let places = keys(part.places(&home, &cx));
+            assert_eq!(places, keys(part.rows(&home, &cx)));
+        }
+    }
+}
+
 // [sessions.search]
 /// Run it by hand: `cargo test --release -p vapor-home a_letter -- --ignored --nocapture`.
 /// The tests of `vapor_core::find` count the work instead, so they don't depend on a clock.
@@ -913,6 +1109,30 @@ fn a_letter_takes_under_eight_milliseconds() {
         let took = start.elapsed();
         println!("{letter}: {took:?}");
         assert!(took.as_millis() < 8, "{letter} took {took:?}");
+    }
+}
+
+// [screen.fast]
+/// What an arrow key costs this list among 400 sessions, without the rest of the screen.
+#[test]
+#[ignore = "measures time"]
+fn an_arrow_among_four_hundred_sessions_takes_under_eight_milliseconds() {
+    let home = crate::sample::many(400);
+    let lists = [
+        ("short", Sessions::default(), Some(40)),
+        ("whole", opened(&home), None),
+    ];
+    for (name, mut part, room) in lists {
+        let cx = Cx { room, ..cx(75) };
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            part.key(Key::plain(Code::Down), &home, &cx);
+            part.lines(&home, &cx);
+            part.foot(&home, &cx);
+        }
+        let took = start.elapsed().as_secs_f64() * 1_000.0 / 50.0;
+        println!("PERF_METRIC home_arrow_in_{name}_list_of_400_ms={took:.2}");
+        assert!(took < 8.0, "{name}: {took}");
     }
 }
 

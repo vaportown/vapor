@@ -49,11 +49,17 @@ mod imp {
     static SAVED: Mutex<Option<(RawFd, libc::termios)>> = Mutex::new(None);
     static MODES: Mutex<Option<TermModes>> = Mutex::new(None);
 
-    /// Set by a signal from elsewhere, before any thread hears of it.
+    /// The signals that end this program.
+    const ENDS: [i32; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGINT];
+
+    /// Set by such a signal, before any thread hears of it.
     static ENDING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
+    pub fn ending() -> bool {
+        ENDING.get().is_some_and(|set| set.load(Ordering::SeqCst))
+    }
+
     pub fn wait_if_ending() {
-        let ending = || ENDING.get().is_some_and(|set| set.load(Ordering::SeqCst));
         while ending() {
             std::thread::park();
         }
@@ -224,15 +230,10 @@ mod imp {
             .get_or_init(|| {
                 // Only the wakeup runs inside the signal handler. The listener can
                 // synchronize with the last write, allocate the reset, and flush it.
-                let mut signals = signal_hook::iterator::Signals::new([
-                    libc::SIGTERM,
-                    libc::SIGHUP,
-                    libc::SIGQUIT,
-                    libc::SIGINT,
-                ])
-                .map_err(|e| e.kind())?;
+                let mut signals =
+                    signal_hook::iterator::Signals::new(ENDS).map_err(|e| e.kind())?;
                 let ending = ENDING.get_or_init(Arc::default);
-                for signal in [libc::SIGTERM, libc::SIGQUIT, libc::SIGINT] {
+                for signal in ENDS {
                     signal_hook::flag::register(signal, Arc::clone(ending))
                         .map_err(|e| e.kind())?;
                 }
@@ -338,6 +339,9 @@ mod imp {
     pub const STDIN_FD: i32 = 0;
     pub const STDOUT_FD: i32 = 1;
 
+    pub fn ending() -> bool {
+        false
+    }
     pub fn wait_if_ending() {}
     pub fn saved_attrs() -> Option<Vec<u8>> {
         None
@@ -418,8 +422,13 @@ pub fn restore_terminal() {
     imp::restore_saved();
 }
 
-/// Never returns while a signal from elsewhere ends this program. The same signal may have ended
-/// the client a moment before, and then the session didn't end by itself.
+/// Whether a signal is ending this program.
+pub(crate) fn ending() -> bool {
+    imp::ending()
+}
+
+/// Never returns while a signal ends this program. The same signal may have ended the client a
+/// moment before, and then the session didn't end by itself.
 pub(crate) fn wait_if_ending() {
     imp::wait_if_ending();
 }
@@ -517,8 +526,8 @@ mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
 
-    /// Rex closes a pane with a hangup. Every other signal is written down, and the session isn't
-    /// reported as ended. The signal ends the program, so each one gets a program of its own.
+    /// Rex closes a pane with a hangup. Every other signal is written down. After none of them is
+    /// the session reported as ended. The signal ends the program, so each one gets its own.
     #[test]
     fn a_signal_from_elsewhere_is_written_down_and_nothing_else_is_said() {
         use std::os::unix::process::ExitStatusExt;
@@ -550,9 +559,7 @@ mod tests {
             let written = std::fs::read_to_string(&noted).ok();
             let expected = (signal != libc::SIGHUP).then(|| signal.to_string());
             assert_eq!(written, expected, "{signal}");
-            if signal != libc::SIGHUP {
-                assert!(!noted.with_extension("said").exists(), "{signal}");
-            }
+            assert!(!noted.with_extension("said").exists(), "{signal}");
         }
     }
 

@@ -2,6 +2,8 @@
 
 Press F2 on Vapor's screen and speak. The words appear in the prompt, where you can edit them before you start the session. You need a Mac with macOS 26 or later, and Vapor has to run on that Mac.
 
+F2 also works under **Needs you**, in the field of **Other…** and of a question without choices. Enter sends the answer after the last words, and only to the request that you read.
+
 ## What listens
 
 Vapor carries a small program called `vapor-voice`. At the first F2 it writes the program to `~/.local/state/vapor/voice`. The program opens the microphone, turns the sound into words with Apple's recognizer on this Mac, and ends when you finish the prompt, press Esc, or close Vapor. It also ends after two minutes without a word, and when the Mac sleeps.
