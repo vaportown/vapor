@@ -485,28 +485,31 @@ def signal_group(pid, what):
         pass
 
 
-def end_all(root):
-    """Ends what still runs in this home, however it was started. A program belongs to it when its folder lies there."""
-    def mine():
-        if MAC:
-            rows = subprocess.run(["lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"], capture_output=True, text=True, errors="replace").stdout
-            pid, found = 0, set()
-            for row in rows.splitlines():
-                if row[0] == "p":
-                    pid = int(row[1:])
-                elif row.startswith(f"n{root}"):
-                    found.add(pid)
-            return found
-        found = set()
-        for link in Path("/proc").glob("[0-9]*/cwd"):
-            try:
-                if os.readlink(link).startswith(str(root)):
-                    found.add(int(link.parent.name))
-            except OSError:
-                pass  # it ended meanwhile, or belongs to somebody else
+def processes(root):
+    """What runs in this home, however it was started. A program belongs to it when its folder lies there."""
+    found = set()
+    if MAC:
+        rows = subprocess.run(["lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"], capture_output=True, text=True, errors="replace").stdout
+        pid = 0
+        for row in rows.splitlines():
+            if row[0] == "p":
+                pid = int(row[1:])
+            elif row.startswith(f"n{root}"):
+                found.add(pid)
         return found
+    for link in Path("/proc").glob("[0-9]*/cwd"):
+        try:
+            if os.readlink(link).startswith(str(root)):
+                found.add(int(link.parent.name))
+        except OSError:
+            pass  # it ended meanwhile, or belongs to somebody else
+    return found
+
+
+def end_all(root):
+    """Ends what still runs in this home."""
     for what in (signal.SIGTERM, signal.SIGKILL):
-        left, end = mine(), time.monotonic() + 5
+        left, end = processes(root), time.monotonic() + 5
         for pid in left:
             try:
                 os.kill(pid, what)
@@ -514,4 +517,4 @@ def end_all(root):
                 pass
         while left and time.monotonic() < end:
             time.sleep(0.1)
-            left = mine()
+            left = processes(root)
