@@ -91,7 +91,7 @@ pub fn preview(
     let mut title = title(session, cx);
     title.tap = Some(open(session));
     let mut rows = vec![title];
-    rows.extend(facts(session, under(cx)));
+    rows.extend(facts(session, home, under(cx)));
     rows.push(Line::blank());
     if chapters.is_empty() {
         let doing = start(&doing(session, home, cx), under(cx), 3);
@@ -450,8 +450,9 @@ pub(crate) fn folder(path: &str) -> String {
     short(path, home.as_deref().and_then(Path::to_str))
 }
 
-/// What runs the session, and where.
-pub(crate) fn facts(session: &Session, width: usize) -> Vec<Line> {
+/// What runs the session, and where. `home` will name its login, as soon as a session says
+/// which one it has.
+pub(crate) fn facts(session: &Session, _home: &Home, width: usize) -> Vec<Line> {
     in_rows([model(session), folder(&session.folder)], width)
 }
 
