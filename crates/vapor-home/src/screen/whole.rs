@@ -10,11 +10,12 @@ use crate::layout::{Spot, What};
 use crate::paint::{Canvas, Painter};
 use crate::sample;
 use crate::theme::{Colors, Rgb, Theme};
+use crate::voice::Voice;
 use proptest::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
-use vapor_proto::home::{Client, Login, Refusal, Rex};
+use vapor_proto::home::{Client, Given, Login, Refusal, Rex};
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -1170,6 +1171,42 @@ fn the_heading_of_the_preview_stands_beside_that_of_the_prompt() {
         assert_eq!((head, later.0), (Some(heading), under), "it stays");
         assert_ne!(later.1, first.1, "what is under it scrolls");
     }
+}
+
+// [queue.person-answers]
+#[test]
+fn a_spoken_answer_goes_out_by_itself_when_its_last_words_have_come() {
+    let mut home = sample::busy();
+    home.needs[0].reply = Reply::Text;
+    let voice = Voice::pretend();
+    let mut parts = parts();
+    let queue = queue::Queue::default().with_voice(voice.clone(), true);
+    parts[Which::Queue as usize] = Box::new(queue);
+    let mut screen = Screen::new(parts, None, None);
+    screen.clock(sample::NOW, 0);
+    screen.resize(80, 40);
+    screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+    for (n, code) in [Code::Down, Code::F2].into_iter().enumerate() {
+        screen.prepare();
+        screen.input(Input::Key(Key::plain(code)), 1_000 * (n as u64 + 1));
+    }
+    voice.say(r#"{"is":"listening"}"#);
+    screen.learned(3_000);
+    assert!(screen.restart_at() > 3_000, "a restart would cut them off");
+    screen.prepare();
+    screen.input(Input::Key(Key::plain(Code::Enter)), 4_000);
+    assert_eq!(answered(&screen.effects()), [""; 0]);
+    voice.say(r#"{"is":"words","text":"Not before Monday."}"#);
+    voice.say(r#"{"is":"over"}"#);
+    screen.learned(4_300);
+    screen.prepare();
+    let effects = screen.effects();
+    let given = effects.iter().filter_map(|effect| match effect {
+        Effect::Ask(_, HomeRequest::Answer { given, .. }) => Some(given),
+        _ => None,
+    });
+    let text = Given::Text("Not before Monday.".into());
+    assert_eq!(given.collect::<Vec<_>>(), [&text]);
 }
 
 // [queue.show-all] [queue.unsure]

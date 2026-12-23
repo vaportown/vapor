@@ -1881,8 +1881,11 @@ impl Screen {
     pub fn learned(&mut self, ms: u64) {
         self.ms = ms;
         (self.by_daemon, self.stale) = (true, true);
-        let cx = self.cx(Which::Prompt);
-        self.parts[Which::Prompt as usize].changed(&self.home, &cx);
+        // What a thread has read or heard is for one of these two.
+        for which in [Which::Prompt, Which::Queue] {
+            let cx = self.cx(which);
+            self.parts[which as usize].changed(&self.home, &cx);
+        }
         self.welcome();
     }
 
