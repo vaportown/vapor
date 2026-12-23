@@ -15,11 +15,7 @@ use proptest::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
-<<<<<<< HEAD
-use vapor_proto::home::{Client, Given, Login, Refusal, Rex};
-=======
-use vapor_proto::home::{Client, Login, Refusal, Rex, SessionState};
->>>>>>> rex/needs-card-next
+use vapor_proto::home::{Client, Given, Login, Refusal, Rex, SessionState};
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
