@@ -406,10 +406,9 @@ mod tests {
         assert_eq!((status, &reply["task"]["provider"]), (200, &json!("codex")));
         let id = reply["task"]["id"].as_str().unwrap();
         let path = format!("/v1/tasks/{id}/resume");
-        // Dispatch opened a pane, but the wrapper has yet to report a conversation.
-        let (status, why) = send(&app, &path, Some("person"), &Value::Null).await;
-        assert_eq!(status, 409);
-        assert!(why.as_str().unwrap().contains("Closed"), "{why}");
+        // The pane is open before the wrapper reports a conversation.
+        let (status, reply) = send(&app, &path, Some("person"), &Value::Null).await;
+        assert_eq!((status, &reply["task"]["id"]), (200, &json!(id)));
 
         let wrapper = AttachTaskRequest {
             pid: 0,
