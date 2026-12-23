@@ -14,8 +14,8 @@ Compile-time audit inspired by `dafny audit`:
    (`._native.native_decide.*`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
 2. Rejects `unsafe` definitions and native code-generation overrides
    (`@[implemented_by]`, `@[extern]`, and `@[csimp]`) in the audited namespace.
-3. Checks the names and declaration kind of 43 specification theorems and four
-   witnesses. `Signatures` and `auditSignaturePin` independently check the 43
+3. Checks the names and declaration kind of 44 specification theorems and four
+   witnesses. `Signatures` and `auditSignaturePin` independently check the 44
    expected types. The examples cover the order, selection, and meter differences.
 
 These checks depend on the definitions used in the statements. They do not
@@ -32,8 +32,10 @@ theorem auditSignaturePin :
     (∀ a b : RankKey, rankLe a b → rankLe b a → a = b) ∧
     (∀ a b : RankKey, compareRankKey a b = .lt ↔ rankLt a b) ∧
     (∀ (five1 five2 week1 week2 : Option QuotaWindow) (nowSecs : Nat) (id1 id2 : String),
-      (∀ w, five1 = some w → w.used.val < bpNinetyPercent) →
-      (∃ w, five2 = some w ∧ w.used.val ≥ bpNinetyPercent) →
+      (∀ w, five1 = some w → w.used.val < bpNinetyPercent ∨
+        ∃ reset, w.resetsAtSecs = some reset ∧ reset ≤ nowSecs) →
+      (∃ w, five2 = some w ∧ w.used.val ≥ bpNinetyPercent ∧
+        ∀ reset, w.resetsAtSecs = some reset → nowSecs < reset) →
       rankLt (computeRankKey five1 week1 nowSecs id1)
         (computeRankKey five2 week2 nowSecs id2)) ∧
     (∀ (s : PoolState) (req : AcquireRequest) (nowSecs : Nat) (policy : RoutingPolicy)
@@ -63,24 +65,28 @@ theorem auditSignaturePin :
   ⟩
 
 /-- Non-vacuity witness: a login that resets soon goes before one that resets later, that
-one before a login whose reset has passed, and one with a nearly full 5-hour limit last. -/
+one before a login whose reset has passed, and one with a nearly full 5-hour limit last,
+until its five hours are over. -/
 theorem witness_rank_order :
     let halfWeek (reset : Nat) : Option QuotaWindow :=
       some { used := ⟨5000, by decide⟩, resetsAtSecs := some reset, windowSecs := 604800 }
-    let nearlyFull : Option QuotaWindow :=
-      some { used := ⟨9000, by decide⟩, resetsAtSecs := some 1500, windowSecs := 18000 }
+    let nearlyFull (reset : Nat) : Option QuotaWindow :=
+      some { used := ⟨9000, by decide⟩, resetsAtSecs := some reset, windowSecs := 18000 }
     let soon := computeRankKey none (halfWeek 2000) 1000 "d"
     let later := computeRankKey none (halfWeek 3000) 1000 "c"
     let passed := computeRankKey none (halfWeek 1000) 1000 "b"
-    let demoted := computeRankKey nearlyFull (halfWeek 2000) 1000 "a"
-    compareRankKey soon later = .lt ∧
+    let demoted := computeRankKey (nearlyFull 1500) (halfWeek 2000) 1000 "a"
+    let over := computeRankKey (nearlyFull 1000) (halfWeek 2500) 1000 "e"
+    compareRankKey soon over = .lt ∧
+    compareRankKey over later = .lt ∧
     compareRankKey later passed = .lt ∧
     compareRankKey passed demoted = .lt := by
   decide
 
 /-- Kernel-checked non-vacuity witness: `selectCandidate` takes the login of the session's
-own provider that resets soonest, and another provider's only when it may. With the reserve
-on, work leaves a login that has a tenth, and may use one with less beside it. -/
+own provider that resets soonest, and another provider's only when it may. A login waits
+while another one has its host's slot. With the reserve on, work leaves a login that has a
+tenth, and may use one with less beside it. -/
 theorem witness_selectCandidate_choices :
     let week (used reset : Nat) : Option QuotaWindow :=
       some { used := .ofNatClamped used, resetsAtSecs := some reset, windowSecs := 604800 }
@@ -89,6 +95,8 @@ theorem witness_selectCandidate_choices :
     let other : AccountEntry := { id := "c", provider := .Codex, weekly := week 4000 400000 }
     let tenth : AccountEntry := { id := "d", weekly := week 9000 500000 }
     let less : AccountEntry := { id := "e", weekly := week 9500 900000 }
+    let onSlot (state : SlotState) : AccountEntry :=
+      { id := "f", slot := some state, weekly := week 4000 300000 }
     let pick (accounts : List AccountEntry) (excluded : List String) (cross reserve : Bool) :=
       let req : AcquireRequest :=
         { sessionId := "s", hostId := "h", provider := .Claude, tier := .Frontier,
@@ -98,6 +106,9 @@ theorem witness_selectCandidate_choices :
     pick [later, sooner, other] [] true false = some "b" ∧
     pick [later, other] ["a"] true false = some "c" ∧
     pick [later, other] ["a"] false false = none ∧
+    pick [later, onSlot .Active] [] false false = some "f" ∧
+    pick [later, onSlot .Parked] [] false false = some "a" ∧
+    pick [later, onSlot .Switching] [] false false = some "a" ∧
     pick [tenth] [] false false = some "d" ∧
     pick [tenth] [] false true = none ∧
     pick [tenth, less] [] false true = some "e" := by
@@ -117,6 +128,7 @@ def allowedKernelAxioms : List Name :=
 def requiredTheorems : List Name :=
   [ ``VaporProofs.BasisPoints.isDemoted_false_of_lt
   , ``VaporProofs.BasisPoints.isDemoted_true_of_ge
+  , ``VaporProofs.fiveHourDemoted_expired
   , ``VaporProofs.scheduledReset_no_reset
   , ``VaporProofs.scheduledReset_expired
   , ``VaporProofs.scheduledReset_active

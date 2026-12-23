@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
-use vapor_proto::home::{Client, Refusal, Rex};
+use vapor_proto::home::{Client, Login, Refusal, Rex};
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -266,6 +266,8 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
     let mut home = sample::busy();
     home.sessions.truncate(3);
     home.missions.truncate(2);
+    let few = |login: &Login| ["codex-a", "claude-b"].contains(&login.id.as_str());
+    home.usage.logins.retain(few);
     let after = |keys: &[Code]| {
         let mut screen = Screen::new(parts(), None, None);
         screen.clock(sample::NOW, 3_600);
@@ -322,7 +324,7 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
         }
         assert_eq!((&path, asked), (&path, done));
     }
-    for which in [Which::Queue, Which::Sessions, Which::Missions] {
+    for which in [Which::Queue, Which::Sessions, Which::Missions, Which::Usage] {
         assert!(tapped.contains(&which), "{which:?} was never reached");
     }
 }
