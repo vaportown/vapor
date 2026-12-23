@@ -156,6 +156,35 @@ mod tests {
     }
 
     #[test]
+    fn adding_session_readers_keeps_the_queue_and_unread_events() {
+        use super::super::Progress;
+        let host = "fixture";
+        let db = VaporStore::open_in_memory(host).unwrap();
+        db.set_auto_summary(host, "all", 20, 2, 10).unwrap();
+        session_event(&db, host, "session.updated", "working", 11);
+        let old = db.next_summary(host, 11).unwrap().unwrap();
+        let writers = Some(&Fallback::SESSION_WRITERS[..]);
+        db.configure_summary_destinations(host, settings(1), writers, 12)
+            .unwrap();
+        // A withdrawn worker cannot drop a session the new readers still need.
+        db.finish_summary(&old, Progress::Done, 13).unwrap();
+        let retry = db.next_summary(host, 191).unwrap().unwrap();
+        assert_eq!(retry.seq, old.seq);
+        assert_eq!(retry.policy.revision(), 2);
+        db.finish_summary(&retry, Progress::Done, 191).unwrap();
+
+        db.set_auto_summary(host, "off", 0, 0, 192).unwrap();
+        session_event(&db, host, "session.updated", "working", 193);
+        db.set_auto_summary(host, "all", 20, 2, 194).unwrap();
+        session_event(&db, host, "session.updated", "working", 195);
+        db.configure_summary_destinations(host, settings(4), writers, 196)
+            .unwrap();
+        let pending = db.next_summary(host, 196).unwrap().unwrap();
+        assert_eq!(pending.policy.since, 194);
+        assert_eq!(pending.policy.revision(), 5);
+    }
+
+    #[test]
     fn destination_consent_requires_a_guard_and_survives_restart_without_backfill() {
         use Fallback::*;
         let dir = crate::TestDir::new("vapor-summary-fallbacks");
