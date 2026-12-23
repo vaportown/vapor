@@ -302,7 +302,7 @@ pub enum Request {
     StartWorker {
         mission: Option<String>,
         brief: String,
-        /// Absent, Vapor takes the first model that the mission may use.
+        /// Absent, Vapor takes the person's own model, or the first one that the mission may use.
         model: Option<Family>,
         effort: Option<Effort>,
     },

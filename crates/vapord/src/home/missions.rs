@@ -21,11 +21,11 @@ use axum::{Extension, Json, Router};
 use std::sync::Arc;
 use vapor_core::missions::{Manager, shown};
 use vapor_proto::home::{
-    Family, HomeReply, LogKind, LogLine, Mission, MissionAct, MissionState, Need, NeedKind,
+    Choice, Family, HomeReply, LogKind, LogLine, Mission, MissionAct, MissionState, Need, NeedKind,
     Refusal, Role, Secs, Session, Target,
 };
 use vapor_proto::missions::{
-    self as wire, Author, Entry, EntryKind, MissionRecord, Shown, Status, Worker, mission_of,
+    self as wire, Act, Author, Entry, EntryKind, MissionRecord, Shown, Status, Worker, mission_of,
 };
 use vapor_store::VaporStore;
 use vapor_store::missions::{Listed, NewEntry, NewMission};
@@ -177,19 +177,27 @@ pub(crate) async fn start(
     prompt: String,
     folder: Option<String>,
 ) -> Reply {
-    let choices = models::choices(state);
-    let folder = folder
-        .or(choices.default.folder)
-        .or_else(|| choices.folders.first().cloned())
-        .unwrap_or_else(|| state.effective_home_dir().to_string_lossy().into_owned());
     let new = NewMission {
         key,
         title: title(&prompt),
         brief: prompt,
-        folder,
+        folder: folder.unwrap_or_else(|| models::last_folder(state)),
         by: Author::Person,
     };
-    let (mission, _) = db(state, move |db, now| db.create_mission(&new, now)).await?;
+    let daemon = state.clone();
+    let mission = db(state, move |db, now| {
+        let (mission, first) = db.create_mission(&new, now)?;
+        if first {
+            let choice = Choice {
+                target: Target::Mission,
+                effort: None,
+                folder: Some(new.folder),
+            };
+            models::started(&daemon, &choice);
+        }
+        Ok(mission)
+    })
+    .await?;
     if mission.chat.is_none()
         && let Err(No(_, why)) = open_chat(state, &mission).await
     {
@@ -286,25 +294,29 @@ pub(crate) async fn fresh_chat(
         Ok((db.mission_log(&id, 20)?, mission))
     });
     let (log, mission) = found.await?;
-    let choices = models::choices(state);
-    let default = match choices.default.target {
-        Target::Model(family) => Some(family),
-        Target::Mission => choices.models.first().copied(),
-    };
     let new = NewSession {
         key,
         prompt: chat_prompt(&mission, &log),
         title: Some(mission.title),
-        family: chat_model(&mission.models, default),
-        effort: choices.default.effort,
+        family: usual_model(state, &mission.models),
+        effort: models::choices(state).default.effort,
         folder: mission.folder,
         mission: Some((mission.id, Role::Chat)),
     };
     actions::begin(state, new).await
 }
 
+fn usual_model(state: &DaemonState, allowed: &[Family]) -> Family {
+    let choices = models::choices(state);
+    let default = match choices.default.target {
+        Target::Model(family) => Some(family),
+        Target::Mission => choices.models.first().copied(),
+    };
+    model_for(allowed, default)
+}
+
 /// The person's own model, when the mission may use it.
-fn chat_model(allowed: &[Family], default: Option<Family>) -> Family {
+fn model_for(allowed: &[Family], default: Option<Family>) -> Family {
     default
         .filter(|family| allowed.is_empty() || allowed.contains(family))
         .or(allowed.first().copied())
@@ -552,14 +564,61 @@ async fn answer(
             set(state, id.clone(), act).await?;
             show(state, id, 0).await
         }
-        Request::StartWorker { mission, .. }
-        | Request::TellWorker { mission, .. }
-        | Request::StopWorker { mission, .. } => {
+        Request::StartWorker {
+            mission,
+            brief,
+            model,
+            effort,
+        } => {
+            let mission = find(state, caller, mission).await?;
+            let model = model.unwrap_or_else(|| usual_model(state, &mission.models));
+            let act = Act::Start {
+                client: model.client(),
+                model,
+                effort,
+                brief,
+            };
+            work(state, caller, mission.id, act).await
+        }
+        Request::TellWorker {
+            mission,
+            worker: session,
+            text,
+        } => {
             let id = find(state, caller, mission).await?.id;
-            caller.may_change(&id)?;
-            Err(No::not_built())
+            work(state, caller, id, Act::Tell { session, text }).await
+        }
+        Request::StopWorker {
+            mission,
+            worker: session,
+        } => {
+            let id = find(state, caller, mission).await?.id;
+            work(state, caller, id, Act::Stop { session }).await
         }
     }
+}
+
+/// Starts a worker, tells it something, or stops it. The answer has the worker's name.
+async fn work(
+    state: &DaemonState,
+    caller: &Caller,
+    mission: String,
+    act: Act,
+) -> Result<wire::Reply, No> {
+    caller.may_change(&mission)?;
+    let named = match &act {
+        Act::Tell { session, .. } | Act::Stop { session } => session.clone(),
+        _ => String::new(),
+    };
+    let (state, by) = (state.clone(), caller.author());
+    crate::blocking::run(move || crate::missions::act(&state, &mission, &by, &act))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|done| done)
+        .map(|new| wire::Reply::Worker {
+            name: new.unwrap_or(named),
+        })
+        .map_err(|say| No::new(Refusal::Failed, say))
 }
 
 /// What a session or the person writes, as an entry of the log of `to`.
