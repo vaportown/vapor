@@ -5734,6 +5734,68 @@ mod tests {
         assert_eq!(esc.records[1].state, ApprovalState::Escalated);
     }
 
+    // Each request is there twice: whole, and as the client draws it when it doesn't fit.
+    #[test]
+    fn a_request_that_does_not_show_all_of_its_text_asks_the_person() {
+        let claude = |path: &str| {
+            let rows = [
+                "────────────",
+                " Create file",
+                &format!(" {path}"),
+                "╌╌╌╌╌╌╌╌╌╌╌╌",
+                "  1 hello",
+                "╌╌╌╌╌╌╌╌╌╌╌╌",
+                " Do you want to create notes.txt?",
+                " ❯ 1. Yes",
+                "   2. No",
+                " tab to amend · esc to cancel",
+            ];
+            (VtProvider::ClaudeCode, rows.map(str::to_owned).to_vec())
+        };
+        let antigravity = |end: &str| {
+            let picture = |n| format!("/work/site/pictures/of/the/summer/number-{n}-large");
+            let mut rows = vec![
+                "Command".to_owned(),
+                "─".repeat(120),
+                "Requesting permission for:".to_owned(),
+                format!("   cd /work/site && ls {}", picture(10)),
+            ];
+            rows.extend([20, 30, 40].map(|n| format!("{} {}", picture(n), picture(n + 1))));
+            rows.push(format!("{}{end}", picture(50)));
+            rows.extend(
+                [
+                    "Run this command?",
+                    "> 1. Yes, run command",
+                    "  2. No, cancel",
+                    "  ↑/↓ Navigate · tab Amend",
+                    "esc to cancel",
+                ]
+                .map(str::to_owned),
+            );
+            (VtProvider::Antigravity, rows)
+        };
+        for ((client, rows), whole) in [
+            (claude("src/notes.txt"), true),
+            (claude("│ [+176 chars] …_name/src/notes.txt"), false),
+            (antigravity(""), true),
+            (antigravity("..."), false),
+        ] {
+            let cols = if client == VtProvider::Antigravity {
+                120
+            } else {
+                250
+            };
+            let read = vapor_vt::read_approval_request_lines(client, &rows, cols);
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            rig.approver = rig.approver.with_fast_allow(true);
+            let steps = [0, 900].map(|ms| rig.at(ms, read.as_ref(), None));
+            // The fixed rules press the key, or a judge is asked.
+            let decides = |step: &ApproverStep| step.keys.is_some() || step.judge.is_some();
+            assert_eq!(steps.iter().any(decides), whole, "{rows:?}");
+            assert_eq!(rig.approver.waiting_on_person().is_none(), whole);
+        }
+    }
+
     #[test]
     fn subagent_ctrl_k_shortcut_runs_through_the_approver_and_sends_ctrl_k() {
         let mut rig = Rig::new(ApprovalMode::Auto);

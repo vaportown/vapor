@@ -148,17 +148,20 @@ class Home:
         file.write_text(f'#!/bin/sh\nexec {sys.executable} -I {HERE}/client.py {client} "$@"\n')
         file.chmod(0o755)
 
-    def login(self, client, email="ana@example.com", folder=None, **more):
+    def login(self, client, email="ana@example.com", folder=None, trusts=None, **more):
         """Signs somebody in to a client, which is installed if it wasn't. `five` and `week` are what they used in percent,
-        `five_resets` and `week_resets` the hours until the resets, and `models` which release a name of Claude's stands for."""
+        `five_resets` and `week_resets` the hours until the resets, and `models` which release a name of Claude's stands for.
+        Claude asks whether it may trust a folder only when `trusts` names the ones that it does."""
         if not (self.bin / client).exists():
             self.install(client)
         folder = self.root / (folder or FOLDERS[client])
         folder.mkdir(parents=True, exist_ok=True)
-        self.meter(folder, **{"signed_in": True, "email": email, "five": 18, "week": 41, "five_resets": 2.5, "week_resets": 83, **more})
+        self.meter(folder, **{"signed_in": True, "email": email, "five": 18, "week": 41, "five_resets": 2.5, "week_resets": 83,
+                             "asks_trust": trusts is not None, **more})
         if client == "claude":
             file = self.root / ".claude.json" if folder.name == ".claude" else folder / ".claude.json"
-            file.write_text(json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": f"trial-{email}"}}))
+            projects = {os.path.realpath(self.root / f): {"hasTrustDialogAccepted": True} for f in trusts or []}
+            file.write_text(json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": f"trial-{email}"}, "projects": projects}))
         elif client == "codex":
             (folder / "auth.json").write_text("{}")
         return folder
@@ -370,8 +373,8 @@ class Screen:
         self.last = time.monotonic_ns()
 
     def text(self, cols=None):
-        """Everything on the screen, or in its first `cols` columns, in one line, with one space between words."""
-        return " ".join(" ".join(row[:cols] for row in self.rows()).split())
+        """The words on the screen, or in its first `cols` columns, in one line, with one space between them."""
+        return " ".join(re.sub("[─━▕]", " ", " ".join(row[:cols] for row in self.rows())).split())
 
     def rows(self):
         return self.tape.read().text().splitlines()
