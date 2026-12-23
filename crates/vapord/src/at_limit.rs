@@ -163,11 +163,28 @@ mod tests {
         }
     }
 
+    async fn put(state: &DaemonState, id: &str, left: u64, hours: u64) {
+        let now = DaemonState::now_secs();
+        let login = serde_json::json!({
+            "id": id, "provider": id.split_once(':').unwrap().0, "label": id,
+            "readiness": "ready", "active_sessions": 0, "active_frontier_sessions": 0,
+            "supports_images": true,
+            "usage": {
+                "observed_at_secs": now, "groups": [], "earned_reset_available": false,
+                "weekly": {
+                    "used": 10_000 - left * 100, "resets_at_secs": now + hours * 3_600,
+                    "window_secs": 604_800,
+                },
+            },
+        });
+        let login = serde_json::from_value(login).unwrap();
+        state.ledger().write().await.upsert_account(login);
+    }
+
     // [limit.switch] [limit.other-client] Many sessions reach a limit at once.
     #[tokio::test]
     async fn a_session_goes_where_it_can_work_for_a_while() {
         let state = DaemonState::new(Default::default(), None, None);
-        let now = DaemonState::now_secs();
         // What is left of the week, and the hours until it resets.
         let logins = [
             ("claude:full", 0, 116),
@@ -179,21 +196,7 @@ mod tests {
             ("codex:last", 30, 90),
         ];
         for (id, left, hours) in logins {
-            let week = serde_json::json!({
-                "used": 10_000 - left * 100, "resets_at_secs": now + hours * 3_600,
-                "window_secs": 604_800,
-            });
-            let login = serde_json::json!({
-                "id": id, "provider": id.split_once(':').unwrap().0, "label": id,
-                "readiness": "ready", "active_sessions": 0, "active_frontier_sessions": 0,
-                "supports_images": true,
-                "usage": {
-                    "observed_at_secs": now, "weekly": week, "groups": [],
-                    "earned_reset_available": false,
-                },
-            });
-            let login = serde_json::from_value(login).unwrap();
-            state.ledger().write().await.upsert_account(login);
+            put(&state, id, left, hours).await;
         }
         let mut sessions = 0;
         let mut go = async |many: usize, out: &[&str]| {
@@ -228,12 +231,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_that_saw_fewer_at_work_looks_again() {
         let state = DaemonState::new(Default::default(), None, None);
-        let login = serde_json::json!({
-            "id": "claude:a", "provider": "claude", "label": "a", "readiness": "ready",
-            "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
-        });
-        let login = serde_json::from_value(login).unwrap();
-        state.ledger().write().await.upsert_account(login);
+        put(&state, "claude:a", 90, 60).await;
         // An older version doesn't say what it saw.
         let sessions = [
             (Some(0), true),
@@ -242,9 +240,17 @@ mod tests {
             (None, true),
         ];
         for (session, (saw, gets)) in (1..).zip(sessions) {
-            let lease = state.acquire_next(asks(&state, session), true, false, saw);
-            assert_eq!(lease.await.unwrap().is_some(), gets, "{session}");
+            let mut request = asks(&state, session);
+            request.allow_cross_provider = false;
+            let lease = state.acquire_next(request, true, false, saw).await;
+            assert_eq!(lease.unwrap().is_some(), gets, "{session}");
         }
+        // A session that leaves its client still names the full logins there, for one more look.
+        // How many work on those says nothing about the login that it goes to.
+        put(&state, "claude:a", 0, 60).await;
+        put(&state, "codex:a", 90, 60).await;
+        let lease = state.acquire_next(asks(&state, 9), true, false, Some(0));
+        assert!(lease.await.unwrap().is_some());
     }
 
     // [limit.switch] An idle session takes nothing from a login that has room for one more.
