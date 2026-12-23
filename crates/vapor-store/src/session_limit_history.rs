@@ -1,0 +1,661 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What happened to each session at a limit. Several sessions can hit the
+//! same login's limit, which counts just once in the login's quota history.
+
+use crate::VaporStore;
+use crate::sqlite_ffi::SqlVal;
+use sha2::{Digest, Sha256};
+use vapor_proto::home::Effort;
+use vapor_proto::pool_governor::{LimitException, LimitOutcome, SessionLimitSummary};
+use vapor_proto::{
+    AccountId, LimitKind, LimitProgress, PoolEvent, ProviderKind, QUOTA_HISTORY_RETENTION_SECS,
+    SessionId,
+};
+
+pub struct SessionLimit<'a> {
+    pub session: &'a SessionId,
+    pub account: AccountId,
+    pub provider: ProviderKind,
+    /// Some clients report a limit without saying which one.
+    pub kind: Option<LimitKind>,
+    pub model: Option<&'a str>,
+    pub effort: Option<Effort>,
+    pub seen_at_secs: u64,
+}
+
+// Keep a stable reference even if an older login uses an email address as its id.
+fn login_id(account: &AccountId) -> SqlVal {
+    if LimitProgress::identifier(&account.0) {
+        account.0.as_str().into()
+    } else {
+        format!("sha256:{:x}", Sha256::digest(account.0.as_bytes())).into()
+    }
+}
+
+impl VaporStore {
+    /// Count sessions hitting a limit, even when several share a login.
+    pub fn session_limits(
+        &self,
+        account: Option<&AccountId>,
+        since: u64,
+        now: u64,
+    ) -> Result<SessionLimitSummary, String> {
+        let rows = self.lock().conn.query(
+            "SELECT session_id, seen_at_secs, outcome, person_typed FROM session_limit_history
+             WHERE seen_at_secs BETWEEN ?1 AND ?2 AND (?3 IS NULL OR account_id = ?3)
+             ORDER BY seen_at_secs DESC, session_id, account_id",
+            &[
+                since.into(),
+                now.into(),
+                account.map_or(SqlVal::Null, login_id),
+            ],
+        )?;
+        let mut summary = SessionLimitSummary::default();
+        for row in rows {
+            summary.total += 1;
+            let outcome = match row.text(2) {
+                "went_on" if row.get_u64(3) == 0 => {
+                    summary.went_on_without_you += 1;
+                    continue;
+                }
+                "stood" => LimitOutcome::Stood,
+                "closed" => LimitOutcome::Closed,
+                "person_stepped_in" | "went_on" => LimitOutcome::PersonSteppedIn,
+                _ => LimitOutcome::Pending,
+            };
+            summary.exceptions.push(LimitException {
+                session_id: row.get_string(0),
+                task_id: None,
+                seen_at_secs: row.get_u64(1),
+                outcome,
+            });
+        }
+        Ok(summary)
+    }
+
+    /// Apply one wrapper report. The session, original sighting and destination
+    /// keep a delayed activity update from settling a later move.
+    pub fn observe_session_limit(
+        &self,
+        event: &PoolEvent,
+        progress: Option<&LimitProgress>,
+        now: u64,
+    ) -> Result<(), String> {
+        let seen = progress.map_or(now, |p| p.seen_at_secs.min(now));
+        let model = || {
+            progress
+                .and_then(|p| p.model.as_deref())
+                .filter(|s| LimitProgress::identifier(s))
+        };
+        let effort = || progress.and_then(|p| p.effort);
+        let typed = progress.is_some_and(|p| p.person_typed);
+        match event {
+            PoolEvent::LimitHit {
+                session_id,
+                account_id,
+                provider,
+                resolved_by_reset,
+                ..
+            } => self.insert_limit(
+                &SessionLimit {
+                    session: session_id,
+                    account: account_id.clone(),
+                    provider: *provider,
+                    kind: progress.and_then(|p| p.kind),
+                    model: model(),
+                    effort: effort(),
+                    seen_at_secs: seen,
+                },
+                now,
+                *resolved_by_reset,
+                typed,
+            ),
+            PoolEvent::HandoffCommitted(move_to) => {
+                self.lock().conn.execute(
+                    "UPDATE session_limit_history SET
+                        action = CASE WHEN provider = ?4 THEN 'moved' ELSE 'changed_client' END,
+                        moved_at_secs = ?3, next_provider = ?4, next_account_id = ?5,
+                        next_model = ?6, next_effort = ?7, person_typed = person_typed OR ?8
+                     WHERE session_id = ?1 AND account_id = ?2 AND seen_at_secs <= ?3
+                        AND outcome IS NULL AND moved_at_secs IS NULL",
+                    &[
+                        move_to.session_id.0.as_str().into(),
+                        login_id(&move_to.from_account),
+                        move_to.committed_at_secs.into(),
+                        move_to.to_provider.as_str().into(),
+                        login_id(&move_to.to_account),
+                        model().map_or(SqlVal::Null, SqlVal::from),
+                        effort().map_or(SqlVal::Null, |e| e.name().into()),
+                        typed.into(),
+                    ],
+                )?;
+                Ok(())
+            }
+            PoolEvent::SessionStatus { session_id, .. }
+            | PoolEvent::SessionEnded { session_id, .. } => {
+                let closed = matches!(event, PoolEvent::SessionEnded { .. });
+                let answer = progress
+                    .and_then(|p| p.first_answer_at_secs)
+                    .filter(|at| *at >= seen && *at <= now);
+                let waited = progress.is_some_and(|p| p.waited);
+                if !closed && answer.is_none() && !typed && !waited {
+                    return Ok(());
+                }
+                self.lock().conn.with_tx(|db| {
+                    if let Some(progress) = progress {
+                        // An older wrapper only names the second. Accept that
+                        // when it identifies exactly one limit for the session.
+                        db.execute(
+                            "UPDATE session_limit_history SET
+                               action = CASE WHEN ?3 AND action = 'nothing' THEN 'waited' ELSE action END,
+                               person_typed = CASE WHEN ?5 IS NULL THEN person_typed OR ?4 ELSE ?4 END,
+                               first_answer_at_secs = ?5,
+                               outcome = CASE
+                                   WHEN ?5 IS NULL THEN NULL
+                                   WHEN ?5 >= moved_at_secs + ?8 THEN 'stood'
+                                   WHEN ?4 THEN 'person_stepped_in'
+                                   ELSE 'went_on' END,
+                               next_provider = CASE WHEN ?5 IS NULL THEN next_provider ELSE coalesce(next_provider, provider) END,
+                               next_account_id = CASE WHEN ?5 IS NULL THEN next_account_id ELSE coalesce(next_account_id, account_id) END,
+                               next_model = CASE WHEN ?5 IS NULL THEN next_model ELSE coalesce(?6, next_model) END,
+                               next_effort = CASE WHEN ?5 IS NULL THEN next_effort ELSE coalesce(?7, next_effort) END
+                             WHERE session_id = ?1 AND seen_at_secs = ?2 AND outcome IS NULL
+                               AND (account_id = ?9 OR (?9 IS NULL AND 1 = (
+                                   SELECT count(*) FROM session_limit_history
+                                   WHERE session_id = ?1 AND seen_at_secs = ?2
+                               )))",
+                            &[
+                                session_id.0.as_str().into(),
+                                seen.into(),
+                                waited.into(),
+                                typed.into(),
+                                answer.map_or(SqlVal::Null, SqlVal::from),
+                                model().map_or(SqlVal::Null, SqlVal::from),
+                                effort().map_or(SqlVal::Null, |e| e.name().into()),
+                                LimitProgress::ANSWER_WAIT_SECS.into(),
+                                progress.from_account.as_ref().map_or(SqlVal::Null, login_id),
+                            ],
+                        )?;
+                    }
+                    if closed {
+                        db.execute(
+                            "UPDATE session_limit_history SET outcome =
+                              CASE WHEN moved_at_secs + ?3 <= ?2 THEN 'stood' ELSE 'closed' END
+                             WHERE session_id = ?1 AND outcome IS NULL",
+                            &[session_id.0.as_str().into(), now.into(), LimitProgress::ANSWER_WAIT_SECS.into()],
+                        )?;
+                    }
+                    Ok(())
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A move that never answered survives a daemon restart. Waiting for
+    /// room on the original login has no ten-minute deadline.
+    pub fn expire_session_limits(&self, now: u64) -> Result<usize, String> {
+        self.lock().conn.execute(
+            "UPDATE session_limit_history SET outcome = 'stood'
+             WHERE outcome IS NULL AND moved_at_secs <= ?1 - ?2",
+            &[now.into(), LimitProgress::ANSWER_WAIT_SECS.into()],
+        )
+    }
+
+    pub fn session_waiting_for_room(
+        &self,
+        session: &str,
+        account: &AccountId,
+    ) -> Result<(), String> {
+        self.lock()
+            .conn
+            .execute(
+                "UPDATE session_limit_history SET action = 'waited'
+                 WHERE session_id = ?1 AND account_id = ?2 AND outcome IS NULL AND action = 'nothing'",
+                &[session.into(), login_id(account)],
+            )
+            .map(drop)
+    }
+
+    /// Keep the first sighting across retries, including while the session waits.
+    pub fn record_session_limit_at(
+        &self,
+        limit: &SessionLimit<'_>,
+        now_secs: u64,
+    ) -> Result<(), String> {
+        self.insert_limit(limit, now_secs, false, false)
+    }
+
+    fn insert_limit(
+        &self,
+        limit: &SessionLimit<'_>,
+        now_secs: u64,
+        reset: bool,
+        typed: bool,
+    ) -> Result<(), String> {
+        if !LimitProgress::identifier(&limit.session.0) {
+            return Err("Invalid session id for limit history".into());
+        }
+        let kind = match limit.kind {
+            Some(LimitKind::Session) => "session".into(),
+            Some(LimitKind::Week) => "week".into(),
+            Some(LimitKind::Model) => "model".into(),
+            None => SqlVal::Null,
+        };
+        let oldest = now_secs.saturating_sub(QUOTA_HISTORY_RETENTION_SECS);
+        self.lock().conn.with_tx(|db| {
+            db.execute(
+                "DELETE FROM session_limit_history WHERE seen_at_secs < ?1",
+                &[oldest.into()],
+            )?;
+            if limit.seen_at_secs >= oldest {
+                db.execute(
+                    "INSERT INTO session_limit_history
+                        (session_id, seen_at_secs, account_id, provider, kind, model, effort,
+                         action, person_typed, next_account_id, next_provider, next_model, next_effort)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CASE WHEN ?8 THEN 'claimed_reset' ELSE 'nothing' END,
+                         ?9, CASE WHEN ?8 THEN ?3 END, CASE WHEN ?8 THEN ?4 END,
+                         CASE WHEN ?8 THEN ?6 END, CASE WHEN ?8 THEN ?7 END) ON CONFLICT DO NOTHING",
+                    &[
+                        limit.session.0.as_str().into(),
+                        limit.seen_at_secs.into(),
+                        login_id(&limit.account),
+                        limit.provider.as_str().into(),
+                        kind,
+                        limit
+                            .model
+                            .filter(|s| LimitProgress::identifier(s))
+                            .map_or(SqlVal::Null, SqlVal::from),
+                        limit.effort.map_or(SqlVal::Null, |e| e.name().into()),
+                        reset.into(),
+                        typed.into(),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TestDir;
+    use crate::sqlite_ffi::SqlRow;
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn limit(session: &SessionId, seen_at_secs: u64) -> SessionLimit<'_> {
+        SessionLimit {
+            session,
+            account: AccountId("codex:first".into()),
+            provider: ProviderKind::Codex,
+            kind: Some(LimitKind::Week),
+            model: Some("gpt-6.3-astra"),
+            effort: Some(Effort::High),
+            seen_at_secs,
+        }
+    }
+
+    fn report(session: &SessionId) -> PoolEvent {
+        PoolEvent::SessionStatus {
+            session_id: session.clone(),
+            activity: vapor_proto::SessionActivity::Idle,
+            attention: None,
+            detail: None,
+        }
+    }
+
+    fn refused(store: &VaporStore, session: &SessionId, reset: bool) -> LimitProgress {
+        let facts = LimitProgress {
+            seen_at_secs: NOW,
+            from_account: Some(AccountId("codex:first".into())),
+            model: Some("gpt-6.3-astra".into()),
+            effort: Some(Effort::Persistent),
+            kind: Some(LimitKind::Session),
+            ..Default::default()
+        };
+        let event = PoolEvent::LimitHit {
+            session_id: session.clone(),
+            account_id: AccountId("codex:first".into()),
+            provider: ProviderKind::Codex,
+            reason: "not stored".into(),
+            resolved_by_reset: reset,
+        };
+        for now in [NOW, NOW + 1] {
+            store
+                .observe_session_limit(&event, Some(&facts), now)
+                .unwrap();
+        }
+        assert_eq!(rows(store).len(), 1);
+        facts
+    }
+
+    fn moved(store: &VaporStore, session: &SessionId) -> LimitProgress {
+        moved_at(store, session, NOW + 10)
+    }
+
+    fn moved_at(store: &VaporStore, session: &SessionId, at: u64) -> LimitProgress {
+        let mut facts = refused(store, session, false);
+        facts.model = Some("claude-opus-5-6".into());
+        facts.effort = Some(Effort::Max);
+        let event = PoolEvent::HandoffCommitted(vapor_proto::HandoffReceipt {
+            session_id: session.clone(),
+            swap_epoch: vapor_proto::SwapEpoch(1),
+            from_account: AccountId("codex:first".into()),
+            to_account: AccountId("claude:second".into()),
+            to_provider: ProviderKind::Claude,
+            committed_at_secs: at,
+            reason: None,
+        });
+        store
+            .observe_session_limit(&event, Some(&facts), at)
+            .unwrap();
+        facts
+    }
+
+    #[test]
+    fn one_answer_cannot_settle_two_logins_that_hit_limits_in_the_same_second() {
+        let store = VaporStore::open_in_memory("test").unwrap();
+        let session = SessionId::new(1, NOW - 10);
+        let mut facts = moved_at(&store, &session, NOW);
+        let mut second = limit(&session, NOW);
+        second.account = AccountId("claude:second".into());
+        second.provider = ProviderKind::Claude;
+        store.record_session_limit_at(&second, NOW).unwrap();
+
+        facts.first_answer_at_secs = Some(NOW + 1);
+        // An older wrapper can't say which of the two answered.
+        facts.from_account = None;
+        store
+            .observe_session_limit(&report(&session), Some(&facts), NOW + 1)
+            .unwrap();
+        assert_eq!(
+            store
+                .session_limits(None, NOW, NOW + 1)
+                .unwrap()
+                .went_on_without_you,
+            0
+        );
+
+        facts.from_account = Some(second.account.clone());
+        store
+            .observe_session_limit(&report(&session), Some(&facts), NOW + 1)
+            .unwrap();
+        let answered = store
+            .session_limits(Some(&second.account), NOW, NOW + 1)
+            .unwrap();
+        assert_eq!(answered.went_on_without_you, 1);
+        assert_eq!(store.expire_session_limits(NOW + 600).unwrap(), 1);
+        let all = store.session_limits(None, NOW, NOW + 600).unwrap();
+        assert_eq!((all.total, all.went_on_without_you), (2, 1));
+        assert_eq!(all.exceptions[0].outcome, LimitOutcome::Stood);
+    }
+
+    #[test]
+    fn a_move_without_an_answer_stands_ten_minutes_after_commit_even_across_restart() {
+        let dir = TestDir::new("limit-timeout");
+        let path = dir.join("vapor.db");
+        let store = VaporStore::open(&path, "test").unwrap();
+        let session = SessionId::new(1, NOW - 10);
+        let facts = moved(&store, &session);
+        store
+            .observe_session_limit(&report(&session), Some(&facts), NOW + 11)
+            .unwrap();
+        drop(store);
+        let store = VaporStore::open(&path, "test").unwrap();
+        assert_eq!(store.expire_session_limits(NOW + 609).unwrap(), 0);
+        assert_eq!(rows(&store)[0].0[14], SqlVal::Null);
+        assert_eq!(store.expire_session_limits(NOW + 610).unwrap(), 1);
+        let saved = rows(&store);
+        assert_eq!(saved[0].text(14), "stood");
+        assert_eq!(saved[0].0[13], SqlVal::Null);
+        assert_eq!(store.expire_session_limits(NOW + 611).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_first_answer_after_restart_closes_just_the_move_it_belongs_to() {
+        let dir = TestDir::new("limit-answer");
+        let path = dir.join("vapor.db");
+        let store = VaporStore::open(&path, "test").unwrap();
+        let session = SessionId::new(1, NOW - 10);
+        let mut facts = moved(&store, &session);
+        drop(store);
+        let store = VaporStore::open(&path, "test").unwrap();
+        for at in [NOW + 11, NOW + 12] {
+            facts.first_answer_at_secs = Some(at);
+            store
+                .observe_session_limit(&report(&session), Some(&facts), at)
+                .unwrap();
+        }
+        assert_eq!(store.expire_session_limits(NOW + 610).unwrap(), 0);
+        let saved = rows(&store);
+        let row = &saved[0];
+        assert_eq!(row.text(7), "changed_client");
+        assert_eq!(row.text(9), "claude:second");
+        assert_eq!(row.text(10), "claude");
+        assert_eq!(row.text(11), "claude-opus-5-6");
+        assert_eq!(row.text(12), "max");
+        assert_eq!(row.get_u64(13), NOW + 11);
+        assert_eq!(row.text(14), "went_on");
+        assert_eq!(row.get_u64(15), 0);
+    }
+
+    #[test]
+    fn closing_a_waiting_session_has_no_answer_and_no_move_deadline() {
+        let store = VaporStore::open_in_memory("test").unwrap();
+        let session = SessionId::new(1, NOW - 10);
+        refused(&store, &session, false);
+        store
+            .session_waiting_for_room(&session.0, &AccountId("codex:first".into()))
+            .unwrap();
+        assert_eq!(store.expire_session_limits(NOW + 900).unwrap(), 0);
+        let end = PoolEvent::SessionEnded {
+            session_id: session,
+            account_id: AccountId("codex:first".into()),
+            provider: ProviderKind::Codex,
+            cwd: String::new(),
+            exit_code: 0,
+            transcript_path: None,
+            duration_secs: 910,
+        };
+        store.observe_session_limit(&end, None, NOW + 900).unwrap();
+        let saved = rows(&store);
+        assert_eq!(saved[0].text(7), "waited");
+        assert_eq!(saved[0].0[13], SqlVal::Null);
+        assert_eq!(saved[0].text(14), "closed");
+    }
+
+    #[test]
+    fn typing_before_the_first_answer_is_remembered_after_an_inline_reset() {
+        let store = VaporStore::open_in_memory("test").unwrap();
+        let session = SessionId::new(1, NOW - 10);
+        let mut facts = refused(&store, &session, true);
+        facts.person_typed = true;
+        store
+            .observe_session_limit(&report(&session), Some(&facts), NOW + 2)
+            .unwrap();
+        assert_eq!(rows(&store)[0].0[14], SqlVal::Null);
+        facts.first_answer_at_secs = Some(NOW + 3);
+        store
+            .observe_session_limit(&report(&session), Some(&facts), NOW + 4)
+            .unwrap();
+        let saved = rows(&store);
+        assert_eq!(saved[0].text(7), "claimed_reset");
+        assert_eq!(saved[0].text(9), "codex:first");
+        assert_eq!(saved[0].get_u64(13), NOW + 3);
+        assert_eq!(saved[0].text(14), "person_stepped_in");
+        assert_eq!(saved[0].get_u64(15), 1);
+    }
+
+    #[test]
+    fn only_unassisted_answers_count_and_exceptions_are_newest_first() {
+        let store = VaporStore::open_in_memory("test").unwrap();
+        let first = SessionId::new(1, NOW - 10);
+        let mut facts = moved(&store, &first);
+        facts.first_answer_at_secs = Some(NOW + 11);
+        store
+            .observe_session_limit(&report(&first), Some(&facts), NOW + 11)
+            .unwrap();
+        let second = SessionId::new(2, NOW);
+        let third = SessionId::new(3, NOW);
+        for (session, at) in [(&first, NOW - 1), (&second, NOW + 1), (&third, NOW + 2)] {
+            store
+                .record_session_limit_at(&limit(session, at), NOW + 12)
+                .unwrap();
+        }
+        facts.seen_at_secs = NOW + 2;
+        facts.person_typed = true;
+        store
+            .observe_session_limit(&report(&third), Some(&facts), NOW + 12)
+            .unwrap();
+        let summary = store.session_limits(None, NOW, NOW + 12).unwrap();
+        assert_eq!((summary.total, summary.went_on_without_you), (3, 1));
+        assert_eq!(summary.exceptions.len(), 2);
+        assert_eq!(summary.exceptions[0].session_id, third.0);
+        assert_eq!(summary.exceptions[0].outcome, LimitOutcome::PersonSteppedIn);
+        assert_eq!(summary.exceptions[1].session_id, second.0);
+        assert_eq!(summary.exceptions[1].outcome, LimitOutcome::Pending);
+        let other = AccountId("claude:second".into());
+        assert_eq!(
+            store
+                .session_limits(Some(&other), NOW, NOW + 12)
+                .unwrap()
+                .total,
+            0
+        );
+        assert_eq!(store.session_limits(None, NOW, NOW + 1).unwrap().total, 2);
+    }
+
+    fn rows(store: &VaporStore) -> Vec<SqlRow> {
+        store
+            .lock()
+            .conn
+            .query(
+                "SELECT session_id, seen_at_secs, account_id, provider, kind, model, effort,
+                        action, moved_at_secs, next_account_id, next_provider, next_model,
+                        next_effort, first_answer_at_secs, outcome, person_typed
+                 FROM session_limit_history ORDER BY seen_at_secs, session_id",
+                &[],
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn an_older_store_gains_session_history_and_keeps_its_quota_history() {
+        let dir = TestDir::new("vapor-session-limits");
+        let path = dir.join("vapor.db");
+        let old = VaporStore::open(&path, "test").unwrap();
+        old.lock()
+            .conn
+            .exec_batch(
+                "DROP TABLE IF EXISTS session_limit_history;
+                 INSERT INTO harness_quota_history(account_id, provider, kind, observed_at_secs)
+                 VALUES ('codex:first', 'codex', 'limit_reached', 123);",
+            )
+            .unwrap();
+        drop(old);
+
+        let session = SessionId::new(42, NOW - 60);
+        let store = VaporStore::open(&path, "test").unwrap();
+        assert!(rows(&store).is_empty());
+        store
+            .record_session_limit_at(&limit(&session, NOW), NOW)
+            .unwrap();
+        drop(store);
+
+        let reopened = VaporStore::open(&path, "test").unwrap();
+        assert_eq!(reopened.load_quota_marks(None, 0).unwrap().len(), 1);
+        let saved = rows(&reopened);
+        assert_eq!(saved.len(), 1);
+        let row = &saved[0];
+        assert_eq!(row.text(0), session.0);
+        assert_eq!(row.get_u64(1), NOW);
+        assert_eq!(row.text(2), "codex:first");
+        assert_eq!(row.text(3), "codex");
+        assert_eq!(row.text(4), "week");
+        assert_eq!(row.text(5), "gpt-6.3-astra");
+        assert_eq!(row.text(6), "high");
+        assert_eq!(row.text(7), "nothing");
+        assert!(row.0[8..15].iter().all(|v| *v == SqlVal::Null));
+        assert_eq!(row.0[15], SqlVal::Int(0));
+    }
+
+    #[test]
+    fn repeated_reports_keep_the_first_time_and_other_sessions_count_separately() {
+        let store = VaporStore::open_in_memory("test").unwrap();
+        let a = SessionId::new(1, NOW - 60);
+        let b = SessionId::new(2, NOW - 60);
+        for (session, at) in [(&a, NOW), (&a, NOW), (&a, NOW + 5), (&b, NOW + 5)] {
+            store
+                .record_session_limit_at(&limit(session, at), at)
+                .unwrap();
+        }
+        let saved = rows(&store);
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].get_u64(1), NOW);
+        assert_eq!(saved[1].text(0), b.0);
+
+        // A retry after closure must neither reopen the row nor hide a new limit.
+        store
+            .lock()
+            .conn
+            .execute(
+                "UPDATE session_limit_history SET outcome = 'closed' WHERE session_id = ?1",
+                &[a.0.as_str().into()],
+            )
+            .unwrap();
+        for at in [NOW, NOW + 10] {
+            store
+                .record_session_limit_at(&limit(&a, at), NOW + 10)
+                .unwrap();
+        }
+        let saved = rows(&store);
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[0].text(14), "closed");
+        assert_eq!(saved[2].get_u64(1), NOW + 10);
+    }
+
+    #[test]
+    fn keeps_exactly_four_hundred_days_even_after_a_late_report() {
+        let store = VaporStore::open_in_memory("test").unwrap();
+        let oldest = NOW - 400 * 86_400;
+        for (pid, at, now) in [
+            (1, oldest - 1, oldest),
+            (2, oldest, NOW),
+            (3, oldest - 1, NOW),
+        ] {
+            let session = SessionId::new(pid, at - 60);
+            store
+                .record_session_limit_at(&limit(&session, at), now)
+                .unwrap();
+        }
+        let saved = rows(&store);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].get_u64(1), oldest);
+    }
+
+    #[test]
+    fn keeps_private_text_out_of_identifiers() {
+        let store = VaporStore::open_in_memory("test").unwrap();
+        let session = SessionId::new(1, NOW - 60);
+        let mut report = limit(&session, NOW);
+        report.account = AccountId("name@example.invalid".into());
+        report.model = Some("a sentence with /a/path");
+        store.record_session_limit_at(&report, NOW).unwrap();
+        let saved = rows(&store);
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].text(2).starts_with("sha256:"));
+        assert!(!saved[0].text(2).contains('@'));
+        assert_eq!(saved[0].0[5], SqlVal::Null);
+        let invalid = SessionId("/a/path".into());
+        assert!(
+            store
+                .record_session_limit_at(&limit(&invalid, NOW), NOW)
+                .is_err()
+        );
+        assert_eq!(rows(&store), saved);
+    }
+}

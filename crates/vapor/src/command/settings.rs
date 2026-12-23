@@ -109,9 +109,9 @@ async fn read(daemon: &VaporClient, token: &str) -> Result<Settings, String> {
 
 fn show(settings: &Settings, action: Action) -> Result<(), String> {
     let width = if settings.quality.is_some() { 8 } else { 3 };
-    let line = |title: &str, value: &str, name: &str, fixed: Option<&str>| {
+    let line = |title: &str, value: &str, name: &str, note: Option<&str>| {
         println!("{title:<29}  {value:<width$}  {name}");
-        if let Some(why) = fixed {
+        if let Some(why) = note {
             println!("  {}", label(why));
         }
     };
@@ -121,7 +121,7 @@ fn show(settings: &Settings, action: Action) -> Result<(), String> {
             row.setting.label(),
             value,
             row.setting.name(),
-            row.fixed.as_deref(),
+            row.fixed.as_deref().or(row.note.as_deref()),
         );
     };
     let quality = |row: &QualityRow| {
@@ -129,7 +129,7 @@ fn show(settings: &Settings, action: Action) -> Result<(), String> {
             Quality::LABEL,
             row.value.label(),
             Quality::NAME,
-            row.fixed.as_deref(),
+            row.fixed.as_deref().or(row.note.as_deref()),
         );
     };
     match action {
@@ -142,8 +142,9 @@ fn show(settings: &Settings, action: Action) -> Result<(), String> {
             }
         }
         Action::Show(setting) | Action::Switch(setting, _) => {
-            switch(settings.row(setting).ok_or(OLD)?);
-            if matches!(action, Action::Show(_)) {
+            let row = settings.row(setting).ok_or(OLD)?;
+            switch(row);
+            if matches!(action, Action::Show(_)) && row.note.is_none() {
                 println!("{}", setting.says());
             }
         }

@@ -64,7 +64,6 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         chapters,
         closed,
         recently_closed,
-        summaries: sessions::summaries(state, &usage),
         settings: crate::settings::read(state),
         needs,
         missions,
@@ -72,6 +71,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         choices: models::choices_for(state, &models),
         models,
         recent: Vec::new(),
+        live: Vec::new(),
     }
 }
 
@@ -96,7 +96,7 @@ async fn act(
     if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
         return refused;
     }
-    if let HomeRequest::Look { sessions } = &request {
+    if let HomeRequest::Look { sessions, .. } = &request {
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
         state
@@ -128,9 +128,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::Mission { id, act } => missions::act(state, id, act).await,
         HomeRequest::Login { id, act } => usage::act(state, id, act).await,
         HomeRequest::AddLogin { client } => usage::add(state, client).await,
-        HomeRequest::SameClient { on } => usage::set_same_client(state, on).await,
         HomeRequest::FindClosed { words } => sessions::find_closed(state, words).await,
-        HomeRequest::Summaries { on } => sessions::set_summaries(state, on).await,
         HomeRequest::Set {
             to,
             quality,

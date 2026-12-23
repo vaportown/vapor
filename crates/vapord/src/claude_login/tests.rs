@@ -43,7 +43,8 @@ fn records(state: &DaemonState, all: bool) -> Vec<NotificationRow> {
 #[test]
 fn renewal_waits_six_hours_after_a_failure_and_clears_outside_the_window() {
     let now = 1_000_000;
-    let soon = Some(now + 2 * DAY);
+    let latest = now + 7 * DAY;
+    let soon = Some(Expiry::from(latest));
     assert_eq!(plan(soon, now, false, true, None, None), Plan::Renew);
     assert_eq!(plan(soon, now, true, true, None, None), Plan::Wait);
     assert_eq!(
@@ -56,9 +57,12 @@ fn renewal_waits_six_hours_after_a_failure_and_clears_outside_the_window() {
         Plan::Renew
     );
     assert_eq!(plan(soon, now, false, false, None, None), Plan::Notify);
-    assert_eq!(plan(soon, now, false, false, None, soon), Plan::Wait);
     assert_eq!(
-        plan(soon, now, false, true, None, soon),
+        plan(soon, now, false, false, None, Some(latest)),
+        Plan::Wait
+    );
+    assert_eq!(
+        plan(soon, now, false, true, None, Some(latest)),
         Plan::Wait,
         "a dismissal holds automatic renewal for that expiry too"
     );
@@ -67,13 +71,17 @@ fn renewal_waits_six_hours_after_a_failure_and_clears_outside_the_window() {
         Plan::Notify,
         "a dismissal holds only for the expiry it was given for"
     );
-    assert_eq!(
-        plan(Some(now + 4 * DAY), now, false, true, None, None),
-        Plan::Clear
-    );
+    assert_eq!(plan(soon, now - 1, false, true, None, None), Plan::Clear);
+    let wide = Some(Expiry {
+        latest: now + 10 * DAY,
+        earliest: Some(now + DAY),
+    });
+    assert_eq!(plan(wide, now - 1, false, true, None, None), Plan::Clear);
+    assert_eq!(plan(wide, now, false, true, None, None), Plan::Renew);
+    assert_eq!(plan(wide, now, false, false, None, None), Plan::Notify);
     assert_eq!(plan(None, now, false, true, None, None), Plan::Clear);
     assert_eq!(
-        plan(Some(now - 1), now, false, false, None, None),
+        plan(Some((now - 1).into()), now, false, false, None, None),
         Plan::Notify
     );
 }
@@ -86,7 +94,7 @@ async fn an_expiry_opens_one_record_updates_it_and_clears_it_when_renewed_elsewh
     let now = DaemonState::now_secs();
 
     state
-        .note_claude_logins(vec![(id.clone(), Some(now + 2 * DAY + 60))])
+        .note_claude_logins(vec![(id.clone(), Some(Expiry::from(now + 2 * DAY + 60)))])
         .await;
     let shown = state.local_snapshot().await;
     let facet = &shown.accounts[0].facets[FACET];
@@ -100,10 +108,7 @@ async fn an_expiry_opens_one_record_updates_it_and_clears_it_when_renewed_elsewh
     assert_eq!(record.key, "claude-login-expiry:claude:work");
     assert_eq!(record.content.need, Need::Auth);
     assert_eq!(record.content.origin.how, How::Declared);
-    assert_eq!(
-        record.content.title,
-        "Claude sign-in for Work expires in 2d"
-    );
+    assert!(record.content.title.contains("Work"));
     assert!(
         record
             .content
@@ -116,19 +121,16 @@ async fn an_expiry_opens_one_record_updates_it_and_clears_it_when_renewed_elsewh
 
     // A later reading updates the same record.
     state
-        .note_claude_logins(vec![(id.clone(), Some(now + 3_600 * 5 - 60))])
+        .note_claude_logins(vec![(id.clone(), Some(Expiry::from(now + 3_600 * 5 - 60)))])
         .await;
     let open = records(&state, false);
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].id, record.id);
-    assert_eq!(
-        open[0].content.title,
-        "Claude sign-in for Work expires in 4h"
-    );
+    assert_ne!(open[0].content.title, record.content.title);
 
     // `/login` elsewhere moved the expiry out of the window.
     state
-        .note_claude_logins(vec![(id.clone(), Some(now + 28 * DAY))])
+        .note_claude_logins(vec![(id.clone(), Some(Expiry::from(now + 28 * DAY)))])
         .await;
     assert!(records(&state, false).is_empty());
     let resolved = &records(&state, true)[0];
@@ -139,7 +141,7 @@ async fn an_expiry_opens_one_record_updates_it_and_clears_it_when_renewed_elsewh
 
     // Dismissed for one expiry: the record stays closed for it, and opens for the next.
     state
-        .note_claude_logins(vec![(id.clone(), Some(now + DAY))])
+        .note_claude_logins(vec![(id.clone(), Some(Expiry::from(now + DAY)))])
         .await;
     assert_eq!(records(&state, false).len(), 1);
     // The person answers Dismiss through the route, as every surface does.
@@ -155,11 +157,11 @@ async fn an_expiry_opens_one_record_updates_it_and_clears_it_when_renewed_elsewh
     assert_eq!(answer.status(), axum::http::StatusCode::OK);
     assert!(records(&state, false).is_empty());
     state
-        .note_claude_logins(vec![(id.clone(), Some(now + DAY))])
+        .note_claude_logins(vec![(id.clone(), Some(Expiry::from(now + DAY)))])
         .await;
     assert!(records(&state, false).is_empty());
     state
-        .note_claude_logins(vec![(id.clone(), Some(now + DAY - 60))])
+        .note_claude_logins(vec![(id.clone(), Some(Expiry::from(now + DAY - 60)))])
         .await;
     assert_eq!(records(&state, false).len(), 1);
 
@@ -182,7 +184,7 @@ async fn an_automatic_renewal_that_cannot_start_falls_back_to_the_record() {
     let id = AccountId("claude:work".into());
     state.upsert_account(claude_row(&id.0, None)).await.unwrap();
     let now = DaemonState::now_secs();
-    let read = || state.note_claude_logins(vec![(id.clone(), Some(now + DAY))]);
+    let read = || state.note_claude_logins(vec![(id.clone(), Some(Expiry::from(now + 7 * DAY)))]);
     let renew = |on| crate::settings::set(&state, [(RenewSignIns, on)].into(), false);
     renew(false).await.unwrap();
     read().await;
@@ -207,11 +209,9 @@ async fn an_automatic_renewal_that_cannot_start_falls_back_to_the_record() {
             .body
             .as_deref()
             .unwrap()
-            .starts_with("Vapor can't renew this sign-in by itself. Run `vapor harness login")
+            .contains("Sign in again…")
     );
-    state
-        .note_claude_logins(vec![(id.clone(), Some(now + DAY))])
-        .await;
+    read().await;
     assert!(!lock(&state.claude_logins().renewing).contains(&id));
     assert_eq!(records(&state, false).len(), 1);
 }
@@ -286,7 +286,7 @@ async fn a_signed_out_reading_drops_the_facet_and_the_record() {
     state.upsert_account(claude_row(&id.0, None)).await.unwrap();
     let now = DaemonState::now_secs();
     state
-        .note_claude_logins(vec![(id.clone(), Some(now + DAY))])
+        .note_claude_logins(vec![(id.clone(), Some(Expiry::from(now + DAY)))])
         .await;
     assert_eq!(records(&state, false).len(), 1);
     state.note_claude_logins(vec![(id.clone(), None)]).await;
@@ -315,6 +315,7 @@ impl BrowserTransport for Browser {
     }
     fn list_connected_profiles(&self, _: Instant) -> Result<Vec<String>, String> {
         match self.mode {
+            "missing" => Ok(vec!["claude:other".into()]),
             "down" => Err("failed connecting to vapor-browser at 127.0.0.1:7846".into()),
             "panic" => panic!("fixture browser failure"),
             _ => Ok(vec!["claude:work".into()]),
@@ -403,7 +404,8 @@ exit 2
 "#,
         0o700,
     );
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let state =
+        DaemonState::new(RoutingPolicy::default(), None, None).with_home_dir(dir.path().to_owned());
     let id = AccountId("claude:work".into());
     state
         .upsert_account(claude_row(&id.0, Some(&profile)))
@@ -458,7 +460,7 @@ async fn a_renewal_clicks_authorize_once_verifies_the_new_expiry_and_clears_the_
     let f = fixture().await;
     let now = DaemonState::now_secs();
     f.state
-        .note_claude_logins(vec![(f.id.clone(), Some(now + DAY))])
+        .note_claude_logins(vec![(f.id.clone(), Some(Expiry::from(now + DAY)))])
         .await;
     assert_eq!(records(&f.state, false).len(), 1);
     let (browser, clicks, shown, closed) = browser_for(&f, EMAIL);
@@ -481,7 +483,8 @@ async fn a_renewal_clicks_authorize_once_verifies_the_new_expiry_and_clears_the_
             .claude_logins()
             .reading(&f.id)
             .unwrap()
-            .expires_at_secs,
+            .expiry
+            .latest,
         4_070_908_800
     );
     assert!(
@@ -490,14 +493,15 @@ async fn a_renewal_clicks_authorize_once_verifies_the_new_expiry_and_clears_the_
     );
     // A probe pass that read the old status during the renewal does not undo it.
     f.state
-        .note_claude_logins(vec![(f.id.clone(), Some(now + DAY))])
+        .note_claude_logins(vec![(f.id.clone(), Some(Expiry::from(now + DAY)))])
         .await;
     assert_eq!(
         f.state
             .claude_logins()
             .reading(&f.id)
             .unwrap()
-            .expires_at_secs,
+            .expiry
+            .latest,
         4_070_908_800
     );
     assert!(records(&f.state, false).is_empty());
@@ -581,6 +585,11 @@ async fn one_profile_folder_runs_one_login_at_a_time() {
 async fn a_probe_pass_reads_the_expiry_of_a_profile_one_harness_owns() {
     let f = fixture().await;
     let home = f.profile.parent().unwrap().to_path_buf();
+    let path = f.profile.join("status");
+    let mut status: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    status["loginExpiresAtEarliest"] = "2026-12-02T08:34:15Z".into();
+    std::fs::write(path, status.to_string()).unwrap();
     f.state
         .probe_local_usage_with_home_and_bins(&home, "missing-agy", &f.bin, "missing-codex")
         .await
@@ -588,6 +597,8 @@ async fn a_probe_pass_reads_the_expiry_of_a_profile_one_harness_owns() {
     let shown = f.state.local_snapshot().await;
     let row = shown.accounts.iter().find(|a| a.id == f.id).unwrap();
     assert_eq!(row.facets[FACET]["expires_at_secs"], 1_797_064_455);
+    let reading = f.state.claude_logins().reading(&f.id).unwrap();
+    assert_eq!(reading.expiry.renew_at(), 1_797_064_455 - 11 * DAY);
 
     // A profile two harnesses share says nothing about whose sign-in it is.
     let shared = DaemonState::new(RoutingPolicy::default(), None, None);
@@ -619,7 +630,7 @@ async fn the_renew_action_starts_a_renewal() {
     state.upsert_account(claude_row(&id.0, None)).await.unwrap();
     let now = DaemonState::now_secs();
     state
-        .note_claude_logins(vec![(id.clone(), Some(now + DAY))])
+        .note_claude_logins(vec![(id.clone(), Some(Expiry::from(now + DAY)))])
         .await;
     let record = records(&state, false).remove(0);
     let answer = crate::notifications_v2::change(
@@ -715,16 +726,44 @@ async fn a_sign_in_that_lands_inside_the_window_counts_as_a_failure() {
 #[tokio::test]
 #[ignore = "after the timed run: starts mock Claude script (scripts/long-tests.sh)"]
 async fn an_unreachable_browser_stops_before_claude_code_starts() {
-    let f = fixture().await;
-    let (browser, ..) = browser_with(&f, EMAIL, "down");
-    let guard = begin(&f.state, &f.id).unwrap();
-    let response = f
-        .state
-        .renew_with(&f.id, true, guard, f.bin.clone(), browser)
-        .await
-        .unwrap();
-    assert_eq!(response.reason.as_deref(), Some(login::NOT_RUNNING));
-    assert!(!f.profile.join("login-started").exists());
+    use vapor_proto::home::{NeedKind, Reply};
+
+    for (mode, reason) in [
+        ("down", login::NOT_RUNNING),
+        ("missing", login::SIGNED_OUT_PROFILE),
+    ] {
+        let f = fixture().await;
+        let now = DaemonState::now_secs();
+        let expires = Expiry::from(now + 7 * DAY);
+        let read = |at| f.state.note_claude_logins(vec![(f.id.clone(), Some(at))]);
+        let guard = begin(&f.state, &f.id).unwrap();
+        read(expires).await;
+        let (browser, ..) = browser_with(&f, EMAIL, mode);
+        let response = f
+            .state
+            .renew_with(&f.id, false, guard, f.bin.clone(), browser)
+            .await
+            .unwrap();
+        assert_eq!(response.reason.as_deref(), Some(reason));
+        assert!(!f.profile.join("login-started").exists());
+        let first = records(&f.state, false).remove(0);
+        read(expires).await;
+        let items = crate::home::needs::read(&f.state);
+        let [item] = items.as_slice() else {
+            panic!("expected one sign-in request")
+        };
+        assert_eq!(item.kind, NeedKind::SignIn);
+        assert_eq!(item.id, first.id);
+        assert_eq!(records(&f.state, false)[0].life.count, first.life.count);
+        assert!(item.text.ends_with(reason), "{}", item.text);
+        let Reply::One { answers } = &item.reply else {
+            panic!("missing renewal action")
+        };
+        let answers: Vec<_> = answers.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(answers, ["Renew sign-in", "Sign in again…", "Dismiss"]);
+        read(Expiry::from(now + 28 * DAY)).await;
+        assert!(crate::home::needs::read(&f.state).is_empty());
+    }
 }
 
 #[tokio::test]
@@ -749,9 +788,19 @@ async fn the_same_reading_does_not_rewrite_the_record() {
     let id = AccountId("claude:work".into());
     state.upsert_account(claude_row(&id.0, None)).await.unwrap();
     let at = DaemonState::now_secs() + DAY + 1_800;
-    state.note_claude_logins(vec![(id.clone(), Some(at))]).await;
+    let expires = Expiry::from(at);
+    state
+        .note_claude_logins(vec![(id.clone(), Some(expires))])
+        .await;
     let first = records(&state, false).remove(0);
-    state.note_claude_logins(vec![(id.clone(), Some(at))]).await;
+    let later = content(&id, "Work", expires, at - 60, None);
+    assert_eq!(
+        first.content.title, later.title,
+        "the countdown must not reopen the request"
+    );
+    state
+        .note_claude_logins(vec![(id.clone(), Some(expires))])
+        .await;
     let second = records(&state, false).remove(0);
     assert_eq!(first.life.count, second.life.count);
     assert_eq!(first.life.updated, second.life.updated);

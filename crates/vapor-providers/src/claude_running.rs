@@ -31,8 +31,7 @@ use std::path::Path;
 /// wrote. It is not compared with the levels a client version accepts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Running {
-    /// The model id of the last reply in the main thread, such as `claude-opus-5-6`, or
-    /// of a turn that started after it.
+    /// The model ID from the latest main-thread reply, turn start, or `/model` confirmation.
     pub model: Option<String>,
     /// The effort of that reply, or the effort a later `/effort` command set.
     pub effort: Option<String>,
@@ -145,7 +144,7 @@ struct Message {
     content: Text,
 }
 
-fn effort_word(text: &str) -> bool {
+pub(crate) fn effort_word(text: &str) -> bool {
     (1..=16).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_lowercase())
 }
 
@@ -238,6 +237,21 @@ impl Running {
         let Some(text) = content.trim_start().strip_prefix(OUTPUT) else {
             return;
         };
+        // Before the next turn, /model only records the display name, such as Sonnet 5.6.
+        if let Some((name, _)) = text
+            .strip_prefix("Set model to `")
+            .and_then(|rest| rest.split_once('`'))
+            && name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && name.len() <= 160
+        {
+            let id = format!(
+                "claude-{}",
+                name.to_ascii_lowercase().replace([' ', '.'], "-")
+            );
+            if trail::model_id(&id) {
+                self.model = Some(id);
+            }
+        }
         if let Some(effort) = text
             .split_once(EFFORT_SET)
             .and_then(|(_, rest)| rest.split([' ', ':', '(', '<', '.']).next())
@@ -512,14 +526,30 @@ mod tests {
         assert_eq!(said.effort.as_deref(), Some("max"));
         assert_eq!(said.ultracode, Some(true));
         let switched = "Set model to `Sonnet 5.6` · Ultracode off for this model";
-        assert_eq!(
-            read(&[output("Ultracode on"), system(switched)]).ultracode,
-            Some(false)
-        );
+        let said = read(&[output("Ultracode on"), system(switched)]);
+        assert_eq!(said.model.as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!(said.ultracode, Some(false));
         // A system row of another kind that quotes the words changes nothing.
         let mut other: Value = serde_json::from_str(&system("Ultracode on")).unwrap();
         other["subtype"] = "informational".into();
         assert_eq!(read(&[other.to_string()]), Running::default());
+    }
+
+    // [sessions.options]
+    #[test]
+    fn only_a_model_confirmation_changes_the_model_until_the_next_turn() {
+        let mut rows = vec![
+            reply("claude-opus-5-6", Some("high")),
+            output("Set model to `Fable 5.2`"),
+            output("Example: Set model to `Sonnet 5.6`"),
+            output("Set model to `--bad`"),
+            output("Set model to `Sonnet 5.6"),
+        ];
+        let said = read(&rows);
+        assert_eq!(said.model.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(said.effort.as_deref(), Some("high"));
+        rows.push(reply("claude-sonnet-5-6", Some("low")));
+        assert_eq!(read(&rows).model.as_deref(), Some("claude-sonnet-5-6"));
     }
 
     fn model_row(id: &str) -> String {

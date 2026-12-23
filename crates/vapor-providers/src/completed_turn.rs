@@ -3,7 +3,7 @@
 
 //! Reading the latest completed assistant turn from a wrapped client's transcript.
 //!
-//! Pure parsers over the tail of Claude Code JSONL, Codex rollout JSONL, and Antigravity
+//! Pure parsers over Claude Code JSONL, and over the tail of Codex rollout JSONL and Antigravity
 //! `transcript.jsonl` files. Each parser fails closed (`None`) whenever the conversation
 //! ended on an error, a usage limit, an aborted turn, an unfinished JSON line, a pending
 //! tool call, or a user message with no assistant reply yet.
@@ -14,7 +14,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vapor_proto::{ProviderKind, PublicTurn};
 
-use crate::interrupted::{DEFAULT_TAIL_BYTES, claude_turn_failure, codex_turn_failure, record_ms};
+use crate::interrupted::{DEFAULT_TAIL_BYTES, codex_turn_failure, record_ms};
 
 /// Read more only when a large tool result can have pushed a request or
 /// turn boundary past [`DEFAULT_TAIL_BYTES`].
@@ -68,136 +68,6 @@ pub(crate) fn is_claude_synthetic_user_text(text: &str) -> bool {
         || trimmed.starts_with("<local-command-caveat>")
         || trimmed.starts_with("<command-name>")
         || trimmed.starts_with("<task-notification>")
-}
-
-/// Extracts the latest completed assistant turn from the tail of a Claude JSONL transcript.
-///
-/// Fails closed if the last line is incomplete, a transient or quota failure is unresolved,
-/// a non-assistant row trails the response, or the final assistant message contains a
-/// pending `tool_use` block.
-#[must_use]
-pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
-    if claude_turn_failure(transcript_tail).is_some() {
-        return None;
-    }
-    let body = transcript_tail.strip_suffix('\n')?;
-    let mut rows: Vec<(&str, Value)> = Vec::new();
-    for line in body.rsplit('\n') {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(row) = serde_json::from_str::<Value>(line) else {
-            break;
-        };
-        if !crate::claude::main_record(&row) {
-            continue;
-        }
-        rows.push((line, row));
-    }
-    // `rows` is newest-first. Locate the final completed assistant message.
-    let mut idx = 0;
-    while idx < rows.len() {
-        let (_, row) = &rows[idx];
-        match row["type"].as_str() {
-            Some("system")
-                if matches!(
-                    row["subtype"].as_str(),
-                    Some("turn_duration" | "stop_hook_summary" | "away_summary")
-                ) =>
-            {
-                idx += 1;
-            }
-            Some("assistant") => break,
-            Some("user" | "attachment" | "system" | "queue-operation") => return None,
-            _ => idx += 1,
-        }
-    }
-    let (final_line, final_row) = rows.get(idx)?;
-    let final_msg_id = final_row["message"]["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let at_ms = record_ms(&final_row["timestamp"]).unwrap_or(0);
-    let key = final_msg_id
-        .as_deref()
-        .or_else(|| final_row["uuid"].as_str())
-        .or_else(|| final_row["timestamp"].as_str())
-        .unwrap_or_default();
-    let id = turn_id("claude", key, final_line);
-
-    let mut end_group = idx + 1;
-    while end_group < rows.len()
-        && crate::claude::same_answer(final_msg_id.as_deref(), &rows[end_group].1)
-    {
-        end_group += 1;
-    }
-    let mut message = crate::claude::AssistantMessage::default();
-    for (_, row) in rows[idx..end_group].iter().rev() {
-        message.append(row);
-    }
-    let assistant_response = message.final_text()?;
-
-    // Walk backward from `end_group` to find this turn's `user_prompt` and prior turns.
-    let mut user_prompt: Option<String> = None;
-    let mut prior_rev: Vec<PublicTurn> = Vec::new();
-    for (_, row) in &rows[end_group..] {
-        match row["type"].as_str() {
-            Some("user") => {
-                let Some(text) = crate::claude::request_text(row) else {
-                    continue;
-                };
-                if user_prompt.is_none() {
-                    user_prompt = Some(text);
-                } else if prior_rev.len() < MAX_PRIOR_TURNS {
-                    prior_rev.push(PublicTurn {
-                        role: "user".into(),
-                        text,
-                    });
-                }
-            }
-            Some("assistant") => {
-                if user_prompt.is_none()
-                    || row["isApiErrorMessage"] == true
-                    || row["message"]["model"] == "<synthetic>"
-                {
-                    continue;
-                }
-                if prior_rev.len() < MAX_PRIOR_TURNS
-                    && let Some(text) =
-                        crate::claude::extract_text_content(&row["message"]["content"])
-                {
-                    if let Some(last) = prior_rev.last_mut()
-                        && last.role == "assistant"
-                    {
-                        last.text = format!("{text}\n{}", last.text);
-                    } else {
-                        prior_rev.push(PublicTurn {
-                            role: "assistant".into(),
-                            text,
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-        if user_prompt.is_some() && prior_rev.len() >= MAX_PRIOR_TURNS {
-            break;
-        }
-    }
-    prior_rev.reverse();
-    let (has_pending_question, answers) = crate::claude::question_context(transcript_tail);
-    prior_rev.extend(answers);
-
-    Some(CompletedTurn {
-        id,
-        at_ms,
-        earlier_requests: Vec::new(),
-        user_prompt,
-        assistant_response,
-        recent_turns: prior_rev,
-        has_active_background: !crate::claude::interrupted_background(transcript_tail).is_empty(),
-        has_pending_question,
-    })
 }
 
 /// Extracts the latest completed assistant turn from the tail of a Codex rollout JSONL.
@@ -460,14 +330,18 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
 }
 
 mod antigravity;
+mod claude;
+mod follow;
 pub use antigravity::{
     AntigravityLimitSnapshot, antigravity_completed_turn, antigravity_retry_current,
 };
 pub(crate) use antigravity::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
+pub use claude::claude_completed_turn;
+pub(crate) use claude::compact as compact_claude;
 
-/// A terminal refusal can remain visible after a long result pushes the
-/// request, open questions and earlier work beyond both read windows.
-/// Keep the evidence for switching. Do not infer consent to continue.
+/// The end of a conversation. Claude's holds the whole exchange, however long it is. A long
+/// result in another client's file can push the request, open questions, and earlier work out
+/// of both windows. The refusal at the end then still says to switch, never to continue.
 pub struct TurnTail {
     records: String,
     start_known: bool,
@@ -514,6 +388,12 @@ impl TurnTail {
         Some(self.for_automation().unwrap_or_else(|| self.records()))
     }
 
+    /// The messages that the client still holds back from the agent, oldest first. Only Claude
+    /// Code writes them down.
+    pub fn waiting(&self) -> Vec<crate::claude::Waiting> {
+        crate::claude::Inbox::held(&self.records)
+    }
+
     fn local_check(&self) -> &crate::codex::RolloutCheck {
         self.local.get_or_init(|| {
             let mut check = crate::codex::RolloutCheck::default();
@@ -554,6 +434,14 @@ pub fn read_limit_tail(provider: ProviderKind, path: &Path) -> std::io::Result<T
 
 fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::Result<TurnTail> {
     use crate::interrupted::read_tail_window;
+    if provider == ProviderKind::Claude {
+        return Ok(TurnTail {
+            records: follow::claude(path, false)?,
+            start_known: true,
+            clipped_codex: None,
+            local: std::sync::OnceLock::new(),
+        });
+    }
     let read = |size| -> std::io::Result<TurnTail> {
         let original = if provider == ProviderKind::Codex {
             Some(crate::stage::TranscriptRevision::read(path)?)
@@ -611,15 +499,6 @@ fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
                     .is_ok_and(|step| step["type"] == "USER_INPUT")
         });
     }
-    if provider == ProviderKind::Claude {
-        return tail.lines().rev().any(|line| {
-            line.contains("user")
-                && serde_json::from_str::<Value>(line)
-                    .ok()
-                    .and_then(|row| crate::claude::request_text(&row))
-                    .is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text))
-        });
-    }
     // A client may replay the same start (or end) after the original
     // request and form have scrolled out of this read. A clipped window
     // needs a start for the current turn and evidence of a previous
@@ -662,16 +541,30 @@ fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
     false
 }
 
-/// Reads the latest completed turn from a verified conversation file `path` on disk.
+/// Reads the latest completed turn from a verified conversation file `path` on disk. The first
+/// read of a long conversation takes a moment. A caller who can't wait uses
+/// [`poll_completed_turn`].
 #[must_use]
 pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<CompletedTurn> {
+    if provider == ProviderKind::Claude {
+        return claude_completed_turn(&follow::claude(path, true).ok()?);
+    }
+    poll_completed_turn(provider, path).ok()?
+}
+
+/// As [`read_completed_turn`], without waiting for a long read or for a client that is
+/// writing. `WouldBlock` asks for a later look.
+pub fn poll_completed_turn(
+    provider: ProviderKind,
+    path: &Path,
+) -> std::io::Result<Option<CompletedTurn>> {
     let parse = match provider {
         ProviderKind::Claude => claude_completed_turn,
         ProviderKind::Codex => codex_completed_turn,
-        ProviderKind::Antigravity => return antigravity::read(path),
+        ProviderKind::Antigravity => return Ok(antigravity::read(path)),
     };
-    let window = read_turn_tail(provider, path).ok()?;
-    parse(window.for_automation()?)
+    let window = read_turn_tail(provider, path)?;
+    Ok(window.for_automation().and_then(parse))
 }
 
 #[cfg(test)]

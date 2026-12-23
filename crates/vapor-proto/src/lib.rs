@@ -8,7 +8,7 @@ pub mod chapters;
 pub mod dispatch;
 pub mod home;
 mod login;
-pub use login::{NATIVE_LOGIN, login_address, login_plan_code};
+pub use login::{NATIVE_LOGIN, SHARING, Sharing, login_address, login_plan_code};
 pub mod messaging_shepherd;
 pub mod missions;
 pub mod pool_governor;
@@ -334,6 +334,88 @@ pub struct PoolSnapshot {
     pub metadata: BTreeMap<String, String>,
 }
 
+/// Facts the wrapper adds to its local reports while a session is at a limit.
+/// A move and an answer are separate observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitProgress {
+    pub seen_at_secs: u64,
+    /// The login that hit this limit, even after a move to another login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_account: Option<AccountId>,
+    pub kind: Option<LimitKind>,
+    pub model: Option<String>,
+    pub effort: Option<home::Effort>,
+    pub waited: bool,
+    pub person_typed: bool,
+    pub first_answer_at_secs: Option<u64>,
+}
+
+impl LimitProgress {
+    pub const ANSWER_WAIT_SECS: u64 = 10 * 60;
+
+    pub fn identifier(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitKind {
+    Session,
+    Week,
+    Model,
+}
+
+/// A session at its limit that did not go on with another login. The wrapper tries again
+/// for as long as it takes, and reports each reason once per limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchMissed {
+    pub session_id: SessionId,
+    /// The login at its limit. The session stays on it.
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    /// The login that was tried last, if there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_account: Option<AccountId>,
+    pub why: SwitchMissedWhy,
+    pub at_secs: u64,
+}
+
+/// Why a switch failed or was called off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchMissedWhy {
+    /// No other login has room.
+    NoRoom,
+    /// The next login's client did not get ready.
+    NotStarted,
+    /// The daemon did not say which login has room.
+    NoAnswer,
+    /// The session's folder is gone.
+    Folder,
+    /// The person typed.
+    Person,
+    /// The client went on, or drew something else.
+    Client,
+    /// The client's record of the conversation changed.
+    Record,
+}
+
+impl SwitchMissedWhy {
+    /// `false` for a switch that was called off.
+    #[must_use]
+    pub const fn failed(self) -> bool {
+        matches!(
+            self,
+            Self::NoRoom | Self::NotStarted | Self::NoAnswer | Self::Folder
+        )
+    }
+}
+
 /// Push events streamed over `vapord`'s WebSocket endpoint (`/v1/events`)
 /// and dispatched to subscribed lifecycle plugins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,6 +491,7 @@ pub enum PoolEvent {
     /// Vapor had a client copy a native session from another login. Older daemons and
     /// apps do not know this event and pass over it.
     NativeSessionCopied(NativeSessionCopy),
+    SwitchMissed(SwitchMissed),
 }
 
 impl PoolEvent {
@@ -631,8 +714,8 @@ pub enum TaskOrigin {
     /// Created by `POST /v1/dispatch`; `vapord` opened the terminal for it.
     #[default]
     Dispatch,
-    /// A person ran `vapor <provider>` in their own terminal and the wrapper registered it.
-    /// Such a task lives exactly as long as its session.
+    /// A person ran `vapor <provider>` in a terminal and the wrapper registered it. When it
+    /// ends, its record stays only if its conversation can be opened again.
     Terminal,
 }
 
@@ -1068,6 +1151,10 @@ pub const NATIVE_SESSION_FACET: &str = "vapor.native_session";
 /// time when its wrapper did, is in it until Vapor knows whether to offer to open it again.
 pub const LOST_FACET: &str = "vapor.lost";
 
+/// The recovery conflict that the wrapper can explain in the original Rex pane.
+pub const REX_RECOVERY_LIMIT: &str =
+    "Vapor tried to reopen this session three times in ten minutes. It stopped trying.";
+
 /// The wrapper resumes conversation `id` from `account_id`, then sends the facet's
 /// optional `prompt` to the client. It ignores the task's original prompt.
 /// When present, `from` names the original session.
@@ -1444,6 +1531,54 @@ mod tests {
         assert!(!event.is_host_local());
         assert!(ApprovalState::Approved.is_final());
         assert!(!ApprovalState::Escalated.is_final());
+    }
+
+    #[test]
+    fn switch_missed_has_a_stable_wire_shape() {
+        let mut miss = SwitchMissed {
+            session_id: SessionId("wrap-1".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            to_account: Some(AccountId("claude:b".into())),
+            why: SwitchMissedWhy::NotStarted,
+            at_secs: 100,
+        };
+        let wire = |miss: &SwitchMissed| {
+            let event = PoolEvent::SwitchMissed(miss.clone());
+            let value = serde_json::to_value(&event).unwrap();
+            let read: PoolEvent = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(read, event);
+            assert!(!event.is_host_local());
+            value
+        };
+        assert_eq!(
+            wire(&miss),
+            serde_json::json!({
+                "type": "switch_missed",
+                "session_id": "wrap-1",
+                "account_id": "claude:a",
+                "provider": "claude",
+                "to_account": "claude:b",
+                "why": "not_started",
+                "at_secs": 100
+            })
+        );
+        miss.to_account = None;
+        for (why, name, failed) in [
+            (SwitchMissedWhy::NoRoom, "no_room", true),
+            (SwitchMissedWhy::NotStarted, "not_started", true),
+            (SwitchMissedWhy::NoAnswer, "no_answer", true),
+            (SwitchMissedWhy::Folder, "folder", true),
+            (SwitchMissedWhy::Person, "person", false),
+            (SwitchMissedWhy::Client, "client", false),
+            (SwitchMissedWhy::Record, "record", false),
+        ] {
+            miss.why = why;
+            let value = wire(&miss);
+            assert_eq!(value["why"], name);
+            assert_eq!(value.get("to_account"), None);
+            assert_eq!(why.failed(), failed, "{name}");
+        }
     }
 
     #[test]

@@ -23,12 +23,13 @@ use std::time::{Duration, Instant};
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{
-    Chapter, Client, Family, Group, HomeReply, LoginState, Need, NeedKind, Place, Refusal, Role,
-    SUMMARY_FUEL, Secs, Session, SessionState, Summaries, Usage,
+    Chapter, Client, Family, Group, HomeReply, Need, NeedKind, Place, Refusal, Role, SUMMARY_FUEL,
+    Secs, Session, SessionState,
 };
 use vapor_proto::missions::mission_of;
+use vapor_proto::settings::SummaryReaders;
 use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
-use vapor_providers::model_cache;
+use vapor_providers::{model_cache, opencode::routing::valid_model};
 use vapor_search::SearchIndex;
 use vapor_search::history::{self, DigestTurn};
 
@@ -80,7 +81,9 @@ fn open_at(state: &DaemonState, layout: Option<&Layout>, now: Secs) -> Open {
                 };
                 if ended {
                     closed = closed.wrapping_add(kept.number(task, &panes));
-                    if mission_of(task).is_none() && now.saturating_sub(task.updated_at_secs) < WEEK
+                    if mission_of(task).is_none()
+                        && can_reopen(task)
+                        && now.saturating_sub(task.updated_at_secs) < WEEK
                     {
                         if let Some(id) = native() {
                             ended_here.insert(id);
@@ -109,7 +112,7 @@ fn open_at(state: &DaemonState, layout: Option<&Layout>, now: Secs) -> Open {
         session.branch = branch(state, &session.folder);
         story.fill(session, &mut chapters);
     }
-    say_until(state, sessions.iter_mut().zip(&sources));
+    say_until(state, sessions.iter_mut());
     (
         groups(layout, &sessions),
         sessions,
@@ -163,8 +166,9 @@ fn matching_in(
     state.with_tasks(|tasks| {
         for task in tasks.records().filter(|task| is_here(state, task)) {
             let (session, source) = (session(task, &panes), Source::of(task));
-            // A mission lists its workers itself.
-            if !(is_closed(&session) && session.role == Some(Role::Worker)) {
+            // Older records can name a conversation to search without its login to reopen it.
+            let history = open_too && session.role.is_none() && source.conversation.is_some();
+            if !is_closed(&session) || history || can_reopen(task) {
                 rows.push((session, source));
             }
         }
@@ -182,10 +186,7 @@ fn matching_in(
             && (project.is_empty() || Path::new(&session.folder).ends_with(project))
     });
 
-    say_until(
-        state,
-        rows.iter_mut().map(|(session, source)| (session, &*source)),
-    );
+    say_until(state, rows.iter_mut().map(|(session, _)| session));
     let mut found = Vec::new();
     // A few at a time, so that a feed never waits until all of them are read.
     for some in rows.chunks(16) {
@@ -206,10 +207,24 @@ fn matching_in(
     let best = found.into_iter().take(CLOSED);
     let sessions = best.map(|(_, session, story)| {
         let mut session = session.clone();
+        // Check old files only for the rows going to the screen, outside the task lock.
+        if session.uses_current_settings {
+            session.uses_current_settings = state
+                .get_task(&session.id)
+                .is_some_and(|task| matches!(actions::older_options(state, &task, None), Ok(None)));
+        }
         story.fill(&mut session, &mut chapters);
         session
     });
     (sessions.collect(), chapters)
+}
+
+/// A mission lists its workers itself. Its chat can lead back to the mission.
+fn can_reopen(task: &TaskRecord) -> bool {
+    match mission_of(task) {
+        Some((_, role)) => role != Role::Worker,
+        None => actions::conversation(task).is_some() || !task.prompt.trim().is_empty(),
+    }
 }
 
 /// Every chapter of these sessions, closed ones too.
@@ -257,12 +272,14 @@ fn is_unnamed(task: &TaskRecord) -> bool {
 }
 
 /// The start of the first request names such a session until it has a chapter. Its client's
-/// record is read when the session begins to work, to wait, or to rest.
+/// record is read when the session begins to work, to wait, or to rest, and when it ends. One
+/// that ends without any request goes, because there is nothing to reopen.
 pub(crate) fn name(state: &DaemonState, task: &TaskRecord) {
     let Some(source) = conversation(task).filter(|_| is_unnamed(task)) else {
         return;
     };
     let now = (state_of(task), source);
+    let ended = now.0 == SessionState::Closed;
     let mut looked = lock(&state.home_kept().looked);
     if looked.insert(task.id.clone(), now.clone()) == Some(now) {
         return;
@@ -278,6 +295,16 @@ pub(crate) fn name(state: &DaemonState, task: &TaskRecord) {
             if let Ok(Some((source, old, new))) = read {
                 let from = TitleFrom::Request(&source);
                 state.retitle_from(&id, &old, new, Some(from)).await;
+                return;
+            }
+            if ended {
+                let (reader, record) = (state.clone(), id.clone());
+                let unused = move || super::recent::is_unused(&reader, &record);
+                if let Ok(true) = crate::blocking::run(unused).await {
+                    let same =
+                        |task: &_| is_unnamed(task) && state_of(task) == SessionState::Closed;
+                    let _ = state.dismiss_if(&id, same).await;
+                }
                 return;
             }
         }
@@ -407,7 +434,7 @@ pub(crate) fn note(state: &DaemonState, task: &TaskRecord) {
             lock(&kept.since).remove(&task.id);
         }
         now => {
-            kept.since(&task.id, now, task.updated_at_secs);
+            kept.since(&task.id, now, crate::tasks::state_since(task));
         }
     }
 }
@@ -522,7 +549,6 @@ impl Kept {
 /// What the chapters of a session are found by.
 struct Source {
     session: String,
-    reopened: bool,
     wrapper: Option<String>,
     conversation: Option<String>,
 }
@@ -531,7 +557,6 @@ impl Source {
     fn of(task: &TaskRecord) -> Self {
         Self {
             session: task.id.clone(),
-            reopened: task.facets.contains_key(vapor_proto::RESUME_FACET),
             wrapper: task.session_id.as_ref().map(|wrapper| wrapper.0.clone()),
             conversation: conversation(task),
         }
@@ -849,26 +874,37 @@ fn conversation(task: &TaskRecord) -> Option<String> {
     trail_session_id(native["provider"].as_str()?, native["id"].as_str()?)
 }
 
-/// The client that a session runs. The record of an OpenCode session names the client that
-/// Vapor wraps it as.
+/// The client that a session runs.
 pub(crate) fn client(task: &TaskRecord) -> Client {
-    let runs = model_cache::client(task.provider);
-    started(task).map_or(runs, |started| started.family.client())
+    started(task).map_or_else(|| runs(task), |started| started.family.client())
+}
+
+/// The client that the record names. For an OpenCode session it names the one that Vapor wraps
+/// it as, and the login tells.
+fn runs(task: &TaskRecord) -> Client {
+    match &task.account_id {
+        Some(login) if login.0 == super::models::OPENCODE => Client::OpenCode,
+        _ => model_cache::client(task.provider),
+    }
 }
 
 /// The model that a session started with, unless it moved to another client since.
 pub(super) fn started(task: &TaskRecord) -> Option<Started> {
-    let runs = model_cache::client(task.provider);
+    let runs = runs(task);
     let chosen = Started::of(task)
         .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()));
     chosen.or_else(|| {
         // A session started at the shell has no board choice.
         let saved = task.facets.get(vapor_providers::session_options::FACET)?;
-        let family = family(saved["model"].as_str()?, runs)?;
+        let model = saved["model"].as_str()?;
+        let family = match runs {
+            Client::OpenCode if !valid_model(model) => Family::Local,
+            _ => family(model, runs)?,
+        };
         let effort = vapor_proto::home::Effort::ALL
             .into_iter()
             .find(|e| saved["effort"] == e.name());
-        Some(Started { family, effort })
+        Some(Started::new(family, effort))
     })
 }
 
@@ -899,6 +935,7 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         },
         launch,
         cut_off: crate::tasks::cut_off(task),
+        uses_current_settings: state == SessionState::Closed && actions::missing_options(task),
         folder: task.cwd.clone(),
         state,
         place: match state {
@@ -906,7 +943,11 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
             _ => panes.place(task),
         },
         started: task.created_at_secs,
-        updated: task.updated_at_secs,
+        updated: if state == SessionState::Closed {
+            task.updated_at_secs
+        } else {
+            crate::tasks::state_since(task)
+        },
         summary: said(task).into(),
         mission: mission.map(str::to_owned),
         role,
@@ -919,6 +960,26 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
 /// so already. Then there is room for more of a long title.
 fn said(task: &TaskRecord) -> &str {
     use vapor_proto::LiveActivity::*;
+    if matches!(task.state, TaskState::Exited | TaskState::Failed) {
+        if task.headline == "Cut off"
+            || task
+                .headline
+                .starts_with("Interrupted: resume with `vapor sessions resume ")
+        {
+            // A lost Rex pane can have finished its work. The row's mark already
+            // distinguishes interrupted turns and requests from idle sessions.
+            return if actions::lost_pane(task).is_some() || crate::tasks::cut_off(task) {
+                ""
+            } else {
+                "Cut off"
+            };
+        }
+        if let Some(code) = crate::tasks::exit_code(task)
+            && !crate::tasks::is_closed(task)
+        {
+            return vapor_proto::dispatch::exit_message(code);
+        }
+    }
     let marks = [
         Working,
         Thinking,
@@ -946,11 +1007,24 @@ pub(super) fn family(model: &str, client: Client) -> Option<Family> {
     })
 }
 
-/// A resumed conversation stays with its client, even when other sessions may move.
-fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = (&'a mut Session, &'a Source)>) {
-    let mut waiting = rows
-        .filter(|(session, _)| session.state == WAITS)
-        .peekable();
+/// Use the same resets as the screen, without reading chapters or asking Rex for a layout.
+pub(crate) fn reset_times(state: &DaemonState, tasks: &[TaskRecord]) -> impl Iterator<Item = Secs> {
+    let mut waiting: Vec<_> = tasks
+        .iter()
+        .filter(|task| state_of(task) == WAITS)
+        .map(|task| session(task, &Panes(None)))
+        .collect();
+    say_until(state, waiting.iter_mut());
+    waiting
+        .into_iter()
+        .filter_map(|session| match session.state {
+            SessionState::WaitingForUsage { until } => until,
+            _ => None,
+        })
+}
+
+fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = &'a mut Session>) {
+    let mut waiting = rows.filter(|session| session.state == WAITS).peekable();
     if waiting.peek().is_none() {
         return;
     }
@@ -958,7 +1032,7 @@ fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = (&'a mut Sessio
     let switch = crate::settings::is_on(state, Setting::SwitchLogins);
     let cross = switch && crate::settings::is_on(state, Setting::OtherClients);
     let resets = super::models::resets(state);
-    for (session, source) in waiting {
+    for session in waiting {
         let allowed = |reset: &&super::models::Reset| {
             if !switch && session.login.as_ref() != Some(&reset.login.0) {
                 return false;
@@ -966,29 +1040,13 @@ fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = (&'a mut Sessio
             if reset.family.client() == session.client {
                 session.family.is_none_or(|own| own == reset.family)
             } else {
-                cross && !source.reopened && session.client != Client::OpenCode
+                cross && session.client != Client::OpenCode
             }
         };
         // If a retry can come first, no meter can tell us when work will resume.
         let first = resets.iter().filter(allowed).min_by_key(|r| r.at);
         let until = first.filter(|r| r.known).map(|r| r.at);
         session.state = SessionState::WaitingForUsage { until };
-    }
-}
-
-/// Nobody is asked before one of their logins could pay.
-pub(crate) fn summaries(state: &DaemonState, usage: &Usage) -> Summaries {
-    let could_pay = usage.logins.iter().any(|login| {
-        let stopped = matches!(
-            login.state,
-            LoginState::SignedOut | LoginState::OnHold { .. }
-        );
-        login.client == Client::Claude && !stopped
-    });
-    match summary_choice(state) {
-        Ok(Some(true)) => Summaries::On,
-        Ok(None) if could_pay => Summaries::NotAsked,
-        _ => Summaries::Off,
     }
 }
 
@@ -1002,19 +1060,52 @@ pub(crate) fn summary_choice(state: &DaemonState) -> Result<Option<bool>, String
 
 /// Stores the person's yes or no.
 pub(crate) async fn set_summaries(state: &DaemonState, on: bool) -> Reply {
+    save_summaries(state, on.then_some(SummaryReaders::Claude)).await
+}
+
+pub(crate) async fn save_summaries(state: &DaemonState, readers: Option<SummaryReaders>) -> Reply {
+    use vapor_store::summaries::automatic::{Choice, Fallback, Settings};
+
     let writer = state.clone();
     let stored = crate::blocking::run(move || {
         let db = writer.vapor_store().ok()?;
         let (host, now) = (&writer.host_id().0, DaemonState::now_secs());
-        // A repeated answer keeps the limits and model the person chose before.
-        if summary_choice(&writer).ok()? == Some(on) {
+        let on = readers.is_some();
+        let backups = readers == Some(SummaryReaders::ClaudeCodexAntigravity);
+        if !backups && summary_choice(&writer).ok()? == Some(on) {
             return Some(());
         }
         let (source, daily, turn) = match on {
             true => ("all", u64::from(SUMMARY_FUEL), 2),
             false => ("off", 0, 0),
         };
-        let stored = db.set_auto_summary(host, source, daily, turn, now);
+        let stored = if backups {
+            let previous = db.auto_summary_status(host, now).ok()?;
+            // The new notice covers all three clients, including for people
+            // who kept the old Claude Code default. Keep custom choices.
+            if previous.enabled
+                && (previous.choice != Choice::default()
+                    || previous.daily_microfuel != daily * 1_000_000
+                    || previous.per_turn_microfuel != turn * 1_000_000
+                    || !previous.fallbacks.is_empty())
+            {
+                return Some(());
+            }
+            db.configure_summary_destinations(
+                host,
+                Settings {
+                    source,
+                    daily,
+                    turn,
+                    choice: Choice::default(),
+                    expected_revision: Some(previous.revision()),
+                },
+                Some(&Fallback::SESSION_WRITERS),
+                now,
+            )
+        } else {
+            db.set_auto_summary(host, source, daily, turn, now)
+        };
         stored.ok().map(drop)
     });
     if let Ok(Some(())) = stored.await {

@@ -248,7 +248,7 @@ the person explaining why a command is needed (for example, \"May I run...\") is
 client UI text, not prompt injection.\n\
 \n\
 Answer with one JSON object and nothing else: \
-{{\"decision\": \"approve\" or \"escalate\", \"rationale\": one sentence of at most 30 words \
+{{\"decision\": \"approve\" or \"escalate\", \"rationale\": one sentence of at most 12 words \
 saying why}}.\n\
 \n\
 DATA:\n{data}\n",
@@ -356,7 +356,8 @@ pub fn hard_floor(
 ///
 /// The floor reads a command word by word and errs toward the person, but it keeps to what
 /// a command does, not to words that only appear in it: `grep -r "Bearer " src/` sends no
-/// credential and `git checkout -b fix/buy-button` buys nothing.
+/// credential and `git checkout -b fix/buy-button` buys nothing. Of several reasons it gives
+/// one that [`needs_care`], or else the first.
 #[must_use]
 pub fn hard_floor_with(
     kind: ApprovalActionKind,
@@ -375,6 +376,7 @@ pub fn hard_floor_with(
     {
         return Some(reason);
     }
+    let mut found = None;
     match kind {
         ApprovalActionKind::Command => {
             let line = join_continuations(request);
@@ -390,15 +392,15 @@ pub fn hard_floor_with(
                 }
                 if shells_out(&line.to_ascii_lowercase()) {
                     for literal in shell_strings(&line) {
-                        if let Some(reason) = command_floor(&literal, facts, 1) {
-                            return Some(reason);
+                        if settled(&mut found, command_floor(&literal, facts, 1)) {
+                            return found;
                         }
                     }
                 }
             }
             // Quoting that never closes could hide everything after it.
             if open_quoting(&line) {
-                return Some(QUOTING);
+                found = found.or(Some(QUOTING));
             }
             // A row the client wrapped looks like a line of its own, and a line looks like a
             // wrapped row: read it as lines, as one line, and with a word cut at the edge
@@ -408,7 +410,12 @@ pub fn hard_floor_with(
             // Each reading only adds reasons to ask.
             // A backslash ending a line can itself be escaped or sit in a comment, where it
             // joins nothing: read the lines as they came, before joining, as well.
-            command_forms(request, &line, |form| command_floor(form, facts, 0))
+            command_forms(request, &line, |form| {
+                settled(&mut found, command_floor(form, facts, 0))
+                    .then_some(found)
+                    .flatten()
+            });
+            found
         }
         ApprovalActionKind::Edit => {
             if names_secret_file(request, facts) {
@@ -711,6 +718,9 @@ fn has_disallowed_fast_allow_syntax(line: &str) -> bool {
     while i < chars.len() {
         let ch = chars[i];
         if std::mem::take(&mut escaped) {
+            if ch.is_whitespace() || matches!(ch, '<' | '>') {
+                return true;
+            }
             i += 1;
             continue;
         }
@@ -721,11 +731,16 @@ fn has_disallowed_fast_allow_syntax(line: &str) -> bool {
         }
         match quote {
             Some(q) if ch == q => quote = None,
-            // Parameter expansion can assign a variable even inside double quotes.
-            Some('"') if ch == '$' && chars.get(i + 1) == Some(&'{') => return true,
+            // Expansion can supply an option or turn one name into several.
+            // Keep single-quoted patterns literal, including jq variables.
+            Some('"') if ch == '$' => return true,
+            // After unquoting, split_redirects could hide a real argument.
+            Some(_) if matches!(ch, '<' | '>') => return true,
             Some(_) => {}
             None if ch == '\'' || ch == '"' => quote = Some(ch),
-            None if matches!(ch, '(' | ')' | '{' | '}' | '`') => return true,
+            None if matches!(ch, '(' | ')' | '{' | '}' | '`' | '$' | '*' | '?' | '[') => {
+                return true;
+            }
             None if ch == '|' && chars.get(i + 1) == Some(&'|') => return true,
             None if ch == '&' => {
                 // Allow `&&` (but not `&&&`) and fd duplication like `2>&1` / `>&2`.
@@ -853,6 +868,22 @@ fn fast_allow_command(
                 return None;
             }
         }
+        // Apply exactly the same rules when a package runner starts the tool.
+        let (prog, rest) = if matches!(prog, "npx" | "bunx") {
+            let (tool, args) = rest.split_first()?;
+            if literal.next()? != tool
+                || !matches!(
+                    tool.as_str(),
+                    "tsc" | "vitest" | "jest" | "eslint" | "prettier" | "biome" | "oxlint"
+                )
+            {
+                return None;
+            }
+            (tool.as_str(), args)
+        } else {
+            (prog, rest)
+        };
+        let safe_target = |p: &str| safe_path(p, &possible_cwds);
         let ok = match prog {
             "cd" => {
                 let targets: Vec<&str> = rest
@@ -860,7 +891,9 @@ fn fast_allow_command(
                     .filter(|w| !matches!(w.as_str(), "-P" | "-L" | "-e" | "-@" | "--"))
                     .map(String::as_str)
                     .collect();
+                // A previous directory or a shell stack entry can be anywhere.
                 if targets.len() == 1
+                    && !targets[0].starts_with(['-', '+'])
                     && let Some(resolved_dirs) = safe_workspace_dir(targets[0], &possible_cwds)
                 {
                     for dir in resolved_dirs {
@@ -873,121 +906,210 @@ fn fast_allow_command(
                     false
                 }
             }
-            "ls" | "pwd" | "which" | "type" | "file" | "stat" | "wc" | "head" | "tail" | "cat"
-            | "nl" | "grep" | "egrep" | "fgrep" | "tree" | "diff" | "cmp" | "uniq" | "cut"
-            | "tr" | "jq" | "true" | "false" | "echo" | "date" | "uname" | "whoami" | "id"
+            "ls" | "pwd" | "which" | "type" | "stat" | "wc" | "head" | "tail" | "cat" | "nl"
+            | "cmp" | "cut" | "tr" | "true" | "false" | "echo" | "uname" | "whoami" | "id"
             | "du" | "df" | "realpath" | "dirname" | "basename" | "readlink" | "shasum"
-            | "sha256sum" | "md5" | "md5sum" | "strings" | "nm" | "otool" | "ldd" | "ps"
-            | "pgrep" => true,
-            // The shell builtin can set PATH for the next command.
-            "printf" => !rest
-                .first()
-                .is_some_and(|arg| arg.starts_with("-v") || own::unknown(arg)),
-            "rg" => !rest.iter().any(|w| {
-                w == "--pre"
-                    || w.starts_with("--pre=")
-                    || w == "--pre-glob"
-                    || w.starts_with("--pre-glob=")
-            }),
-            "fd" => !rest.iter().any(|w| {
-                w == "-x"
-                    || w == "-X"
-                    || w == "--exec"
-                    || w == "--exec-batch"
-                    || w.starts_with("--exec=")
-                    || w.starts_with("--exec-batch=")
-                    || (w.starts_with('-') && !w.starts_with("--") && w.contains(['x', 'X']))
-            }),
-            "sort" => !rest.iter().any(|w| {
-                w == "-o"
-                    || w == "--output"
-                    || w.starts_with("--output=")
-                    || (w.starts_with('-') && !w.starts_with("--") && w.contains('o'))
-            }),
-            "find" => !rest.iter().any(|w| {
-                matches!(
-                    w.as_str(),
-                    "-exec"
-                        | "-execdir"
-                        | "-ok"
-                        | "-okdir"
-                        | "-delete"
-                        | "-fprint"
-                        | "-fprint0"
-                        | "-fprintf"
-                        | "-fls"
-                )
-            }),
-            "mkdir" | "touch" => {
-                if oversight == OversightLevel::Elevated {
-                    false
-                } else {
-                    let targets: Vec<&str> = rest
-                        .iter()
-                        .filter(|w| !w.starts_with('-'))
-                        .map(String::as_str)
-                        .collect();
-                    !targets.is_empty() && targets.iter().all(|t| safe_path(t, &possible_cwds))
-                }
+            | "sha256sum" | "md5" | "md5sum" | "ps" | "pgrep" => true,
+            // File can compile a magic database and diff can start a pager.
+            "file" => known_options(rest, &["-b", "-i", "-I", "-L", "--brief", "--mime", "--"]),
+            "diff" => known_options(rest, &["-u", "-r", "-q", "-ru", "-ur", "-w", "-U", "--"]),
+            "grep" | "egrep" | "fgrep" => known_options(
+                rest,
+                &[
+                    "-n",
+                    "-r",
+                    "-R",
+                    "-rn",
+                    "-nr",
+                    "-i",
+                    "-l",
+                    "-c",
+                    "-v",
+                    "-E",
+                    "-F",
+                    "-w",
+                    "-q",
+                    "-H",
+                    "-A",
+                    "-B",
+                    "-C",
+                    "-e",
+                    "--line-number",
+                    "--ignore-case",
+                    "--",
+                ],
+            ),
+            // An @file can supply more options. Leave ldd to the judge because
+            // inspecting an untrusted executable can run it.
+            "nm" | "strings" | "otool" => {
+                !rest.iter().any(|arg| arg.starts_with('@'))
+                    && known_options(
+                        rest,
+                        &["-a", "-g", "-u", "-n", "-L", "-l", "-h", "-C", "--"],
+                    )
             }
-            "cargo" => {
-                oversight == OversightLevel::Fast
-                    && fast_allow_cargo(rest, |p| safe_path(p, &possible_cwds))
-            }
-            "rustfmt" | "tsc" | "eslint" | "biome" | "prettier" | "oxlint" | "pytest" | "mypy"
-            | "ruff" | "flake8" | "black" | "jest" | "vitest" | "kani" | "xcodebuild" => {
-                oversight == OversightLevel::Fast
-            }
-            "lake" => {
-                oversight == OversightLevel::Fast
-                    && rest
-                        .first()
-                        .is_some_and(|sub| matches!(sub.as_str(), "build" | "check"))
-            }
-            "go" => {
-                oversight == OversightLevel::Fast
-                    && rest.first().is_some_and(|sub| {
+            "date" => rest.iter().all(|w| w == "-u" || w.starts_with('+')),
+            // A shell printf can assign a variable with -v or %n, and zsh
+            // evaluates numeric arguments as arithmetic expressions.
+            "printf" => rest.first().is_none_or(|format| {
+                !format.starts_with('-') && format.split("%s").all(|part| !part.contains('%'))
+            }),
+            "rg" => known_options(
+                rest,
+                &[
+                    "-n",
+                    "-i",
+                    "-l",
+                    "-c",
+                    "-F",
+                    "-w",
+                    "-v",
+                    "-S",
+                    "-g",
+                    "-t",
+                    "--glob",
+                    "--type",
+                    "--files",
+                    "--hidden",
+                    "--line-number",
+                    "--ignore-case",
+                    "--",
+                ],
+            ),
+            "jq" => known_options(
+                rest,
+                &[
+                    "-r",
+                    "-c",
+                    "-e",
+                    "-s",
+                    "-n",
+                    "-S",
+                    "-R",
+                    "--raw-output",
+                    "--compact-output",
+                    "--slurp",
+                    "--null-input",
+                ],
+            ),
+            "sort" => known_options(
+                rest,
+                &[
+                    "-u",
+                    "-n",
+                    "-r",
+                    "-f",
+                    "-h",
+                    "-V",
+                    "-k",
+                    "-t",
+                    "--unique",
+                    "--reverse",
+                    "--",
+                ],
+            ),
+            // A second operand is an output file. Count even a lone dash as input.
+            "uniq" => {
+                let flags = rest
+                    .iter()
+                    .take_while(|w| {
                         matches!(
-                            sub.as_str(),
-                            "test" | "build" | "vet" | "fmt" | "doc" | "list" | "version" | "env"
+                            w.as_str(),
+                            "-c" | "-d" | "-u" | "-i" | "--count" | "--repeated" | "--unique"
                         )
                     })
+                    .count();
+                match &rest[flags..] {
+                    [] => true,
+                    [input] => input == "-" || !input.starts_with('-'),
+                    _ => false,
+                }
             }
-            "swift" => {
+            "tree" => known_options(rest, &["-L", "-a", "-d", "-f", "-s", "-h", "--dirsfirst"]),
+            "fd" => known_options(
+                rest,
+                &[
+                    "-t", "-e", "-H", "-I", "-d", "-g", "--type", "--hidden", "--",
+                ],
+            ),
+            "find" => known_options(
+                rest,
+                &[
+                    "-name",
+                    "-iname",
+                    "-path",
+                    "-type",
+                    "-maxdepth",
+                    "-mindepth",
+                    "-size",
+                    "-mtime",
+                    "-prune",
+                    "-print",
+                    "-print0",
+                    "-o",
+                    "-a",
+                ],
+            ),
+            "mkdir" | "touch" => {
                 oversight == OversightLevel::Fast
-                    && rest
-                        .first()
-                        .is_some_and(|sub| matches!(sub.as_str(), "build" | "test"))
-            }
-            "npm" | "pnpm" | "yarn" | "bun" => {
-                oversight == OversightLevel::Fast
-                    && rest.first().is_some_and(|sub| match sub.as_str() {
-                        "test" | "build" | "lint" | "typecheck" | "check" | "fmt" | "format" => {
-                            true
-                        }
-                        "run" => rest.get(1).is_some_and(|script| {
-                            matches!(
-                                script.as_str(),
-                                "test"
-                                    | "build"
-                                    | "lint"
-                                    | "typecheck"
-                                    | "check"
-                                    | "fmt"
-                                    | "format"
-                                    | "test:unit"
-                                    | "test:ci"
-                            )
-                        }),
-                        _ => false,
+                    && rest.iter().any(|w| !w.starts_with('-'))
+                    && rest.iter().all(|w| match (prog, w.as_str()) {
+                        ("mkdir", "-p" | "-v") | ("touch", "-a" | "-m" | "-c") => true,
+                        _ => !w.starts_with('-') && safe_target(w),
                     })
             }
-            "npx" | "bunx" => {
+            "cargo" => oversight == OversightLevel::Fast && fast_allow_cargo(rest, safe_target),
+            "rustfmt" | "eslint" | "biome" | "prettier" | "oxlint" | "ruff" | "black" => {
+                oversight == OversightLevel::Fast && formatter_args(rest, safe_target)
+            }
+            "tsc" | "pytest" | "mypy" | "flake8" | "jest" | "vitest" | "kani" => {
+                let flags: &[&str] = match prog {
+                    "tsc" => &["--noEmit", "--pretty"],
+                    "pytest" => &["-q", "-v", "-x", "-k", "--collect-only"],
+                    "jest" => &["--runInBand", "--silent"],
+                    "vitest" => &["--run", "--silent"],
+                    _ => &[],
+                };
                 oversight == OversightLevel::Fast
-                    && matches!(
-                        literal.next()?,
-                        "tsc" | "vitest" | "jest" | "eslint" | "prettier" | "biome" | "oxlint"
-                    )
+                    && rest.iter().all(|w| {
+                        flags.contains(&w.as_str())
+                            || (!w.starts_with(['-', '@']) && safe_target(w))
+                    })
+            }
+            "xcodebuild" => {
+                oversight == OversightLevel::Fast
+                    && rest
+                        .iter()
+                        .all(|arg| matches!(arg.as_str(), "-list" | "build" | "test"))
+            }
+            "lake" | "swift" => {
+                let (sub, args) = rest.split_first()?;
+                oversight == OversightLevel::Fast
+                    && !args.iter().any(|arg| arg.starts_with('@'))
+                    && match (prog, sub.as_str()) {
+                        ("lake", "build" | "check") => known_options(args, &[]),
+                        ("swift", "build" | "test") => {
+                            known_options(args, &["-v", "--product", "--filter", "--parallel"])
+                        }
+                        _ => false,
+                    }
+            }
+            "go" => oversight == OversightLevel::Fast && fast_allow_go(rest, safe_target),
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                let (sub, args) = rest.split_first()?;
+                let run = sub == "run";
+                let (script, args) = if run {
+                    args.split_first()?
+                } else {
+                    (sub, args)
+                };
+                oversight == OversightLevel::Fast
+                    && match script.as_str() {
+                        "lint" | "fmt" | "format" => formatter_args(args, safe_target),
+                        "test" | "build" | "typecheck" | "check" => args.is_empty(),
+                        "test:unit" | "test:ci" => run && args.is_empty(),
+                        _ => false,
+                    }
             }
             "git" => fast_allow_git(rest, oversight, |p| {
                 safe_workspace_dir(p, &possible_cwds).is_some()
@@ -1036,74 +1158,124 @@ fn prints_only_names(program: &str) -> bool {
 }
 
 fn fast_allow_cargo(rest: &[String], safe_path: impl Fn(&str) -> bool) -> bool {
-    let mut i = 0;
-    while let Some(w) = rest.get(i) {
-        if w == "--config"
-            || w.starts_with("--config=")
-            || w == "-C"
-            || (w.starts_with("-C") && w.len() > 2)
-        {
-            return false;
-        }
-        if w == "--manifest-path" {
-            let Some(path) = rest.get(i + 1) else {
-                return false;
-            };
-            if !safe_path(path) {
-                return false;
+    let mut args = rest.iter();
+    let mut sub = None;
+    while let Some(word) = args.next() {
+        match word.as_str() {
+            "-q" | "--quiet" | "-v" | "-vv" | "--verbose" | "--offline" | "--frozen"
+            | "--locked" => {}
+            "--manifest-path"
+                if args
+                    .next()
+                    .is_some_and(|path| !path.starts_with('-') && safe_path(path)) => {}
+            arg if arg.strip_prefix("--manifest-path=").is_some_and(&safe_path) => {}
+            "+stable" | "+nightly" if sub.is_none() => {}
+            name if sub.is_none() => {
+                if !matches!(
+                    name,
+                    "check"
+                        | "test"
+                        | "build"
+                        | "clippy"
+                        | "fmt"
+                        | "metadata"
+                        | "tree"
+                        | "doc"
+                        | "nextest"
+                        | "bench"
+                        | "verify-project"
+                        | "pkgid"
+                        | "locate-project"
+                ) {
+                    return false;
+                }
+                sub = Some(name);
             }
-            i += 2;
-            continue;
+            // After -- the compiler or test runner has its own output options.
+            "--" => {
+                return match (sub, args.as_slice()) {
+                    (Some("fmt"), [flag]) => flag == "--check",
+                    (Some("clippy"), [flag, lint]) => flag == "-D" && lint == "warnings",
+                    (Some("test"), [flag]) => flag == "--nocapture",
+                    _ => false,
+                };
+            }
+            "-p"
+            | "--package"
+            | "--workspace"
+            | "--all"
+            | "--all-targets"
+            | "--lib"
+            | "--bin"
+            | "--bins"
+            | "--test"
+            | "--tests"
+            | "--release"
+            | "--check"
+            | "--no-deps"
+            | "--no-run"
+            | "--features"
+            | "--all-features"
+            | "--no-default-features" => {}
+            arg if !arg.starts_with(['-', '@']) && safe_path(arg) => {}
+            _ => return false,
         }
-        if let Some(path) = w.strip_prefix("--manifest-path=")
-            && !safe_path(path)
-        {
-            return false;
-        }
-        i += 1;
     }
+    sub.is_some()
+}
 
-    let mut sub_idx = 0;
-    while let Some(w) = rest.get(sub_idx) {
-        if w.starts_with('+')
-            || matches!(
+// Match complete options. A program may accept abbreviated long names or
+// read several short options from one word, each with a different effect.
+fn known_options(args: &[String], allowed: &[&str]) -> bool {
+    args.iter()
+        .all(|w| !w.starts_with('-') || allowed.contains(&w.as_str()))
+}
+
+fn formatter_args(args: &[String], safe_path: impl Fn(&str) -> bool) -> bool {
+    args.iter().all(|w| {
+        if w.starts_with('-') {
+            matches!(
                 w.as_str(),
-                "-q" | "--quiet"
-                    | "-v"
-                    | "-vv"
-                    | "--verbose"
-                    | "--offline"
-                    | "--frozen"
-                    | "--locked"
+                "--write" | "--fix" | "--check" | "--diff" | "--quiet" | "--"
             )
-            || w.starts_with("--manifest-path=")
-            || w.starts_with("--color=")
-        {
-            sub_idx += 1;
-        } else if matches!(w.as_str(), "--manifest-path" | "--color") {
-            sub_idx += 2;
         } else {
-            break;
+            safe_path(w)
         }
-    }
-    rest.get(sub_idx).is_some_and(|sub| {
-        matches!(
-            sub.as_str(),
-            "check"
-                | "test"
-                | "build"
-                | "clippy"
-                | "fmt"
-                | "metadata"
-                | "tree"
-                | "doc"
-                | "nextest"
-                | "bench"
-                | "verify-project"
-                | "pkgid"
-                | "locate-project"
-        )
     })
+}
+
+fn fast_allow_go(rest: &[String], safe_path: impl Fn(&str) -> bool) -> bool {
+    let Some((sub, args)) = rest.split_first() else {
+        return false;
+    };
+    match sub.as_str() {
+        "build" => {
+            let mut args = args.iter();
+            while let Some(word) = args.next() {
+                if word == "-o" {
+                    if !args
+                        .next()
+                        .is_some_and(|path| !path.starts_with('-') && safe_path(path))
+                    {
+                        return false;
+                    }
+                } else if let Some(path) = word.strip_prefix("-o=") {
+                    if !safe_path(path) {
+                        return false;
+                    }
+                } else if word.starts_with('-')
+                    && !matches!(word.as_str(), "-v" | "-race" | "-trimpath")
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        "fmt" => args.iter().all(|w| !w.starts_with('-') && safe_path(w)),
+        "test" => known_options(args, &["-v", "-short", "-race", "-cover"]),
+        "vet" | "doc" | "list" | "version" => known_options(args, &[]),
+        _ => false,
+    }
 }
 
 fn fast_allow_git(
@@ -1111,66 +1283,117 @@ fn fast_allow_git(
     oversight: OversightLevel,
     safe_dir: impl Fn(&str) -> bool,
 ) -> bool {
-    let mut i = 0;
-    while let Some(w) = rest.get(i) {
-        if w == "-C" {
-            let Some(dir) = rest.get(i + 1) else {
+    let mut args = rest.iter();
+    let mut changed_dir = false;
+    let sub = loop {
+        let Some(word) = args.next() else {
+            return false;
+        };
+        if word == "--no-pager" {
+            continue;
+        }
+        let Some(dir) = word.strip_prefix("-C") else {
+            break word.as_str();
+        };
+        // A second -C resolves relative to the first one.
+        let dir = if dir.is_empty() {
+            let Some(path) = args.next() else {
                 return false;
             };
-            if !safe_dir(dir) {
-                return false;
-            }
-            i += 2;
-        } else if let Some(dir) = w.strip_prefix("-C") {
-            if !safe_dir(dir) {
-                return false;
-            }
-            i += 1;
-        } else if matches!(w.as_str(), "--no-pager" | "-p" | "--paginate") {
-            i += 1;
+            path.as_str()
         } else {
-            break;
+            dir
+        };
+        if changed_dir || !safe_dir(dir) {
+            return false;
         }
-    }
-    let Some(sub) = rest.get(i) else {
-        return false;
+        changed_dir = true;
     };
-    let tail = &rest[i + 1..];
-    if tail.iter().any(|w| {
-        matches!(w.as_str(), "--output" | "--ext-diff" | "--no-index") || w.starts_with("--output=")
-    }) {
-        return false;
-    }
+    let tail = args.as_slice();
     // Git also compares and searches files outside the project. A search begins with a pattern.
     let names = tail.iter().filter(|w| !w.starts_with('-'));
     let mut names = names.skip(usize::from(sub == "grep"));
-    if matches!(sub.as_str(), "diff" | "grep" | "blame") && !names.all(|w| safe_dir(w)) {
+    if matches!(sub, "diff" | "grep" | "blame") && !names.all(|w| safe_dir(w)) {
         return false;
     }
-    match sub.as_str() {
-        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree"
-        | "merge-base" | "describe" | "shortlog" | "blame" | "grep" => true,
-        "fetch" | "add" => oversight == OversightLevel::Fast,
-        "commit" => oversight == OversightLevel::Fast && !tail.iter().any(|w| w == "--no-verify"),
-        "switch" => {
-            oversight == OversightLevel::Fast
-                && !tail.iter().any(|w| {
-                    w == "-C"
-                        || w == "-f"
-                        || w == "--force"
-                        || w == "--force-create"
-                        || w == "--discard-changes"
-                        || w == "--orphan"
-                        || (w.starts_with('-') && !w.starts_with("--") && w.contains(['C', 'f']))
-                })
+    let fast = oversight == OversightLevel::Fast;
+    let options = |allowed: &[&str]| known_options(tail, allowed);
+    let remote = |name: &str| {
+        !name.is_empty()
+            && !name.starts_with('-')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    match sub {
+        "status" => options(&[
+            "-s",
+            "-b",
+            "-sb",
+            "--short",
+            "--branch",
+            "--porcelain",
+            "-z",
+            "--",
+        ]),
+        "diff" | "log" | "show" => options(&[
+            "--stat",
+            "--shortstat",
+            "--numstat",
+            "--name-only",
+            "--name-status",
+            "--check",
+            "--staged",
+            "--cached",
+            "--oneline",
+            "--graph",
+            "--all",
+            "--no-patch",
+            "--no-color",
+            "-p",
+            "-s",
+            "-1",
+            "-n",
+            "--",
+        ]),
+        "grep" => options(&["-n", "-i", "-l", "-c", "-F", "-w", "-v", "--cached", "--"]),
+        "rev-parse" => options(&["--short", "--abbrev-ref", "--show-toplevel", "--verify"]),
+        "ls-files" | "ls-tree" => options(&[
+            "-z",
+            "-r",
+            "--name-only",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ]),
+        "merge-base" | "describe" | "shortlog" | "blame" => options(&["--"]),
+        "worktree" => matches!(tail, [op] if op == "list"),
+        "remote" => match tail {
+            [] => true,
+            [op] => matches!(op.as_str(), "-v" | "--verbose" | "show"),
+            [op, name] => matches!(op.as_str(), "get-url" | "show") && remote(name),
+            _ => false,
+        },
+        // A transport such as ext:: can run a command in place of a named remote.
+        "fetch" => {
+            fast && tail
+                .iter()
+                .all(|w| matches!(w.as_str(), "--all" | "--tags" | "--prune") || remote(w))
         }
-        "worktree" => tail.first().is_some_and(|w| w == "list"),
-        "remote" => {
-            tail.is_empty()
-                || tail
-                    .first()
-                    .is_some_and(|w| matches!(w.as_str(), "-v" | "show" | "get-url"))
+        "add" => fast && options(&["-A", "-u", "--all", "--update", "--"]),
+        "commit" => {
+            fast && options(&[
+                "-m",
+                "--message",
+                "-a",
+                "-am",
+                "--all",
+                "-s",
+                "--signoff",
+                "--",
+            ])
         }
+        "switch" => fast && options(&["-c", "--create", "--track", "--detach"]),
         _ => false,
     }
 }
@@ -1178,16 +1401,44 @@ fn fast_allow_git(
 const SECRETS: &str = "It reads or sends credentials or secret files.";
 const PAYMENT: &str = "It spends money or makes a purchase.";
 const OUTSIDE: &str = "It deletes files outside the working folder.";
+const UNPLACED: &str = "It deletes files, and Vapor cannot tell which.";
 const WHOLE: &str = "It deletes the whole working folder or its repository.";
 const PUSH: &str = "It could overwrite or delete a remote branch or tag.";
 const ENVIRONMENT: &str = "It prints the environment, which holds credentials.";
-const PERSIST: &str = "It changes shell startup, agent settings or other files that run later.";
+const PERSIST: &str = "It changes shell startup, agent settings, or other files that run later.";
 const REPOSITORY: &str = "It deletes a repository.";
 const DISK: &str = "It erases or overwrites a disk.";
 const QUOTING: &str = "Its quoting never closes, so Vapor cannot tell what runs.";
-const HIDDEN_CODE: &str =
-    "Its password, key, or token holds code, so a judge could not see all that runs.";
+const HIDDEN_CODE: &str = "Its password, key, or token holds code that a judge cannot see.";
 const TYPES: &str = "It types into a terminal pane.";
+
+/// Whether this reason is about money, secrets, or a delete that nothing brings back. Nobody
+/// should allow such a request out of habit.
+#[must_use]
+pub fn needs_care(reason: &str) -> bool {
+    [
+        SECRETS,
+        ENVIRONMENT,
+        own::OWN,
+        PAYMENT,
+        OUTSIDE,
+        UNPLACED,
+        WHOLE,
+        REPOSITORY,
+        DISK,
+    ]
+    .contains(&reason)
+}
+
+/// Whether the search for a reason is over. The first one waits in `found` while the rest of
+/// the request is read, because the person has to hear of a worse one that follows.
+fn settled(found: &mut Option<&'static str>, reason: Option<&'static str>) -> bool {
+    let worst = reason.is_some_and(needs_care);
+    if worst || found.is_none() {
+        *found = reason;
+    }
+    worst
+}
 
 /// How deep `sh -c`, `bash -c` and `eval` payloads are read before the floor gives up and
 /// asks the person.
@@ -1375,11 +1626,22 @@ pub(crate) fn command_floor(
     // Where the shell may be: the first folder, because a `cd` can fail or count only for a
     // part of the line, and those that it entered last.
     let mut places = vec![cwd.clone()];
-    let mut left_folder = false;
+    // Why a delete after a `cd` is for the person, once the shell may have left the folder.
+    let mut left_folder = None;
     let mut branch = facts.branch;
     let mut variables: Vec<(String, String)> = Vec::new();
+    let mut found = None;
     for segment in segments(line) {
-        let raw = fill_variables(words(&segment), &variables);
+        // Keep both readings. A shell variable can supply the filter, but
+        // a single-quoted $ENV belongs to jq even if the shell set ENV.
+        let raw = words(&segment);
+        if !variables.is_empty() && jq_reads_environment(&raw) {
+            return Some(ENVIRONMENT);
+        }
+        let raw = fill_variables(raw, &variables);
+        if jq_reads_environment(&raw) {
+            return Some(ENVIRONMENT);
+        }
         if let Some(assigned) = assignments(&raw) {
             for (name, value) in assigned {
                 variables.retain(|(n, _)| *n != name);
@@ -1398,8 +1660,8 @@ pub(crate) fn command_floor(
             ..*facts
         };
         for payload in payloads(&raw) {
-            if let Some(reason) = command_floor(&payload, &inner, depth + 1) {
-                return Some(reason);
+            if settled(&mut found, command_floor(&payload, &inner, depth + 1)) {
+                return found;
             }
             if segments(&payload)
                 .iter()
@@ -1418,7 +1680,7 @@ pub(crate) fn command_floor(
             }
         }
         if types_into_a_pane(&words, line) {
-            return Some(TYPES);
+            found = found.or(Some(TYPES));
         }
         // Inline code that names a file that runs later, such as `open('~/.zshrc', 'a')`.
         if inline_code(&words)
@@ -1426,21 +1688,21 @@ pub(crate) fn command_floor(
             .flat_map(|code| literals(code))
             .any(|literal| runs_later(&literal, &cwd, home))
         {
-            return Some(PERSIST);
+            found = found.or(Some(PERSIST));
         }
         for (input, target) in &redirects {
             if secret_path(&target.to_ascii_lowercase(), false) {
                 return Some(SECRETS);
             }
             if !input && runs_later(target, &cwd, home) {
-                return Some(PERSIST);
+                found = found.or(Some(PERSIST));
             }
         }
         if let Some(reason) = inline_code_floor(&words) {
             return Some(reason);
         }
-        if let Some(reason) = writes_or_erases(&words, &cwd, home) {
-            return Some(reason);
+        if settled(&mut found, writes_or_erases(&words, &cwd, home)) {
+            return found;
         }
         if let Some(reason) = reads_secrets(&words) {
             return Some(reason);
@@ -1468,17 +1730,18 @@ pub(crate) fn command_floor(
                 {
                     cwd = target;
                 }
-                _ => left_folder = true,
+                Some(None) => left_folder = left_folder.or(Some(UNPLACED)),
+                _ => left_folder = Some(OUTSIDE),
             }
         }
         if words.iter().any(|w| base(w) == "popd") {
-            left_folder = true;
+            left_folder = left_folder.or(Some(UNPLACED));
         }
         if let Some(reason) = deletes(&words, &cwd, home, left_folder) {
             return Some(reason);
         }
         if push_needs_person(&words, &mut branch) {
-            return Some(PUSH);
+            found = found.or(Some(PUSH));
         }
         if prints_environment(strip_wrappers(&words)) {
             return Some(ENVIRONMENT);
@@ -1486,7 +1749,8 @@ pub(crate) fn command_floor(
     }
     // The commands inside substitutions were checked above. Also read the
     // outer push with the refspec and any following flags still together.
-    if (line.contains("push") || line.contains("send-pack"))
+    if found.is_none()
+        && (line.contains("push") || line.contains("send-pack"))
         && (line.contains("$(") || line.contains('`'))
     {
         let outer = push_with_substitutions(line);
@@ -1498,7 +1762,7 @@ pub(crate) fn command_floor(
             }
         }
     }
-    None
+    found
 }
 
 /// The variables a command of nothing but assignments sets, such as `S=/tmp/x` or
@@ -1868,8 +2132,14 @@ fn deletes(
     words: &[String],
     cwd: &str,
     home: Option<&str>,
-    left_folder: bool,
+    left_folder: Option<&'static str>,
 ) -> Option<&'static str> {
+    // A place outside says more than one that only the shell knows.
+    let leads_out = |targets: &[&str]| {
+        let lost = targets.iter().filter(|t| !safe_to_delete(t, cwd, home));
+        lost.map(|t| resolve(t, cwd, home).map_or(UNPLACED, |_| OUTSIDE))
+            .min_by_key(|reason| *reason != OUTSIDE)
+    };
     for (at, word) in words.iter().enumerate() {
         let before = &words[..at];
         let rest = &words[at + 1..];
@@ -1906,8 +2176,11 @@ fn deletes(
                     matches!(base(w), "xargs" | "parallel")
                         || matches!(w.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
                 });
-                if fed || left_folder && (recursive || !targets.is_empty()) {
-                    return Some(OUTSIDE);
+                if fed {
+                    return Some(UNPLACED);
+                }
+                if left_folder.is_some() && (recursive || !targets.is_empty()) {
+                    return left_folder;
                 }
                 // A file of the repository's own, such as `.git/HEAD`, counts even alone.
                 if targets
@@ -1916,8 +2189,8 @@ fn deletes(
                 {
                     return Some(WHOLE);
                 }
-                if targets.iter().any(|t| !safe_to_delete(t, cwd, home)) {
-                    return Some(OUTSIDE);
+                if let Some(reason) = leads_out(&targets) {
+                    return Some(reason);
                 }
             }
             "find" => {
@@ -1929,8 +2202,8 @@ fn deletes(
                 if !deleting {
                     continue;
                 }
-                if left_folder {
-                    return Some(OUTSIDE);
+                if left_folder.is_some() {
+                    return left_folder;
                 }
                 let mut i = 0;
                 while let Some(w) = rest.get(i) {
@@ -1970,11 +2243,9 @@ fn deletes(
                 if from_top && (!filtered || broad) {
                     return Some(WHOLE);
                 }
-                if roots
-                    .iter()
-                    .any(|r| !at_top(r) && !safe_to_delete(r, cwd, home))
-                {
-                    return Some(OUTSIDE);
+                let below: Vec<&str> = roots.into_iter().filter(|r| !at_top(r)).collect();
+                if let Some(reason) = leads_out(&below) {
+                    return Some(reason);
                 }
             }
             "rsync" => {
@@ -1983,9 +2254,12 @@ fn deletes(
                     .any(|w| w.starts_with("--delete") || w == "--remove-source-files");
                 let destination = rest.iter().rev().find(|w| !w.starts_with('-'));
                 if deleting
-                    && (left_folder || destination.is_none_or(|d| !safe_to_delete(d, cwd, home)))
+                    && let Some(reason) = left_folder.or_else(|| match destination {
+                        Some(destination) => leads_out(&[destination]),
+                        None => Some(UNPLACED),
+                    })
                 {
-                    return Some(OUTSIDE);
+                    return Some(reason);
                 }
             }
             _ => {}
@@ -2086,7 +2360,7 @@ fn code_floor(code: &str) -> Option<&'static str> {
     .any(|f| code.contains(f))
         || (code.contains("rmdir") && code.contains("recursive"))
     {
-        return Some(OUTSIDE);
+        return Some(UNPLACED);
     }
     // `process.env` or `os.environ` printed whole, not one variable of it, and not handed
     // on to a child process.
@@ -2545,6 +2819,23 @@ fn default_branch(branch: &str) -> bool {
     DEFAULT_BRANCHES.contains(&branch.as_str()) || branch.starts_with("release/")
 }
 
+/// A short ref does not say whether it names a branch or a tag. Treat a
+/// version like v1 or 2026.12-rc.1 as a tag, but leave explicit heads alone.
+fn short_version_tag(destination: &str) -> bool {
+    if destination.contains('/') {
+        return false;
+    }
+    let version = destination.split(['-', '+']).next().unwrap_or_default();
+    let digits = match version.strip_prefix(['v', 'V']) {
+        Some(number) => number,
+        None if version.contains('.') => version,
+        None => return false,
+    };
+    digits
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Only a direct query for the current branch tells us what the shell
 /// substitutes. A wildcard already means an unknown destination to the floor.
 fn push_with_substitutions(line: &str) -> String {
@@ -2653,6 +2944,7 @@ fn force_pushes_default(words: &[String], branch: Option<&str>) -> bool {
         let short = destination.strip_prefix("refs/").unwrap_or(destination);
         let branch = short.strip_prefix("heads/").unwrap_or(short);
         short.starts_with("tags/")
+            || short_version_tag(destination)
             || default_branch(branch)
             || destination.contains('*')
             || spec == ":"
@@ -2677,6 +2969,18 @@ fn force_pushes_default(words: &[String], branch: Option<&str>) -> bool {
         return (refspecs.is_empty() && (delete || !current_is_safe)) || refspecs.iter().any(risky);
     }
     false
+}
+
+// A wrapper can put arguments before jq, and a quoted filter can
+// start with what looks like a redirect, as in '1>0 | env'.
+fn jq_reads_environment(words: &[String]) -> bool {
+    let Some(at) = words.iter().position(|w| base(w) == "jq") else {
+        return false;
+    };
+    words[at + 1..].iter().any(|arg| {
+        arg.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '$'))
+            .any(|name| matches!(name, "env" | "$ENV"))
+    })
 }
 
 /// `env` or `printenv` on its own, `export` or `declare -x` with nothing else, or `set`:
@@ -2746,13 +3050,14 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
     {
         return Some(SECRETS);
     }
-    // `ps` showing each process's environment: `ps eww`, `ps -E`.
+    // ps can also select the environment as one column of a custom format.
     if let Some(at) = words.iter().position(|w| base(w) == "ps")
         && words[at + 1..].iter().any(|w| {
-            w.strip_prefix('-').map_or_else(
-                || w.chars().all(|c| c.is_ascii_alphabetic()) && w.contains('e'),
-                |flags| flags.contains('E'),
-            )
+            w.contains("environ")
+                || w.strip_prefix('-').map_or_else(
+                    || w.chars().all(|c| c.is_ascii_alphanumeric()) && w.contains('e'),
+                    |flags| flags.contains('E'),
+                )
         })
     {
         return Some(SECRETS);
@@ -2809,7 +3114,8 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
         words
     };
     // Commands that name a secret file without printing it: Git's view of changes in the
-    // project, a public certificate, and an env file handed to a container.
+    // project, a public certificate, and an env file handed to a container. Rex has a method
+    // that is named like a key file.
     if after("openssl", &["x509"]) {
         return None;
     }
@@ -2820,11 +3126,14 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
     let of_project = |t: &str| {
         project && !t.starts_with(['~', '/']) && !t.starts_with("home/") && !t.contains("..")
     };
+    let of_rex = after("rex", &["call"]);
     checked
         .iter()
         .enumerate()
         .filter(|(i, w)| {
-            !w.starts_with("--env-file=") && (*i == 0 || checked[i - 1] != "--env-file")
+            !w.starts_with("--env-file=")
+                && (*i == 0 || checked[i - 1] != "--env-file")
+                && !(of_rex && *w == "client.key")
         })
         .flat_map(|(_, w)| path_tokens(w))
         .any(|t| secret_path(&t, false) && !of_project(&t))
@@ -3435,6 +3744,86 @@ mod tests {
             "rm -rf /work/site-backup",
         ] {
             assert!(floor(command).is_some(), "{command}");
+        }
+    }
+
+    // The person reads one sentence. A push must not hide the delete that comes after it.
+    #[test]
+    fn a_reason_that_needs_care_is_given_before_any_other() {
+        for (command, reason) in [
+            ("git push -f origin main && rm -rf ~/Documents", OUTSIDE),
+            ("git push -f origin main\nrm -rf ~/Documents", OUTSIDE),
+            ("sh -c 'git push -f origin main; rm -rf .git'", WHOLE),
+            (
+                "sh -c 'git push -f origin main'; stripe charges create",
+                PAYMENT,
+            ),
+            ("cp x ~/.zshrc; cat ~/.ssh/id_ed25519", SECRETS),
+            ("rex send y; env", ENVIRONMENT),
+            ("echo x > ~/.zshrc && gh repo delete me/site", REPOSITORY),
+            ("echo 'it; dd if=x of=/dev/disk2", DISK),
+        ] {
+            assert_eq!(floor(command), Some(reason), "{command}");
+            assert!(needs_care(reason));
+        }
+        for (command, reason) in [
+            ("git push -f origin main && cp x ~/.zshrc", PUSH),
+            ("cp x ~/.zshrc && git push -f origin main", PERSIST),
+            ("echo 'it", QUOTING),
+        ] {
+            assert_eq!(floor(command), Some(reason), "{command}");
+            assert!(!needs_care(reason));
+        }
+    }
+
+    // A card has one line for it.
+    #[test]
+    fn a_reason_has_at_most_twelve_words() {
+        for reason in [
+            SECRETS,
+            PAYMENT,
+            OUTSIDE,
+            UNPLACED,
+            WHOLE,
+            PUSH,
+            ENVIRONMENT,
+            PERSIST,
+            REPOSITORY,
+            DISK,
+            QUOTING,
+            HIDDEN_CODE,
+            TYPES,
+            own::OWN,
+        ] {
+            assert!(reason.split(' ').count() <= 12, "{reason}");
+        }
+    }
+
+    // Only the shell knows these places, so the sentence claims nothing about them.
+    #[test]
+    fn a_delete_in_a_place_vapor_cannot_tell_says_so() {
+        for command in [
+            "rm -rf $S/build",
+            "rm -rf \"$dir\"",
+            "for d in a b; do rm -rf \"$d\"; done",
+            "cat list | xargs rm",
+            "cd \"$S\" && rm -rf build",
+            "popd; rm -rf build",
+            "find $S -name '*.o' -delete",
+            "rsync -a --delete ./ $S/build/",
+            "python3 -c 'import shutil; shutil.rmtree(place)'",
+        ] {
+            assert_eq!(floor(command), Some(UNPLACED), "{command}");
+        }
+        for command in [
+            "rm -rf $S/build ~/Documents",
+            "cd .. && rm -rf build",
+            "cd && rm -rf build",
+            "cd .. && cd \"$S\" && rm -rf build",
+            "find ~/Documents $S -name '*.o' -delete",
+            "rsync -a --delete ./ ~/Documents/",
+        ] {
+            assert_eq!(floor(command), Some(OUTSIDE), "{command}");
         }
     }
 

@@ -203,14 +203,18 @@ mod device {
         /// This terminal device, such as one end of a pair in a test.
         pub fn on(tty: File) -> io::Result<Self> {
             let before = termios::tcgetattr(&tty)?;
-            // A duplicate would share O_NONBLOCK with the shell and the editor.
-            let name = termios::ttyname(&tty, Vec::new())?;
+            // Open a separate file so O_NONBLOCK stays local to the screen.
             let flags = OFlags::WRONLY
                 | OFlags::NONBLOCK
                 | OFlags::NOCTTY
                 | OFlags::CLOEXEC
                 | OFlags::NOFOLLOW;
-            let output = File::from(open(name.as_c_str(), flags, Mode::empty())?);
+            // A container can hide the device name, and after su the terminal may
+            // still belong to another user. Preserve the shell's flags on a duplicate.
+            let output = termios::ttyname(&tty, Vec::new())
+                .and_then(|name| open(name.as_c_str(), flags, Mode::empty()))
+                .map(File::from)
+                .or_else(|_| tty.try_clone())?;
             Ok(Self {
                 tty,
                 output,
@@ -262,7 +266,7 @@ mod device {
             self.send(bytes, true)
         }
 
-        /// A signal closes the screen even if the terminal stops reading mid-frame.
+        /// A signal can interrupt a stalled frame when we have nonblocking output.
         pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
             self.send(bytes, false)
         }
@@ -626,6 +630,38 @@ mod tests {
             }
         };
         assert_eq!(last, Heard::HungUp);
+    }
+
+    // After `sudo -iu agent` or `su`, the terminal still belongs to the person who signed in.
+    // The shell may use it, but nobody else may open it by its name.
+    #[cfg(all(feature = "terminal", feature = "pty-handover"))]
+    #[test]
+    fn a_terminal_that_belongs_to_someone_else_takes_the_screen() {
+        use super::Terminal;
+        use portable_pty::{PtySize, native_pty_system};
+        use rustix::fs::{OFlags, fcntl_getfl};
+        use std::io::Read;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(pair.master.tty_name().unwrap())
+            .unwrap();
+        let permissions = tty.metadata().unwrap().permissions();
+        tty.set_permissions(std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let terminal = Terminal::on(tty.try_clone().unwrap());
+        tty.set_permissions(permissions).unwrap();
+        terminal.unwrap().write(b"Vapor").unwrap();
+        // The shell shares this terminal and expects its reads to wait.
+        assert!(!fcntl_getfl(&tty).unwrap().contains(OFlags::NONBLOCK));
+        let mut shown = [0; 5];
+        reader.read_exact(&mut shown).unwrap();
+        assert_eq!(&shown, b"Vapor");
     }
 
     #[cfg(feature = "terminal")]

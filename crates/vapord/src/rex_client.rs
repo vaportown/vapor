@@ -38,13 +38,8 @@ pub trait RexClient: Send + Sync {
 
     /// What a pane runs to start `vapor` with these arguments, on this daemon. It gets no
     /// session's ID.
-    fn vapor_command(&self, args: &[&str]) -> Vec<String> {
-        vapor(
-            sibling().unwrap_or_default().to_string_lossy().into_owned(),
-            None,
-            None,
-            args,
-        )
+    fn try_vapor_command(&self, args: &[&str]) -> Result<Vec<String>, &'static str> {
+        pane_command(sibling().as_deref(), None, args)
     }
 
     /// The server generation and exact pane must come from one connection.
@@ -329,13 +324,8 @@ impl RexClient for CliRexClient {
         wrapper(program, id, opening, client, self.daemon_url.as_deref())
     }
 
-    fn vapor_command(&self, args: &[&str]) -> Vec<String> {
-        vapor(
-            sibling().unwrap_or_default().to_string_lossy().into_owned(),
-            None,
-            self.daemon_url.as_deref(),
-            args,
-        )
+    fn try_vapor_command(&self, args: &[&str]) -> Result<Vec<String>, &'static str> {
+        pane_command(sibling().as_deref(), self.daemon_url.as_deref(), args)
     }
 
     fn recovery_view(&self, block: &str) -> Option<View> {
@@ -409,25 +399,55 @@ fn parse_block_root_pid(reply: &str) -> Result<Option<u32>, String> {
 
 const UPDATE: &str =
     "Vapor couldn't find a working copy of vapor beside the daemon. Run vapor update.";
+const RESTART: &str = "Vapor and the daemon have different versions. Run vapor daemon restart.";
+const SLOW: &str = "Vapor didn't report its version in time. Try again.";
+
+pub(crate) fn program_unavailable(why: &str) -> bool {
+    matches!(why, UPDATE | RESTART | SLOW)
+}
 
 fn sibling() -> Option<PathBuf> {
-    Some(env::current_exe().ok()?.parent()?.join("vapor"))
+    Some(
+        vapor_os::update::running_program()
+            .ok()?
+            .parent()?
+            .join("vapor"),
+    )
+}
+
+fn program_name(path: Option<&Path>) -> Result<&str, &'static str> {
+    path.and_then(Path::to_str)
+        .filter(|name| !name.is_empty())
+        .ok_or(UPDATE)
+}
+
+fn pane_command(
+    path: Option<&Path>,
+    url: Option<&str>,
+    args: &[&str],
+) -> Result<Vec<String>, &'static str> {
+    Ok(vapor(program_name(path)?.to_owned(), None, url, args))
 }
 
 fn checked_wrapper(path: &Path) -> Result<String, &'static str> {
-    let program = path.to_str().ok_or(UPDATE)?;
     let start = Instant::now();
+    check_version(path, || start.elapsed() >= REX_QUERY_DEADLINE)
+}
+
+fn check_version(path: &Path, expired: impl FnMut() -> bool) -> Result<String, &'static str> {
+    let program = program_name(Some(path))?;
     let reply =
-        vapor_os::command_output::capture(Command::new(path).arg("--version"), 1024, || {
-            start.elapsed() >= REX_QUERY_DEADLINE
-        })
-        .map_err(|_| UPDATE)?;
+        vapor_os::command_output::capture(Command::new(path).arg("--version"), 1024, expired)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::TimedOut => SLOW,
+                _ => UPDATE,
+            })?;
     if !reply.status.success() {
         return Err(UPDATE);
     }
     if String::from_utf8_lossy(&reply.stdout).trim() != concat!("vapor ", env!("CARGO_PKG_VERSION"))
     {
-        return Err("Vapor and the daemon have different versions. Run vapor daemon restart.");
+        return Err(RESTART);
     }
     Ok(program.to_owned())
 }
@@ -533,6 +553,72 @@ mod tests {
         assert!(check().unwrap_err().contains("vapor daemon restart"));
         install(env!("CARGO_PKG_VERSION"));
         assert_eq!(check().unwrap(), program.to_str().unwrap());
+        let slow = check_version(&program, || true).unwrap_err();
+        assert!(slow.contains("in time"), "{slow}");
+        assert!(!slow.contains("update"));
+        assert!(program_unavailable(slow));
+    }
+
+    #[test]
+    fn a_pane_without_a_program_refuses_with_a_way_to_repair_it() {
+        for path in [None, Some(Path::new(""))] {
+            for args in [&["--here"][..], &["harness", "login", "claude"]] {
+                assert_eq!(pane_command(path, None, args), Err(UPDATE));
+            }
+        }
+    }
+
+    /// Second look at start-fixes. Between an update and the daemon's restart, the running
+    /// daemon's own release still has the program that belongs to it.
+    #[cfg(unix)]
+    #[test]
+    fn second_look_an_update_leaves_the_running_daemon_its_own_wrapper() {
+        use std::os::unix::fs::symlink;
+        const HOME: &str = "VAPOR_TEST_SECOND_LOOK";
+        const NAME: &str = "second_look_an_update_leaves_the_running_daemon_its_own_wrapper";
+        if let Some(home) = env::var_os(HOME) {
+            let share = PathBuf::from(home).join(".local/share/vapor");
+            // The daemon does this when it starts. Then the next release is installed.
+            vapor_os::update::running_program().unwrap();
+            let next = Path::new("versions/0.8.1");
+            vapor_os::update::replace_with_symlink(next, &share.join("current")).unwrap();
+            let own = share.join("versions/0.8.0/vapor").canonicalize().unwrap();
+            assert_eq!(sibling().unwrap().canonicalize().unwrap(), own);
+            return;
+        }
+        // The folders as scripts/install.sh leaves them.
+        let home = tempfile::tempdir().unwrap();
+        let share = home.path().join(".local/share/vapor");
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for version in ["0.8.0", "0.8.1"] {
+            let folder = share.join("versions").join(version);
+            std::fs::create_dir_all(&folder).unwrap();
+            let script = format!("#!/bin/sh\necho vapor {version}\n");
+            vapor_test_support::write_executable(folder.join("vapor"), script, 0o755);
+        }
+        let daemon = share.join("versions/0.8.0/vapord");
+        vapor_test_support::copy_executable(env::current_exe().unwrap(), daemon);
+        symlink("versions/0.8.0", share.join("current")).unwrap();
+        for program in ["vapor", "vapord"] {
+            symlink(share.join("current").join(program), bin.join(program)).unwrap();
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let ran = Command::new(bin.join("vapord"))
+            .args(["--exact", &format!("{module}::{NAME}"), "--nocapture"])
+            .env("HOME", home.path())
+            .env(HOME, home.path())
+            .env_remove("XDG_DATA_HOME")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = [&ran.stdout[..], &ran.stderr[..]].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(
+            ran.status.success() && said.contains("1 passed"),
+            "{}: {said}",
+            ran.status
+        );
     }
 
     #[test]
@@ -551,14 +637,8 @@ mod tests {
 
     #[test]
     fn a_panes_command_names_the_daemon_and_no_session() {
-        let command = |url| {
-            vapor(
-                sibling().unwrap_or_default().to_string_lossy().into_owned(),
-                None,
-                url,
-                &["harness", "login", "claude"],
-            )
-        };
+        let command =
+            |url| pane_command(sibling().as_deref(), url, &["harness", "login", "claude"]).unwrap();
         let own = command(Some("http://127.0.0.1:1"));
         assert_eq!(
             own[..2],

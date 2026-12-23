@@ -37,6 +37,32 @@ pub(super) struct LimitLatch {
     pub(super) redeemed: bool,
     /// The Enters sent to the client when the latch was set.
     pub(super) enters_at: u64,
+    /// Why the session did not move, as reported so far.
+    pub(super) missed: Vec<SwitchMissedWhy>,
+}
+
+impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    /// Reports that the session stays at a limit it has reported. It tries again until it
+    /// has moved, so each reason counts once per limit.
+    pub(super) fn switch_missed(
+        &self,
+        active: &LivePty,
+        limit: &mut LimitLatch,
+        why: SwitchMissedWhy,
+    ) {
+        if !limit.reported || limit.missed.contains(&why) {
+            return;
+        }
+        limit.missed.push(why);
+        self.emit_event(PoolEvent::SwitchMissed(SwitchMissed {
+            session_id: self.config.session_id.clone(),
+            account_id: active.account.id.clone(),
+            provider: active.provider,
+            to_account: self.tried.borrow().clone(),
+            why,
+            at_secs: now_secs(),
+        }));
+    }
 }
 
 impl Park {
@@ -183,6 +209,7 @@ impl LimitLatch {
 
 impl FailureReader {
     pub(super) fn read_with_len(&mut self, last_output: Instant) -> Option<(TurnFailure, u64)> {
+        self.reading = false;
         let path = self.resolve_path(last_output)?;
         let revision = stage::TranscriptRevision::read(&path).ok()?;
         let len = revision.watermark.byte_len;
@@ -191,12 +218,14 @@ impl FailureReader {
         {
             return failure.clone().map(|f| (f, len));
         }
-        let tail = read_turn_tail(self.provider, &path).ok()?;
+        let tail = read_turn_tail(self.provider, &path);
+        self.reading = tail.as_ref().is_err_and(needs_another_look);
+        let tail = tail.ok()?;
         let failure = tail
             .for_failure()
-            .and_then(|records| self.parse_failure(records))
+            .and_then(|records| self.parse_session_failure(records))
             .filter(|failure| {
-                failure.kind == FailureKind::UsageLimit || tail.for_automation().is_some()
+                failure.kind != FailureKind::Transient || tail.for_automation().is_some()
             });
         // A writer can replace or truncate and regrow the file while
         // preserving both length and mtime. Do not cache a moving read.
@@ -208,13 +237,24 @@ impl FailureReader {
     }
 
     pub(super) fn parse_failure(&self, tail: &str) -> Option<TurnFailure> {
-        if self.provider == ProviderKind::Claude {
-            let (id, _) = self.claude_session()?;
-            return claude_session_failure(tail, &id);
+        self.parse_session_failure(tail)
+            .filter(|f| f.kind != FailureKind::Unrecognized)
+    }
+
+    fn parse_session_failure(&self, tail: &str) -> Option<TurnFailure> {
+        let session = match self.provider {
+            ProviderKind::Claude => Some(self.claude_session()?.0),
+            _ => None,
+        };
+        let failure = session_failure(self.provider, tail, session.as_deref())?;
+        if self.provider == ProviderKind::Antigravity
+            && failure.kind.login_blocked()
+            && !tail.ends_with('\n')
+        {
+            return None;
         }
-        let failure = parse_provider_failure(self.provider, tail)?;
         if self.provider == ProviderKind::Codex
-            && failure.kind == FailureKind::Transient
+            && !failure.kind.can_move()
             && vapor_providers::codex::turn_status(tail).waiting()
         {
             return None;

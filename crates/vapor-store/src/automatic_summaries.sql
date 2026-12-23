@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS automatic_summaries (
 );
 CREATE TABLE IF NOT EXISTS automatic_summary_queue (
     host TEXT NOT NULL, task TEXT NOT NULL, seq INTEGER NOT NULL, due INTEGER NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(host,task)
+    attempts INTEGER NOT NULL DEFAULT 0, queued INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(host,task)
 );
 CREATE INDEX IF NOT EXISTS automatic_summary_due ON automatic_summary_queue(host,due,seq);
 
@@ -21,8 +21,8 @@ CREATE TABLE IF NOT EXISTS automatic_summary_options (
     last_generated INTEGER NOT NULL DEFAULT 0, last_issue TEXT NOT NULL DEFAULT ''
 );
 
--- Destinations are a separate, revision-bound permission. Older hosts see
--- an unknown source sentinel and cannot silently discard that permission.
+-- Destinations require the same revision as the source. The session screen
+-- keeps source 'all' so 0.7.85 can use Claude without reading the new list.
 CREATE TABLE IF NOT EXISTS automatic_summary_fallbacks (
     host TEXT PRIMARY KEY, epoch INTEGER NOT NULL, destinations TEXT NOT NULL
 );

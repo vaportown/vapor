@@ -3,12 +3,14 @@
 
 //! A made-up day, for the `look` example and for tests. Nothing in it is real.
 
+use vapor_core::codes::codes;
 use vapor_proto::home::{
     Answer, Change, Changed, Chapter, Choice, Client, Curve, Effort, FIVE_HOURS, Family, Group,
     Home, LogKind, LogLine, Login, LoginState, Mission, MissionState, Model, ModelRow, Need,
     NeedKind, Outlook, Place, Recent, Reply, Rex, Role, Room, Secs, Session, SessionState, Target,
     Window,
 };
+use vapor_proto::settings::{Quality, QualityRow, Row, Setting, Settings};
 
 /// Thursday, 24 December 2026, 3:20pm UTC.
 pub const NOW: Secs = MIDNIGHT + 15 * HOUR + 20 * MINUTE;
@@ -188,6 +190,7 @@ pub fn quiet() -> Home {
         to_claim: 0,
     };
     home.models = models();
+    home.settings = settings();
     home.choices.default.folder = Some("/src/api".into());
     home.choices.folders = vec!["/src/api".into(), "/src/site".into()];
     home.choices.recent = [
@@ -199,6 +202,7 @@ pub fn quiet() -> Home {
     .map(|(family, effort)| Choice {
         target: Target::Model(family),
         effort: Some(effort),
+        ultra: false,
         folder: None,
     })
     .collect();
@@ -212,6 +216,55 @@ pub fn first_run() -> Home {
         rex: Rex::Connected,
         ..Home::empty()
     }
+}
+
+/// All of it is on, and the person kept the list.
+fn settings() -> Settings {
+    let on = |setting| Row {
+        setting,
+        on: true,
+        note: None,
+        fixed: None,
+    };
+    Settings {
+        confirmed: true,
+        rows: Setting::ALL.map(on).into(),
+        quality: Some(QualityRow {
+            value: Quality::Best,
+            fixed: None,
+            best: "Opus and Astra max, Neon xhigh".into(),
+            balanced: "Opus, Astra, and Neon at medium".into(),
+            saved: None,
+            note: None,
+        }),
+    }
+}
+
+/// The first login is there, and nobody has seen the list of what Vapor does by itself.
+pub fn defaults() -> Home {
+    let mut home = quiet();
+    home.settings.confirmed = false;
+    home
+}
+
+/// The busy day of somebody who turned a few things off, and whose service was started without
+/// one more.
+pub fn careful() -> Home {
+    let mut home = busy();
+    if let Some(quality) = &mut home.settings.quality {
+        quality.value = Quality::Balanced;
+    }
+    for row in &mut home.settings.rows {
+        match row.setting {
+            Setting::ClaimResets => {
+                let why = "VAPOR_AUTO_CLAIM_RESET turns this off in the Vapor service.";
+                (row.on, row.fixed) = (false, Some(why.into()));
+            }
+            Setting::SwitchLogins => row.on = false,
+            _ => {}
+        }
+    }
+    home
 }
 
 fn sessions() -> (Vec<Session>, Vec<Chapter>) {
@@ -326,6 +379,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                     login: Some(login(family.client()).into()),
                     launch: None,
                     cut_off: false,
+                    uses_current_settings: false,
                     branch: match (i, state) {
                         (_, Closed) => None,
                         (0, _) => Some("fix-upload-lock".into()),
@@ -378,6 +432,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                 login: Some(login(Client::Claude).into()),
                 launch: None,
                 cut_off: false,
+                uses_current_settings: false,
                 branch: Some("main".into()),
             });
         }
@@ -439,6 +494,7 @@ fn needs() -> Vec<Need> {
                 id: (*id).into(),
                 label: (*label).into(),
                 covers: None,
+                opens: false,
             })
             .collect()
     };
@@ -490,8 +546,11 @@ fn needs() -> Vec<Need> {
                 mission: None,
                 text: text.into(),
                 detail: None,
+                held: None,
+                care: false,
                 reply,
                 since: session.updated,
+                until: None,
                 seen: "1".into(),
             })
         })
@@ -567,6 +626,11 @@ fn missions() -> Vec<Mission> {
                     ]
                 },
                 updated,
+                code: String::new(),
+                fuel: None,
+                limit: None,
+                models: Vec::new(),
+                every: None,
             }
         })
         .collect()
@@ -659,7 +723,7 @@ fn logins() -> Vec<Login> {
         (Antigravity, "A", Parked, 87, (6, 9), (100, 0), 0, 0),
     ];
     let rows = rows.into_iter();
-    rows.map(|(client, name, state, left, week, five, speed, sessions)| {
+    let logins = rows.map(|(client, name, state, left, week, five, speed, sessions)| {
         let window = |name: &str, left, resets, only| Window {
             name: name.into(),
             left,
@@ -683,6 +747,7 @@ fn logins() -> Vec<Login> {
             id,
             client,
             name: format!("{} {name}", client.name()),
+            code: String::new(),
             plan: plan(client).map(Into::into),
             state,
             windows,
@@ -703,8 +768,21 @@ fn logins() -> Vec<Login> {
             week: Some(week_of(left, resets, speed.unwrap_or(0), works)),
             day: soon.map(|resets| day_of(five.0, resets)),
         }
-    })
-    .collect()
+    });
+    with_codes(logins.collect())
+}
+
+/// Gives each login the code that the daemon would give it.
+fn with_codes(mut logins: Vec<Login>) -> Vec<Login> {
+    let all = logins.clone();
+    let codes = codes(
+        all.iter()
+            .map(|l| (l.client, l.id.as_str(), l.name.as_str())),
+    );
+    for login in &mut logins {
+        login.code = codes[login.id.as_str()].clone();
+    }
+    logins
 }
 
 /// A week that someone uses by day: what was left over the last five days, and what the speed
@@ -839,7 +917,9 @@ fn models() -> Vec<ModelRow> {
                         (_, Family::Astra) => {
                             vec![Low, Medium, High, Xhigh, Persistent, Max, Ultra]
                         }
-                        _ => vec![Low, Medium, High, Xhigh, Max],
+                        (_, Family::Carbon) => vec![Low, Medium, High],
+                        (Client::Antigravity, _) => vec![Low, Medium, High, Xhigh],
+                        _ => vec![Low, Medium, High, Xhigh, Max, Ultra],
                     },
                     room: if client == Client::Antigravity {
                         Room::UsedUp {

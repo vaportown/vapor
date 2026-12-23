@@ -163,6 +163,14 @@ pub(crate) fn found(
     title.tap = Some(open(session));
     let mut rows = vec![title];
     rows.extend(name.map(row));
+    if session.uses_current_settings {
+        let note = "Runs with your settings. Vapor 0.7.85 didn't keep this session's own.";
+        rows.extend(
+            wrap(note, under(cx), 0)
+                .into_iter()
+                .map(|line| words(Tone::Text, line)),
+        );
+    }
     rows.extend(facts(session, home, under(cx)));
     let about = if chapters.is_empty() {
         let subtitle = subtitle(session, home, cx, 3, Tone::Text).into_iter();
@@ -690,7 +698,7 @@ fn is_words(moment: &Moment) -> bool {
 // ---- Above the record, in the preview ----
 
 pub(crate) fn launch_line(session: &Session, home: &Home) -> Option<String> {
-    let ran = session.launch.as_ref()?;
+    let ran = session.launch.as_ref().filter(|ran| ran.changed)?;
     let mut words = ran.line();
     if let Some(id) = session
         .login

@@ -97,7 +97,8 @@ USAGE:
       Renew a Claude Code sign-in before it expires: Vapor runs `claude auth login`,
       opens the authorize page in the harness's Vapor Browser profile, and clicks
       Authorize when the page shows the harness's own email. With Renew sign-ins on,
-      Vapor tries this within 3 days of expiry. See
+      Vapor tries a week before the latest end date or a day before the earliest,
+      whichever comes first. See
       https://github.com/vaportown/vapor/blob/main/docs/harness-sign-in.md
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
   vapor daemon start | restart [--force] | stop | uninstall | status

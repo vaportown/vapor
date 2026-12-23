@@ -16,10 +16,10 @@ use crate::view::{
 };
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
-    Given, Home, HomeReply, HomeRequest, Moment, Need, NeedKind, Reply, Secs, SessionState,
+    Given, Home, HomeReply, HomeRequest, Moment, Need, NeedKind, Refusal, Reply, Secs, SessionState,
 };
 
 /// The daemon's name for an answer in the person's own words.
@@ -37,11 +37,16 @@ const INDENT: u16 = 2;
 const WAIT: usize = 8;
 /// What an empty field for an answer says.
 const HINT: &str = "Write an answer";
+pub(crate) const FINISHED: &str = "finished";
+pub(crate) const NOTICE: &str = "It no longer waits for an answer. Esc closes this.";
+const CLOSE_FINISHED: &str = "close-finished";
 /// Rows of a written answer that show at once.
 const WRITTEN: u16 = 4;
 /// An answer that went out hides its item for this many seconds at most. The daemon takes the
 /// item away long before, and an item must never stay hidden when it still waits.
 const HIDE: Secs = 10;
+/// After an answer that opened a window. Without it, the item looks as if nothing had happened.
+const GOES_ON: &str = "The item goes away when it's done.";
 
 #[derive(Debug, Default)]
 pub struct Queue {
@@ -65,22 +70,41 @@ pub struct Queue {
     /// What is typed goes to the answer.
     writing: bool,
     written: HashMap<(String, String), Field>,
-    /// Keep the title and the open field when a question changes or goes away.
-    /// This field no longer belongs to any request, even if its ID returns.
+    /// Titles of refused answers that can still be tried again. The update
+    /// that removes the question may be waiting for a pause in the typing.
+    refused: HashMap<(String, String), String>,
     from: String,
-    finished: Option<Field>,
+    /// An open field or a refused answer stays with its old title. More than one
+    /// answer can come back while the person is still reading the first.
+    finished: VecDeque<(String, Field)>,
     sent: Vec<Sent>,
     /// Items that the person put off here, in this order, and their versions.
     later: Vec<(String, String)>,
 }
 
+/// The place in an answer survives even if the next program cannot read the old feed.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Place {
+    version: (String, String),
+    from: String,
+    on: Option<usize>,
+    page: Option<(usize, u16)>,
+    writing: bool,
+    open: bool,
+}
+
 /// An item that was answered here.
 #[derive(Debug)]
 struct Sent {
-    id: String,
-    seen: String,
+    version: (String, String),
     from: String,
     until: Secs,
+    /// It opens the window where the person goes on, and the item stays.
+    opens: bool,
+    /// If the question disappears before the reply, keep the original field
+    /// here. The outgoing text can also contain labels of ticked choices.
+    awaiting_text_reply: bool,
+    field: Option<Field>,
 }
 
 /// What the person can do with an item.
@@ -204,6 +228,12 @@ fn ticks(need: &Need, answer: usize) -> bool {
 /// Names the item's version too, so that a tap never answers words that were not there.
 fn target(choice: Choice, need: &Need) -> String {
     format!("{choice:?} {}", key(need))
+}
+
+/// Whether this answer opens the window where the person goes on.
+fn opens(need: &Need, given: &Given) -> bool {
+    matches!((&need.reply, given), (Reply::One { answers }, Given::One(id))
+        if answers.iter().any(|answer| answer.opens && answer.id == *id))
 }
 
 /// What the answer at this place says.
@@ -462,11 +492,36 @@ fn ask(request: HomeRequest) -> Did {
 }
 
 impl Queue {
+    /// Before the first feed, the answer can take more words but cannot go out.
+    fn waiting(&self, home: &Home) -> Option<&(String, String)> {
+        self.at
+            .as_ref()
+            .filter(|_| self.writing && home.needs.is_empty())
+    }
+
+    fn waiting_field(&mut self, home: &Home) -> Option<&mut Field> {
+        let at = self.waiting(home)?.clone();
+        Some(self.written.entry(at).or_default())
+    }
+
+    /// A late refusal waits its turn behind the field that has the cursor.
+    fn finished(&self) -> Option<&(String, Field)> {
+        self.finished.front().filter(|_| !self.writing || self.rest)
+    }
+
+    fn finished_field(&mut self) -> Option<&mut Field> {
+        self.finished()?;
+        self.finished.front_mut().map(|(_, field)| field)
+    }
+
+    /// Whether the daemon has an answer to this item that `opens` a window, or one that doesn't.
+    fn is_sent(&self, need: &Need, opens: bool, cx: &Cx) -> bool {
+        let mut sent = self.sent.iter();
+        sent.any(|s| s.opens == opens && is(need, &s.version) && cx.now < s.until)
+    }
+
     fn items<'a>(&self, home: &'a Home, cx: &Cx) -> Vec<&'a Need> {
-        let hidden = |need: &Need| {
-            let mut sent = self.sent.iter();
-            sent.any(|s| s.id == need.id && s.seen == need.seen && cx.now < s.until)
-        };
+        let hidden = |need: &Need| self.is_sent(need, false, cx);
         let mut items: Vec<_> = home.needs.iter().filter(|need| !hidden(need)).collect();
         // Those that nobody put off have no place there, and that comes first.
         items.sort_by_key(|need| self.later.iter().position(|v| is(need, v)));
@@ -497,7 +552,10 @@ impl Queue {
     }
 
     fn ticks(&self, need: &Need) -> &[usize] {
-        self.ticked.get(&version(need)).map_or(&[], Vec::as_slice)
+        self.ticked
+            .get(&version(need))
+            .filter(|picks| picks.iter().all(|&n| ticks(need, n)))
+            .map_or(&[], Vec::as_slice)
     }
 
     fn shown<'a>(&self, need: &'a Need, home: &Home, cx: &Cx) -> Shown<'a> {
@@ -608,13 +666,23 @@ impl Queue {
             return Did::And(Then::Say("Read these rows first.".into()));
         }
         let need = shown.need;
+        let opens = opens(need, &given);
+        if opens && self.is_sent(need, true, cx) {
+            return Did::Done;
+        }
+        let version = version(need);
+        self.refused.remove(&version);
         self.sent.push(Sent {
-            id: need.id.clone(),
-            seen: need.seen.clone(),
+            version,
             from: need.from.clone(),
             until: cx.now + HIDE,
+            opens,
+            awaiting_text_reply: matches!(given, Given::Text(_)),
+            field: None,
         });
-        self.stand(self.next(cx), home, cx);
+        if !opens {
+            self.stand(self.next(cx), home, cx);
+        }
         ask(HomeRequest::Answer {
             need: need.id.clone(),
             seen: need.seen.clone(),
@@ -665,13 +733,7 @@ impl Queue {
                 };
                 return self.send(shown, given, home, cx);
             }
-            Choice::Later => {
-                self.later.retain(|(id, _)| *id != need.id);
-                self.later.push(version(need));
-                self.stand(self.next(cx), home, cx);
-                let need = need.id.clone();
-                return ask(HomeRequest::Later { need });
-            }
+            Choice::Later => return Did::And(self.put_off(need, home, cx)),
             Choice::Open => {
                 if let Some(session) = session(need) {
                     return ask(HomeRequest::Open {
@@ -682,6 +744,18 @@ impl Queue {
             }
         }
         Did::Done
+    }
+
+    /// The item goes behind all the others.
+    fn put_off(&mut self, need: &Need, home: &Home, cx: &Cx) -> Then {
+        if self.items(home, cx).len() < 2 {
+            return Then::Say("Nothing else needs you.".into());
+        }
+        self.later.retain(|(id, _)| *id != need.id);
+        self.later.push(version(need));
+        self.stand(self.next(cx), home, cx);
+        let need = need.id.clone();
+        Then::Ask(HomeRequest::Later { need })
     }
 
     /// The choices of an item, and the field for a written answer. `here` is whether the
@@ -800,15 +874,36 @@ impl Queue {
 impl Part for Queue {
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let cx = &under(cx);
-        if let Some(field) = &self.finished {
-            let name = "finished";
-            let mut lines = vec![Line::new(name, vec![Piece::new(Tone::Title, &self.from)])];
-            let notice = "It no longer waits for an answer. Esc closes this.";
-            for text in wrap(notice, cx.width.into(), 0) {
-                lines.push(Line::new(name, vec![Piece::new(Tone::Dim, text)]));
-            }
+        if let Some(at) = self.waiting(home) {
+            let mut lines = vec![Line::new(
+                "waiting",
+                vec![Piece::new(Tone::Title, &self.from)],
+            )];
+            let empty = Field::default();
+            let field = self.written.get(at).unwrap_or(&empty);
             lines.extend(field.lines(
-                name,
+                "waiting",
+                HINT,
+                &Cx {
+                    rows: WRITTEN,
+                    ..*cx
+                },
+            ));
+            return lines;
+        }
+        if let Some((from, field)) = self.finished() {
+            let close = |key: &str, piece| Line {
+                tap: Some(Tap(CLOSE_FINISHED.into())),
+                ..Line::new(key, vec![piece])
+            };
+            let mut lines = vec![close(FINISHED, Piece::new(Tone::Title, from))];
+            for text in wrap(NOTICE, cx.width.into(), 0) {
+                lines.push(close(FINISHED, Piece::new(Tone::Dim, text)));
+            }
+            // The last row tells the person what Esc does.
+            lines.last_mut().unwrap().asks = true;
+            lines.extend(field.lines(
+                FINISHED,
                 HINT,
                 &Cx {
                     rows: WRITTEN,
@@ -821,7 +916,7 @@ impl Part for Queue {
             let waiting = self.items(home, cx).len();
             if waiting > 0 {
                 let count = Piece::new(Tone::Text, needs_you(waiting, ""));
-                lines.extend([Line::blank(), Line::new("rest", vec![count])]);
+                lines.extend([Line::blank(), close("rest", count)]);
             }
             return lines;
         }
@@ -921,10 +1016,27 @@ impl Part for Queue {
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         let cx = &under(cx);
-        if let Some(field) = &mut self.finished {
+        if let Some(field) = self.waiting_field(home) {
             if key == Key::plain(Code::Esc) {
-                self.finished = None;
-                self.stand(self.next(cx), home, cx);
+                return Did::Pass;
+            }
+            field.key(
+                key,
+                &Cx {
+                    rows: WRITTEN,
+                    ..*cx
+                },
+            );
+            return Did::Done;
+        }
+        if let Some(field) = self.finished_field() {
+            if key == Key::plain(Code::Esc) {
+                self.finished.pop_front();
+                if self.finished.is_empty() {
+                    self.stand(self.next(cx), home, cx);
+                    // Esc from the prompt leaves the cursor there.
+                    self.writing &= cx.focused;
+                }
             } else {
                 field.key(
                     key,
@@ -988,6 +1100,12 @@ impl Part for Queue {
         if key.ctrl || key.alt {
             return Did::Pass;
         }
+        if let Code::Char('l' | 'L') = key.code {
+            let then = self.put_off(need, home, cx);
+            // The next letter can be part of the same word, so it can't go into a field.
+            self.writing = false;
+            return Did::Letter(Some(then));
+        }
         let last = shown.choices.len() - 1;
         let to = |on| (Some(on), false);
         match (key.code, self.reads(&shown, cx)) {
@@ -1021,8 +1139,17 @@ impl Part for Queue {
         Did::Done
     }
 
+    fn take_back(&mut self, asked: Option<&HomeRequest>, _home: &Home, _cx: &Cx) {
+        if let Some(HomeRequest::Later { need }) = asked {
+            self.later.retain(|(id, _)| id != need);
+        }
+    }
+
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
-        if self.finished.is_some() {
+        if self.finished().is_some() {
+            if tap.0 == CLOSE_FINISHED {
+                return self.key(Key::plain(Code::Esc), home, cx);
+            }
             return Did::Done;
         }
         let cx = &under(cx);
@@ -1070,9 +1197,15 @@ impl Part for Queue {
             rows: WRITTEN,
             ..under(cx)
         };
-        if let Some(field) = &mut self.finished {
+        if let Some(field) = self.waiting_field(home) {
             field.tap(tap, cell, &drawn);
             return Did::Done;
+        }
+        if let Some(field) = self.finished_field() {
+            if field.tap(tap, cell, &drawn) {
+                return Did::Done;
+            }
+            return self.tap(tap, home, cx);
         }
         for (index, need) in self.items(home, cx).into_iter().enumerate() {
             let own = format!(" {}", key(need));
@@ -1094,7 +1227,11 @@ impl Part for Queue {
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
-        if let Some(field) = &mut self.finished {
+        if let Some(field) = self.waiting_field(home) {
+            field.paste(text);
+            return Did::Done;
+        }
+        if let Some(field) = self.finished_field() {
             field.paste(text);
             return Did::Done;
         }
@@ -1115,7 +1252,7 @@ impl Part for Queue {
     }
 
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
-        if self.finished.is_some() {
+        if self.finished().is_some() {
             return;
         }
         let cx = &under(cx);
@@ -1134,7 +1271,7 @@ impl Part for Queue {
     }
 
     fn open(&self) -> bool {
-        self.open || self.page.is_some()
+        self.open || self.page.is_some() || self.finished().is_some()
     }
 
     fn was_in_view(&mut self, key: &str, nth: usize) {
@@ -1148,8 +1285,6 @@ impl Part for Queue {
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
         let needs = &home.needs;
-        self.sent
-            .retain(|s| needs.iter().any(|n| n.id == s.id && n.seen == s.seen));
         self.later.retain(|v| needs.iter().any(|n| is(n, v)));
         self.ticked.retain(|v, _| needs.iter().any(|n| is(n, v)));
         let is_of = |need: &Need, rows: &str| {
@@ -1168,14 +1303,36 @@ impl Part for Queue {
         let same = selected.filter(|&index| self.is_at(items[index]));
         if self.writing
             && !self.rest
-            && self.finished.is_none()
             && let Some(at) = &self.at
             && !same.is_some_and(|i| choices(items[i], true).contains(&Choice::Write))
         {
-            self.finished = Some(self.written.remove(at).unwrap_or_default());
+            self.writing = false;
+            let field = self.written.remove(at).unwrap_or_default();
+            self.finished
+                .push_front((std::mem::take(&mut self.from), field));
         }
+        self.sent.retain_mut(|sent| {
+            if needs.iter().any(|n| is(n, &sent.version)) {
+                return true;
+            }
+            if sent.awaiting_text_reply && sent.field.is_none() {
+                sent.field = self.written.remove(&sent.version);
+            }
+            sent.field.is_some()
+        });
+        self.refused.retain(|v, from| {
+            if needs.iter().any(|n| is(n, v)) {
+                return true;
+            }
+            if let Some(field) = self.written.remove(v)
+                && !field.is_empty()
+            {
+                self.finished.push_back((std::mem::take(from), field));
+            }
+            false
+        });
         self.written.retain(|v, _| needs.iter().any(|n| is(n, v)));
-        if self.finished.is_some() {
+        if self.finished().is_some() {
             return;
         }
         self.rest &= self.reach(&items, home, cx).len() < items.len();
@@ -1198,30 +1355,116 @@ impl Part for Queue {
     }
 
     fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, _cx: &Cx) -> Did {
-        let HomeReply::Refused { say, .. } = reply else {
+        let sent = match to {
+            HomeRequest::Answer { need, seen, given } => self.sent.iter().position(|sent| {
+                (&sent.version.0, &sent.version.1) == (need, seen)
+                    && sent.awaiting_text_reply == matches!(given, Given::Text(_))
+            }),
+            _ => None,
+        };
+        let HomeReply::Refused { why, say } = reply else {
+            if let Some(index) = sent {
+                if self.sent[index].opens {
+                    self.sent.remove(index);
+                    return Did::And(Then::Say(GOES_ON.into()));
+                }
+                if self.sent[index].field.is_some() {
+                    self.sent.remove(index);
+                } else {
+                    self.sent[index].awaiting_text_reply = false;
+                }
+            }
             return Did::Done;
         };
-        let (HomeRequest::Answer { need: id, .. } | HomeRequest::Later { need: id }) = to else {
-            return Did::And(Then::Say(say));
+        // A refusal belongs to the version we sent, even if its ID has been reused.
+        let say = if let Some(index) = sent {
+            let sent = self.sent.remove(index);
+            let message = format!("{}: {say}", sent.from);
+            if sent.awaiting_text_reply {
+                let ended = matches!(why, Refusal::Gone | Refusal::Changed);
+                // A field already taken out of the list stays with the old question.
+                if !ended && sent.field.is_none() && home.needs.iter().any(|n| is(n, &sent.version))
+                {
+                    self.refused.insert(sent.version, sent.from);
+                } else if let Some(field) =
+                    sent.field.or_else(|| self.written.remove(&sent.version))
+                {
+                    if self.at.as_ref() == Some(&sent.version) {
+                        self.writing = false;
+                    }
+                    self.finished.push_back((sent.from, field));
+                }
+            }
+            message
+        } else if let HomeRequest::Later { need } = to {
+            self.later.retain(|(id, _)| id != need);
+            match home.needs.iter().find(|n| n.id == *need) {
+                Some(n) => format!("{}: {say}", n.from),
+                None => say,
+            }
+        } else {
+            say
         };
-        // The person may be at another item by now.
-        let sent = self.sent.iter().find(|s| s.id == *id).map(|s| &s.from);
-        let from = sent.or_else(|| home.needs.iter().find(|n| n.id == *id).map(|n| &n.from));
-        let say = from.map_or_else(|| say.clone(), |from| format!("{from}: {say}"));
-        self.sent.retain(|s| s.id != *id);
-        self.later.retain(|(later, _)| later != id);
         Did::And(Then::Say(say))
     }
 
-    /// Only the person's own words. A request may hold secrets, and stays in memory.
+    /// Keep the field and its title. The body of a request can contain a secret.
     fn save(&self) -> Value {
         let written = self.written.iter().filter(|(_, field)| !field.is_empty());
-        written
+        let written: Value = written
             .map(|((id, seen), field)| (id.clone(), serde_json::json!([seen, field.save()])))
-            .collect()
+            .collect();
+        let place = self
+            .at
+            .as_ref()
+            .filter(|_| !self.rest && self.finished().is_none())
+            .map(|at| Place {
+                version: at.clone(),
+                from: self.from.clone(),
+                on: self.on,
+                page: self.page,
+                writing: self.writing,
+                open: self.open,
+            });
+        if place.is_none() && self.finished.is_empty() && self.ticked.is_empty() {
+            return written;
+        }
+        let finished: Vec<_> = self
+            .finished
+            .iter()
+            .map(|(title, field)| (title, field.save()))
+            .collect();
+        let ticked: Vec<_> = self.ticked.iter().collect();
+        serde_json::json!({ "written": written, "place": place, "finished": finished, "ticked": ticked })
     }
 
-    fn restore(&mut self, saved: Value) {
+    fn restore(&mut self, mut saved: Value) {
+        // Older screens saved just the map of drafts, with a pair for each ID.
+        if saved["written"].is_object() {
+            if let Ok(place) = serde_json::from_value::<Place>(saved["place"].take()) {
+                self.at = Some(place.version);
+                self.from = place.from;
+                self.on = place.on;
+                self.page = place.page;
+                self.writing = place.writing;
+                self.open = place.open;
+            }
+            if let Ok(fields) =
+                serde_json::from_value::<Vec<(String, Value)>>(saved["finished"].take())
+            {
+                for (title, saved) in fields {
+                    let mut field = Field::default();
+                    field.restore(saved);
+                    self.finished.push_back((title, field));
+                }
+            }
+            if let Ok(ticked) = serde_json::from_value::<Vec<_>>(saved["ticked"].take()) {
+                for (version, picks) in ticked {
+                    self.ticked.insert(version, picks);
+                }
+            }
+            saved = saved["written"].take();
+        }
         let Value::Object(saved) = saved else {
             return;
         };

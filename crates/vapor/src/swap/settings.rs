@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot;
 use vapor_os::private_file::{file_change_time, file_identity};
 use vapor_proto::settings::Saved;
+use vapor_providers::interrupted::CONTINUE_PROMPT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionSettings {
@@ -21,6 +22,7 @@ pub(crate) struct SessionSettings {
     // The old retry flag still permits a recap. The saved setting forbids any handoff text.
     pub handoff: bool,
     pub followup_turns: bool,
+    pub switch_logins: bool,
     pub copy_conversation: bool,
 }
 
@@ -95,12 +97,12 @@ impl Reader {
                 && approvals.auto_followup
                 && approvals.max_auto_followups > 0
                 && (auto || (limit == ApprovalMode::Auto && saved.confirmed.is_some()));
+            let switch_logins = saved.switch_logins.unwrap_or(true);
             SessionSettings {
                 approvals,
                 approve_folder: folder && auto,
-                copy_conversation: folder
-                    && !permissions.no_copy
-                    && saved.switch_logins.unwrap_or(true),
+                switch_logins,
+                copy_conversation: folder && !permissions.no_copy && switch_logins,
                 handoff,
                 continue_turns,
                 followup_turns,
@@ -191,6 +193,11 @@ impl RunnerConfig {
         // Eligibility travels with the session. The first client's actual mode
         // can change before a replacement or a reopen.
         self.native_auto_review &= reader.limit == ApprovalMode::Auto;
+        // The daemon gives a session that it opens again this sentence, whatever is set here.
+        let goes_on = self.initial_prompt.as_deref() == Some(CONTINUE_PROMPT);
+        if goes_on && !initial.continue_turns {
+            self.initial_prompt = None;
+        }
         self.approvals = initial.approvals.clone();
         self.settings = Some((reader, initial));
     }
@@ -319,6 +326,15 @@ impl LivePty {
         if self.skip_handoff {
             return Ok(false);
         }
+        self.allowed_during_switch(host, answer_query, |s| s.handoff)
+    }
+
+    pub(super) fn allowed_during_switch(
+        &mut self,
+        host: &mut impl std::io::Write,
+        answer_query: bool,
+        permits: impl Fn(&SessionSettings) -> bool,
+    ) -> Result<bool, String> {
         let Some(reader) = &self.settings else {
             return Ok(true);
         };
@@ -331,7 +347,7 @@ impl LivePty {
             Duration::from_secs(1),
             |_| {
                 match answer.try_recv() {
-                    Ok((settings, _)) => allowed = settings.handoff,
+                    Ok((settings, _)) => allowed = permits(&settings),
                     Err(oneshot::error::TryRecvError::Closed) => {}
                     Err(oneshot::error::TryRecvError::Empty) => return false,
                 }
@@ -516,6 +532,25 @@ mod tests {
             r#"{"continue-turns":false}"#,
         );
         assert!(!now(&session).handoff);
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn a_session_opened_again_goes_on_by_itself_only_when_the_person_lets_it() {
+        let home = home();
+        for (file, text, typed) in [
+            ("{}", CONTINUE_PROMPT, true),
+            (r#"{"continue-turns":false}"#, CONTINUE_PROMPT, false),
+            (r#"{"continue-turns":false}"#, "Fix the tests", true),
+        ] {
+            replace(&home.path().join(Saved::FILE), file);
+            let session = reader(home.path());
+            let initial = now(&session);
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+            config.initial_prompt = Some(text.into());
+            config.use_settings(session, initial);
+            assert_eq!(config.initial_prompt.is_some(), typed, "{file} {text}");
+        }
     }
 
     #[test]

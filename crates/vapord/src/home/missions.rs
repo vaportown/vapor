@@ -7,7 +7,7 @@
 //! `crate::missions`. This file reads, writes down what the person or a session asks for, and
 //! wakes that program.
 
-use super::actions::{self, NewSession};
+use super::actions::{self, NewSession, Started};
 use super::{No, Reply, models, usage};
 use crate::events_v2::Guard;
 use crate::http::PrivateJson;
@@ -19,8 +19,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
 use std::sync::Arc;
-use vapor_core::missions::{Manager, Stage, Worker as Hired, shown};
+use vapor_core::missions::{Manager, Stage, Worker as Hired, for_a_model, model_for, shown};
 use vapor_core::naming::title_from_intent;
+use vapor_core::secrets::redact_secrets;
 use vapor_proto::home::{
     Choice, Family, HomeReply, LogKind, LogLine, Mission, MissionAct, MissionState, Need, NeedKind,
     Refusal, Role, Secs, Session, SessionState, Target,
@@ -116,6 +117,15 @@ fn for_display(listed: &Listed) -> (std::borrow::Cow<'_, MissionRecord>, Manager
             mission.check_at = None;
         }
         mission.status_line = problem.text;
+    } else if mission.status == Status::Active
+        && let Some(why) = manager
+            .workers
+            .iter()
+            .filter(|w| w.holds_place())
+            .find_map(|w| w.weaker.as_ref())
+    {
+        let line = format!("{why} {}", mission.status_line);
+        mission.to_mut().status_line = line.trim_end().into();
     }
     (mission, manager)
 }
@@ -163,6 +173,11 @@ fn on_the_screen(
         waiting: waiting.take(LINES).collect(),
         log: listed.log.iter().rev().take(lines).map(line).collect(),
         updated: mission.updated,
+        code: String::new(),
+        fuel: None,
+        limit: None,
+        models: mission.models.clone(),
+        every: mission.every_secs,
     }
 }
 
@@ -273,6 +288,7 @@ pub(crate) async fn start(
             let choice = Choice {
                 target: Target::Mission,
                 effort: None,
+                ultra: false,
                 folder: Some(new.folder),
             };
             models::started(&daemon, &choice);
@@ -305,6 +321,7 @@ fn title(prompt: &str) -> String {
         .map(|l| l.trim_start_matches(['#', '-', '*', ' ', '\t']).trim())
         .find(|l| !l.is_empty())
         .unwrap_or("Mission");
+    let line = redact_secrets(line);
     let line: String = line.chars().filter(|c| !c.is_control()).collect();
     let Some((end, _)) = line.char_indices().nth(LONGEST) else {
         return line;
@@ -325,14 +342,40 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: MissionAct) -> Rep
 async fn set(state: &DaemonState, id: String, act: MissionAct) -> Result<(), No> {
     let daemon = state.clone();
     db(state, move |db, now| {
+        if act == MissionAct::CheckNow {
+            return check_now(db, &id, now);
+        }
         let starts = matches!(act, MissionAct::Resume | MissionAct::Reopen);
         usage::change_activity(&daemon, db, starts, || {
             db.set_mission(&daemon.host_id().0, &id, act, now)
         })
+        .map(drop)
     })
     .await?;
     changed(state);
     Ok(())
+}
+
+/// Moves the next check to now, so asking twice before it is one check. It writes nothing into
+/// the log, because the manager would answer that with a turn of its own.
+fn check_now(db: &VaporStore, id: &str, now: Secs) -> Result<(), String> {
+    for _ in 0..32 {
+        let found = db.managed_mission(id)?.ok_or("This mission is gone.")?;
+        let manager = Manager::decode(&found.manager)?;
+        match found.mission.status {
+            Status::Active if manager.turn.is_none() => {}
+            Status::Active => return Err("A check is already running.".into()),
+            Status::Paused => return Err("This mission is paused.".into()),
+            Status::Archived => return Err("This mission is archived.".into()),
+        }
+        // The manager takes over a time that it didn't write itself.
+        let its = [manager.check_at, found.mission.run_at];
+        let at = (0..=now).rev().find(|at| !its.contains(&Some(*at)));
+        if db.check_mission(id, found.mission.revision, at.unwrap_or(now))? {
+            return Ok(());
+        }
+    }
+    Err("The mission keeps changing. Try again.".into())
 }
 
 /// The session to open for `id`, which names a session or a mission. A mission stands for its
@@ -387,33 +430,42 @@ pub(crate) async fn fresh_chat(
         Ok((db.mission_log(&id, 20)?, found.mission))
     });
     let (log, mission) = found.await?;
+    let choice = mission_choice(state, &mission);
     let new = NewSession {
         key,
         prompt: chat_prompt(&mission, &log),
         title: Some(mission.title),
-        family: usual_model(state, &mission.models),
-        effort: models::choices(state).default.effort,
+        family: choice.family,
+        effort: choice.effort,
+        ultra: choice.ultra == Some(true),
         folder: mission.folder,
         mission: Some((mission.id, Role::Chat)),
     };
     actions::begin(state, new).await
 }
 
-fn usual_model(state: &DaemonState, allowed: &[Family]) -> Family {
-    let choices = models::choices(state);
-    let default = match choices.default.target {
-        Target::Model(family) => Some(family),
-        Target::Mission => choices.models.first().copied(),
-    };
-    model_for(allowed, default)
-}
-
-/// The person's own model, when the mission may use it.
-fn model_for(allowed: &[Family], default: Option<Family>) -> Family {
-    default
-        .filter(|family| allowed.is_empty() || allowed.contains(family))
-        .or(allowed.first().copied())
-        .unwrap_or(Family::Opus)
+/// Only the chat carries an Ultra choice for this mission. The person's
+/// default model and effort apply even when the picker shows a different login.
+pub(crate) fn mission_choice(state: &DaemonState, mission: &MissionRecord) -> Started {
+    let chat = mission.chat.as_deref().and_then(|id| state.get_task(id));
+    let chosen = chat.as_ref().and_then(Started::of).or_else(|| {
+        let saved = models::saved_start(state)?;
+        Some(Started::new(saved.family, saved.effort))
+    });
+    let usual = chosen.as_ref().map_or_else(
+        || {
+            let choices = models::choices(state);
+            match choices.default.target {
+                Target::Model(family) => vapor_core::choice::first_model(&choices, family.client()),
+                Target::Mission => choices.models.first().copied().unwrap_or(Family::Opus),
+            }
+        },
+        |start| start.family,
+    );
+    let family = model_for(&mission.models, Some(usual));
+    chosen
+        .filter(|start| start.family == family)
+        .unwrap_or_else(|| Started::new(family, None))
 }
 
 const CHAT: &str = "\
@@ -466,7 +518,7 @@ fn chat_prompt(mission: &MissionRecord, log: &[Entry]) -> String {
     if !log.is_empty() {
         prompt.push_str("The newest entries of the log:\n\n");
         for entry in log {
-            let (who, text) = (entry.by(&mission.id), start_of(&entry.text, WORDS));
+            let (who, text) = (entry.by(&mission.id), start_of(&for_a_model(entry), WORDS));
             prompt.push_str(&format!("- {who}: {text}\n"));
         }
         prompt.push('\n');
@@ -624,7 +676,7 @@ async fn answer(
         }
         Request::Show { mission, log } => {
             let id = find(state, caller, mission, NAME).await?.id;
-            show(state, id, log as usize).await
+            show(state, caller, id, log as usize).await
         }
         Request::Log {
             to,
@@ -653,13 +705,19 @@ async fn answer(
             .await?;
             name_chat(state, &mission).await;
             changed(state);
-            show(state, id, 0).await
+            show(state, caller, id, 0).await
         }
         Request::Set { mission, act } => {
             let id = find(state, caller, mission, NAME).await?.id;
             caller.may_change(&id)?;
+            if act == MissionAct::CheckNow && *caller != Caller::Person {
+                return Err(No::new(
+                    Refusal::Failed,
+                    "Only the person can ask for a check.",
+                ));
+            }
             set(state, id.clone(), act).await?;
-            show(state, id, 0).await
+            show(state, caller, id, 0).await
         }
         Request::StartWorker {
             mission,
@@ -668,7 +726,7 @@ async fn answer(
             effort,
         } => {
             let mission = find(state, caller, mission, NAME_FOR).await?;
-            let model = model.unwrap_or_else(|| usual_model(state, &mission.models));
+            let model = model.unwrap_or_else(|| mission_choice(state, &mission).family);
             let act = Act::Start {
                 client: model.client(),
                 model,
@@ -748,9 +806,20 @@ fn entry(caller: &Caller, to: &str, kind: EntryKind, text: String, key: String) 
     }
 }
 
-async fn show(state: &DaemonState, id: String, log: usize) -> Result<wire::Reply, No> {
+async fn show(
+    state: &DaemonState,
+    caller: &Caller,
+    id: String,
+    log: usize,
+) -> Result<wire::Reply, No> {
     let mission = look(state, Some(id), log).await?.pop();
-    let mission = mission.ok_or_else(|| No::new(Refusal::Gone, "This mission is gone."))?;
+    let mut mission = mission.ok_or_else(|| No::new(Refusal::Gone, "This mission is gone."))?;
+    // The person reads the log as it is, and a session gives it to its model.
+    if *caller != Caller::Person {
+        for entry in &mut mission.log {
+            entry.text = for_a_model(entry);
+        }
+    }
     Ok(wire::Reply::Mission {
         mission: Box::new(mission),
     })

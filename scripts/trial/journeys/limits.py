@@ -1,0 +1,219 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""A session reaches the usage limit of its login in the middle of its work."""
+import json
+import re
+import sqlite3
+import time
+
+from home import comes, until
+from journeys import journey
+
+WORK = {"Fix the upload": [["work", 2], ["say", "The retry starts too early."], ["did", "read", "src/upload.rs"], ["work", 1], ["limit", "five", 7200]]}
+
+
+def begin(home, *more):
+    """Rex, Vapor, and a session that will reach its limit, open in front of the person."""
+    home.begin()
+    for command in more:
+        home.vapor(*command)
+    home.plan(**WORK)
+    me = home.screen()
+    home.start_session("Fix the upload", "opus")
+    first = home.client("Fix the upload")
+    me.tap("Fix the upload")
+    home.front("Fix the upload")
+    return me, first
+
+
+def moved(home, first, client, within=45):
+    """Waits until another process has taken over, and checks that the old one ended after it came."""
+    until(lambda: any(r["pid"] == first["pid"] for r in home.calls("ended")), "the old client doesn't end", within)
+    new = until(lambda: next((c for c in home.clients() if c["pid"] != first["pid"]), None), "no other client is there")
+    home.check(new["client"] == client, f"it went on with {new['client']}")
+    rows = home.calls()
+    came = next(i for i, r in enumerate(rows) if r["pid"] == new["pid"])
+    went = next(i for i, r in enumerate(rows) if r["pid"] == first["pid"] and r["is"] == "ended")
+    home.check(came < went, "the old client ended before the new one was there")
+    return new
+
+
+@journey("limit.switch", "limit.safe", limit=150)
+def other_login(home):
+    home.login("claude")
+    ben = home.login("claude", "ben@example.com", ".claude-ben")
+    me, first = begin(home, ("harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com"))
+    new = moved(home, first, "claude")
+    home.check(new["account"] != first["account"], "it has the same login as before")
+    home.front("Continued on", "Done.", picture="continued")
+    me.sees("1 done")
+    me.picture("after")
+    with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
+        def answered():
+            return db.execute(
+                "SELECT action, outcome, person_typed FROM session_limit_history "
+                "WHERE first_answer_at_secs IS NOT NULL AND account_id = ? AND next_account_id = ?",
+                (first["account"], new["account"]),
+            ).fetchall()
+
+        rows = until(answered, "the new login answered but its limit is still open")
+        home.check(rows == [("moved", "went_on", 0)], f"unexpected limit history: {rows}")
+
+
+@journey("limit.other-client", "limit.safe", limit=150)
+def other_client(home):
+    home.login("claude")
+    home.login("codex")
+    me, first = begin(home)
+    moved(home, first, "codex")
+    home.front("Continued", picture="continued")
+    line = next(line for line in home.app.text().splitlines() if "Continued" in line)
+    home.check("Codex" in line, f"the line in the pane doesn't name the new client: {line}")
+    me.sees("Codex")
+    me.picture("after")
+
+
+def nobody_has_room(home, client, model):
+    """The only login is used up. The session waits, says so, and goes on after the reset."""
+    login = home.login(client, five=96, five_resets=45 / 3600)
+    reset = json.loads((login / "trial.json").read_text())["five_resets"]
+    home.begin()
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit"], ["work", 3], ["say", "It waits for the lock."]]})
+    me = home.screen()
+    home.start_session("Fix the upload", model)
+    first = home.client("Fix the upload")
+    until(lambda: home.client(str(first["pid"]))["state"] == "limit", "it reaches no limit")
+    me.sees("Fix the upload", "limit")
+    me.picture("waits")
+    home.check("harness" not in me.text(), "the screen says “harness” where the prompt says “login”", finding=37)
+    me.tap("Fix the upload")
+    home.front("automatically at" if client == "claude" else "try again at", picture="waits")
+    said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "it doesn't go on after the reset", 150)
+    home.check(said[0]["at"] >= reset, f"it went on {reset - said[0]['at']:.0f} s before the reset")
+    home.say(f"it went on {said[0]['at'] - reset:.0f} s after the reset")
+    me.sees("1 done")
+    me.picture("after")
+    home.check(not comes(lambda: len(home.calls("prompt")) > 2, 6), "it was told to go on more than once")
+
+
+@journey("limit.wait", limit=240)
+def claude_waits(home):
+    nobody_has_room(home, "claude", "opus")
+
+
+@journey("limit.wait", limit=240)
+def codex_waits(home):
+    nobody_has_room(home, "codex", "sol")
+
+
+@journey("limit.draft", limit=150)
+def draft(home):
+    """The person types while the replacement starts, so the session stays where the draft is. Only Codex has a prompt at its limit."""
+    home.login("codex")
+    ben = home.login("codex", "ben@example.com", ".codex-ben")
+    home.begin()
+    home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
+    home.plan(**WORK)
+    me = home.screen()
+    home.start_session("Fix the upload", "sol")
+    first = home.client("Fix the upload")
+    me.tap("Fix the upload")
+    home.front("Fix the upload")
+    home.set("slow", 4)
+    until(lambda: any(r["pid"] != first["pid"] and "developer_instructions" in str(r["args"]) for r in home.calls("called")), "no other client starts", 45)
+    home.app.type("and look at")
+    until(lambda: home.client(str(first["pid"]))["typed"], "the draft doesn't arrive in the session", 20)
+    home.check(home.client(str(first["pid"]))["typed"] == "and look at", "the draft isn't whole")
+    home.front("and look at", picture="draft")
+    until(lambda: len(home.clients()) == 1, "the replacement still runs")
+
+
+@journey("limit.wait", "missions.wait", "usage.line", limit=150)
+def no_login(home):
+    """Every login is used up for hours. One item says until when, and the session names the first reset of them all."""
+    home.login("claude")
+    home.login("codex", five=100, five_resets=4)
+    home.begin()
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", "five", 5 * 3600 - 600]]})
+    me = home.screen()
+    home.start_session("Fix the upload", "opus")
+    me.sees("No usage left")
+    # Vapor reads the numbers of a login every three minutes, and the item comes with them.
+    home.act(do="login", id="claude:ana-example", act="read_again")
+    me.sees("No login has room until")
+    me.picture("empty")
+    text = me.text()
+    first_reset = re.search(r"No login has room until (\S+)", text)[1]
+    home.check(first_reset in text.split("Codex ana", 1)[1][:80], f"the item says {first_reset}, and the row of Codex another time")
+    row = text.split("Sessions Fix the upload", 1)[-1][:160]
+    home.check(first_reset in row, f"the session doesn't name the first reset, {first_reset}: {row}")
+    me.tap("Fix the upload")
+    shown = home.front("automatically at", picture="pane")
+    home.check("mission reserve" not in shown, "the pane offers the reserve for missions, and there is none")
+    home.check("harness" not in shown, "the pane says “harness” where the screen says “login”")
+
+
+@journey("limit.wait", "usage.forecast", limit=270)
+def free_reset(home):
+    """The week of the only login is used up, and Claude has a free reset for it. Vapor claims it once, and the session goes on by itself."""
+    home.free_reset(home.login("claude", week=60, week_resets=60))
+    home.begin()
+    home.stop("vapord")
+    home.start_daemon()  # It looks at every login that it knows when it starts, and then every three minutes.
+    until(lambda: any("usage" in r["url"] for r in home.calls("page opened")), "Vapor doesn't look for free resets", 60)
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", "week"], ["work", 1], ["say", "It waits for the lock."]]})
+    me = home.screen()
+    home.start_session("Fix the upload", "opus")
+    claimed = until(lambda: home.calls("reset claimed"), "it doesn't claim the reset", 60)[0]["at"]
+    me.picture("claimed")
+    said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "the session doesn't go on after the claimed reset", 200)[0]["at"]
+    home.check(said - claimed < 45, f"the session goes on {said - claimed:.0f} s after the claimed reset, with the next reading of every login")
+    me.sees("1 done", "100%", within=60)
+    me.misses("No login has room", "free reset")
+    me.picture("after")
+    home.check(len(home.calls("reset claimed")) == 1 and len(home.calls("prompt")) == 2, "it claimed or went on more than once")
+
+
+def reset_elsewhere(home, client, model, login, key, hours, **claimed):
+    """The person claims a reset at the maker, and Vapor sees it in its next reading. The session that waited goes on, hours before the old reset."""
+    home.login(client, **{key: 90, key + "_resets": hours})
+    home.begin()
+    home.plan(**{"Fix the upload": [["work", 1], ["limit", key]]})
+    me = home.screen()
+    me.sees("10%", within=60)
+    home.start_session("Fix the upload", model)
+    me.sees("No usage left")
+    home.act(do="login", id=login, act="read_again")
+    me.sees("No login has room until")
+    if client == "agy":  # The person puts a login on hold that is used up, so Vapor asks before it uses it again.
+        home.act(do="login", id=login, act={"hold": {"until": None}})
+        me.sees("on hold")
+    home.meter(client, **claimed)
+    home.act(do="login", id=login, act="read_again")
+    if client == "agy":
+        me.sees("Antigravity (local) has room again. Take it off hold?")
+        me.picture("room-again")
+        me.tap("Take it off hold", row=1)
+    since = time.time()
+    until(lambda: home.calls("prompt")[1:], "the session doesn't go on after the reset", 60)
+    home.say(f"it went on after {time.time() - since:.0f} s")
+    me.sees("1 done")
+    me.misses("No login has room", "limit")
+    me.picture("after")
+    home.check(len(home.calls("prompt")) == 2, "it was told to go on more than once")
+
+
+@journey("limit.wait", limit=150)
+def claude_reset_elsewhere(home):
+    reset_elsewhere(home, "claude", "opus", "claude:ana-example", "week", 60, week=0)  # Claude's week keeps its end.
+
+
+@journey("limit.wait", limit=150)
+def codex_reset_elsewhere(home):
+    reset_elsewhere(home, "codex", "sol", "codex:ana-example", "five", 4, five=8, five_resets=5)
+
+
+@journey("limit.wait", "usage.actions", limit=150)
+def held_login(home):
+    reset_elsewhere(home, "agy", "neon", "antigravity:local", "five", 4, five=8, five_resets=5)

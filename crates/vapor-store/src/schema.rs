@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
 /// In the order they run. Each one can run again on a database that has its tables.
-const SCRIPTS: [&str; 12] = [
+const SCRIPTS: [&str; 13] = [
     include_str!("schema.sql"),
     include_str!("session_input.sql"),
     include_str!("missions.sql"),
@@ -19,6 +19,7 @@ const SCRIPTS: [&str; 12] = [
     include_str!("definitions.sql"),
     include_str!("harness_health.sql"),
     include_str!("harness_quota_history.sql"),
+    include_str!("session_limit_history.sql"),
     include_str!("usage_readings.sql"),
     include_str!("shepherd.sql"),
     include_str!("retired.sql"),
@@ -30,7 +31,11 @@ const SCRIPTS: [&str; 12] = [
 fn mark(conn: &SqliteConn) -> Result<String, String> {
     static BUILD: OnceLock<String> = OnceLock::new();
     let build = BUILD.get_or_init(|| {
-        let scripts = Sha256::digest(SCRIPTS.concat());
+        // The summary queue is installed only on opt-in, but an existing
+        // queue still needs to migrate when its definition changes.
+        let mut source = SCRIPTS.concat();
+        source.push_str(include_str!("automatic_summaries.sql"));
+        let scripts = Sha256::digest(source);
         format!("{}-{scripts:x}", env!("CARGO_PKG_VERSION"))
     });
     let rows = conn.query("PRAGMA main.schema_version", &[])?;
@@ -83,6 +88,7 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
                 tx.exec_batch(script)?;
             }
             landings::migrate(tx)?;
+            crate::summaries::automatic::migrate_queue(tx)?;
             record(tx)
         })?;
         #[cfg(test)]

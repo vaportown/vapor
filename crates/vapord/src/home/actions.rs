@@ -3,7 +3,7 @@
 
 //! Starts sessions and brings their panes forward.
 
-use super::{No, Reply, models};
+use super::{No, Reply, models, needs::lost};
 use crate::rex_link::{self, Closes, Closing, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use crate::state::{DaemonState, base_title, local_hostname, runs_conversation};
@@ -28,7 +28,7 @@ use vapor_proto::{
 };
 use vapor_providers::host_identity::local_enrollment;
 use vapor_providers::mission_receipts;
-use vapor_providers::rex_recovery::{Checkpoint, Options};
+use vapor_providers::rex_recovery::Options;
 use vapor_providers::session_options::FACET as OPTIONS;
 use vapor_search::history::scrub;
 
@@ -42,6 +42,8 @@ pub(crate) struct NewSession {
     pub(crate) title: Option<String>,
     pub(crate) family: Family,
     pub(crate) effort: Option<Effort>,
+    /// Splitting large tasks among agents, where the model can.
+    pub(crate) ultra: bool,
     /// An absolute path.
     pub(crate) folder: String,
     /// The mission it works for. It opens in the Missions group.
@@ -72,6 +74,7 @@ pub(crate) enum Ended {
 /// How long the wrapper in a new pane may take to register its session. Rex remembers a key for
 /// longer.
 const STARTING: Duration = Duration::from_secs(2 * 60);
+const NEVER_STARTED: &str = "It never started.";
 
 /// How long the wrapper of a closed pane may take to end. Rex hangs it up, and ends it by force
 /// four seconds later.
@@ -158,6 +161,7 @@ pub(crate) async fn start(
         title: None,
         family,
         effort: choice.effort,
+        ultra: choice.ultra,
         folder,
         mission: None,
     };
@@ -177,6 +181,12 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
     let task = successor(state, &task).unwrap_or(task);
     let reopening = ended(&task).is_some();
     if reopening && mission_of(&task).is_none() && conversation(&task).is_none() {
+        if task.prompt.trim().is_empty() {
+            return Err(No::new(
+                Refusal::Gone,
+                "This session has no saved conversation or request.",
+            ));
+        }
         let wanted = super::sessions::started(&task);
         let family = wanted.as_ref().map(|s| s.family).unwrap_or_else(|| {
             let client = super::sessions::client(&task);
@@ -185,7 +195,8 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
         });
         let choice = Choice {
             target: vapor_proto::home::Target::Model(family),
-            effort: wanted.and_then(|s| s.effort),
+            effort: wanted.as_ref().and_then(|s| s.effort),
+            ultra: wanted.is_some_and(|s| s.ultra == Some(true)),
             folder: Some(task.cwd),
         };
         return Ok(HomeReply::Draft {
@@ -206,7 +217,14 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
             _ => return Err(outside()),
         }
     } else {
-        let id = reopen_inner(state, &task.id, &rex_link::random(), None, true).await?;
+        let id = reopen_inner(
+            state,
+            &task.id,
+            &rex_link::random(),
+            None,
+            mission_of(&task).is_none(),
+        )
+        .await?;
         let Some(block) = state.get_task(&id).and_then(|task| task.rex_block) else {
             return Err(No::new(Refusal::Rex, UNCLEAR));
         };
@@ -282,6 +300,9 @@ async fn begin_from(
     let begun = crate::spawn_background(async move {
         let id = session_id(&new.key);
         let old = leaves(&state, &id).await;
+        // A slow --version must leave other sessions free. Its answer matters only
+        // if we still need a new pane when we get the lock.
+        let program = session_program(&state).await;
         let _turn = state.session_turn().lock().await;
         let known = state.get_task(&id);
         if known.as_ref().is_some_and(done) {
@@ -290,13 +311,14 @@ async fn begin_from(
         let family = new.family;
         let mut task = record(&state, id, new)?;
         if let Some(from) = from {
-            let original = state.get_task(&from).ok_or_else(unknown)?;
+            let mut original = state.get_task(&from).ok_or_else(unknown)?;
+            recover_limits(&state, &mut original, None).await?;
             inherit_limits(&mut task, &original)?;
         }
         // A model that is used up or signed out must not start as another one.
         models::launch(&state, family)?;
         rex_link::ready(&state).await?;
-        let program = session_program(&state).await?;
+        let program = program?;
         if let Some(known) = known {
             if known.state == TaskState::Failed {
                 // Rex may still open a pane under the old key, and its wrapper stops at once.
@@ -341,10 +363,9 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
         return Err(No::new(Refusal::Failed, "Type a prompt first."));
     }
     check_direct_prompt(&new.prompt).map_err(|why| No::new(Refusal::Failed, why))?;
-    let started = Started {
-        family: new.family,
-        effort: new.effort,
-    };
+    let effort = new.effort.or_else(|| models::usual(state, new.family));
+    let mut started = Started::new(new.family, effort);
+    started.ultra = started.ultra.or(new.ultra.then_some(true));
     let mut facets = BTreeMap::from([(Started::FACET.to_owned(), json!(started))]);
     if let Some((mission, role)) = &new.mission {
         facets.insert(missions::FACET.into(), missions::facet(mission, *role));
@@ -363,34 +384,102 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     )
 }
 
-fn saved_options(task: &TaskRecord) -> Option<Value> {
+fn saved_options(task: &TaskRecord) -> Option<&Value> {
     task.facets
         .get(OPTIONS)
         .or_else(|| task.facets.get(RESUME_FACET)?.get("options"))
-        .cloned()
 }
 
-/// Older wrappers could have started with automatic answers disabled.
-fn unknown_limits() -> Options {
-    Options {
-        permissions: "off".into(),
-        ..Options::default()
+pub(super) fn missing_options(task: &TaskRecord) -> bool {
+    task.session_id.is_some() && mission_of(task).is_none() && saved_options(task).is_none()
+}
+
+fn unreadable_limits() -> No {
+    No::new(
+        Refusal::Failed,
+        "Vapor cannot read the saved client options.",
+    )
+}
+
+/// In 0.7.85 the live hook policy was in memory. A checkpoint could retain launch
+/// switches, and the store kept an explicit change to this session's approval toggle.
+pub(super) fn older_options(
+    state: &DaemonState,
+    task: &TaskRecord,
+    checkpoint: Option<Options>,
+) -> Result<Option<Options>, No> {
+    use vapor_providers::rex_recovery::{Recovery, reference};
+    let Some(session) = &task.session_id else {
+        return Ok(None);
+    };
+    let mut saved = checkpoint.or_else(|| {
+        Recovery::new(&state.effective_home_dir())
+            .get(&reference(session))
+            .filter(|run| {
+                run.matches(task) && conversation(task).is_none_or(|(id, _)| id == run.conversation)
+            })
+            .map(|run| run.options)
+    });
+    let subject = vapor_proto::session_approval::Subject {
+        host_id: state.host_id().0.clone(),
+        task_id: task.id.clone(),
+        created_at_secs: task.created_at_secs,
+        session_id: session.0.clone(),
+    };
+    let db = state.vapor_store().map_err(|_| unreadable_limits())?;
+    let (_, enabled) = db
+        .session_approval(&subject)
+        .map_err(|_| unreadable_limits())?;
+    if !enabled {
+        // Leave unrelated choices to the person's current settings.
+        let limits = saved.get_or_insert_with(|| Options {
+            launch_questions: true,
+            retries: true,
+            followup: true,
+            primer: true,
+            ..Options::default()
+        });
+        limits.permissions = if limits.permissions.starts_with("no-copy:") {
+            "no-copy:off".into()
+        } else {
+            "off".into()
+        };
     }
+    Ok(saved)
+}
+
+async fn recover_limits(
+    state: &DaemonState,
+    task: &mut TaskRecord,
+    checkpoint: Option<Options>,
+) -> Result<(), No> {
+    let options = if missing_options(task) {
+        let (state, old) = (state.clone(), task.clone());
+        crate::blocking::run(move || older_options(&state, &old, checkpoint))
+            .await
+            .map_err(|_| unreadable_limits())??
+    } else {
+        checkpoint
+    };
+    if let Some(options) = options {
+        task.facets.insert(OPTIONS.into(), json!(options));
+    }
+    Ok(())
 }
 
 /// After editing a returned request the person may choose another model. Keep the
 /// restrictions without overriding that new choice or passing flags to another client.
 fn inherit_limits(task: &mut TaskRecord, original: &TaskRecord) -> Result<(), No> {
-    let mut options: Options = saved_options(original)
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| {
-            No::new(
-                Refusal::Failed,
-                "Vapor cannot read the saved client options.",
-            )
-        })?
-        .unwrap_or_else(unknown_limits);
+    // OpenCode has no automatic approvals. Its "off" says nothing about the
+    // person's choice for a client that offers them.
+    if original.session_id.is_none() || super::sessions::client(original) == Client::OpenCode {
+        return Ok(());
+    }
+    let Some(saved) = saved_options(original) else {
+        return Ok(());
+    };
+    let mut options: Options =
+        serde_json::from_value(saved.clone()).map_err(|_| unreadable_limits())?;
     options.model = None;
     options.effort = None;
     if original.provider != task.provider {
@@ -470,14 +559,12 @@ async fn launch(
     instead: Option<String>,
     program: String,
 ) -> Result<(), No> {
-    use super::needs::lost;
-    let started = Started::of(task).map(|started| started.family.client());
-    let client = match (started, task.provider) {
-        (Some(Client::OpenCode), _) => "opencode",
-        // The conversation may have moved to another client since the start.
-        (_, ProviderKind::Claude) => "claude",
-        (_, ProviderKind::Codex) => "codex",
-        (_, ProviderKind::Antigravity) => "agy",
+    // The conversation may have moved to another client since the start.
+    let client = match super::sessions::client(task) {
+        Client::Claude => "claude",
+        Client::Codex => "codex",
+        Client::Antigravity => "agy",
+        Client::OpenCode => "opencode",
     };
     let key = task.facets.get(OPENING).and_then(|key| key.as_str());
     let opening = session_id(key.unwrap_or(&task.id));
@@ -515,14 +602,10 @@ async fn launch(
     };
     let change = |task: &mut TaskRecord| match &opened {
         // The wrapper may have told Vapor first.
-        Ok(Opened::Pane { group, block }) => {
-            task.facets.remove(lost::RETRY);
-            if task.rex_block.is_none() {
-                task.rex_session.clone_from(group);
-                task.rex_block = Some(block.clone());
-            }
+        Ok(Opened::Pane { group, block }) if task.rex_block.is_none() => {
+            task.rex_session.clone_from(group);
+            task.rex_block = Some(block.clone());
         }
-        Ok(Opened::Unsure) => {}
         Err(no) if task.session_id.is_none() => {
             task.state = TaskState::Failed;
             task.headline = "Rex didn't open a pane.".into();
@@ -531,7 +614,7 @@ async fn launch(
                 task.facets.remove(OPENING);
             }
         }
-        Err(_) => {}
+        _ => {}
     };
     state.change_session(&task.id, change).await;
     if opened.is_ok() {
@@ -544,20 +627,35 @@ async fn launch(
 pub(crate) fn finish_starts(state: &DaemonState) {
     let state = state.clone();
     crate::spawn_background(async move {
-        let ids = state.with_tasks(|tasks| {
+        let remaining = |task: &TaskRecord| {
+            let age = DaemonState::now_secs().saturating_sub(task.updated_at_secs);
+            STARTING.saturating_sub(Duration::from_secs(age))
+        };
+        let pending = state.with_tasks(|tasks| {
             let left = tasks.records().filter(|task| starting(task));
-            left.map(|task| task.id.clone()).collect::<Vec<_>>()
+            left.filter_map(|task| {
+                let rest = remaining(task);
+                if task.rex_block.is_some() || rest.is_zero() {
+                    settle_later(&state, task, rest);
+                    return None;
+                }
+                Some((task.id.clone(), task.facets.get(OPENING).cloned()))
+            })
+            .collect::<Vec<_>>()
         });
-        for id in ids.unwrap_or_default() {
+        for (id, opening) in pending.unwrap_or_default() {
+            let program = session_program(&state).await;
             let _turn = state.session_turn().lock().await;
             let Some(task) = state.get_task(&id).filter(starting) else {
                 continue;
             };
-            let age = DaemonState::now_secs().saturating_sub(task.updated_at_secs);
-            let rest = STARTING.saturating_sub(Duration::from_secs(age));
+            if task.facets.get(OPENING) != opening.as_ref() {
+                continue;
+            }
+            let rest = remaining(&task);
             if task.rex_block.is_none() && !rest.is_zero() {
                 // Rex knows the key if it opened a pane for it, and brings that one.
-                match session_program(&state).await {
+                match program {
                     Ok(program) => {
                         let _ = launch(&state, &task, None, program).await;
                     }
@@ -569,6 +667,7 @@ pub(crate) fn finish_starts(state: &DaemonState) {
                                     if starting(task) {
                                         task.state = TaskState::Failed;
                                         task.headline = no.1;
+                                        lost::refused(task, NEVER_STARTED);
                                     }
                                 })
                                 .await;
@@ -638,8 +737,11 @@ async fn settle_locked(state: &DaemonState, task: TaskRecord) -> Settled {
     }
     if ended(&task).is_none() {
         let never = |task: &mut TaskRecord| {
-            task.state = TaskState::Failed;
-            task.headline = "It never started.".into();
+            if task.session_id.is_none() {
+                task.state = TaskState::Failed;
+                task.headline = NEVER_STARTED.into();
+                lost::refused(task, NEVER_STARTED);
+            }
         };
         state.change_session(&id, never).await;
     }
@@ -753,11 +855,10 @@ async fn reopen_inner(
     session: &str,
     key: &str,
     prompt: Option<String>,
-    from_list: bool,
+    needs_conversation: bool,
 ) -> Result<String, No> {
     let (state, id, key) = (state.clone(), session.to_owned(), key.to_owned());
     let opened = crate::spawn_background(async move {
-        use super::needs::lost;
         // Check before asking a shell to leave its pane.
         if let Some(task) = state.get_task(&id)
             && ended(&task).is_some()
@@ -766,6 +867,7 @@ async fn reopen_inner(
             lost::folder(&state, &task.cwd)?;
         }
         let old = leaves(&state, &id).await;
+        let program = session_program(&state).await;
         let _turn = state.session_turn().lock().await;
         let task = state.get_task(&id).ok_or_else(unknown)?;
         let again = task.facets.get(OPENING).is_some_and(|last| *last == *key);
@@ -776,7 +878,7 @@ async fn reopen_inner(
             return Ok(other.id);
         }
         // A wrapper may have cleared the conversation while this request waited for the lock.
-        if from_list && mission_of(&task).is_none() && conversation(&task).is_none() {
+        if needs_conversation && conversation(&task).is_none() {
             return Err(No::new(
                 Refusal::Failed,
                 "The session changed. Open it again from Closed.",
@@ -784,12 +886,20 @@ async fn reopen_inner(
         }
         lost::folder(&state, &task.cwd)?;
         rex_link::ready(&state).await?;
-        let program = session_program(&state).await?;
+        let program = match program {
+            Ok(program) => program,
+            Err(no) => {
+                state.recovery_program_failed(&task, &key, &no.1).await;
+                return Err(no);
+            }
+        };
         let mut next = task.clone();
         DaemonState::count_recovery(&mut next, &key)?;
         allow(&state, &id, &key).await?;
         let run = state.saved_run(&task).await;
-        open_again(&mut next, &key, prompt, run.as_ref());
+        let checkpoint = run.as_ref().map(|run| run.options.clone());
+        recover_limits(&state, &mut next, checkpoint).await?;
+        open_again(&mut next, &key, prompt);
         lost::remember(&task, &mut next);
         let task = state.save_opening(task, next).await.map_err(|_| {
             No::new(
@@ -851,7 +961,13 @@ pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<Strin
         known => known,
     };
     if let Some(task) = known {
-        let opened = reopen(state, &task.id, &rex_link::random(), None).await;
+        if conversation(&task).is_none() && ended(&task).is_some() {
+            return Err(No::new(
+                Refusal::Failed,
+                "This session has no saved conversation, so review its request in Closed on the Vapor screen.",
+            ));
+        }
+        let opened = reopen_inner(state, &task.id, &rex_link::random(), None, true).await;
         return opened.map(Some);
     }
     if !is_conversation_id(id) {
@@ -871,6 +987,7 @@ pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<Strin
 
 /// Makes a session of a Claude conversation that ran outside Vapor.
 async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>, No> {
+    let program = session_program(state).await;
     let _turn = state.session_turn().lock().await;
     // The same request may have come twice.
     if let Some(task) = holder(state, conversation) {
@@ -904,7 +1021,7 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
         None,
         facets,
     )?;
-    let program = session_program(state).await?;
+    let program = program?;
     let opened = match state.add_session(task.clone()).await {
         Ok(()) => launch(state, &task, None, program).await,
         Err(_) => Err(unsaved()),
@@ -924,19 +1041,14 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
     Ok(Some(task.id))
 }
 
-/// `run` is what the last wrapper of a lost session saved.
-fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>, run: Option<&Checkpoint>) {
+fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
     // A person reopening a session uses a random key and sends no prompt.
     let managed = prompt.is_some() && matches!(mission_of(task), Some((_, Role::Worker)));
     // A checkpoint can know about changes made inside the client. A normal close
     // has only the wrapper's registration, or the last resume from an older wrapper.
-    let options = run
-        .map(|run| json!(run.options))
-        .or_else(|| saved_options(task));
+    let options = saved_options(task).cloned();
     if let Some(options) = &options {
         task.facets.insert(OPTIONS.into(), options.clone());
-    } else if mission_of(task).is_none() {
-        task.facets.insert(OPTIONS.into(), json!(unknown_limits()));
     }
     let resume = conversation(task).map(|(id, account)| {
         let mut resume = json!({"id": id, "account_id": account});

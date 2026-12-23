@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
 use vapor_proto::home::{Client, Login, Refusal, Rex};
+use vapor_proto::settings::Quality;
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -30,9 +31,9 @@ const WORDS: [&str; 9] = [
     "unbroken",
 ];
 /// The fields of the daemon's state that hold such words.
-const FIELDS: [&str; 13] = [
-    "brief", "by", "covers", "detail", "folder", "from", "label", "name", "plan", "status",
-    "summary", "text", "title",
+const FIELDS: [&str; 16] = [
+    "balanced", "best", "brief", "by", "covers", "detail", "fixed", "folder", "from", "label",
+    "name", "plan", "status", "summary", "text", "title",
 ];
 
 #[derive(Debug, Clone)]
@@ -46,7 +47,14 @@ struct Day {
 
 impl Day {
     fn home(&self, version: u64) -> Home {
-        let mut home = [sample::busy, sample::quiet, sample::first_run][self.home]();
+        let homes = [
+            sample::busy,
+            sample::quiet,
+            sample::first_run,
+            sample::defaults,
+            sample::careful,
+        ];
+        let mut home = homes[self.home]();
         home.sessions.truncate(self.counts[0]);
         home.needs.truncate(self.counts[1]);
         home.missions.truncate(self.counts[2]);
@@ -85,7 +93,7 @@ fn reword(value: &mut Value, next: &mut impl FnMut() -> Option<String>) {
 fn day() -> impl Strategy<Value = Day> {
     let words = proptest::collection::vec((0..WORDS.len(), 1_usize..30), 0..7);
     (
-        prop_oneof![6 => Just(0_usize), 1 => 1_usize..3],
+        prop_oneof![6 => Just(0_usize), 2 => 1_usize..5],
         words,
         any::<[u8; 4]>(),
     )
@@ -235,7 +243,7 @@ fn the_prompt_the_choice_and_the_answers_fit() {
         screen.daemon(FromDaemon::Event(home), 0);
         let prompt = "Fix the flaky upload test";
         screen.input(Input::Paste(prompt.into()), 1_000);
-        let choice = ["Claude  Opus  high", "api"];
+        let choice = ["Claude  Opus  max", "api"];
         let answers = ["Allow once", "Reject", "Later", "Open"];
         let text = Canvas::new(screen.frame(), 24, &Theme::default())
             .grid
@@ -255,6 +263,9 @@ fn finger(frame: &Frame) -> Option<(u16, u16)> {
     let item = rows.filter(|(_, row)| (row.which, &row.key) == (target.which, &target.key));
     let mut spots = item.flat_map(|(y, row)| row.spots.iter().map(move |spot| (y, spot)));
     let button = spots.find(|(_, spot)| matches!(spot.what, What::Words(_, Tone::On)));
+    // The filled word of the quality is what it has. Enter gives it the other one, as a tap on
+    // its name does.
+    let button = button.filter(|_| target.key != Quality::NAME);
     let words = target.spots.iter().find(|spot| spot.tap.is_none());
     let (y, spot) = button.or(words.map(|spot| (at, spot)))?;
     let cell = (spot.x + spot.width / 2, y as u16);
@@ -403,16 +414,17 @@ fn walk(cases: u32) {
                     Effect::Reopen | Effect::Started | Effect::End(_) => {}
                 }
             }
-            let wheel = screen.scroll.free || screen.tiles.scroll.free;
             let (cols, rows) = (screen.cols, screen.rows);
             let focus = screen.focus;
             // A frame that was kept is what a new one would be.
             let kept = screen.frame().clone();
+            // The wheel chose the place, or the list in setup is open from its top.
+            let freely = screen.scroll.free || screen.tiles.scroll.free;
             screen.stale = true;
             let frame = screen.frame();
             prop_assert_eq!(&kept, frame);
             let shown = Canvas::new(frame, rows, &theme).grid.text();
-            if cols >= 20 && rows >= 8 && !wheel {
+            if cols >= 20 && rows >= 8 && !freely {
                 let main = frame.main().map(|i| frame.rows[i].which);
                 prop_assert_eq!(main, Some(focus),
                     "the highlight is in view, {}x{}, last first: {:?}\n{}", cols, rows, so_far, shown);
@@ -521,6 +533,223 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     }
 }
 
+/// What this computer has, with or without a login.
+fn computer(login: bool) -> Here {
+    Here {
+        rex: Rex::Connected,
+        startup: Startup::Automatic,
+        login,
+        clients: vec![(Client::Claude, Found::SignedIn)],
+    }
+}
+
+fn all(home: Home) -> FromDaemon {
+    FromDaemon::Event(HomeEvent::All(Box::new(home)))
+}
+
+/// A screen of this size after the daemon's first answer.
+fn opened(home: Home, login: bool, cols: u16, rows: u16) -> Screen {
+    let mut parts = parts();
+    parts[Which::Setup as usize] = Box::new(FirstRun::showing(computer(login)));
+    let mut screen = Screen::new(parts, None, None);
+    screen.clock(sample::NOW, 3_600);
+    screen.resize(cols, rows);
+    screen.daemon(all(home), 0);
+    screen
+}
+
+fn press(screen: &mut Screen, code: Code, ms: u64) -> Vec<Effect> {
+    screen.effects();
+    screen.input(Input::Key(Key::plain(code)), ms);
+    screen.frame();
+    screen.effects()
+}
+
+fn text(screen: &mut Screen) -> String {
+    let rows = screen.rows;
+    Canvas::new(screen.frame(), rows, &Theme::default())
+        .grid
+        .text()
+}
+
+fn draft(screen: &Screen) -> Value {
+    screen.saved_parts()["prompt"]["field"]["text"].clone()
+}
+
+/// The rows with words in them. How many requests wait stands at the bottom of every screen that
+/// has no place for them.
+fn filled(frame: &Frame) -> impl Iterator<Item = &Row> {
+    let rows = frame.rows.iter();
+    rows.filter(|row| !row.spots.is_empty() && row.key != HIDDEN_COUNT)
+}
+
+/// The parts that show something, and the words that have the highlight.
+fn view(screen: &mut Screen) -> (HashSet<Which>, String) {
+    let frame = screen.frame();
+    let parts = filled(frame).map(|row| row.which).collect();
+    let words = frame.main().and_then(|at| {
+        let mut spots = frame.rows[at].spots.iter();
+        spots.find_map(|spot| match &spot.what {
+            What::Words(words, _) => Some(words.as_str().trim().to_owned()),
+            _ => None,
+        })
+    });
+    (parts, words.unwrap_or_default())
+}
+
+/// The number of the request that keeps the list.
+fn keeps(effects: &[Effect]) -> u64 {
+    match effects {
+        [Effect::Ask(number, HomeRequest::Set { confirm: true, .. })] => *number,
+        other => panic!("{other:?}"),
+    }
+}
+
+// [settings.first-run]
+#[test]
+fn the_list_has_the_screen_until_somebody_keeps_it() {
+    // Somebody new, and somebody who updates in the middle of their work.
+    let mut busy = sample::busy();
+    busy.settings.confirmed = false;
+    let only = HashSet::from([Which::Prompt, Which::Setup]);
+    for home in [sample::defaults(), busy] {
+        for cols in [40, 60, 80, 156, 360] {
+            let mut screen = opened(home.clone(), true, cols, 60);
+            assert_eq!(view(&mut screen), (only.clone(), "Keep these".into()));
+            // However wide the window is, its rows are no longer than a book's.
+            let spots = filled(screen.frame()).flat_map(|row| &row.spots);
+            let end = spots.map(|spot| spot.x + spot.width).max().unwrap();
+            assert!(end <= 104, "{end} at {cols}");
+
+            let number = keeps(&press(&mut screen, Code::Enter, 1_000));
+            assert!(text(&mut screen).contains("Saving…"));
+            screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 1_010);
+            // The rest of the screen is there before the daemon's next state, and after it.
+            for ms in [1_020, 2_000] {
+                let (parts, _) = view(&mut screen);
+                assert_eq!(screen.focus, Which::Prompt);
+                assert!(!parts.contains(&Which::Setup) && parts.contains(&Which::Usage));
+                let mut kept = home.clone();
+                kept.version += ms;
+                kept.settings.confirmed = true;
+                screen.daemon(all(kept), ms);
+                screen.settle(ms + 500);
+            }
+        }
+    }
+}
+
+// [settings.first-run] [screen.guard]
+#[test]
+fn a_small_pane_shows_the_list_from_the_top_and_the_first_enter_shows_the_button() {
+    for (cols, rows) in [(30, 20), (40, 24), (60, 20), (80, 16)] {
+        let mut screen = opened(sample::defaults(), true, cols, rows);
+        // Also when the pane gets its width a moment later.
+        for cols in [cols, cols + 7, cols] {
+            screen.resize(cols, rows);
+            let first = text(&mut screen);
+            assert!(first.contains("Model quality") && !first.contains("Keep these"));
+        }
+        assert_eq!(press(&mut screen, Code::Enter, 1_000), []);
+        let then = text(&mut screen);
+        assert!(then.contains("Keep these") && then.contains("Summarize sessions"));
+        keeps(&press(&mut screen, Code::Enter, 2_000));
+    }
+}
+
+// [settings.first-run]
+#[test]
+fn the_list_opens_with_the_first_login_whoever_sees_it_first() {
+    for computer_first in [false, true] {
+        let mut screen = opened(sample::first_run(), false, 80, 30);
+        assert_eq!(view(&mut screen).1, "Add Claude Code");
+        press(&mut screen, Code::Enter, 1_000);
+        if computer_first {
+            let part = FirstRun::showing(computer(true));
+            screen.parts[Which::Setup as usize] = Box::new(part);
+            screen.learned(1_500);
+            assert_eq!(view(&mut screen).0, HashSet::from([Which::Prompt]));
+        }
+        let mut home = sample::defaults();
+        home.version += 1;
+        screen.daemon(all(home), 2_000);
+        assert_eq!(view(&mut screen).1, "Keep these");
+        // An Enter that was meant for the login doesn't count.
+        assert_eq!(press(&mut screen, Code::Enter, 2_100), []);
+        keeps(&press(&mut screen, Code::Enter, 3_000));
+    }
+}
+
+// [settings.first-run]
+#[test]
+fn somebody_who_types_finds_the_list_as_one_row() {
+    for (cols, rows) in [(40, 40), (80, 30), (156, 50)] {
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 3_600);
+        screen.resize(cols, rows);
+        // The daemon answers while somebody already types.
+        screen.input(Input::Paste("Fix the".into()), 1_000);
+        screen.daemon(all(sample::defaults()), 1_100);
+        screen.settle(2_000);
+        assert_eq!(screen.focus, Which::Prompt);
+        let (parts, _) = view(&mut screen);
+        assert!(parts.contains(&Which::Usage));
+        let shown = text(&mut screen);
+        assert!(shown.contains("Review Vapor defaults…") && !shown.contains("Keep these"));
+
+        // It opens when they ask for it, and Esc or a letter goes on without it.
+        for (ms, back) in [(3_000, Code::Esc), (6_000, Code::Char('x'))] {
+            let further = (0..50).take_while(|_| {
+                assert_eq!(press(&mut screen, Code::Down, ms), []);
+                screen.focus != Which::Setup
+            });
+            assert!(further.count() < 50, "the row is out of reach");
+            assert_eq!(press(&mut screen, Code::Enter, ms + 1_000), []);
+            assert_eq!(view(&mut screen).1, "Keep these");
+            // Space is for the switches here, also with a draft.
+            press(&mut screen, Code::Up, ms + 1_100);
+            press(&mut screen, Code::Char(' '), ms + 1_200);
+            assert!(text(&mut screen).contains("[ ] Summarize sessions"));
+            press(&mut screen, Code::Char(' '), ms + 1_700);
+            assert_eq!(draft(&screen), "Fix the");
+            press(&mut screen, back, ms + 2_000);
+            assert_eq!(screen.focus, Which::Prompt);
+            assert!(text(&mut screen).contains("Review Vapor defaults…"));
+        }
+        assert_eq!(draft(&screen), "Fix thex");
+    }
+}
+
+// [settings.first-run]
+#[test]
+fn a_daemon_that_does_not_answer_leaves_the_list_as_it_is() {
+    let mut screen = opened(sample::defaults(), true, 80, 30);
+    press(&mut screen, Code::Up, 1_000);
+    press(&mut screen, Code::Enter, 2_000);
+    press(&mut screen, Code::Down, 2_500);
+    let keep = press(&mut screen, Code::Enter, 3_000);
+    let number = keeps(&keep);
+    // What the link says for a daemon that is away, or that takes too long.
+    let say = "The daemon didn't answer.";
+    let refused = HomeReply::Refused {
+        why: Refusal::Failed,
+        say: say.into(),
+    };
+    screen.daemon(FromDaemon::Reply(number, refused), 33_000);
+    let shown = text(&mut screen);
+    for words in [say, "[ ] Summarize sessions", "Keep these"] {
+        assert!(shown.contains(words), "{words}\n{shown}");
+    }
+    assert_eq!(view(&mut screen).1, "Keep these");
+    let again = press(&mut screen, Code::Enter, 34_000);
+    assert!(keeps(&again) != number);
+    let asked = |effects: Vec<Effect>| match effects.into_iter().next() {
+        Some(Effect::Ask(_, request)) => request,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(asked(again), asked(keep));
+}
+
 #[test]
 fn a_command_that_waits_for_the_person_is_never_kept() {
     let mut home = sample::busy();
@@ -531,6 +760,7 @@ fn a_command_that_waits_for_the_person_is_never_kept() {
     let need = need.unwrap();
     need.text = "Run curl -u me:hunter2 example.com".into();
     need.detail = Some("It needs hunter2.".into());
+    need.held = Some("It sends hunter2 to another host.".into());
     // Some clients name the command when they report that they wait.
     let mut sessions = home.sessions.iter_mut();
     let asks = sessions.find(|s| need.session.as_ref() == Some(&s.id));
@@ -741,18 +971,18 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
         ask(&mut screen, 0, 0);
         screen.input(Input::Key(key), 1_000);
         let before = ask(&mut screen, 0, 2_000);
-        let last = usize::from(rows) - 1;
-        assert_ne!(before[last - 1], "", "it fills the pane");
-        assert_eq!(before[last], "");
-        for (count, words) in [(1, "◆ 1 needs you"), (3, "◆ 3 need you")] {
+        let line = usize::from(rows) - 2;
+        assert_ne!(before[line - 1], "", "it fills the pane");
+        assert_eq!(before[line], "─".repeat(80));
+        for (count, words) in [(1, " ◆ 1 needs you"), (3, " ◆ 3 need you")] {
             let now = ask(&mut screen, count, 3_000);
-            let words = format!("{words:>78}");
-            assert_eq!((&now[..last], &now[last]), (&before[..last], &words));
+            let words = format!("{words:─>77} ──");
+            assert_eq!((&now[..line], &now[line]), (&before[..line], &words));
         }
         // It leads to the first one.
         let tap = Input::Tap {
             col: 70,
-            row: rows - 1,
+            row: rows - 2,
         };
         screen.input(tap, 4_000);
         let frame = screen.frame();
@@ -810,6 +1040,166 @@ fn tapping_either_line_of_the_stopped_paste_notice_restores_enter() {
     }
 }
 
+// The rest of the paste can come just before the tap that the line asked for.
+// [screen.tap] [prompt.choice]
+#[test]
+fn a_late_tap_on_the_stopped_paste_notice_changes_nothing() {
+    for cols in [40, 60, 80] {
+        let stopped = || {
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(cols, 20);
+            let all = HomeEvent::All(Box::new(sample::quiet()));
+            screen.daemon(FromDaemon::Event(all), 0);
+            screen.input(Input::PasteStopped("draft".into()), 10_000);
+            screen.frame();
+            screen
+        };
+        // A tap elsewhere still positions the cursor.
+        let mut screen = stopped();
+        screen.input(Input::PasteEnd, 11_000);
+        let prompt = screen
+            .frame()
+            .rows
+            .iter()
+            .find(|r| r.key == "prompt")
+            .unwrap();
+        let tap = Input::Tap {
+            col: prompt.start,
+            row: prompt.y,
+        };
+        screen.input(tap, 11_050);
+        assert!(!screen.frame().rows.iter().any(|r| r.key == END_PASTE));
+        assert_eq!(screen.saved_parts()["prompt"]["field"]["at"], 0);
+
+        let mut cells = Vec::new();
+        for row in stopped().frame.rows.iter().filter(|r| r.key == END_PASTE) {
+            for spot in &row.spots {
+                cells.extend((spot.x..spot.x + spot.width).map(|col| (col, row.y)));
+            }
+        }
+        assert!(!cells.is_empty());
+        for (col, row) in cells {
+            for extra_line in [false, true] {
+                let mut screen = stopped();
+                // A line break and the marker can come in the same read. The
+                // finger is still aiming at the previous frame.
+                if extra_line {
+                    let enter = Input::Key(Key::plain(Code::Enter));
+                    screen.input_at(enter, 11_000, 11_000);
+                }
+                screen.input(Input::PasteEnd, 11_000);
+                let before = screen.saved_parts();
+                let text = Canvas::new(screen.frame(), 20, &Theme::default())
+                    .grid
+                    .text();
+                assert!(text.contains("The rest of the paste arrived."), "{text}");
+                screen.input(Input::Tap { col, row }, 11_050);
+                assert!(!screen.frame().rows.iter().any(|r| r.key == END_PASTE));
+                assert!(!screen.board, "{cols} columns, cell {col} opens the board");
+                assert_eq!(screen.saved_parts(), before, "{cols} columns, cell {col}");
+            }
+        }
+    }
+}
+
+// [screen.letters] [screen.tap]
+#[test]
+fn a_refusal_waits_until_the_paste_notice_has_left_the_screen() {
+    let key = |code| Input::Key(Key::plain(code));
+    let text = |screen: &mut Screen| {
+        Canvas::new(screen.frame(), 20, &Theme::default())
+            .grid
+            .text()
+    };
+    let reason = "That request is gone.";
+    for cols in [40, 60, 80] {
+        for late in [false, true] {
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(cols, 20);
+            let all = HomeEvent::All(Box::new(sample::quiet()));
+            screen.daemon(FromDaemon::Event(all), 0);
+            screen.ask(Which::Queue, HomeRequest::Later { need: "a".into() });
+            let Some(Effect::Ask(number, _)) = screen.effects().pop() else {
+                panic!();
+            };
+            screen.input(Input::PasteStopped("draft".into()), 10_000);
+            if late {
+                screen.input(Input::PasteEnd, 11_000);
+            }
+            let refused = HomeReply::Refused {
+                why: Refusal::Gone,
+                say: reason.into(),
+            };
+            screen.daemon(FromDaemon::Reply(number, refused), 12_000);
+            assert!(!text(&mut screen).contains(reason));
+            // The next letter either dismisses the confirmation or belongs to the paste.
+            screen.input_at(key(Code::Char('a')), 15_000, 15_000);
+            if !late {
+                let row = screen
+                    .frame()
+                    .rows
+                    .iter()
+                    .find(|r| r.key == END_PASTE)
+                    .unwrap();
+                let tap = Input::Tap {
+                    col: row.start,
+                    row: row.y,
+                };
+                screen.input_at(tap, 16_000, 16_000);
+            }
+            // More input can arrive before the terminal takes the first frame with the reply.
+            screen.input_at(key(Code::Char('b')), 18_000, 18_000);
+            screen.prepare();
+            screen.shown(20_000);
+            screen.input(key(Code::Char('c')), 20_000 + READ - 1);
+            let shown = text(&mut screen);
+            assert!(
+                shown.contains(reason) && shown.contains("draftabc"),
+                "{shown}"
+            );
+            screen.input(key(Code::Char('d')), 20_000 + READ);
+            assert!(!text(&mut screen).contains(reason));
+        }
+    }
+}
+
+// [screen.letters] [queue.person-answers]
+#[test]
+fn a_late_escape_only_dismisses_the_notice_above_a_finished_answer() {
+    let mut screen = Screen::new(parts(), None, None);
+    screen.clock(sample::NOW, 0);
+    let mut home = sample::busy();
+    home.needs.retain(|need| need.reply == Reply::Text);
+    let all = |home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+    screen.daemon(all(home.clone()), 0);
+    let key = |code| Input::Key(Key::plain(code));
+    screen.input(key(Code::Down), 1_000);
+    screen.input(Input::PasteStopped("first".into()), 12_000);
+    screen.frame();
+    home.needs.clear();
+    screen.daemon(all(home), 13_000);
+    screen.input(Input::PasteEnd, 14_000);
+    screen.input(Input::Focus(true), 14_100);
+    screen.input(Input::Point { col: 0, row: 0 }, 14_200);
+    let text = |screen: &mut Screen| {
+        Canvas::new(screen.frame(), 24, &Theme::default())
+            .grid
+            .text()
+    };
+    assert!(text(&mut screen).contains("The rest of the paste arrived."));
+    screen.input(key(Code::Esc), 16_000);
+    let kept = text(&mut screen);
+    assert!(!kept.contains("paste arrived"));
+    assert!(
+        kept.contains("first") && kept.contains("Esc closes this."),
+        "{kept}"
+    );
+    screen.input(key(Code::Esc), 17_000);
+    assert!(!text(&mut screen).contains("Esc closes this."));
+}
+
 // [screen.tap] [screen.guard]
 #[test]
 fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request() {
@@ -833,7 +1223,8 @@ fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request
         home.needs = needs;
         home.version += 1;
         screen.daemon(feed(home), 2_000);
-        let foot = screen.frame().rows.last().unwrap();
+        let mut rows = screen.frame().rows.iter();
+        let foot = rows.find(|row| row.key == HIDDEN_COUNT).unwrap();
         let count = foot.spots.iter().find(|spot| {
             matches!(&spot.what, What::Words(text, _) if text.as_str().trim() == "1 needs you")
         }).unwrap();
@@ -880,12 +1271,12 @@ fn the_models_to_choose_from_start_at_the_first_one() {
     };
     let before = text(&mut screen);
     assert_eq!(screen.scroll.offset, 4);
-    let choice = before.lines().position(|row| row.contains("Opus  high"));
+    let choice = before.lines().position(|row| row.contains("Opus  max"));
     let row = choice.unwrap() as u16;
     screen.input(Input::Tap { col: 4, row }, 3_000);
     let after = text(&mut screen);
     let mut rows = after.lines().filter(|row| !row.trim().is_empty());
-    assert!(rows.any(|row| row.contains("Opus  high")), "{after}");
+    assert!(rows.any(|row| row.contains("Opus  max")), "{after}");
     assert!(rows.next().unwrap().contains("Fable"), "{after}");
 }
 

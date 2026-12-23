@@ -29,6 +29,7 @@ pub struct Prompt {
     field: Field,
     pick: Pick,
     from: Option<String>,
+    origins: Origins,
     under: Under,
     /// In the order they go out. The first is on its way, and the next one waits for its
     /// reply, so a reply always belongs to the first.
@@ -49,6 +50,15 @@ pub struct Prompt {
     pub(crate) reader: Option<crate::run::FolderReader>,
     /// The last shell in which they typed `vapor`, so that each time counts once.
     came_from: Option<TypedIn>,
+}
+
+/// The field remembers the words. Only crossing an empty prompt can change
+/// which session they belong to. A new request has no session, even if it
+/// spells out the same words as a closed one.
+#[derive(Debug, Clone, Default)]
+struct Origins {
+    undo: VecDeque<Option<String>>,
+    redo: VecDeque<Option<String>>,
 }
 
 /// What shows under the choice line.
@@ -170,6 +180,7 @@ impl Default for Prompt {
             field: Field::default(),
             pick: Pick::default(),
             from: None,
+            origins: Origins::default(),
             under: Under::Nothing,
             asks: VecDeque::new(),
             started: None,
@@ -219,6 +230,9 @@ fn started(pick: &Pick, home: &Home, me: Option<&str>) -> String {
     };
     if let Some(effort) = choice.effort {
         words += &format!(" {}", effort.name());
+    }
+    if choice.ultra {
+        words += " with Ultra";
     }
     if let Some(folder) = &choice.folder {
         words += &format!(" in {}", names::last(&picker::short(folder, me)));
@@ -370,6 +384,7 @@ impl Prompt {
                     typed.end += 1;
                 }
                 self.field.replace(typed, "");
+                self.track_request(false, None);
             }
         }
         if *word == Word::Folders {
@@ -390,6 +405,39 @@ impl Prompt {
             Under::Folders(folders, board) => Under::Folders(folders, board),
             _ => Under::Folders(Folders::open(), None),
         };
+    }
+
+    fn blank(&self) -> bool {
+        self.field.text().trim_start().is_empty()
+    }
+
+    fn track_request(&mut self, was_blank: bool, key: Option<Key>) {
+        let blank = self.blank();
+        if blank == was_blank {
+            return;
+        }
+        let ctrl = key.filter(|k| k.ctrl);
+        let undo = ctrl.is_some_and(|k| !k.shift && k.code == Code::Char('z'));
+        let redo = ctrl.is_some_and(|k| {
+            k.code == Code::Char('y') || k.shift && matches!(k.code, Code::Char('z' | 'Z'))
+        });
+        let Origins {
+            undo: past,
+            redo: future,
+        } = &mut self.origins;
+        if !undo && !redo {
+            future.clear();
+        }
+        let (save, restore) = if undo { (future, past) } else { (past, future) };
+        if !blank {
+            self.from = restore.pop_back().flatten();
+        } else if self.from.is_some() || !save.is_empty() {
+            save.push_back(self.from.take());
+            // Field keeps at most 200 undo steps.
+            if save.len() > 200 {
+                save.pop_front();
+            }
+        }
     }
 
     /// The text changed. Letters close the board and keep the choice.
@@ -467,7 +515,7 @@ impl Prompt {
             return Did::Done;
         }
         let choice = self.pick.choice(home);
-        let from = self.from.take();
+        let from = self.from.clone();
         let same = |s: &Start| s.prompt == prompt && s.choice == choice && s.from == from;
         let start = match self.again.take().filter(same) {
             Some(start) => start,
@@ -481,6 +529,7 @@ impl Prompt {
             },
         };
         self.field.take();
+        self.track_request(false, None);
         self.pick = Pick::after(&start.choice);
         self.under = Under::Nothing;
         (self.said, self.started, self.kept) = (None, None, None);
@@ -517,6 +566,7 @@ impl Prompt {
         }
         let (start, why) = self.unsent.remove(0);
         self.field.restore(start.field.clone());
+        self.origins = Origins::default();
         self.pick = Pick::of(&start.choice);
         self.from.clone_from(&start.from);
         self.again = Some(start);
@@ -567,9 +617,18 @@ impl Prompt {
                 {
                     return Did::Done;
                 }
+                let tracking = self.from.is_some()
+                    || !self.origins.undo.is_empty()
+                    || !self.origins.redo.is_empty();
+                let was_blank = tracking && self.blank();
                 match self.field.key(key, cx) {
                     Typed::Pass => return Did::Pass,
-                    Typed::Changed => self.typed(home),
+                    Typed::Changed => {
+                        if tracking {
+                            self.track_request(was_blank, Some(key));
+                        }
+                        self.typed(home);
+                    }
                     Typed::Moved => {
                         if let Under::Names { .. } = self.under {
                             self.under = Under::Nothing;
@@ -646,8 +705,9 @@ impl Prompt {
         match mem::take(&mut self.under) {
             Under::Folders(_, board) => self.under = Under::back_to(board),
             under if !self.field.is_empty() => {
+                let was_blank = self.blank();
                 self.field.take();
-                self.from = None;
+                self.track_request(was_blank, None);
                 self.kept = None;
                 if let Under::Board(_) = under {
                     self.under = under;
@@ -777,7 +837,9 @@ impl Part for Prompt {
             return Did::Done;
         }
         let (names, rest) = names::split(text, home, true, true);
+        let was_blank = self.blank();
         let fits = self.field.set(rest);
+        self.track_request(was_blank, None);
         self.pasted(&names, fits, home)
     }
 
@@ -911,8 +973,9 @@ impl Part for Prompt {
         }
         let shell = self.came_from.take();
         self.field.restore(saved["field"].clone());
+        self.origins = Origins::default();
         self.pick = read(&saved["pick"]);
-        self.from = read(&saved["from"]);
+        self.from = read::<Option<String>>(&saved["from"]).filter(|_| !self.blank());
         self.asks = pending(&saved).collect();
         self.unsent = read(&saved["unsent"]);
         self.again = read(&saved["again"]);
@@ -988,6 +1051,7 @@ mod tests {
                     now: NOW,
                     utc_offset: 0,
                     room: None,
+                    tall: false,
                     tiles: false,
                     beside: None,
                 },
@@ -1155,7 +1219,7 @@ mod tests {
     fn the_board_looks_like_the_drawing_on_a_wide_pane() {
         let want = " Fix the flaky upload test
 
- Codex  Astra  high                                gpt-6.3-astra   ~/src/api
+ Codex  Astra  max                                 gpt-6.3-astra   ~/src/api
 
  Claude        Fable        Opus         Sonnet                     62% left
  Codex        [Astra]       Sol          Terra                      18% left
@@ -1163,7 +1227,7 @@ mod tests {
  OpenCode      Kimi         DeepSeek     Mistral                 pay per use
  Mission       A manager picks the models and keeps the work going
 
- Effort        low   medium  [high]  xhigh   persistent   max   ultra
+ Effort        low   medium   high   xhigh   persistent  [max]  Ultra
  Recent        Sol xhigh    Fable max    Terra low
  Folder        ~/src/api    ~/src/site   Other…
 
@@ -1176,7 +1240,7 @@ mod tests {
     fn the_board_looks_like_the_drawing_on_a_split_pane() {
         let want = " Fix the flaky upload test
 
- Codex  Astra  high                            ~/src/api
+ Codex  Astra  max                             ~/src/api
 
  Claude        Fable       Opus        Sonnet
  Codex        [Astra]      Sol         Terra
@@ -1184,8 +1248,8 @@ mod tests {
  OpenCode      Kimi        DeepSeek    Mistral
  Mission       A manager picks the models
 
- Effort        low   medium  [high]  xhigh
-               persistent   max   ultra
+ Effort        low   medium   high   xhigh
+               persistent  [max]  Ultra
  Recent        Sol xhigh   Fable max   Terra low
  Folder        ~/src/api   ~/src/site  Other…
 
@@ -1198,7 +1262,7 @@ mod tests {
     #[test]
     fn the_board_leaves_room_for_a_thumb_on_a_phone() {
         let want = " Fix the flaky upload test
- Codex  Astra  high                api
+ Codex  Astra  max                 api
 
  Claude      Fable   Opus      Sonnet
 
@@ -1210,8 +1274,8 @@ mod tests {
 
  Mission     a manager picks models
 
- Effort      low  medium [high] xhigh
-             persistent  max  ultra
+ Effort      low  medium  high  xhigh
+             persistent [max] Ultra
 
  Recent      Sol xhigh  Fable max
 
@@ -1259,7 +1323,7 @@ mod tests {
         let mut t = Try::new();
         t.home.usage.logins = crate::sample::busy().usage.logins;
         t.home.models[0].models[1].by_effort =
-            vec![(Effort::Max, vec!["claude-a".into(), "claude-b".into()])];
+            vec![(Effort::Low, vec!["claude-a".into(), "claude-b".into()])];
         t.press("tab");
         assert!(t.beside(60).contains("Uses Claude B first, then Claude A."));
         t.press("shift+tab shift+tab");
@@ -1278,7 +1342,7 @@ mod tests {
         t.home.usage.logins = crate::sample::busy().usage.logins;
         assert_eq!(t.beside(60), "", "the board is closed");
         t.press("tab");
-        let want = "Opus high                                    claude-opus-5-6
+        let want = "Opus max                                     claude-opus-5-6
 Uses Claude B first, then Claude A.
 
 Claude B   5 sessions                   resets Mon 1pm   43%
@@ -1317,7 +1381,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.home.usage.logins = crate::sample::busy().usage.logins;
         t.press("tab");
         t.cx.rows = 20;
-        let want = "Opus high                                    claude-opus-5-6
+        let want = "Opus max                                     claude-opus-5-6
 Uses Claude B first, then Claude A.
 
 Claude B   5 sessions                   resets Mon 1pm   43%
@@ -1357,7 +1421,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("@s");
         let want = " Fix the flaky upload test @s
 
- Codex  Sol  high                                                  ~/src/api
+ Codex  Sol  max                                                   ~/src/api
 
 [Sol]         Codex
  Sonnet       Claude
@@ -1371,32 +1435,40 @@ Claude A   1 session                    resets Mon 7pm   71%
     #[test]
     fn the_keys_of_the_report_start_what_it_says() {
         for (words, wanted) in [
-            ("enter", "Opus high"),
-            ("shift+tab enter", "Opus xhigh"),
-            ("shift+tab shift+tab enter", "Opus max"),
+            ("enter", "Opus max"),
+            ("shift+tab enter", "Opus max Ultra"),
+            ("shift+tab shift+tab enter", "Opus low"),
             ("@me enter", "Opus medium"),
             ("@l enter", "Opus low"),
-            ("tab left enter", "Fable high"),
-            ("tab right enter", "Sonnet high"),
-            ("tab down enter", "Sol high"),
-            ("@s enter", "Sol high"),
-            ("@n enter", "Neon high"),
-            ("@a enter", "Astra high"),
+            ("@hi enter", "Opus high"),
+            ("@u enter", "Opus max Ultra"),
+            ("@ultracode enter", "Opus max Ultra"),
+            ("@low space @u enter", "Opus max Ultra"),
+            ("@ultra space @x enter", "Opus xhigh Ultra"),
+            ("@ultra space @l enter", "Opus low"),
+            ("@astra space @persistent space @u enter", "Astra max Ultra"),
+            ("@astra space @ultra space @p enter", "Astra persistent"),
+            ("tab left enter", "Fable max"),
+            ("tab right enter", "Sonnet max"),
+            ("tab down enter", "Sol max"),
+            ("@s enter", "Sol max"),
+            ("@n enter", "Neon xhigh"),
+            ("@a enter", "Astra max"),
             ("@c enter", "Carbon high"),
             ("@d enter", "DeepSeek"),
-            ("@f enter", "Fable high"),
-            ("@h enter", "Helium high"),
+            ("@f enter", "Fable max"),
+            ("@h enter", "Helium xhigh"),
             ("@k enter", "Kimi"),
-            ("@t enter", "Terra high"),
+            ("@t enter", "Terra max"),
             ("@ enter", "Sol xhigh"),
             ("tab tab enter", "Sol xhigh"),
             ("tab tab tab enter", "Fable max"),
-            ("tab tab tab tab tab enter", "Opus high"),
+            ("tab tab tab tab tab enter", "Opus max"),
             ("tab up enter", "Mission"),
             ("@m enter", "Mission"),
             ("@m down enter", "Mistral"),
-            ("@sol space @max space enter", "Sol max"),
-            ("@codex enter", "Sol high"),
+            ("@sol space @high space enter", "Sol high"),
+            ("@codex enter", "Astra max"),
         ] {
             let mut t = Try::new();
             t.press(words);
@@ -1448,14 +1520,14 @@ Claude A   1 session                    resets Mon 7pm   71%
             }
         }
         for (presses, wanted) in [
-            (1, "Opus high"),
-            (2, "Opus xhigh, Sol xhigh"),
+            (1, "Opus max"),
+            (2, "Opus max Ultra, Sol xhigh"),
             (
                 3,
-                "Opus max, Opus low, Fable high, Sonnet high, Astra high, Sol high, Terra high, \
-                 Carbon high, Neon high, Helium high, Kimi, DeepSeek, Mission",
+                "Opus low, Fable max, Sonnet max, Astra max, Sol max, Terra max, Carbon high, \
+                 Neon xhigh, Helium xhigh, Kimi, DeepSeek, Mission",
             ),
-            (4, "Opus medium, Mistral"),
+            (4, "Opus medium, Opus high, Mistral"),
         ] {
             for wanted in wanted.split(", ") {
                 assert_eq!(fewest.get(wanted), Some(&presses), "{wanted}");
@@ -1471,6 +1543,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let choice = Choice {
             target: Target::Model(Family::Sol),
             effort: Some(Effort::Max),
+            ultra: false,
             folder: Some("/work".into()),
         };
         let draft = || HomeReply::Draft {
@@ -1497,6 +1570,71 @@ Claude A   1 session                    resets Mon 7pm   71%
         busy.reply(draft());
         assert_eq!(busy.text(), TEXT);
         assert!(busy.sent.is_empty());
+    }
+
+    fn closed_request() -> Try {
+        let mut t = Try::empty();
+        let open = HomeRequest::Open {
+            session: "old".into(),
+            from: None,
+        };
+        let draft = HomeReply::Draft {
+            prompt: "Fix".into(),
+            choice: Choice {
+                target: Target::Model(Family::Sol),
+                effort: Some(Effort::High),
+                ultra: false,
+                folder: Some("/work".into()),
+            },
+        };
+        t.prompt.reply_to(&open, draft, &t.home, &t.cx);
+        t
+    }
+
+    // [sessions.options]
+    #[test]
+    fn second_look_another_request_leaves_the_limits_of_the_closed_session_behind() {
+        for (clear, keys) in [
+            ("back back back", "Look"),
+            ("ctrl+c", "Fix"),
+            ("ctrl+c", "Fix ctrl+c ctrl+z"),
+        ] {
+            let mut t = closed_request();
+            t.press(clear);
+            assert_eq!(t.text(), "");
+            t.press(keys);
+            t.press("enter");
+            assert!(
+                matches!(t.sent.as_slice(), [HomeRequest::Start { from: None, .. }]),
+                "after {clear} {keys}: {:?}",
+                t.sent
+            );
+        }
+    }
+
+    // [sessions.options]
+    #[test]
+    fn second_look_an_undone_clearing_keeps_the_limits_of_the_closed_session() {
+        for (clear, keys) in [
+            ("ctrl+c", "ctrl+z"),
+            ("back back back", "ctrl+z"),
+            ("ctrl+c", "ctrl+z ctrl+y ctrl+z"),
+            ("ctrl+z", "ctrl+y"),
+            ("ctrl+c", "Look ctrl+z ctrl+z"),
+        ] {
+            let mut t = closed_request();
+            t.press(clear);
+            assert_eq!(t.text(), "");
+            t.press(keys);
+            assert_eq!(t.text(), "Fix", "{clear} {keys}");
+            t.restart(None);
+            t.press("enter");
+            assert!(
+                matches!(t.sent.as_slice(), [HomeRequest::Start { from: Some(id), .. }] if id == "old"),
+                "after {clear} {keys}: {:?}",
+                t.sent
+            );
+        }
     }
 
     // [prompt.default]
@@ -1527,10 +1665,10 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.reply(HomeReply::Started { id: "s1".into() });
         assert_eq!(
             t.line(),
-            "Started with Claude Opus xhigh in api. Enter opens it."
+            "Started with Claude Opus max with Ultra in api. Enter opens it."
         );
         t.cx.width = 37;
-        assert_eq!(t.line(), "Started with Claude Opus xhigh in ap…");
+        assert_eq!(t.line(), "Started with Claude Opus max with Ul…");
         t.cx.width = 75;
         t.press("enter");
         assert_eq!(
@@ -1542,7 +1680,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         );
         // The choice is the default again.
         t.reply(HomeReply::Done);
-        assert!(t.line().starts_with("Claude  Opus  high"), "{}", t.line());
+        assert!(t.line().starts_with("Claude  Opus  max"), "{}", t.line());
     }
 
     // [prompt.newest]
@@ -1551,7 +1689,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.press("shift+tab enter");
         t.reply(HomeReply::Started { id: "s0".into() });
-        assert!(t.line().contains("xhigh"));
+        assert!(t.line().contains("max with Ultra"), "{}", t.line());
         t.home.sessions = crate::sample::busy().sessions;
         t.home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
             client: vapor_proto::home::Client::Claude,
@@ -1577,21 +1715,39 @@ Claude A   1 session                    resets Mon 7pm   71%
         let opus = &mut t.home.models[0].models[1];
         opus.release = Some("claude-opus-5-5".into());
         opus.newest = Some("claude-opus-5-6".into());
-        assert!(t.line().starts_with("Claude  Opus 5.5  high "));
+        assert!(t.line().starts_with("Claude  Opus 5.5  max "));
         t.press("tab");
         let beside = t.beside(60);
         assert!(beside.contains("\nUses Claude A.\nNo login with 5.6 has room.\n"));
-        let want = "Started with Claude Opus 5.5 high in api. No login with 5.6 has room.";
+        let want = "Started with Claude Opus 5.5 max in api. No login with 5.6 has room.";
         assert_eq!(started(t, "enter"), want);
 
-        // They made ultra the level of Sol, and the logins with room end at max.
+        // They saved max for Sol, and the logins with room end at high.
+        let sol = |t: &mut Try, efforts: &[Effort]| {
+            let codex = &mut t.home.models[1].models;
+            let sol = codex.iter_mut().find(|m| m.family == Family::Sol);
+            sol.unwrap().efforts = efforts.to_vec();
+        };
         let mut t = Try::new();
-        t.home.choices.efforts = vec![(Family::Sol, Effort::Ultra)];
-        let want = "Started with Codex Sol max in api. No login with room offers ultra.";
+        t.home.choices.efforts = vec![(Family::Sol, Effort::Max)];
+        sol(&mut t, &[Effort::Low, Effort::High]);
+        let want = "Started with Codex Sol high in api. No login with room offers max.";
         assert_eq!(started(t, "@sol space enter"), want);
         // Nobody knows whether Sol has the level that they typed.
-        let want = "Started with Codex Sol max in api. Enter opens it.";
-        assert_eq!(started(Try::new(), "@sol space @ultra space enter"), want);
+        let mut t = Try::new();
+        sol(&mut t, &[Effort::Low, Effort::High]);
+        let want = "Started with Codex Sol high in api. Enter opens it.";
+        assert_eq!(started(t, "@sol space @max space enter"), want);
+
+        let mut t = Try::new();
+        let want = "Started with Codex Sol max with Ultra in api. Enter opens it.";
+        assert_eq!(started(t, "@sol space @ultra space enter"), want);
+        t = Try::new();
+        sol(&mut t, &[Effort::High, Effort::Max]);
+        let want = "Started with Codex Sol max in api. No login with room offers Ultra.";
+        assert_eq!(started(t, "@sol space @ultra space enter"), want);
+        let want = "Started with Antigravity Neon xhigh in api. Neon has no Ultra.";
+        assert_eq!(started(Try::new(), "@neon space @ultra space enter"), want);
     }
 
     #[test]
@@ -1608,14 +1764,14 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut elsewhere = started();
         elsewhere.prompt.leave();
         for t in [typed, elsewhere] {
-            assert!(t.line().starts_with("Claude  Opus  high"), "{}", t.line());
+            assert!(t.line().starts_with("Claude  Opus  max"), "{}", t.line());
         }
         // An answer that comes while the person is elsewhere waits for them.
         let mut t = Try::new();
         t.press("enter");
         t.cx.focused = false;
         t.reply(HomeReply::Started { id: "s1".into() });
-        assert!(t.line().starts_with("Claude  Opus  high"), "{}", t.line());
+        assert!(t.line().starts_with("Claude  Opus  max"), "{}", t.line());
         t.cx.focused = true;
         assert_eq!(t.line(), "Started. Enter opens it.");
     }
@@ -1642,7 +1798,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn a_used_up_model_says_when_it_returns_and_starts_nothing() {
         let mut t = drawing();
         t.press("@h");
-        assert!(t.line().starts_with("Antigravity  Helium  high"));
+        assert!(t.line().starts_with("Antigravity  Helium  xhigh"));
         assert!(t.line().contains("back at 6pm"));
         t.press("enter");
         assert_eq!(t.line(), "No login has room for Helium. It's back at 6pm.");
@@ -1651,7 +1807,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("tab up");
         assert!(t.line().starts_with("Codex  Terra"), "{}", t.line());
         t.press("enter");
-        assert_eq!(t.starts()[0].2, "Terra high");
+        assert_eq!(t.starts()[0].2, "Terra max");
 
         t.home.models[0].models[1].room = Room::NoLogin;
         t.press("x enter");
@@ -1900,14 +2056,19 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("@sol shift+tab ctrl+s");
         let choice = Choice {
             target: Target::Model(Family::Sol),
-            effort: Some(vapor_proto::home::Effort::Xhigh),
+            effort: Some(vapor_proto::home::Effort::Max),
+            ultra: true,
             folder: None,
         };
         assert_eq!(t.sent, [HomeRequest::SetDefault { choice }]);
         t.reply(HomeReply::Done);
-        assert_eq!(t.line(), "Codex Sol xhigh is the default.");
+        assert_eq!(t.line(), "Codex Sol max Ultra is the default.");
         t.prompt.leave();
-        assert!(t.line().starts_with("Codex  Sol  xhigh"), "{}", t.line());
+        assert!(
+            t.line().starts_with("Codex  Sol  max  Ultra"),
+            "{}",
+            t.line()
+        );
         assert_eq!(t.text(), TEXT);
     }
 
@@ -1952,7 +2113,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             let mut t = Try::empty();
             t.press(words);
             let starts = t.starts();
-            assert_eq!((&*starts[0].1, &*starts[0].2), (text, "Opus high"));
+            assert_eq!((&*starts[0].1, &*starts[0].2), (text, "Opus max"));
         }
     }
 
@@ -1982,15 +2143,15 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.press("tab down x");
         assert!(matches!(t.prompt.under, Under::Nothing));
-        assert!(t.line().starts_with("Codex  Sol  high"), "{}", t.line());
+        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
         t.press("tab right shift+tab esc");
-        assert!(t.line().starts_with("Codex  Sol  high"), "{}", t.line());
+        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
         assert_eq!(t.press("esc"), Did::Pass);
         // Without a prompt, Enter keeps the choice for the next one.
         let mut t = Try::empty();
         t.press("tab down enter");
         assert!(matches!(t.prompt.under, Under::Nothing) && t.sent.is_empty());
-        assert!(t.line().starts_with("Codex  Sol  high"), "{}", t.line());
+        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
     }
 
     #[test]
@@ -2007,16 +2168,17 @@ Claude A   1 session                    resets Mon 7pm   71%
     #[test]
     fn an_effort_stays_while_models_without_it_go_by() {
         let mut t = Try::new();
-        t.press("@astra space @ultra space");
-        assert!(t.line().starts_with("Codex  Astra  ultra"), "{}", t.line());
+        t.press("@astra space @persistent space");
+        let astra = "Codex  Astra  persistent";
+        assert!(t.line().starts_with(astra), "{}", t.line());
         t.press("tab right");
-        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
+        assert!(t.line().starts_with("Codex  Sol  xhigh"), "{}", t.line());
         t.press("down down");
         assert!(t.line().starts_with("OpenCode  DeepSeek"), "{}", t.line());
         assert!(!t.line().contains("max"), "{}", t.line());
         assert!(t.line().contains("pay per use"), "{}", t.line());
         t.press("up up left");
-        assert!(t.line().starts_with("Codex  Astra  ultra"), "{}", t.line());
+        assert!(t.line().starts_with(astra), "{}", t.line());
     }
 
     #[test]
@@ -2138,14 +2300,33 @@ Claude A   1 session                    resets Mon 7pm   71%
     #[test]
     fn everything_on_the_board_takes_a_tap() {
         let mut t = Try::new();
-        t.tap("high");
-        assert!(t.line().starts_with("Claude  Opus  xhigh"), "{}", t.line());
+        t.tap("max");
+        assert!(
+            t.line().starts_with("Claude  Opus  max  Ultra"),
+            "{}",
+            t.line()
+        );
         t.press("tab");
         t.tap("Terra");
         t.tap("low");
         assert!(t.line().starts_with("Codex  Terra  low"), "{}", t.line());
         t.tap("Antigravity");
         assert!(t.line().starts_with("Antigravity  Neon  low"));
+        // A low level turned Ultra off, and Ultra needs a high one.
+        t.tap("Sol");
+        assert!(t.line().starts_with("Codex  Sol  low "), "{}", t.line());
+        t.tap("Ultra");
+        assert!(
+            t.line().starts_with("Codex  Sol  max  Ultra"),
+            "{}",
+            t.line()
+        );
+        t.tap("xhigh");
+        assert!(
+            t.line().starts_with("Codex  Sol  xhigh  Ultra"),
+            "{}",
+            t.line()
+        );
         t.tap("Fable max");
         assert!(t.line().starts_with("Claude  Fable  max"), "{}", t.line());
         t.tap("Mission");
@@ -2153,13 +2334,18 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.tap("Ctrl+S default");
         assert!(matches!(&t.sent[..], [HomeRequest::SetDefault { .. }]));
         t.press("esc");
-        // A name in the list, and the choice line while a name is typed.
+        // A name in the list, and the choice line while a name is typed. Esc brought back the
+        // choice from before the board, which had Ultra, so the next level is the lowest.
         t.press("@s");
         t.tap("Sonnet");
-        assert!(t.line().starts_with("Claude  Sonnet"), "{}", t.line());
+        assert!(
+            t.line().starts_with("Claude  Sonnet  max  Ultra"),
+            "{}",
+            t.line()
+        );
         t.press("@t");
-        t.tap("xhigh");
-        assert!(t.line().starts_with("Codex  Terra  max"), "{}", t.line());
+        t.tap("max");
+        assert!(t.line().starts_with("Codex  Terra  low "), "{}", t.line());
         assert_eq!(t.text(), TEXT);
     }
 

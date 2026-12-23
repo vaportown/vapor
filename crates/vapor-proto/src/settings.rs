@@ -9,6 +9,27 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Which readers the person saw named when accepting summaries. Older
+/// screens can confirm the whole list without ever naming another client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SummaryReaders {
+    #[default]
+    Claude,
+    ClaudeCodexAntigravity,
+}
+
+impl SummaryReaders {
+    pub const fn notice(self) -> &'static str {
+        match self {
+            Self::Claude => "Session text goes to Claude, at most 20 cents a day.",
+            Self::ClaudeCodexAntigravity => {
+                "Session text goes to Claude, Codex, or Antigravity, at most 20 cents a day."
+            }
+        }
+    }
+}
+
 /// Each one is a single promise, so that one sentence can explain it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -23,6 +44,9 @@ pub enum Setting {
     /// Belongs to [`Self::SwitchLogins`], and does nothing without it.
     OtherClients,
     RenewSignIns,
+    /// Only in a Set request. An older screen sends SummarizeSessions
+    /// even when it confirms the whole list. Both answer the same switch.
+    SummarizeWithClaudeCodexAntigravity,
 }
 
 impl Setting {
@@ -46,7 +70,20 @@ impl Setting {
         Self::SummarizeSessions,
     ];
 
-    /// Its name for `vapor settings`, on the wire, and in [`Saved`].
+    /// The request names the readers only when the person accepted the
+    /// complete notice. A delay or a different notice grants nothing extra.
+    pub fn answer(self, on: bool, shown: &str) -> Self {
+        if self == Self::SummarizeSessions
+            && on
+            && shown == SummaryReaders::ClaudeCodexAntigravity.notice()
+        {
+            Self::SummarizeWithClaudeCodexAntigravity
+        } else {
+            self
+        }
+    }
+
+    /// Its wire name. Only the switches in [`Self::ALL`] have command names.
     pub const fn name(self) -> &'static str {
         match self {
             Self::ClaimResets => "claim-resets",
@@ -56,6 +93,7 @@ impl Setting {
             Self::SummarizeSessions => "summarize-sessions",
             Self::OtherClients => "other-clients",
             Self::RenewSignIns => "renew-sign-ins",
+            Self::SummarizeWithClaudeCodexAntigravity => "summarize-with-claude-codex-antigravity",
         }
     }
 
@@ -69,7 +107,9 @@ impl Setting {
             Self::ApprovePermissions => "Approve routine permissions",
             Self::ContinueTurns => "Continue incomplete turns",
             Self::SwitchLogins => "Switch logins at usage limits",
-            Self::SummarizeSessions => "Summarize sessions",
+            Self::SummarizeSessions | Self::SummarizeWithClaudeCodexAntigravity => {
+                "Summarize sessions"
+            }
             Self::OtherClients => "Also switch to another client",
             Self::RenewSignIns => "Renew sign-ins",
         }
@@ -78,24 +118,21 @@ impl Setting {
     /// What Vapor does while it is on.
     pub const fn says(self) -> &'static str {
         match self {
-            Self::ClaimResets => {
-                "Only free ones, right before a limit stops you or the offer ends."
-            }
+            Self::ClaimResets => "Free ones only, never paid ones.",
             Self::ApprovePermissions => {
-                "Rules and a model check each request. Money, secrets, and large deletions still come to you."
+                "Including pushes and deploys. Money, secrets, and large deletions need you."
             }
             Self::ContinueTurns => {
-                "After an error or a limit, or when the last answer leaves requested work undone."
+                "After an error, a limit, or an answer that leaves requested work undone."
             }
-            Self::SwitchLogins => {
-                "The session goes on in the same pane with another of your logins."
-            }
-            Self::SummarizeSessions => {
-                "Claude reads their text and writes titles and chapters, for at most 20 cents a day."
-            }
+            Self::SwitchLogins => "The conversation goes along to another of your logins.",
             Self::OtherClients => "When no login of the session's own client has room.",
             Self::RenewSignIns => {
-                "In Vapor Browser, in the last three days before a Claude sign-in ends."
+                "For Claude in Vapor Browser, at least a week before the latest end date."
+            }
+            Self::SummarizeSessions => SummaryReaders::Claude.notice(),
+            Self::SummarizeWithClaudeCodexAntigravity => {
+                SummaryReaders::ClaudeCodexAntigravity.notice()
             }
         }
     }
@@ -138,10 +175,19 @@ impl Quality {
 
     pub const fn says(self) -> &'static str {
         match self {
-            Self::Best => "New sessions start with the strongest model of each client.",
-            Self::Balanced => "New sessions start with each client's usual level.",
+            Self::Best => "New sessions start with each client's strongest model at its top level.",
+            Self::Balanced => "New sessions start with each client's strongest model at medium.",
         }
     }
+}
+
+/// A word in the settings file. One that only a later Vapor knows counts as not set, stays in
+/// the file, and changes nothing about the rest of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Word<T> {
+    Known(T),
+    Later(serde_json::Value),
 }
 
 /// [`Quality`] as it is, and what each value means on this machine.
@@ -151,12 +197,19 @@ pub struct QualityRow {
     /// Why the person can't change it here, as in [`Row::fixed`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed: Option<String>,
-    /// What each client that is set up starts with, such as `Opus max, Astra ultra, and Neon
-    /// xhigh`. At most [`Self::WIDEST`] cells, and empty while no client is set up.
+    /// What the clients that are set up start with, such as `Opus and Astra max, Neon xhigh`.
+    /// At most [`Self::WIDEST`] cells, and empty while no client is set up.
     #[serde(default)]
     pub best: String,
     #[serde(default)]
     pub balanced: String,
+    /// A default that the person saved, such as `Opus high`. It goes before both words, until
+    /// they choose one of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<String>,
+    /// A temporary explanation, as in [`Row::note`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl QualityRow {
@@ -176,10 +229,19 @@ impl QualityRow {
 pub struct Row {
     pub setting: Setting,
     pub on: bool,
+    /// What the saved choice allows, or why it is waiting. The switch stays editable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Why the person can't change it here, in words for them. A variable that Vapor's service
     /// was started with goes before the screen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed: Option<String>,
+}
+
+impl Row {
+    pub fn says(&self) -> &str {
+        self.note.as_deref().unwrap_or_else(|| self.setting.says())
+    }
 }
 
 /// All of them, for the screen.
@@ -229,7 +291,7 @@ pub struct Saved {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renew_sign_ins: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_quality: Option<Quality>,
+    pub model_quality: Option<Word<Quality>>,
     /// When the person kept or changed the list of the first run, in Unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmed: Option<u64>,
@@ -263,6 +325,14 @@ impl Saved {
         }
     }
 
+    /// `None` until the person chooses, and for a word that this Vapor doesn't know.
+    pub fn quality(&self) -> Option<Quality> {
+        match &self.model_quality {
+            Some(Word::Known(quality)) => Some(*quality),
+            _ => None,
+        }
+    }
+
     /// Whether Vapor does this. `None` for a setting that lives elsewhere.
     pub fn is_on(&self, setting: Setting) -> Option<bool> {
         let saved = match setting {
@@ -270,7 +340,10 @@ impl Saved {
             Setting::ContinueTurns => self.continue_turns,
             Setting::SwitchLogins => self.switch_logins,
             Setting::RenewSignIns => self.renew_sign_ins,
-            Setting::ApprovePermissions | Setting::SummarizeSessions | Setting::OtherClients => {
+            Setting::ApprovePermissions
+            | Setting::SummarizeSessions
+            | Setting::SummarizeWithClaudeCodexAntigravity
+            | Setting::OtherClients => {
                 return None;
             }
         };
@@ -284,7 +357,10 @@ impl Saved {
             Setting::ContinueTurns => &mut self.continue_turns,
             Setting::SwitchLogins => &mut self.switch_logins,
             Setting::RenewSignIns => &mut self.renew_sign_ins,
-            Setting::ApprovePermissions | Setting::SummarizeSessions | Setting::OtherClients => {
+            Setting::ApprovePermissions
+            | Setting::SummarizeSessions
+            | Setting::SummarizeWithClaudeCodexAntigravity
+            | Setting::OtherClients => {
                 return false;
             }
         };
@@ -321,14 +397,27 @@ mod tests {
         for quality in Quality::ALL {
             assert_eq!(Quality::named(quality.name()), Some(quality));
             let saved = Saved {
-                model_quality: Some(quality),
+                model_quality: Some(Word::Known(quality)),
                 ..Saved::default()
             };
             let file = serde_json::to_value(&saved).unwrap();
             assert_eq!(file, serde_json::json!({ (Quality::NAME): quality.name() }));
             assert_eq!(Saved::read(Some(&file.to_string())).unwrap(), saved);
         }
-        assert!(Saved::read(Some(r#"{"model-quality":"cheap"}"#)).is_err());
+    }
+
+    #[test]
+    fn a_quality_of_a_later_version_stays_in_the_file_and_the_rest_counts() {
+        let text = r#"{"claim-resets":false,"model-quality":"frugal"}"#;
+        let mut saved = Saved::read(Some(text)).unwrap();
+        assert_eq!(saved.quality(), None);
+        assert_eq!(saved.is_on(Setting::ClaimResets), Some(false));
+        assert!(saved.set(Setting::SwitchLogins, false));
+        let file = serde_json::to_value(&saved).unwrap();
+        assert_eq!(file["model-quality"], "frugal");
+        assert_eq!(Saved::read(Some("{}")).unwrap().quality(), None);
+        let known = Saved::read(Some(r#"{"model-quality":"balanced"}"#)).unwrap();
+        assert_eq!(known.quality(), Some(Quality::Balanced));
     }
 
     #[test]
@@ -372,6 +461,26 @@ mod tests {
         ] {
             assert!(Saved::read(Some(text)).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn only_yes_to_the_named_readers_changes_the_summary_answer() {
+        let setting = Setting::SummarizeSessions;
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        assert_eq!(setting.says(), SummaryReaders::Claude.notice());
+        for other in [setting.says(), "Waiting for a login.", ""] {
+            assert_eq!(setting.answer(true, other), setting);
+        }
+        assert_eq!(setting.answer(false, notice), setting);
+        let yes = setting.answer(true, notice);
+        assert_eq!(yes.says(), notice);
+        assert_eq!(
+            serde_json::to_value(yes).unwrap(),
+            "summarize-with-claude-codex-antigravity"
+        );
+        assert_eq!(Setting::named(yes.name()), None);
+        assert!(!Setting::FIRST_RUN.contains(&yes));
+        assert!(!Saved::default().set(yes, true));
     }
 
     #[test]

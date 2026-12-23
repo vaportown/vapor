@@ -464,7 +464,7 @@ pub(crate) enum ApprovalNotice {
 #[derive(Debug)]
 pub struct Approver {
     mode: ApprovalMode,
-    session_enabled: bool,
+    session_enabled: Option<bool>,
     pace: Pace,
     session_id: SessionId,
     seq: u64,
@@ -488,7 +488,7 @@ impl Approver {
     pub fn new(mode: ApprovalMode, session_id: SessionId, pace: Pace) -> Self {
         Self {
             mode,
-            session_enabled: true,
+            session_enabled: Some(true),
             pace,
             session_id,
             seq: 0,
@@ -587,11 +587,13 @@ impl Approver {
     }
 
     pub(crate) fn needs_mode(&self, request: &ApprovalRequest) -> bool {
-        self.current.as_ref().is_none_or(|p| {
-            shows_new_action(&p.request, request)
-                || p.phase == Phase::Checking
-                || p.deferred.is_some()
-        })
+        // Keep the usual background settings watch until review can start.
+        self.session_enabled.is_some()
+            && self.current.as_ref().is_none_or(|p| {
+                shows_new_action(&p.request, request)
+                    || p.phase == Phase::Checking
+                    || p.deferred.is_some()
+            })
     }
 
     /// A change cannot turn a pending judgment into permission under a new
@@ -608,7 +610,7 @@ impl Approver {
     }
 
     const fn effective_mode(&self) -> ApprovalMode {
-        if self.session_enabled {
+        if matches!(self.session_enabled, Some(true)) {
             self.mode
         } else {
             ApprovalMode::Off
@@ -646,15 +648,17 @@ impl Approver {
     /// particular prompt with the person and preserve evidence of any earlier Enter.
     pub(crate) fn apply_session_policy(
         &mut self,
-        enabled: bool,
+        enabled: impl Into<Option<bool>>,
         interrupted: bool,
         now_secs: u64,
     ) -> Option<ApprovalRecord> {
-        self.session_enabled = enabled;
+        self.session_enabled = enabled.into();
         if !interrupted {
             return None;
         }
-        if self.menu.frame.is_some() || (self.current.is_none() && self.tracks_menu_input()) {
+        if self.session_enabled.is_some()
+            && (self.menu.frame.is_some() || (self.current.is_none() && self.tracks_menu_input()))
+        {
             self.menu.interrupted = true;
         }
         self.leave_to_person(ReviewCause::Disabled, SESSION_DISABLED, now_secs)
@@ -731,7 +735,7 @@ impl Approver {
     /// reported as waiting on the person until Vapor has left it to them.
     #[must_use]
     pub const fn handles_requests(&self) -> bool {
-        self.session_enabled
+        matches!(self.session_enabled, Some(true))
             && !matches!(self.mode, ApprovalMode::Off)
             && matches!(self.route, ReviewRoute::Terminal)
     }
@@ -841,8 +845,10 @@ impl Approver {
             {
                 Seen::Gone
             }
-            (_, ApprovalFrame::Visible(shown, age)) if age >= APPROVAL_REDRAW_SETTLE => {
-                Seen::Menu(shown)
+            (Some(pending), ApprovalFrame::Visible(shown, age))
+                if age >= APPROVAL_REDRAW_SETTLE =>
+            {
+                Seen::Menu(shown, pending.asked())
             }
             _ => Seen::Unsure,
         };
@@ -900,6 +906,9 @@ impl Approver {
             return;
         }
         let Some(pending) = self.current.as_mut() else {
+            // The menu can be visible before the daemon confirms the setting.
+            self.menu.typed |=
+                input.current != input.menu_start || input.current != input.before_display;
             return;
         };
         let first = *pending.menu_generation.get_or_insert(input.before_display);
@@ -1224,7 +1233,7 @@ impl Approver {
                 // Keep the input boundary for the same request. Only the latest
                 // complete frame tells us how long this menu has been visible.
                 let reread_at = Some(now + wait);
-                self.menu.interrupted |= !self.session_enabled;
+                self.menu.interrupted |= self.session_enabled == Some(false);
                 match &mut self.menu.frame {
                     Some(next) if next.request.same_request(request) => next.reread_at = reread_at,
                     _ => {
@@ -1258,6 +1267,14 @@ impl Approver {
                 .filter(|next| next.request.same_request(request))
                 .and_then(|next| next.before_display);
             step.records.extend(self.finish(End::Replaced, now_secs));
+            // During startup or a restart, keep tracking the menu and its input.
+            // Only a fresh, visible frame can open a review after reconnection.
+            if self.session_enabled.is_none()
+                && self.mode != ApprovalMode::Off
+                && self.route != ReviewRoute::Person
+            {
+                return step;
+            }
             self.seq += 1;
             let mut request = request.clone();
             if overdue {
@@ -1642,7 +1659,7 @@ impl Approver {
         };
         if pending.phase != Phase::Checking
             || pending.hidden_until.is_some()
-            || !self.session_enabled
+            || self.session_enabled != Some(true)
         {
             return;
         }
@@ -1672,6 +1689,19 @@ impl Approver {
 }
 
 impl Pending {
+    /// What the person hears about a request that is left to them. Without a review there is
+    /// nothing to say.
+    fn asked(&self) -> answers::Asked<'_> {
+        let reviewed = !matches!(
+            self.cause,
+            None | Some(ReviewCause::Disabled | ReviewCause::PersonTookOver)
+        );
+        answers::Asked {
+            cwd: &self.record.cwd,
+            why: self.record.rationale.as_deref().filter(|_| reviewed),
+        }
+    }
+
     fn notice(&self) -> &'static str {
         match self.cause {
             Some(ReviewCause::Unreadable) => match self.request.display_limit() {
@@ -2954,6 +2984,49 @@ mod tests {
                 _ => approve(&mut rig, &id),
             }
             assert!(!pending(), "{change}");
+        }
+    }
+
+    // [approvals.judge] [queue.answer-once]
+    #[test]
+    fn only_the_untouched_menu_waits_for_the_first_session_setting() {
+        let menu = request("make check", 0);
+        for case in ["visible", "typed", "answered", "off", "input generation"] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            rig.approver.apply_session_policy(None, false, 1000);
+            rig.approver.begin_menu_input(4, Some(rig.start));
+            let mut step = rig.at(0, Some(&menu), None);
+            assert_eq!(step, ApproverStep::default());
+            if case == "input generation" {
+                rig.approver.keep_selection(
+                    rig.start,
+                    1000,
+                    MenuInput {
+                        menu_start: 4,
+                        before_display: 4,
+                        current: 5,
+                    },
+                    &mut step,
+                );
+            }
+            let typed = (case == "typed").then_some(0);
+            let waiting = rig.at(200, Some(&menu), typed);
+            assert!(waiting.judge.is_none() && waiting.keys.is_none());
+            if case == "answered" {
+                rig.prompt = true;
+                rig.at(300, None, None);
+            }
+            rig.approver
+                .apply_session_policy(case != "off", false, 1100);
+            let visible = (!rig.prompt).then_some(&menu);
+            let first = rig.at(100_000, visible, None);
+            assert_eq!(first.judge.is_some(), case == "visible", "{case}");
+            if case == "off" {
+                assert!(rig.approver.waiting_on_person().is_some());
+                rig.approver.apply_session_policy(true, false, 1101);
+            }
+            let again = rig.at(100_100, visible, None);
+            assert!(again.judge.is_none() && again.keys.is_none(), "{case}");
         }
     }
 
@@ -4320,7 +4393,7 @@ mod tests {
         assert_eq!(reports.borrow().took, Some(Took { id, pressed: false }));
         let next = reports.borrow().menu.clone().unwrap();
         assert_ne!(id, next.id);
-        assert_eq!(next.text, second.shown.as_ref().unwrap().text);
+        assert_eq!(next.request.shown, second.shown);
         answers.give(Answer::new(next.id, true, 20));
         assert_eq!(observe(40, &second), Some(&b"\r"[..]));
     }

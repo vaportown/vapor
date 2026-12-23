@@ -14,20 +14,25 @@ pub enum Fallback {
     Codex,
     Agy,
     Opencode,
+    /// The settings screen names Antigravity. Keep the earlier agy grant on Hydrogen.
+    Helium,
 }
 
 impl Fallback {
     pub const SUPPORTED: [Self; 3] = [Self::Codex, Self::Agy, Self::Opencode];
+    pub const SESSION_WRITERS: [Self; 2] = [Self::Codex, Self::Helium];
 
     pub fn subscription(&self) -> bool {
-        matches!(self, Self::Codex | Self::Agy)
+        matches!(self, Self::Codex | Self::Agy | Self::Helium)
     }
 
     pub fn valid(destinations: &[Self], source: &str, choice: &Choice) -> bool {
         destinations.is_empty()
             || (source == "all"
                 && choice == &Choice::default()
-                && destinations.windows(2).all(|pair| pair[0] < pair[1]))
+                && (destinations == Self::SESSION_WRITERS
+                    || (!destinations.contains(&Self::Helium)
+                        && destinations.windows(2).all(|pair| pair[0] < pair[1]))))
     }
 
     fn permits(self, model: &str) -> bool {
@@ -49,6 +54,7 @@ impl Fallback {
         match self {
             Self::Codex => release("gpt-", "-terra"),
             Self::Agy => release("gemini-", "-hydrogen-low"),
+            Self::Helium => model == "gemini-helium-low",
             Self::Opencode => model.strip_prefix("ollama:").is_some_and(|id| {
                 !id.is_empty()
                     && id
@@ -66,7 +72,7 @@ impl Policy {
         std::iter::once(ProviderKind::Claude)
             .chain(self.fallbacks.iter().filter_map(|f| match f {
                 Fallback::Codex => Some(ProviderKind::Codex),
-                Fallback::Agy => Some(ProviderKind::Antigravity),
+                Fallback::Agy | Fallback::Helium => Some(ProviderKind::Antigravity),
                 Fallback::Opencode => None,
             }))
             .collect()
@@ -77,15 +83,27 @@ impl Policy {
     }
 }
 
-pub(super) fn read(db: &SqliteConn, host: &str, epoch: u64) -> Result<Vec<Fallback>, String> {
-    db.query_cached(
-        "SELECT destinations FROM automatic_summary_fallbacks WHERE host=?1 AND epoch=?2",
-        &[host.into(), epoch.into()],
-    )?
-    .first()
-    .and_then(|row| serde_json::from_str::<Vec<Fallback>>(&row.get_string(0)).ok())
-    .filter(|list| !list.is_empty())
-    .ok_or_else(|| "Unreadable automatic summary destinations".into())
+pub(super) fn read(db: &SqliteConn, policy: &Policy) -> Result<Vec<Fallback>, String> {
+    // Some Claude-only grants predate this table. Only the exact list
+    // from the session notice may add readers to a plain "all" grant.
+    let plain = policy.source == "all";
+    if plain && !super::table(db, "automatic_summary_fallbacks")? {
+        return Ok(Vec::new());
+    }
+    let list = db
+        .query_cached(
+            "SELECT destinations FROM automatic_summary_fallbacks WHERE host=?1 AND epoch=?2",
+            &[policy.host_id.as_str().into(), policy.revision().into()],
+        )?
+        .first()
+        .and_then(|row| row.json::<Vec<Fallback>>(0).ok());
+    if plain {
+        return Ok(list
+            .filter(|readers| readers.as_slice() == Fallback::SESSION_WRITERS)
+            .unwrap_or_default());
+    }
+    list.filter(|readers| !readers.is_empty())
+        .ok_or_else(|| "Unreadable automatic summary destinations".into())
 }
 
 pub(super) fn write(db: &SqliteConn, host: &str, destinations: &[Fallback]) -> Result<(), String> {
@@ -121,6 +139,129 @@ mod tests {
             choice: Choice::default(),
             expected_revision: Some(revision),
         }
+    }
+
+    #[test]
+    fn helium_needs_its_own_grant_and_shares_the_summary_limits() {
+        let db = VaporStore::open_in_memory("fixture").unwrap();
+        let save = |revision, destinations: &[Fallback]| {
+            db.configure_summary_destinations("fixture", settings(revision), Some(destinations), 10)
+        };
+        let old = save(0, &[Fallback::Agy]).unwrap();
+        assert!(!old.permits_model("gemini-helium-low"));
+        assert!(save(1, &[Fallback::Agy, Fallback::Helium]).is_err());
+        let granted = save(1, &[Fallback::Codex, Fallback::Helium]).unwrap();
+        assert_eq!(granted.daily_microfuel, 20_000_000);
+        assert_eq!(granted.per_turn_microfuel, 2_000_000);
+        assert_eq!(
+            granted.vendors(),
+            [
+                ProviderKind::Claude,
+                ProviderKind::Codex,
+                ProviderKind::Antigravity
+            ]
+        );
+        assert!(granted.permits_model("gemini-helium-low"));
+        assert!(granted.permits_model("gpt-6.1-terra"));
+        assert!(!granted.permits_model("gemini-helium-high"));
+        assert!(!granted.permits_model("gemini-4-hydrogen-low"));
+    }
+
+    #[test]
+    fn adding_session_readers_keeps_the_queue_and_unread_events() {
+        use super::super::Progress;
+        let host = "fixture";
+        let db = VaporStore::open_in_memory(host).unwrap();
+        db.set_auto_summary(host, "all", 20, 2, 10).unwrap();
+        session_event(&db, host, "session.updated", "working", 11);
+        let old = db.next_summary(host, 11).unwrap().unwrap();
+        let writers = Some(&Fallback::SESSION_WRITERS[..]);
+        db.configure_summary_destinations(host, settings(1), writers, 12)
+            .unwrap();
+        // A withdrawn worker cannot drop a session the new readers still need.
+        db.finish_summary(&old, Progress::Done, 13).unwrap();
+        let retry = db.next_summary(host, 191).unwrap().unwrap();
+        assert_eq!(retry.seq, old.seq);
+        assert_eq!(retry.policy.revision(), 2);
+        db.finish_summary(&retry, Progress::Done, 191).unwrap();
+
+        db.set_auto_summary(host, "off", 0, 0, 192).unwrap();
+        session_event(&db, host, "session.updated", "working", 193);
+        // The old default covered only Claude Code. A turn posted since that
+        // choice is still queued when the person accepts all three clients.
+        db.set_auto_summary(host, "claude", 20, 2, 194).unwrap();
+        session_event(&db, host, "session.updated", "working", 195);
+        db.configure_summary_destinations(host, settings(4), writers, 196)
+            .unwrap();
+        let pending = db.next_summary(host, 196).unwrap().unwrap();
+        assert_eq!(pending.policy.since, 194);
+        assert_eq!(pending.policy.revision(), 5);
+        assert!(pending.policy.allows_provider("codex"));
+        assert!(pending.policy.allows_provider("antigravity"));
+    }
+
+    /// 0.7.85 opens the list only for `routed`. With `all` it can still use
+    /// Claude and turn summaries off without having to understand Helium.
+    #[test]
+    fn second_look_an_older_release_can_still_read_the_setting() {
+        let host = "fixture";
+        for revision in [0, 1] {
+            let db = VaporStore::open_in_memory(host).unwrap();
+            if revision == 1 {
+                db.set_auto_summary(host, "all", 20, 2, 5).unwrap();
+            }
+            let policy = db
+                .configure_summary_destinations(
+                    host,
+                    settings(revision),
+                    Some(&Fallback::SESSION_WRITERS),
+                    10,
+                )
+                .unwrap();
+            assert_eq!(policy.fallbacks, Fallback::SESSION_WRITERS);
+            let inner = db.inner.lock().unwrap();
+            let rows = inner
+                .conn
+                .query_cached(
+                    "SELECT epoch,since,source,daily,per_turn,scope,model,effort,destinations
+                     FROM automatic_summaries
+                     JOIN automatic_summary_options USING(host,epoch)
+                     JOIN automatic_summary_fallbacks USING(host,epoch) WHERE host=?1",
+                    &[host.into()],
+                )
+                .unwrap();
+            let row = &rows[0];
+            assert_eq!(row.get_u64(0), revision + 1);
+            assert_eq!(row.get_u64(1), if revision == 1 { 5 } else { 10 });
+            assert_eq!(row.text(2), "all");
+            assert_eq!((row.get_u64(3), row.get_u64(4)), (20_000_000, 2_000_000));
+            assert_eq!(
+                (row.text(5), row.text(6), row.text(7)),
+                ("all", "sonnet", "low")
+            );
+            assert_eq!(row.text(8), r#"["codex","helium"]"#);
+        }
+    }
+
+    #[test]
+    fn only_the_current_session_reader_grant_can_expand_an_all_source() {
+        let host = "fixture";
+        let db = VaporStore::open_in_memory(host).unwrap();
+        db.configure_summary_destinations(host, settings(0), Some(&Fallback::SESSION_WRITERS), 10)
+            .unwrap();
+        let vendors = || db.auto_summary_status(host, 11).unwrap().vendors();
+        let change = |sql| db.inner.lock().unwrap().conn.exec_batch(sql).unwrap();
+        change("UPDATE automatic_summary_fallbacks SET epoch=0");
+        assert_eq!(vendors(), [ProviderKind::Claude]);
+        // An explicitly routed grant still requires its own matching list.
+        change("UPDATE automatic_summaries SET source='routed'");
+        assert!(db.auto_summary_status(host, 11).is_err());
+        change("UPDATE automatic_summaries SET source='all'");
+        change(r#"UPDATE automatic_summary_fallbacks SET epoch=1,destinations='["agy"]'"#);
+        assert_eq!(vendors(), [ProviderKind::Claude]);
+        change("DROP TABLE automatic_summary_fallbacks");
+        assert_eq!(vendors(), [ProviderKind::Claude]);
+        assert!(!db.set_auto_summary(host, "off", 0, 0, 12).unwrap().enabled);
     }
 
     #[test]

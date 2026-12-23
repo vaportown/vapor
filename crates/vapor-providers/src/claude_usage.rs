@@ -12,6 +12,7 @@
 //! [`written`] has what the client wrote down by itself. Ask that first.
 
 use crate::antigravity::{FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS};
+use crate::model_cache::FRESH_SECS;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -81,7 +82,7 @@ pub struct ClaudeUsageReport {
     /// can be displayed but cannot authorize a new summary before calibration.
     #[serde(skip)]
     pub summary_windows: Option<SummaryWindows>,
-    /// Each base meter appeared once, with a reset time or an explicit idle reading.
+    /// Each reported base meter has one complete percentage. A reset date is optional.
     #[serde(skip)]
     pub reset_meter_verified: bool,
 }
@@ -101,12 +102,50 @@ pub fn account_limit(account: &AccountRecord, now_secs: u64) -> bool {
         && vapor_core::ranking::account_limit(account, now_secs)
 }
 
+const CLAUDE_MODEL_GROUPS: [&str; 3] = ["fable", "opus", "sonnet"];
+
+/// Only known family names go into a wrapper report, never arbitrary screen text.
+pub fn model_limit_reason(name: &str) -> Option<&'static str> {
+    match name
+        .split_whitespace()
+        .next()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "fable" => Some("Claude Fable limit reached"),
+        "opus" => Some("Claude Opus limit reached"),
+        "sonnet" => Some("Claude Sonnet limit reached"),
+        _ => None,
+    }
+}
+
+/// A session can name the model before its meter arrives. Keep the observation
+/// separate from the usage numbers so it cannot change a forecast or spend a reset.
+pub fn note_model_refusal(account: &mut AccountRecord, reason: &str, now: u64) -> bool {
+    let Some(name) = CLAUDE_MODEL_GROUPS
+        .into_iter()
+        .find(|name| model_limit_reason(name) == Some(reason))
+    else {
+        return false;
+    };
+    crate::model_cache::record_refusal(account, name, now)
+}
+
+fn model_refused(account: &AccountRecord, family: Option<&str>, now: u64) -> bool {
+    account.provider == ProviderKind::Claude
+        && CLAUDE_MODEL_GROUPS.into_iter().any(|name| {
+            family.is_none_or(|f| f.eq_ignore_ascii_case(name))
+                && crate::model_cache::refused(account, name, now)
+        })
+}
+
 /// Whether a Claude model's weekly allowance is exhausted. An unnamed model
 /// checks for any exhausted model meter, for choosing between profiles when
 /// Claude will select its own default. Older probes used "fable" for several
 /// models and left the model list empty, so they cannot exclude a named model.
 pub fn model_limit(account: &AccountRecord, family: Option<&str>, now_secs: u64) -> bool {
     model_limit_window(account, family, now_secs).is_some()
+        || model_refused(account, family, now_secs)
 }
 
 pub(crate) fn model_limit_window<'a>(
@@ -122,7 +161,7 @@ pub(crate) fn model_limit_window<'a>(
         .groups
         .iter()
         .filter(|group| {
-            matches!(group.name.as_str(), "fable" | "opus" | "sonnet")
+            CLAUDE_MODEL_GROUPS.contains(&group.name.as_str())
                 && family.is_none_or(|model| group.models.iter().any(|m| m == model))
         })
         .filter_map(|group| group.weekly.as_ref())
@@ -130,37 +169,38 @@ pub(crate) fn model_limit_window<'a>(
         .max_by_key(|window| (window.resets_at_secs.is_none(), window.resets_at_secs))
 }
 
-/// Whether this Claude harness's meters put its usage limit on some models alone: the
-/// fresh reading shows both the session and all-model weekly allowances open while at least
-/// one named model (`fable`, `opus`, or `sonnet`) has used up its weekly allowance and
-/// another remains available. Routing skips the exhausted models on this harness
-/// ([`model_limit`]).
+/// A fresh reading shows room for other models and a full named model.
 pub fn only_model_limit(account: &AccountRecord, now_secs: u64) -> bool {
-    if account.provider != ProviderKind::Claude || account_limit(account, now_secs) {
-        return false;
-    }
-    let Some(usage) = account.usage.as_ref() else {
-        return false;
-    };
+    account.provider == ProviderKind::Claude
+        && account
+            .usage
+            .as_ref()
+            .is_some_and(|usage| open_models(usage, now_secs) == Some(true))
+}
+
+/// A fresh reading shows room for at least one Claude model.
+pub fn has_model_room(usage: &UsageSnapshot, now_secs: u64) -> bool {
+    open_models(usage, now_secs).is_some()
+}
+
+/// When a model can run, say whether another model is full. Some plans
+/// have only a weekly meter. A missing week never proves room.
+fn open_models(usage: &UsageSnapshot, now_secs: u64) -> Option<bool> {
     // Require an observation within 15 minutes (matching ranking::window_limited's
     // FRESH_SECS and five default 3-minute probe intervals) so stale meters cannot pass as
     // current headroom.
-    const FRESH_SECS: u64 = 15 * 60;
     if !now_secs
         .checked_sub(usage.observed_at_secs)
         .is_some_and(|age| age <= FRESH_SECS)
     {
-        return false;
+        return None;
     }
-    let window_open = |window: Option<&QuotaWindow>| {
-        window.is_some_and(|w| {
-            w.used < BasisPoints::FULL && w.resets_at_secs.is_none_or(|reset| reset > now_secs)
-        })
+    let open = |w: &QuotaWindow| {
+        w.used < BasisPoints::FULL && w.resets_at_secs.is_none_or(|reset| reset > now_secs)
     };
-    if !window_open(usage.five_hour.as_ref()) || !window_open(usage.weekly.as_ref()) {
-        return false;
+    if !usage.five_hour.as_ref().is_none_or(open) || !usage.weekly.as_ref().is_some_and(open) {
+        return None;
     }
-    const CLAUDE_MODEL_GROUPS: [&str; 3] = ["fable", "opus", "sonnet"];
     let mut any_limited = false;
     let mut limited_families = [false; 3];
     for group in &usage.groups {
@@ -173,7 +213,7 @@ pub fn only_model_limit(account: &AccountRecord, now_secs: u64) -> bool {
             .is_some_and(|window| window_limited(window, usage.observed_at_secs, now_secs))
         {
             if group.models.is_empty() {
-                return false;
+                return None;
             }
             any_limited = true;
             for (slot, fam) in limited_families.iter_mut().zip(CLAUDE_MODEL_GROUPS) {
@@ -183,7 +223,7 @@ pub fn only_model_limit(account: &AccountRecord, now_secs: u64) -> bool {
             }
         }
     }
-    any_limited && !limited_families.into_iter().all(|full| full)
+    (!limited_families.into_iter().all(|full| full)).then_some(any_limited)
 }
 
 /// The Claude models a limit on `source` stopped: the model Claude's limit menu named
@@ -855,14 +895,19 @@ fn reset_meter_verified(
         });
         match (window, lines.next(), lines.next()) {
             (None, None, None) => true,
-            (Some(window), Some("0% used"), None) => {
-                window.used == BasisPoints::ZERO && window.resets_at_secs.is_none()
+            (Some(window), Some(body), None) if window.resets_at_secs.is_none() => {
+                // A native percentage can stand alone. A broken or wrapped date cannot.
+                body.strip_suffix("% used").is_some_and(|percent| {
+                    (percent == "0" || !percent.starts_with('0'))
+                        && percent.bytes().all(|c| c.is_ascii_digit())
+                        && parse_percent_to_bps(percent) == Some(window.used)
+                })
             }
             (Some(window), Some(body), None) => {
                 confirm_meter_line(section, body, window, observed).is_some()
-                    && window.resets_at_secs.is_some_and(|at| {
-                        at > observed && at - observed <= window.window_secs.saturating_sub(60)
-                    })
+                    && window
+                        .resets_at_secs
+                        .is_some_and(|at| at > observed && at - observed <= window.window_secs)
             }
             _ => false,
         }
@@ -1385,7 +1430,11 @@ mod tests {
         let idle = read("Current session: 0% used\nCurrent week (all models): 0% used");
         assert!(idle.reset_meter_verified);
         assert_eq!(idle.snapshot.weekly.unwrap().resets_at_secs, None);
-        for line in ["1% used", "00% used", "0% used · resets"] {
+        assert!(
+            read("Current session: 23% used\nCurrent week (all models): 45% used")
+                .reset_meter_verified
+        );
+        for line in ["101% used", "00% used", "0% used · resets"] {
             assert!(
                 !read(&format!(
                     "Current session: {line}\nCurrent week (all models): 0% used"
@@ -1746,7 +1795,7 @@ mod tests {
     }
 
     #[test]
-    fn only_model_limit_rejects_missing_five_hour_window() {
+    fn a_login_without_a_five_hour_meter_can_still_name_a_full_model() {
         use vapor_proto::{AccountId, AccountReadiness, QuotaGroup};
         let now = 1_000_000;
         let window = |used| QuotaWindow {
@@ -1779,7 +1828,8 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: true,
         };
-        assert!(!only_model_limit(&account, now));
+        assert!(only_model_limit(&account, now));
+        assert_eq!(limited_models(&account, None, now), ["fable"]);
     }
 
     #[test]

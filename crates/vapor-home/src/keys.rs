@@ -59,8 +59,15 @@ pub struct Parser {
     part: Vec<u8>,
     began: Option<u64>,
     paste: Option<Vec<u8>>,
-    /// The beginning of a marker seen before the timeout. Both start with Esc [ 2 0.
-    late: Option<&'static [u8]>,
+    late: Option<Late>,
+}
+
+/// A marker may still finish after a timeout. Both start with Esc [ 2 0.
+#[derive(Debug)]
+struct Late {
+    seen: Vec<u8>,
+    /// The marker began during a paste, even if Esc has since ended it.
+    in_paste: bool,
 }
 
 /// What the start of the bytes turned out to be.
@@ -83,13 +90,13 @@ impl Parser {
         let mut first = arrived;
         let mut began = self.began.take();
         self.part.extend_from_slice(bytes);
-        if let Some(seen) = self.late.take() {
+        if let Some(late) = self.late.take() {
             for marker in [PASTE_START, PASTE_END] {
-                let Some(rest) = marker.strip_prefix(seen) else {
+                let Some(rest) = marker.strip_prefix(late.seen.as_slice()) else {
                     continue;
                 };
                 if self.part.len() < rest.len() && rest.starts_with(&self.part) {
-                    self.late = Some(seen);
+                    self.late = Some(late);
                     return first;
                 }
                 if self.part.starts_with(rest) {
@@ -171,8 +178,10 @@ impl Parser {
     /// Escape in a block of pasted text belongs to the text. Only a separate key can
     /// interrupt it. A partial marker gets the same time as the paste itself.
     pub(crate) fn wait_for_paste(&self, last: &[u8]) -> bool {
-        self.late.is_some()
-            || (self.pasting() && last != b"\x1b" && last != KITTY_ESC)
+        if let Some(late) = &self.late {
+            return late.in_paste;
+        }
+        (self.pasting() && last != b"\x1b" && last != KITTY_ESC)
             || (self.part.len() > 1 && self.marker().is_some())
     }
 
@@ -184,16 +193,29 @@ impl Parser {
 
     /// The input ended. A lone Esc was the Esc key, but a cut marker isn't Alt+[.
     pub fn settle(&mut self, out: &mut Vec<Input>) {
+        self.settle_after_pause(out, false);
+    }
+
+    pub(crate) fn settle_after_pause(&mut self, out: &mut Vec<Input>, stopped: bool) {
         self.began = None;
-        if self.late.take().is_some() {
-            // The next keys looked like the rest of the marker but never finished it.
+        if let Some(mut late) = self.late.take() {
+            if late.in_paste {
+                // Only the next byte can tell a closing marker from text after Esc.
+                // Keep the possible suffix intact so a mismatch types it all.
+                self.late = Some(late);
+                return;
+            }
+            // Show what was typed, but still recognize a marker if it finishes later.
+            late.seen.extend_from_slice(&self.part);
             self.feed(&[], out);
+            self.late = Some(late);
             return;
         }
-        if !self.part.is_empty()
-            && let Some(marker) = self.marker()
-        {
-            self.late = Some(&marker[..self.part.len()]);
+        if !self.part.is_empty() && self.marker().is_some() {
+            self.late = Some(Late {
+                seen: self.part.clone(),
+                in_paste: self.pasting() || stopped,
+            });
         }
         if self.pasting() {
             self.part.clear();

@@ -25,6 +25,33 @@ fn command(dir: &tempfile::TempDir, daemon: SocketAddr, args: &str) -> Command {
 }
 
 #[test]
+fn the_saved_summary_notice_replaces_the_default_without_changing_anything() {
+    use vapor_proto::settings::SummaryReaders;
+    let dir = tempfile::tempdir().unwrap();
+    let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+    let at = stand_in::serve(move |asked| {
+        assert_eq!(
+            asked.what,
+            format!("GET {}?format={}", wire::FEED, wire::FORMAT)
+        );
+        let mut home = Home::empty();
+        home.settings.rows.push(Row {
+            setting: Setting::SummarizeSessions,
+            on: true,
+            fixed: None,
+            note: Some(notice.into()),
+        });
+        let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
+        asked.answer(200, &format!("{line}\n"));
+    });
+    let out = command(&dir, at, "summarize-sessions").output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(text.lines().nth(1).unwrap().trim(), notice);
+}
+
+#[test]
 fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
     let dir = tempfile::tempdir().unwrap();
     let writes = Arc::new(Mutex::new(Vec::new()));
@@ -48,11 +75,19 @@ fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
                     setting: Setting::ClaimResets,
                     on: saved.lock().unwrap().is_empty(),
                     fixed: None,
+                    note: None,
                 },
                 Row {
                     setting: Setting::RenewSignIns,
                     on: false,
                     fixed: Some("VAPOR_AUTO_RENEW_SIGN_IN turns this off.".into()),
+                    note: None,
+                },
+                Row {
+                    setting: Setting::SummarizeSessions,
+                    on: true,
+                    fixed: None,
+                    note: Some("Trail has no price. Vapor retries every minute.".into()),
                 },
             ],
             quality: None,
@@ -72,15 +107,24 @@ fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
     let list = run("");
     assert!(list.contains("Claim usage resets") && list.contains("on   claim-resets"));
     assert!(list.contains("renew-sign-ins") && list.contains("VAPOR_AUTO_RENEW_SIGN_IN"));
+    let note = "Trail has no price. Vapor retries every minute.";
+    assert!(list.contains(note));
+    let delayed = run("summarize-sessions");
+    assert_eq!(delayed.matches(note).count(), 1);
+    assert!(!delayed.contains(Setting::SummarizeSessions.says()));
     let one = run("claim-resets");
     assert!(one.contains(Setting::ClaimResets.says()));
     assert!(!one.contains("renew-sign-ins"));
+    assert!(!one.contains(note));
     let changed = run("claim-resets off");
     assert!(changed.contains("off  claim-resets"));
     assert!(!changed.contains("renew-sign-ins"));
     let all: Settings = serde_json::from_str(&run("--json claim-resets")).unwrap();
     assert!(!all.confirmed && !all.row(Setting::ClaimResets).unwrap().on);
-    assert_eq!(all.rows.len(), 2);
+    assert_eq!(all.rows.len(), 3);
+    let summary = all.row(Setting::SummarizeSessions).unwrap();
+    assert!(summary.on && summary.fixed.is_none());
+    assert_eq!(summary.says(), note);
     assert_eq!(
         *writes.lock().unwrap(),
         vec![HomeRequest::Set {
@@ -97,6 +141,7 @@ fn feed_with_quality(quality: Option<QualityRow>) -> String {
         setting: Setting::ClaimResets,
         on: true,
         fixed: None,
+        note: None,
     });
     home.settings.quality = quality;
     let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
@@ -112,6 +157,8 @@ fn quality_checks_the_returned_value_even_when_the_service_reports_success() {
             fixed: None,
             best: "strongest choice".into(),
             balanced: "usual choice".into(),
+            saved: None,
+            note: None,
         }));
         let at = stand_in::serve(move |asked| {
             if asked.what == format!("POST {}", wire::ACT) {
@@ -169,6 +216,8 @@ fn quality_shows_why_it_is_fixed_on_read_and_write() {
         fixed: Some(reason.into()),
         best: String::new(),
         balanced: String::new(),
+        saved: None,
+        note: None,
     }));
     let at = stand_in::serve(move |asked| {
         if asked.what.starts_with("GET ") {

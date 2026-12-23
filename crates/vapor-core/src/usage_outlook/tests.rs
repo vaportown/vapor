@@ -756,6 +756,7 @@ fn a_clients_share_leaves_out_logins_that_nothing_can_use() {
         id: String::new(),
         client,
         name: String::new(),
+        code: String::new(),
         plan: None,
         state,
         windows: left
@@ -811,6 +812,12 @@ fn times_are_short_and_on_the_readers_clock() {
     assert_eq!(says(dec(34, 9)), "3 Jan");
     assert_eq!(about(NOW + 4 * HOUR + 40 * MINUTE, NOW, 0), "8pm");
     assert_eq!(about(NOW, NOW, 0), "in 1m");
+    let brief = |at| short(at, NOW, 0);
+    assert_eq!(brief(NOW + 20 * MINUTE), "3:20p", "it is no countdown");
+    assert_eq!(brief(NOW + 3 * HOUR), "6p");
+    assert_eq!(brief(dec(18, 0)), "Fri 12a");
+    assert_eq!(brief(dec(19, 18) + 42 * MINUTE), "Sat 6:42p");
+    assert_eq!(brief(dec(24, 15)), "24 Dec");
     // Half past eight in the evening in India, where the day ends sooner.
     let india = 5 * 3_600 + 1_800;
     assert_eq!(when(NOW + 4 * HOUR, NOW, india), "Fri 12:30am");
@@ -844,7 +851,9 @@ fn a_login_goes_on_at_its_own_speed_until_its_reset() {
         (week.ahead.len(), week.ahead[92..].to_vec()),
         (94, vec![0, 1_000])
     );
-    assert_eq!(curves::empty_at(&week), Some(NOW + 30 * HOUR));
+    // 28% are left after the first five hours, and 1.125% are used in each one after them.
+    let empty = curves::empty_at(&week).unwrap();
+    assert!(empty.abs_diff(NOW + 29 * HOUR + 53 * MINUTE) <= 2 * MINUTE);
     for (usable, parked) in [(false, false), (true, true)] {
         (meter.usable, meter.parked) = (usable, parked);
         let week = curves::week(&meter, NOW).unwrap();

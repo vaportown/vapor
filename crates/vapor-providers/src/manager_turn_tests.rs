@@ -9,7 +9,9 @@ use std::{collections::BTreeMap, time::SystemTime};
 use vapor_core::missions::{
     Doing, Folder, Manager, Question, Room, Seen, SeenSession, Stage, Worker,
 };
-use vapor_proto::home::{Client, Family, Login, LoginState, Mission, MissionState, ModelRow};
+use vapor_proto::home::{
+    Chapter, Client, Family, Login, LoginState, Mission, MissionState, ModelRow,
+};
 use vapor_proto::home::{Model, Room as ModelRoom, Session, SessionState, Window};
 use vapor_proto::missions::{Act, Author, Entry, EntryKind, MissionRecord, Status};
 
@@ -150,7 +152,8 @@ impl Bench {
             ModelRow {
                 client: Client::Codex,
                 models: vec![
-                    model(Family::Sol, ModelRoom::UsedUp { until: Some(NOW) }),
+                    model(Family::Astra, ModelRoom::UsedUp { until: Some(NOW) }),
+                    model(Family::Sol, ModelRoom::Ready),
                     model(Family::Terra, ModelRoom::NoLogin),
                 ],
             },
@@ -184,6 +187,11 @@ impl Bench {
             waiting: Vec::new(),
             log: Vec::new(),
             updated: 0,
+            code: String::new(),
+            fuel: None,
+            limit: None,
+            models: Vec::new(),
+            every: None,
         };
         let missions = [
             other("m-1", MissionState::Working),
@@ -207,12 +215,14 @@ impl Bench {
             login: None,
             launch: None,
             cut_off: false,
+            uses_current_settings: false,
             branch: None,
         }];
         let logins = [Login {
             id: "claude:sam@example.com".into(),
             client: Client::Claude,
             name: "sam@example.com".into(),
+            code: "sam".into(),
             plan: None,
             state: LoginState::Ready,
             windows: vec![Window {
@@ -276,13 +286,19 @@ fn the_prompt_holds_what_the_next_decision_needs() {
         "m-2, \"Write the docs\", in /work/app, rests until its next check. Two pages are left.",
         "\"Fix the login page\", Claude, in /work/app, works. Changed the form.",
         "- claude opus: has room.",
-        "- codex sol: is used up until T1000000.",
+        "- codex astra: is used up until T1000000.",
         "- Claude, ready: Week 34% until T1000060",
         "Git gives every worker a worktree",
     ] {
         assert!(prompt.contains(words), "{words:?} is missing in:\n{prompt}");
     }
-    for words in ["sam@example.com", "m-3", "terra", "The last try"] {
+    for words in [
+        "sam@example.com",
+        "m-3",
+        "terra",
+        "- codex sol:",
+        "The last try",
+    ] {
         assert!(!prompt.contains(words), "{words:?} is in:\n{prompt}");
     }
 }
@@ -461,6 +477,97 @@ fn every_client_gets_the_persons_unread_words_in_full_and_in_order() {
     }
 }
 
+/// The store writes a worker's question and its answer as one entry, in the person's name.
+#[test]
+fn a_manager_reads_no_password_that_a_worker_asked_about() {
+    let dir = test_dir();
+    for read in [false, true] {
+        let mut bench = Bench::new();
+        bench.log.push(Entry {
+            seq: if read { 2 } else { 4 },
+            author: Author::Person,
+            kind: EntryKind::Answer,
+            text: "The log shows TOKEN=hunter2. Use it?\n\nAnswer: No. Use TOKEN=theirs.".into(),
+            ..bench.log[2].clone()
+        });
+        let prompt = bench.with(|facts| facts.write(&dir).unwrap());
+        let log = std::fs::read_to_string(dir.join("log.md")).unwrap();
+        assert!(log.contains("TOKEN=theirs"), "{log}");
+        for text in [prompt, log] {
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+    }
+}
+
+/// A turn runs on any login with room, so what a worker saw can go to another company. What the
+/// person and the chat wrote stays whole, because the manager passes it on.
+#[test]
+fn a_manager_reads_no_password_that_a_worker_saw() {
+    const SEEN: &str = "It runs with DB_PASSWORD=hunter2.";
+    const TOLD: &str = "Log in with PASSWORD=theirs.";
+    let mut bench = Bench::new();
+    bench.mission.brief = TOLD.into();
+    bench.manager.workers[0].brief = TOLD.into();
+    bench.manager.trouble.failed = 1;
+    bench.manager.trouble.why = SEEN.into();
+    let worker = bench.seen.sessions.get_mut("m-1-w1").unwrap();
+    worker.turn = Some(("t1".into(), SEEN.into()));
+    bench.log[2].text = SEEN.into();
+    let by = |author, text: &str| Entry {
+        author,
+        text: text.into(),
+        ..bench.log[2].clone()
+    };
+    let more = [
+        by(Author::Vapor, SEEN),
+        by(Author::Mission("m-2".into()), SEEN),
+        by(Author::Chat, TOLD),
+        by(Author::Person, TOLD),
+    ];
+    bench.log.extend(more);
+    let dir = test_dir();
+    let mut leaks = Vec::new();
+    for model in [Family::Opus, Family::Sol, Family::Neon] {
+        bench.manager.turn.as_mut().unwrap().model = model;
+        let prompt = bench.with(|facts| {
+            let mut open = facts.open.to_vec();
+            open[0].question = SEEN.into();
+            let chapter = Chapter {
+                session: "m-1-w1".into(),
+                number: 1,
+                title: SEEN.into(),
+                summary: SEEN.into(),
+                at: NOW,
+            };
+            let mut missions = facts.missions.to_vec();
+            missions[1].title = SEEN.into();
+            missions[1].status = SEEN.into();
+            let mut sessions = facts.sessions.to_vec();
+            sessions[0].title = SEEN.into();
+            sessions[0].summary = SEEN.into();
+            let facts = Facts {
+                open: &open,
+                chapters: &[chapter],
+                missions: &missions,
+                sessions: &sessions,
+                ..*facts
+            };
+            facts.write(&dir).unwrap()
+        });
+        // The brief, that of the worker, and what the chat and the person wrote.
+        assert_eq!(prompt.matches(TOLD).count(), 4, "{prompt}");
+        let mut look = |place: &str, text: &str| {
+            let lines = text.lines().filter(|line| line.contains("hunter2"));
+            leaks.extend(lines.map(|line| format!("{}, {place}: {line}", model.name())));
+        };
+        look("the prompt", &prompt);
+        for name in ["workers.md", "log.md", "others.md"] {
+            look(name, &std::fs::read_to_string(dir.join(name)).unwrap());
+        }
+    }
+    assert!(leaks.is_empty(), "{leaks:#?}");
+}
+
 /// Every action that the prompt explains is one that Vapor reads, and the shape allows it.
 #[test]
 fn the_prompt_the_shape_and_the_types_agree() {
@@ -506,15 +613,30 @@ fn the_prompt_the_shape_and_the_types_agree() {
     let required = shape["required"].as_array().unwrap();
     assert_eq!(example.as_object().unwrap().len(), required.len());
 
+    let start = &shape["properties"]["actions"]["items"]["anyOf"][0]["properties"];
+    assert_eq!(
+        start["effort"]["enum"],
+        json!(["low", "medium", "high", "xhigh", "max", null])
+    );
     // A model without a login can't be chosen, and a limit by the person counts.
     let models = |bench: &Bench| {
         let shape: Value = serde_json::from_str(&bench.with(|facts| facts.shape())).unwrap();
         shape["properties"]["actions"]["items"]["anyOf"][0]["properties"]["model"]["enum"].clone()
     };
-    assert_eq!(models(&bench), json!(["opus", "sol"]));
+    assert_eq!(models(&bench), json!(["opus", "astra"]));
     let mut bench = bench;
     bench.mission.models = vec![Family::Fable];
     assert_eq!(models(&bench), json!(["fable"]));
+    assert!(
+        bench
+            .prompt()
+            .contains(r#""model": "fable", "effort": null"#)
+    );
+    bench.mission.models = vec![Family::Opus, Family::Sol, Family::Astra];
+    assert_eq!(models(&bench), json!(["opus", "astra"]));
+    bench.mission.models.clear();
+    bench.models.clear();
+    assert_eq!(models(&bench), json!(["opus", "astra", "neon"]));
 }
 
 /// Codex refuses a shape in which a property is optional or something else is allowed.
@@ -787,6 +909,13 @@ fn a_limit_is_told_from_a_failure() {
         codex("Not logged in. Run codex login."),
         Outcome::Failed("Its login has to sign in again".into())
     );
+    // The reason ends after 400 characters, and the filter wouldn't know half of a key.
+    let key = "Kf8sQz2LmX9vTb4R";
+    let outcome = codex(&format!("{} {key}", "x".repeat(390)));
+    let Outcome::Failed(why) = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(!why.contains(&key[..6]), "{why}");
 }
 
 /// The stand-in would run for hours. The turn ends it at once.

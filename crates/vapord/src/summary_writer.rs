@@ -40,6 +40,8 @@ use vapor_store::{
 mod fallback;
 #[path = "summary_limit.rs"]
 mod limit;
+#[path = "summary_price.rs"]
+mod pricing;
 
 #[derive(Deserialize)]
 struct Segment {
@@ -369,7 +371,7 @@ pub(crate) async fn qualified_helper(
     // The last usable login can disappear while Trail is reading the turn.
     // Classify the same pool snapshot that supplies the route candidates.
     if !fallback && waiting_for_claude(&accounts, state.host_id(), DaemonState::now_secs()) {
-        return Err("capacity");
+        return Err("login");
     }
     let mut candidates = Vec::new();
     for account in mission_routing::local_catalogs(
@@ -394,7 +396,12 @@ pub(crate) async fn qualified_helper(
         candidates.push(account.clone());
     }
     if fallback && candidates.is_empty() {
-        return Err("capacity");
+        // A missing, signed-out, or paused backup must not replace the
+        // reason Claude couldn't write with a wait for capacity.
+        let busy = accounts.iter().any(|account| {
+            fallback::capacity_may_return(account, state.host_id(), &[family.provider()])
+        });
+        return Err(if busy { "capacity" } else { "unqualified" });
     }
     let waiting = if candidates
         .iter()
@@ -423,7 +430,7 @@ pub(crate) async fn qualified_helper(
             .iter()
             .any(|a| a.id == route.account_id && a.active_sessions == 0)
     });
-    let mut eligible = false;
+    let mut blocked = None;
     for mut route in free.into_iter().chain(shared) {
         if family == ModelFamily::Sonnet {
             if !choice.accepts(&route.model) || !route.summary_efforts().any(|e| e == choice.effort)
@@ -432,7 +439,7 @@ pub(crate) async fn qualified_helper(
             }
             route.effort.clone_from(&choice.effort);
         }
-        eligible = true;
+        blocked.get_or_insert("capacity");
         let Some(account) = accounts
             .iter()
             .find(|a| a.id == route.account_id && route.matches_account(a))
@@ -444,10 +451,8 @@ pub(crate) async fn qualified_helper(
         if !crate::trail::local_enrollment(account, state.host_id()) {
             continue;
         }
-        if headroom(state, db, account, &route, max_microfuel, None)
-            .await
-            .is_none()
-        {
+        if let Err(why) = headroom(state, db, account, &route, max_microfuel, None).await {
+            blocked = Some(why);
             continue;
         }
         if fallback && !fallback::preflight(account, &route, max_microfuel).await {
@@ -475,18 +480,19 @@ pub(crate) async fn qualified_helper(
         let Some(lease) = state.acquire_lease(req).await.ok().flatten() else {
             continue;
         };
-        if lease.account_id == account.id
-            && let Some(available) =
-                headroom(state, db, account, &route, max_microfuel, Some(lease.token)).await
-        {
-            return Ok((route, account.clone(), lease, available));
+        if lease.account_id == account.id {
+            match headroom(state, db, account, &route, max_microfuel, Some(lease.token)).await {
+                Ok(available) => return Ok((route, account.clone(), lease, available)),
+                Err(why) => blocked = Some(why),
+            }
         }
         let _ = state.release_lease(lease.token).await;
     }
-    Err(if eligible { "capacity" } else { waiting })
+    Err(blocked.unwrap_or(waiting))
 }
 
 pub(crate) struct Headroom {
+    reference: pricing::Reference,
     meter: crate::trail::Capacity,
     pub(crate) quote: CapacityQuote,
 }
@@ -498,38 +504,44 @@ async fn headroom(
     route: &ModelRoute,
     max: u64,
     token: Option<vapor_proto::LeaseToken>,
-) -> Option<Headroom> {
-    let meter = state.helper_capacity_binding(&account.id, token).await?;
+) -> Result<Headroom, &'static str> {
+    let meter = state
+        .helper_capacity_binding(&account.id, token)
+        .await
+        .ok_or("meter")?;
     let observed = meter.at;
     if account.provider == ProviderKind::Claude {
         if !route.matches_meter(&meter.identity.key, meter.identity.plan.as_deref()) {
-            return None;
+            return Err("meter");
         }
     } else if !fallback::can_meter(account, &meter) {
-        return None;
+        return Err("meter");
     }
     let limit = SummaryLimit {
-        usage: account.usage.as_ref()?,
+        usage: account.usage.as_ref().ok_or("meter")?,
         windows: meter.windows,
         max,
     };
-    let path = crate::trail::executable()?;
-    let model = mission_routing::forecast_model(account.provider, &route.model)?;
+    let path = crate::trail::executable().ok_or("meter")?;
     let db = db.clone();
     let host = state.host_id().0.clone();
     let quote = crate::blocking::run(move || db.summary_capacity(&host, observed))
         .await
-        .ok()?
-        .ok()?;
+        .map_err(|_| "meter")?
+        .map_err(|_| "meter")?;
     // Leave at least the same allowance for interactive work after this call.
-    let fit = crate::trail::forecast_with_timeout(
+    let fuel = max
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(quote.charged_since))
+        .ok_or("capacity")? as f64
+        / 1_000_000.0;
+    let (reference, fit) = pricing::forecast(
         &path,
         &meter.identity.key,
-        Some(max.checked_mul(2)?.checked_add(quote.charged_since)? as f64 / 1_000_000.0),
-        Some(model),
-        // A summary runs in the background. Large local histories can take
-        // longer than the interactive forecast deadline.
-        std::time::Duration::from_secs(15),
+        fuel,
+        account.provider,
+        &route.model,
+        pricing::cache_path(),
     )
     .await?;
     let now = DaemonState::now_secs();
@@ -543,7 +555,12 @@ async fn headroom(
             .await
             .as_ref()
             == Some(&meter);
-    fits.then_some(Headroom { meter, quote })
+    fits.then_some(Headroom {
+        meter,
+        quote,
+        reference,
+    })
+    .ok_or("capacity")
 }
 
 struct SummaryLimit<'a> {
@@ -823,24 +840,6 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
     }
 }
 
-async fn price(
-    path: &Path,
-    provider: ProviderKind,
-    model: &str,
-    usage: &vapor_providers::digest::Usage,
-) -> Option<(u64, String)> {
-    let model = mission_routing::forecast_model(provider, model)?;
-    let provider = vapor_providers::trail::provider(provider);
-    let quote=trail(path,"helper-receipt",&json!({"provider":provider,"model":model,"input":usage.input_tokens,
-        "output":usage.output_tokens,"cache_read":usage.cache_read_input_tokens,"cache_write":usage.cache_creation_input_tokens,
-        "cache_write_1h":usage.cache_creation.as_ref().map(|c|c.ephemeral_1h_input_tokens)})).await?;
-    let amount = quote["microfuel"].as_u64()?;
-    let basis = quote["basis"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128)?;
-    Some((amount, basis.to_owned()))
-}
-
 // A useful turn can keep the previous chapter when no boundary is known.
 enum Publication {
     EstimateLimit,
@@ -972,7 +971,7 @@ impl Job<'_> {
                 DaemonState::now_secs(),
             )
         {
-            return Err("capacity");
+            return Err("login");
         }
         let selected = source(self, false).await?;
         let (prompt, answer, labels) = Self::selection(selected)?;
@@ -1022,16 +1021,13 @@ impl Job<'_> {
         };
         let fallback::Receipt {
             mut attempt,
-            model,
-            provider,
+            reference,
         } = self
             .dispatch(selection, &record, (generation, prev), (&prompt, &preview))
             .await?;
         let usage = attempt.usage.take().ok_or("usage")?;
-        let (amount, basis) = match provider {
-            Some(provider) => price(&self.path, provider, &model, &usage)
-                .await
-                .ok_or("usage")?,
+        let (amount, basis) = match reference {
+            Some(reference) => reference.price(&self.path, &usage).await.ok_or("usage")?,
             None if usage.input_tokens > 0 && usage.output_tokens > 0 => {
                 (0, "ollama-local".to_owned())
             }
@@ -1250,7 +1246,7 @@ impl Job<'_> {
         token: vapor_proto::LeaseToken,
         generation: u64,
         previous: u64,
-        Headroom { meter, quote }: Headroom,
+        Headroom { meter, quote, .. }: Headroom,
     ) -> Result<Reservation, &'static str> {
         let db = self.db.clone();
         let m = route.model.clone();
@@ -1334,9 +1330,12 @@ fn summary_failure(reason: &str) -> Option<SummaryResult> {
     match reason {
         "model" => Some(SummaryResult::Model),
         "capacity" => Some(SummaryResult::Capacity),
-        "usage" | "unqualified" | automatic::QUOTE_UNAVAILABLE | automatic::QUOTE_EXCEEDED => {
-            Some(SummaryResult::Unavailable)
-        }
+        "login" => Some(SummaryResult::Login),
+        "price" => Some(SummaryResult::Price),
+        "meter" => Some(SummaryResult::Meter),
+        automatic::QUOTE_UNAVAILABLE => Some(SummaryResult::EstimateMissing),
+        automatic::QUOTE_EXCEEDED => Some(SummaryResult::EstimateLimit),
+        "usage" | "unqualified" => Some(SummaryResult::Unavailable),
         _ => None,
     }
 }
@@ -1368,7 +1367,7 @@ pub(crate) async fn generate(
     let result = job.produce(successor).await;
     let observation = match result {
         Ok(Publication::Turn | Publication::Chapter) => Some(SummaryResult::Published),
-        Ok(Publication::EstimateLimit) => Some(SummaryResult::Unavailable),
+        Ok(Publication::EstimateLimit) => Some(SummaryResult::EstimateLimit),
         Ok(Publication::Cached) => None,
         Err(reason) => summary_failure(reason),
     };
@@ -1642,13 +1641,13 @@ async fn admission_rechecks_login_after_reading_the_turn() {
     let admit = || qualified(&state, &db, &grant, SessionId("fixture".into()), &choice);
     let until = Some(DaemonState::now_secs() + 3600);
     for (after_read, expected) in [
-        (AccountReadiness::SignedOut, "capacity"),
+        (AccountReadiness::SignedOut, "login"),
         (
             AccountReadiness::Limited {
                 resets_at_secs: until,
                 reason: "Limit".into(),
             },
-            "capacity",
+            "login",
         ),
         (
             vapor_core::ranking::hold_readiness("Paused".into(), None),
@@ -1721,16 +1720,17 @@ async fn local_status_members_fit_the_metadata_pipe_without_widening_selection()
 // [sessions.chapters]
 /// What the database and the index do for one summary: a finished turn is queued, paid for,
 /// and given a chapter.
-#[test]
-fn a_finished_turn_gets_a_chapter_with_a_summary() {
+#[tokio::test]
+async fn a_finished_turn_gets_a_chapter_with_a_summary() {
     use vapor_events::{Append, Class, EventType, Subject, Timestamp, Trust};
+    use vapor_store::summaries::automatic::{Progress, Settings};
     const HOST: &str = "local-host";
     const SESSION: &str = "claude:0123456789abcdef01234567";
     const EXCHANGE: &str = "e_0123456789abcdef01234567";
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vapor.db");
     let db = VaporStore::open(&path, HOST).unwrap();
-    db.set_auto_summary(HOST, "all", 20, 2, 10).unwrap();
+    db.set_auto_summary(HOST, "claude", 20, 2, 10).unwrap();
     db.upsert_task(
         &serde_json::from_value(json!({
             "id": "task", "prompt": "review", "title": "review", "provider": "claude",
@@ -1796,18 +1796,60 @@ fn a_finished_turn_gets_a_chapter_with_a_summary() {
         .reserve_summary(
             (&approval, &grant),
             lineage,
-            ("claude-sonnet-4", "low"),
+            ("claude-sonnet-5-6", "low"),
             quote,
             14,
             |_, _| Ok(Some(())),
         )
         .unwrap();
     assert!(matches!(reserved, Reserved::Granted));
+    // Trail knows the previous Sonnet. The reservation still names the model we ran.
+    let bin = dir.path().join("trail");
+    vapor_test_support::write_executable(
+        &bin,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    forecast)
+        test "$7" = claude-sonnet-5-5
+        echo '{"account":"login","has_reference_price":true}' ;;
+    helper-receipt)
+        case "$(cat)" in
+            *'"model":"claude-sonnet-5-6"'*) echo '{"microfuel":null,"reason":"unpriced_call"}' ;;
+            *'"model":"claude-sonnet-5-5"'*) echo '{"microfuel":123456,"basis":"fixture"}' ;;
+            *) exit 1 ;;
+        esac ;;
+    *) exit 1 ;;
+esac
+"#,
+        0o700,
+    );
+    let (reference, _) = pricing::forecast(
+        &bin,
+        "login",
+        4.0,
+        ProviderKind::Claude,
+        "claude-sonnet-5-6",
+        None,
+    )
+    .await
+    .unwrap();
+    let usage = vapor_providers::digest::Usage {
+        input_tokens: 123,
+        output_tokens: 45,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_creation: None,
+    };
+    let (microfuel, basis) = reference.price(&bin, &usage).await.unwrap();
     let cost = Measured {
-        microfuel: 100,
-        basis: "fixture",
+        microfuel,
+        basis: &basis,
     };
     assert!(db.charge_summary(HOST, &grant, lineage, cost, 15).unwrap());
+    let status = db.auto_summary_status(HOST, 15).unwrap();
+    assert_eq!(status.daily_microfuel, 20_000_000);
+    assert_eq!(status.used_microfuel, 123_456);
     let commit = db
         .with_summary_approval(&approval, 16, || {
             let text = history::DigestText {
@@ -1827,16 +1869,58 @@ fn a_finished_turn_gets_a_chapter_with_a_summary() {
 
     let lane = index.digest_lane(HOST, SESSION).unwrap().unwrap();
     assert_eq!(lane[0].chapter_title.as_deref(), Some("Login repair"));
+    db.note_summary(&approval.job, SummaryResult::Published, 16)
+        .unwrap();
+    db.finish_summary(&approval.job, Progress::CaughtUp, 16)
+        .unwrap();
+
+    // The person adds readers while the session is still open. Its first
+    // turn must still pass the worker's start-time check and stay cached.
+    let expanded = db
+        .configure_summary_destinations(
+            HOST,
+            Settings {
+                source: "all",
+                daily: 20,
+                turn: 2,
+                choice: Choice::default(),
+                expected_revision: Some(status.revision()),
+            },
+            Some(&Fallback::SESSION_WRITERS),
+            17,
+        )
+        .unwrap();
+    assert_eq!(expanded.revision(), status.revision() + 1);
+    assert_eq!(expanded.last_generated_at_secs, 16);
+    assert!(
+        db.with_summary_approval(&approval, 17, || ())
+            .unwrap()
+            .is_none()
+    );
+    assert!(db.next_summary(HOST, 17).unwrap().is_none());
+    let job = db
+        .next_summary(HOST, 18)
+        .unwrap()
+        .expect("the queued session");
+    assert!(source.started_at_secs > job.policy.since);
+    assert!(matches!(
+        index.prepare_digest(HOST, &source).unwrap(),
+        DigestState::Cached
+    ));
+
     // The next turn is handed the stored summary of this chapter.
     let next = history::DigestSource {
         exchange_id: "e_111111111111111111111111".into(),
         member_exchange_ids: vec!["e_111111111111111111111111".into()],
         previous_exchange_id: Some(EXCHANGE.into()),
         turn: 2,
+        started_at_secs: 18,
         ..source
     };
     let history::DigestState::Ready {
         current_chapter_summary,
+        generation,
+        expected_previous_revision,
         ..
     } = index.prepare_digest(HOST, &next).unwrap()
     else {
@@ -1847,4 +1931,36 @@ fn a_finished_turn_gets_a_chapter_with_a_summary() {
             .unwrap()
             .contains("The login test passes again.")
     );
+    let approval = Approval { job, ..approval };
+    let mut grant = grant;
+    grant.vendors = approval.job.policy.vendors();
+    grant.exchange_id.clone_from(&next.exchange_id);
+    let reserved = db
+        .reserve_summary(
+            (&approval, &grant),
+            (generation, expected_previous_revision),
+            ("gpt-6.1-terra", "low"),
+            db.summary_capacity(HOST, 18).unwrap(),
+            18,
+            |_, _| Ok(Some(())),
+        )
+        .unwrap();
+    assert!(matches!(reserved, Reserved::Granted));
+    let text = DigestText {
+        short_turn: "Added a regression test".into(),
+        chapter: ChapterText {
+            title: "Login repair".into(),
+            summary: "The login fix now has a regression test.".into(),
+        },
+        finalized: None,
+    };
+    let commit = db
+        .with_summary_approval(&approval, 19, || {
+            index.commit_digest(HOST, &next, generation, expected_previous_revision, text)
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(commit, DigestCommit::Applied { .. }));
+    assert_eq!(index.digest_lane(HOST, SESSION).unwrap().unwrap().len(), 2);
 }

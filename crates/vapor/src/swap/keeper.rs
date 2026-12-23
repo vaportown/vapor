@@ -29,7 +29,8 @@ pub(super) struct Keeper {
     next: Instant,
     retry: Instant,
     retries: usize,
-    typed: bool,
+    pasted_on: Option<Instant>,
+    first_record: Option<vapor_proto::TranscriptWatermark>,
     pub(super) entered: bool,
     empty: Option<Instant>,
     repeated: bool,
@@ -40,7 +41,31 @@ pub(super) struct Keeper {
 enum Receipt {
     Found,
     Missing(stage::TranscriptRevision),
+    NoRecordYet,
     Unknown,
+}
+
+impl Receipt {
+    fn allows_repeat(&self, reader: &FailureReader) -> bool {
+        match self {
+            Self::Missing(revision) => revision.unchanged(),
+            // A first turn can create its own log. Check for a newly
+            // published file again at the writer lock.
+            Self::NoRecordYet => match reader.provider {
+                ProviderKind::Claude => reader.named_claude_path().is_none(),
+                ProviderKind::Antigravity => {
+                    reader
+                        .named_antigravity_file("transcript_full.jsonl")
+                        .is_none()
+                        && reader.named_antigravity_file("transcript.jsonl").is_none()
+                }
+                ProviderKind::Codex => {
+                    reader.probe.is_none() && reader.last_verified_codex.is_none()
+                }
+            },
+            Self::Found | Self::Unknown => false,
+        }
+    }
 }
 
 impl Keeper {
@@ -56,7 +81,8 @@ impl Keeper {
             next: now,
             retry: now,
             retries: 0,
-            typed: false,
+            pasted_on: None,
+            first_record: None,
             entered: false,
             empty: None,
             repeated: false,
@@ -70,8 +96,10 @@ impl Keeper {
         self.next += delay;
     }
 
-    pub(super) fn wrote(&mut self, typed: bool, entered: bool, now: Instant) {
-        self.typed |= typed;
+    pub(super) fn wrote(&mut self, pasted_on: Option<Instant>, entered: bool, now: Instant) {
+        if let Some(screen) = pasted_on {
+            self.repeated |= self.pasted_on.replace(screen).is_some();
+        }
         self.entered |= entered;
         self.empty = None;
         if entered {
@@ -81,6 +109,24 @@ impl Keeper {
             self.retry = now + Duration::from_secs(delay);
             self.retries += 1;
         }
+    }
+
+    // Compare with the first stable tail seen after this paste. A new
+    // writer or a timestamp change alone tells us nothing about the editor.
+    fn record_grew(&mut self, receipt: &Receipt) -> bool {
+        let Receipt::Missing(revision) = receipt else {
+            return false;
+        };
+        let current = &revision.watermark;
+        let first = self.first_record.get_or_insert_with(|| current.clone());
+        current.path == first.path
+            && current.inode == first.inode
+            && current.byte_len > first.byte_len
+    }
+
+    /// Whether [`Self::waiting`] would hand out a prompt.
+    pub(super) fn waits(&self) -> bool {
+        !self.rest.is_empty() || (!self.entered && self.queued.is_some())
     }
 
     pub(super) fn waiting(mut self) -> VecDeque<QueuedPrompt> {
@@ -94,7 +140,17 @@ impl Keeper {
 
     fn receipt(&mut self, reader: &mut FailureReader, output: Instant) -> Receipt {
         let Some(path) = reader.conversation_for_completed_turn(output) else {
-            return Receipt::Unknown;
+            // A pending scan or a vanished writer is not a new conversation.
+            return if self.checked.is_none()
+                && reader.probe.is_none()
+                && reader.last_verified_codex.is_none()
+                && !reader.agy_scan_blocked
+                && reader.agy_pending_full.borrow().is_none()
+            {
+                Receipt::NoRecordYet
+            } else {
+                Receipt::Unknown
+            };
         };
         if reader.provider == ProviderKind::Antigravity {
             let full = path.with_file_name("transcript_full.jsonl");
@@ -134,14 +190,33 @@ impl Keeper {
                 Receipt::Unknown
             };
         }
-        let Ok(records) = read_tail(path, DEFAULT_TAIL_BYTES) else {
+        // A burst of tool output can push the receipt beyond the usual
+        // tail between polls. Cover new bytes without rereading old turns.
+        let current = &revision.watermark;
+        let appended = self
+            .first_record
+            .as_ref()
+            .filter(|first| first.path == current.path && first.inode == current.inode)
+            .map_or(0, |first| current.byte_len.saturating_sub(first.byte_len));
+        const MAX_WINDOW: usize = 4 * 1024 * 1024;
+        let window = appended.clamp(DEFAULT_TAIL_BYTES as u64, MAX_WINDOW as u64) as usize;
+        let Ok(mut records) = read_tail(path, window) else {
             return Receipt::Unknown;
         };
-        // A positive match in a bounded tail suffices. Only a complete,
-        // well-formed, stable log can prove that the paste was lost.
-        let mut complete =
-            records.len() as u64 == revision.watermark.byte_len && !records.contains('\u{fffd}');
-        for row in records.split_inclusive('\n') {
+        // read_tail drops a leading fragment. One tool result can fill
+        // the entire window, leaving no complete rows at all.
+        if records.is_empty() && current.byte_len > window as u64 && window < MAX_WINDOW {
+            let Ok(wider) = read_tail(path, MAX_WINDOW) else {
+                return Receipt::Unknown;
+            };
+            records = wider;
+        }
+        // Even an incomplete tail can confirm a request. It cannot
+        // authorize another paste if we missed part of a new write.
+        let mut complete = (current.byte_len == 0 || !records.is_empty())
+            && records.len() as u64 >= appended
+            && !records.contains('\u{fffd}');
+        for row in records.split_inclusive('\n').rev() {
             if !row.ends_with('\n')
                 || !serde_json::from_str::<serde_json::Value>(row)
                     .is_ok_and(|v| v["type"].is_string())
@@ -226,7 +301,8 @@ impl LivePty {
         let complete = self.screen.frame_complete() && self.screen.drawn_since_resize();
         let working = self.native_activity() == SessionActivity::Working
             || (complete && at_work(view.classification));
-        if (pending.typed || kind == Kind::Own)
+        let typed = pending.pasted_on.is_some();
+        if (typed || kind == Kind::Own)
             && working
             && complete
             && view.dialog.is_none()
@@ -241,7 +317,7 @@ impl LivePty {
             return Ok(Update::Waiting);
         }
         pending.next = now + SECOND;
-        let receipt = if pending.typed {
+        let receipt = if typed {
             pending.receipt(reader, self.last_change)
         } else {
             Receipt::Unknown
@@ -250,6 +326,7 @@ impl LivePty {
             pending.advance(self, now);
             return Ok(Update::Accepted(kind));
         }
+        let grew = pending.record_grew(&receipt);
         if now >= pending.expires && !pending.expired {
             pending.expired = true;
             pending.notice(self, "Vapor couldn't confirm delivery after ten minutes. Check the last turn and the draft before continuing.");
@@ -292,17 +369,16 @@ impl LivePty {
 
         // An earned reset can leave the old refusal above a real editor.
         // Only a continuation authorized by that reset may use it.
-        if kind == Kind::Own && !pending.typed && self.can_continue(view) {
+        if kind == Kind::Own && !typed && self.can_continue(view) {
             if now.saturating_duration_since(self.last_change) < config.pace.output_quiet {
                 self.keeper = Some(pending);
                 return Ok(Update::Waiting);
             }
-            let pastes = self.pastes_written.get();
             let entered = self.send_continuation(host, input, config)?;
+            pending.wrote(self.paste_screen.take(), entered, now);
             if self.blocked_handoff.is_some() {
                 return Ok(Update::Notice);
             }
-            pending.wrote(self.pastes_written.get() != pastes, entered, now);
             pending.dismissed_offer = false;
             self.keeper = Some(pending);
             return Ok(if entered {
@@ -324,7 +400,7 @@ impl LivePty {
 
         self.blocked_handoff = None;
         let provider = to_vt_provider(self.provider);
-        let echo = pending.typed && self.shows_prompt(&pending.line);
+        let echo = typed && self.shows_prompt(&pending.line);
         let clear = view.at_empty_prompt
             && !shows_draft(provider, &self.screen)
             && (kind != Kind::Own || self.can_continue(view));
@@ -353,7 +429,7 @@ impl LivePty {
                     },
                 )?
             {
-                pending.wrote(false, true, now);
+                pending.wrote(None, true, now);
                 result = Update::Enter(kind);
             }
         } else if !echo
@@ -362,7 +438,7 @@ impl LivePty {
             // Enter nor a change of ownership follows from that label.
             && !(self.provider == ProviderKind::Codex && self.screen.visible_lines().iter()
                 .any(|row| row.trim_start().starts_with("› [Pasted Content ")))
-            && (!pending.typed
+            && (!typed
                 || vapor_vt::classify::prompt_progress(provider, &self.screen, &pending.line)
                     .is_none())
         {
@@ -373,28 +449,23 @@ impl LivePty {
             return Ok(Update::Notice);
         } else if clear {
             let empty = *pending.empty.get_or_insert(now);
-            let repeat =
-                pending.typed && !pending.repeated && now.duration_since(empty) >= SECOND * 20;
-            if !pending.typed
-                || repeat && matches!(&receipt, Receipt::Missing(rev) if rev.unchanged())
-            {
-                let pastes = self.pastes_written.get();
+            // An idle editor can still have the first paste waiting in its input queue.
+            let repeat = pending
+                .pasted_on
+                .is_some_and(|screen| self.last_change != screen || grew)
+                && !pending.repeated
+                && now.duration_since(empty) >= SECOND * 20;
+            if !typed || repeat && receipt.allows_repeat(reader) {
                 let enters = self.enters_written.get();
                 let delivery = self.deliver_prompt(
                     &pending.line,
                     host,
                     &config.pace,
                     config.answer_status_query,
-                    || {
-                        !untouched()
-                            || (repeat
-                                && !matches!(&receipt, Receipt::Missing(rev) if rev.unchanged()))
-                    },
+                    || !untouched() || (repeat && !receipt.allows_repeat(reader)),
                 )?;
-                let typed = self.pastes_written.get() != pastes;
                 let entered = self.enters_written.get() != enters;
-                pending.repeated |= repeat && typed;
-                pending.wrote(typed, entered, now);
+                pending.wrote(self.paste_screen.take(), entered, now);
                 if repeat && matches!(delivery, PromptDelivery::PersonTook { .. }) && untouched() {
                     // A record changed between the check and the writer lock.
                     // Re-read it on the next tick before making another decision.

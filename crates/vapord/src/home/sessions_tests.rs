@@ -6,7 +6,7 @@ use crate::http::Peer;
 use axum::{Extension, extract::ConnectInfo};
 use serde_json::{Value, json};
 use vapor_core::RoutingPolicy;
-use vapor_proto::home::{Effort, Home, Login};
+use vapor_proto::home::Effort;
 use vapor_proto::{
     AccountId, HandoffReceipt, PoolEvent, ProviderKind, SessionId, SwapEpoch, TaskAttention,
     missions,
@@ -216,8 +216,11 @@ fn a_session_in_the_queue_waits_for_the_person() {
             mission: None,
             text: String::new(),
             detail: None,
+            held: None,
+            care: false,
             reply: vapor_proto::home::Reply::Text,
             since,
+            until: None,
             seen: String::new(),
         };
         let mut sessions = [shown("a")];
@@ -250,15 +253,136 @@ fn the_time_moves_only_when_the_state_does() {
     assert_eq!(report(TaskState::Working, 950), 950);
 }
 
+/// After a restart of the daemon, so also after every update, each wrapper registers again.
+#[tokio::test]
+async fn a_restart_of_the_daemon_does_not_make_a_resting_session_new() {
+    // What the last daemon wrote down is all that this one knows.
+    let book = Book::new();
+    let (state, pid) = (&book.state, std::process::id());
+    let login = AccountId("claude:one".into());
+    let saved = |id: &str, origin: TaskOrigin, number: u32| {
+        let mut task = task(id);
+        (task.state, task.headline, task.origin) = (TaskState::Idle, "Ready".into(), origin);
+        (task.pid, task.account_id) = (Some(pid), Some(login.clone()));
+        task.host_id = Some(state.host_id().clone());
+        task.session_id = Some(SessionId(id.into()));
+        let facet = json!({"provider": "claude", "id": native(number), "account_id": login});
+        task.facets.insert(NATIVE_SESSION_FACET.into(), facet);
+        put(state, &task);
+    };
+    saved("one", TaskOrigin::Terminal, 1);
+    saved("two", TaskOrigin::Dispatch, 2);
+    let adopted = vapor_proto::AdoptSessionRequest {
+        pid,
+        host_id: Some(state.host_id().clone()),
+        session_id: SessionId("one".into()),
+        account_id: login.clone(),
+        provider: ProviderKind::Claude,
+        cwd: "/work/api".into(),
+        rex_session: None,
+        rex_block: None,
+        native_session_id: Some(native(1)),
+    };
+    state.adopt_session(adopted).await.unwrap();
+    let attached = vapor_proto::AttachTaskRequest {
+        pid,
+        host_id: Some(state.host_id().clone()),
+        session_id: SessionId("two".into()),
+        account_id: login.clone(),
+        rex_block: None,
+        native_session_id: Some(native(2)),
+    };
+    state.attach_task("two", attached).await.unwrap().unwrap();
+
+    let shown = open(state, None).1.into_iter();
+    let mut shown: Vec<_> = shown.map(|s| (s.id, s.state, s.updated)).collect();
+    shown.sort_by(|a, b| a.0.cmp(&b.0));
+    let rests = |id: &str| (id.to_owned(), SessionState::Done, 20);
+    assert_eq!(shown, [rests("one"), rests("two")]);
+}
+
+/// A lease runs out while the computer sleeps, and the wrapper takes a new one for the same login.
+/// The next update of Vapor starts the daemon again.
+#[tokio::test]
+async fn a_night_does_not_make_a_resting_session_new_at_the_next_restart() {
+    let book = Book::new();
+    let (state, login) = (&book.state, AccountId("claude:one".into()));
+    let account = json!({
+        "id": login, "provider": "claude", "label": "One", "readiness": "ready",
+        "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
+        "usage": {"observed_at_secs": DaemonState::now_secs(), "groups": [],
+            "earned_reset_available": false},
+    });
+    let account = serde_json::from_value(account).unwrap();
+    state.upsert_account(account).await.unwrap();
+    let mut rests = task("one");
+    (rests.state, rests.headline) = (TaskState::Idle, "Ready".into());
+    (rests.account_id, rests.pid) = (Some(login.clone()), Some(std::process::id()));
+    rests.host_id = Some(state.host_id().clone());
+    rests.session_id = Some(SessionId("one".into()));
+    put(state, &rests);
+    assert_eq!(open(state, None).1[0].updated, 20);
+
+    let morning = vapor_proto::AcquireLeaseRequest {
+        session_id: SessionId("one".into()),
+        host_id: state.host_id().clone(),
+        provider: ProviderKind::Claude,
+        tier: vapor_proto::ModelTier::Standard,
+        exclude_accounts: Vec::new(),
+        allow_model_fallback: false,
+        allow_cross_provider: false,
+        has_queued_images: false,
+        ttl_secs: 300,
+    };
+    let lease = state.acquire_lease(morning).await.unwrap().unwrap();
+    assert_eq!(lease.account_id, login);
+    // Automatic summaries need proof that this task holds the new lease.
+    assert!(state.get_task("one").unwrap().updated_at_secs >= lease.acquired_at_secs);
+    // This daemon knows since when the session rests.
+    assert_eq!(open(state, None).1[0].updated, 20);
+
+    state.persist_tasks().await.unwrap();
+    let next = state.restarted();
+    next.reload_tasks();
+    let shown = &open(&next, None).1[0];
+    assert_eq!((shown.state, shown.updated), (SessionState::Done, 20));
+    assert!(next.get_task("one").unwrap().updated_at_secs >= lease.acquired_at_secs);
+}
+
+#[tokio::test]
+async fn a_changed_status_line_keeps_the_start_of_the_current_state_on_disk() {
+    use vapor_proto::SessionActivity;
+    let book = Book::new();
+    let state = &book.state;
+    let mut row = task("one");
+    row.session_id = Some(SessionId("one".into()));
+    put(state, &row);
+    let report = |activity, text: &str, at| {
+        let event = PoolEvent::SessionStatus {
+            session_id: SessionId("one".into()),
+            activity,
+            attention: None,
+            detail: Some(text.into()),
+        };
+        state.hold_tasks().apply_pool_event(&event, at).unwrap();
+    };
+    report(SessionActivity::Working, "Checking", 40);
+    report(SessionActivity::Idle, "Checked", 60);
+    report(SessionActivity::Idle, "Ready", 80);
+    report(SessionActivity::Idle, "Ready for work", 100);
+    state.persist_tasks().await.unwrap();
+    let next = state.restarted();
+    next.reload_tasks();
+    assert_eq!(open(&next, None).1[0].updated, 60);
+    assert_eq!(next.get_task("one").unwrap().updated_at_secs, 100);
+}
+
 // [prompt.newest]
 #[test]
 fn a_registration_shows_what_ran_without_changing_the_request() {
     use vapor_proto::dispatch::Launched;
     let mut task = task("one");
-    let wanted = Started {
-        family: Family::Opus,
-        effort: Some(Effort::Max),
-    };
+    let wanted = Started::new(Family::Opus, Some(Effort::Max));
     task.facets.insert(Started::FACET.into(), json!(wanted));
     let mut store = crate::tasks::TaskStore::new();
     store.upsert(task);
@@ -331,7 +455,7 @@ fn a_session_names_the_model_it_runs() {
         let session = session(&task, &Panes::of(None));
         (session.client, session.family, session.effort)
     };
-    let choice = |family, effort| serde_json::to_value(Started { family, effort }).unwrap();
+    let choice = |family, effort| serde_json::to_value(Started::new(family, effort)).unwrap();
     let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
     assert_eq!(
         runs(claude, "claude-opus-5-6", Value::Null),
@@ -351,6 +475,27 @@ fn a_session_names_the_model_it_runs() {
         runs(codex, "", choice(Family::Opus, Some(Effort::High))),
         (Client::Codex, None, None)
     );
+}
+
+#[test]
+fn a_session_started_by_hand_in_opencode_says_so() {
+    for (model, family) in [
+        ("gemma:2b", Some(Family::Local)),
+        ("moonshotai/kimi-k3", Some(Family::Kimi)),
+        ("qwen/qwen4-coder", None),
+    ] {
+        let mut task = task("a");
+        task.account_id = Some(AccountId("opencode".into()));
+        let options = json!({"model": model, "permissions": "off"});
+        let facet = vapor_providers::session_options::FACET;
+        task.facets.insert(facet.into(), options);
+        let session = session(&task, &Panes::of(None));
+        assert_eq!(
+            (session.client, session.family),
+            (Client::OpenCode, family),
+            "{model}"
+        );
+    }
 }
 
 // ---- Chapters ----
@@ -606,6 +751,87 @@ fn withdrawn_text_is_gone_at_the_next_read() {
 
 // ---- Closed sessions ----
 
+// [sessions.reopen]
+#[test]
+fn closed_shortens_old_headlines_and_shows_an_interruption_only_once() {
+    let book = Book::new();
+    let mut old = task("old");
+    let summary = || matching(&book.state, "", false).0.remove(0).summary;
+    for (state, headline, expected) in [
+        (TaskState::Exited, "Exited with status 0", ""),
+        (
+            TaskState::Failed,
+            "Exited with status 130",
+            "Ended with an error",
+        ),
+        (
+            TaskState::Failed,
+            "Exited with status unknown",
+            "Exited with status unknown",
+        ),
+        (
+            TaskState::Failed,
+            "Interrupted: resume with `vapor sessions resume old`",
+            "Cut off",
+        ),
+    ] {
+        old.state = state;
+        old.headline = headline.into();
+        put(&book.state, &old);
+        assert_eq!(summary(), expected);
+    }
+    old.rex_block = Some("block".into());
+    old.facets
+        .insert(vapor_proto::LOST_FACET.into(), json!({"working": true}));
+    for headline in [old.headline.clone(), "Cut off".into()] {
+        old.headline = headline;
+        put(&book.state, &old);
+        let (rows, _) = matching(&book.state, "", false);
+        assert!(rows[0].cut_off);
+        assert!(rows[0].summary.is_empty());
+    }
+    let id = book.talk(&mut old, 1);
+    book.write(&id, 1, "Find the race", None);
+    assert_eq!(summary(), "Turn 1 ended.");
+}
+
+// [sessions.reopen] Only interrupted work or a pending request gets a mark.
+#[test]
+fn second_look_a_finished_session_does_not_read_cut_off_after_a_restart_of_rex() {
+    let book = Book::new();
+    for (id, state, number) in [
+        ("busy", TaskState::Working, 1),
+        ("idle", TaskState::Idle, 2),
+        ("waiting", TaskState::Waiting, 3),
+    ] {
+        let mut own = task(id);
+        let session = SessionId(id.into());
+        own.state = state;
+        own.rex_block = Some(id.into());
+        own.session_id = Some(session.clone());
+        own.account_id = Some(AccountId("claude:a".into()));
+        put(&book.state, &own);
+        let mut tasks = book.state.hold_tasks();
+        let conversation = native(number);
+        let lost = tasks.lost_with_recovery(&session, 30, Some(&conversation));
+        assert_eq!(lost.unwrap().state, TaskState::Failed);
+    }
+    let (mut rows, _) = matching(&book.state, "", false);
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|r| (&*r.id, r.cut_off, &*r.summary))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("busy", true, ""),
+            ("idle", false, ""),
+            ("waiting", true, "")
+        ]
+    );
+}
+
 #[test]
 fn the_chapters_of_a_closed_session_can_be_read() {
     let book = Book::new();
@@ -619,6 +845,20 @@ fn the_chapters_of_a_closed_session_can_be_read() {
     let chapters = chapters_of(&book.state, &[task("new"), worker]);
     let of: Vec<_> = chapters.iter().map(|c| (&*c.session, &*c.title)).collect();
     assert_eq!(of, [("worker", "Find the race")]);
+}
+
+#[test]
+fn search_can_read_an_old_conversation_without_offering_to_reopen_it() {
+    let book = Book::new();
+    let mut old = task("pager");
+    old.state = TaskState::Exited;
+    old.prompt.clear();
+    let id = book.talk(&mut old, 1);
+    book.write(&id, 1, "Rebuild index", None);
+
+    assert_eq!(search(&book.state, "rebuild").0[0].id, old.id);
+    assert!(matching(&book.state, "", false).0.is_empty());
+    assert_eq!(open_at(&book.state, None, old.updated_at_secs).4, 0);
 }
 
 #[test]
@@ -688,10 +928,14 @@ fn the_snapshot_counts_a_week_of_closed_sessions_without_their_contents() {
         ("old", WEEK),
         ("last", WEEK - 1),
         ("worker", 1),
+        ("empty", 1),
     ] {
         let mut row = task(id);
         row.state = TaskState::Exited;
         row.updated_at_secs = now - age;
+        if id == "empty" {
+            row.prompt = " \n".into();
+        }
         if id == "worker" {
             row.facets.insert(
                 missions::FACET.into(),
@@ -856,61 +1100,17 @@ async fn a_title_that_changed_meanwhile_stays() {
     assert_eq!((task.title.as_str(), task.updated_at_secs), ("New", 20));
 }
 
-// ---- The question about summaries ----
-
-fn login(client: Client, state: LoginState) -> Usage {
-    let mut usage = Home::empty().usage;
-    usage.logins.push(Login {
-        id: "one".into(),
-        client,
-        name: "one".into(),
-        plan: None,
-        state,
-        windows: Vec::new(),
-        speed: None,
-        usual_speed: None,
-        sessions: 0,
-        read: None,
-        trouble: None,
-        to_claim: 0,
-        claim_by: None,
-        claims_itself: false,
-        sign_in_expires: None,
-        changed: None,
-        week: None,
-        day: None,
-    });
-    usage
-}
+// ---- The answer about summaries ----
 
 #[tokio::test]
-async fn people_are_asked_about_summaries_until_they_answer() {
+async fn a_no_to_summaries_is_an_answer_and_a_yes_has_a_daily_limit() {
     let state = daemon();
-    let claude = login(Client::Claude, LoginState::Ready);
-
-    // Without a Claude login there is nobody to ask.
-    for nobody in [
-        Home::empty().usage,
-        login(Client::Codex, LoginState::Ready),
-        login(Client::Claude, LoginState::SignedOut),
-        login(
-            Client::Claude,
-            LoginState::OnHold {
-                until: None,
-                reason: "resting".into(),
-            },
-        ),
-    ] {
-        assert_eq!(summaries(&state, &nobody), Summaries::Off);
-    }
-    assert_eq!(summaries(&state, &claude), Summaries::NotAsked);
-
-    // A no is an answer, so the question doesn't come back.
+    assert_eq!(summary_choice(&state), Ok(None));
     assert_eq!(set_summaries(&state, false).await, Ok(HomeReply::Done));
-    assert_eq!(summaries(&state, &claude), Summaries::Off);
+    assert_eq!(summary_choice(&state), Ok(Some(false)));
 
     assert_eq!(set_summaries(&state, true).await, Ok(HomeReply::Done));
-    assert_eq!(summaries(&state, &claude), Summaries::On);
+    assert_eq!(summary_choice(&state), Ok(Some(true)));
     let db = state.vapor_store().unwrap();
     let stored = db.auto_summary_status(&state.host_id().0, 0).unwrap();
     assert_eq!(stored.source, "all");

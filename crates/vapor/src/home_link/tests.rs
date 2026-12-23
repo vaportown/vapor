@@ -88,28 +88,7 @@ fn offline(from: &Receiver<FromDaemon>) -> (String, bool) {
 }
 
 #[test]
-fn vapor_goes_to_the_screen_in_rex_only_from_a_pane_of_rex() {
-    let pane = |vars: &[(&str, &str)]| {
-        rex_pane(|name| {
-            let var = vars.iter().find(|(known, _)| *known == name);
-            var.map(|(_, value)| (*value).to_owned())
-        })
-    };
-    let block = ("REX_BLOCK", "b");
-    assert_eq!(
-        pane(&[block, ("TERM_PROGRAM", "rex")]).as_deref(),
-        Some("b")
-    );
-    for elsewhere in [
-        &[][..],
-        &[("TERM_PROGRAM", "rex")],
-        // An editor that was started from a pane.
-        &[block, ("TERM_PROGRAM", "vscode")],
-        &[block],
-    ] {
-        assert_eq!(pane(elsewhere), None, "{elsewhere:?}");
-    }
-
+fn vapor_in_a_pane_asks_for_the_screen_there_and_names_its_folder() {
     let (listener, at) = listener();
     let asked = std::thread::spawn(move || {
         let (pane, folder) = (Some("b".into()), Some("/src/site".into()));
@@ -400,6 +379,7 @@ async fn a_look_from_before_the_first_snapshot_stays_off_the_new_feed() {
             number,
             request: HomeRequest::Look {
                 sessions: vec!["a".into()],
+                rows: Vec::new(),
             },
             into: into.clone(),
         })
@@ -445,6 +425,7 @@ fn a_lost_look_is_retried_and_a_newer_one_supersedes_it() {
 
     let look = HomeRequest::Look {
         sessions: vec!["a".into()],
+        rows: Vec::new(),
     };
     daemon.ask(7, look.clone(), into.clone());
     let (lost, head, body) = accept(&listener);
@@ -456,6 +437,7 @@ fn a_lost_look_is_retried_and_a_newer_one_supersedes_it() {
 
     let empty = HomeRequest::Look {
         sessions: Vec::new(),
+        rows: Vec::new(),
     };
     daemon.ask(8, empty.clone(), into);
     let (mut reply, head, body) = accept(&listener);
@@ -481,6 +463,7 @@ fn a_failed_look_is_retried_but_a_denied_look_stops() {
 
     let look = HomeRequest::Look {
         sessions: Vec::new(),
+        rows: Vec::new(),
     };
     daemon.ask(7, look, into);
     let server = std::thread::spawn(move || {
@@ -510,6 +493,7 @@ fn an_earlier_daemon_gets_only_the_latest_look_after_a_failure() {
     assert!(is_all(next(&from)));
     let look = |id: &str| HomeRequest::Look {
         sessions: vec![id.to_owned()],
+        rows: Vec::new(),
     };
     daemon.ask(1, look("a"), into.clone());
     let (mut first, head, _) = accept(&listener);
