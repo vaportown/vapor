@@ -19,8 +19,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
 use std::sync::Arc;
-use vapor_core::missions::{Manager, Stage, Worker as Hired, shown};
+use vapor_core::missions::{Manager, Stage, Worker as Hired, for_a_model, shown};
 use vapor_core::naming::title_from_intent;
+use vapor_core::secrets::redact_secrets;
 use vapor_proto::home::{
     Choice, Family, HomeReply, LogKind, LogLine, Mission, MissionAct, MissionState, Need, NeedKind,
     Refusal, Role, Secs, Session, SessionState, Target,
@@ -305,6 +306,7 @@ fn title(prompt: &str) -> String {
         .map(|l| l.trim_start_matches(['#', '-', '*', ' ', '\t']).trim())
         .find(|l| !l.is_empty())
         .unwrap_or("Mission");
+    let line = redact_secrets(line);
     let line: String = line.chars().filter(|c| !c.is_control()).collect();
     let Some((end, _)) = line.char_indices().nth(LONGEST) else {
         return line;
@@ -466,7 +468,7 @@ fn chat_prompt(mission: &MissionRecord, log: &[Entry]) -> String {
     if !log.is_empty() {
         prompt.push_str("The newest entries of the log:\n\n");
         for entry in log {
-            let (who, text) = (entry.by(&mission.id), start_of(&entry.text, WORDS));
+            let (who, text) = (entry.by(&mission.id), start_of(&for_a_model(entry), WORDS));
             prompt.push_str(&format!("- {who}: {text}\n"));
         }
         prompt.push('\n');
@@ -624,7 +626,7 @@ async fn answer(
         }
         Request::Show { mission, log } => {
             let id = find(state, caller, mission, NAME).await?.id;
-            show(state, id, log as usize).await
+            show(state, caller, id, log as usize).await
         }
         Request::Log {
             to,
@@ -653,13 +655,13 @@ async fn answer(
             .await?;
             name_chat(state, &mission).await;
             changed(state);
-            show(state, id, 0).await
+            show(state, caller, id, 0).await
         }
         Request::Set { mission, act } => {
             let id = find(state, caller, mission, NAME).await?.id;
             caller.may_change(&id)?;
             set(state, id.clone(), act).await?;
-            show(state, id, 0).await
+            show(state, caller, id, 0).await
         }
         Request::StartWorker {
             mission,
@@ -748,9 +750,20 @@ fn entry(caller: &Caller, to: &str, kind: EntryKind, text: String, key: String) 
     }
 }
 
-async fn show(state: &DaemonState, id: String, log: usize) -> Result<wire::Reply, No> {
+async fn show(
+    state: &DaemonState,
+    caller: &Caller,
+    id: String,
+    log: usize,
+) -> Result<wire::Reply, No> {
     let mission = look(state, Some(id), log).await?.pop();
-    let mission = mission.ok_or_else(|| No::new(Refusal::Gone, "This mission is gone."))?;
+    let mut mission = mission.ok_or_else(|| No::new(Refusal::Gone, "This mission is gone."))?;
+    // The person reads the log as it is, and a session gives it to its model.
+    if *caller != Caller::Person {
+        for entry in &mut mission.log {
+            entry.text = for_a_model(entry);
+        }
+    }
     Ok(wire::Reply::Mission {
         mission: Box::new(mission),
     })

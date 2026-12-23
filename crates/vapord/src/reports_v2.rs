@@ -971,8 +971,41 @@ mod tests {
         let mut back = state.account(&leased).await.unwrap();
         back.readiness = vapor_proto::AccountReadiness::Ready;
         state.upsert_account(back).await.unwrap();
-        state.note_claude_logins(vec![(leased, None)]).await;
+        state.note_claude_logins(vec![(leased.clone(), None)]).await;
         assert!(db.unresolved_notification(&key).unwrap().is_none());
+
+        // A provider hold outlasts a stale renewal or sign-out report.
+        let hold = vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD;
+        let appeal = format!("usage-provider-hold:{}", leased.0);
+        let prior = state.account(&leased).await.unwrap();
+        let history = state.quota_history(Some(&leased), 0).unwrap().marks;
+        for message in [hold, hold, reason] {
+            state
+                .note_limit_seen(&owner, &leased, provider, message)
+                .await
+                .unwrap();
+            state
+                .note_claude_logins(vec![(leased.clone(), Some(DaemonState::now_secs()))])
+                .await;
+            let row = state.account(&leased).await.unwrap();
+            assert!(vapor_providers::interrupted::account_held(&row));
+            assert!(!crate::auto_claim::unattended_allowed(&row));
+            assert_eq!(row.usage, prior.usage);
+            assert_eq!(
+                state.quota_history(Some(&leased), 0).unwrap().marks,
+                history
+            );
+            assert!(db.unresolved_notification(&key).unwrap().is_none());
+            let item = db.unresolved_notification(&appeal).unwrap().unwrap();
+            assert_eq!(item.content.need, vapor_notify::Need::Error);
+            assert_eq!(item.content.body.as_deref(), Some(hold));
+            let actions = item.content.request.unwrap().actions;
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].label, "Dismiss");
+        }
+        state.upsert_account(prior).await.unwrap();
+        let row = state.unhold_account(&leased).await.unwrap().unwrap();
+        assert!(vapor_providers::interrupted::account_held(&row));
     }
 
     fn accepted(state: &DaemonState, writer: &Writer, report: &[u8]) -> Value {

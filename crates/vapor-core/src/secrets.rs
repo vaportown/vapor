@@ -45,12 +45,14 @@ const OTHER_PARTS: [&str; 12] = [
     "url",
 ];
 
-/// Values that say nothing: constants, and the types in a declaration.
-const NO_VALUES: [&str; 11] = [
+/// Values that say nothing: constants, the types in a declaration, and the answer to
+/// `Tests pass:`.
+const NO_VALUES: [&str; 13] = [
     "bool",
     "boolean",
     "false",
     "nil",
+    "no",
     "none",
     "null",
     "number",
@@ -58,6 +60,7 @@ const NO_VALUES: [&str; 11] = [
     "string",
     "true",
     "undefined",
+    "yes",
 ];
 
 /// Last parts of a file name behind names such as `--tls-key`.
@@ -212,6 +215,10 @@ fn named_values(text: &str, out: &mut Vec<Range<usize>>) {
             continue;
         }
         let name = run.trim_start_matches('-');
+        // What `go test -v` prints before the name of a test.
+        if name == "PASS" && text[..at].ends_with("--- ") {
+            continue;
+        }
         let flag = name.len() < run.len();
         let bearer = name.eq_ignore_ascii_case("bearer");
         let rest = &text[at + run.len()..];
