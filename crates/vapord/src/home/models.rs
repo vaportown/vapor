@@ -920,6 +920,7 @@ fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
         logins: vec![],
         choices: Home::empty().choices,
         reserve: None,
+        included_only: false,
         now: 1,
     };
     let row = shelf.row(Client::OpenCode).unwrap();
