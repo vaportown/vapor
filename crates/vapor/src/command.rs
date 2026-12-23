@@ -2226,6 +2226,15 @@ async fn run_provider(
     launch: SessionLaunch,
     handover: Option<crate::swap::handover::Handover>,
 ) -> Result<i32, String> {
+    // Rex runs a pane's command again after a restart. That of a pass from before 0.8 must not
+    // start its old prompt as an ordinary session.
+    if task_id.is_some_and(crate::mission::is_run_id) {
+        return Err(
+            "An older version of Vapor used this pane for a mission. You can close it. \
+             `vapor mission list` shows your missions."
+                .into(),
+        );
+    }
     let handle = tokio::runtime::Handle::current();
     let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())?;
     let mut handover = handover;
