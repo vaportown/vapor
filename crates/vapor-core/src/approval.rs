@@ -1682,11 +1682,12 @@ pub(crate) fn command_floor(
         if types_into_a_pane(&words, line) {
             found = found.or(Some(TYPES));
         }
+        let later = |target: &str| places.iter().any(|from| runs_later(target, from, facts));
         // Inline code that names a file that runs later, such as `open('~/.zshrc', 'a')`.
         if inline_code(&words)
             .iter()
             .flat_map(|code| literals(code))
-            .any(|literal| runs_later(&literal, &cwd, facts))
+            .any(|literal| later(&literal))
         {
             found = found.or(Some(PERSIST));
         }
@@ -1694,14 +1695,14 @@ pub(crate) fn command_floor(
             if secret_path(&target.to_ascii_lowercase(), false) {
                 return Some(SECRETS);
             }
-            if !input && runs_later(target, &cwd, facts) {
+            if !input && later(target) {
                 found = found.or(Some(PERSIST));
             }
         }
         if let Some(reason) = inline_code_floor(&words) {
             return Some(reason);
         }
-        if settled(&mut found, writes_or_erases(&words, &cwd, facts)) {
+        if settled(&mut found, writes_or_erases(&words, later)) {
             return found;
         }
         if let Some(reason) = reads_secrets(&words) {
@@ -2492,8 +2493,8 @@ fn is_run_later(path: &str, home: Option<&str>) -> bool {
 }
 
 /// Why `words` writes a file that runs later, erases a disk, or deletes a repository or
-/// a Git ref, if it does.
-fn writes_or_erases(words: &[String], cwd: &str, facts: &FloorFacts<'_>) -> Option<&'static str> {
+/// a Git ref, if it does. `later` says whether a target runs later.
+fn writes_or_erases(words: &[String], later: impl Fn(&str) -> bool) -> Option<&'static str> {
     for (at, word) in words.iter().enumerate() {
         let rest = &words[at + 1..];
         let operands = || rest.iter().filter(|w| !w.starts_with('-'));
@@ -2510,7 +2511,7 @@ fn writes_or_erases(words: &[String], cwd: &str, facts: &FloorFacts<'_>) -> Opti
                 return Some(DISK);
             }
             name if name.starts_with("mkfs") => return Some(DISK),
-            "tee" if operands().any(|t| runs_later(t, cwd, facts)) => return Some(PERSIST),
+            "tee" if operands().any(|t| later(t)) => return Some(PERSIST),
             "truncate"
                 if rest
                     .iter()
@@ -2518,7 +2519,7 @@ fn writes_or_erases(words: &[String], cwd: &str, facts: &FloorFacts<'_>) -> Opti
                     .filter(|(i, w)| {
                         !w.starts_with('-') && (*i == 0 || !matches!(rest[i - 1].as_str(), "-s"))
                     })
-                    .any(|(_, t)| runs_later(t, cwd, facts)) =>
+                    .any(|(_, t)| later(t)) =>
             {
                 return Some(PERSIST);
             }
@@ -2535,7 +2536,7 @@ fn writes_or_erases(words: &[String], cwd: &str, facts: &FloorFacts<'_>) -> Opti
                     .map(String::as_str)
                     .or(named)
                     .or_else(|| operands().next_back().map(String::as_str));
-                if destination.is_some_and(|t| runs_later(t, cwd, facts)) {
+                if destination.is_some_and(&later) {
                     return Some(PERSIST);
                 }
             }
@@ -2544,7 +2545,7 @@ fn writes_or_erases(words: &[String], cwd: &str, facts: &FloorFacts<'_>) -> Opti
                 if rest.iter().any(|w| {
                     w.starts_with("--in-place")
                         || w.starts_with('-') && !w.starts_with("--") && w.contains('i')
-                }) && operands().any(|t| runs_later(t, cwd, facts)) =>
+                }) && operands().any(|t| later(t)) =>
             {
                 return Some(PERSIST);
             }
@@ -4052,6 +4053,26 @@ mod tests {
         }
         let notes = "cp x ~/.config/vapor/profiles/claude/1/projects/site/notes.md";
         assert_eq!(floor(notes), None);
+    }
+
+    #[test]
+    fn a_file_that_runs_later_is_known_from_every_folder_that_the_shell_may_be_in() {
+        for command in [
+            "cd ~/.claude && echo x > settings.json",
+            "cd ~ && cp x .zshrc",
+            "cd ~ && cd .claude && echo x | tee settings.json",
+            "cd ~/.codex; sed -i s/a/b/ config.toml",
+            "cd ~/.claude && python3 -c \"open('settings.json', 'w')\"",
+        ] {
+            assert_eq!(floor(command), Some(PERSIST), "{command}");
+        }
+        for command in [
+            "cd ~/.claude && cat settings.json",
+            "cd ~/.claude && echo x > notes.md",
+            "cd ~/.claude && cp settings.json /tmp/copy",
+        ] {
+            assert_eq!(floor(command), None, "{command}");
+        }
     }
 
     #[test]
