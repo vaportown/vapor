@@ -78,7 +78,10 @@ impl Bed {
 
     pub(crate) fn look(&self, screen: Option<Peer>, sessions: &[&str]) {
         let sessions = sessions.iter().map(|id| (*id).to_owned()).collect();
-        self.state.home_signal().looks.set(screen, sessions);
+        self.state
+            .home_signal()
+            .looks
+            .update(screen, sessions, None);
     }
 
     /// Every file under the home folder.
@@ -642,6 +645,13 @@ async fn only_the_person_can_look() {
     };
     let feed = Request::get(format!("{FEED}?format={FORMAT}"));
     let feed = ask(feed, "fixture", Body::empty()).await.unwrap();
+    let id = feed.headers()["x-vapor-feed"].to_str().unwrap().to_owned();
+    let numbered = async |number: u64, sessions| {
+        let body = serde_json::to_vec(&HomeRequest::Look { sessions }).unwrap();
+        let request = Request::post(ACT).header("x-vapor-look", format!("{id}.{number}"));
+        let response = ask(request, "fixture", Body::from(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    };
     let mut lines = feed.into_body().into_data_stream();
     lines.next().await.unwrap().unwrap();
 
@@ -652,12 +662,19 @@ async fn only_the_person_can_look() {
         looks[0].sessions.borrow().len()
     };
     assert_eq!(looks(), 0);
+    // Earlier screens send no header.
     assert_eq!(look("fixture").await.unwrap().status(), StatusCode::OK);
     let line = lines.next().await.unwrap().unwrap();
     let Ok(HomeEvent::Change(change)) = serde_json::from_slice(&line) else {
         panic!("expected a change");
     };
     assert_eq!(change.recent[0].moments[0].text, "One");
+
+    // A resize hid the tile before the earlier request arrived.
+    numbered(2, Vec::new()).await;
+    assert_eq!(looks(), 0);
+    numbered(1, vec!["a".into()]).await;
+    assert_eq!(looks(), 0);
 
     // A late request on its own connection cannot bring a closed feed back.
     drop(lines);
@@ -668,6 +685,8 @@ async fn only_the_person_can_look() {
     let again = Request::get(format!("{FEED}?format={FORMAT}"));
     let again = ask(again, "fixture", Body::empty()).await.unwrap();
     assert_eq!(again.status(), StatusCode::OK);
+    assert_ne!(again.headers()["x-vapor-feed"].to_str().unwrap(), id);
+    numbered(3, vec!["a".into()]).await;
     assert_eq!(looks(), 0);
     drop(again);
     assert!(closed());

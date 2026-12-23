@@ -380,6 +380,52 @@ fn refusal(message: FromDaemon) -> String {
     }
 }
 
+#[tokio::test]
+async fn a_look_from_before_the_first_snapshot_stays_off_the_new_feed() {
+    let mut daemon = link("127.0.0.1:1".parse().unwrap());
+    let (attempt, attempts) = channel();
+    daemon.token = Arc::new(move || {
+        attempt.send(()).unwrap();
+        Err("Stop before connecting".into())
+    });
+    let (into, from) = channel();
+    let mut updates = Updates {
+        reader: daemon.feed_limit.reader(),
+        into: into.clone(),
+    };
+    let (send, mut looks) = watch::channel(None);
+    let look = |number| {
+        Some(Look {
+            number,
+            request: HomeRequest::Look {
+                sessions: vec!["a".into()],
+            },
+            into: into.clone(),
+        })
+    };
+    let (mut writer, source) = tokio::io::duplex(4096);
+    let body = tokio::io::BufReader::new(source);
+    let mut read = false;
+    let feed = daemon.stream(&mut updates, &mut read, &mut looks, body, Some(1));
+    tokio::pin!(feed);
+
+    // The headers arrived, but the screen still shows the previous connection.
+    assert!(futures_util::poll!(&mut feed).is_pending());
+    assert!(send.send(look(1)).is_ok());
+    assert!(futures_util::poll!(&mut feed).is_pending());
+    assert!(attempts.try_recv().is_err());
+
+    writer.write_all(all().as_bytes()).await.unwrap();
+    assert!(futures_util::poll!(&mut feed).is_pending());
+    assert!(is_all(from.try_recv().unwrap()));
+    assert!(attempts.try_recv().is_err());
+    assert!(send.send(look(2)).is_ok());
+    assert!(futures_util::poll!(&mut feed).is_pending());
+    attempts.try_recv().unwrap();
+    drop(send);
+    assert!(matches!(feed.await, Ended::Closed));
+}
+
 #[test]
 fn a_lost_look_is_retried_and_a_newer_one_supersedes_it() {
     let (listener, at) = listener();
