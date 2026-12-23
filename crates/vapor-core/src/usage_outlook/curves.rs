@@ -4,11 +4,12 @@
 //! What was left over the last days, and what the forecast leaves of it.
 //!
 //! A login's own curve goes on at its own speed until its next reset. The curve of all logins
-//! follows the same walk as the line above them, so it is empty when that line says so.
+//! follows the same walk as the line above them, so it is empty when that line says so. There
+//! is none while the history is too short for a forecast, because it would be one dot.
 
 use super::{
-    DAY, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, Walk, five_per_week, gone_on, points, pool,
-    speed, speeds,
+    DAY, ENOUGH, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, Walk, five_per_week, gone_on,
+    points, pool, speed, speeds,
 };
 use vapor_proto::home::{Curve, Secs};
 
@@ -25,8 +26,8 @@ const QUARTER: u64 = HOUR / 4;
 pub fn week(meter: &Meter, now: u64) -> Option<Curve> {
     let points = points(meter, now, |r| Some(&r.weekly));
     let last = *points.last()?;
-    let speed = |look| speed(meter, last.at, look).unwrap_or(0.0);
-    let (recent, usual) = (speed(RECENT), speed(USUAL));
+    let speed = |look| speed(meter, last.at, look);
+    let (recent, usual) = (speed(RECENT)?, speed(USUAL)?);
     let since = now.saturating_sub(WEEK_BACK);
     Some(Curve {
         read: last.at,
@@ -45,7 +46,7 @@ pub fn day(meter: &Meter, now: u64) -> Option<Curve> {
     meter.readings.last()?.five_hour.as_ref()?;
     let points = points(meter, now, |r| r.five_hour.as_ref());
     let last = *points.last()?;
-    let speed = speed(meter, last.at, RECENT).unwrap_or(0.0) * five_per_week(&meter.readings);
+    let speed = speed(meter, last.at, RECENT)? * five_per_week(&meter.readings);
     let since = now.saturating_sub(DAY_BACK);
     Some(Curve {
         read: last.at,
@@ -73,7 +74,10 @@ pub fn all(meters: &[Meter], now: u64, reserve: bool) -> Option<Curve> {
         }
         (full > 0.0).then(|| all / full)
     };
-    left(now)?;
+    let first = usable.iter().filter_map(|(_, points)| points.first());
+    if first.map(|first| first.at).min()? + ENOUGH > now {
+        return None;
+    }
     let pool = pool(&meters, now, reserve);
     let full: f64 = pool.iter().map(|t| t.size * 100.0).sum();
     let ahead = speeds(&meters, now).map_or_else(Vec::new, |(recent, usual)| {

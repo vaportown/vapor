@@ -265,6 +265,31 @@ fn a_reset_counts_only_if_vapor_claims_it_by_itself_and_in_time() {
 }
 
 #[test]
+fn a_claimed_week_of_claude_keeps_its_own_reset() {
+    let with_credit = |id, left, resets, speed| Meter {
+        credits: vec![dec(31, 9)],
+        ..login(id, left, resets, speed)
+    };
+    // It is empty after 12 hours and a half, and again 62 hours and a half later.
+    check(
+        "an own reset days later",
+        &[with_credit("Claude A", 20.0, dec(21, 19), 1.6)],
+        depleted(NOW + 270_000, dec(21, 19)),
+    );
+    let tomorrow = dec(18, 11);
+    check(
+        "Vapor waits for a reset within the day",
+        &[with_credit("Claude A", 10.0, tomorrow, 1.0)],
+        depleted(NOW + 36_000, tomorrow),
+    );
+    check(
+        "a week of Codex starts over",
+        &[with_credit("Codex A", 10.0, tomorrow, 1.0)],
+        on_pace(tomorrow),
+    );
+}
+
+#[test]
 fn a_week_that_has_not_started_has_no_reset() {
     check(
         "Codex A starts its seven days at its first use",
@@ -472,7 +497,38 @@ fn speed_is_measured_while_a_login_has_room() {
         reading(NOW, 1.0, back + WEEK),
     ];
     assert_eq!(speed(&meter("a", readings), NOW, RECENT), Some(1.0));
-    assert_eq!(speed(&meter("a", vec![]), NOW, RECENT), None);
+}
+
+#[test]
+fn a_new_login_has_no_speed_and_no_curve_before_there_is_something_to_measure() {
+    let known = |ago: &[u64]| {
+        let readings = ago.iter().map(|ago| UsageReading {
+            five_hour: Some(window(10.0, NOW + HOUR, FIVE_HOURS)),
+            ..reading(NOW - ago, 20.0, NOW + DAY)
+        });
+        let new = meter("a", readings.collect());
+        let curves = [
+            curves::week(&new, NOW),
+            curves::day(&new, NOW),
+            curves::all(std::slice::from_ref(&new), NOW, false),
+        ];
+        let speeds = [RECENT, USUAL].map(|look| speed(&new, NOW, look));
+        (speeds, curves.map(|curve| curve.is_some()))
+    };
+    let nothing = ([None, None], [false; 3]);
+    assert_eq!(known(&[]), nothing);
+    assert_eq!(known(&[0]), nothing);
+    assert_eq!(known(&[3 * HOUR - 1, 0]), nothing);
+    // Three hours without use are a speed.
+    assert_eq!(known(&[3 * HOUR, 0]), ([Some(0.0); 2], [true; 3]));
+}
+
+#[test]
+fn a_pool_that_was_empty_for_days_keeps_its_curve() {
+    let empty = |ago| reading(NOW - ago, 100.0, NOW + DAY);
+    let readings = [70, 50, 0].map(|hours| empty(hours * HOUR));
+    let curve = curves::all(&[meter("a", readings.into())], NOW, false).unwrap();
+    assert_eq!((curve.past.len(), curve.past.last()), (71, Some(&0)));
 }
 
 #[test]
@@ -566,6 +622,7 @@ fn times_are_short_and_on_the_readers_clock() {
     let india = 5 * 3_600 + 1_800;
     assert_eq!(when(NOW + 4 * HOUR, NOW, india), "Fri 12:30am");
     assert_eq!(when(NOW + 3 * HOUR, NOW, india), "11:30pm");
+    assert_eq!(day_and_time(NOW + 4 * HOUR + 30 * MINUTE, 0), "Thu 7:30pm");
     assert_eq!(day(1_835_395_200, 0), "29 Feb", "a leap year");
     assert_eq!(day(1_835_395_200, -3_600), "28 Feb");
 }
