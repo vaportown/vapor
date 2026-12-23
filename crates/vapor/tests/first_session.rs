@@ -226,8 +226,11 @@ impl Daemon {
         if asked.what == format!("POST {}", wire::ACT) {
             let reply = match serde_json::from_slice(&asked.body).unwrap() {
                 HomeRequest::Show { from } => {
-                    assert_eq!(from.as_deref(), Some(SHELL));
-                    *self.pane.lock().unwrap() = Some(self.open(&["--here"]));
+                    // Rex's own key names no pane.
+                    if let Some(pane) = from {
+                        assert_eq!(pane, SHELL);
+                        *self.pane.lock().unwrap() = Some(self.open(&["--here"]));
+                    }
                     HomeReply::Shown {
                         group: "vapor".into(),
                         say: None,
@@ -311,4 +314,8 @@ fn someone_in_rex_who_uses_claude_code_already_starts_a_session_in_two_steps() {
     screen.click("Add the key");
     screen.until(|text| !text.contains("Cmd+J"));
     assert!(fs::read_to_string(settings).unwrap().contains("cmd+j"));
+    // The key goes to the group that this prints.
+    let mut key = daemon.open(&["rex", "open"]);
+    assert!(key.child.wait().unwrap().success());
+    key.until(|text| text.trim() == "vapor");
 }

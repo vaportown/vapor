@@ -1296,8 +1296,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("vapor {VERSION}");
             Ok(0)
         }
-        Command::Home { here } => crate::home_link::run(here).map(|()| 0),
-        Command::RexOpen => crate::home_link::open_in_rex().map(|()| 0),
+        Command::Home { here } => crate::home_link::run(here).await.map(|()| 0),
+        Command::RexOpen => crate::home_link::open_in_rex().await.map(|()| 0),
         Command::RexKey => crate::rex::settings::print_key().map(|()| 0),
         Command::Telemetry(args) => crate::telemetry::run(&args),
         Command::Completions(crate::completions::Action::Generate(shell)) => {

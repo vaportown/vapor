@@ -30,11 +30,11 @@ const LINE_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Rex has one screen, in a group of its own, and `vapor` goes there from any pane. The screen
 /// runs in this terminal outside Rex, with `here`, and when Rex or the daemon can't be reached.
-pub(crate) fn run(here: bool) -> Result<(), String> {
+pub(crate) async fn run(here: bool) -> Result<(), String> {
     let daemon = Daemon::local()?;
     let pane = rex_pane(|name| std::env::var(name).ok());
     if let Some(pane) = pane.filter(|_| !here && !daemon.restarted)
-        && let Ok((_, say)) = daemon.show(Some(pane))
+        && let Ok((_, say)) = daemon.show(Some(pane)).await
     {
         say.iter().for_each(|say| println!("{say}"));
         return Ok(());
@@ -56,8 +56,8 @@ pub(crate) fn run(here: bool) -> Result<(), String> {
 
 /// `vapor rex open`, for a key in Rex: makes sure that the screen is open in Rex, and prints
 /// the ID of its group. The key itself goes there.
-pub(crate) fn open_in_rex() -> Result<(), String> {
-    let (group, _) = Daemon::local()?.show(None)?;
+pub(crate) async fn open_in_rex() -> Result<(), String> {
+    let (group, _) = Daemon::local()?.show(None).await?;
     println!("{group}");
     Ok(())
 }
@@ -94,8 +94,8 @@ impl Daemon {
 
     /// Makes sure that the screen is open in Rex, and goes there from the pane `from`. Returns
     /// the ID of its group, and words when Rex still shows another one.
-    fn show(&self, from: Option<String>) -> Result<(String, Option<String>), String> {
-        match runtime()?.block_on(self.act(&HomeRequest::Show { from }))? {
+    async fn show(&self, from: Option<String>) -> Result<(String, Option<String>), String> {
+        match self.act(&HomeRequest::Show { from }).await? {
             HomeReply::Shown { group, say } => Ok((group, say)),
             HomeReply::Refused { say, .. } => Err(say),
             _ => Err("The daemon answered something else. Run `vapor daemon restart`.".into()),
