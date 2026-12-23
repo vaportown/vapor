@@ -397,6 +397,45 @@ pub fn add_environment(xml: &str, vars: &[(String, String)]) -> Option<String> {
     Some(format!("{}{lines}{}", &xml[..at], &xml[at..]))
 }
 
+/// The program that this service file starts, when it is gone. A package that somebody removes
+/// leaves such a file behind, and then the system starts nothing and says nothing.
+pub(crate) fn missing_program(service_file: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(service_file).ok()?;
+    let program = match text.split_once("<key>ProgramArguments</key>") {
+        Some((_, after)) => {
+            let (_, first) = after.split_once("<string>")?;
+            let (program, _) = first.split_once("</string>")?;
+            [
+                ("lt", "<"),
+                ("gt", ">"),
+                ("quot", "\""),
+                ("apos", "'"),
+                ("amp", "&"),
+            ]
+            .into_iter()
+            .fold(program.to_owned(), |text, (name, sign)| {
+                text.replace(&format!("&{name};"), sign)
+            })
+        }
+        None => crate::systemd::program(&text)?,
+    };
+    let program = PathBuf::from(program);
+    let gone = program.is_absolute() && matches!(program.try_exists(), Ok(false));
+    gone.then_some(program)
+}
+
+/// Refuses when the program of the installed service is gone. A start would then start nothing,
+/// and a restart would end the daemon that runs.
+fn check_program() -> Result<(), String> {
+    let service_file = crate::doctor::service_file(&resolve_home_dir()?);
+    missing_program(&service_file).map_or(Ok(()), |program| {
+        Err(format!(
+            "Vapor's service starts {}, which is gone. Run `vapor daemon install`.",
+            program.display()
+        ))
+    })
+}
+
 fn xml_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -653,11 +692,16 @@ pub fn start_daemon() -> Result<(), String> {
     start(true)
 }
 
+/// Starts the service without a word. The caller shows why it didn't start.
 pub(crate) fn start_for_setup() -> Result<(), String> {
+    if !crate::doctor::service_file(&resolve_home_dir()?).is_file() {
+        return Err("Vapor's service isn't installed. Run `vapor daemon install`.".into());
+    }
     start(false)
 }
 
 fn start(announce: bool) -> Result<(), String> {
+    check_program()?;
     if crate::systemd::applies() {
         return if announce {
             crate::systemd::start()
@@ -677,6 +721,7 @@ fn start(announce: bool) -> Result<(), String> {
 
 /// Restarts the managed local service after checking its live work.
 pub async fn restart_daemon(force: bool) -> Result<(), String> {
+    check_program()?;
     let action = restart::requested_action(force).await?;
     if action == restart::ServiceAction::Start {
         return start_daemon();
@@ -942,6 +987,47 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_service_whose_program_is_gone_is_noticed() {
+        let folder = temp_dir("gone");
+        let vapord_bin = folder.join("R&D's \"old\" copy");
+        let file = folder.join("service");
+        let relay = RelayMode::Off;
+        let unit = crate::systemd::render_unit(&crate::systemd::UnitConfig {
+            relay,
+            path_env: String::new(),
+            listen: DEFAULT_LISTEN_ADDR.into(),
+            vapord_bin: vapord_bin.clone(),
+            state_path: folder.join("pool.json"),
+        });
+        let plist = render_launch_agent_plist(&LaunchAgentConfig {
+            label: LAUNCH_AGENT_LABEL.into(),
+            vapord_bin: vapord_bin.clone(),
+            listen: DEFAULT_LISTEN_ADDR.into(),
+            state_path: folder.join("pool.json"),
+            log_path: folder.join("log"),
+            path_env: String::new(),
+            relay,
+        });
+        for service in [unit, plist] {
+            fs::write(&file, &service).unwrap();
+            assert_eq!(
+                missing_program(&file).as_ref(),
+                Some(&vapord_bin),
+                "{service}"
+            );
+            fs::write(&vapord_bin, "").unwrap();
+            assert_eq!(missing_program(&file), None);
+            fs::remove_file(&vapord_bin).unwrap();
+        }
+        // Another way to write such a file is no reason to say that something is gone.
+        for other in ["", "ExecStart=vapord", "ExecStart=%h/bin/vapord"] {
+            fs::write(&file, other).unwrap();
+            assert_eq!(missing_program(&file), None, "{other}");
+        }
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
