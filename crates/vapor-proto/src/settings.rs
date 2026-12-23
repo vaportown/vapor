@@ -101,6 +101,76 @@ impl Setting {
     }
 }
 
+/// How strong a model Vapor takes for a new session when the person names none.
+///
+/// It isn't a [`Setting`], because neither value is off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Quality {
+    #[default]
+    Best,
+    Balanced,
+}
+
+impl Quality {
+    pub const ALL: [Self; 2] = [Self::Best, Self::Balanced];
+    /// Its name beside those of [`Setting`], for `vapor settings` and in [`Saved`].
+    pub const NAME: &'static str = "model-quality";
+    pub const LABEL: &'static str = "Model quality";
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Best => "best",
+            Self::Balanced => "balanced",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|quality| quality.name() == name)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Best => "Best",
+            Self::Balanced => "Balanced",
+        }
+    }
+
+    pub const fn says(self) -> &'static str {
+        match self {
+            Self::Best => "New sessions start with the strongest model of each client.",
+            Self::Balanced => "New sessions start with each client's usual level.",
+        }
+    }
+}
+
+/// [`Quality`] as it is, and what each value means on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualityRow {
+    pub value: Quality,
+    /// Why the person can't change it here, as in [`Row::fixed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed: Option<String>,
+    /// What each client that is set up starts with, such as `Opus max, Astra ultra, and Neon
+    /// xhigh`. At most [`Self::WIDEST`] cells, and empty while no client is set up.
+    #[serde(default)]
+    pub best: String,
+    #[serde(default)]
+    pub balanced: String,
+}
+
+impl QualityRow {
+    /// The longest text that a narrow screen shows whole.
+    pub const WIDEST: usize = 37;
+
+    pub fn means(&self, quality: Quality) -> &str {
+        match quality {
+            Quality::Best => &self.best,
+            Quality::Balanced => &self.balanced,
+        }
+    }
+}
+
 /// One setting as it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
@@ -120,6 +190,9 @@ pub struct Settings {
     pub confirmed: bool,
     /// In the order of [`Setting::ALL`].
     pub rows: Vec<Row>,
+    /// It stands above the rows. An earlier daemon doesn't know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityRow>,
 }
 
 impl Default for Settings {
@@ -128,6 +201,7 @@ impl Default for Settings {
         Self {
             confirmed: true,
             rows: Vec::new(),
+            quality: None,
         }
     }
 }
@@ -151,6 +225,8 @@ pub struct Saved {
     pub switch_logins: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renew_sign_ins: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_quality: Option<Quality>,
     /// When the person kept or changed the list of the first run, in Unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmed: Option<u64>,
@@ -172,7 +248,7 @@ impl Saved {
         )
     }
 
-    /// Everything that the file holds is off.
+    /// Everything that the file holds is off. The quality has no off, so it is the usual one.
     #[must_use]
     pub fn careful() -> Self {
         Self {
@@ -232,6 +308,32 @@ mod tests {
             assert_eq!(saved.is_on(setting), here.then_some(false));
         }
         assert_eq!(Setting::named("claim_resets"), None);
+    }
+
+    #[test]
+    fn the_quality_has_one_name_everywhere_and_is_the_best_until_changed() {
+        assert_eq!(Setting::named(Quality::NAME), None);
+        assert_eq!(Saved::read(None).unwrap().model_quality, None);
+        assert_eq!(Quality::default(), Quality::Best);
+        for quality in Quality::ALL {
+            assert_eq!(Quality::named(quality.name()), Some(quality));
+            let saved = Saved {
+                model_quality: Some(quality),
+                ..Saved::default()
+            };
+            let file = serde_json::to_value(&saved).unwrap();
+            assert_eq!(file, serde_json::json!({ (Quality::NAME): quality.name() }));
+            assert_eq!(Saved::read(Some(&file.to_string())).unwrap(), saved);
+        }
+        assert!(Saved::read(Some(r#"{"model-quality":"cheap"}"#)).is_err());
+    }
+
+    #[test]
+    fn a_row_of_an_earlier_daemon_has_no_quality() {
+        let old = r#"{"confirmed":true,"rows":[]}"#;
+        let settings: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(settings, Settings::default());
+        assert_eq!(serde_json::to_string(&settings).unwrap(), old);
     }
 
     #[test]
