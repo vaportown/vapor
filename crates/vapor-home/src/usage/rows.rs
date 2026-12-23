@@ -235,6 +235,18 @@ impl Note {
     }
 }
 
+/// What is left of a login, or why nothing can use it, for a place without a bar.
+pub(super) fn brief(login: &Login, now: Secs) -> Token {
+    match Note::of(login, now) {
+        Note::Why(word, tone) => Token::new(tone, word),
+        Note::Word(word, _) if login.state == LoginState::Empty => Token::new(Tone::Dim, word),
+        _ => {
+            let left = week(login).map(|week| format!("{}%", week.left));
+            Token::new(Tone::Dim, left.unwrap_or_default())
+        }
+    }
+}
+
 /// A bar of this much, in this color.
 fn bar(left: u8, tone: Tone) -> Token {
     let piece = |cells| match cells {

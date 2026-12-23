@@ -735,6 +735,21 @@ impl Usage {
         (shown, home.usage.logins.len() - count)
     }
 
+    /// The logins without a row, from the one that matters most.
+    fn hidden<'a>(&self, home: &'a Home, cx: &Cx) -> Vec<&'a Login> {
+        let (shown, _) = self.shown(home, cx);
+        let has_row = |of: &Login| {
+            shown
+                .iter()
+                .any(|group| group.iter().any(|l| l.id == of.id))
+        };
+        let logins = home.usage.logins.iter();
+        let mut hidden: Vec<_> = logins.filter(|login| !has_row(login)).collect();
+        let level = |of: &Login| rows::level(std::slice::from_ref(of), &home.usage.clients);
+        hidden.sort_by_key(|login| level(login));
+        hidden
+    }
+
     /// The highlight is on the row that says how many more logins there are.
     fn on_more(&self, home: &Home, cx: &Cx) -> bool {
         self.at == Row::Last && self.shown(home, cx).1 > 0
@@ -1222,7 +1237,7 @@ impl Part for Usage {
         };
         Foot {
             left: match logins {
-                [] => Vec::new(),
+                [] => head::hidden(self.hidden(home, cx), cx),
                 logins => head::foot(logins, cx),
             },
             right: vec![right],

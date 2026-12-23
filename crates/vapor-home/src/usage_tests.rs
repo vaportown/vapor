@@ -190,11 +190,16 @@ fn a_low_pane_shows_the_logins_that_matter_most_and_how_many_more_there_are() {
     press(&mut part, &home, &low, &[Code::Down; 3]);
     assert_eq!(shown(&part, 4), "alex, ana, mia, >↓ 6 more");
     assert_eq!(press(&mut part, &home, &low, &[Code::Down]), Did::Pass);
-    let Foot { left, right } = part.foot(&home, &low);
+    // The last row of the screen says which ones, as far as it has room.
+    let foot = |width| {
+        let Foot { left, right } = part.foot(&home, &low);
+        crate::fit::line(left, right, width).text()
+    };
     assert_eq!(
-        crate::fit::line(left, right, 48).text().trim(),
-        "Enter show all"
+        foot(90),
+        "ben 64% · kim 100% · joe sign in · noa waits · sam empty · lee empty  Enter show all"
     );
+    assert_eq!(foot(50), "ben 64% · kim 100% · joe sign in  ↵ show all");
     press(&mut part, &home, &low, &[Code::Enter]);
     assert_eq!((shown(&part, 4).as_str(), part.open()), (all, true));
     // A login that was opened from the whole list goes back to it.
