@@ -326,10 +326,15 @@ impl Screen {
         let mut home = self.known.then(|| self.home.clone());
         self.home.recent = recent;
         // So does a command that a client wants to run, because it can hold a password. The
-        // daemon sends it again.
+        // line of the session that waits may say it, too. The daemon sends both again.
         for need in home.iter_mut().flat_map(|home| &mut home.needs) {
             if need.kind == NeedKind::Permission {
                 (need.text, need.detail, need.reply) = (String::new(), None, Reply::Pane);
+            }
+        }
+        for session in home.iter_mut().flat_map(|home| &mut home.sessions) {
+            if session.state == SessionState::NeedsYou {
+                session.summary.clear();
             }
         }
         Saved::new(home, parts, look)
@@ -1038,6 +1043,11 @@ impl Screen {
             return false;
         };
         let row = &self.frame.rows[at];
+        // The search field can stay in view when the result or part of the
+        // explanation of paid summaries has scrolled away.
+        if self.focus == Which::Sessions && (row.cursor.is_some() || row.cut.missing) {
+            return false;
+        }
         if self.focus == Which::Sessions && self.has_tiles() {
             let Some((key, ..)) = &self.tiles.at else {
                 return false;
@@ -1100,7 +1110,7 @@ impl Screen {
             return;
         }
         let row = &self.frame.rows[hit.row];
-        let (region, above, whole) = (row.region, row.cut.above, row.tap.clone());
+        let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
         let lists = region == Region::Main && hit.which != Which::Prompt && !row.key.is_empty();
         let mut item = self.frame.rows.iter().filter(|r| r.item() == row.item());
         let tapped = item.next().filter(|_| lists).map(|first| {
@@ -1116,9 +1126,12 @@ impl Screen {
         let scroll = self.scroll_of(region);
         // The rows stay where the finger found them.
         (scroll.free, scroll.tapped) = (true, None);
-        if let Some(offset) = above.filter(|_| hit.which != Which::Prompt) {
+        if let Some(offset) = cut.above.filter(|_| hit.which != Which::Prompt) {
             // The tap may be about words that are out of view. They come into view first.
             scroll.offset = offset;
+            return;
+        }
+        if hit.which == Which::Sessions && cut.missing {
             return;
         }
         scroll.tapped = tapped;

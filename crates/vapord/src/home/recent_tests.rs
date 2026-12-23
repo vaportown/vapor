@@ -16,8 +16,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use tower::ServiceExt;
 use vapor_core::RoutingPolicy;
-use vapor_proto::TaskState;
 use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest};
+use vapor_proto::{TaskRecord, TaskState};
 
 const TALK: &str = "01a29d31-8d00-7000-8000-000000000001";
 const OTHER: &str = "01a29d31-8d00-7000-8000-000000000002";
@@ -101,6 +101,7 @@ impl Bed {
 /// A session whose wrapper has named its conversation.
 fn talks(session: &str, client: &str, talk: &str) -> TaskRecord {
     let mut task = task(session);
+    task.provider = serde_json::from_value(json!(client)).unwrap();
     let native = json!({"provider": client, "id": talk, "account_id": format!("{client}:1")});
     task.facets.insert(NATIVE_SESSION_FACET.into(), native);
     task
@@ -110,10 +111,9 @@ impl Eyes {
     /// Hold the answer from a real file without blocking a thread or the test clock.
     pub(crate) async fn hold_read(&mut self) -> tokio::sync::oneshot::Sender<()> {
         self.due().await;
-        let read = self.start();
+        let answer = self.start().await;
         let (release, wait) = tokio::sync::oneshot::channel();
         self.reading = Some(Box::pin(async move {
-            let answer = read.await;
             wait.await.unwrap();
             answer
         }));
@@ -254,23 +254,181 @@ async fn a_session_that_comes_into_view_goes_first() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_session_that_moves_goes_on_with_its_new_record() {
+async fn a_new_request_cannot_use_the_previous_conversations_reason() {
+    let bed = Bed::new().await;
+    let reason = json!({"type": "assistant", "message": {"role": "assistant",
+        "content": [{"type": "text", "text": "I need to install the compiler."}]}});
+    bed.append(&format!(".claude/projects/-work-api/{TALK}.jsonl"), &reason);
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    let before = screen.home.recent("a").unwrap();
+    assert_eq!(
+        before.moments.last().unwrap().kind,
+        vapor_proto::home::MomentKind::Said
+    );
+    let seq = before.seq;
+
+    // The client changed before the new transcript appeared. The old one still grows.
+    let mut next = talks("a", "codex", OTHER);
+    next.attention = Some(vapor_proto::TaskAttention {
+        kind: vapor_proto::AttentionKind::Permission,
+        message: "Run tests?".into(),
+        since_secs: 1,
+    });
+    // Let the feed start waiting, then wake it before the next transcript poll.
+    let start = Instant::now();
+    let request = async {
+        bed.put(next.clone());
+        bed.asks(TALK, "Late");
+        crate::notifications_v2::session_changed(&bed.state, &next);
+    };
+    let (delivered, ()) = tokio::join!(biased; screen.next(), request);
+    assert!(delivered && start.elapsed() < PACE);
+    assert_eq!(screen.home.needs[0].session.as_deref(), Some("a"));
+    assert!(screen.home.needs[0].detail.is_none());
+    let empty = screen.home.recent("a").unwrap();
+    assert!(empty.moments.is_empty() && !empty.more && empty.seq > seq);
+    let seq = empty.seq;
+    assert!(!screen.next().await);
+
+    bed.asks_codex(OTHER, "Two");
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["Two"]);
+    assert!(screen.home.recent("a").unwrap().seq > seq);
+    bed.asks_codex(OTHER, "Three");
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["Two", "Three"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_conversation_with_an_empty_file_clears_even_a_hidden_tile() {
     let bed = Bed::new().await;
     let mut screen = Screen::open(&bed, None).await;
     bed.look(None, &["a"]);
     assert!(screen.next().await);
-    // Its old words stay until the new record has some.
-    bed.put(task("a"));
+    bed.look(None, &[]);
     assert!(!screen.next().await);
-    bed.put(talks("a", "codex", OTHER));
+    std::fs::write(
+        bed.home
+            .path()
+            .join(format!(".claude/projects/-work-api/{OTHER}.jsonl")),
+        "",
+    )
+    .unwrap();
+    bed.put(talks("a", "claude", OTHER));
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert!(screen.home.recent("a").unwrap().moments.is_empty());
     assert!(!screen.next().await);
-    assert_eq!(screen.words("a"), ["One"]);
-    bed.asks_codex(OTHER, "Two");
+    bed.asks(OTHER, "New");
     assert!(screen.next().await);
-    assert_eq!(screen.words("a"), ["Two"]);
-    bed.asks_codex(OTHER, "Three");
+    assert_eq!(screen.words("a"), ["New"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_login_change_keeps_only_a_shared_transcript() {
+    let bed = Bed::new().await;
+    let mut login = bed
+        .state
+        .ledger()
+        .read()
+        .await
+        .get_account(&AccountId("claude:1".into()))
+        .unwrap()
+        .clone();
+    login.id = AccountId("claude:2".into());
+    bed.state.upsert_account(login.clone()).await.unwrap();
+    login.id = AccountId("claude:3".into());
+    login.config_dir = Some(bed.home.path().join("other").to_str().unwrap().into());
+    bed.state.upsert_account(login).await.unwrap();
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
     assert!(screen.next().await);
-    assert_eq!(screen.words("a"), ["Two", "Three"]);
+    let mut next = talks("a", "claude", TALK);
+    next.facets.get_mut(NATIVE_SESSION_FACET).unwrap()["account_id"] = json!("claude:2");
+    bed.put(next.clone());
+    assert!(!screen.next().await);
+    bed.asks(TALK, "Two");
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One", "Two"]);
+
+    next.facets.get_mut(NATIVE_SESSION_FACET).unwrap()["account_id"] = json!("claude:3");
+    bed.put(next);
+    bed.asks(TALK, "Late");
+    assert!(screen.next().await);
+    assert!(screen.words("a").is_empty());
+    bed.append(
+        &format!("other/projects/-work-api/{TALK}.jsonl"),
+        &json!({
+            "type": "user", "message": {"role": "user", "content": "Three"}
+        }),
+    );
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["Three"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replacement_file_can_have_no_words_yet() {
+    let bed = Bed::new().await;
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    let path = bed
+        .home
+        .path()
+        .join(format!(".claude/projects/-work-api/{TALK}.jsonl"));
+    std::fs::write(&path, "").unwrap();
+    assert!(screen.next().await);
+    assert!(screen.words("a").is_empty());
+    bed.asks(TALK, "New");
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["New"]);
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_new_rollout_for_the_same_id_replaces_the_previous_file() {
+    let bed = Bed::new().await;
+    bed.put(talks("a", "codex", TALK));
+    bed.asks_codex(TALK, "Old");
+    let day = bed.home.path().join(".codex/sessions/2026/12/22");
+    let old = day.join(format!("rollout-2026-12-22T10-00-00-{TALK}.jsonl"));
+    // Make the two file times distinct even on a coarse filesystem.
+    for path in [&old, &day] {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["Old"]);
+    let new = day.join(format!("rollout-2026-12-22T11-00-00-{TALK}.jsonl"));
+    std::fs::write(&new, "").unwrap();
+    assert!(screen.next().await);
+    assert!(screen.words("a").is_empty());
+    bed.asks_codex(TALK, "Late");
+    assert!(!screen.next().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_started_before_a_switch_cannot_restore_the_old_words() {
+    let bed = Bed::new().await;
+    let mut eyes = Eyes::new(&bed.state, None);
+    bed.look(None, &["a"]);
+    assert_eq!(eyes.news().await.len(), 1);
+    bed.asks(TALK, "Late");
+    let release = eyes.hold_read().await;
+    // A handoff can change the client before registration replaces the native ID.
+    let mut next = talks("a", "claude", TALK);
+    next.provider = ProviderKind::Codex;
+    bed.put(next);
+    release.send(()).unwrap();
+    assert!(eyes.news().await[0].moments.is_empty());
+    assert!(eyes.news().await.is_empty());
+    assert!(eyes.all().iter().all(|recent| recent.moments.is_empty()));
 }
 
 #[tokio::test(start_paused = true)]
@@ -293,6 +451,26 @@ async fn a_late_read_cannot_restore_a_session_the_screen_forgot() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn closing_a_session_without_a_conversation_leaves_no_recent_entry() {
+    let bed = Bed::new().await;
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One"]);
+
+    let close = async {
+        let mut closed = task("a");
+        closed.state = TaskState::Exited;
+        bed.put(closed);
+        touch(&bed.state);
+    };
+    let (delivered, ()) = tokio::join!(biased; screen.next(), close);
+    assert!(delivered);
+    assert!(screen.home.session("a").is_none());
+    assert!(screen.home.recent("a").is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_session_that_closes_keeps_its_words_while_it_is_in_view() {
     let bed = Bed::new().await;
     let mut screen = Screen::open(&bed, None).await;
@@ -307,6 +485,55 @@ async fn a_session_that_closes_keeps_its_words_while_it_is_in_view() {
     assert!(screen.home.sessions.is_empty() && screen.words("a").is_empty());
     assert!(screen.next().await);
     assert_eq!(screen.words("a"), ["One"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_newest_look_for_this_feed_counts() {
+    let bed = Bed::new().await;
+    let looks = &bed.state.home_signal().looks;
+    let screen = Some(Peer::Process(1));
+    let mut first = Eyes::new(&bed.state, screen);
+    let other = Eyes::new(&bed.state, Some(Peer::Process(2)));
+    let send = |feed: &str, number: u64, ids: &[&str]| {
+        let header = format!("{feed}.{number}").parse().unwrap();
+        looks.update(
+            screen,
+            ids.iter().map(|id| (*id).into()).collect(),
+            Some(&header),
+        );
+    };
+    send(&first.feed, 1, &["a"]);
+    assert_eq!(first.news().await.len(), 1);
+    send(&first.feed, 3, &[]);
+    send(&first.feed, 2, &["a"]);
+    send(&first.feed, 3, &["a"]);
+    send(&other.feed, 4, &["a"]);
+    bed.look(screen, &["a"]);
+    assert!(first.look.borrow().is_empty());
+    assert!(other.look.borrow().is_empty());
+
+    let again = Eyes::new(&bed.state, screen);
+    send(&first.feed, 5, &["a"]);
+    assert!(again.look.borrow().is_empty());
+    drop(first);
+    send(&again.feed, 1, &["a"]);
+    assert_eq!(&*again.look.borrow(), &["a"]);
+    drop(again);
+    assert_eq!(looks.0.lock().unwrap().len(), 1);
+    drop(other);
+    assert!(looks.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacing_a_feed_discards_its_outstanding_read() {
+    let bed = Bed::new().await;
+    let mut first = Eyes::new(&bed.state, None);
+    bed.look(None, &["a"]);
+    let release = first.hold_read().await;
+    let _next = Eyes::new(&bed.state, None);
+    release.send(()).unwrap();
+    assert!(first.news().await.is_empty());
+    assert!(first.all().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -326,8 +553,7 @@ async fn each_screen_gets_what_it_looks_at() {
     assert!(!one.next().await && !again.next().await);
     // A closed screen leaves nothing behind.
     drop((one, two));
-    Screen::open(&bed, screen(4)).await;
-    assert_eq!(bed.state.home_signal().looks.0.lock().unwrap().len(), 2);
+    assert_eq!(bed.state.home_signal().looks.0.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -390,7 +616,7 @@ async fn only_the_person_can_look() {
     assert_eq!(stranger.status(), StatusCode::UNAUTHORIZED);
     let looks = || {
         let looks = bed.state.home_signal().looks.0.lock().unwrap();
-        looks[0].1.borrow().len()
+        looks[0].sessions.borrow().len()
     };
     assert_eq!(looks(), 0);
     assert_eq!(look("fixture").await.unwrap().status(), StatusCode::OK);

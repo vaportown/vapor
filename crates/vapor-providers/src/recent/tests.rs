@@ -489,6 +489,20 @@ fn broken_and_huge_lines_are_passed_over() {
     assert_eq!(bench.read(), ["Asked One", "Asked Two"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn replacing_a_file_with_the_same_last_bytes_drops_its_old_words() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    // The entire boundary mark is identical in the two files.
+    let last = asks(&"x".repeat(300));
+    bench.add(&lines(&[asks("Old"), last.clone()]));
+    assert_eq!(bench.read()[0], "Asked Old");
+    let other = bench.path.with_extension("new");
+    fs::write(&other, lines(&[asks("New"), last, asks("More")])).unwrap();
+    fs::rename(&other, &bench.path).unwrap();
+    assert_eq!(bench.read()[0], "Asked New");
+}
+
 #[test]
 fn a_file_that_was_written_anew_starts_over() {
     let mut bench = Bench::new(ProviderKind::Claude);
