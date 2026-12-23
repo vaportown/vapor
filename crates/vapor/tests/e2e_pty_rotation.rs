@@ -12954,8 +12954,8 @@ exit 8
 use strict; use warnings; use Time::HiRes qw(sleep time); use POSIX qw(strftime);
 $| = 1; alarm 25;
 sub words { open my $f, '<', shift or exit 41; local $/; my $w = <$f>; chomp $w; $w }
-my ($old, $new, $slug, $cwd, $request, $helpers) =
-  map { words($_) } qw(old new slug cwd request helpers);
+my ($old, $new, $slug, $cwd, $request, $refusal, $helpers) =
+  map { words($_) } qw(old new slug cwd request refusal helpers);
 "@ARGV" =~ /--resume \Q$old\E/ or exit 42;
 my $home = $ENV{CLAUDE_CONFIG_DIR};
 open my $log, '>>', "$home/projects/$slug/$new.jsonl" or exit 43;
@@ -12967,7 +12967,8 @@ sub row {
   print $log "$row\n";
 }
 row(qq({"type":"user","uuid":"u1","forkedFrom":{"sessionId":"$old","messageUuid":"m1"},"message":{"role":"user","content":"Earlier work."}}));
-row('{"type":"assistant","uuid":"a1","message":{"role":"assistant","model":"claude-opus-5-6","stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}');
+row('{"type":"attachment","uuid":"m2","attachment":{"type":"ultra_effort_enter"}}');
+row('{"type":"assistant","uuid":"a1","effort":"max","message":{"role":"assistant","model":"claude-opus-5-6","stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}');
 open my $own, '>', "$home/sessions/$$.json" or exit 44;
 print $own qq({"pid":$$,"sessionId":"$new","cwd":"$cwd","status":"idle"}); close $own;
 system 'stty raw -echo';
@@ -12975,12 +12976,12 @@ my $raw = words('raw');
 my ($from, $menu) = (0, 0);
 my @cuts = map { [split ' '] } split /\n/, words('cuts');
 row(qq({"type":"user","uuid":"u2","message":{"role":"user","content":"$request"}}));
-row('{"type":"assistant","uuid":"a2","message":{"role":"assistant","model":"claude-opus-5-6","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"true"}}]}}');
+row('{"type":"assistant","uuid":"a2","effort":"max","message":{"role":"assistant","model":"claude-opus-5-6","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"true"}}]}}');
 row('{"type":"user","uuid":"u3","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}');
 for my $cut (@cuts, [length $raw, 0]) {
   my ($to, $pause) = @$cut;
   if ($from && !$menu++) {
-    row('{"type":"assistant","uuid":"a3","isApiErrorMessage":true,"error":"rate_limit","apiErrorStatus":429,"apiError":"usage_limit_reached","message":{"role":"assistant","model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"You\'ve hit your weekly limit \u00b7 resets Dec 28 at 11pm (UTC) \u00b7 out of usage credits"}]}}');
+    row(qq({"type":"assistant","uuid":"a3","isApiErrorMessage":true,"error":"rate_limit","apiErrorStatus":429,"apiError":"usage_limit_reached","message":{"role":"assistant","model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"$refusal"}]}}));
     row('{"type":"system","subtype":"turn_duration","uuid":"s1","durationMs":900}');
   }
   print substr($raw, $from, $to - $from);
@@ -13014,16 +13015,21 @@ exit 8;
 
     /// The next login's client. It belongs to another account, so it asks whether to copy the
     /// conversation, and asks again. It goes on in the copy, which has an ID of its own, and
-    /// takes one line there.
+    /// takes one line there. A recorded one draws that line only if it has the recorded words.
     const NEXT_CLIENT: &str = r#"#!/usr/bin/perl
 use strict; use warnings; use Time::HiRes qw(time);
 $| = 1; alarm 25;
-if ("@ARGV" eq 'auth status --json') { print qq({"loggedIn":true,"email":"user\@example.com"}\n); exit 0 }
 sub words { open my $f, '<', shift or exit 51; local $/; my $w = <$f>; chomp $w; $w }
+if ("@ARGV" eq 'auth status --json') {
+  (my $here = $0) =~ s{/[^/]*\z}{};
+  print qq({"loggedIn":true,"email":"), words("$here/email"), qq("}\n); exit 0;
+}
 sub note { my ($name, $what) = @_; open my $f, '>>', $name; print $f $what; close $f }
 my ($slug, $cwd, $copy) = map { words($_) } qw(slug cwd copy);
 (my $args = join ' ', @ARGV) =~ s/\s+/ /g;
 note('starts', sprintf("%.3f %s\n", time, $args));
+note('options', join("\n", @ARGV));
+note('renderer', join(' ', grep { $ENV{$_} } qw(CLAUDE_CODE_NO_FLICKER CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN)));
 my ($id) = "@ARGV" =~ /--resume (\S+)/;
 if (!$id) { print "NO_CONVERSATION @ARGV\r\n"; exit 52 }
 my $home = $ENV{CLAUDE_CONFIG_DIR};
@@ -13035,11 +13041,16 @@ sub session {
 }
 session($id);
 system 'stty raw -echo';
+# A terminal's own answers to a recorded client's questions are no keys.
+my $in = '';
 for my $n (0 .. 4) {
   print words("question-$n");
-  my ($want, $key) = ((3, 3, 1, 3, 1)[$n], '');
-  sysread(STDIN, $key, $want - length $key, length $key) or exit 56 while length $key < $want;
-  note('keys', unpack('H*', $key) . ' ');
+  my $want = (3, 3, 1, 3, 1)[$n];
+  until (length $in >= $want) {
+    sysread(STDIN, $in, 4096, length $in) or exit 56;
+    $in =~ s/\e\]\d+;[^\a\e]*(?:\a|\e\\)|\e\[[?>]?[\d;]*(?:[cRnu]|\$y)|\eP[^\e]*\e\\//g;
+  }
+  note('keys', unpack('H*', substr($in, 0, $want, '')) . ' ');
 }
 my $rows = words($placed);
 $rows =~ s/^\{/{"forkedFrom":{"sessionId":"$id"},/mg;
@@ -13047,17 +13058,22 @@ $rows =~ s/"sessionId":"\Q$id\E","cwd"/"sessionId":"$copy","cwd"/g;
 note("$home/projects/$slug/$copy.jsonl",
   qq({"type":"session-owner","accountUuid":"b","organizationUuid":"o","via":"login","sessionId":"$copy"}\n$rows\n));
 session($copy);
-my $idle = words('idle');
+my ($idle, $said, $drawn) = map { words($_) } qw(idle said draft);
 print $idle;
-my $line = '';
+my $line = $in;
 until ($line =~ /\r/) {
   sysread(STDIN, my $more, 65536) or exit 55;
   $line .= $more; $line =~ s/\e\]7501;[^\a]*\a//g; $line =~ s/\e\[20[01]~//g;
   (my $text = $line) =~ s/\r.*//s;
-  (my $draft = $idle) =~ s/❯ \r\n/❯ $text\r\n/;
-  print $draft;
+  note('editor', "$text\n");
+  my $draft = $drawn;
+  if (!length $drawn) { ($draft = $idle) =~ s/❯ \r\n/❯ $text\r\n/ }
+  print $draft if !length $drawn || $text eq $said;
 }
 note('received', $line);
+(my $prompt = $line) =~ s/\r.*//s; $prompt =~ s/(["\\])/\\$1/g;
+note("$home/projects/$slug/$copy.jsonl",
+  qq({"type":"user","sessionId":"$copy","cwd":"$cwd","message":{"role":"user","content":"$prompt"}}\n));
 print words('working');
 # It works until Vapor knows the conversation by its new ID.
 for (1 .. 200) { last if -e 'known'; select undef, undef, undef, 0.02 }
@@ -13091,11 +13107,102 @@ exit(-e 'known' ? 0 : 57);
         }
     }
 
+    /// One session on a login that reaches its limit.
+    struct Pane {
+        what: String,
+        request: String,
+        /// What its client writes, and where the parts end, each with the milliseconds that the
+        /// client is silent afterwards. It is refused as the second part begins.
+        raw: Vec<u8>,
+        cuts: Vec<(usize, u32)>,
+        refusal: String,
+        /// Other helpers of the client. They end one after the other at its limit.
+        helpers: u32,
+        next: NextScreens,
+    }
+
+    /// What the next login's client writes: both questions with the pointer on each choice on
+    /// the way, the empty prompt in the copy, that prompt with Vapor's words in it, and what
+    /// comes after Enter.
+    struct NextScreens {
+        email: &'static str,
+        questions: [Vec<u8>; 5],
+        idle: Vec<u8>,
+        /// Empty if the stand-in draws whatever is typed into the empty prompt.
+        draft: Vec<u8>,
+        after_enter: Vec<u8>,
+        /// The renderer that the client must be told to use.
+        renderer: &'static str,
+    }
+
+    impl NextScreens {
+        fn drawn(request: &str) -> Self {
+            let title = format!(" {request} (Branch) ─");
+            let titled = "─".repeat(120 - title.chars().count()) + &title;
+            let rule = "─".repeat(120);
+            let idle = format!(
+                "\x1b[2J\x1b[H❯ {request}\r\n  ⎿  You've hit your weekly limit · resets Dec 28 at \
+                 11pm (UTC) · out of usage credits\r\n\r\n∷ Copied to user@example.com. The \
+                 original stays with the account that started it.\r\n\r\n\
+                 {titled}\r\n❯ \r\n{rule}\r\n  ⏵⏵ auto mode on (shift+tab \
+                 to cycle)"
+            );
+            let choices = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)];
+            Self {
+                email: "user@example.com",
+                questions: choices.map(|(sure, at)| account_copy_frame(sure, at).into_bytes()),
+                idle: idle.into_bytes(),
+                draft: Vec::new(),
+                after_enter: samples::CLAUDE_WORKING.as_bytes().to_vec(),
+                renderer: "",
+            }
+        }
+
+        /// The installed client as recorded, with the offsets at which a key came.
+        fn recorded(raw: &[u8], keys: [usize; 7], renderer: &'static str) -> Self {
+            let part = |n: usize| {
+                let from = if n == 0 { 0 } else { keys[n - 1] };
+                raw[from..keys.get(n).copied().unwrap_or(raw.len())].to_vec()
+            };
+            Self {
+                email: "robin2@example.test",
+                questions: [part(0), part(1), part(2), part(3), part(4)],
+                idle: part(5),
+                draft: part(6),
+                after_enter: part(7),
+                renderer,
+            }
+        }
+    }
+
     /// Five panes on one login reach its weekly limit at the same moment, each with something
-    /// else in its background. Vapor's reading of that login is six hours old and shows room.
-    /// Returns what went wrong in each.
-    fn panes_at_one_limit() -> Vec<String> {
-        let dir = unique_temp_dir("panes-on-one-login");
+    /// else in its background.
+    fn five_panes() -> Vec<Pane> {
+        let mut scenes: Vec<(Scene, u32)> = AT_THE_LIMIT.map(|scene| (scene, 0)).into();
+        let (_, raw, _) = AT_THE_LIMIT[3];
+        let cuts = &[(7_093, 300), (8_877, 100)];
+        scenes.push((("many helpers", raw, cuts), 24));
+        let pane = |(number, ((what, raw, cuts), helpers)): (usize, (Scene, u32))| {
+            let request = format!("Finish task {number} of the day.");
+            Pane {
+                what: what.to_owned(),
+                raw: raw.to_vec(),
+                cuts: cuts.to_vec(),
+                refusal: "You've hit your weekly limit · resets Dec 28 at 11pm (UTC) · out of \
+                          usage credits"
+                    .to_owned(),
+                helpers,
+                next: NextScreens::drawn(&request),
+                request,
+            }
+        };
+        scenes.into_iter().enumerate().map(pane).collect()
+    }
+
+    /// Panes on one login that reach its limit at the same moment. Vapor's reading of that login
+    /// is six hours old and shows room. Returns what went wrong in each.
+    fn panes_at_one_limit(name: &str, panes: Vec<Pane>) -> Vec<String> {
+        let dir = unique_temp_dir(name);
         let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
         let store = LocalPoolStore::in_memory();
         for (id, label, cfg, age, week) in [
@@ -13110,11 +13217,8 @@ exit(-e 'known' ? 0 : 57);
             store.upsert_account(login).unwrap();
         }
         let store = Arc::new(store);
-        let mut panes: Vec<(Scene, u32)> = AT_THE_LIMIT.map(|scene| (scene, 0)).into();
-        let (_, raw, _) = AT_THE_LIMIT[3];
-        let cuts = &[(7_093, 300), (8_877, 100)];
-        panes.push((("many helpers", raw, cuts), 24));
-        let run = |number: usize, ((what, raw, cuts), helpers): (Scene, u32)| {
+        let run = |number: usize, pane: Pane| {
+            let (what, request, next) = (pane.what, pane.request, pane.next);
             let here = dir.join(format!("pane-{number}"));
             fs::create_dir_all(&here).unwrap();
             let here = fs::canonicalize(&here).unwrap();
@@ -13131,35 +13235,33 @@ exit(-e 'known' ? 0 : 57);
                 .join(&slug)
                 .join(format!("{old}.jsonl"));
             fs::write(kept, "{\"type\":\"user\"}\n").unwrap();
-            let request = format!("Finish task {number} of the day.");
-            let title = format!(" {request} (Branch) ─");
-            let titled = "─".repeat(120 - title.chars().count()) + &title;
-            let rule = "─".repeat(120);
-            let idle = format!(
-                "\x1b[2J\x1b[H❯ {request}\r\n  ⎿  You've hit your weekly limit · resets Dec 28 at \
-                 11pm (UTC) · out of usage credits\r\n\r\n∷ Copied to user@example.com. The \
-                 original stays with the account that started it.\r\n\r\n\
-                 {titled}\r\n❯ \r\n{rule}\r\n  ⏵⏵ auto mode on (shift+tab \
-                 to cycle)"
-            );
-            let choices = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)];
-            for (n, (confirm, pointer)) in choices.into_iter().enumerate() {
-                let frame = account_copy_frame(confirm, pointer);
+            for (n, frame) in next.questions.iter().enumerate() {
                 fs::write(here.join(format!("question-{n}")), frame).unwrap();
             }
-            let cuts: String = cuts.iter().map(|(at, ms)| format!("{at} {ms}\n")).collect();
+            let cuts: String = pane
+                .cuts
+                .iter()
+                .map(|(at, ms)| format!("{at} {ms}\n"))
+                .collect();
             for (name, bytes) in [
-                ("raw", raw),
+                ("raw", pane.raw.as_slice()),
                 ("cuts", cuts.as_bytes()),
                 ("old", old.as_bytes()),
                 ("new", new.as_bytes()),
                 ("slug", slug.as_bytes()),
                 ("cwd", cwd.as_bytes()),
                 ("request", request.as_bytes()),
-                ("helpers", helpers.to_string().as_bytes()),
+                ("refusal", pane.refusal.as_bytes()),
+                ("helpers", pane.helpers.to_string().as_bytes()),
                 ("copy", copy.as_bytes()),
-                ("idle", idle.as_bytes()),
-                ("working", samples::CLAUDE_WORKING.as_bytes()),
+                ("email", next.email.as_bytes()),
+                ("idle", next.idle.as_slice()),
+                (
+                    "said",
+                    vapor_providers::interrupted::CONTINUE_PROMPT.as_bytes(),
+                ),
+                ("draft", next.draft.as_slice()),
+                ("working", next.after_enter.as_slice()),
             ] {
                 fs::write(here.join(name), bytes).unwrap();
             }
@@ -13228,7 +13330,18 @@ exit(-e 'known' ? 0 : 57);
                 wrong.push(format!("answered with {keys:?}"));
             }
             if received.matches('\r').count() != 1 || !received.contains("ontinu") {
-                wrong.push(format!("typed there: {received:?}"));
+                let editor = read("editor");
+                wrong.push(format!(
+                    "typed there: {received:?}, in the editor: {editor:?}"
+                ));
+            }
+            let missing = missing_from(&read("options"));
+            if !missing.is_empty() {
+                wrong.push(format!("goes on without its {}", missing.join(", ")));
+            }
+            let renderer = read("renderer");
+            if !next.renderer.is_empty() && renderer != next.renderer {
+                wrong.push(format!("told to draw with {renderer:?}"));
             }
             if !typed.is_empty() {
                 wrong.push(format!("typed at the menu: {typed:?}"));
@@ -13261,7 +13374,137 @@ exit(-e 'known' ? 0 : 57);
 
     /// Each pane goes on by itself on the other login, once, in a copy of its own conversation.
     fn real_pty_five_panes_on_one_login_all_move_at_its_weekly_limit() {
-        let wrong = panes_at_one_limit();
+        let wrong = panes_at_one_limit("panes-on-one-login", five_panes());
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+
+    /// What the installed Claude Code 2.1.357 wrote to a terminal that answers its questions
+    /// about the cursor truthfully: three long answers, one more request, and a limit. In
+    /// fullscreen it moves rows then and draws only the letters that changed.
+    macro_rules! after_rows_moved {
+        ($scene:literal) => {
+            include_bytes!(concat!(
+                "../../vapor-vt/tests/fixtures/limits/claude-",
+                $scene,
+                ".raw"
+            ))
+            .as_slice()
+        };
+    }
+
+    /// The same limit in both renderers, in two sessions of one login. Each is refused where its
+    /// last request was sent. The menu comes half a second later.
+    fn panes_after_rows_moved(
+        refusal: &str,
+        [(fullscreen, cuts), (classic, classic_cuts)]: [(&[u8], &[(usize, u32)]); 2],
+        clock: Option<(&str, &str)>,
+    ) -> Vec<Pane> {
+        let next = [
+            NextScreens::recorded(
+                after_rows_moved!("next-fullscreen"),
+                [3_176, 3_253, 3_354, 6_440, 6_507, 8_654, 8_798],
+                "CLAUDE_CODE_NO_FLICKER",
+            ),
+            NextScreens::recorded(
+                after_rows_moved!("next-classic"),
+                [10_718, 10_798, 10_905, 11_271, 11_341, 12_367, 12_518],
+                "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN",
+            ),
+        ];
+        [
+            ("the fullscreen renderer", fullscreen, cuts),
+            ("the classic renderer", classic, classic_cuts),
+        ]
+        .into_iter()
+        .zip(next)
+        .map(|((what, raw, cuts), next)| {
+            let mut raw = raw.to_vec();
+            if let Some((recorded, soon)) = clock {
+                assert_eq!(recorded.len(), soon.len());
+                let (recorded, soon) = (recorded.as_bytes(), soon.as_bytes());
+                for at in 0..raw.len() - recorded.len() {
+                    // The minutes differ between the two recordings.
+                    let there = &mut raw[at..at + recorded.len()];
+                    if there[..3] == recorded[..3] && there[4..] == recorded[4..] {
+                        there.copy_from_slice(soon);
+                    }
+                }
+            }
+            Pane {
+                what: what.to_owned(),
+                request: "And one more made-up line.".to_owned(),
+                raw,
+                cuts: cuts.to_vec(),
+                refusal: refusal.to_owned(),
+                helpers: 0,
+                next,
+            }
+        })
+        .collect()
+    }
+
+    fn real_pty_claude_whose_rows_moved_goes_on_after_the_weekly_limit() {
+        let panes = panes_after_rows_moved(
+            "You've hit your weekly limit · resets Dec 29 at 3:56am (UTC)",
+            [
+                (
+                    after_rows_moved!("moved-fullscreen-week"),
+                    &[(11_834, 300), (12_854, 500)],
+                ),
+                (
+                    after_rows_moved!("moved-classic-week"),
+                    &[(11_790, 300), (12_942, 500)],
+                ),
+            ],
+            None,
+        );
+        let wrong = panes_at_one_limit("moved-week", panes);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+
+    fn real_pty_claude_whose_rows_moved_goes_on_after_its_opus_limit() {
+        let panes = panes_after_rows_moved(
+            "You've hit your Opus limit · resets Dec 29 at 3:58am (UTC)",
+            [
+                (
+                    after_rows_moved!("moved-fullscreen-opus"),
+                    &[(12_343, 300), (13_320, 500)],
+                ),
+                (
+                    after_rows_moved!("moved-classic-opus"),
+                    &[(20_006, 300), (21_213, 500)],
+                ),
+            ],
+            None,
+        );
+        let wrong = panes_at_one_limit("moved-opus", panes);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+
+    /// At this limit the client says that it goes on by itself, hours later.
+    fn real_pty_claude_whose_rows_moved_goes_on_after_the_five_hour_limit() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // The recorded time has six letters, so the hour may only have one digit.
+        let soon = (1..=4)
+            .map(|hours| (now / 3_600 + hours) % 24)
+            .find(|hour| (1..=9).contains(&(hour % 12)))
+            .map(|hour| format!("{}:34{}", hour % 12, if hour < 12 { "am" } else { "pm" }))
+            .unwrap();
+        let panes = panes_after_rows_moved(
+            &format!("You've hit your 5-hour limit · resets {soon} (UTC)"),
+            [
+                (after_rows_moved!("moved-fullscreen-five"), &[(13_505, 300)]),
+                (
+                    after_rows_moved!("moved-classic-five"),
+                    &[(20_023, 300), (21_430, 1_000)],
+                ),
+            ],
+            Some(("9:34pm", &soon)),
+        );
+        let wrong = panes_at_one_limit("moved-five-hours", panes);
         assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     }
 
@@ -14046,6 +14289,9 @@ exit 8
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_five_panes_on_one_login_all_move_at_its_weekly_limit,
+        real_pty_claude_whose_rows_moved_goes_on_after_the_weekly_limit,
+        real_pty_claude_whose_rows_moved_goes_on_after_its_opus_limit,
+        real_pty_claude_whose_rows_moved_goes_on_after_the_five_hour_limit,
         real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,
         real_pty_claude_opened_again_by_hand_runs_what_it_ran_before,
         real_pty_codex_resume_by_id_starts_the_login_that_holds_the_conversation,
