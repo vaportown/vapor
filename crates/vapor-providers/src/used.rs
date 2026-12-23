@@ -10,8 +10,8 @@
 //! OpenCode isn't here. Vapor reads none of its files, so what it used is never known.
 
 use crate::antigravity::parse_rfc3339_to_unix_secs;
-use serde::de::IgnoredAny;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -179,6 +179,12 @@ fn short(bytes: &[u8]) -> u64 {
     u64::from_be_bytes(hash[..8].try_into().unwrap_or_default())
 }
 
+/// What has another form than today is as good as absent, so the rest of its line still counts.
+fn or_none<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 #[derive(Deserialize)]
 struct ClaudeRow<'a> {
     #[serde(rename = "type", borrow, default)]
@@ -201,6 +207,7 @@ struct ClaudeMessage<'a> {
     id: Cow<'a, str>,
     #[serde(borrow, default)]
     model: Cow<'a, str>,
+    #[serde(default, deserialize_with = "or_none")]
     usage: Option<ClaudeUsage>,
 }
 
@@ -212,9 +219,12 @@ struct ClaudeUsage {
     output_tokens: Option<u64>,
     cache_creation: Option<ClaudeWrites>,
     /// Every call of a model that the answer took.
+    #[serde(default, deserialize_with = "or_none")]
     iterations: Option<Vec<ClaudeUsage>>,
     /// Who took such a call, when it isn't clear.
+    #[serde(default, deserialize_with = "or_none")]
     model: Option<String>,
+    #[serde(default, deserialize_with = "or_none")]
     speed: Option<String>,
 }
 
@@ -342,9 +352,10 @@ struct Sent<'a> {
 struct Came<'a> {
     #[serde(rename = "requestId", borrow)]
     request: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "or_none")]
     usage: Option<ClaudeUsage>,
-    #[serde(rename = "isAborted")]
-    stopped: Option<bool>,
+    /// Which error came in place of an answer.
+    status: Option<IgnoredAny>,
 }
 
 /// One row says which model was asked, the next what it was asked, and a later one what came.
@@ -372,9 +383,8 @@ fn claude_call(line: &str, memory: &mut Memory) -> Option<Vec<Answer>> {
     };
     // Without a request there was no answer, and an error costs nothing. A call that was
     // stopped may have cost something, also when its numbers never came.
-    let stopped = came.stopped == Some(true);
-    let usage = came.usage.or(stopped.then(ClaudeUsage::default));
-    let (request, usage) = (came.request?, usage?);
+    let request = came.request.filter(|_| came.status.is_none())?;
+    let usage = came.usage.unwrap_or_default();
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
     let model = asked(memory).unwrap_or_default();
     Some(claude_answers(&request, at, &model, usage))
@@ -401,6 +411,7 @@ struct CodexPayload<'a> {
     response_id: Cow<'a, str>,
     #[serde(borrow, default)]
     model: Cow<'a, str>,
+    #[serde(default, deserialize_with = "or_none")]
     usage: Option<CodexUsage>,
     info: Option<CodexInfo>,
 }
@@ -479,8 +490,11 @@ struct AntigravityRow<'a> {
     #[serde(borrow)]
     model: Option<Cow<'a, str>>,
     /// Without what came from the cache.
+    #[serde(default, deserialize_with = "or_none")]
     input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "or_none")]
     cache_read_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "or_none")]
     output_tokens: Option<u64>,
 }
 

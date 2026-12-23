@@ -78,20 +78,21 @@ fn every_line_of_an_answer_has_the_same_id_and_the_same_numbers() {
 
 #[test]
 fn every_call_that_an_answer_took_counts_for_the_model_that_took_it() {
-    let took = |calls: &[Value]| {
+    let took = |calls: Value| {
         let mut row = claude_row("req-1", "a");
-        row["message"]["usage"]["iterations"] = json!(calls);
+        row["message"]["usage"]["iterations"] = calls;
         read(Writer::Claude, &[row])
     };
     let usual = read(Writer::Claude, &[claude_row("req-1", "a")]);
-    // An older Claude Code writes no list.
-    assert_eq!(took(&[]), usual);
+    // An older Claude Code writes no list, and a newer one may write another.
+    assert_eq!(took(json!([])), usual);
+    assert_eq!(took(json!({"message": 1})), usual);
 
     // The conversation got shorter on the way to the answer.
-    let answers = took(&[
+    let answers = took(json!([
         call_of("compaction", None, 190_000, 3_500),
         call_of("message", None, 50_000, 700),
-    ]);
+    ]));
     let tokens = Tokens {
         input: 6,
         cache_read: 240_000,
@@ -103,10 +104,10 @@ fn every_call_that_an_answer_took_counts_for_the_model_that_took_it() {
     assert_eq!(answers[0].tokens, Some(tokens));
 
     // Another model declined, and wrote a little before it did.
-    let answers = took(&[
+    let answers = took(json!([
         call_of("message", Some("claude-fable-5-2"), 40_000, 90),
         call_of("fallback_message", Some("claude-opus-5-6"), 50_000, 700),
-    ]);
+    ]));
     assert_eq!((answers.len(), &answers[0]), (2, &usual[0]));
     let other = &answers[1];
     assert_eq!(other.model, "claude-fable-5-2");
@@ -343,18 +344,18 @@ fn a_codex_that_only_writes_totals_leaves_one_gap() {
     assert_eq!(read(Writer::Codex, &[empty]), []);
 }
 
+fn step(index: u64, kind: &str, more: Value) -> Value {
+    let mut row = json!({
+        "step_index": index, "source": "MODEL", "type": kind, "status": "DONE",
+        "created_at": NOON, "content": "made up"
+    });
+    let all = row.as_object_mut().unwrap();
+    all.extend(more.as_object().unwrap().clone());
+    row
+}
+
 #[test]
 fn antigravity_numbers_each_step_of_a_conversation() {
-    let step = |index: u64, kind: &str, more: Value| {
-        let mut row = json!({
-            "step_index": index, "source": "MODEL", "type": kind, "status": "DONE",
-            "created_at": NOON, "content": "made up"
-        });
-        row.as_object_mut()
-            .unwrap()
-            .extend(more.as_object().unwrap().clone());
-        row
-    };
     let used = json!({"input_tokens": 400, "cache_read_tokens": 9_000, "output_tokens": 30});
     let mut planned = used.clone();
     planned["model"] = json!("gemini-4-neon-xhigh");
@@ -509,6 +510,25 @@ proptest! {
                 writer.read(row.to_string().as_bytes(), OWN, &mut Memory::default());
             }
         }
+    }
+
+    /// Numbers of another form are missing numbers, and no zero that nobody notices.
+    #[test]
+    fn an_answer_whose_numbers_changed_their_form_still_counts(
+        row in 0..4usize, at in any::<prop::sample::Index>(), value in any_value(),
+    ) {
+        let used = json!({"input_tokens": 9, "output_tokens": 5});
+        let [_, _, came] = call("a", json!({"requestId": "r", "usage": used}));
+        let (writer, mut row, numbers) = [
+            (Writer::Claude, claude_row("r", "a"), "/message/usage"),
+            (Writer::ClaudeCalls, came, "/attachment/came/usage"),
+            (Writer::Codex, codex_record(OWN, "r", 9, 8, 7), "/payload/usage"),
+            (Writer::Antigravity, step(1, "PLANNER_RESPONSE", used), "/input_tokens"),
+        ][row].clone();
+        let mut paths = vec![numbers.to_owned()];
+        fields(row.pointer(numbers).unwrap(), numbers.into(), &mut paths);
+        *row.pointer_mut(at.get(&paths)).unwrap() = value;
+        prop_assert!(!read(writer, &[row]).is_empty());
     }
 }
 
