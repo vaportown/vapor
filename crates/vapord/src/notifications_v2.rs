@@ -12,8 +12,8 @@
 //! | `answer`, `acknowledge`, `snooze` | Yes | No | No |
 //! | `resolve` | Yes | Only `withdrawn`, for what its session asked | No |
 //!
-//! Every write is refused unless it was made on this host: through Cloud Relay or a
-//! listener on another interface, nothing here changes. The person's token counts as the
+//! Every write is refused unless it was made on this host: through a listener on
+//! another interface, nothing here changes. The person's token counts as the
 //! person's only from a program outside every session. Inside one, it opens a request in that
 //! session's own name and nothing else, for a session that has no token of its own (for
 //! example, after a late first report). A session's programs run as the same user as the
@@ -652,7 +652,7 @@ fn body<T: serde::de::DeserializeOwned>(
 fn on_this_host(rule: HostRule) -> Result<(), Refused> {
     match rule {
         HostRule::Loopback(_) | HostRule::Socket => Ok(()),
-        HostRule::Remote | HostRule::Relay => Err(refuse(
+        HostRule::Remote => Err(refuse(
             StatusCode::FORBIDDEN,
             "notifications change only through a request made on this host",
         )),

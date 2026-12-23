@@ -389,7 +389,7 @@ async fn serves(client: &VaporClient) -> Result<(), String> {
         return Ok(());
     }
     Err(match status {
-        403 => "Notifications are reachable only on their own host, not through Cloud Relay."
+        403 => "The daemon refused the request. It answers only at its own address on this computer."
             .into(),
         200..=299 | 404 => "The running daemon predates notification records. Install this version of Vapor and run `vapor daemon restart`.".into(),
         status => format!("The daemon answered {status} for /v2/meta."),

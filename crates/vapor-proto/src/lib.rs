@@ -7,14 +7,11 @@
 pub mod chapters;
 pub mod dispatch;
 pub mod home;
-pub mod local_apps;
 mod login;
 pub use login::{NATIVE_LOGIN, login_address, login_plan_code};
 pub mod messaging_shepherd;
 pub mod missions;
-pub mod panel;
 pub mod pool_governor;
-pub mod portable_app;
 pub mod selection_effects;
 pub mod session_approval;
 pub mod session_input;
@@ -36,15 +33,6 @@ pub use pool_governor::{
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-// Serde's internally tagged unit visitor skips unknown fields even under
-// deny_unknown_fields.
-fn no_variant_fields<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Empty {}
-    Empty::deserialize(d).map(|_| ())
-}
 
 /// Supported AI coding agent providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

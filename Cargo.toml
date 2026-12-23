@@ -162,9 +162,6 @@ opt-level = 1
 [profile.test.package.vapor-os]
 opt-level = 1
 
-[profile.test.package.regex-automata]
-opt-level = 2
-
 [profile.release]
 # Keep the I/O code small. Optimize routing and approval checks for speed.
 # Size optimization in the terminal parser keeps the shared image within
