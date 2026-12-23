@@ -111,7 +111,8 @@
         {
           "session": "s13",
           "seq": 1,
-          "moments": []
+          "moments": [],
+          "more": true
         }
       ]
     }
