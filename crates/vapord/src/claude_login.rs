@@ -25,6 +25,7 @@ use vapor_notify::{
 };
 use vapor_proto::{AccountId, AccountRecord, ProviderKind, RenewSignInResponse};
 use vapor_providers::browser::{BrowserTransport, HttpBrowserClient};
+use vapor_providers::claude_auth;
 use vapor_providers::claude_login::{
     self as login, CliLogin, Progress, RENEW_WITHIN_SECS, Renewal, Signer,
 };
@@ -65,6 +66,8 @@ pub(crate) struct LoginNotes {
     failed: StdMutex<BTreeMap<AccountId, (u64, String)>>,
     /// The expiry the person dismissed a harness's record for.
     dismissed: StdMutex<BTreeMap<AccountId, u64>>,
+    /// The logins whose folder Vapor found out, with that folder and the name that proves it.
+    found: StdMutex<BTreeMap<AccountId, (String, String)>>,
     auto: AtomicBool,
 }
 
@@ -81,6 +84,7 @@ impl Default for LoginNotes {
             profiles: StdMutex::default(),
             failed: StdMutex::default(),
             dismissed: StdMutex::default(),
+            found: StdMutex::default(),
             auto: AtomicBool::new(auto),
         }
     }
@@ -219,10 +223,7 @@ pub(crate) fn content(
         "expired" => format!("Claude sign-in for {label} expired"),
         left => format!("Claude sign-in for {label} expires in {left}"),
     };
-    let ask = format!(
-        "Run `vapor harness renew {}` and Vapor renews it in Vapor Browser, or run /login in a Claude Code session on this harness.",
-        id.0
-    );
+    let ask = sign_in_yourself(id);
     Content {
         kind: Kind::NeedsYou,
         need: Some(Need::Auth),
@@ -233,6 +234,7 @@ pub(crate) fn content(
         urgency: Urgency::Active,
         title,
         body: Some(match reason {
+            Some(reason) if reason.ends_with(&ask) => reason.to_owned(),
             Some(reason) => format!("{reason} {ask}"),
             None => ask,
         }),
@@ -314,6 +316,11 @@ fn clear(state: &DaemonState, id: &AccountId) {
             id.0
         ),
     }
+}
+
+/// What a person can do about any sign-in that Vapor can't renew.
+fn sign_in_yourself(id: &AccountId) -> String {
+    format!("Run `vapor harness login {}` to sign in again.", id.0)
 }
 
 /// The canonical folder of a Claude profile on this machine that one harness owns.
@@ -542,24 +549,21 @@ impl DaemonState {
         bin: &str,
         browser: BrowserFactory,
     ) -> Result<(Result<u64, String>, Option<u64>), String> {
-        let Some(profile) = local_profile(self, account).await else {
-            return Ok((
-                Err(
-                    "Vapor renews only a Claude profile on this machine that one harness uses."
-                        .into(),
-                ),
+        let by_hand = |why: &str| {
+            Ok((
+                Err(format!("{why} {}", sign_in_yourself(&account.id))),
                 None,
-            ));
+            ))
+        };
+        let Some(profile) = local_profile(self, account).await else {
+            return by_hand("Vapor can't renew this sign-in by itself.");
         };
         let Some(_profile_guard) = hold_profile(self, &profile) else {
             return Err(PROFILE_BUSY.into());
         };
         let before = crate::trail::claude_status(bin, &profile).await;
         let Some(signer) = before.as_ref().and_then(Signer::from_status) else {
-            return Ok((
-                Err("Claude Code is not signed in on this harness. Run /login in a Claude Code session on it.".into()),
-                None,
-            ));
+            return by_hand("Claude Code isn't signed in.");
         };
         let driven = {
             let state = self.clone();
@@ -583,6 +587,7 @@ impl DaemonState {
         };
         let result = match driven {
             Ok(()) => {
+                claude_auth::ask_again(&profile);
                 let after = crate::trail::claude_status(bin, &profile).await;
                 signer.renewed_by(after.as_ref(), Self::now_secs())
             }
@@ -591,12 +596,62 @@ impl DaemonState {
         Ok((result, signer.expires_at_secs))
     }
 
+    /// Finds the folder of a login that was saved without one. Its renewal, its reset offer,
+    /// and its summaries need the folder.
+    pub(crate) async fn find_claude_folder(&self) {
+        let home = self.effective_home_dir();
+        let mut ledger = self.ledger().write().await;
+        let (saved, unsaved): (Vec<_>, Vec<_>) = ledger
+            .accounts()
+            .filter(|row| {
+                row.provider == ProviderKind::Claude
+                    && crate::trail::local_enrollment(row, self.host_id())
+            })
+            .cloned()
+            .partition(|row| row.config_dir.as_deref().is_some_and(|dir| !dir.is_empty()));
+        for mut row in unsaved {
+            let Some(folder) = claude_auth::unsaved_folder(&row, &home) else {
+                continue;
+            };
+            // On a Mac, that login and this one can be two accounts in one folder.
+            if saved
+                .iter()
+                .filter_map(|other| other.config_dir.as_deref())
+                .any(|dir| claude_auth::same_folder(Path::new(dir), &folder))
+            {
+                return;
+            }
+            let folder = folder.to_string_lossy().into_owned();
+            let proof = (folder.clone(), row.label.clone());
+            lock(&self.claude_logins().found).insert(row.id.clone(), proof);
+            row.config_dir = Some(folder);
+            ledger.upsert_account(row);
+            return;
+        }
+    }
+
+    /// Leaves out the folder that [`Self::find_claude_folder`] found, so that the file stays
+    /// one that Vapor 0.7 starts this login from. After a rename the name proves nothing, so
+    /// the folder is saved.
+    pub(crate) fn as_saved(&self, rows: &mut [AccountRecord]) {
+        let found = lock(&self.claude_logins().found);
+        for row in rows {
+            if let Some((folder, name)) = found.get(&row.id)
+                && row.config_dir.as_ref() == Some(folder)
+                && row.label == *name
+            {
+                row.config_dir = None;
+            }
+        }
+    }
+
     /// Forgets a removed harness's sign-in and clears its record.
     pub(crate) fn forget_claude_login(&self, id: &AccountId) {
         let notes = self.claude_logins();
         lock(&notes.readings).remove(id);
         lock(&notes.failed).remove(id);
         lock(&notes.dismissed).remove(id);
+        lock(&notes.found).remove(id);
         clear(self, id);
     }
 }

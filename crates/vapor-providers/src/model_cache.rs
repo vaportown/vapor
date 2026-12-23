@@ -11,7 +11,7 @@ use crate::host_identity::{load_host_id, local_hostname};
 use crate::mission_routing::{capture, claude_catalog, executable, local_catalogs};
 use crate::opencode::routing::REVIEWED;
 use crate::stage::stage_atomic_with;
-use crate::{antigravity, codex_rpc};
+use crate::{antigravity, claude_usage, codex_rpc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -20,9 +20,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use vapor_core::choice::{self, release};
+use vapor_core::ranking::window_limited;
 use vapor_os::private_file;
-use vapor_proto::home::{Client, Effort, Family, Secs};
-use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
+use vapor_proto::home::{Client, Effort, Family, Room, Secs};
+use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind, QuotaWindow};
 
 /// How long an answer holds.
 const FRESH: Secs = 6 * 3_600;
@@ -94,6 +95,48 @@ pub fn opencode(home: &Path) -> Vec<Family> {
         families.push(Family::Local);
     }
     families
+}
+
+/// Whether a login has room for a family, and when it returns if not.
+pub fn room(login: &AccountRecord, family: Family, now: Secs) -> Room {
+    let full = full(login, family, now);
+    let mut ends: Vec<_> = full.iter().map(|window| window.resets_at_secs).collect();
+    match &login.readiness {
+        AccountReadiness::Ready => {}
+        AccountReadiness::SignedOut => return Room::NoLogin,
+        AccountReadiness::Held { .. } => ends.push(None),
+        AccountReadiness::Limited { resets_at_secs, .. } => ends.push(*resets_at_secs),
+    }
+    if ends.is_empty() {
+        return Room::Ready;
+    }
+    // The last one to end counts. If nobody knows when one ends, nobody knows the time.
+    let ends: Option<Vec<_>> = ends.into_iter().collect();
+    Room::UsedUp {
+        until: ends.and_then(|ends| ends.into_iter().max()),
+    }
+}
+
+/// The full meters that stop a family on this login.
+fn full(login: &AccountRecord, family: Family, now: Secs) -> Vec<&QuotaWindow> {
+    let Some(usage) = &login.usage else {
+        return Vec::new();
+    };
+    let gemini = usage
+        .groups
+        .iter()
+        .filter(|g| login.provider == ProviderKind::Antigravity && antigravity::is_gemini_group(g))
+        .flat_map(|g| g.five_hour.iter().chain(&g.weekly));
+    // With groups, Antigravity's first two meters show the fullest group. That may be the one
+    // for other companies' models.
+    let own = login.provider != ProviderKind::Antigravity || usage.groups.is_empty();
+    let shared = usage.five_hour.iter().chain(&usage.weekly).filter(|_| own);
+    let name = family.name().to_ascii_lowercase();
+    shared
+        .chain(gemini)
+        .filter(|window| window_limited(window, usage.observed_at_secs, now))
+        .chain(claude_usage::model_limit_window(login, Some(&name), now))
+        .collect()
 }
 
 /// What each login answered.
@@ -315,7 +358,8 @@ fn mark(program: &Path) -> Option<String> {
     Some(format!("{} {version:?}", path.display()))
 }
 
-const fn client(kind: ProviderKind) -> Client {
+/// The client that a login belongs to.
+pub const fn client(kind: ProviderKind) -> Client {
     match kind {
         ProviderKind::Claude => Client::Claude,
         ProviderKind::Codex => Client::Codex,
@@ -335,7 +379,7 @@ fn ask(job: &Job<'_>, home: &Path) -> Result<Vec<Listed>, String> {
     command.current_dir(&place);
     Ok(match job.login.provider {
         ProviderKind::Claude => {
-            command.env("CLAUDE_CONFIG_DIR", folder);
+            crate::claude_auth::use_folder(&mut command, &job.program, folder);
             claude(&claude_catalog(&mut command, deadline)?)
         }
         ProviderKind::Codex => {
@@ -697,5 +741,57 @@ mod tests {
                 Family::Local
             ]
         );
+    }
+
+    #[test]
+    fn a_family_waits_for_its_own_meter_and_for_the_last_one_to_reset() {
+        use vapor_proto::{BasisPoints, QuotaGroup, UsageSnapshot};
+        const NOW: Secs = 1_000_000;
+        let window = |used: u16, reset: Option<Secs>| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: reset,
+            window_secs: 604_800,
+        };
+        let group = |name: &str, models: &[&str], weekly| QuotaGroup {
+            name: name.into(),
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+            five_hour: None,
+            weekly: Some(weekly),
+        };
+        let usage = |weekly, groups| UsageSnapshot {
+            observed_at_secs: NOW,
+            weekly: Some(weekly),
+            groups,
+            ..UsageSnapshot::default()
+        };
+        let until = |until| Room::UsedUp { until };
+
+        let mut login = Place::new().login("a");
+        assert_eq!(room(&login, Family::Fable, NOW), Room::Ready, "no reading");
+        let fable = group("fable", &["fable"], window(10_000, Some(NOW + 500)));
+        login.usage = Some(usage(window(4_000, Some(NOW + 900)), vec![fable.clone()]));
+        assert_eq!(room(&login, Family::Fable, NOW), until(Some(NOW + 500)));
+        assert_eq!(room(&login, Family::Opus, NOW), Room::Ready);
+        // The week that all models share is full too, and it resets later.
+        login.usage = Some(usage(window(10_000, Some(NOW + 900)), vec![fable]));
+        assert_eq!(room(&login, Family::Fable, NOW), until(Some(NOW + 900)));
+        assert_eq!(room(&login, Family::Fable, NOW + 901), Room::Ready);
+        login.readiness = AccountReadiness::Held {
+            reason: "Kept for Friday".into(),
+        };
+        assert_eq!(room(&login, Family::Opus, NOW), until(None));
+        login.readiness = AccountReadiness::SignedOut;
+        assert_eq!(room(&login, Family::Opus, NOW), Room::NoLogin);
+
+        // Antigravity sells other companies' models from a group of their own.
+        login.readiness = AccountReadiness::Ready;
+        login.provider = ProviderKind::Antigravity;
+        let gemini = |used| group("gemini", &[], window(used, Some(NOW + 700)));
+        let other = group("3p", &[], window(10_000, Some(NOW + 800)));
+        let full = window(10_000, Some(NOW + 800));
+        login.usage = Some(usage(full.clone(), vec![gemini(2_000), other.clone()]));
+        assert_eq!(room(&login, Family::Neon, NOW), Room::Ready);
+        login.usage = Some(usage(full, vec![gemini(10_000), other]));
+        assert_eq!(room(&login, Family::Neon, NOW), until(Some(NOW + 700)));
     }
 }

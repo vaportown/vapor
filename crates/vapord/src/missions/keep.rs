@@ -2,10 +2,6 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! The program that keeps missions going.
-//!
-//! It moves to `crate::missions` when the old passes are gone from there.
-
-#![allow(dead_code)] // Nothing starts the loop so far.
 
 use super::desk::{Desk, News, Task, stored};
 use super::git::Copy;
@@ -16,7 +12,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use vapor_core::missions::{Folder, Manager, Room, Seen, View, Worker};
 use vapor_proto::home::Family;
 use vapor_proto::missions::{Act, Author, MissionRecord};
@@ -30,17 +26,25 @@ const AGAIN: Duration = Duration::from_secs(15);
 /// How many managers think at the same time.
 const THINKERS: usize = 3;
 
+/// How long the files that open a session stay after its client started.
+const STARTS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
 /// What other parts of the daemon ask about missions.
 #[derive(Debug, Default)]
 pub(crate) struct Memory {
     active: AtomicBool,
     turns: AtomicUsize,
+    held: AtomicBool,
 }
 
 impl Memory {
-    pub(super) fn note(&self, active: bool, turns: usize) {
+    pub(crate) fn note(&self, active: bool, turns: usize) {
         self.active.store(active, Ordering::Relaxed);
         self.turns.store(turns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
     }
 }
 
@@ -52,6 +56,13 @@ pub(crate) fn any_active(state: &DaemonState) -> bool {
 /// How many managers think now. The daemon may restart when there are none.
 pub(crate) fn turns(state: &DaemonState) -> usize {
     state.mission_memory().turns.load(Ordering::Relaxed)
+}
+
+/// While an update waits for the turns that run, no other turn begins.
+pub(crate) fn hold(state: &DaemonState, yes: bool) {
+    if state.mission_memory().held.swap(yes, Ordering::Relaxed) && !yes {
+        state.mission_wake().notify_one();
+    }
 }
 
 /// Starts a worker, tells it something, or stops it, for the chat or the person. Returns the
@@ -106,28 +117,27 @@ pub(super) async fn keep(state: DaemonState) {
     let hands = Real(state.clone(), tokio::runtime::Handle::current());
     let desk = Arc::new(Desk::new(state.clone(), Arc::new(hands)));
     let _stop = Stop(desk.clone());
-    let few = Arc::new(Semaphore::new(THINKERS));
     let (tell, mut news) = mpsc::unbounded_channel::<(String, News)>();
     let mut changes = state.home_signal().subscribe();
     let mut busy = HashSet::new();
+    let mut said = String::new();
     loop {
         let at = desk.clone();
         let looked = crate::blocking::run(move || at.look(Clock::read())).await;
-        let tasks = match looked {
-            Ok(Ok(tasks)) => tasks,
-            Ok(Err(why)) => {
-                eprintln!("vapord: can't look at the missions: {why}");
-                Vec::new()
-            }
-            Err(why) => {
-                eprintln!("vapord: a look at the missions stopped: {why}");
-                Vec::new()
-            }
+        let looked = looked.unwrap_or_else(|why| Err(why.to_string()));
+        let (tasks, why) = match looked {
+            Ok(tasks) => (tasks, String::new()),
+            Err(why) => (Vec::new(), why),
         };
+        // The next look comes soon, and may find the same.
+        if why != said && !why.is_empty() {
+            eprintln!("vapord: can't look at the missions: {why}");
+        }
+        said = why;
         for task in tasks {
             let key = task.key();
             if busy.insert(key.clone()) {
-                carry_out(desk.clone(), few.clone(), task, key, tell.clone());
+                carry_out(desk.clone(), task, key, tell.clone());
             }
         }
         let first = tokio::select! {
@@ -159,17 +169,12 @@ pub(super) async fn keep(state: DaemonState) {
 
 fn carry_out(
     desk: Arc<Desk>,
-    few: Arc<Semaphore>,
     task: Task,
     key: String,
     tell: mpsc::UnboundedSender<(String, News)>,
 ) {
     crate::spawn_background(async move {
-        let _place = match task {
-            Task::Think { .. } => few.acquire_owned().await.ok(),
-            Task::Do { .. } => None,
-        };
-        let news = crate::blocking::run(move || desk.carry_out(&task)).await;
+        let news = crate::blocking::run(move || desk.carry_out(&task, Clock::read())).await;
         let news = news.unwrap_or(News::Again);
         if matches!(news, News::Again) {
             tokio::time::sleep(AGAIN).await;
