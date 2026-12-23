@@ -10065,6 +10065,125 @@ perl -0777 -e '
         );
     }
 
+    // Open findings of the rotation matrix. Each test below fails until its fix lands.
+
+    /// Runs a Claude session that reaches its limit after `history`, and returns what Vapor
+    /// typed into the next login's client. The file has the shape that Claude Code gives it:
+    /// `history`, then the refusal as the client's own reply, then an empty prompt.
+    fn claude_handoff_after(label: &str, history: &[serde_json::Value]) -> String {
+        let dir = unique_temp_dir(label);
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(a.join("projects").join(&slug)).unwrap();
+        fs::create_dir_all(a.join("sessions")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let before = dir.join("history.jsonl");
+        let rows: String = history.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&before, rows).unwrap();
+        let before = before.display();
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+set -eu
+[ "$1" = "--session-id" ]
+id=$2
+log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
+cat '{before}' > "$log"
+now=$({STAMP})
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
+echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+cat '{idle}'
+IFS= read -r unexpected || :
+exit 8
+"#
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
+                 IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n"
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let (result, output, _, _) = run_claude_pool(
+            config,
+            &[("claude:a", &a, &first), ("claude:b", &b, &second)],
+        );
+        let outcome = result.unwrap();
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1), "{output}");
+        assert_eq!(outcome.exit_code, 0, "{output}");
+        fs::read_to_string(dir.join("received")).unwrap()
+    }
+
+    /// One request, and `steps` commands that the agent ran for it, with 64 KB of output each.
+    fn claude_turn(request: &str, steps: usize) -> Vec<serde_json::Value> {
+        let output = "ok ".repeat(21_845);
+        let mut rows =
+            vec![serde_json::json!({"type":"user","message":{"role":"user","content":request}})];
+        for step in 0..steps {
+            let id = format!("toolu_{step}");
+            rows.push(serde_json::json!({"type":"assistant","message":{
+                "id":format!("msg_{step}"),"role":"assistant","model":"claude-opus-5-6","stop_reason":"tool_use",
+                "content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":"make check"}}]
+            }}));
+            rows.push(
+                serde_json::json!({"type":"user","message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":id,"content":output}
+                ]}}),
+            );
+        }
+        rows
+    }
+
+    /// Claude Code works for hours on one request, and its file then holds megabytes of tool
+    /// output after that request. The limit that stops this turn leaves work to go on with,
+    /// as in `real_pty_codex_refusal_after_a_long_tool_result_continues_the_unfinished_request`.
+    fn real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request() {
+        let mut lost = Vec::new();
+        for steps in [1, 40] {
+            let typed = claude_handoff_after(
+                "claude-long-turn",
+                &claude_turn("Move the export to the new interface.", steps),
+            );
+            if !typed.contains("Resume only the interrupted request") {
+                lost.push(format!("after {steps} commands Vapor typed: {typed}"));
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    /// `vapor land` types a failed check into the session, and a manager types its
+    /// instructions there. Both start with `Vapor:`, and both are work: a limit in the middle
+    /// of it leaves something to go on with. Only a notice, such as a merge, asks for nothing.
+    fn real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work() {
+        let mut lost = Vec::new();
+        for message in [
+            "Vapor: The check build failed on pull request example/repo#7 at commit 358e171. No log was saved. Run `gh pr checks 7 -R example/repo` to find it. Fix it and push. Vapor watches the new commit.",
+            "Vapor: [from manager] Move the parser into its own module, then report back.",
+        ] {
+            let mut history = claude_turn("Open a pull request for the export.", 1);
+            history.push(serde_json::json!({"type":"assistant","message":{
+                "id":"msg_done","role":"assistant","model":"claude-opus-5-6","stop_reason":"end_turn",
+                "content":[{"type":"text","text":"The pull request is open."}]
+            }}));
+            history.extend(claude_turn(message, 2));
+            let typed = claude_handoff_after("claude-vapor-message", &history);
+            if !typed.contains("Resume only the interrupted request") {
+                lost.push(format!("after {message:?} Vapor typed: {typed}"));
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+    }
+
     /// Every `real_pty_` test belongs here or in `LONG_RUN`. The runner checks both lists.
     /// Start the longest waits first so the shorter cases can fill slots as they open.
     /// When adding a case, compare `--report-time` across several runs to place it.
@@ -10094,6 +10213,8 @@ perl -0777 -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
+        real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,
         real_pty_a_moved_session_looks_for_its_login_again,
