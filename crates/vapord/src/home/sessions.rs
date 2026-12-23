@@ -28,7 +28,7 @@ use vapor_proto::home::{
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::SummaryReaders;
-use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
+use vapor_proto::{NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
 use vapor_providers::{model_cache, opencode::routing::valid_model};
 use vapor_search::SearchIndex;
 use vapor_search::history::{self, DigestTurn};
@@ -862,9 +862,9 @@ pub(crate) fn state_of(task: &TaskRecord) -> SessionState {
     if actions::ended(task).is_some() {
         return SessionState::Closed;
     }
-    match (task.state, task.attention.as_ref().map(|a| a.kind)) {
+    match (task.state, &task.attention) {
         (TaskState::Exited | TaskState::Failed, _) => SessionState::Closed,
-        (_, Some(AttentionKind::Limit)) => WAITS,
+        (_, Some(attention)) if attention.waits_for_usage() => WAITS,
         (_, Some(_)) | (TaskState::Waiting, None) => SessionState::NeedsYou,
         (TaskState::Launching | TaskState::Working, None) => SessionState::Working,
         (TaskState::Idle, None) => SessionState::Done,

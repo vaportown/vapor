@@ -426,6 +426,8 @@ mod tests {
         let mut output = pair.master.try_clone_reader().unwrap();
         output.read_exact(&mut ready).unwrap();
         assert_eq!(&ready, b"ready");
+        // A session reads on meanwhile. macOS lets a process end only once its output was read.
+        std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
         // SAFETY: the copy of the descriptor belongs to the adopted terminal.
         let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
         let (_terminal, mut child) = adopt(master, running.process_id().unwrap()).unwrap();
