@@ -81,7 +81,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 ## Usage
 
 - The heading says for each client when its logins will be empty, when one is back, or how much is left. Where the pane has room, words beside the curve of all logins say when every login will be empty and what resets next. If the logins last, they say what percentage of the full weekly allowance will expire unused. `[usage.line]`
-- The forecast counts only resets that are scheduled or that Vapor claims by itself, and only logins that work can reach without you, each of them once. For each client it also counts the work that moves there from an empty one. `[usage.forecast]`
+- The forecast counts only resets that are scheduled or that Vapor claims by itself, and only logins that work can reach without you, each of them once. For each client it also counts the work that moves there once another one is empty. `[usage.forecast]`
 - Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. One with at most a tenth of its five-hour limit left comes last. `[usage.order]`
 - Each login shows what is left, how long that lasts, when it resets, and its speed over three hours, or why it can't be used. Empty logins of a client that stand next to each other share a row until you open it. A pane without room for every login shows the most important ones, one for each client first, and a row that opens the rest. `[usage.login]`
 - Opening a login shows the actions available for it, such as signing in, setting or lifting a hold, claiming a reset, switching logins, or removing it. One that was full when it was put on hold asks to come off hold once it has room. `[usage.actions]`
