@@ -491,6 +491,8 @@ fn time_the_signs_that_move() {
             (cost, shown.chars().filter(signs).count())
         });
         let ((worked, bytes), signs) = moves;
+        // The curve of the usage is made of the same letters.
+        let signs = signs - still.1;
         let share = |worked: Duration| worked.as_secs_f64() * 100.0 / SECONDS as f64;
         println!(
             "PERF_METRIC home_signs_{count}: {signs} signs in view, {} bytes a second, {:.3}% of \

@@ -780,12 +780,28 @@ pub(crate) fn launch_line(session: &Session, home: &Home) -> Option<String> {
     Some(words)
 }
 
-pub(crate) fn model(session: &Session) -> String {
-    match (session.family, session.effort) {
-        (Some(family), Some(effort)) => format!("{} {}", family.name(), effort.name()),
-        (Some(family), None) => family.name().into(),
-        (None, _) => session.client.name().into(),
+/// The level of a session, and whether it runs with Ultra. Codex counts Ultra among its levels,
+/// as the one above `max`.
+fn level(session: &Session) -> (Option<&'static str>, bool) {
+    match session.effort {
+        Some(Effort::Ultra) => (Some(Effort::Max.name()), true),
+        effort => (effort.map(Effort::name), session.ultra),
     }
+}
+
+/// `Opus max`, or `Opus max with Ultra`.
+pub(crate) fn model(session: &Session) -> String {
+    match session.family {
+        Some(family) => at_level(family.name(), session),
+        None => session.client.name().into(),
+    }
+}
+
+fn at_level(model: &str, session: &Session) -> String {
+    let (level, ultra) = level(session);
+    let level = level.map_or(String::new(), |level| format!(" {level}"));
+    let ultra = if ultra { " with Ultra" } else { "" };
+    format!("{model}{level}{ultra}")
 }
 
 /// The same with the release that runs, such as `Opus 5.6 max`, where somebody has said it.
@@ -797,21 +813,26 @@ fn release(session: &Session, home: &Home) -> String {
     let mut models = home.models.iter().flat_map(|row| &row.models);
     let known = models.find(|model| model.release.as_deref() == Some(ran));
     let name = known.and_then(|model| model.name.as_deref()).unwrap_or(ran);
-    match session.effort {
-        Some(effort) => format!("{name} {}", effort.name()),
-        None => name.into(),
-    }
+    at_level(name, session)
 }
 
 /// The model and its level, in the forms that a row has room for. A level is never one letter,
-/// because `m` could be medium and max. Ultra stays longest, as nothing else costs as much.
+/// because `m` could be medium and max. Ultra stays longer, as nothing else costs as much. It
+/// goes before the logins, which would have to leave every row for the one that has it.
 pub(crate) fn model_word(session: &Session) -> Token {
     let family = session.family.map(Family::name);
     let family = family.unwrap_or(session.client.name());
-    let word = Token::new(Tone::Dim, model(session));
-    match session.effort {
-        Some(Effort::Ultra) => word.or(2, format!("{family}·u")).or(6, ""),
-        _ => word.or(2, family).or(4, ""),
+    match level(session) {
+        (Some(level), true) => Token::new(Tone::Dim, format!("{family} {level}  Ultra"))
+            .or(1, format!("{family} {level}·u"))
+            .or(2, format!("{level}·u"))
+            .or(5, ""),
+        (None, true) => Token::new(Tone::Dim, format!("{family}  Ultra"))
+            .or(1, format!("{family}·u"))
+            .or(5, ""),
+        (_, false) => Token::new(Tone::Dim, model(session))
+            .or(2, family)
+            .or(4, ""),
     }
 }
 
@@ -841,9 +862,9 @@ pub(crate) fn login(session: &Session, home: &Home) -> Token {
     match code {
         Some(code) => {
             let word = Token::new(Tone::Dim, format!("{client}·{code}"));
-            word.or(3, code).or(5, "")
+            word.or(3, code).or(6, "")
         }
-        None => Token::new(Tone::Dim, client).or(5, ""),
+        None => Token::new(Tone::Dim, client).or(6, ""),
     }
 }
 

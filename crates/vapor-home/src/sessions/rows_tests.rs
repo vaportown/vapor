@@ -39,31 +39,31 @@ fn the_sessions_stand_in_their_groups_with_what_goes_on_in_each() {
     assert_eq!(
         list,
         " Vapor  7 sessions
->● Fix the flaky upload test  Cld·clb Opus high     2m
+>● Fix the flaky upload test  Cld·clb Opus high          2m
    flaky-upload 4/8 · Editing upload_test.rs  3 in the background
- ! Rotate the signing keys  Cdx·coa Sol high      4m
+ ! Rotate the signing keys  Cdx·coa Sol high           4m
    Run ./scripts/rotate-keys.sh --env staging --dry-run
- ! Add rate limits to the public API  Cld·clb Opus high     3m
+ ! Add rate limits to the public API  Cld·clb Opus high          3m
    Which store should hold the counters?
- ! Name the new settings page  Cld·clb Sonnet high   2m
+ ! Name the new settings page  Cld·clb Sonnet high        2m
    What should the page be called?
- ! Compare the two map libraries  Agy·ant Neon high     1m
+ ! Compare the two map libraries  Agy·ant Neon high          1m
    Signed out. Sign in to continue.
- ○ Draft the 2.4 release notes  Cld·clb Sonnet high  14m
+ ○ Draft the 2.4 release notes  Cld·clb Sonnet high       14m
    PR #402 merged · Lists the new upload lock and nine fixes.
- ○ Trim the install script  Cdx·coa Terra low     1h
+ ○ Trim the install script  Cdx·coa Terra low          1h
    Removed two checks that the package does itself.
  api  4 sessions
- ● Split billing into its own service  Cld·clb Fable max     1m
+ ● Split billing into its own service  Cld·clb Fable max  Ultra   1m
    split-billing 11/40 · review 1/3 · main  4 in the background
- ● Write the billing migration  Cld·clb Opus xhigh    3m
+ ● Write the billing migration  Cld·clb Opus xhigh         3m
    Compacting its conversation
- ● Port the search filters  Cdx·coa Astra high    5m
+ ● Port the search filters  Cdx·coa Astra high         5m
    /src/api · main
- ● Cut the cold start time  Cdx·coa Sol xhigh     6m
+ ● Cut the cold start time  Cdx·coa Sol xhigh          6m
    PR #421 checks passed · Measuring a cold start · main
  site  1 session
- ○ Fix the pricing table on phones  Cld·clb Sonnet high   2h
+ ○ Fix the pricing table on phones  Cld·clb Sonnet high        2h
    The columns wrap below 400 pixels.
  Outside Rex  1 session folded
  ↺ 12 closed in the last 7 days"
