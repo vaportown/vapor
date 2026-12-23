@@ -157,7 +157,7 @@ def free_reset(home):
     claimed = until(lambda: home.calls("reset claimed"), "it doesn't claim the reset", 60)[0]["at"]
     me.picture("claimed")
     said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "the session doesn't go on after the claimed reset", 200)[0]["at"]
-    home.check(said - claimed < 45, f"the session goes on {said - claimed:.0f} s after the claimed reset, with the next reading of every login", finding=76)
+    home.check(said - claimed < 45, f"the session goes on {said - claimed:.0f} s after the claimed reset, with the next reading of every login")
     me.sees("1 done", "100%", within=60)
     me.misses("No login has room", "free reset")
     me.picture("after")
