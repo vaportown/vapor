@@ -349,7 +349,7 @@ fn a_mission_that_comes_back_from_the_archive_to_be_read_stays_paused() {
     set(MissionAct::Archive);
     let read = set(MissionAct::Pause);
     assert_eq!((read.status, read.check_at), (Status::Paused, None));
-    assert_eq!(read.status_line, RESUME);
+    assert_eq!(read.status_line, OPENED);
     assert!(db.managed_missions().unwrap().is_empty());
     assert_eq!(
         set(MissionAct::Pause),
@@ -410,11 +410,12 @@ fn the_list_has_the_newest_lines_of_each_log() {
     assert_eq!(lines(&found[0]), ["Ship the new version."]);
 }
 
-fn answer(db: &VaporStore, row: &NotificationRow, action: &str, value: Option<&str>) {
+fn answer(db: &VaporStore, row: &NotificationRow, action: &str, said: Option<&str>) {
+    let own_words = action == "reply";
     let given = Given {
         action: action.into(),
-        value: value.map(Into::into),
-        text: None,
+        value: said.filter(|_| !own_words).map(Into::into),
+        text: said.filter(|_| own_words).map(Into::into),
     };
     let answer = Step::Answer { given, seen: None };
     db.notification_step(by_vapor(HOST, NOW + 9), &row.id, &answer)
@@ -427,13 +428,14 @@ fn an_answer_reaches_the_log_with_the_question_that_it_closes() {
     let db = store();
     let mission = start(&db, "a");
     let mut asks = step(&mission);
-    asks.asks = vec![question("db"), question("again")];
+    asks.asks = vec![question("db"), question("again"), question("own")];
     db.step_mission(HOST, &asks, NOW).unwrap();
     let rows = open_questions(&db);
     answer(&db, &rows[0], "choose", Some("SQLite"));
-    answer(&db, &rows[1], "dismiss", None);
+    answer(&db, &rows[1], "reply", Some("Neither. Use files."));
+    answer(&db, &rows[2], "dismiss", None);
     let seen = db.managed_mission(&mission.id).unwrap().unwrap();
-    let [.., first, second] = seen.unread.as_slice() else {
+    let [.., first, second, third] = seen.unread.as_slice() else {
         panic!("{:?}", seen.unread)
     };
     assert_eq!(
@@ -442,7 +444,8 @@ fn an_answer_reaches_the_log_with_the_question_that_it_closes() {
     );
     assert_eq!(first.text, "Which database?\n\nAnswer: SQLite");
     assert_eq!(first.at, NOW + 9);
-    assert!(second.text.ends_with("without an answer."));
+    assert!(second.text.ends_with("Answer: Neither. Use files."));
+    assert!(third.text.ends_with("without an answer."));
 }
 
 // The hook runs in the transaction that keeps the person's answer, so it may never fail.

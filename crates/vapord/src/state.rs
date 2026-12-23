@@ -922,6 +922,7 @@ impl DaemonState {
             eprintln!("vapord: search is unavailable: the search log could not be made: {err}");
         }
         self.follow_forum_switch(&db);
+        crate::home::missions::move_old(self, &db);
         *slot = Some(db.clone());
         Ok(db)
     }
