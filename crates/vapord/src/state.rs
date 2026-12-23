@@ -843,6 +843,10 @@ impl DaemonState {
         &self.inner.runtime.usage
     }
 
+    pub(crate) fn usage_trouble(&self) -> &crate::probe::Trouble {
+        &self.inner.runtime.trouble
+    }
+
     /// Broadcasts `event` on the live event channel, updates any linked task record,
     /// and wakes every open screen.
     pub fn emit_event(&self, event: PoolEvent) {
@@ -2610,6 +2614,10 @@ impl DaemonState {
                 provider: stored.provider,
                 usage: usage.clone(),
             });
+            if source == MeterUpdate::Reset {
+                self.usage_notes().spend(&stored.id);
+            }
+            crate::home::usage::keep_reading(self, &stored.id, &usage).await;
         }
         if matches!(source, MeterUpdate::Probe | MeterUpdate::Enrollment)
             && usage.earned_reset_available
@@ -2714,7 +2722,8 @@ impl DaemonState {
             )
             .0
         };
-        self.inner.runtime.trouble.note(pass.trouble, rotation);
+        self.usage_trouble().note(pass.trouble, rotation);
+        crate::home::touch(self);
         let (updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();
         let mut bindings = HashMap::new();
@@ -2733,6 +2742,7 @@ impl DaemonState {
                     login,
                     summary_windows,
                     payer,
+                    banked,
                 } in updated
                 {
                     // Only a reading from the provider's own client is fresh at `now`.
@@ -2826,6 +2836,9 @@ impl DaemonState {
                         {
                             needs_seat_comparison = true;
                         }
+                    }
+                    if let Some(banked) = banked {
+                        self.usage_notes().bank(&account.id, banked);
                     }
                     let fresh = account.usage.is_some();
                     if let Some(usage) = account.usage {

@@ -198,6 +198,10 @@ impl Trouble {
         known.retain(|id, _| asked.is_some_and(|asked| !asked.contains(id)));
         known.extend(found);
     }
+
+    pub(crate) fn all(&self) -> BTreeMap<AccountId, String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 /// Who each Claude login's last reading is for. Without this, the limits of one account pass
@@ -265,6 +269,8 @@ pub(crate) struct Observation {
     pub summary_windows: Option<SummaryWindows>,
     /// For [`Payers`].
     pub payer: Option<String>,
+    /// When each reset that a Codex login has banked expires, from a native reading.
+    pub banked: Option<Vec<Option<u64>>>,
 }
 
 impl Observation {
@@ -276,6 +282,7 @@ impl Observation {
             login: None,
             summary_windows: None,
             payer: None,
+            banked: None,
         }
     }
 }
@@ -357,6 +364,7 @@ pub(crate) async fn probe_observations(
             let mut readiness_changed = false;
             let mut reset_payer = None;
             let mut summary_windows = None;
+            let mut banked = None;
             let mut login = None;
             let mut signed_in = None;
             let stamp = if show_logins && unique_profile {
@@ -515,6 +523,8 @@ pub(crate) async fn probe_observations(
                                 account.readiness = vapor_proto::AccountReadiness::Ready;
                                 readiness_changed = true;
                             }
+                            let credits = r.available_credits.iter();
+                            banked = Some(credits.map(|credit| credit.expires_at_secs).collect());
                             (r.usage, identity)
                         })
                 }
@@ -589,6 +599,7 @@ pub(crate) async fn probe_observations(
                     summary_windows,
                     // A cached reading can be for anyone.
                     payer: signed_in.or(last_payer).filter(|_| native || carried),
+                    banked,
                 },
             ))
         });
