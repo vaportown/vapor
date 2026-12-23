@@ -17,6 +17,7 @@
 use super::{rows, week};
 use crate::fit::{self, Token};
 use crate::forecast::{self, about, clock, when};
+use crate::tiles;
 use crate::view::{Cx, Line, Tone};
 use vapor_proto::home::{ClientUse, Login, LoginState, Outlook, Usage};
 
@@ -220,10 +221,11 @@ pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
 }
 
 /// The logins that a low pane has no rows for, each with what is left or why it stands still.
+/// One person has the same letters in every client, so these stand before them.
 pub(super) fn hidden(logins: Vec<&Login>, cx: &Cx) -> Vec<Token> {
     several(logins.into_iter(), |login| {
-        let code = Token::new(Tone::Text, rows::code(login));
-        [code, rows::brief(login, cx.now)]
+        let who = format!("{}·{}", tiles::brief(login.client), rows::code(login));
+        [Token::new(Tone::Text, who), rows::brief(login, cx.now)]
     })
 }
 

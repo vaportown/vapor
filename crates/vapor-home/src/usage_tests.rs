@@ -196,10 +196,11 @@ fn a_low_pane_shows_the_logins_that_matter_most_and_how_many_more_there_are() {
         crate::fit::line(left, right, width).text()
     };
     assert_eq!(
-        foot(90),
-        "ben 64% · kim 100% · joe sign in · noa waits · sam empty · lee empty  Enter show all"
+        foot(110),
+        "Cdx·ben 64% · Cld·kim 100% · Cdx·joe sign in · Agy·noa waits · Cld·sam empty \
+         · Cld·lee empty  Enter show all"
     );
-    assert_eq!(foot(50), "ben 64% · kim 100% · joe sign in  ↵ show all");
+    assert_eq!(foot(50), "Cdx·ben 64% · Cld·kim 100%  ↵ show all");
     press(&mut part, &home, &low, &[Code::Enter]);
     assert_eq!((shown(&part, 4).as_str(), part.open()), (all, true));
     // A login that was opened from the whole list goes back to it.
