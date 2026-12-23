@@ -459,6 +459,9 @@ impl Screen {
     /// A restart loses these fields. Allow a minute after the last key to
     /// finish using them, since the old feed has already stopped.
     pub(crate) fn restart_at(&self) -> u64 {
+        if self.parts.iter().any(|part| part.is_busy()) {
+            return self.ms + 1_000;
+        }
         let editing = match self.focus {
             Which::Sessions => self.searching && self.parts[Which::Sessions as usize].open(),
             Which::Prompt if self.board => self
@@ -791,7 +794,8 @@ impl Screen {
         &self.frame
     }
 
-    /// Use shorter forms below the list before moving it up into the spare rows.
+    /// Use shorter forms below the list before moving it up into the spare rows. Rows without
+    /// an item, such as a curve, give way for that. An item goes only when the pane is full.
     fn fits(&mut self, stack: &mut Stack, which: Which) -> bool {
         let rows = usize::from(self.high());
         let mut used = stack.measure(which, self.list_at);
@@ -806,13 +810,15 @@ impl Screen {
             } else {
                 0
             };
-            let over = (used + spare).saturating_sub(rows);
-            if over == 0 {
+            let moves = (used + spare).saturating_sub(rows);
+            if moves == 0 {
                 break;
             }
             let lines = &mut stack.parts[i].1;
             let room = &mut self.rooms[part as usize];
-            if room.is_some() {
+            let extra = lines.iter().filter(|line| line.key.is_empty()).count();
+            let over = used.saturating_sub(rows).max(moves.min(extra));
+            if room.is_some() && over > 0 {
                 let own = lines.len() - heading(lines);
                 *room = u16::try_from(own.saturating_sub(over)).ok();
                 *lines = self.lines(part);
@@ -1672,7 +1678,7 @@ impl Screen {
                     self.done(open, did);
                 }
             }
-            Code::Char(_) | Code::Tab | Code::Backspace | Code::Delete
+            Code::Char(_) | Code::Tab | Code::Backspace | Code::Delete | Code::F2
                 if self.focus != Which::Prompt && which == self.focus =>
             {
                 let to = match letter {
@@ -2002,9 +2008,14 @@ impl Screen {
     /// Setup or the folder picker learned something about this computer.
     pub fn learned(&mut self, ms: u64) {
         self.ms = ms;
-        (self.by_daemon, self.stale) = (true, true);
-        let cx = self.cx(Which::Prompt);
-        self.parts[Which::Prompt as usize].changed(&self.home, &cx);
+        // What somebody says is their own doing, like a key, so Enter needn't wait after it.
+        self.by_daemon |= !self.parts.iter().any(|part| part.is_busy());
+        self.stale = true;
+        // What a thread has read or heard is for one of these two.
+        for which in [Which::Prompt, Which::Queue] {
+            let cx = self.cx(which);
+            self.parts[which as usize].changed(&self.home, &cx);
+        }
         self.welcome();
     }
 
@@ -2101,6 +2112,7 @@ impl Screen {
                 }
                 Then::Say(words) => self.say(words, None),
                 Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
+                Then::Keys => self.help = Some(Scroll::default()),
                 Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
             }
         }
