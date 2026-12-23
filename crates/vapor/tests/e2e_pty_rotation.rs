@@ -3335,14 +3335,15 @@ exit 8
     }
 
     /// Runs a session at its limit while no other login has room. Once Vapor says that it
-    /// waits, the terminal sends `report`, and then another login gets room. Nobody types a
-    /// key. Returns what went wrong, if anything did.
-    fn report_while_waiting(
+    /// waits, the terminal sends `input`, the client draws `redraw`, and then another login
+    /// gets room. Returns the login at the end, the screen, and what the session reported.
+    fn input_while_waiting(
         provider: ProviderKind,
         limit: &str,
-        report: &'static [u8],
-    ) -> Option<String> {
-        let dir = unique_temp_dir("report-while-waiting");
+        input: &'static [u8],
+        redraw: &str,
+    ) -> (String, String, Vec<PoolEvent>) {
+        let dir = unique_temp_dir("input-while-waiting");
         let [full, next] = ["first", "next"].map(|id| {
             let profile = dir.join(format!("profile-{id}"));
             fs::create_dir_all(&profile).unwrap();
@@ -3358,14 +3359,15 @@ exit 8
             samples::CODEX_IDLE
         };
         let (first, second) = (dir.join("first"), dir.join("second"));
-        // The first client stays for five quiet seconds after the report.
+        // The first client stays for five quiet seconds after the input.
         write_executable_script(
             &first,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 50\n{REPORTS_ON}\ncat '{}'\n\
-                 dd bs=64 count=1 of=part 2>/dev/null\nmv part reported\n\
+                 dd bs=64 count=1 of=part 2>/dev/null\ncat '{}'\nmv part reported\n\
                  dd bs=1 count=1 of=typed 2>/dev/null\nexit 8\n",
-                frame_file(&dir, "limit", limit)
+                frame_file(&dir, "limit", limit),
+                frame_file(&dir, "redraw", redraw)
             ),
         );
         write_executable_script(
@@ -3380,12 +3382,13 @@ exit 8
         config.pace = fast_pace();
         config.pace.idle_recheck = Duration::from_secs(1);
         config.pace.rewalk_floor = Duration::from_secs(60);
+        config.pace.person_left = Duration::from_millis(400);
         config.handoff_dir = dir.join("handoffs");
         let screen = SharedBuf::default();
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let host = TypeAtNotice {
             host: screen.clone(),
-            cues: [("No login has room. Vapor will try again", report)].into(),
+            cues: [("No login has room. Vapor will try again", input)].into(),
             tx,
             signal: None,
         };
@@ -3404,16 +3407,38 @@ exit 8
             })
             .run_with_writer(host, Some(rx))
             .unwrap();
-        if outcome.active_account_id.0 != "next" {
-            return Some(format!(
-                "{provider:?} stayed on the full login for good:\n{}",
-                screen.as_string()
-            ));
-        }
-        let events = events.lock().unwrap();
-        let missed = missed(&events);
-        (missed != [("first", SwitchMissedWhy::NoRoom)])
-            .then(|| format!("{provider:?} waited once and reported {missed:?}"))
+        let events = std::mem::take(&mut *events.lock().unwrap());
+        (outcome.active_account_id.0, screen.as_string(), events)
+    }
+
+    /// What the input is called, the client and its limit, the input, and the redraw.
+    type InputCase<'a> = (&'a str, (ProviderKind, &'a str), &'static [u8], &'a str);
+
+    /// The cases of `input_while_waiting` in which the session did not move, or said that it
+    /// gave up.
+    fn waits_that_ended(cases: &[InputCase<'_>]) -> Vec<String> {
+        std::thread::scope(|scope| {
+            let runs: Vec<_> = cases
+                .iter()
+                .map(|(what, (provider, limit), input, redraw)| {
+                    scope.spawn(move || {
+                        let (login, screen, events) =
+                            input_while_waiting(*provider, limit, input, redraw);
+                        let missed = missed(&events);
+                        if login != "next" {
+                            Some(format!("{provider:?} stayed after {what}:\n{screen}"))
+                        } else if missed != [("first", SwitchMissedWhy::NoRoom)] {
+                            Some(format!("{provider:?} reported {missed:?} after {what}"))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect();
+            (runs.into_iter())
+                .filter_map(|run| run.join().unwrap())
+                .collect()
+        })
     }
 
     /// A session that waits for room goes on waiting while the mouse crosses its pane, turns
@@ -3422,25 +3447,71 @@ exit 8
         let crossed: &[u8] = b"\x1b[<35;10;5M";
         let codex = (ProviderKind::Codex, samples::CODEX_USAGE_LIMIT);
         let claude = (ProviderKind::Claude, samples::CLAUDE_LIMIT_WAIT);
-        let cases: [(&str, (ProviderKind, &str), &'static [u8]); 4] = [
-            ("a movement", codex, crossed),
-            ("a movement", claude, crossed),
-            ("the wheel", codex, b"\x1b[<64;10;5M"),
-            ("a click", codex, b"\x1b[<0;10;5M\x1b[<0;10;5m"),
-        ];
-        let wrong: Vec<String> = std::thread::scope(|scope| {
-            cases
-                .map(|(what, (provider, limit), report)| {
-                    scope.spawn(move || {
-                        report_while_waiting(provider, limit, report)
-                            .map(|error| format!("after {what}, {error}"))
-                    })
-                })
-                .into_iter()
-                .filter_map(|case| case.join().unwrap())
-                .collect()
-        });
+        let wrong = waits_that_ended(&[
+            ("a movement", codex, crossed, ""),
+            ("a movement", claude, crossed, ""),
+            ("the wheel", codex, b"\x1b[<64;10;5M", ""),
+            ("a click", codex, b"\x1b[<0;10;5M\x1b[<0;10;5m", ""),
+        ]);
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Someone who presses a key at a waiting session and leaves nothing in its editor didn't
+    /// take the session over. It goes on by itself once they have left.
+    fn real_pty_a_key_at_a_waiting_session_does_not_end_its_wait_for_good() {
+        let codex = (ProviderKind::Codex, samples::CODEX_USAGE_LIMIT);
+        let claude = (ProviderKind::Claude, samples::CLAUDE_LIMIT_WAIT);
+        let wrong = waits_that_ended(&[
+            ("an arrow", codex, b"\x1b[A", ""),
+            ("an arrow", claude, b"\x1b[A", ""),
+            ("Escape", claude, b"\x1b", samples::CLAUDE_LIMIT_HISTORY),
+            ("Enter", claude, b"\r", ""),
+            ("a letter that is gone", codex, b"x\x7f", ""),
+            ("a letter and arrows", claude, b"x\x1b[D\x1b[C\x7f", ""),
+        ]);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Text in the editor of a waiting session is the person's, and moving would lose it. The
+    /// session stays, and says so.
+    fn real_pty_text_in_a_waiting_session_keeps_its_login_and_says_so() {
+        let claude = samples::CLAUDE_LIMIT_WAIT;
+        let codex = samples::CODEX_USAGE_LIMIT;
+        let cases = [
+            (
+                ProviderKind::Claude,
+                claude,
+                claude.replace("❯ ", "❯ Go on"),
+            ),
+            (
+                ProviderKind::Codex,
+                codex,
+                codex.replace("Ask Codex to do anything", "Go on"),
+            ),
+        ];
+        std::thread::scope(|scope| {
+            for (provider, limit, draft) in &cases {
+                scope.spawn(move || {
+                    let (login, screen, events) =
+                        input_while_waiting(*provider, limit, b"Go on", draft);
+                    assert_eq!(login, "first", "{screen}");
+                    assert_eq!(
+                        missed(&events),
+                        [SwitchMissedWhy::NoRoom, SwitchMissedWhy::Person]
+                            .map(|why| ("first", why))
+                    );
+                    let told = events.iter().rev().find_map(|event| match event {
+                        PoolEvent::SessionStatus {
+                            attention: Some(why),
+                            ..
+                        } => Some(why.message.as_str()),
+                        _ => None,
+                    });
+                    let told = told.expect("the session says why it stays");
+                    assert!(told.contains("because you typed in the session"), "{told}");
+                });
+            }
+        });
     }
 
     /// The client that takes the session over swallows the first Enter, as both clients do
@@ -12875,6 +12946,8 @@ exit 8
         real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow,
         real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal,
         real_pty_the_old_client_has_time_to_end_after_a_move,
+        real_pty_a_key_at_a_waiting_session_does_not_end_its_wait_for_good,
+        real_pty_text_in_a_waiting_session_keeps_its_login_and_says_so,
         real_pty_a_next_client_that_starts_slowly_still_takes_over,
         real_pty_typing_while_the_next_client_starts_keeps_the_old_one,
         real_pty_a_session_starts_its_next_client_after_that_of_another_one,
