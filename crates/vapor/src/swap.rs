@@ -12872,26 +12872,101 @@ mod tests {
         let _ = fs::remove_dir_all(&top);
     }
 
-    /// `/cd`, a worktree, and a conversation from elsewhere take a session to a folder where
-    /// nobody started it. That one needs a yes on a login of the same client, as a repository
-    /// around the first folder does.
-    #[test]
-    fn a_folder_to_which_the_session_moved_needs_a_login_that_trusts_it() {
-        use ProviderKind::{Antigravity, Claude, Codex};
-        let dir = unique_temp_dir("moved-folder");
-        let top = fs::canonicalize(&dir).unwrap();
+    /// A repository, a worktree of it, a folder below its root, and a folder of its own.
+    fn places(name: &str) -> (PathBuf, [PathBuf; 4]) {
+        let top = fs::canonicalize(unique_temp_dir(name)).unwrap();
         let text = |path: &Path| path.to_string_lossy().into_owned();
-        let [start, tree, other, repo, below] =
-            ["start", "tree", "other", "repo", "repo/crates"].map(|name| top.join(name));
-        // `tree` is a worktree of the repository in which the session started.
-        let entry = start.join(".git/worktrees/tree");
-        for folder in [&entry, &tree, &other, &repo.join(".git"), &below] {
+        let places = ["repo", "tree", "repo/crates", "other"].map(|name| top.join(name));
+        let [repo, tree, ..] = &places;
+        let entry = repo.join(".git/worktrees/tree");
+        for folder in std::iter::once(&entry).chain(&places) {
             fs::create_dir_all(folder).unwrap();
         }
         fs::write(entry.join("commondir"), "../..\n").unwrap();
         fs::write(entry.join("gitdir"), text(&tree.join(".git"))).unwrap();
         fs::write(tree.join(".git"), format!("gitdir: {}\n", text(&entry))).unwrap();
+        (top, places)
+    }
 
+    /// Whether Vapor answers when `client` asks in `works_in` about it, or about `root` around
+    /// it. The person started the session in `first`, and told a client before what `said` has:
+    /// about which folder, and whether they trust it.
+    fn answers_for(
+        client: ProviderKind,
+        [first, works_in]: [&Path; 2],
+        root: Option<&Path>,
+        said: &[(ProviderKind, &Path, bool)],
+    ) -> (bool, Option<LeftToPerson>) {
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let logins = tempfile::tempdir().unwrap();
+        let store = LocalPoolStore::in_memory();
+        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+            let profile = logins.path().join(format!("{provider:?}"));
+            fs::create_dir_all(&profile).unwrap();
+            for (_, folder, trusts) in said.iter().filter(|(said_to, ..)| *said_to == provider) {
+                let (file, says) = match provider {
+                    ProviderKind::Codex => {
+                        let level = if *trusts { "trusted" } else { "untrusted" };
+                        let table = format!("[projects.\"{}\"]", text(folder));
+                        (
+                            "config.toml",
+                            format!("{table}\ntrust_level = \"{level}\"\n"),
+                        )
+                    }
+                    _ => {
+                        let project = serde_json::json!({"hasTrustDialogAccepted": trusts});
+                        let projects = serde_json::json!({"projects": {text(folder): project}});
+                        (".claude.json", projects.to_string())
+                    }
+                };
+                fs::write(profile.join(file), says).unwrap();
+            }
+            let name = format!("{provider:?}");
+            let mut login = claude_account(&name, &profile, AccountReadiness::Ready);
+            login.provider = provider;
+            store.upsert_account(login).unwrap();
+        }
+        let runner = PtySessionRunner::new(RunnerConfig::new(client, text(first)), store);
+        let (mut next, _reader, _, _) = idle_handoff_client();
+        (next.provider, next.cwd) = (client, text(works_in));
+        let question = FolderQuestion {
+            provider: match client {
+                ProviderKind::Claude => vapor_vt::ProviderKind::ClaudeCode,
+                ProviderKind::Codex => vapor_vt::ProviderKind::Codex,
+                ProviderKind::Antigravity => vapor_vt::ProviderKind::Antigravity,
+            },
+            folder: Some(text(works_in)),
+            repository: root.map(text),
+            selected: 0,
+            accept: 0,
+            choice_count: 2,
+        };
+        let (now, quiet) = (Instant::now(), Duration::from_secs(1));
+        let mut answerer = runner.folder_answerer(true, &next, now);
+        let mut look = |at| {
+            answerer.observe(at, Some(&question), quiet, false, &TermModes::default());
+            (answerer.answered(), answerer.left_to_person())
+        };
+        // The logins are read on a thread of their own.
+        let mut found = look(now);
+        while found == (false, None) {
+            std::thread::yield_now();
+            found = look(now + quiet);
+        }
+        found
+    }
+
+    /// `/cd`, a worktree, and a conversation from elsewhere take a session to a folder where
+    /// nobody started it. That one needs a yes on a login, as a repository around the first
+    /// folder does.
+    #[test]
+    fn a_folder_to_which_the_session_moved_needs_a_login_that_trusts_it() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        let (top, [start, tree, _, other]) = places("moved-folder");
+        let (repo, below) = (top.join("around"), top.join("around/crates"));
+        for folder in [&repo.join(".git"), &below] {
+            fs::create_dir_all(folder).unwrap();
+        }
         let mut wrong = Vec::new();
         for (provider, works_in, root, trusted, answers) in [
             (Claude, &start, None, None, true),
@@ -12906,59 +12981,107 @@ mod tests {
             // Its record of folders isn't read.
             (Antigravity, &other, None, None, false),
         ] {
-            let case = format!("{provider:?} in {works_in:?}, trusted: {trusted:?}");
-            let profile = dir.join("login");
-            let _ = fs::remove_dir_all(&profile);
-            fs::create_dir_all(&profile).unwrap();
-            if let Some(trusted) = trusted {
-                let trusted = text(trusted);
-                let (file, says) = match provider {
-                    Codex => (
-                        "config.toml",
-                        format!("[projects.\"{trusted}\"]\ntrust_level = \"trusted\"\n"),
-                    ),
-                    _ => (
-                        ".claude.json",
-                        serde_json::json!({"projects": {trusted: {"hasTrustDialogAccepted": true}}})
-                            .to_string(),
-                    ),
-                };
-                fs::write(profile.join(file), says).unwrap();
-            }
-            let mut login = claude_account("login", &profile, AccountReadiness::Ready);
-            login.provider = provider;
-            let store = LocalPoolStore::in_memory();
-            store.upsert_account(login).unwrap();
-            let runner = PtySessionRunner::new(RunnerConfig::new(provider, text(&start)), store);
-            let (mut client, _reader, _, _) = idle_handoff_client();
-            (client.provider, client.cwd) = (provider, text(works_in));
-
-            let question = FolderQuestion {
-                provider: match provider {
-                    Claude => vapor_vt::ProviderKind::ClaudeCode,
-                    Codex => vapor_vt::ProviderKind::Codex,
-                    Antigravity => vapor_vt::ProviderKind::Antigravity,
-                },
-                folder: Some(text(works_in)),
-                repository: root.map(|root| text(root)),
-                selected: 0,
-                accept: 0,
-                choice_count: 2,
-            };
-            let (now, quiet) = (Instant::now(), Duration::from_secs(1));
-            let mut answerer = runner.folder_answerer(true, &client, now);
-            let mut look = |at| {
-                answerer.observe(at, Some(&question), quiet, false, &TermModes::default());
-                (answerer.answered(), answerer.left_to_person())
-            };
-            // The logins are read on a thread of their own.
-            let mut found = look(now);
-            while found == (false, None) {
-                std::thread::yield_now();
-                found = look(now + quiet);
-            }
+            let said: Vec<_> = trusted
+                .map(|folder| (provider, folder.as_path(), true))
+                .into_iter()
+                .collect();
+            let root = root.map(PathBuf::as_path);
+            let found = answers_for(provider, [&start, works_in], root, &said);
             if found.0 != answers {
-                wrong.push((case, found));
+                wrong.push((provider, works_in, trusted, found));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let _ = fs::remove_dir_all(&top);
+    }
+
+    /// A session that goes on in another client comes to a folder about which nobody told that
+    /// one anything. Both ask about the same files, so a yes to either of them counts for it.
+    #[test]
+    fn a_yes_to_one_client_answers_for_the_same_folder_in_the_other() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        let (top, [repo, tree, below, other]) = places("other-client");
+        let [yes, no] = [true, false];
+        let [repo, tree, below, other] = [&repo, &tree, &below, &other].map(PathBuf::as_path);
+        let mut wrong = Vec::new();
+        for (client, first, works_in, root, said, answers) in [
+            // The person started it here, so nobody has to look.
+            (Codex, repo, repo, None, vec![], true),
+            (Codex, repo, tree, Some(repo), vec![], true),
+            // The first client asked about the repository around it.
+            (
+                Codex,
+                tree,
+                tree,
+                Some(repo),
+                vec![(Claude, repo, yes)],
+                true,
+            ),
+            (
+                Codex,
+                below,
+                below,
+                Some(repo),
+                vec![(Claude, repo, yes)],
+                true,
+            ),
+            (
+                Claude,
+                tree,
+                tree,
+                Some(repo),
+                vec![(Codex, repo, yes)],
+                true,
+            ),
+            // The session moved there in the first client.
+            (Codex, repo, other, None, vec![(Claude, other, yes)], true),
+            (
+                Antigravity,
+                repo,
+                other,
+                None,
+                vec![(Claude, other, yes)],
+                true,
+            ),
+            // Nobody said yes about it.
+            (Codex, tree, tree, Some(repo), vec![], false),
+            (
+                Codex,
+                tree,
+                tree,
+                Some(repo),
+                vec![(Claude, tree, yes)],
+                false,
+            ),
+            (
+                Claude,
+                tree,
+                tree,
+                Some(repo),
+                vec![(Codex, repo, no)],
+                false,
+            ),
+            // A no to the client that asks counts more than a yes to the other one.
+            (
+                Codex,
+                repo,
+                repo,
+                None,
+                vec![(Claude, repo, yes), (Codex, repo, no)],
+                false,
+            ),
+            (
+                Codex,
+                tree,
+                tree,
+                Some(repo),
+                vec![(Claude, repo, yes), (Codex, repo, no)],
+                false,
+            ),
+        ] {
+            let found = answers_for(client, [first, works_in], root, &said);
+            if found.0 != answers {
+                wrong.push((client, first, works_in, said, found));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
