@@ -301,7 +301,7 @@ fn a_refused_answer_and_a_schedule_change_the_prompt() {
 fn a_client_without_tools_gets_everything_in_its_prompt() {
     let mut bench = Bench::new();
     bench.mission.brief = format!("Start {} the end", "ä ".repeat(20_000));
-    let report = |n| Entry {
+    let report = |n: u64| Entry {
         seq: 10 + n,
         text: format!("Report {n} {}", "ä ".repeat(1_500)),
         ..bench.log[2].clone()
