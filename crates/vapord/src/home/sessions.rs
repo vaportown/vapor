@@ -1004,6 +1004,8 @@ fn said(task: &TaskRecord) -> &str {
     match &*task.headline {
         "Ready" => "",
         said if said.starts_with("Running on ") => "",
+        // The live row names the next login as soon as there is one.
+        said if said.starts_with("Switching harness: ") => "Looking for a login with room",
         said if marks.iter().any(|mark| mark.label() == said) => "",
         said => said,
     }

@@ -766,6 +766,7 @@ mod tests {
         focused: true,
         now: 0,
         utc_offset: 0,
+        pictures: false,
         room: None,
         tall: false,
         tiles: false,

@@ -512,7 +512,8 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                     launch: None,
                     cut_off: false,
                     uses_current_settings: false,
-                    ultra: false,
+                    // The one that has most to do.
+                    ultra: effort == Effort::Max,
                     branch: match (i, state) {
                         (_, Closed) => None,
                         (0, _) => Some("fix-upload-lock".into()),

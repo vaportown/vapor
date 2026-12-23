@@ -192,6 +192,29 @@ impl Grid {
         pen.dip(Look::default(), out);
     }
 
+    fn place(&self, (x, y): (u16, u16)) -> usize {
+        usize::from(y) * usize::from(self.cols) + usize::from(x)
+    }
+
+    /// Puts another sign into this cell, which keeps its look.
+    pub fn turn(&mut self, at: (u16, u16), sign: char) {
+        let at = self.place(at);
+        if let Some(cell) = self.cells.get_mut(at) {
+            cell.glyph = Glyph::One(sign);
+        }
+    }
+
+    /// Adds the bytes for these cells, and for nothing else.
+    pub fn only(&self, cells: &[(u16, u16)], out: &mut String) {
+        let mut pen = Pen::default();
+        for &(x, y) in cells {
+            if let Some(cell) = self.cells.get(self.place((x, y))) {
+                pen.write((x.into(), y.into()), cell, out);
+            }
+        }
+        pen.dip(Look::default(), out);
+    }
+
     /// The words on screen, without the spaces at the end of each row.
     pub fn text(&self) -> String {
         let mut out = String::new();
@@ -253,6 +276,8 @@ pub struct Run {
 #[derive(Default)]
 struct Pen {
     at: Option<(usize, usize)>,
+    /// The sign of a line that was just written, and the cell where it can go on.
+    line: Option<((usize, usize), char)>,
     look: Look,
 }
 
@@ -275,14 +300,22 @@ impl Pen {
         if cell.glyph == Glyph::Tail {
             return;
         }
-        self.go(to, out);
+        // A line can be as long as the screen is wide. A place for each of its cells would be
+        // most of what a new frame costs, so only what comes after the line gets one.
+        let goes_on = matches!(cell.glyph, Glyph::One(c) if self.line == Some((to, c)));
+        if !goes_on {
+            self.go(to, out);
+        }
         self.dip(cell.look, out);
+        self.line = None;
         match &cell.glyph {
             Glyph::One(c) => {
                 out.push(*c);
+                let next = (to.0 + 1, to.1);
                 // Terminals disagree about how far a rare letter moves the cursor, so only
                 // plain ones are trusted to move it by one.
-                self.at = c.is_ascii().then_some((to.0 + 1, to.1));
+                self.at = c.is_ascii().then_some(next);
+                self.line = matches!(c, '─' | '━').then_some((next, *c));
             }
             Glyph::Many(text) => {
                 out.push_str(text);
@@ -415,6 +448,41 @@ pub(crate) mod tests {
         assert_eq!(out, "\x1b[2;1H\x1b[K");
     }
 
+    // [screen.fast]
+    #[test]
+    fn a_line_has_one_place_however_long_it_is() {
+        let mut new = Grid::new(20, 1);
+        new.put(0, 0, &Safe::new("──── ━━ a"), Look::default());
+        let mut out = String::new();
+        new.changes(&Grid::new(20, 1), &mut out);
+        assert_eq!(out, "\x1b[1;1H────\x1b[1;6H━━\x1b[1;9Ha");
+    }
+
+    #[test]
+    fn a_sign_that_turns_writes_its_own_cell_in_its_own_look() {
+        let mut grid = Grid::new(20, 3);
+        let green = Look {
+            ink: Some(Paint::Index(2)),
+            ..Look::default()
+        };
+        for y in 0..3 {
+            grid.put(2, y, &Safe::new("●"), green);
+            grid.put(4, y, &Safe::new("Fix it"), Look::default());
+        }
+        let mut shown = grid.clone();
+        // The last one is below the screen.
+        let cells = [(2, 0), (2, 2), (2, 3)];
+        for at in cells {
+            grid.turn(at, '⠙');
+        }
+        assert_eq!(grid.text(), "  ⠙ Fix it\n  ● Fix it\n  ⠙ Fix it\n");
+        let mut bytes = String::new();
+        grid.only(&cells, &mut bytes);
+        assert_eq!(bytes, "\x1b[1;3H\x1b[0;38;5;2m⠙\x1b[3;3H⠙\x1b[0m");
+        play(&mut shown, &bytes);
+        assert_eq!(shown, grid);
+    }
+
     #[test]
     fn a_letter_of_uncertain_width_takes_nothing_with_it() {
         let row = |text: &str| {
@@ -447,7 +515,7 @@ pub(crate) mod tests {
     }
 
     fn any_grid() -> impl Strategy<Value = Grid> {
-        let text = r"[a-z 鍵é👩‍🚀]{0,14}";
+        let text = r"[a-z 鍵é─👩‍🚀]{0,14}";
         proptest::collection::vec((0_u16..13, 0_u16..5, text, any_look()), 0..8).prop_map(|puts| {
             let mut grid = Grid::new(12, 4);
             for (x, y, text, look) in puts {

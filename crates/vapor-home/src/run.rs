@@ -85,7 +85,7 @@ impl Default for Options {
             depth: Depth::Full,
             terminal: String::new(),
             pictures: true,
-            motion: true,
+            motion: false,
             setup: None,
             folder: None,
             feed: None,
@@ -439,6 +439,7 @@ fn drive_loop<'a>(
         parts[Which::Setup as usize] = Box::new(FirstRun::new(computer, wake));
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
+    screen.show_pictures(painter.theme.draws());
     if options.restart.is_some() && options.restart == Exit::RestartWithoutDraft.restart_marker() {
         screen.draft_lost();
     }
@@ -477,11 +478,22 @@ fn drive_loop<'a>(
     let mut read_at = Instant::now();
     let mut keep_due: Option<u64> = None;
     let mut ended = 'ended: loop {
-        let changes = clock.ms() + screen.changes_in() * 1_000;
-        let wake = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
-        let wake = wake.flatten().fold(changes, u64::min);
-        let Ok(mut event) = clock.wait(&events, wake) else {
-            break Ended::HungUp;
+        let changes = clock.begins(screen.changes_at());
+        let due = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
+        let due = due.flatten().fold(changes, u64::min);
+        // Until then, only the signs of what works go on.
+        let mut event = loop {
+            let wake = painter.wake_at().map_or(due, |step| step.min(due));
+            let Ok(event) = clock.wait(&events, wake) else {
+                break 'ended Ended::HungUp;
+            };
+            let ms = clock.ms();
+            if event.is_some() || ms >= due {
+                break event;
+            }
+            if let Err(e) = host.write(painter.step(ms).as_bytes()) {
+                break 'ended gone(e)?;
+            }
         };
         tell_time(&mut screen);
         let drawn_by = clock.ms() + TOGETHER;
@@ -543,6 +555,7 @@ fn drive_loop<'a>(
                 edits.note(before, &screen, read_at);
             }
             painter.theme = own.theme(options);
+            screen.show_pictures(painter.theme.draws());
             event = if ms < drawn_by {
                 events.try_recv().ok()
             } else {
@@ -627,6 +640,7 @@ fn drive_loop<'a>(
                 let _ = into.send(edits.save(screen.save(own.look(options)), None));
             }
         }
+        painter.elsewhere = screen.elsewhere();
         let mut bytes = painter.draw(screen.prepare(), rows, ms);
         if started {
             bytes += &painter.ripple(ms);
@@ -726,6 +740,8 @@ trait Clock {
     fn arrived(&self, at: Instant) -> u64;
     /// The time on the wall, and what to add to it for the hour here.
     fn wall(&self) -> (Secs, i32);
+    /// When this second of the time on the wall begins, on the same clock as [`Clock::ms`].
+    fn begins(&self, second: Secs) -> u64;
     /// Sleeps until an event comes, or until this time.
     fn wait(&self, events: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()>;
 }
@@ -746,6 +762,14 @@ impl Clock for Real {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         (now, terminal::utc_offset(now).unwrap_or(0))
+    }
+
+    fn begins(&self, second: Secs) -> u64 {
+        let begins = UNIX_EPOCH + Duration::from_secs(second);
+        let wait = begins.duration_since(SystemTime::now()).unwrap_or_default();
+        // A wait of whole milliseconds ends in the second before.
+        let wait = u64::try_from(wait.as_millis() + 1).unwrap_or(u64::MAX);
+        self.ms().saturating_add(wait)
     }
 
     fn wait(&self, events: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()> {
@@ -1296,6 +1320,10 @@ mod tests {
 
         fn wall(&self) -> (Secs, i32) {
             (sample::NOW + self.ms.get() / 1_000, 0)
+        }
+
+        fn begins(&self, second: Secs) -> u64 {
+            (second - sample::NOW) * 1_000
         }
 
         fn wait(&self, _: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()> {
@@ -2289,6 +2317,58 @@ mod tests {
         let hour = play(Vec::new(), 3_600_000);
         assert_eq!(hour.written, start.written);
         assert_eq!((start.wakes, hour.wakes), (0, 60));
+    }
+
+    // [screen.fast]
+    #[test]
+    fn rows_change_with_the_second_and_not_up_to_a_second_later() {
+        let mut home = sample::busy();
+        home.needs.truncate(1);
+        let shown = |end| {
+            let home = HomeEvent::All(Box::new(home.clone()));
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (5_000, Event::bytes("\x1b[B")),
+                (10_600, Event::bytes("\r")),
+            ];
+            play(events, end).shown
+        };
+        // The words stand for one second and what was left of the one before.
+        let (before, after) = (shown(11_990), shown(12_010));
+        assert!(before.contains("All clear"), "{before}");
+        assert!(!after.contains("All clear"), "{after}");
+    }
+
+    // [screen.fast]
+    #[test]
+    fn signs_step_while_something_works_and_slower_while_the_person_is_elsewhere() {
+        // Writes in the ten seconds after the first ten.
+        let writes = |works: bool, options: &Options, elsewhere: bool| {
+            let until = |end| {
+                let mut home = sample::busy();
+                home.needs.clear();
+                if !works {
+                    home.missions.clear();
+                    let sessions = home.sessions.iter_mut();
+                    sessions.for_each(|s| s.state = vapor_proto::home::SessionState::Done);
+                }
+                let home = HomeEvent::All(Box::new(home));
+                let mut events = vec![(100, Event::Daemon(1, FromDaemon::Event(home)))];
+                if elsewhere {
+                    events.push((5_000, Event::bytes("\x1b[O")));
+                }
+                play_with(options, events, end).written.len()
+            };
+            until(20_000) - until(10_000)
+        };
+        let moves = Options {
+            motion: true,
+            ..Options::default()
+        };
+        assert_eq!(writes(true, &moves, false), 50);
+        assert_eq!(writes(true, &moves, true), 10);
+        assert_eq!(writes(false, &moves, false), 0);
+        assert_eq!(writes(true, &Options::default(), false), 0);
     }
 
     // [screen.fast]
