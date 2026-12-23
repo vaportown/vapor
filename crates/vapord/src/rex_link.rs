@@ -313,8 +313,8 @@ pub(crate) async fn open_if(
     ready(state).await?;
     let link = state.rex_link();
     let file = marks_file(&state.effective_home_dir());
-    let layout = layout(state).unwrap_or_default();
-    let instead = pane.instead.as_ref().and_then(|old| layout.pane(old));
+    let before = layout(state).unwrap_or_default();
+    let instead = pane.instead.as_ref().and_then(|old| before.pane(old));
     // The new pane keeps the name that a person gave the old one.
     let title = instead.and_then(|old| old.named.clone());
     let title = title.unwrap_or(pane.title);
@@ -350,6 +350,17 @@ pub(crate) async fn open_if(
             }
             Err(Miss::No(why)) if missing(&why) => {
                 link.mark(&file, |marks| *marks.of(pane.group) = Made::default());
+            }
+            Err(Miss::No(why)) if full(&why) => {
+                let layout = layout(state).unwrap_or_default();
+                let name = match layout.name(&group) {
+                    "" => pane.group.name(),
+                    name => name,
+                };
+                let say = format!(
+                    "The group {name} has as many tabs as Rex takes. Close some, then try again."
+                );
+                return Err(No::new(Refusal::Rex, say));
             }
             Err(Miss::Lost) => return Ok(Opened::Unsure),
             Err(miss) => return Err(unopened(miss)),
@@ -435,6 +446,12 @@ fn silent() -> No {
 /// Whether Rex said that the pane, or the group around it, is gone.
 fn missing(why: &str) -> bool {
     why.contains("code=not_found") || why.contains("code=session_not_found")
+}
+
+/// Only a conflict from `session.new_window` means the group has run out of tabs.
+fn full(why: &str) -> bool {
+    why.split_ascii_whitespace()
+        .any(|word| word == "code=conflict")
 }
 
 /// Whether nobody chose this label for its pane or tab. Rex gives most of these. Vapor's screen
@@ -1106,6 +1123,53 @@ fn socket_in(words: &str) -> Option<PathBuf> {
     let (_, rest) = words.split_once("no Rex server is running at ")?;
     let (path, _) = rest.split_once(", and ")?;
     Some(path.trim_start_matches("unix://").into())
+}
+
+// [sessions.rex-untouched] A full group keeps its tabs and the name the person gave it.
+#[cfg(test)]
+#[tokio::test]
+async fn a_full_group_keeps_its_tabs_and_reports_its_current_name() {
+    use crate::home::actions::{self, NewSession};
+    use vapor_proto::home::Family;
+
+    let fake = tests::FakeRex::new();
+    let state = actions::tests::daemon(&fake).await;
+    let tabs: Vec<_> = (0..64)
+        .map(|i| tests::tab(&format!("w-{i}"), &format!("b-{i}")))
+        .collect();
+    let groups = json!([{"id": "s-1", "name": "Build work", "tabs": tabs}]);
+    let rex = fake.serve(groups, |ask| {
+        if ask["run"] != "open" {
+            return tests::willing(ask);
+        }
+        if ask["key"] == "other" {
+            return Some(json!({"no": "code=refused status=409"}));
+        }
+        Some(json!({"no": "too many windows code=conflict status=409"}))
+    });
+    tests::until(&state, Rex::Connected).await;
+    let session = |key: &str| NewSession {
+        key: key.into(),
+        prompt: "Fix the build".into(),
+        title: None,
+        family: Family::Fable,
+        effort: None,
+        folder: "/".into(),
+        mission: None,
+    };
+    // Rex may not have reported the new group's label yet.
+    for (id, name) in [("s-1", "Build work"), ("s-2", "Sessions")] {
+        state.rex_link().now().marks.sessions = Made::is(id);
+        let no = actions::begin(&state, session(id)).await.unwrap_err();
+        let words =
+            format!("The group {name} has as many tabs as Rex takes. Close some, then try again.");
+        assert_eq!(no, No::new(Refusal::Rex, words));
+    }
+    let no = actions::begin(&state, session("other")).await.unwrap_err();
+    assert_eq!(no.1, "Rex couldn't open a pane for this session.");
+    let asked = tests::list(&rex);
+    assert_eq!(tests::runs(&asked), ["open", "open", "open"]);
+    assert!(asked.iter().all(|ask| ask["closes"] == "never"));
 }
 
 #[cfg(test)]
