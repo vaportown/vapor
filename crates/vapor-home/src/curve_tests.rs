@@ -207,6 +207,11 @@ fn no_line_runs_through_the_words() {
             }
         }
     }
+    // The thin line at one half passes under this one.
+    let row = &rows(&falls(430, 105), Form::All, (28, 4))[1];
+    assert_eq!(row.label(), Some((1, "43%".into())));
+    let image = row.draw((10, 28), INK);
+    assert!((14..280).all(|x| image.solid(x, 27) > 0.1));
 }
 
 /// Points in tenths of a percent.

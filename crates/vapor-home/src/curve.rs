@@ -254,8 +254,7 @@ impl Slice {
                 if under { solid(WASH) } else { old }
             });
         }
-        // The number stands in front of the lines. A thin one begins after it, because the bit
-        // before it would look like a minus.
+        // The number stands in front of the lines.
         let mut after = 0.0;
         if let Some((at, words)) = self.label() {
             let cells = [usize::from(at), usize::from(at) + words.len()];
@@ -268,7 +267,10 @@ impl Slice {
         let hair = (high / 18.0).round().max(1.0);
         for left in self.form.lines() {
             let top = (spot((0.0, *left)).1 - hair / 2.0).round();
-            sheet.each((after, wide), (top, top + hair), |_, _, old| {
+            // Beside the number it begins after it. A bit before it would look like a minus.
+            let beside = sheet.kept.1.contains(&((top - sheet.above) as usize));
+            let from = if beside { after } else { 0.0 };
+            sheet.each((from, wide), (top, top + hair), |_, _, old| {
                 old.max(solid(HAIR))
             });
         }
