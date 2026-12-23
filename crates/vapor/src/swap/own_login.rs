@@ -558,6 +558,7 @@ fn a_parked_turn_waits_for_this_login_to_sign_back_in() {
     for (provider, out) in [
         ("claude", AccountReadiness::SignedOut),
         ("codex", vapor_providers::onboarding::signed_out_of_codex()),
+        ("antigravity", AccountReadiness::SignedOut),
     ] {
         let mut login: AccountRecord = serde_json::from_value(serde_json::json!({
             "id":format!("{provider}:test"), "provider":provider, "label":"Test", "readiness":"ready",

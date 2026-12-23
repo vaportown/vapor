@@ -330,10 +330,35 @@ mod tests {
 
     #[tokio::test]
     async fn an_expired_codex_sign_in_opens_one_item_until_the_login_returns() {
-        use vapor_providers::interrupted::CODEX_SIGN_IN_EXPIRED;
+        check_sign_in_item(
+            login("codex:work", 0, 0),
+            vapor_providers::interrupted::CODEX_SIGN_IN_EXPIRED,
+            vapor_providers::onboarding::signed_out_of_codex(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_antigravity_sign_in_opens_one_item_until_the_login_returns() {
+        check_sign_in_item(
+            AccountRecord {
+                provider: vapor_proto::ProviderKind::Antigravity,
+                ..login("antigravity:local", 0, 0)
+            },
+            vapor_providers::interrupted::ANTIGRAVITY_SIGN_IN_EXPIRED,
+            AccountReadiness::SignedOut,
+        )
+        .await;
+    }
+
+    async fn check_sign_in_item(
+        mut original: AccountRecord,
+        reason: &str,
+        signed_out: AccountReadiness,
+    ) {
         let state = DaemonState::new(Default::default(), None, None);
         let now = DaemonState::now_secs();
-        let original = with(week(now, 10, now + DAY));
+        original.usage = Some(week(now, 10, now + DAY));
         let id = &original.id;
         state.upsert_account(original.clone()).await.unwrap();
         let lease = state
@@ -353,7 +378,7 @@ mod tests {
             .unwrap();
         let report = async |session: &vapor_proto::SessionId| {
             state
-                .note_limit_seen(session, id, original.provider, CODEX_SIGN_IN_EXPIRED)
+                .note_limit_seen(session, id, original.provider, reason)
                 .await
                 .unwrap();
         };
@@ -363,10 +388,7 @@ mod tests {
             report(&lease.session_id).await;
             look(&state, now).unwrap();
             let row = state.account(id).await.unwrap();
-            assert_eq!(
-                row.readiness,
-                vapor_providers::onboarding::signed_out_of_codex()
-            );
+            assert_eq!(row.readiness, signed_out);
             assert_eq!(row.usage, original.usage);
             assert_eq!(texts(&state).len(), 1);
             let need = needs::read(&state).remove(0);

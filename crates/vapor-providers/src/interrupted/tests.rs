@@ -2035,6 +2035,38 @@ fn antigravity_quota_failures_are_usage_limits_with_a_stable_identity() {
 }
 
 #[test]
+fn only_a_finished_antigravity_service_error_can_expire_the_sign_in() {
+    let expired = "authentication expired; please sign in again";
+    for words in [
+        expired,
+        "saved credentials are expired or revoked",
+        "stored CLI credentials are expired or revoked; run `agy login` to sign in again",
+        "Service error: UNAUTHENTICATED (code 401): authentication expired",
+    ] {
+        let failure =
+            reported(&[agy_failed(1, T, words), step(2, T, "CHECKPOINT", "SYSTEM")]).unwrap();
+        assert_eq!(failure.kind, FailureKind::SignInExpired);
+        assert_eq!(failure.summary, ANTIGRAVITY_SIGN_IN_EXPIRED);
+        assert_ne!(
+            failure.id,
+            reported(&[agy_failed(1, T, "Quota exceeded")]).unwrap().id
+        );
+    }
+    let row = agy_failed(1, T, expired);
+    for other in [
+        with(row.clone(), "status", json!("RUNNING")),
+        with(row.clone(), "source", json!("MODEL")),
+        with(row.clone(), "type", json!("TOOL_RESULT")),
+        agy_failed(2, T, &format!("The tool reported: {expired}")),
+        agy_failed(2, T, "HTTP 401"),
+        step(2, T, "USER_INPUT", "USER_EXPLICIT"),
+    ] {
+        assert_eq!(reported(&[row.clone(), other]), None);
+    }
+    assert_eq!(antigravity_turn_failure(&format!("{row}\n{{")), None);
+}
+
+#[test]
 fn antigravity_transient_failures_are_counted_and_ordinary_failures_wait() {
     let dropped = "Service error: UNAVAILABLE (code 503): service temporarily unavailable";
     let interrupted = "The stream was interrupted. Please continue the conversation.";

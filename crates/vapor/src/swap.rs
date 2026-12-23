@@ -4600,9 +4600,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 None => !warning,
             };
             let can_confirm_log = active.provider == ProviderKind::Codex
-                || (active.provider == ProviderKind::Claude
-                    && view.at_empty_prompt
-                    && failures.child_pid.is_some());
+                || (view.at_empty_prompt && failures.child_pid.is_some());
             let transcript_limit = if can_confirm_log
                 && untouched
                 && screen_limit.is_none()
@@ -4835,6 +4833,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     _ => None,
                 };
                 if active.provider == ProviderKind::Antigravity
+                    && !sign_in_expired
                     && agy_limit.writer_seen
                     && !active_conversation
                         .as_deref()
@@ -4963,6 +4962,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
 
                 if active.provider == ProviderKind::Antigravity
+                    && !sign_in_expired
                     && action == stage::HandoffAction::Resume
                     && turns.retry
                     && !active.skip_handoff
@@ -5105,7 +5105,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .codex_limit
                             .map(|c| c.seen_ms / 1000)
                             .unwrap_or_else(now_secs),
-                        ProviderKind::Antigravity if agy_limit.seen_ms > 0 => {
+                        ProviderKind::Antigravity if !sign_in_expired && agy_limit.seen_ms > 0 => {
                             agy_limit.seen_ms / 1000
                         }
                         _ => now_secs(),
@@ -5138,6 +5138,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         account_id: active.account.id.clone(),
                         provider: active.provider,
                         reason: if active.provider == ProviderKind::Antigravity
+                            && !sign_in_expired
                             && active
                                 .screen
                                 .antigravity_limit()
@@ -9019,7 +9020,7 @@ impl BeforeSwap {
                     active.native_dialog_progress == self.dialog_progress
                         && active.transcript_limit_frame()
                         && transcript_confirmed
-                        && (active.provider != ProviderKind::Claude || check_view.at_empty_prompt)
+                        && (active.provider == ProviderKind::Codex || check_view.at_empty_prompt)
                         && check_view.dialog.is_none()
                         && active.screen.drawn_since_resize()
                         && !at_work(check_view.classification)
@@ -9639,7 +9640,9 @@ impl FailureReader {
                 }
             }
             ProviderKind::Codex => {}
-            ProviderKind::Antigravity => return None,
+            // Quota still requires the visible notice and its error ID.
+            ProviderKind::Antigravity if failure.kind != FailureKind::SignInExpired => return None,
+            ProviderKind::Antigravity => {}
         }
         Some(failure)
     }
@@ -9649,6 +9652,15 @@ impl FailureReader {
     /// authorize stopping the active client.
     fn verifies(&self, path: Option<&Path>, expected_id: &str) -> bool {
         let Some(path) = path else { return false };
+        // Both callers check the Antigravity writer. A newer step may
+        // already be in its full log while the preview still ends in an error.
+        if self.provider == ProviderKind::Antigravity
+            && !stage::TranscriptRevision::read(path).is_ok_and(|revision| {
+                vapor_providers::completed_turn::antigravity_retry_current(&revision)
+            })
+        {
+            return false;
+        }
         if self.provider == ProviderKind::Claude
             && self.named_claude_path().as_deref() != Some(path)
         {

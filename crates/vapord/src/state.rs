@@ -410,11 +410,14 @@ struct DaemonStateInner {
 }
 
 fn expired_sign_in(provider: ProviderKind, reason: &str) -> bool {
-    use vapor_providers::interrupted::{CLAUDE_SIGN_IN_EXPIRED, CODEX_SIGN_IN_EXPIRED};
+    use vapor_providers::interrupted::{
+        ANTIGRAVITY_SIGN_IN_EXPIRED, CLAUDE_SIGN_IN_EXPIRED, CODEX_SIGN_IN_EXPIRED,
+    };
     matches!(
         (provider, reason),
         (ProviderKind::Claude, CLAUDE_SIGN_IN_EXPIRED)
             | (ProviderKind::Codex, CODEX_SIGN_IN_EXPIRED)
+            | (ProviderKind::Antigravity, ANTIGRAVITY_SIGN_IN_EXPIRED)
     )
 }
 

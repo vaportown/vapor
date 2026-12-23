@@ -1521,6 +1521,10 @@ exit 8
         antigravity_quota_to_codex(AgyTurn::LateHistory, b"");
     }
 
+    fn real_pty_antigravity_moves_when_its_sign_in_expires() {
+        agy_notice_to_codex(AgyTurn::SignInExpired, b"", samples::ANTIGRAVITY_IDLE);
+    }
+
     /// Type as soon as the notice appears. The client reads the bytes before
     /// painting the idle editor, with no echo of the draft yet.
     struct TypeAtNotice {
@@ -1558,6 +1562,7 @@ exit 8
 
     enum AgyTurn {
         Interrupted,
+        SignInExpired,
         RecapOnly,
         Completed,
         ShortAnswer,
@@ -1640,6 +1645,7 @@ exit 8
             || matches!(
                 turn,
                 AgyTurn::Completed
+                    | AgyTurn::SignInExpired
                     | AgyTurn::ShortAnswer
                     | AgyTurn::QuotaAfterShortAnswer
                     | AgyTurn::FullAnswerFirst
@@ -1679,6 +1685,13 @@ exit 8
         };
         let log = if late || writer.is_empty() {
             String::new()
+        } else if matches!(turn, AgyTurn::SignInExpired) {
+            format!(
+                r#"{writer}
+stamp=$({STAMP})
+printf '{{"step_index":1,"created_at":"%s","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"private request"}}\n' "$stamp" >&3
+printf '{{"step_index":2,"created_at":"%s","type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":"authentication expired; please sign in again"}}\n' "$stamp" >&3"#
+            )
         } else if full_writer
             || matches!(
                 turn,
@@ -1927,7 +1940,10 @@ perl -MTime::HiRes=sleep -e '
             vapor_providers::stage::is_recap_prompt(&prompt),
             !matches!(
                 turn,
-                AgyTurn::Interrupted | AgyTurn::LateHistory | AgyTurn::PreviewCatchesUp
+                AgyTurn::Interrupted
+                    | AgyTurn::SignInExpired
+                    | AgyTurn::LateHistory
+                    | AgyTurn::PreviewCatchesUp
             )
         );
         assert!(prompt.contains(&bundle.handoff_id));
@@ -1937,6 +1953,12 @@ perl -MTime::HiRes=sleep -e '
             vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
         );
         let events = events.lock().unwrap();
+        if matches!(turn, AgyTurn::SignInExpired) {
+            assert!(events.iter().any(|event| matches!(event,
+                PoolEvent::LimitHit { reason, .. }
+                    if reason == vapor_providers::interrupted::ANTIGRAVITY_SIGN_IN_EXPIRED
+            )));
+        }
         assert_eq!(
             events
                 .iter()
@@ -10907,6 +10929,7 @@ exit 8
         real_pty_antigravity_quota_redraw_after_log_progress_cannot_retry_the_old_refusal,
         real_pty_antigravity_quota_late_writer_with_new_work_keeps_the_original,
         real_pty_antigravity_quota_late_writer_with_older_work_can_switch,
+        real_pty_antigravity_moves_when_its_sign_in_expires,
         real_pty_gemini_limit_tries_available_opus_in_the_same_conversation,
         real_pty_gemini_limit_wraps_the_full_opus_command_in_54_columns,
         real_pty_gemini_limit_yields_when_the_original_logs_work_during_the_lookup,
