@@ -306,6 +306,7 @@ fn reading(account: &Account) -> ClaudeUsageReport {
     }
 }
 
+// [limit.claim]
 #[test]
 fn a_reset_is_for_the_moment_before_the_limit_or_before_it_ends() {
     // Thursday, 17 December 2026, 3pm UTC.
@@ -405,6 +406,7 @@ async fn a_page_without_an_offer_waits_an_hour() {
     assert_eq!((scene.presses(), scene.used().await), (1, 0));
 }
 
+// [limit.claim]
 #[tokio::test(start_paused = true)]
 async fn vapor_uses_a_reset_just_before_the_limit() {
     let scene = Scene::new(9_800).await;
@@ -619,7 +621,8 @@ fn the_last_call_can_come_before_the_next_retry() {
     assert_eq!(retry_at(last, Some(end), TRY_AGAIN), last + TRY_AGAIN);
 }
 
-// [usage.actions] A reset that nobody uses is lost, so in its last hour a small share is enough.
+// [limit.claim] [usage.actions]
+/// A reset that nobody uses is lost, so in its last hour a small share is enough.
 #[tokio::test(start_paused = true)]
 async fn a_free_reset_is_used_before_it_is_lost() {
     for (used, minutes, presses) in [(1_000, 50, 1), (1_000, 70, 0), (0, 50, 0)] {
@@ -637,7 +640,7 @@ async fn a_free_reset_is_used_before_it_is_lost() {
     }
 }
 
-// [usage.actions] The button can be disabled from the first time Vapor sees it.
+// [limit.claim] [usage.actions] The button can be disabled from the first time Vapor sees it.
 #[tokio::test(start_paused = true)]
 async fn a_disabled_reset_gets_one_reminder_at_the_last_call() {
     let scene = Scene::new(4_000).await;
