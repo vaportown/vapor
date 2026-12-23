@@ -662,6 +662,8 @@ impl AutoFollowup {
                         return FollowupAction::Paste { bytes, line };
                     }
                     self.turn_seen = false;
+                    // If this one is refused, the next look that tries it comes later.
+                    paste.enter_due = seen.now + self.pace.enter_delay;
                     paste.step = PasteStep::Started {
                         until: Some(seen.now + self.pace.answer_grace),
                         sent_ms: seen.now_ms,
@@ -2138,6 +2140,8 @@ mod tests {
         for _ in 0..3 {
             af.written(refused());
             assert!(af.typing() && !af.submitted());
+            assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Nothing);
+            f.seen.now += fast_pace().enter_delay;
             assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Enter);
         }
         // No time is over for words that stand in the editor, only for words that never came.
