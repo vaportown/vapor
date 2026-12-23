@@ -2892,6 +2892,82 @@ fn a_hidden_client_keeps_its_question_while_the_service_is_away() {
     }
 }
 
+/// After a passing error a session waits up to half an hour for its next try, and the service
+/// can restart in that time. Only the person's own change of the setting ends the wait.
+#[test]
+fn a_waiting_retry_and_a_question_outlive_a_service_that_was_away() {
+    use crate::autopilot::LeftToPerson::Disabled;
+    use vapor_providers::interrupted::{FailureKind, TurnFailure};
+    for by_person in [false, true] {
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        let now = Instant::now();
+        pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
+        let question = AccountCopyQuestion {
+            stage: vapor_vt::AccountCopyStage::OtherAccount,
+            login: "user@example.com".into(),
+            selected: 2,
+            accept: 2,
+            choice_count: 3,
+        };
+        pty.answer_copy(now, Some(&question), None);
+        let mut answerer = FolderAnswerer::new(true, Vec::new(), now, pace);
+
+        let failed_at = 60_000;
+        let look = |retry: &mut Continuation, secs: u64, working: bool| {
+            let seen = Observed {
+                now: now + Duration::from_secs(secs),
+                now_ms: failed_at + secs * 1_000,
+                at_empty_prompt: !working,
+                working,
+                last_typed_ms: None,
+                clear_to_submit: !working,
+            };
+            let failure = TurnFailure {
+                id: "failure".into(),
+                kind: FailureKind::Transient,
+                at_ms: failed_at,
+                summary: "API error: overloaded".into(),
+                recent: 1,
+            };
+            retry.tick(seen, &TermModes::default(), &mut || Some(failure.clone()))
+        };
+        let mut retry = Continuation::new(true, 1);
+        for (secs, working) in [(0, true), (1, false), (4, false)] {
+            assert_eq!(look(&mut retry, secs, working), ContinueAction::Nothing);
+        }
+        assert!(!retry.is_quiet(), "the next try waits for its time");
+
+        let gate = SessionApproval::new(true);
+        let mut earlier = gate.current();
+        for back in [false, true] {
+            if back || by_person {
+                gate.set_enabled(back);
+            } else {
+                gate.disconnected();
+            }
+            let policy = gate.current();
+            let copier = &mut pty.copier;
+            end_if_person_changed(
+                policy,
+                earlier,
+                failed_at + 5_000,
+                &mut retry,
+                &mut answerer,
+                copier,
+            );
+            earlier = policy;
+        }
+        let (typed, left) = if by_person {
+            (ContinueAction::Nothing, Some(Disabled))
+        } else {
+            let sentence = CONTINUE_PROMPT.as_bytes().to_vec();
+            (ContinueAction::Type(sentence), None)
+        };
+        assert_eq!(look(&mut retry, 60, false), typed);
+        assert_eq!(pty.copier.left_to_person(), left);
+    }
+}
+
 /// In a pane that the person sees, a key that stayed back goes out only if they haven't typed.
 #[test]
 fn a_key_that_stayed_back_waits_for_the_output_and_never_follows_the_person() {
