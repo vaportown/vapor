@@ -1,0 +1,635 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! One set of instructions and tools for all of a person's logins of a client.
+//!
+//! The folder of a login that shares has links to the files of the person's first login. The
+//! clients also write through them, so a permission rule that the person gives in one login
+//! counts in every one. What the login had before stands beside the links in `before-sharing`,
+//! and [`undo`] brings it back. Nothing of a login is ever deleted.
+//!
+//! Sign-ins, histories, and conversations stay with each login.
+
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, TryLockError};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use toml_edit::{Document, Item};
+use vapor_os::private_file;
+use vapor_proto::{AccountRecord, ProviderKind, Sharing};
+
+use crate::claude_auth::same_folder;
+
+#[cfg(test)]
+mod tests;
+
+/// Has what the login had before it shared.
+const BEFORE: &str = "before-sharing";
+/// Has what appeared in the login while it shared and stood in the way.
+const WHILE: &str = "while-sharing";
+const SKILLS: &str = "skills";
+const PLUGINS: &str = "plugins";
+
+/// Another start on the same login does the same work, which takes a moment.
+const WAIT: Duration = Duration::from_secs(2);
+/// A larger file, or a deeper folder, counts as the login's own without being compared.
+const LARGEST: u64 = 1024 * 1024;
+const DEEPEST: usize = 6;
+
+struct Places {
+    /// Linked also while the first login has none. The clients write these, and whoever writes
+    /// first writes for every login.
+    always: &'static [&'static str],
+    /// Linked while the first login has them. Codex warns about a link to a hooks file that
+    /// isn't there, and it can't make a folder through a link.
+    others: &'static [&'static str],
+}
+
+static CLAUDE: Places = Places {
+    always: &["CLAUDE.md", "keybindings.json", "settings.json"],
+    others: &[
+        "agents",
+        "commands",
+        "hooks",
+        "output-styles",
+        "rules",
+        "themes",
+        "workflows",
+    ],
+};
+
+static CODEX: Places = Places {
+    always: &["AGENTS.md", "config.toml"],
+    others: &[
+        "AGENTS.override.md",
+        "agents",
+        "hooks",
+        "hooks.json",
+        "prompts",
+        "rules",
+    ],
+};
+
+/// Every login of Antigravity uses the files in `~/.gemini`.
+static ANTIGRAVITY: Places = Places {
+    always: &[],
+    others: &[],
+};
+
+/// Settings of Codex that name a file. It looks for a relative name in the login's own folder,
+/// and it doesn't start without the first one.
+const NAMED_FILES: [&str; 3] = [
+    "model_instructions_file",
+    "experimental_compact_prompt_file",
+    "model_catalog_json",
+];
+
+/// Plugins that Codex gets from the account itself.
+const ACCOUNT_MARKETPLACES: [&str; 4] = [
+    "openai-curated-remote",
+    "created-by-me-remote",
+    "workspace-directory",
+    "workspace-shared-with-me",
+];
+
+/// What a login has that the first login lacks or has differently.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Own {
+    /// Names below the login's folder, such as `CLAUDE.md` and `skills/review`.
+    pub names: Vec<String>,
+    /// Whether some of them tell the agent how to work, and not only which tools it has.
+    pub instructions: bool,
+    /// Whether Claude Code wrote down what it learned in this login.
+    pub memory: bool,
+}
+
+impl Own {
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && !self.memory
+    }
+}
+
+/// The folder whose instructions and tools the logins of `client` share. That is the person's
+/// own one, `~/.claude` or `~/.codex`, unless its login stands alone.
+///
+/// `rows` are the logins on this computer without the one that asks.
+pub fn source(rows: &[AccountRecord], client: ProviderKind, home: &Path) -> Option<PathBuf> {
+    let usual = home.join(match client {
+        ProviderKind::Claude => ".claude",
+        ProviderKind::Codex => ".codex",
+        ProviderKind::Antigravity => return None,
+    });
+    let made_by_vapor = home.join(".config/vapor/profiles");
+    let rows = rows.iter().filter(|row| row.provider == client);
+    let rows = rows.map(|row| {
+        let folder = match row.config_dir.as_deref() {
+            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+            _ => usual.clone(),
+        };
+        (row.sharing(), same_folder(&folder, &usual), folder)
+    });
+    let rows: Vec<_> = rows.collect();
+    // The person's instructions stay there when they take the first login out of Vapor.
+    let is_left = usual.is_dir() && !rows.iter().any(|(_, is_usual, _)| *is_usual);
+    let left = is_left.then(|| (3, usual.clone()));
+    let together = rows
+        .into_iter()
+        .filter_map(|(sharing, is_usual, folder)| match sharing {
+            Sharing::Separate => None,
+            _ if is_usual => Some((0, usual.clone())),
+            Sharing::With(from) => Some((1, from.into())),
+            _ if folder.starts_with(&made_by_vapor) => Some((4, folder)),
+            _ => Some((2, folder)),
+        });
+    let first = together.chain(left).min_by_key(|(rank, _)| *rank);
+    first.map(|(_, folder)| folder)
+}
+
+/// Makes the login in `folder` use the instructions and tools of the one in `from`. What it has
+/// of its own goes aside first. After a failure it has its own things back.
+pub fn share(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()> {
+    let login = Login::new(client, folder, from);
+    if login.is_same() {
+        return Ok(());
+    }
+    fs::read_dir(from)?;
+    let _lock = login.lock()?;
+    login.link_all(true).inspect_err(|_| {
+        let _ = login.give_back();
+    })
+}
+
+/// Links what the first login got since the last time. What the other login has of its own
+/// stays, except for settings that a client wrote in place of the link: rules that the person
+/// adds in the first login would not count there any more.
+pub fn refresh(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()> {
+    let login = Login::new(client, folder, from);
+    if login.is_same() || !from.is_dir() {
+        return Ok(());
+    }
+    let _lock = login.lock()?;
+    login.link_all(false)
+}
+
+/// Takes the links away, and brings back what the login had before it shared.
+pub fn undo(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()> {
+    let login = Login::new(client, folder, from);
+    if login.is_same() {
+        return Ok(());
+    }
+    let _lock = login.lock()?;
+    login.give_back()
+}
+
+/// What the login in `folder` has of its own. A login that shares can have something, too, when
+/// a client or the person put a file in place of a link.
+pub fn own(client: ProviderKind, folder: &Path, from: &Path) -> Own {
+    let login = Login::new(client, folder, from);
+    if login.is_same() {
+        return Own::default();
+    }
+    let mut own = Own {
+        memory: client == ProviderKind::Claude && login.has_memory(),
+        ..Own::default()
+    };
+    for place in login.places() {
+        if place.starts_with(PLUGINS)
+            || login.usable(&place) != Some(true)
+            || login.leads_there(&place)
+            || !login.is_own(&place)
+        {
+            continue;
+        }
+        own.instructions |= match client {
+            ProviderKind::Claude => place == Path::new("CLAUDE.md") || place.starts_with("rules"),
+            _ => place == Path::new("AGENTS.md") || place == Path::new("AGENTS.override.md"),
+        };
+        own.names.push(place.display().to_string());
+    }
+    own
+}
+
+/// A login, and the folder whose instructions and tools it uses.
+struct Login<'a> {
+    client: ProviderKind,
+    folder: &'a Path,
+    from: &'a Path,
+}
+
+impl<'a> Login<'a> {
+    fn new(client: ProviderKind, folder: &'a Path, from: &'a Path) -> Self {
+        Self {
+            client,
+            folder,
+            from,
+        }
+    }
+
+    fn known(&self) -> &'static Places {
+        match self.client {
+            ProviderKind::Claude => &CLAUDE,
+            ProviderKind::Codex => &CODEX,
+            ProviderKind::Antigravity => &ANTIGRAVITY,
+        }
+    }
+
+    /// Whether there is nothing to link.
+    fn is_same(&self) -> bool {
+        self.client == ProviderKind::Antigravity || same_folder(self.folder, self.from)
+    }
+
+    /// Two programs must not move the same files at once. The lock is on the login's folder, so
+    /// it leaves no file there.
+    fn lock(&self) -> io::Result<File> {
+        let folder = File::open(self.folder)?;
+        let until = Instant::now() + WAIT;
+        loop {
+            match folder.try_lock() {
+                Ok(()) => return Ok(folder),
+                Err(TryLockError::Error(e)) => return Err(e),
+                Err(TryLockError::WouldBlock) if Instant::now() >= until => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "another program is changing this login",
+                    ));
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    /// Everything in either folder that the logins can have in common, as paths below it.
+    fn places(&self) -> BTreeSet<PathBuf> {
+        let known = self.known();
+        let known = known.always.iter().chain(known.others);
+        let mut places: BTreeSet<PathBuf> = known.map(PathBuf::from).collect();
+        for folder in [self.from, self.folder] {
+            for skill in names(&folder.join(SKILLS)) {
+                // Claude Code keeps the skills of the claude.ai account in `synced`. Codex has
+                // its own in `.system`.
+                let is_synced = self.client == ProviderKind::Claude && skill == "synced";
+                if !is_synced && !skill.to_string_lossy().starts_with('.') {
+                    places.insert(Path::new(SKILLS).join(skill));
+                }
+            }
+        }
+        if self.client == ProviderKind::Codex {
+            places.extend(profiles(self.folder));
+            places.extend(profiles(self.from));
+            places.extend(self.named_in_settings());
+        }
+        places
+    }
+
+    /// The files and plugins that Codex looks for because its settings name them.
+    fn named_in_settings(&self) -> Vec<PathBuf> {
+        let mut places = Vec::new();
+        for file in profiles(self.from).chain(["config.toml".into()]) {
+            let text = fs::read_to_string(self.from.join(file)).unwrap_or_default();
+            let Ok(settings) = Document::parse(text) else {
+                continue;
+            };
+            let files = NAMED_FILES.iter().filter_map(|key| settings.get(key));
+            places.extend(files.filter_map(|file| beside_settings(file.as_str()?)));
+            let Some(plugins) = settings.get(PLUGINS).and_then(Item::as_table_like) else {
+                continue;
+            };
+            for (plugin, _) in plugins.iter() {
+                if let Some((name, marketplace)) = plugin.rsplit_once('@')
+                    && !ACCOUNT_MARKETPLACES.contains(&marketplace)
+                {
+                    places.push(PathBuf::from_iter([PLUGINS, "cache", marketplace, name]));
+                }
+            }
+        }
+        places.retain(|place| is_inside(place));
+        places
+    }
+
+    fn link_all(&self, everything: bool) -> io::Result<()> {
+        let skills = Path::new(SKILLS);
+        let is_link = self.folder.join(skills).is_symlink();
+        if everything && is_link && !self.leads_there(skills) {
+            self.put_aside(skills, BEFORE)?;
+        }
+        let mut result = Ok(());
+        for place in self.places() {
+            let linked = self.link(&place, everything);
+            result = result.and(linked);
+        }
+        result
+    }
+
+    fn link(&self, place: &Path, everything: bool) -> io::Result<()> {
+        let (here, there) = (self.folder.join(place), self.from.join(place));
+        let mut above = place.ancestors().skip(1);
+        // Behind a link the folder is somebody else's.
+        if above.any(|above| self.folder.join(above).is_symlink() && above != Path::new("")) {
+            return Ok(());
+        }
+        let Some(usable) = self.usable(place) else {
+            return Ok(());
+        };
+        let ours = self.is_ours(place);
+        let taken = !ours && is_there(&here);
+        let plugin = place.starts_with(PLUGINS);
+        let always = self
+            .known()
+            .always
+            .iter()
+            .any(|name| place == Path::new(name));
+        if !usable || !always && !there.exists() {
+            return match () {
+                () if ours => fs::remove_file(&here),
+                () if taken && usable && everything && !plugin => self.put_aside(place, BEFORE),
+                () => Ok(()),
+            };
+        }
+        if ours || plugin && taken || self.leads_there(place) {
+            return Ok(());
+        }
+        let replaced = is_settings(place) && there.exists();
+        if taken && !everything && !replaced && self.is_own(place) {
+            // Half of one skill and half of another would be neither.
+            if !place.starts_with(SKILLS) && is_folder(&here) {
+                for name in names(&there) {
+                    self.link(&place.join(name), false)?;
+                }
+            }
+            return Ok(());
+        }
+        if taken {
+            self.put_aside(place, if everything { BEFORE } else { WHILE })?;
+        }
+        make_parent(&here)?;
+        match private_file::link(&there, &here) {
+            // The client made one just now. The next start sorts it out.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            linked => linked,
+        }
+    }
+
+    /// Whether another login can use what the first one has at `place`. Settings that name an
+    /// account, a key, or another service stay with their login. `None` when they can't be
+    /// read, for example because somebody is writing them.
+    fn usable(&self, place: &Path) -> Option<bool> {
+        if !is_settings(place) {
+            return Some(true);
+        }
+        let text = match fs::read_to_string(self.from.join(place)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(true),
+            Err(_) => return None,
+        };
+        if text.trim().is_empty() {
+            return Some(true);
+        }
+        match self.client {
+            ProviderKind::Claude => claude_names_account(&text),
+            _ => codex_names_account(&text),
+        }
+        .map(|names_account| !names_account)
+    }
+
+    /// Whether `place` has the link that [`share`] makes.
+    fn is_ours(&self, place: &Path) -> bool {
+        let link = fs::read_link(self.folder.join(place));
+        link.is_ok_and(|target| target == self.from.join(place))
+    }
+
+    /// Whether both logins have one thing at `place`, over whatever links the person made. A
+    /// link in the first login can also lead to the other one, which then has the original.
+    fn leads_there(&self, place: &Path) -> bool {
+        let Ok(there) = self.from.join(place).canonicalize() else {
+            return false;
+        };
+        let here = self.folder.join(place).canonicalize();
+        here.is_ok_and(|here| here == there)
+            || (self.folder.canonicalize()).is_ok_and(|folder| there.starts_with(folder))
+    }
+
+    fn is_own(&self, place: &Path) -> bool {
+        let here = self.folder.join(place);
+        !is_covered(&here, &self.from.join(place), DEEPEST)
+            && !(is_settings(place)
+                && fs::read_to_string(&here).is_ok_and(|text| says_nothing(self.client, &text)))
+    }
+
+    /// Whether this login has files that Claude Code wrote for itself in some project.
+    fn has_memory(&self) -> bool {
+        names(&self.folder.join("projects"))
+            .into_iter()
+            .any(|project| {
+                let place = Path::new("projects").join(project).join("memory");
+                !names(&self.folder.join(&place)).is_empty() && !self.leads_there(&place)
+            })
+    }
+
+    /// Moves what is at `place` to the first free name, so that nothing is overwritten.
+    fn put_aside(&self, place: &Path, aside: &str) -> io::Result<()> {
+        let mut to = self.folder.join(aside).join(place);
+        let mut number = 1;
+        while is_there(&to) {
+            number += 1;
+            to = self.folder.join(format!("{aside}-{number}")).join(place);
+        }
+        make_parent(&to)?;
+        fs::rename(self.folder.join(place), to)
+    }
+
+    fn give_back(&self) -> io::Result<()> {
+        if self.client == ProviderKind::Codex {
+            for place in self.named_in_settings() {
+                self.unlink(&place)?;
+            }
+        }
+        self.unlink_below(Path::new(""))?;
+        self.bring_back(Path::new(""))
+    }
+
+    fn unlink(&self, place: &Path) -> io::Result<()> {
+        match self.is_ours(place) {
+            true => fs::remove_file(self.folder.join(place)),
+            false => Ok(()),
+        }
+    }
+
+    fn unlink_below(&self, place: &Path) -> io::Result<()> {
+        for name in names(&self.folder.join(place)) {
+            let place = place.join(name);
+            self.unlink(&place)?;
+            let depth = place.iter().count();
+            let can_have_links = match place.iter().next().and_then(OsStr::to_str) {
+                Some(SKILLS) => depth == 1,
+                Some(PLUGINS) => depth < 4,
+                Some(top) => self.known().others.contains(&top),
+                None => false,
+            };
+            if can_have_links && is_folder(&self.folder.join(&place)) {
+                self.unlink_below(&place)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bring_back(&self, place: &Path) -> io::Result<()> {
+        let before = self.folder.join(BEFORE);
+        for name in names(&before.join(place)) {
+            let place = place.join(name);
+            let (kept, here) = (before.join(&place), self.folder.join(&place));
+            let is_skill = place.starts_with(SKILLS) && place != Path::new(SKILLS);
+            if !is_skill && is_folder(&kept) && is_folder(&here) {
+                self.bring_back(&place)?;
+                continue;
+            }
+            if is_there(&here) {
+                self.put_aside(&place, WHILE)?;
+            }
+            make_parent(&here)?;
+            fs::rename(kept, here)?;
+        }
+        // This removes only an empty folder.
+        let _ = fs::remove_dir(before.join(place));
+        Ok(())
+    }
+}
+
+/// Whether the clients also write this file themselves.
+fn is_settings(place: &Path) -> bool {
+    place == Path::new("settings.json") || place == Path::new("config.toml") || is_profile(place)
+}
+
+/// Whether this is one of Codex's `<name>.config.toml` files.
+fn is_profile(place: &Path) -> bool {
+    let name = place.to_str().filter(|name| !name.contains('/'));
+    name.is_some_and(|name| name.ends_with(".config.toml"))
+}
+
+fn profiles(folder: &Path) -> impl Iterator<Item = PathBuf> {
+    let names = names(folder).into_iter().map(PathBuf::from);
+    names.filter(|name| is_profile(name))
+}
+
+/// The place of a file that Codex's settings name without a full path.
+fn beside_settings(file: &str) -> Option<PathBuf> {
+    let file = Path::new(file);
+    let full = file.is_absolute() || file.starts_with("~");
+    (!full).then(|| file.strip_prefix(".").unwrap_or(file).to_owned())
+}
+
+/// Whether a path that the client's settings name stays inside the login's folder.
+fn is_inside(place: &Path) -> bool {
+    let mut parts = place.components();
+    place != Path::new("") && parts.all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// Whether the name is taken, also by a link that leads nowhere.
+fn is_there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+/// Whether `path` is a folder itself, and no link to one.
+fn is_folder(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|at| at.is_dir())
+}
+
+fn make_parent(path: &Path) -> io::Result<()> {
+    match path.parent().filter(|parent| !parent.exists()) {
+        Some(parent) => private_file::create_dir(parent, true),
+        None => Ok(()),
+    }
+}
+
+fn names(folder: &Path) -> Vec<OsString> {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    let names = entries.map(|entry| entry.file_name());
+    // The Finder leaves this one in each folder that somebody opens.
+    names.filter(|name| name != ".DS_Store").collect()
+}
+
+/// Whether `here` holds nothing that `there` lacks.
+fn is_covered(here: &Path, there: &Path, depth: usize) -> bool {
+    let at = match here.metadata() {
+        Ok(at) => at,
+        Err(e) => return e.kind() == io::ErrorKind::NotFound,
+    };
+    if at.is_dir() {
+        let names = names(here);
+        return fs::read_dir(here).is_ok()
+            && (names.is_empty() || depth > 0)
+            && (names.iter())
+                .all(|name| is_covered(&here.join(name), &there.join(name), depth - 1));
+    }
+    at.is_file()
+        && at.len() <= LARGEST
+        && fs::read(here).is_ok_and(|text| {
+            text.trim_ascii().is_empty() || fs::read(there).is_ok_and(|other| other == text)
+        })
+}
+
+/// Whether settings hold only what the client writes there by itself: the model, the look, and
+/// which folders the person trusts.
+fn says_nothing(client: ProviderKind, text: &str) -> bool {
+    if client == ProviderKind::Claude {
+        let settings = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text);
+        return settings.is_ok_and(|settings| {
+            settings.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "$schema" | "effortLevel" | "model" | "modelSettings" | "theme" | "tui"
+                )
+            })
+        });
+    }
+    Document::parse(text).is_ok_and(|settings| {
+        settings.iter().all(|(key, value)| match key {
+            "model" | "model_reasoning_effort" | "notice" | "projects" | "tui" => true,
+            "cli_auth_credentials_store" => value.as_str() == Some("file"),
+            "hooks" => (value.as_table_like())
+                .is_some_and(|hooks| hooks.iter().all(|(key, _)| key == "state")),
+            _ => false,
+        })
+    })
+}
+
+/// Whether Claude Code's settings say who signs in, who pays, or which service answers. `None`
+/// when they can't be read.
+fn claude_names_account(text: &str) -> Option<bool> {
+    let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).ok()?;
+    Some(settings.iter().any(|(key, value)| match key.as_str() {
+        "apiKeyHelper" | "forceLoginGatewayUrl" | "forceLoginMethod" | "forceLoginOrgUUID" => true,
+        "env" => value.as_object().is_some_and(|variables| {
+            variables.keys().any(|name| {
+                crate::judge::API_KEY_VARS.contains(&name.as_str())
+                    || name == "ANTHROPIC_CUSTOM_HEADERS"
+                    || name == "CLAUDE_CODE_USE_FOUNDRY"
+            })
+        }),
+        _ => false,
+    }))
+}
+
+/// The same for Codex, in what counts at its start: the settings themselves and the profile that
+/// they choose.
+fn codex_names_account(text: &str) -> Option<bool> {
+    let settings = Document::parse(text).ok()?;
+    let profile = settings.get("profile").and_then(Item::as_str);
+    let profile = profile.and_then(|name| settings.get("profiles")?.get(name)?.as_table_like());
+    let chosen = profile.into_iter().flat_map(|profile| profile.iter());
+    Some(settings.iter().chain(chosen).any(|(key, value)| match key {
+        "chatgpt_base_url"
+        | "forced_chatgpt_workspace_id"
+        | "forced_login_method"
+        | "openai_base_url" => true,
+        "cli_auth_credentials_store" => value.as_str() != Some("file"),
+        "model_provider" => value.as_str() != Some("openai"),
+        // Codex would look for the file beside the other login's folder.
+        key if NAMED_FILES.contains(&key) => {
+            (value.as_str().and_then(beside_settings)).is_some_and(|file| !is_inside(&file))
+        }
+        _ => false,
+    }))
+}
