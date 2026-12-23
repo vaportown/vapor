@@ -12,7 +12,9 @@ use crate::link::FromDaemon;
 use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
 use crate::targets::{self, HOLD, Hit, Targets};
-use crate::view::{CHOICE, Code, Cx, Did, From, Key, Line, Part, Piece, Then, Tone, Which, wrap};
+use crate::view::{
+    CHOICE, Code, Cx, Did, From, Key, Line, Part, Piece, Then, Tone, Which, cut, wrap,
+};
 use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
 use vapor_proto::home::{Home, HomeEvent, HomeReply, HomeRequest, Outlook, Secs};
@@ -119,10 +121,10 @@ pub struct Screen {
     by_daemon: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Asked {
     part: usize,
-    find: bool,
+    request: HomeRequest,
 }
 
 impl Screen {
@@ -281,16 +283,15 @@ impl Screen {
                 head.retain(|l| l.key != CHOICE);
             }
         }
+        let width = usize::from(self.cx(Which::Prompt).width);
+        // A provider's error can be any length.
+        let most = (rows / 3).max(3);
         if let Some(said) = &self.said {
-            speak(&mut head, &said.words, self.cx(Which::Prompt).width);
+            speak(&mut head, few(&said.words, width, most));
         }
         if let Some(words) = &self.offline {
-            let width = usize::from(self.cx(Which::Prompt).width);
-            head.extend(
-                wrap(words, width, 0)
-                    .into_iter()
-                    .map(|row| Line::new("offline", vec![Piece::new(Tone::Low, row)])),
-            );
+            let line = |row| Line::new("offline", vec![Piece::new(Tone::Low, row)]);
+            head.extend(few(words, width, most).into_iter().map(line));
         }
 
         let used = 2 + head.len();
@@ -541,17 +542,17 @@ impl Screen {
     }
 
     fn reply(&mut self, number: u64, reply: HomeReply) {
-        let Some(asked) = self.asked.remove(&number) else {
+        let Some(Asked { part, request }) = self.asked.remove(&number) else {
             return;
         };
         (self.by_daemon, self.stale) = (true, true);
-        let cx = self.cx(self.which(asked.part));
-        let did = self.parts[asked.part].reply(reply, &self.home, &cx);
+        let cx = self.cx(self.which(part));
+        let did = self.parts[part].reply_to(&request, reply, &self.home, &cx);
         if let Did::And(Then::Say(words)) = did {
             self.say(words, self.ms + READ);
             self.keep_focus();
         } else {
-            self.done(asked.part, did);
+            self.done(part, did);
         }
     }
 
@@ -577,16 +578,21 @@ impl Screen {
         if let HomeRequest::Open { from, .. } = &mut request {
             *from = from.take().or_else(|| self.block.clone());
         }
-        let find = matches!(request, HomeRequest::FindClosed { .. });
-        if find {
+        let find = |r: &HomeRequest| matches!(r, HomeRequest::FindClosed { .. });
+        if find(&request) {
             // Only the newest search still matters.
-            self.asked.retain(|_, a| !(a.find && a.part == part));
+            self.asked
+                .retain(|_, a| !(a.part == part && find(&a.request)));
         }
         if matches!(request, HomeRequest::Start { .. }) {
             self.effects.push(Effect::Started);
         }
         self.asked_so_far += 1;
-        self.asked.insert(self.asked_so_far, Asked { part, find });
+        let asked = Asked {
+            part,
+            request: request.clone(),
+        };
+        self.asked.insert(self.asked_so_far, asked);
         self.effects.push(Effect::Ask(self.asked_so_far, request));
     }
 
@@ -644,9 +650,21 @@ impl Screen {
     }
 }
 
+/// The words in at most this many rows.
+fn few(words: &str, width: usize, most: usize) -> Vec<String> {
+    let mut rows = wrap(words, width, 0);
+    if rows.len() > most {
+        rows.truncate(most);
+        if let Some(last) = rows.last_mut() {
+            *last = cut(&format!("{last}…"), width);
+        }
+    }
+    rows
+}
+
 /// Puts words in the place of the choice line, or under the prompt when that is hidden.
-fn speak(head: &mut Vec<Line>, words: &str, width: u16) {
-    let rows = wrap(words, usize::from(width), 0)
+fn speak(head: &mut Vec<Line>, rows: Vec<String>) {
+    let rows = rows
         .into_iter()
         .map(|row| Line::new(CHOICE, vec![Piece::new(Tone::Text, row)]));
     match head.iter().position(|l| l.key == CHOICE) {

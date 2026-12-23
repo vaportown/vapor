@@ -14,6 +14,7 @@ mod local;
 mod login;
 mod loopback;
 mod prompt;
+mod task;
 mod wallet;
 
 use account::{Account, print_ledger};
@@ -40,19 +41,25 @@ const POLICY: &str = include_str!("opencode/policy.json");
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Action {
-    Status { json: bool },
+    Status {
+        json: bool,
+    },
     Setup(assist::Page),
     Handoff(assist::Source),
     Install,
     Login,
     Logout,
-    Models { all: bool },
+    Models {
+        all: bool,
+    },
     Usage,
     Credits,
     Budget(Option<Usd>),
     Resolve,
     Start(Option<String>),
     Local(Option<String>),
+    /// The session with this ID, in the pane that the daemon opened for it.
+    Task(String),
     Help,
 }
 
@@ -102,6 +109,7 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
         }),
         [flag, id] if flag == "--model" && valid_model(id) => Action::Start(Some(id.clone())),
         [flag, id] if flag == "--local" && local::valid(id) => Action::Local(Some(id.clone())),
+        [flag, id] if flag == "--task" && !id.is_empty() => Action::Task(id.clone()),
         [cmd, amount] if cmd == "budget" => Action::Budget(account::amount(amount)?),
         _ => return Err(USAGE.into()),
     };
@@ -174,6 +182,8 @@ fn choose(
 struct Profile {
     root: PathBuf,
     binary: PathBuf,
+    /// What OpenCode sends first.
+    prompt: Option<String>,
 }
 
 impl Profile {
@@ -237,6 +247,9 @@ impl Profile {
             .env(CHILD, "1")
             .env("OPENCODE_CONFIG_CONTENT", config.to_string())
             .arg("--standalone");
+        if let Some(prompt) = &self.prompt {
+            cmd.arg(format!("--prompt={prompt}"));
+        }
         cmd
     }
 }
@@ -288,6 +301,7 @@ fn profile(root: &Path, installing: bool) -> Result<Option<Profile>, String> {
     Ok(Some(Profile {
         root: root.join("managed"),
         binary,
+        prompt: None,
     }))
 }
 
@@ -303,7 +317,11 @@ fn describe(review: Review) {
     eprintln!("You approve tools. Vapor sends no follow-up prompts.");
 }
 
-async fn start_local(root: &Path, pin: Option<String>) -> Result<Option<Running>, String> {
+async fn start_local(
+    root: &Path,
+    pin: Option<String>,
+    prompt: Option<&str>,
+) -> Result<Option<Running>, String> {
     let Some(device) = local::select(pin.as_deref()).await? else {
         return Ok(None);
     };
@@ -320,9 +338,10 @@ async fn start_local(root: &Path, pin: Option<String>) -> Result<Option<Running>
     if !confirm("Start in this folder? [y/N]")? {
         return Ok(None);
     }
-    let Some(profile) = profile(root, false)? else {
+    let Some(mut profile) = profile(root, false)? else {
         return Ok(None);
     };
+    profile.prompt = prompt.map(str::to_owned);
     broker::start(profile, target).await.map(Some)
 }
 
@@ -331,6 +350,7 @@ async fn start_cloud(
     account: &Account,
     login: secrets::openrouter::Login,
     pin: Option<String>,
+    prompt: Option<&str>,
 ) -> Result<Option<Running>, String> {
     let router = account.router;
     let wallet = account.wallet.clone();
@@ -385,9 +405,10 @@ async fn start_cloud(
     if !confirm("Start in this folder? [y/N]")? {
         return Ok(None);
     }
-    let Some(profile) = profile(root, false)? else {
+    let Some(mut profile) = profile(root, false)? else {
         return Ok(None);
     };
+    profile.prompt = prompt.map(str::to_owned);
     broker::start(profile, target).await.map(Some)
 }
 
@@ -400,7 +421,7 @@ async fn setup(root: &Path, account: &Account) -> Result<Option<Running>, String
             return Ok(None);
         };
         match reply.to_ascii_lowercase().as_str() {
-            "l" => return start_local(root, None).await,
+            "l" => return start_local(root, None, None).await,
             "o" => break,
             "" | "q" => return Ok(None),
             _ => eprintln!("Choose l for Ollama, o for OpenRouter, or q to cancel."),
@@ -451,7 +472,7 @@ async fn connected(
         };
         next = match reply.to_ascii_lowercase().as_str() {
             "m" if next != Next::Review => {
-                return start_cloud(root, account, login, None).await;
+                return start_cloud(root, account, login, None, None).await;
             }
             "c" if next != Next::Review => {
                 opened_checkout = true;
@@ -481,7 +502,7 @@ async fn connected(
 
 pub(super) async fn prepare_tui() -> Option<Running> {
     eprintln!("Starting OpenCode closes this workspace.\nCancel to keep your draft.");
-    match personal(Action::Start(None)).await {
+    match personal(Action::Start(None), None).await {
         Ok(running) => running,
         Err(message) => {
             eprintln!("{message}");
@@ -534,6 +555,7 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
         Action::Status { json } => return assist::status(json),
         Action::Setup(page) => return assist::setup(page),
         Action::Handoff(source) => return assist::handoff(source),
+        Action::Task(id) => return task::run(&id).await,
         Action::Install => {
             profile(&root()?, true)?;
             println!(
@@ -544,10 +566,10 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
         }
         _ => (),
     }
-    finish(personal(action).await?).await
+    finish(personal(action, None).await?).await
 }
 
-async fn personal(action: Action) -> Result<Option<Running>, String> {
+async fn personal(action: Action, prompt: Option<&str>) -> Result<Option<Running>, String> {
     crate::client::require_person_context("OpenCode")?;
     if !matches!(action, Action::Models { .. } | Action::Usage)
         && !(io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal())
@@ -568,8 +590,9 @@ async fn personal(action: Action) -> Result<Option<Running>, String> {
         | Action::Status { .. }
         | Action::Setup(_)
         | Action::Handoff(_)
+        | Action::Task(_)
         | Action::Install => unreachable!(),
-        Action::Local(id) => return start_local(root, id).await,
+        Action::Local(id) => return start_local(root, id, prompt).await,
         Action::Start(None) => return setup(root, &account).await,
         Action::Login => {
             if let Some(login) = account.connect().await? {
@@ -625,7 +648,7 @@ async fn personal(action: Action) -> Result<Option<Running>, String> {
                     account.credits(&login, checkout::open).await?;
                 }
                 Action::Start(Some(id)) => {
-                    return start_cloud(root, &account, login, Some(id)).await;
+                    return start_cloud(root, &account, login, Some(id), prompt).await;
                 }
                 _ => unreachable!(),
             }

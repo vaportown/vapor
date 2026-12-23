@@ -1,0 +1,275 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::home::sessions::tests::task;
+use serde_json::{Value, json};
+use vapor_proto::home::Effort;
+use vapor_proto::{
+    AccountReadiness, BasisPoints, ProviderKind, QuotaWindow, TaskOrigin, TaskState, UsageSnapshot,
+};
+
+/// A daemon with its own folder.
+struct Place(tempfile::TempDir, DaemonState);
+
+impl Place {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Self::daemon(&dir);
+        Self(dir, state)
+    }
+
+    fn daemon(dir: &tempfile::TempDir) -> DaemonState {
+        let path = dir.path().join("state/pool.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        DaemonState::new(Default::default(), Some(path), None).with_home_dir(dir.path().into())
+    }
+
+    async fn login(&self, id: &str, provider: ProviderKind, readiness: AccountReadiness) {
+        let login = AccountRecord {
+            facets: Default::default(),
+            id: AccountId(id.into()),
+            label: id.into(),
+            provider,
+            host_id: None,
+            pinned_host: None,
+            config_dir: Some(format!("/logins/{id}")),
+            readiness,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        self.1.upsert_account(login).await.unwrap();
+    }
+
+    /// Adds a Claude login whose week is used up until then.
+    async fn used_up(&self, id: &str, until: Secs) {
+        self.login(id, ProviderKind::Claude, AccountReadiness::Ready)
+            .await;
+        let now = DaemonState::now_secs();
+        let mut logins = logins(&self.1, now).into_iter();
+        let mut login = logins.find(|l| l.id.0 == id).unwrap();
+        login.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(until),
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        });
+        self.1.upsert_account(login).await.unwrap();
+    }
+
+    /// Writes what each login answered: its ID, a family, and the release.
+    fn answers(&self, answers: &[(&str, &str, &str)]) {
+        let mut lists = json!({});
+        for (login, family, release) in answers {
+            let answer = &mut lists[login];
+            if answer.is_null() {
+                *answer = json!({"folder": "", "program": "", "asked": 1, "read": 1, "offers": []});
+            }
+            let offer = json!({
+                "login": login, "family": family, "release": release, "efforts": ["high", "max"],
+            });
+            answer["offers"].as_array_mut().unwrap().push(offer);
+        }
+        self.write(".cache/vapor/models.json", &lists);
+    }
+
+    fn write(&self, name: &str, value: &Value) {
+        let file = self.0.path().join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, value.to_string()).unwrap();
+    }
+
+    /// The board in words: the client, then each model with its release and its room.
+    fn board(&self) -> Vec<String> {
+        let model = |m: &Model| {
+            let release = m.release.as_deref().unwrap_or("?");
+            format!("{} {release} {:?}", m.family.name(), m.room)
+        };
+        let rows = read(&self.1);
+        let row = |r: &ModelRow| {
+            let models: Vec<_> = r.models.iter().map(model).collect();
+            format!("{}: {}", r.client.name(), models.join(", "))
+        };
+        rows.iter().map(row).collect()
+    }
+}
+
+fn choice(family: Family, effort: Effort, folder: &str) -> Choice {
+    Choice {
+        target: Target::Model(family),
+        effort: Some(effort),
+        folder: Some(folder.into()),
+    }
+}
+
+#[tokio::test]
+async fn a_row_has_what_some_login_offers_at_its_newest_release() {
+    let place = Place::new();
+    assert!(read(&place.1).is_empty(), "nothing to pick without a login");
+
+    place
+        .login("claude:a", ProviderKind::Claude, AccountReadiness::Ready)
+        .await;
+    place
+        .login("claude:b", ProviderKind::Claude, AccountReadiness::Ready)
+        .await;
+    place.answers(&[
+        ("claude:a", "opus", "claude-opus-5-5"),
+        ("claude:b", "opus", "claude-opus-5-6"),
+        ("claude:b", "sonnet", "claude-sonnet-5"),
+    ]);
+    // Neither login offers Fable, so it isn't on the board.
+    let board = ["Claude: Opus claude-opus-5-6 Ready, Sonnet claude-sonnet-5 Ready"];
+    assert_eq!(place.board(), board);
+    let offers = launch(&place.1, Family::Opus).unwrap();
+    let logins: Vec<_> = offers.iter().map(|o| o.login.0.as_str()).collect();
+    assert_eq!(logins, ["claude:b", "claude:a"]);
+}
+
+#[tokio::test]
+async fn a_login_that_has_not_answered_offers_a_guess_without_a_name() {
+    let place = Place::new();
+    place
+        .login("codex:a", ProviderKind::Codex, AccountReadiness::Ready)
+        .await;
+    assert_eq!(
+        place.board(),
+        ["Codex: Astra ? Ready, Sol ? Ready, Terra ? Ready"]
+    );
+}
+
+#[tokio::test]
+async fn a_used_up_model_says_when_the_first_login_returns() {
+    let place = Place::new();
+    let now = DaemonState::now_secs();
+    let (soon, late) = (now + 3_600, now + 90_000);
+    place.used_up("claude:a", late).await;
+    place.used_up("claude:b", soon).await;
+    place.answers(&[
+        ("claude:a", "opus", "claude-opus-5-6"),
+        ("claude:b", "opus", "claude-opus-5-6"),
+        ("claude:c", "opus", "claude-opus-5-6"),
+    ]);
+    let board = format!("Claude: Opus claude-opus-5-6 UsedUp {{ until: Some({soon}) }}");
+    assert_eq!(place.board(), [board]);
+    let no = launch(&place.1, Family::Opus).unwrap_err();
+    assert_eq!(no, No::new(Refusal::UsedUp, "No login has room for Opus."));
+
+    // One login with room is enough.
+    place
+        .login("claude:c", ProviderKind::Claude, AccountReadiness::Ready)
+        .await;
+    assert_eq!(place.board(), ["Claude: Opus claude-opus-5-6 Ready"]);
+    assert_eq!(launch(&place.1, Family::Opus).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_signed_out_login_keeps_its_row_and_starts_nothing() {
+    let place = Place::new();
+    place
+        .login(
+            "claude:a",
+            ProviderKind::Claude,
+            AccountReadiness::SignedOut,
+        )
+        .await;
+    place.answers(&[("claude:a", "opus", "claude-opus-5-6")]);
+    assert_eq!(place.board(), ["Claude: Opus claude-opus-5-6 NoLogin"]);
+    let say = "No signed-in login offers Opus.";
+    let no = launch(&place.1, Family::Opus).unwrap_err();
+    assert_eq!(no, No::new(Refusal::SignedOut, say));
+}
+
+#[tokio::test]
+async fn opencode_has_a_row_once_the_person_set_it_up() {
+    let place = Place::new();
+    place
+        .login("claude:a", ProviderKind::Claude, AccountReadiness::Ready)
+        .await;
+    assert_eq!(read(&place.1).len(), 1);
+    place.write(
+        ".local/share/vapor-opencode/allowance.json",
+        &json!({"connection": {"kind": "test"}}),
+    );
+    let rows = read(&place.1);
+    assert_eq!(rows[1].client, Client::OpenCode);
+    let families: Vec<_> = rows[1].models.iter().map(|m| m.family).collect();
+    assert_eq!(families, [Family::Kimi, Family::DeepSeek, Family::Mistral]);
+    assert!(
+        rows[1]
+            .models
+            .iter()
+            .all(|m| m.room == Room::Ready && m.release.is_some())
+    );
+}
+
+#[tokio::test]
+async fn the_default_follows_the_logins_until_the_person_sets_one() {
+    let place = Place::new();
+    let default = |state: &DaemonState| choices(state).default;
+    assert_eq!(default(&place.1).target, Target::Model(Family::Opus));
+    place
+        .login("codex:a", ProviderKind::Codex, AccountReadiness::Ready)
+        .await;
+    assert_eq!(default(&place.1).target, Target::Model(Family::Sol));
+    assert_eq!(default(&place.1).effort, Some(Effort::High));
+
+    let astra = choice(Family::Astra, Effort::Max, "/src/api");
+    assert_eq!(
+        set_default(&place.1, astra.clone()).await,
+        Ok(HomeReply::Done)
+    );
+    place
+        .login("claude:a", ProviderKind::Claude, AccountReadiness::Ready)
+        .await;
+    // The daemon started again.
+    let again = Place::daemon(&place.0);
+    let want = Choice {
+        folder: None,
+        ..astra
+    };
+    assert_eq!(default(&again), want);
+}
+
+#[tokio::test]
+async fn a_start_is_the_first_recent_choice_and_folder_after_a_restart() {
+    let place = Place::new();
+    let mut old = task("old");
+    old.cwd = "/src/old".into();
+    old.host_id = Some(place.1.host_id().clone());
+    (old.state, old.origin) = (TaskState::Launching, TaskOrigin::Dispatch);
+    place.1.add_session(old).await.unwrap();
+    assert_eq!(last_folder(&place.1), "/src/old");
+
+    let sol = choice(Family::Sol, Effort::Xhigh, "/src/api");
+    started(&place.1, &sol);
+    started(&place.1, &choice(Family::Opus, Effort::High, "/src/site"));
+    let again = Place::daemon(&place.0);
+    again.reload_tasks();
+    let again = choices(&again);
+    let recent: Vec<_> = again.recent.iter().map(|c| c.target).collect();
+    let want = [Target::Model(Family::Opus), Target::Model(Family::Sol)];
+    assert_eq!(recent, want);
+    assert_eq!(again.folders, ["/src/site", "/src/api", "/src/old"]);
+}
+
+#[tokio::test]
+async fn a_new_person_starts_in_their_own_folder() {
+    let place = Place::new();
+    assert_eq!(last_folder(&place.1), place.0.path().to_string_lossy());
+}
+
+#[tokio::test]
+async fn a_damaged_file_costs_the_choices_and_nothing_else() {
+    let place = Place::new();
+    started(&place.1, &choice(Family::Sol, Effort::Xhigh, "/src/api"));
+    std::fs::write(file(&place.1).unwrap(), "{\"chosen\": tr").unwrap();
+    assert!(choices(&place.1).recent.is_empty());
+    started(&place.1, &choice(Family::Opus, Effort::High, "/src/api"));
+    assert_eq!(choices(&place.1).recent.len(), 1);
+}
