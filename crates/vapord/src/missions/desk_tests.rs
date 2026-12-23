@@ -2182,8 +2182,18 @@ fn a_worker_looks_on_every_client_before_accepting_less() {
         pick(&[ready(Family::Opus, Effort::High), neon], &[]),
         Family::Neon
     );
+    // The rows have Codex before Antigravity.
+    let gemini = ready(Family::Neon, Effort::Xhigh);
+    assert_eq!(pick(&[astra.clone(), gemini.clone()], &[]), Family::Astra);
+    // It never gets a smaller model, or less effort elsewhere, unless the person listed it.
+    let less = ready(Family::Astra, Effort::High);
+    assert_eq!(pick(&[less.clone(), gemini], &[]), Family::Neon);
+    assert_eq!(pick(&[less], &[]), Family::Opus);
     astra.models[0].room = vapor_proto::home::Room::UsedUp { until: None };
-    assert_eq!(pick(&[sonnet.clone(), astra], &[]), Family::Sonnet);
+    let rows = [sonnet.clone(), astra, ready(Family::Sol, Effort::Max)];
+    assert_eq!(pick(&rows, &[]), Family::Opus);
+    let listed = [Family::Opus, Family::Sonnet];
+    assert_eq!(pick(&rows, &listed), Family::Sonnet);
     // Waiting for Opus is the only choice the person left.
     assert_eq!(pick(&[sonnet], &[Family::Opus]), Family::Opus);
     let excluded = [
@@ -2213,7 +2223,17 @@ fn a_mission_names_a_login_billed_per_token() {
 fn a_weaker_worker_explains_itself_in_the_list_and_once_in_chat() {
     let mut bed = Bed::new();
     bed.stand.world().models = vec![ready(Family::Sonnet, Effort::Max)];
-    let id = bed.works("Uploads");
+    let id = bed.start("Uploads");
+    let listed = vapor_proto::missions::Edit {
+        models: Some(vec![Family::Opus, Family::Sonnet]),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &listed, Author::Person, None, bed.now())
+        .unwrap();
+    bed.clients([says("w1 has it.", bed.now() + DAY, hire())]);
+    bed.wait(120);
+    bed.wait(30);
     let worker = bed.worker(&id);
     assert_eq!(worker.model, Family::Sonnet);
     let task = bed

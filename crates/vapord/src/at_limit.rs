@@ -4,6 +4,7 @@
 //! What only the daemon knows about each login when a session is at its limit: how many sessions
 //! work there, and the free reset that Vapor may claim or is claiming.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use vapor_core::lease::{LeaseSelection, PoolLedger};
@@ -58,10 +59,10 @@ impl DaemonState {
         }
     }
 
-    /// Leases a login in the order of the list at a limit. The request's own client goes first,
-    /// and Antigravity last, because one login serves all of its sessions. A login that can't
-    /// carry one more session for a while comes after the others, so that many sessions don't
-    /// crowd on one. Of several, the pool takes the one that resets first.
+    /// Leases a login of the request's own client, else of another one, and of Antigravity last,
+    /// because one login serves all of its sessions. Of those that can carry one more session
+    /// for a while, the pool takes the one that resets first. After them, each session gets
+    /// about as much as the others. So many sessions don't crowd on one login.
     pub(crate) fn lease_in_order(
         &self,
         ledger: &mut PoolLedger,
@@ -75,8 +76,12 @@ impl DaemonState {
         for row in ledger.accounts() {
             let mut login = describe(row, None, now);
             login.at_work = at_work.get(&row.id).copied().unwrap_or(0);
+            let limits = login.five_hour.iter().chain(&login.week);
+            let left = limits.map(|limit| u32::from(limit.used.remaining())).min();
+            let share = left.unwrap_or(0) / (login.at_work + 1);
+            let little = (!has_room(&login, now)).then_some(Reverse(share));
             let last = row.provider == ProviderKind::Antigravity;
-            let place = (row.provider != req.provider, !has_room(&login, now), last);
+            let place = (row.provider != req.provider, last, little);
             places.entry(place).or_default().push(row.id.clone());
         }
         places.values().find_map(|place| {
@@ -195,9 +200,11 @@ mod tests {
         assert_eq!(go(6, &claude).await, ["codex:first"; 6]);
         assert_eq!(go(3, &claude).await, ["codex:next"; 3]);
         assert_eq!(go(8, &claude).await, ["codex:last"; 8]);
-        assert_eq!(go(1, &claude).await, ["antigravity:local"]);
-        let none = [claude[0], claude[1], "antigravity:local"];
-        assert_eq!(go(1, &none).await, ["codex:first"]);
+        // Then little is left everywhere, and the next one goes where its share is largest.
+        let shares = ["codex:next", "codex:next", "codex:last", "codex:first"];
+        assert_eq!(go(4, &claude).await, shares);
+        let others = [&claude[..], &shares[1..]].concat();
+        assert_eq!(go(1, &others).await, ["antigravity:local"]);
     }
 
     // [limit.switch] An idle session takes nothing from a login that has room for one more.
