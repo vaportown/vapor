@@ -69,6 +69,7 @@ fn need(id: &str, from: &str, text: &str, reply: Reply) -> Need {
         detail: None,
         held: None,
         care: false,
+        unchecked: false,
         failed: false,
         reply,
         since: NOW - 240,
@@ -1161,6 +1162,28 @@ fn later_puts_an_item_last_at_once() {
     assert!(first_row(&queue, &home).starts_with(">! Rotate the signing keys"));
 }
 
+// [queue.next]
+#[test]
+fn what_another_screen_puts_off_comes_last_here_too() {
+    let order = |needs: [Need; 3]| home(needs);
+    let ids = |queue: &Queue, home: &Home| -> Vec<String> {
+        let items = queue.items(home, &cx(WIDE)).into_iter();
+        items.map(|need| need.id.clone()).collect()
+    };
+    let before = order([keys(), store(), name()]);
+    let mut queue = entered(&before);
+    press(&mut queue, &before, &[Code::Char('l')]);
+    // The next feed can come before the daemon has heard of it.
+    queue.changed(&before, &cx(WIDE));
+    assert_eq!(ids(&queue, &before), ["store", "name", "keys"]);
+    let heard = order([store(), name(), keys()]);
+    queue.changed(&heard, &cx(WIDE));
+    assert_eq!(ids(&queue, &heard), ["store", "name", "keys"]);
+    let other = order([name(), keys(), store()]);
+    queue.changed(&other, &cx(WIDE));
+    assert_eq!(ids(&queue, &other), ["name", "keys", "store"]);
+}
+
 // [approvals.person]
 #[test]
 fn a_risky_request_has_no_answer_one_key_away() {
@@ -1211,6 +1234,57 @@ fn a_risky_request_has_no_answer_one_key_away() {
     read(&mut queue, &long, &cx(WIDE));
     assert_eq!(press(&mut queue, &long, &[Code::Enter]), say(CHOOSE));
     assert_eq!(press(&mut queue, &long, &[Code::Right, Code::Enter]), allow);
+}
+
+// [queue.person-answers]
+#[test]
+fn a_request_that_an_agent_wrote_has_no_answer_chosen_beforehand() {
+    let home = home([Need {
+        unchecked: true,
+        ..keys()
+    }]);
+    let mut queue = entered(&home);
+    assert_eq!(
+        foot(&queue, &home, WIDE),
+        "Permission · Choose an answer  ←→ choose"
+    );
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), say(CHOOSE));
+    let allow = answer("keys", Given::One("allow_once".into()));
+    assert_eq!(press(&mut queue, &home, &[Code::Right, Code::Enter]), allow);
+}
+
+// [queue.person-answers] [queue.show-all]
+#[test]
+fn another_width_never_moves_the_highlight_to_another_answer() {
+    let narrow = cx(95);
+    let wide = Cx {
+        beside: Some((100, 60)),
+        ..cx(50)
+    };
+    let mut kept = 0;
+    for care in [false, true] {
+        let home = home([Need {
+            care,
+            text: "./step\n".repeat(8),
+            ..keys()
+        }]);
+        let need = &home.needs[0];
+        let on = |queue: &Queue, cx: &Cx| queue.shown(need, &home, &under(cx)).choice();
+        for (from, to) in [(&narrow, &wide), (&wide, &narrow)] {
+            for steps in 1..=4 {
+                let mut queue = entered(&home);
+                let untouched = on(&queue, to);
+                press_in(&mut queue, &home, &vec![Code::Right; steps], from);
+                let (chosen, then) = (on(&queue, from), on(&queue, to));
+                assert!(
+                    then == chosen || then == untouched,
+                    "{care}: {chosen:?} {then:?}"
+                );
+                kept += usize::from(then == chosen);
+            }
+        }
+    }
+    assert!(kept > 0);
 }
 
 #[test]

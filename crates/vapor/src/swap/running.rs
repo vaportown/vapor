@@ -15,7 +15,7 @@ use vapor_proto::home::{Effort, Family};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::claude_running::{Aside, Running};
 use vapor_providers::model_cache::{self, Lists};
-use vapor_providers::{codex_running, manager_turn};
+use vapor_providers::{agy_running, codex_running, manager_turn};
 
 /// How much of a record one look reads while the client runs. A record can be hundreds
 /// of megabytes, and the terminal must not wait for it.
@@ -128,8 +128,7 @@ impl Follower {
         let note: fn(&mut Running, &str) = match login.provider {
             ProviderKind::Claude => Running::note,
             ProviderKind::Codex => codex_running::note,
-            // Antigravity names its level in the model, and its record names neither.
-            ProviderKind::Antigravity => return None,
+            ProviderKind::Antigravity => agy_running::note,
         };
         let path = manager_turn::transcript(login, home, cwd, &self.id)?;
         let mut file = vapor_os::private_file::open_regular(&path).ok()?;
