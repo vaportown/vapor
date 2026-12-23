@@ -45,4 +45,6 @@ The session runs in the terminal where you type the command. For Codex, set `COD
 
 A server that needs a sign-in asks for it once on each login.
 
+A project's `CLAUDE.md` can import a file from outside the project. Claude Code asks once on each login whether it may read it. Answer that on every login that a session of the project can move to.
+
 A setting can belong to one login, such as an API key or another service. If either login has one in `settings.json` or `config.toml`, each keeps its own file, and `vapor doctor` names it. Write the permission rules that you need on both into both files.

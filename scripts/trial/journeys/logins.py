@@ -28,10 +28,15 @@ def two(home):
     return ana, ben, note
 
 
+def reads(me, words):
+    """The words can go on in the next row."""
+    until(lambda: words in " ".join(me.text().split()), f"no “{words}” on the screen")
+
+
 def keep_separate(me):
     me.tap(" ben ", row=-1)
     me.tap("Keep separate…")
-    me.sees("No session moves there or away")
+    reads(me, "No session moves here or away")
     me.picture("separate")
     me.tap("Keep separate", row=-1)
 
@@ -61,7 +66,7 @@ def shared(home):
     home.check(memory.startswith(f"{ana}/projects/"), f"its memory is in “{memory}”")
 
     keep_separate(me)
-    me.sees("once no session runs here")
+    reads(me, "its own instructions and tools once no session runs here")
     home.check((ben / "CLAUDE.md").read_text() == RULES, "the instructions changed under a running session")
     home.tell("Fix the upload", "steps", steps=[["end", 0]])
     until(lambda: (ben / "CLAUDE.md").read_text() == WORK_RULES, "the login doesn't get its own instructions back")
