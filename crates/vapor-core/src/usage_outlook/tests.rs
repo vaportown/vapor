@@ -756,6 +756,7 @@ fn a_clients_share_leaves_out_logins_that_nothing_can_use() {
         id: String::new(),
         client,
         name: String::new(),
+        code: String::new(),
         plan: None,
         state,
         windows: left

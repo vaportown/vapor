@@ -10,17 +10,18 @@ Look for a note like `sign-in expires in 2d` next to the harness you intend to u
 
 ## How Vapor sees the expiry
 
-Claude Code can give a range of dates. Its [CLI reference](https://code.claude.com/docs/en/cli-reference) describes `loginExpiresAt` as the **latest** expected end date for a stored login. Vapor uses that value when it is available. A missing date gives you no assurance about how long a sign-in will last.
+Claude Code can give a range of dates. Its [CLI reference](https://code.claude.com/docs/en/cli-reference) describes `loginExpiresAt` as the **latest** expected end date for a stored login. Vapor starts renewal seven days before that date. If the status includes `loginExpiresAtEarliest`, Vapor starts at least a day before that earlier date. A missing date gives you no assurance about how long a sign-in will last.
 
 Before leaving a session unattended, check the sign-in in the same Claude Code profile. If Claude Code gives a range, [Anthropic recommends renewing before the earlier date](https://code.claude.com/docs/en/authentication#check-when-a-stored-login-ends). For example, if the login may end between Friday and Monday, renew before Friday for a weekend run.
 
-For a local profile used by just one harness, Vapor checks `claude auth status --json` when it reads usage. The [expiry reader](../crates/vapor-providers/src/claude_login.rs) takes the date from that response.
+For a local profile used by just one harness, Vapor checks `claude auth status --json` when it reads usage. The [expiry reader](../crates/vapor-providers/src/claude_login.rs) takes the dates from that response.
 
 | Time to the reported end date | What Vapor does |
 | --- | --- |
 | More than seven days | Omits the expiry note. |
 | Seven days or less | Shows the time left in `vapor harness status` and `vapor harness ls`. |
-| Three days or less | Tries automatic renewal if enabled and eligible. Otherwise it can ask you to sign in. |
+
+When renewal is due, Vapor tries it automatically if enabled. If you turned it off or Vapor can’t renew, open the login in Usage and press **Sign in again…**.
 
 ## How renewal works
 
@@ -44,7 +45,7 @@ Signing in keeps any hold you set. To end it, run `vapor harness unhold claude:w
 2. It starts `claude auth login --claudeai --email <email>` for the harness using the email Claude Code reported.
 3. It opens the sign-in page in the browser profile named after the harness ID.
 4. On the authorization page, Vapor checks the displayed email. When it matches, Vapor brings the window forward, clicks **Authorize** once, and hides the window. It leaves the controls for declining, switching logins, and billing alone.
-5. Vapor reads Claude Code’s status again. The email and organization must match. The expiry must be more than three days away and later than the previous expiry if one was available.
+5. Vapor reads Claude Code’s status again. The email and organization must match. The new expiry must be later than the previous one, if known. The new sign-in must also be outside the renewal window.
 
 If the notification reports a different organization, run `vapor harness login` for that login and choose the intended organization before resuming work.
 
@@ -57,10 +58,10 @@ The sign-in address contains a one-time code. Keep it private. Vapor stores it i
 | A different email in Vapor Browser | Open the browser profile named for that harness. Vapor won’t authorize the other email. |
 | A sign-in screen | A manual request lets you finish the sign-in and choose **Authorize**. An automatic request closes the tab and opens a notification. |
 | No authorization or no completion | Check that Vapor Browser is running and can load the page. The button can stay disabled for up to 15 seconds. Claude Code has up to ten minutes to complete the login. |
-| The date didn’t advance or is within three days | Run `vapor harness login <harness-id>`. Inspect the organization as well as the email. |
+| The date didn’t advance or the new sign-in is already due for renewal | Run `vapor harness login <harness-id>`. Inspect the organization as well as the email. |
 | Claude asks for a verification code | Open the link in the newest email from Claude to see the code. A code from an older email is refused. |
 
-Look for one [notification](notifications.md) of type `needs_you` with need `auth` per harness. Its key is `claude-login-expiry:<harness-id>`. **Renew sign-in** retries the login. **Dismiss** pauses automatic renewal for that expiry. An automatic attempt that fails waits six hours before retrying. A fresh reading more than three days out or removal of the harness clears the request.
+Look for one [notification](notifications.md) of type `needs_you` with need `auth` per harness. Its key is `claude-login-expiry:<harness-id>`. **Renew sign-in** retries the login. **Dismiss** pauses automatic renewal for that expiry. An automatic attempt that fails waits six hours before retrying. Vapor clears the request when it sees a sign-in outside the renewal window or you remove the harness.
 
 ## Settings
 
@@ -68,6 +69,6 @@ To handle every renewal yourself, turn off [Renew sign-ins](settings.md) with `v
 
 | Setting | Effect |
 | --- | --- |
-| `VAPOR_AUTO_RENEW_SIGN_IN=0` | Ask for attention within three days of expiry and leave renewal to you. You can use `vapor harness renew` manually. |
+| `VAPOR_AUTO_RENEW_SIGN_IN=0` | Ask you to sign in when renewal is due. You can use `vapor harness renew` manually. |
 | `VAPOR_BROWSER_URL` | Select the Vapor Browser address. The default is `http://127.0.0.1:7846`. |
 | `VAPOR_CLAUDE_BIN` | Select the `claude` executable Vapor runs. |

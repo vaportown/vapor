@@ -1159,7 +1159,23 @@ fn quota_history_text(history: &vapor_proto::HarnessQuotaHistory, since_days: u6
     use vapor_proto::QuotaMarkKind;
 
     let mut text = String::new();
-    if history.marks.is_empty() {
+    if let Some(limits) = &history.session_limits {
+        let _ = writeln!(text, "{}", limits.line(since_days));
+        for limit in &limits.exceptions {
+            let session = limit.task_id.as_ref().unwrap_or(&limit.session_id);
+            let _ = writeln!(
+                text,
+                "{}  {}  {}",
+                utc_minute(limit.seen_at_secs),
+                label(session),
+                limit.outcome.words()
+            );
+        }
+        if history.marks.is_empty() {
+            return text;
+        }
+        text.push('\n');
+    } else if history.marks.is_empty() {
         let _ = writeln!(
             text,
             "No usage resets or reached limits in the last {since_days} days."
@@ -1173,7 +1189,9 @@ fn quota_history_text(history: &vapor_proto::HarnessQuotaHistory, since_days: u6
         });
         group.map_or_else(|| name.to_owned(), |g| format!("{} {name}", label(g)))
     };
-    let _ = writeln!(text, "Last {since_days} days");
+    if history.session_limits.is_none() {
+        let _ = writeln!(text, "Last {since_days} days");
+    }
     for row in &history.summaries {
         let _ = write!(
             text,
@@ -2424,7 +2442,7 @@ async fn run_provider(
             .with_handover(handover)
             .with_rex_recovery(recoverable, restore, continuation)
             .with_session_approval(approval_control)
-            .with_event_callback(move |event| {
+            .with_report_callback(move |event, progress| {
                 // Before the first child starts, allow the host time to enroll
                 // this wrapper, including a report retry. During rotation only
                 // wait briefly for the host to check the live lease.
@@ -2458,13 +2476,13 @@ async fn run_provider(
                         ..
                     } => std::time::Duration::from_millis(100),
                     _ => {
-                        let _ = event_tx.send(ToDaemon::event(event));
+                        let _ = event_tx.send(ToDaemon::report(event, progress));
                         return;
                     }
                 };
                 let (sent, received) = std::sync::mpsc::sync_channel(1);
                 if event_tx
-                    .send(ToDaemon::Event(Box::new(event), Some(sent)))
+                    .send(ToDaemon::Event(Box::new(event), Some(sent), progress))
                     .is_ok()
                 {
                     let _ = received.recv_timeout(wait);
@@ -3702,6 +3720,7 @@ mod tests {
         vapor_proto::HarnessQuotaHistory {
             generated_at_secs: 1_797_800_000,
             since_secs: 1_795_208_000,
+            session_limits: None,
             summaries: vapor_core::quota_history::summarize(&marks),
             marks,
         }
@@ -3729,6 +3748,36 @@ mod tests {
             quota_history_text(&empty, 7),
             "No usage resets or reached limits in the last 7 days.\n"
         );
+    }
+
+    #[test]
+    fn harness_resets_shows_session_results_even_without_login_marks() {
+        use vapor_proto::pool_governor::{LimitException, LimitOutcome, SessionLimitSummary};
+        let history = vapor_proto::HarnessQuotaHistory {
+            marks: Vec::new(),
+            summaries: Vec::new(),
+            session_limits: Some(SessionLimitSummary {
+                total: 31,
+                went_on_without_you: 30,
+                exceptions: vec![LimitException {
+                    session_id: "vapor-1-2".into(),
+                    task_id: Some("work-3".into()),
+                    seen_at_secs: 1_797_638_400,
+                    outcome: LimitOutcome::Stood,
+                }],
+            }),
+            ..sample_quota_history()
+        };
+        assert_eq!(
+            quota_history_text(&history, 30),
+            "Last 30 days: 31 limits, 30 went on without you\n2026-12-19 00:00Z  work-3  No answer in 10 min\n"
+        );
+        let json = serde_json::to_value(history).unwrap();
+        let limits = &json["session_limits"];
+        assert_eq!(limits["total"], 31);
+        assert_eq!(limits["went_on_without_you"], 30);
+        assert_eq!(limits["exceptions"][0]["task_id"], "work-3");
+        assert_eq!(limits["exceptions"][0]["outcome"], "stood");
     }
 
     #[test]
