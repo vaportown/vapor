@@ -1224,6 +1224,55 @@ fn a_logged_request_alone_ends_delivery_even_with_a_stale_draft() {
     }
 }
 
+/// Claude queues a message that comes while it is busy, and the editor is empty again. Vapor would
+/// type the message a second time.
+#[test]
+fn a_message_in_the_clients_own_queue_counts_as_delivered() {
+    let text = "Read the saved answer.";
+    for (queued_at, delivered) in [
+        ("2100-01-01T00:00:00.000Z", true),
+        // The same words from before the paste belong to an earlier message.
+        ("2026-01-01T00:00:00.000Z", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pty, _tx, written, _) = idle_handoff_client();
+        pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+        let id = "11111111-2222-4333-8444-000000000005";
+        let project = dir
+            .path()
+            .join("projects")
+            .join(claude::slug_for_cwd(&pty.cwd));
+        fs::create_dir_all(&project).unwrap();
+        let row = serde_json::json!({"type":"queue-operation","operation":"enqueue",
+            "timestamp":queued_at,"sessionId":id,"content":text});
+        fs::write(project.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
+        let mut reader = FailureReader::new(&pty, &pty.cwd);
+        reader.child_pid = None;
+        reader.native_id = Some(id.into());
+        reader.config_dir = Some(dir.path().to_owned());
+        let now = Instant::now();
+        let mut keep = keeper::Keeper::new(keeper::Kind::Handoff, text, 0, now);
+        keep.wrote(Some(pty.last_change), true, now);
+        pty.keeper = Some(Box::new(keep));
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let config = RunnerConfig::new(pty.provider, "/work");
+        let result = pty
+            .keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(&pty),
+                now + Duration::from_secs(5),
+            )
+            .unwrap();
+        let accepted = result == keeper::Update::Accepted(keeper::Kind::Handoff);
+        assert_eq!(accepted, delivered);
+        assert_eq!(pty.keeper.is_none(), delivered);
+        assert!(written.text().is_empty());
+    }
+}
+
 #[test]
 fn a_logged_limit_must_wait_for_the_first_visible_frame() {
     let (mut pty, _tx, _, _) = idle_handoff_client();
