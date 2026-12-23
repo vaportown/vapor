@@ -697,7 +697,8 @@ async fn a_claim_counts_when_the_meter_that_ran_out_falls_by_five_points() {
     ] {
         let scene = rested_scene().await;
         let row = scene.state.account(&scene.id).await.unwrap();
-        let attempt = scene.attempt(&row, true).await;
+        // With no receipt the reading alone must prove the reset.
+        let attempt = scene.attempt(&row, false).await;
         let mut after = reading(&lock(&scene.account));
         let week = after.snapshot.weekly.as_mut().unwrap();
         week.used = BasisPoints(used);
@@ -711,6 +712,18 @@ async fn a_claim_counts_when_the_meter_that_ran_out_falls_by_five_points() {
         assert_eq!(current.readiness == AccountReadiness::Ready, proved);
         assert_eq!(scene.used().await, if proved { used } else { 10_000 });
         assert_eq!(scene.items().is_empty(), proved);
+        if !proved {
+            // A receipt releases the login, but a small drop still cannot
+            // tell us how much of the new week has been used.
+            let confirmed = Attempt {
+                confirmed_at: Some(attempt.pressed_at),
+                ..attempt
+            };
+            scene.state.confirm(&row, &confirmed, "").await;
+            let current = scene.state.account(&scene.id).await.unwrap();
+            assert_eq!(current.readiness, AccountReadiness::Ready);
+            assert!(current.usage.unwrap().weekly.is_none());
+        }
     }
 }
 
@@ -918,6 +931,48 @@ async fn five_hours_that_ended_by_themselves_prove_no_claim() {
         "{items:?}"
     );
     assert_eq!(scene.used().await, 9_700);
+}
+
+// [usage.login] Claude confirmed the reset but the meter still shows the old week.
+#[tokio::test(start_paused = true)]
+async fn a_late_meter_never_takes_back_what_claude_confirmed() {
+    let scene = Scene::new(9_900).await;
+    scene.state.note_login_limit(&scene.id).await;
+    scene.change(|account| {
+        account.confirms = true;
+        account.ignores = true;
+    });
+    let mut events = scene.state.subscribe();
+    scene.pass().await;
+    // The waiting session can return before the first scheduled retry.
+    let login = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let PoolEvent::AccountUpdated(login) = events.recv().await.unwrap()
+                && login.id == scene.id
+                && login.readiness == AccountReadiness::Ready
+            {
+                break login;
+            }
+        }
+    })
+    .await
+    .expect("the receipt should wake waiting sessions");
+    assert!(login.usage.unwrap().weekly.is_none());
+    scene.rest().await;
+    assert_eq!(scene.presses(), 1);
+    let message = "The reset was claimed. Vapor couldn't read the new numbers yet.";
+    assert_eq!(
+        scene.items(),
+        [(message.to_owned(), vec!["Dismiss".to_owned()])]
+    );
+
+    scene.change(|account| account.used = BasisPoints(300));
+    scene.read(1).await;
+    scene.pass().await;
+    assert_eq!(
+        (scene.presses(), scene.items(), scene.used().await),
+        (1, vec![], 300)
+    );
 }
 
 /// What the daemon notes when a session of the login stops at a limit.

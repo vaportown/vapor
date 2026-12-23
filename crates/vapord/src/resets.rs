@@ -646,9 +646,9 @@ impl DaemonState {
         let mut evidence = None;
         let mut reading = None;
         for wait in READ_AFTER {
-            // A receipt releases waiters when no reading is available. A
-            // readable meter can still lag the press, so give it time.
-            if wait > 0 && attempt.confirmed_at.is_some() && evidence.is_none() {
+            // With a receipt, take the first reading but don't make sessions
+            // wait for Claude Code to catch up with the page.
+            if wait > 0 && attempt.confirmed_at.is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -681,16 +681,10 @@ impl DaemonState {
         if !self.claim_current(row, attempt.revision).await {
             return;
         }
+        let missing = reading.is_none();
         let mut usage = if let Some(reading) = reading {
             reading
-        } else if evidence == Some(MeterChange::NoDrop) {
-            let title = format!("The free reset of {} did nothing", name(row));
-            let body = format!(
-                "Vapor pressed \"Reset for free\", and the week isn't back. Vapor doesn't try again. \
-                 Look at {USAGE_PAGE}."
-            );
-            return tell(self, &result, item(Some(&row.id), title, body, None));
-        } else if let Some(observed_at_secs) = attempt.confirmed_at.filter(|_| evidence.is_none()) {
+        } else if let Some(observed_at_secs) = attempt.confirmed_at {
             if self
                 .signed_in(row, bin)
                 .await
@@ -704,12 +698,18 @@ impl DaemonState {
                 observed_at_secs,
                 ..Default::default()
             }
+        } else if evidence == Some(MeterChange::NoDrop) {
+            let title = format!("The free reset of {} did nothing", name(row));
+            let body = format!(
+                "Vapor pressed \"Reset for free\", and the week isn't back. Vapor doesn't try again. \
+                 Look at {USAGE_PAGE}."
+            );
+            return tell(self, &result, item(Some(&row.id), title, body, None));
         } else {
             let title = format!("Vapor couldn't verify the free reset of {}", name(row));
             let body = format!("Check {USAGE_PAGE}.");
             return tell(self, &result, item(Some(&row.id), title, body, None));
         };
-        let missing = evidence.is_none();
         usage.earned_reset_available = self
             .usage_notes()
             .offer(&row.id, Self::now_secs())
