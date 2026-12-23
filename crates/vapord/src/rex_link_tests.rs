@@ -288,7 +288,7 @@ async fn a_jump_that_fails_says_what_to_do() {
         (
             json!({"no": gone}),
             Refusal::Gone,
-            "That session's pane is closed.",
+            "The session's pane is closed.",
         ),
         (
             json!({"no": "code=timeout"}),

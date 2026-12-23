@@ -142,7 +142,7 @@ async fn sign_in(state: &DaemonState, title: String, login: String) -> Result<()
         drop(turn);
         if let Opened::Pane { block, .. } = opened {
             rex_link::appears(&state, &block).await;
-            rex_link::focus(&state, &block, None).await?;
+            rex_link::focus_sign_in(&state, &block).await?;
         }
         Ok::<_, No>(())
     });
