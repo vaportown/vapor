@@ -5787,6 +5787,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut step,
                     );
                 }
+                if view.remembered || active.looks.on() {
+                    approver.leave_long_edit(&mut step, stamp);
+                }
                 // A key needs the whole menu on the client's screen.
                 let ready = approver.menu_takes_keys(now) && !view.remembered;
                 let again = || approver.press_again(now, frame, active.last_output, &active.modes);
