@@ -1018,9 +1018,6 @@ pub struct RunnerConfig {
     pub host_id: HostId,
     pub cwd: String,
     pub model: Option<String>,
-    /// Nothing sets these two. They go when `rex/recovery/recorder.rs` stops reading them.
-    pub mission_run_id: Option<String>,
-    pub private_mailbox: bool,
     pub extra_args: Vec<String>,
     pub initial_prompt: Option<String>,
     /// Resume this conversation at the first launch.
@@ -1092,8 +1089,6 @@ impl RunnerConfig {
             host_id: HostId(host),
             cwd: cwd.into(),
             model: None,
-            mission_run_id: None,
-            private_mailbox: false,
             extra_args: Vec::new(),
             initial_prompt: None,
             resume: None,
@@ -1578,7 +1573,6 @@ impl LivePty {
                 .and_then(|(pid, profile)| {
                     Some(crate::trail::NativeSource {
                         harness: account.id.0.clone(),
-                        mission_run_id: None,
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(Path::new(profile))?,
                         kind: provider,
@@ -1603,7 +1597,6 @@ impl LivePty {
                     .zip(profile)
                     .map(|(pid, profile)| crate::trail::NativeSource {
                         harness: account.id.0.clone(),
-                        mission_run_id: None,
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(&profile)
                             .unwrap_or_default(),

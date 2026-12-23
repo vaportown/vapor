@@ -147,11 +147,6 @@ impl No {
     pub(crate) fn new(why: Refusal, say: impl Into<String>) -> Self {
         Self(why, say.into())
     }
-
-    /// For the parts that aren't built. Nothing may call it when `rex-first` merges to main.
-    pub(crate) fn not_built() -> Self {
-        Self::new(Refusal::Failed, "This part isn't built.")
-    }
 }
 
 pub(crate) type Reply = Result<HomeReply, No>;
