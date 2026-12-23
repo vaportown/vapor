@@ -55,24 +55,8 @@ impl Write for Host {
     }
 }
 
-/// The one login fills up, has room again, and the session has to go on with the sentence
-/// that continues its turn. Only the client that already owns the conversation may take it.
-pub(super) fn assert_goes_on(provider: ProviderKind, limit: &str) {
-    check_goes_on(provider, limit, false);
-}
-
-// [limit.wait] The spare is available throughout the wait, including before the reset.
-#[test]
-#[ignore = "waits for the next login poll in a real PTY (scripts/long-tests.sh)"]
-fn switching_off_keeps_the_original_codex_until_its_own_reset() {
-    check_goes_on(
-        ProviderKind::Codex,
-        vapor_vt::samples::CODEX_USAGE_LIMIT,
-        true,
-    );
-}
-
-fn check_goes_on(provider: ProviderKind, limit: &str, switching_off: bool) {
+/// Only the client that already owns the conversation may take the continuation.
+pub(super) fn assert_goes_on(provider: ProviderKind, limit: &str, switching_off: bool) {
     let dir = unique_temp_dir("second-look");
     let login = dir.join("login");
     let slug = claude::slug_for_cwd(dir.to_str().unwrap());

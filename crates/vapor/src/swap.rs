@@ -17974,13 +17974,32 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
     #[test]
     #[ignore = "waits for the next login poll in a real PTY (scripts/long-tests.sh)"]
     fn a_waiting_codex_session_goes_on_when_its_own_login_has_room_again() {
-        second_look::assert_goes_on(ProviderKind::Codex, vapor_vt::samples::CODEX_USAGE_LIMIT);
+        second_look::assert_goes_on(
+            ProviderKind::Codex,
+            vapor_vt::samples::CODEX_USAGE_LIMIT,
+            false,
+        );
+    }
+
+    // [limit.wait] The spare is available throughout the wait, including before the reset.
+    #[test]
+    #[ignore = "waits for the next login poll in a real PTY (scripts/long-tests.sh)"]
+    fn switching_off_keeps_the_original_codex_until_its_own_reset() {
+        second_look::assert_goes_on(
+            ProviderKind::Codex,
+            vapor_vt::samples::CODEX_USAGE_LIMIT,
+            true,
+        );
     }
 
     #[test]
     #[ignore = "waits for the next login poll in a real PTY (scripts/long-tests.sh)"]
     fn a_waiting_claude_session_goes_on_when_its_own_login_has_room_again() {
-        second_look::assert_goes_on(ProviderKind::Claude, vapor_vt::samples::CLAUDE_LIMIT_WAIT);
+        second_look::assert_goes_on(
+            ProviderKind::Claude,
+            vapor_vt::samples::CLAUDE_LIMIT_WAIT,
+            false,
+        );
     }
 
     #[test]
@@ -17989,6 +18008,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         second_look::assert_goes_on(
             ProviderKind::Claude,
             vapor_vt::samples::CLAUDE_LIMIT_HISTORY,
+            false,
         );
     }
 
