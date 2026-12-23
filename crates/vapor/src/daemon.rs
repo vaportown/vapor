@@ -870,7 +870,7 @@ pub fn uninstall_daemon() -> Result<(), String> {
 
 /// The path a service should start: the install folder's `vapord` link rather than the
 /// release folder it resolves to, so the service follows updates.
-fn stable_exe_path(exe: &Path) -> PathBuf {
+pub(crate) fn stable_exe_path(exe: &Path) -> PathBuf {
     if let Ok(ctx) = vapor_update::Context::discover(env!("CARGO_PKG_VERSION"))
         && std::fs::canonicalize(exe).is_ok_and(|real| real.starts_with(ctx.layout.versions_dir()))
     {

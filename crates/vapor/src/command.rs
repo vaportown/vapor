@@ -89,8 +89,10 @@ enum Command {
     },
     Help,
     Version,
-    /// The one screen. Unlisted until it replaces the terminal interface.
-    Home,
+    /// The one screen. `here` keeps it in this terminal, also in Rex.
+    Home {
+        here: bool,
+    },
     Tui {
         override_graphics: Option<bool>,
         first_run: bool,
@@ -159,6 +161,8 @@ enum Command {
     DaemonUninstall,
     DaemonStatus,
     RexStatus,
+    RexOpen,
+    RexKey,
     RexRecovery(Option<bool>),
     RexRestore(String),
     RoutedDispatch {
@@ -203,19 +207,16 @@ where
 {
     let mut iter = args.into_iter();
     let Some(first) = iter.next() else {
-        return Ok(Command::Tui {
-            override_graphics: None,
-            first_run: true,
-        });
+        return Ok(Command::Home { here: false });
     };
 
     match crate::compat::aliases::command(first.as_str()) {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
-        "home" => match iter.next() {
-            None => Ok(Command::Home),
-            Some(_) => Err("usage: vapor home".into()),
+        "--here" | "home" => match iter.next() {
+            None => Ok(Command::Home { here: true }),
+            Some(_) => Err("Usage: vapor --here".into()),
         },
         "opencode" => opencode::parse(iter.collect()).map(Command::OpenCode),
         "history" => Ok(Command::History(iter.collect())),
@@ -721,6 +722,8 @@ where
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["status"] => Ok(Command::RexStatus),
+        ["open"] => Ok(Command::RexOpen),
+        ["key"] => Ok(Command::RexKey),
         ["recovery", "on"] => Ok(Command::RexRecovery(Some(false))),
         ["recovery", "on", "--continue"] => Ok(Command::RexRecovery(Some(true))),
         ["recovery", "off"] => Ok(Command::RexRecovery(None)),
@@ -728,7 +731,9 @@ where
             Ok(Command::RexRestore((*id).into()))
         }
         ["-h" | "--help"] | ["recovery", "--help"] => Ok(Command::Help),
-        _ => Err("Usage: vapor rex status | recovery on [--continue] | recovery off".into()),
+        _ => Err(
+            "Usage: vapor rex key | open | status | recovery on [--continue] | recovery off".into(),
+        ),
     }
 }
 
@@ -1318,7 +1323,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("vapor {VERSION}");
             Ok(0)
         }
-        Command::Home => crate::home_link::run().map(|()| 0),
+        Command::Home { here } => crate::home_link::run(here).map(|()| 0),
+        Command::RexOpen => crate::home_link::open_in_rex().map(|()| 0),
+        Command::RexKey => crate::rex::settings::print_key().map(|()| 0),
         Command::Telemetry(args) => crate::telemetry::run(&args),
         Command::Completions(crate::completions::Action::Generate(shell)) => {
             print!("{}", crate::embedded_text::completion(shell)?);
@@ -3610,30 +3617,20 @@ mod tests {
     }
 
     #[test]
-    fn only_bare_vapor_requests_first_run_setup() {
-        let bare = parse_args(vec_s(&[])).unwrap();
-        for command in [
-            &["tui"][..],
-            &["tui", "--graphics"],
-            &["claude"],
-            &["codex"],
-            &["agy"],
-            &["--version"],
-        ] {
-            assert_ne!(bare, parse_args(vec_s(command)).unwrap(), "{command:?}");
+    fn the_bare_command_opens_the_screen_and_here_keeps_it_in_this_terminal() {
+        let screen = |words: &[&str]| parse_args(vec_s(words));
+        assert_eq!(screen(&[]), Ok(Command::Home { here: false }));
+        for words in [&["--here"][..], &["home"]] {
+            assert_eq!(screen(words), Ok(Command::Home { here: true }));
         }
+        assert!(screen(&["--here", "now"]).is_err());
+        assert_eq!(screen(&["rex", "open"]), Ok(Command::RexOpen));
+        assert_eq!(screen(&["rex", "key"]), Ok(Command::RexKey));
     }
 
     #[test]
     fn parses_tui_commands() {
         assert!(parse_args(vec_s(&["tui", "--directory"])).is_err());
-        assert_eq!(
-            parse_args(vec_s(&[])).unwrap(),
-            Command::Tui {
-                override_graphics: None,
-                first_run: true,
-            }
-        );
         assert_eq!(
             parse_args(vec_s(&["tui"])).unwrap(),
             Command::Tui {
