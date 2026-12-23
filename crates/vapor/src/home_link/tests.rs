@@ -123,7 +123,12 @@ fn typed(args: &[&str]) -> HomeRequest {
 }
 
 /// What another terminal says after these answers of the daemon, and how often it started Rex.
-fn elsewhere(answers: &[(u16, &str)], rex: Result<(), String>) -> (Result<String, String>, u8) {
+/// `app` tells whether Rex's app came to the front.
+fn elsewhere(
+    answers: &[(u16, &str)],
+    rex: Result<(), String>,
+    app: bool,
+) -> (Result<String, String>, u8) {
     let (listener, at) = listener();
     let asked = std::thread::spawn(move || {
         let mut started = 0;
@@ -131,7 +136,10 @@ fn elsewhere(answers: &[(u16, &str)], rex: Result<(), String>) -> (Result<String
             started += 1;
             rex
         };
-        let said = async { link(at).open_in(&typed(&["-c", "a b"]), start).await };
+        let said = async {
+            let request = typed(&["-c", "a b"]);
+            link(at).open_in(&request, start, async || app).await
+        };
         let said = runtime().unwrap().block_on(said);
         (said, started)
     });
@@ -150,18 +158,23 @@ fn a_command_in_another_terminal_starts_rex_once_and_waits_for_it() {
     const SHOWN: &str = r#"{"result":"shown","group":"g"}"#;
     const NO_REX: &str = r#"{"result":"refused","why":"rex","say":"Rex isn't running."}"#;
     let opened = |say: &str| Ok(say.to_owned());
-    let said = elsewhere(&[(200, SHOWN)], Ok(()));
-    assert_eq!(said, (opened("Opened in Rex."), 0));
-    let look = r#"{"result":"shown","group":"g","say":"Look there."}"#;
-    let said = elsewhere(&[(200, NO_REX), (200, NO_REX), (200, look)], Ok(()));
-    assert_eq!(said, (opened("Look there."), 1));
+    for app in [true, false] {
+        let said = elsewhere(&[(200, SHOWN)], Ok(()), app);
+        assert_eq!(said, (opened("Opened in Rex."), 0));
+    }
+    let look = r#"{"result":"shown","group":"g","say":"It's there."}"#;
+    let said = elsewhere(&[(200, NO_REX), (200, NO_REX), (200, look)], Ok(()), true);
+    assert_eq!(said, (opened("It's there."), 1));
+    // Vapor can't open an app on this computer.
+    let said = elsewhere(&[(200, look)], Ok(()), false);
+    assert_eq!(said, (opened("It's there. Open Rex to see it."), 0));
 }
 
 #[test]
 fn a_command_that_cant_open_in_rex_says_what_to_do() {
     const NO_REX: &str = r#"{"result":"refused","why":"rex","say":"No."}"#;
     let stops = |answer, rex| {
-        let (said, _) = elsewhere(&[answer], rex);
+        let (said, _) = elsewhere(&[answer], rex, true);
         said.unwrap_err()
     };
     // Rex can't run here, so nothing waits for it.
@@ -197,6 +210,23 @@ fn a_command_in_another_terminal_starts_the_daemon() {
         Ok(())
     }));
     assert_eq!(wake(&daemon), Ok(()));
+}
+
+#[tokio::test]
+async fn a_daemon_that_hangs_keeps_no_other_terminal_waiting() {
+    let (listener, at) = listener();
+    let mut daemon = link(at);
+    daemon.start = Some(Arc::new(|| panic!("it runs already")));
+    let (received, asked) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || received.send(accept(&listener)));
+    let expire = async {
+        let silent = asked.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(ANSWERS_WITHIN).await;
+        silent
+    };
+    let (said, _silent) = tokio::join!(daemon.wake(), expire);
+    assert!(said.unwrap_err().contains("vapor daemon restart"));
 }
 
 #[test]

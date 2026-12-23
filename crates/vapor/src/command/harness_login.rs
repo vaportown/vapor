@@ -16,9 +16,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, ProviderKind,
+    AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState,
+    ProviderKind, Sharing,
 };
-use vapor_providers::claude_auth;
+use vapor_providers::{claude_auth, sharing};
 
 /// What people trip over on Claude's pages. The address goes in first, and then a field asks for
 /// a code next to a button that says "Verify email address".
@@ -144,6 +145,13 @@ impl SignIn {
                 Ok(Ready { id, email }) => {
                     println!("{} is signed in as {email}.", name(client));
                     let saved = self.find(&id.0).await?;
+                    let folder = saved.config_dir.as_deref().map(Path::new);
+                    if row.is_none() && folder.is_some_and(sharing::is_shared) {
+                        println!(
+                            "It uses the instructions and tools of your first {} login.",
+                            name(client)
+                        );
+                    }
                     if vapor_core::ranking::operator_hold(&saved.readiness) {
                         println!(
                             "This login is still on hold. To end the hold, run `vapor harness unhold {}`.",
@@ -245,16 +253,18 @@ impl SignIn {
                     {
                         *slot = Some(Destination::Own(own.clone()));
                         progress.signed_in = true;
-                        return self.save_new(&own, account).await;
+                        return self.save_new(&own, account, None).await;
                     }
                     _ => Destination::Private(Place::make(client, &self.home, &rows)?),
                 };
                 slot.insert(next)
             }
         };
-        let place = match destination {
-            Destination::Own(place) => place,
-            Destination::Private(made) => made.place(),
+        let (place, from) = match destination {
+            Destination::Own(place) => (place, None),
+            Destination::Private(made) => {
+                (made.place(), sharing::source(&rows, client, &self.home))
+            }
         };
         // The daemon may have saved the previous attempt after we stopped waiting.
         // Verify the login in that folder without opening another sign-in.
@@ -278,11 +288,30 @@ impl SignIn {
                 account.email, owner.id.0
             )));
         }
-        self.save_new(place, account).await
+        self.save_new(place, account, from).await
     }
 
-    async fn save_new(&self, place: &Place, account: Account) -> Result<Ready, Failed> {
-        let saved = logins::add(&self.client, &logins::record(place, &account), &self.home).await?;
+    /// `from` is the folder with the person's instructions and tools, which the login will use.
+    async fn save_new(
+        &self,
+        place: &Place,
+        account: Account,
+        from: Option<PathBuf>,
+    ) -> Result<Ready, Failed> {
+        let mut record = logins::record(place, &account);
+        if let Some(from) = from.as_deref().and_then(Path::to_str) {
+            record.set_sharing(Sharing::With(from));
+        }
+        let saved = logins::add(&self.client, &record, &self.home).await?;
+        // The links come last, because the folder of a login that nobody saved is deleted. The
+        // daemon also makes them later.
+        if let (Sharing::With(from), Some(folder)) = (saved.sharing(), &saved.config_dir)
+            && let Err(error) = sharing::share(saved.provider, Path::new(folder), Path::new(from))
+        {
+            println!(
+                "It doesn't have your instructions and tools yet. Vapor tries again later. {error}"
+            );
+        }
         Ok(Ready {
             id: saved.id,
             email: account.email,
@@ -953,7 +982,16 @@ mod tests {
             assert_eq!(home.login(codex(), &[]).await, Ok(0));
             assert_eq!(home.login(codex(), &[]).await, Ok(0));
             let second = ".config/vapor/profiles/codex/1";
-            assert!(home.0.join(second).join("config.toml").is_file());
+            for (place, file) in [
+                (second, "config.toml"),
+                (".config/vapor/profiles/claude/1", "CLAUDE.md"),
+            ] {
+                let first = home
+                    .0
+                    .join(if place == second { ".codex" } else { ".claude" });
+                let link = std::fs::read_link(home.0.join(place).join(file));
+                assert_eq!(link.unwrap(), first.join(file));
+            }
 
             assert_eq!(
                 home.logins(),

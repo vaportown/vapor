@@ -114,14 +114,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }) else {
             return Ok(None);
         };
-        let eligible = vapor_core::ranking::is_account_eligible(
-            &a,
-            &self.config.host_id,
-            &[],
-            false,
-            now_secs(),
-        );
-        if !eligible {
+        if !self.own_eligible(&a, now_secs()) {
             a.usage = None;
         }
         Ok(Some(a))

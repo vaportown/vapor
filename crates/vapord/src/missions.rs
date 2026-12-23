@@ -13,10 +13,12 @@ mod git;
 mod hands;
 mod keep;
 mod seen;
+pub(crate) use git::repository;
 pub(crate) use keep::{Memory, act, any_active, hold, turns};
 
 impl DaemonState {
     pub fn spawn_mission_supervisor(&self) -> tokio::task::JoinHandle<()> {
+        crate::spawn_background(crate::home::used::keep(self.clone()));
         crate::spawn_background(keep::keep(self.clone()))
     }
 }
