@@ -732,7 +732,7 @@ struct LivePty {
     login_lookup: Option<LoginLookup>,
     /// The conversation Vapor placed in this harness's profile for this launch to resume,
     /// so a launch the switch passes over can take it back.
-    placement: Option<claude::Placement>,
+    placement: Vec<claude::Placement>,
     /// The Claude conversation this launch's command line resumes or forks: the one the
     /// client's copy question is about.
     resumed: Option<String>,
@@ -1185,7 +1185,7 @@ impl LivePty {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
-            placement: None,
+            placement: Vec::new(),
             redraw_restore: None,
             resumed: None,
             forks: false,
@@ -2199,9 +2199,9 @@ impl LivePty {
     fn take_back(&mut self, cwd: &str, ended: SystemTime) -> Vec<CopyTakenBack> {
         let mut left = Vec::new();
         left.extend(self.take_back_copy(cwd, ended));
-        if let Some(placement) = self.placement.take() {
-            // A placement the client changed stays; so does the copy it moved aside.
-            left.extend(placement_kept(&placement, self.started_at));
+        // A placement the client changed stays; so does the copy it moved aside.
+        for placement in std::mem::take(&mut self.placement).iter().rev() {
+            left.extend(placement_kept(placement, self.started_at));
         }
         left
     }
@@ -2237,14 +2237,18 @@ impl LivePty {
     }
 }
 
+/// The conversation that a file of Claude Code or Codex belongs to, by the file's name.
+fn conversation_in(file: &Path) -> Option<&str> {
+    let name = file.file_stem()?.to_str()?;
+    codex::conversation_of(file).or(claude::is_conversation_id(name).then_some(name))
+}
+
 /// Takes back `placement`, made at `at`, and returns its record when it stays.
 fn placement_kept(placement: &claude::Placement, at: SystemTime) -> Option<CopyTakenBack> {
     let claude::Undone::Kept(_) = claude::undo_placement(placement) else {
         return None;
     };
-    // Claude Code's file has the conversation's ID as its name. Codex's name ends with it.
-    let name = placement.path.file_stem()?.to_str()?;
-    let id = name.get(name.len().checked_sub(36)?..)?;
+    let id = conversation_in(&placement.path)?;
     Some(CopyTakenBack {
         from_id: id.to_owned(),
         to_id: None,
@@ -2700,7 +2704,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// Taken by the next launch.
     next_conversation: RefCell<NextConversation>,
     /// The conversation the last spawn spec placed for its launch to resume.
-    placed: RefCell<Option<claude::Placement>>,
+    placed: RefCell<Vec<claude::Placement>>,
     pending_carries: RefCell<Vec<claude::StagedTreeCopy>>,
     transport: Arc<T>,
     releases: RefCell<Vec<JoinHandle<()>>>,
@@ -2775,7 +2779,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             copied: RefCell::new(None),
             fork: RefCell::new(None),
             next_conversation: RefCell::default(),
-            placed: RefCell::new(None),
+            placed: RefCell::default(),
             pending_carries: RefCell::new(Vec::new()),
             transport,
             releases: RefCell::default(),
@@ -7628,10 +7632,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             Err(err) => {
                 self.pending_carries.borrow_mut().clear();
-                if let Some(kept) =
-                    placement.and_then(|placement| placement_kept(&placement, SystemTime::now()))
-                {
-                    self.record_left(&lease.account_id, lease.provider, kept);
+                for placement in placement.iter().rev() {
+                    if let Some(kept) = placement_kept(placement, SystemTime::now()) {
+                        self.record_left(&lease.account_id, lease.provider, kept);
+                    }
                 }
                 Err(err)
             }
@@ -7854,14 +7858,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let source = had.map_or_else(|| Ok(target.clone()), |had| profile(&had))?;
         let (id, now) = (&resume.id, now_secs());
         let project = project_of(&source, id, &self.config.cwd);
-        let placement = if client == ProviderKind::Codex {
-            vapor_providers::codex::place_conversation(&source, &target, id, now)?
+        let mut placed = if client == ProviderKind::Codex {
+            codex::place_conversation(&source, &target, id, now)?
         } else {
-            claude::place_conversation(&source, &target, &project, id, now)?
+            vec![claude::place_conversation(
+                &source, &target, &project, id, now,
+            )?]
         };
-        if placement.wrote.is_some() {
-            self.placed.replace(Some(placement));
-        }
+        placed.retain(|placement| placement.wrote.is_some());
+        self.placed.borrow_mut().append(&mut placed);
         if client == ProviderKind::Codex {
             return Ok(());
         }
@@ -8021,7 +8026,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         let owned_auto_review = self.native_review_for_launch(include_initial_prompt)
             && vapor_providers::mode::left_open(account.provider, &extra);
-        self.placed.replace(None);
+        self.placed.borrow_mut().clear();
         self.pending_carries.borrow_mut().clear();
         // A later launch gets the conversation from the switch. What Claude resumes without
         // a restore is placed below, where its options are complete.
@@ -12901,7 +12906,7 @@ mod tests {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
-            placement: None,
+            placement: Vec::new(),
             redraw_restore: None,
             resumed: None,
             forks: false,
