@@ -436,10 +436,11 @@ pub(crate) fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
     known.is_some_and(|known| known["id"] == id)
 }
 
-/// Besides its own fields, a login shows which one has a client's only slot, and whether it
-/// shares the person's files and sessions.
+/// Besides its own fields, a login shows which one has a client's only slot, whether it shares
+/// the person's files and sessions, and which models it refused.
 fn only_shown(account: &mut AccountRecord) {
-    let shown = [vapor_proto::EXCLUSIVE_SLOT_FACET, vapor_proto::SHARING];
+    let own = [vapor_proto::EXCLUSIVE_SLOT_FACET, vapor_proto::SHARING];
+    let shown = [&own[..], &vapor_providers::model_cache::REFUSALS].concat();
     account
         .facets
         .retain(|name, _| shown.contains(&name.as_str()));
@@ -2113,10 +2114,12 @@ impl DaemonState {
                     && vapor_core::ranking::left_at(row, now).is_some_and(|left| left > 0)
                     && !vapor_core::ranking::leaves_reserve(row, &holders, now)
                 {
-                    row.facets.insert("mission_reserve".into(), true.into());
+                    let reserve = vapor_providers::at_limit::RESERVE;
+                    row.facets.insert(reserve.into(), true.into());
                 }
             }
         }
+        self.note_for_limits(&mut snapshot);
         snapshot
             .metadata
             .insert(panel::SNAPSHOT_KEY.into(), "1".into());
@@ -3902,6 +3905,7 @@ impl DaemonState {
                 source: "pool".into(),
             });
         }
+        let _claiming = self.claiming(&account.id);
         let codex_bin = codex_bin.to_owned();
         let config_dir = account.config_dir.as_deref().map(PathBuf::from);
         let journal_path = self.state_dir().join("codex-resets.json");
