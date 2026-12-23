@@ -409,6 +409,9 @@ pub type ClaimResetCallback =
 /// Optional callback invoked when launch-time verification observes a signed-out Claude harness.
 pub type ClaudeSignedOutCallback = Arc<dyn Fn(&AccountId) + Send + Sync>;
 
+/// The title of the running session that has the conversation with this ID open.
+type OpenIn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 #[cfg(test)]
 type ClaudeAuthCheck = Arc<dyn Fn(&AccountRecord) -> Option<bool> + Send + Sync>;
 
@@ -518,8 +521,8 @@ pub struct RunnerConfig {
     pub allow_cross_provider: bool,
     /// Start on the explicitly selected provider. Later swaps follow rotation policy.
     pub pin_initial_provider: bool,
-    /// Start on this login, and never on another one in its place. Later swaps follow the
-    /// usual policy.
+    /// Start on this login. With `pin_initial_provider` the person chose it, and no other one
+    /// takes its place. Later swaps follow the usual policy.
     pub first_login: Option<AccountId>,
     /// A worker of a mission. It leaves a login that is billed per token to the person.
     pub worker: bool,
@@ -2767,6 +2770,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     followup_judge: Option<FollowupJudgeFn>,
     on_claim_reset: Option<ClaimResetCallback>,
     on_claude_signed_out: Option<ClaudeSignedOutCallback>,
+    open_in: Option<OpenIn>,
     #[cfg(test)]
     claude_auth_check: Option<ClaudeAuthCheck>,
     #[cfg(test)]
@@ -2855,6 +2859,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             followup_judge: None,
             on_claim_reset: None,
             on_claude_signed_out: None,
+            open_in: None,
             #[cfg(test)]
             claude_auth_check: None,
             #[cfg(test)]
@@ -3017,6 +3022,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync + 'static,
     {
         self.on_claim_reset = Some(Arc::new(f));
+        self
+    }
+
+    /// Attaches the question which running session has a conversation open.
+    pub fn with_open_conversations(
+        mut self,
+        f: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.open_in = Some(Box::new(f));
         self
     }
 
@@ -3251,6 +3265,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Some(handed) => self.adopt_handed(handed)?,
             None => {
                 let notice = self.name_what_continues()?;
+                self.opens_it_alone()?;
                 let (lease, mut active) = self.lease_and_spawn()?;
                 active.launch_notice = active.launch_notice.or(notice);
                 (lease, active)
@@ -3366,11 +3381,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
-    /// The login that the person chose for this session's start. A conversation that opens
-    /// again goes to its own login instead.
-    fn only_login(&self) -> Option<AccountId> {
+    /// The login on which this session starts. A conversation that opens again goes to its own
+    /// login instead.
+    fn first_login(&self) -> Option<AccountId> {
         let first = self.config.first_login.clone();
         first.filter(|_| self.opens().is_none())
+    }
+
+    /// The same, if the person chose it. Otherwise it stands in for the session's own client
+    /// while that has no room, and any other login that has some does so too.
+    fn only_login(&self) -> Option<AccountId> {
+        let first = self.first_login();
+        first.filter(|_| self.config.pin_initial_provider)
     }
 
     fn no_login_to_start(&self) -> String {
@@ -3467,6 +3489,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }),
             None => self.config.resume.clone(),
         }
+    }
+
+    /// Two clients never write to one conversation. A copy that the person asks for with
+    /// `--fork-session` has a file of its own, and a script means what it says.
+    fn opens_it_alone(&self) -> Result<(), String> {
+        let args = &self.config.extra_args;
+        if self.config.provider == ProviderKind::Claude
+            && self.opens().is_none()
+            && !claude::prints(args)
+            && let Some((_, id)) = claude::resumed_conversation(args)
+            && let Some(title) = self.open_in.as_ref().and_then(|open_in| open_in(&id))
+        {
+            return Err(format!(
+                "A running session has this conversation open: {title}. Go to it in Sessions on \
+                 the Vapor screen, or close it first."
+            ));
+        }
+        Ok(())
     }
 
     /// The conversation that this session starts from, also one that the person named.
@@ -6323,6 +6363,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if !followup.judging() {
                     followup_cancel.cancel();
                 }
+                tracker.text_waits(followup.text_waits(now));
                 let allowed = match action {
                     FollowupAction::Nothing => Allowed::Yes,
                     _ => active.allows(&mut pending_output, |s| {
@@ -7658,16 +7699,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .as_ref()
             .map(|resume| resume.account.clone())
             .filter(|_| self.config.provider != ProviderKind::Antigravity)
-            .or_else(|| only.clone());
+            .or_else(|| self.first_login().filter(|_| initial));
         let (mut own, mut at_limit) = (own_login.clone(), false);
         let mut launch = availability::Snapshot::default();
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
-        // A worker starts on a login billed per token by its name, and opens again on its own.
+        let tried = req.exclude_accounts.clone();
+        // A worker starts on a login billed per token by its name.
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
-            own_login.as_ref() != Some(&login.id)
-                && (now.person_only(&self.config, login) || self.runs_less_on(login, &lists))
+            if own_login.as_ref() == Some(&login.id) {
+                return opens.is_some() && self.leaves_paid(now, login, &tried, &lists);
+            }
+            now.person_only(&self.config, login) || self.runs_less_on(login, &lists)
         };
         loop {
             if !current() {
