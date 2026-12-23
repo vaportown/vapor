@@ -15,7 +15,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - A click or a tap can do everything that a key can do on a row. Pointing at a row only shades it and changes the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
 - The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 92 columns on, a preview stands beside them, and from 219 on, the sessions stand beside that, in as many columns as fit. `[screen.widths]`
-- An unchanged screen writes nothing, and Vapor reads what a session does only while its row is in view. At the 95th percentile, CI allows 20 ms for the first frame and 8 ms for a key press. `[screen.fast]`
+- An unchanged screen writes nothing but the moving signs of what works, and Vapor reads what a session does only while its row is in view. At the 95th percentile, CI allows 20 ms for the first frame and 8 ms for a key press. `[screen.fast]`
 - After a restart, the unsent prompt and the choice are back. `[screen.restart]`
 - Only you can act through this screen. Vapor refuses an agent that tries to answer a request, change a setting, or open a session in Rex. `[screen.person-only]`
 
@@ -45,7 +45,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - When the prompt has changed or someone answered first, Vapor sends nothing and says why. `[queue.changed]`
 - An answer to a long command or a change to files counts only after all of it was on screen. `[queue.show-all]`
 - Every prompt that waits for you is an item. One that Vapor can't read in full and with certainty offers no answers and opens in its pane. `[queue.unsure]`
-- With “Approve routine permissions” on, the client's own review, a fixed rule, or a judge can allow a permission request once, without you. Vapor then also answers whether to trust the folder that a session starts in. It answers for a repository around that folder only if a login of the same client trusts it already. `[approvals.judge]`
+- With “Approve routine permissions” on, the client's own review, a fixed rule, or a judge can allow a permission request once, without you. Vapor then also answers whether to trust the folder that a session starts in. It answers for a repository around that folder, or for a folder that the session moved to, only if a login of the same client trusts it already. If one of your Codex logins has a folder as untrusted, the question waits for you on all of them. `[approvals.judge]`
 - Vapor never denies a permission request, and fixed rules leave money, secrets, and large deletions to you without asking the judge. `[approvals.person]`
 - With “Approve routine permissions” off, `--approvals off`, or `{"mode":"off"}` in `~/.config/vapor/approvals.json`, permission requests wait for you. `[approvals.off]`
 
@@ -60,7 +60,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - In the list, Tab shows all, working, done, or closed sessions, and Shift+Tab sorts them by last update or in Rex's order. `[sessions.filter]`
 - Search covers titles and every chapter, puts the best match first, and answers a letter within 8 ms over 1,500 chapters. `[sessions.search]`
 - Opening a session brings its pane forward, with a median response time under 20 ms within a Rex group. `[sessions.open]`
-- Reopening a closed session resumes its saved conversation. If it has none, its request and choice go back to the prompt, and Enter starts it again. After Rex restarts, one item offers to reopen the sessions that ended with it and counts those cut off during work or a request. The list marks each until you open it or it works again. `[sessions.reopen]`
+- Reopening a closed session resumes its saved conversation. If it has none, its request and choice go back to the prompt, and Enter starts it again. After Rex restarts, one item offers to reopen the sessions that ended with it and counts those cut off during work or a request. The list marks each with ↺ until you open it or it works again. `[sessions.reopen]`
 - Reopening a session keeps its model, effort, and limits on automatic help even with Rex recovery off, and the preview shows the model and effort that run. `[sessions.options]`
 
 ## Missions

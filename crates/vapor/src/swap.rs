@@ -12895,6 +12895,7 @@ mod tests {
         let _ = fs::remove_dir_all(&top);
     }
 
+    // [approvals.judge]
     /// `/cd`, a worktree, and a conversation from elsewhere take a session to a folder where
     /// nobody started it. That one needs a yes on a login of the same client, as a repository
     /// around the first folder does.
