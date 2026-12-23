@@ -367,11 +367,12 @@ fn a_count_that_fails_again_and_again_is_no_count() {
     }
     assert!(!look(&mut bed));
     assert_eq!((counted(&board), board.fails()), (None, true));
-    // The screen keeps the last number that it had.
-    assert_eq!(board.of(&id).fuel, Some(exactly(ALL)));
+    // The screen keeps the last number, and says that it may be too low by now.
+    assert_eq!(board.of(&id).fuel, Some(at_least(ALL)));
     bed.sql("ALTER TABLE used_days RENAME COLUMN elsewhere TO output");
     assert!(look(&mut bed));
     assert_eq!((counted(&board), board.fails()), (Some(ALL), false));
+    assert_eq!(board.of(&id).fuel, Some(exactly(ALL)));
 }
 
 // [missions.limit] Each turn of a manager asks for a look. That makes no broken count out of a
@@ -386,14 +387,20 @@ async fn a_moments_trouble_is_no_broken_count() {
     let db = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
     db.execute_batch("ALTER TABLE missions RENAME TO elsewhere")
         .unwrap();
+    let mut screen = state.home_signal().subscribe();
     let looks = tokio::spawn(keep(state.clone()));
     for _ in 0..3 * TRIES {
         state.used().wake.notify_one();
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    assert!(!state.used().fails());
+    assert!(!state.used().fails() && !screen.has_changed().unwrap());
     tokio::time::sleep(TRIES * LOOK).await;
-    assert!(state.used().fails());
+    assert!(state.used().fails() && screen.has_changed().unwrap());
+    screen.mark_unchanged();
+    db.execute_batch("ALTER TABLE elsewhere RENAME TO missions")
+        .unwrap();
+    tokio::time::sleep(LOOK).await;
+    assert!(!state.used().fails() && screen.has_changed().unwrap());
     looks.abort();
 }
 
