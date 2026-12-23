@@ -933,6 +933,8 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
         (105, 5),
         (164, 5),
         (165, 6),
+        (660, 7),
+        (720, 8),
     ] {
         tick(&mut pty, at);
         assert_eq!(written.text(), "\r".repeat(count), "at {at}");
@@ -942,9 +944,9 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
         assert_eq!(asks, (at >= 121).then_some(waits), "at {at}");
     }
     router.forward(b"x");
-    assert!(tick(&mut pty, 225) == keeper::Update::Notice);
+    assert!(tick(&mut pty, 780) == keeper::Update::Notice);
     assert!(pty.blocked_handoff.is_some());
-    assert_eq!(written.text(), format!("{}x", "\r".repeat(6)));
+    assert_eq!(written.text(), format!("{}x", "\r".repeat(8)));
     // The message behind that text still waits.
     assert!(pty.keeper.take().is_some_and(|keep| keep.unsent()));
 }

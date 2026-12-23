@@ -547,10 +547,12 @@ impl AutoFollowup {
         if person_intervened {
             self.typed = None;
         }
-        if screen_settled && let Some(typed) = &mut self.typed {
-            if draft_shown(&typed.line) {
+        if let Some(typed) = &mut self.typed {
+            if seen.working {
+                typed.since = None;
+            } else if screen_settled && draft_shown(&typed.line) {
                 typed.since.get_or_insert(seen.now);
-            } else {
+            } else if screen_settled {
                 typed.since = None;
                 if seen.at_empty_prompt && self.pending_paste.is_none() {
                     self.typed = None;

@@ -489,12 +489,16 @@ impl LivePty {
             pending.empty = None;
         }
         pending.shown = echo.then(|| pending.shown.unwrap_or(now));
-        if (pending.shown).is_some_and(|since| now - since >= config.pace.text_waits) {
-            self.blocked_handoff = Some(BlockedHandoff {
-                since: Instant::now(),
-                kind: AttentionKind::Error,
-                message: TEXT_WAITS.into(),
-            });
+        if let Some(since) = pending.shown {
+            // The ten minutes are for text that is gone without a trace.
+            pending.expires = now + DEADLINE;
+            if now - since >= config.pace.text_waits {
+                self.blocked_handoff = Some(BlockedHandoff {
+                    since: Instant::now(),
+                    kind: AttentionKind::Error,
+                    message: TEXT_WAITS.into(),
+                });
+            }
         }
         let mut result = Update::Waiting;
         if echo && now >= pending.retry {
