@@ -22,8 +22,8 @@
 //! 6. No check at all [`NO_CHECKS_SECS`] after the head commit was first seen
 //!    abandons the landing and says so once.
 //! 7. The merge is queued once every member of the required set passed, and never
-//!    for a draft, a pull request labelled [`HOLD_LABEL`], or a landing registered
-//!    to watch only.
+//!    for a draft, a blocking review, a pull request labelled [`HOLD_LABEL`],
+//!    or a landing registered to watch only.
 //!
 //! A cancelled landing whose own queued merge the forge took returns
 //! [`Effect::RecallMerge`] and stays open until the daemon reports what became
@@ -128,14 +128,40 @@ pub struct CommitChecks {
 impl CommitChecks {
     /// Seeing the same head twice doesn't rule out an intervening push.
     #[must_use]
-    pub fn into_poll(self, pr: PrView) -> Observation {
+    pub fn into_poll(self, pr: PrView, review: Option<ReviewBlock>) -> Observation {
         if self.sha.is_empty() || self.sha != pr.head_sha {
             return Observation::ForgeError;
+        }
+        if let Some(reason) = review.filter(|_| pr.state == PrState::Open) {
+            return Observation::ReviewBlocked {
+                pr,
+                checks: self.checks,
+                required: self.required,
+                reason,
+            };
         }
         Observation::Poll {
             pr,
             checks: self.checks,
             required: self.required,
+        }
+    }
+}
+
+/// Why an open pull request still needs a reviewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewBlock {
+    ChangesRequested,
+    Required,
+}
+
+impl ReviewBlock {
+    #[must_use]
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::ChangesRequested => "a reviewer requested changes",
+            Self::Required => "GitHub requires an approving review",
         }
     }
 }
@@ -176,6 +202,13 @@ pub enum Observation {
         pr: PrView,
         checks: Vec<Check>,
         required: Vec<String>,
+    },
+    /// The latest read still blocks a merge, even if the checks passed.
+    ReviewBlocked {
+        pr: PrView,
+        checks: Vec<Check>,
+        required: Vec<String>,
+        reason: ReviewBlock,
     },
     /// The forge could not be read. Never a check failure.
     ForgeError,
@@ -768,6 +801,7 @@ impl LandingState {
         pr: PrView,
         checks: &[Check],
         required: Vec<String>,
+        review: Option<ReviewBlock>,
         now: u64,
         out: &mut Vec<Effect>,
     ) {
@@ -843,23 +877,20 @@ impl LandingState {
             self.notify(NO_CHECKS_KEY.to_owned(), NotifyKind::NoChecks, out);
             return self.finish(LandingPhase::Abandoned, "no checks ran", out);
         }
-        if self.phase == LandingPhase::Merging {
-            self.required_ready = self.ready(checks);
-            return;
-        }
-        if pr.auto_merge {
-            self.required_ready = self.ready(checks);
-            self.phase = LandingPhase::Merging;
-            self.detail.clear();
-            return;
-        }
         let ready = self.ready(checks);
         self.required_ready = ready;
+        if self.phase == LandingPhase::Merging || pr.auto_merge {
+            self.phase = LandingPhase::Merging;
+            self.detail = review.map_or("", ReviewBlock::detail).to_owned();
+            return;
+        }
         let hold = pr
             .labels
             .iter()
             .any(|label| label.eq_ignore_ascii_case(HOLD_LABEL));
-        let wait = if !ready {
+        let wait = if let Some(reason) = review {
+            reason.detail()
+        } else if !ready {
             ""
         } else if !self.merge {
             "checks passed"
@@ -1027,6 +1058,10 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
         }
         return out;
     }
+    let review = match &seen {
+        Observation::ReviewBlocked { reason, .. } => Some(*reason),
+        _ => None,
+    };
     match seen {
         // A pull request that merged stays merged: cancelling only ends the watch.
         Observation::Cancelled if state.phase == LandingPhase::Advisory => {
@@ -1044,11 +1079,17 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
             pr,
             checks,
             required,
+        }
+        | Observation::ReviewBlocked {
+            pr,
+            checks,
+            required,
+            ..
         } if !pr.head_sha.is_empty() => {
             state.errors = 0;
-            state.poll(pr, &checks, required, now, &mut out);
+            state.poll(pr, &checks, required, review, now, &mut out);
         }
-        Observation::Poll { .. } | Observation::ForgeError => {
+        Observation::Poll { .. } | Observation::ReviewBlocked { .. } | Observation::ForgeError => {
             state.errors = state.errors.saturating_add(1);
             state.expire(now, &mut out);
         }
@@ -1199,7 +1240,9 @@ pub fn verify_step(
         return Ok(());
     }
     let poll = match seen {
-        Observation::Poll { pr, checks, .. } => Some((pr, checks)),
+        Observation::Poll { pr, checks, .. } | Observation::ReviewBlocked { pr, checks, .. } => {
+            Some((pr, checks))
+        }
         _ => None,
     };
     let failing = poll.is_some_and(|(_, checks)| checks.iter().any(|c| c.bucket.failed()));
@@ -1217,6 +1260,9 @@ pub fn verify_step(
                 let held = pr.labels.iter().any(|l| l.eq_ignore_ascii_case(HOLD_LABEL));
                 if failing {
                     return Err("a merge was queued with a failed check on the head".into());
+                }
+                if matches!(seen, Observation::ReviewBlocked { .. }) {
+                    return Err("a merge was queued while a review blocked it".into());
                 }
                 if !before.merge || !after.merge {
                     return Err("a merge was queued for a landing that only watches".into());
@@ -1352,7 +1398,11 @@ pub fn verify_step(
     }
     if after.merged_head != before.merged_head {
         let observed = match seen {
-            Observation::Poll { pr, .. } if pr.state == PrState::Merged => &pr.head_sha,
+            Observation::Poll { pr, .. } | Observation::ReviewBlocked { pr, .. }
+                if pr.state == PrState::Merged =>
+            {
+                &pr.head_sha
+            }
             Observation::RecallMerged { head_sha } => head_sha,
             _ => return Err("the merged head changed without a merge observation".into()),
         };
@@ -1823,6 +1873,34 @@ mod tests {
         let late = [check("build", Bucket::Pass), check("docs", Bucket::Fail)];
         assert_eq!(go(&mut s, poll(open(A), &late, &["build"]), 1_030).len(), 2);
         assert_eq!(s.phase, Failed);
+    }
+
+    #[test]
+    fn passing_checks_cannot_override_a_blocking_review() {
+        let passing = [check("build", Bucket::Pass)];
+        for reason in [ReviewBlock::ChangesRequested, ReviewBlock::Required] {
+            let mut s = new();
+            let blocked = Observation::ReviewBlocked {
+                pr: open(A),
+                checks: passing.to_vec(),
+                required: vec!["build".into()],
+                reason,
+            };
+            let before = s.clone();
+            assert!(go(&mut s, blocked.clone(), 1_010).is_empty());
+            assert_eq!((s.phase, s.detail.as_str()), (Checking, reason.detail()));
+            assert!(s.required_ready);
+            let mut wrong = s.clone();
+            wrong.phase = Merging;
+            assert!(verify_step(&before, &blocked, &wrong, &[queue(A)]).is_err());
+
+            // The reviewer can approve the same commit.
+            assert_eq!(
+                go(&mut s, poll(open(A), &passing, &["build"]), 1_030),
+                [queue(A)]
+            );
+            assert!(s.detail.is_empty());
+        }
     }
 
     #[test]

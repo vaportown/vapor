@@ -39,8 +39,8 @@ use serde_json::Value;
 use vapor_core::landing::{
     Bucket, CHECK_NAME_MAX, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
     MESSAGE_SOURCE, NotifyKind, Observation, PrState, PrView, RERUN_INCOMPLETE, RERUN_PASSED,
-    RERUN_PENDING, facet, job_ref, judge_lines, message_key, next_poll_secs, sanitize_check_name,
-    split_message_key, step, valid_repo, valid_sha,
+    RERUN_PENDING, ReviewBlock, facet, job_ref, judge_lines, message_key, next_poll_secs,
+    sanitize_check_name, split_message_key, step, valid_repo, valid_sha,
 };
 use vapor_proto::{
     LANDING_FACET, LandRequest, LandResponse, LandingPhase, LandingRecord, MergeMethod,
@@ -142,6 +142,15 @@ pub trait Forge: Send + Sync {
     /// the canonical URL, while keeping test doubles simple.
     fn pr_for_url<'a>(&'a self, _url: &'a str, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
         self.pr(repo, pr)
+    }
+    /// Read the review decision together with the last head and label check.
+    fn reviewed_pr_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, (PrView, Option<ReviewBlock>)> {
+        Box::pin(async move { Ok((self.pr_for_url(url, repo, pr).await?, None)) })
     }
     /// Read the head and fetch checks by its ID. Only the in-memory test
     /// forges use the default, where the answers belong to one fixture.
@@ -330,10 +339,21 @@ fn parse_view(value: &Value, pr: u64) -> Result<PrView, String> {
     if !valid_sha(head_sha) {
         return Err("gh printed a head commit that is not a commit id".into());
     }
-    let labels = value
-        .get("labels")
-        .and_then(Value::as_array)
-        .ok_or("gh printed a pull request without labels")?
+    // gh pr view flattens the labels, but GraphQL returns a connection.
+    let labels = &value["labels"];
+    let labels = match labels.as_array() {
+        Some(nodes) => nodes,
+        None => {
+            let nodes = labels["nodes"]
+                .as_array()
+                .ok_or("gh printed a pull request without labels")?;
+            if labels["totalCount"].as_u64() != Some(nodes.len() as u64) {
+                return Err("GitHub returned incomplete pull request labels".into());
+            }
+            nodes
+        }
+    };
+    let labels = labels
         .iter()
         .map(|label| text(label, "name", "a label").map(str::to_owned))
         .collect::<Result<Vec<_>, _>>()?;
@@ -357,6 +377,65 @@ fn parse_view(value: &Value, pr: u64) -> Result<PrView, String> {
         auto_merge,
         conflicting,
     })
+}
+
+/// GitHub may give no overall decision when reviews are optional. A request
+/// for changes from any reviewer still counts, including on a later page.
+fn parse_reviewed_pr(out: &str, pr: u64) -> Result<(PrView, Option<ReviewBlock>), String> {
+    let answer = json(out, "pull request reviews")?;
+    let incomplete = "GitHub returned incomplete pull request reviews";
+    let pages = answer.as_array().ok_or(incomplete)?;
+    let mut snapshot = None;
+    let mut requested = false;
+    let mut total = None;
+    let mut seen = 0;
+    for (index, page) in pages.iter().enumerate() {
+        if page.get("errors").is_some() {
+            return Err(incomplete.into());
+        }
+        let value = page
+            .pointer("/data/repository/pullRequest")
+            .ok_or(incomplete)?;
+        let view = parse_view(value, pr)?;
+        let decision = match value.get("reviewDecision") {
+            Some(Value::Null) => None,
+            Some(Value::String(word)) => match word.as_str() {
+                "CHANGES_REQUESTED" => Some(ReviewBlock::ChangesRequested),
+                "REVIEW_REQUIRED" => Some(ReviewBlock::Required),
+                "APPROVED" => None,
+                _ => return Err("GitHub returned an unknown review decision".into()),
+            },
+            _ => return Err(incomplete.into()),
+        };
+        let current = (view, decision);
+        if snapshot
+            .as_ref()
+            .is_some_and(|previous| previous != &current)
+        {
+            return Err(incomplete.into());
+        }
+        snapshot = Some(current);
+        for review in page_nodes(&value["latestReviews"], index + 1 < pages.len(), &mut total)? {
+            seen += 1;
+            match text(review, "state", "a review")? {
+                "CHANGES_REQUESTED" => requested = true,
+                "APPROVED" | "COMMENTED" | "DISMISSED" | "PENDING" => {}
+                _ => return Err("GitHub returned an unknown review state".into()),
+            }
+        }
+    }
+    if total != Some(seen) {
+        return Err(incomplete.into());
+    }
+    let (view, decision) = snapshot.ok_or(incomplete)?;
+    Ok((
+        view,
+        if requested {
+            Some(ReviewBlock::ChangesRequested)
+        } else {
+            decision
+        },
+    ))
 }
 
 /// The rollup contains both Actions runs and statuses posted by other services.
@@ -394,6 +473,23 @@ fn check_context(node: &Value) -> Result<Check, String> {
     })
 }
 
+fn page_nodes<'a>(
+    connection: &'a Value,
+    more: bool,
+    total: &mut Option<u64>,
+) -> Result<&'a [Value], String> {
+    let incomplete = "GitHub returned an incomplete page";
+    let count = connection["totalCount"].as_u64().ok_or(incomplete)?;
+    if total
+        .replace(count)
+        .is_some_and(|previous| previous != count)
+        || connection["pageInfo"]["hasNextPage"].as_bool() != Some(more)
+    {
+        return Err(incomplete.into());
+    }
+    Ok(connection["nodes"].as_array().ok_or(incomplete)?)
+}
+
 /// `gh api --paginate --slurp` returns one array. Reject partial results,
 /// including a later page for another commit, before exposing any check.
 fn parse_commit_checks(out: &str, expected: &str) -> Result<CommitChecks, String> {
@@ -421,16 +517,7 @@ fn parse_commit_checks(out: &str, expected: &str) -> Result<CommitChecks, String
         if rollup.is_null() && pages.len() == 1 {
             break;
         }
-        let contexts = &rollup["contexts"];
-        let count = contexts["totalCount"].as_u64().ok_or(incomplete)?;
-        if total
-            .replace(count)
-            .is_some_and(|previous| previous != count)
-            || contexts["pageInfo"]["hasNextPage"].as_bool() != Some(index + 1 < pages.len())
-        {
-            return Err(incomplete.into());
-        }
-        for node in contexts["nodes"].as_array().ok_or(incomplete)? {
+        for node in page_nodes(&rollup["contexts"], index + 1 < pages.len(), &mut total)? {
             let check = check_context(node)?;
             if node["isRequired"].as_bool().ok_or(incomplete)? {
                 required.push(check.name.clone());
@@ -466,6 +553,20 @@ fn pr_args<'a>(number: &'a str, repo: &'a str) -> [&'a str; 7] {
     ["pr", "view", number, "-R", repo, "--json", fields]
 }
 
+const REVIEWED_PR: &str = r#"query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$number) {
+      number state isDraft headRefOid mergeable mergeStateStatus reviewDecision
+      autoMergeRequest { enabledAt }
+      labels(first:100) { totalCount nodes { name } }
+      latestReviews(first:100, after:$endCursor) {
+        totalCount pageInfo { hasNextPage endCursor }
+        nodes { state }
+      }
+    }
+  }
+}"#;
+
 const COMMIT_CHECKS: &str = r#"query($owner:String!, $name:String!, $oid:GitObjectID!, $pr:ID!, $endCursor:String) {
   repository(owner:$owner, name:$name) {
     object(oid:$oid) {
@@ -492,27 +593,52 @@ const COMMIT_CHECKS: &str = r#"query($owner:String!, $name:String!, $oid:GitObje
   }
 }"#;
 
-fn checks_args(repo: &str, id: &str, sha: &str) -> Result<Vec<String>, String> {
-    if !valid_repo(repo) || id.is_empty() || !valid_sha(sha) {
-        return Err("The checks need a repository, pull request ID, and commit ID.".into());
+fn graphql_args(repo: &str, query: &str) -> Result<Vec<String>, String> {
+    if !valid_repo(repo) {
+        return Err("GitHub needs a repository owner and name.".into());
     }
     let (owner, name) = repo.split_once('/').ok_or("missing repository owner")?;
-    let mut args = vec![
+    Ok(vec![
         "api".into(),
         "graphql".into(),
         "--paginate".into(),
         "--slurp".into(),
-    ];
-    for (key, value) in [
-        ("query", COMMIT_CHECKS),
-        ("owner", owner),
-        ("name", name),
-        ("oid", sha),
-        ("pr", id),
-    ] {
-        args.extend(["-f".into(), format!("{key}={value}")]);
+        "-f".into(),
+        format!("query={query}"),
+        "-f".into(),
+        format!("owner={owner}"),
+        "-f".into(),
+        format!("name={name}"),
+    ])
+}
+
+fn checks_args(repo: &str, id: &str, sha: &str) -> Result<Vec<String>, String> {
+    if id.is_empty() || !valid_sha(sha) {
+        return Err("The checks need a pull request ID and commit ID.".into());
     }
+    let mut args = graphql_args(repo, COMMIT_CHECKS)?;
+    args.extend([
+        "-f".into(),
+        format!("oid={sha}"),
+        "-f".into(),
+        format!("pr={id}"),
+    ]);
     Ok(args)
+}
+
+fn review_args(repo: &str, pr: u64) -> Result<Vec<String>, String> {
+    let mut args = graphql_args(repo, REVIEWED_PR)?;
+    args.extend(["-F".into(), format!("number={pr}")]);
+    Ok(args)
+}
+
+async fn graphql_on_host(host: Option<&str>, args: &[String]) -> Result<String, String> {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let out = gh_json_on_host(host, &args).await?;
+    if !out.status.success() {
+        return Err(gh_failure(&out));
+    }
+    Ok(out.stdout)
 }
 
 fn run_args<'a>(run: &'a str, repo: &'a str) -> [&'a str; 7] {
@@ -704,6 +830,19 @@ impl Forge for GhForge {
         })
     }
 
+    fn reviewed_pr_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, (PrView, Option<ReviewBlock>)> {
+        Box::pin(async move {
+            let host = ghe_host_for_url(url)?;
+            let out = graphql_on_host(host.as_deref(), &review_args(repo, pr)?).await?;
+            parse_reviewed_pr(&out, pr)
+        })
+    }
+
     fn head_and_checks<'a>(
         &'a self,
         url: &'a str,
@@ -717,13 +856,8 @@ impl Forge for GhForge {
             let value = Self::view_on_host(host, repo, pr).await?;
             let view = parse_view(&value, pr)?;
             let id = text(&value, "id", "a pull request")?;
-            let args = checks_args(repo, id, &view.head_sha)?;
-            let args: Vec<_> = args.iter().map(String::as_str).collect();
-            let out = gh_json_on_host(host, &args).await?;
-            if !out.status.success() {
-                return Err(gh_failure(&out));
-            }
-            let reply = parse_commit_checks(&out.stdout, &view.head_sha)?;
+            let out = graphql_on_host(host, &checks_args(repo, id, &view.head_sha)?).await?;
+            let reply = parse_commit_checks(&out, &view.head_sha)?;
             Ok((view, reply))
         })
     }
@@ -1919,7 +2053,7 @@ pub(crate) fn plan_inbox(
 /// [`Observation::ForgeError`] when any part of it failed.
 ///
 /// GitHub returns the checks with their commit ID. Before allowing a merge,
-/// read the head again for fresh labels, draft state, and branch changes.
+/// read the head again for fresh reviews, labels, draft state, and branch changes.
 async fn observe(
     forge: &dyn Forge,
     notes: &LandingNotes,
@@ -1931,15 +2065,18 @@ async fn observe(
     let read = async {
         let known = notes.required().get(id).cloned();
         let (mut view, reply) = forge.head_and_checks(url, repo, pr, known).await?;
+        let mut review = None;
         if !reply.checks.iter().any(|c| c.bucket.failed()) {
-            let again = forge.pr_for_url(url, repo, pr).await?;
+            let (again, decision) = forge.reviewed_pr_for_url(url, repo, pr).await?;
+            review = decision;
             if again.head_sha != view.head_sha {
                 return Err("the head commit moved while its checks were read".to_owned());
             }
             view = again;
         }
-        let poll = reply.into_poll(view);
-        if let Observation::Poll { pr, required, .. } = &poll
+        let poll = reply.into_poll(view, review);
+        if let Observation::Poll { pr, required, .. }
+        | Observation::ReviewBlocked { pr, required, .. } = &poll
             && !required.is_empty()
         {
             notes
@@ -2706,6 +2843,13 @@ impl DaemonState {
                 )),
                 record,
             ));
+        }
+
+        if want_merge && core_detail == ReviewBlock::ChangesRequested.detail() {
+            let summary = format!(
+                "A reviewer requested changes on pull request {repo}#{pr} ({sha}). Address the feedback and ask for another review. Vapor keeps watching."
+            );
+            return Ok((Some((1, summary)), record));
         }
 
         if !want_merge {
@@ -3599,6 +3743,57 @@ mod tests {
         }
     }
 
+    fn review_page(decision: Value, states: &[&str], total: usize, more: bool) -> Value {
+        let mut view: Value = serde_json::from_str(PR_OPEN).unwrap();
+        let labels = view["labels"].take();
+        view["labels"] = serde_json::json!({"totalCount":2,"nodes":labels});
+        view["reviewDecision"] = decision;
+        let nodes: Vec<_> = states
+            .iter()
+            .map(|s| serde_json::json!({"state":s}))
+            .collect();
+        view["latestReviews"] = serde_json::json!({
+            "totalCount":total, "pageInfo":{"hasNextPage":more}, "nodes":nodes,
+        });
+        serde_json::json!({"data":{"repository":{"pullRequest":view}}})
+    }
+
+    #[test]
+    fn only_a_blocking_review_stops_a_merge() {
+        let review = |decision: Value| {
+            let page = review_page(decision, &[], 0, false);
+            parse_reviewed_pr(&serde_json::json!([page]).to_string(), 20)
+        };
+        let open = parse_pr(PR_OPEN, 20).unwrap();
+        assert_eq!(review(Value::Null).unwrap(), (open.clone(), None));
+        assert_eq!(review("APPROVED".into()).unwrap(), (open, None));
+        assert_eq!(
+            review("CHANGES_REQUESTED".into()).unwrap().1,
+            Some(ReviewBlock::ChangesRequested)
+        );
+        assert_eq!(
+            review("REVIEW_REQUIRED".into()).unwrap().1,
+            Some(ReviewBlock::Required)
+        );
+        assert!(review("UNKNOWN".into()).is_err());
+    }
+
+    #[test]
+    fn optional_reviews_on_every_page_count_and_partial_answers_cannot_allow_a_merge() {
+        let mut pages = vec![review_page(Value::Null, &["APPROVED"], 2, true)];
+        let read = |pages: &[Value]| parse_reviewed_pr(&serde_json::to_string(pages).unwrap(), 20);
+        assert!(read(&pages).is_err());
+        pages.push(review_page(Value::Null, &["CHANGES_REQUESTED"], 2, false));
+        assert_eq!(read(&pages).unwrap().1, Some(ReviewBlock::ChangesRequested));
+        pages[1] = review_page(Value::Null, &["DISMISSED"], 2, false);
+        assert_eq!(read(&pages).unwrap().1, None);
+        pages[1]["data"]["repository"]["pullRequest"]["headRefOid"] = SHA_NEXT.into();
+        assert!(read(&pages).is_err());
+        pages[1]["data"]["repository"]["pullRequest"]["headRefOid"] = HEAD.into();
+        pages[1]["data"]["repository"]["pullRequest"]["labels"]["totalCount"] = 3.into();
+        assert!(read(&pages).is_err());
+    }
+
     #[test]
     fn commit_checks_include_required_flags_statuses_and_job_links() {
         let runs: Value = serde_json::from_str(CHECKS).unwrap();
@@ -3704,6 +3899,14 @@ mod tests {
             format!("-f owner=vaportown -f name=vapor -f oid={HEAD} -f pr=PR_84")
         );
         assert!(checks_args(repo, "PR_84", "HEAD").is_err());
+        let reviews = review_args(repo, 84).unwrap();
+        assert_eq!(&reviews[..4], ["api", "graphql", "--paginate", "--slurp"]);
+        assert!(reviews[5].contains("reviewDecision"));
+        assert!(reviews[5].contains("latestReviews(first:100, after:$endCursor)"));
+        assert_eq!(
+            reviews[6..].join(" "),
+            "-f owner=vaportown -f name=vapor -F number=84"
+        );
         let calls = [
             pr_args("84", repo).join(" "),
             run_args("7001", repo).join(" "),
@@ -4379,6 +4582,7 @@ mod tests {
     struct WaitForgeState {
         reset_during_read: Option<(VaporStore, String)>,
         pr: PrView,
+        review: Option<ReviewBlock>,
         checks_sha: Option<String>,
         checks: Vec<Check>,
         required: Vec<String>,
@@ -4394,6 +4598,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self(StdMutex::new(WaitForgeState {
                 reset_during_read: None,
+                review: None,
                 checks_sha: None,
                 pr: PrView {
                     state: PrState::Open,
@@ -4435,6 +4640,19 @@ mod tests {
                 Ok(view)
             })
         }
+        fn reviewed_pr_for_url<'a>(
+            &'a self,
+            _: &'a str,
+            repo: &'a str,
+            pr: u64,
+        ) -> ForgeFuture<'a, (PrView, Option<ReviewBlock>)> {
+            Box::pin(async move {
+                let view = self.pr(repo, pr).await?;
+                let review = self.0.lock().unwrap().review;
+                Ok((view, review))
+            })
+        }
+
         fn head_and_checks<'a>(
             &'a self,
             _: &'a str,
@@ -4657,6 +4875,65 @@ mod tests {
         assert!(h.forge.0.lock().unwrap().merges.is_empty());
         h.forge.update(|f| f.checks_sha = None);
         h.state.landing_tick(now + 605).await.unwrap();
+        assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD]);
+    }
+
+    #[tokio::test]
+    async fn a_review_on_the_last_read_blocks_the_merge_and_explains_why_to_the_waiter() {
+        let h = WaitHarness::new().await;
+        h.adopt_session("original").await;
+        let writer = crate::tokens::Writer::Session {
+            session: "original".into(),
+        };
+        let mut request = wait_for_original();
+        request.merge = true;
+        let started = h
+            .state
+            .register_waiting_landing(&writer, request)
+            .await
+            .unwrap();
+        let poll = || {
+            h.state.wait_landing(
+                &writer,
+                &started.landing.id,
+                LandingWaitPollRequest {
+                    waiter_id: started.waiter_id.clone(),
+                    timeout_ms: Some(0),
+                    ..Default::default()
+                },
+            )
+        };
+        let now = DaemonState::now_secs();
+        h.forge.update(|f| {
+            f.checks[0].bucket = Bucket::Pass;
+            f.review = Some(ReviewBlock::Required);
+        });
+        h.state.landing_tick(now + 2).await.unwrap();
+        let waiting = poll().await.unwrap();
+        assert!(!waiting.done);
+        assert!(waiting.landing.detail.contains("review"));
+        assert!(h.forge.0.lock().unwrap().merges.is_empty());
+
+        h.forge
+            .update(|f| f.review = Some(ReviewBlock::ChangesRequested));
+        h.state.landing_tick(now + 23).await.unwrap();
+        let blocked = poll().await.unwrap();
+        assert!(blocked.done && blocked.exit_code == 1);
+        assert!(
+            blocked.summary.contains("requested changes"),
+            "{}",
+            blocked.summary
+        );
+        assert!(h.forge.0.lock().unwrap().merges.is_empty());
+        let db = h.state.landing_store().unwrap();
+        let (checks_only, _) = h
+            .state
+            .evaluate_wait(&db, &started.landing.id, None, false)
+            .unwrap();
+        assert!(matches!(checks_only, Some((0, _))));
+
+        h.forge.update(|f| f.review = None);
+        h.state.landing_tick(now + 44).await.unwrap();
         assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD]);
     }
 
