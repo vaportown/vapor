@@ -190,11 +190,30 @@ mod tests {
                 "gemini-4.1-hydrogen-low",
                 &["gemini-4-hydrogen"][..],
             ),
+            (ProviderKind::Antigravity, "gemini-helium-low", &[][..]),
         ] {
             let exact = mission_routing::forecast_model(provider, native).unwrap();
             let (family, _) = ModelFamily::release(exact).unwrap();
             assert_eq!(candidates(None, family, exact), expected);
         }
+    }
+
+    #[test]
+    fn only_helium_releases_can_supply_a_missing_helium_price() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("rates.json");
+        std::fs::write(
+            &cache,
+            json!({"providers":{"google":{
+                "gemini-4-hydrogen":{}, "gemini-5-helium":{}, "gemini-6-helium-preview":{}
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            candidates(Some(cache), ModelFamily::Helium, "gemini-helium"),
+            ["gemini-5-helium"]
+        );
     }
 
     #[tokio::test]
