@@ -501,7 +501,7 @@ mod tests {
             Some(native)
         );
         assert_eq!(
-            launched.options.unwrap().model.as_deref(),
+            launched.choices.options.unwrap().model.as_deref(),
             Some("local-test")
         );
         assert!(messages.is_empty());
@@ -517,7 +517,8 @@ mod tests {
             };
             assert_eq!(adopted.request.cwd, "/w");
             assert_eq!(adopted.request.account_id, login());
-            assert_eq!(adopted.options.unwrap().model.as_deref(), Some("gemma:2b"));
+            let options = adopted.choices.options.unwrap();
+            assert_eq!(options.model.as_deref(), Some("gemma:2b"));
             adopted.request.native_session_id
         };
         reports.launched(None, "gemma:2b");
